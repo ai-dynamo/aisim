@@ -1,6 +1,6 @@
 # Qwen3.8 runtime contract audit
 
-Status: candidate images resolved; runtime qualification and collection pending.
+Status: exact-source images resolved; installed-package and GPU qualification pending.
 Audit date: 2026-09-14. This records source inspection and existing evidence;
 no container or GPU workload was launched.
 
@@ -13,6 +13,28 @@ no container or GPU workload was launched.
 - Actual installed SGLang version: unknown. The pinned source's
   [version loader](https://github.com/sgl-project/sglang/blob/4ccff141dbe992794f9da6c3aa23535b4f72000d/python/sglang/version.py)
   obtains build/package metadata; a nearby release number is not evidence.
+
+### Selected exact-source images
+
+Registry discovery found `lmsysorg/sglang:dev-cu13-qwen38-next-local`, also
+tagged `dev-qwen38-next-local`. Both platform configurations explicitly declare
+`4ccff141dbe992794f9da6c3aa23535b4f72000d` in `ai.sglang.build.commit` and
+`org.opencontainers.image.revision`. They identify successful
+[build run 34109466898](https://github.com/sgl-project/sglang/actions/runs/34109466898),
+whose GitHub Actions head SHA independently matches the requested commit.
+
+| Target CPU | Selected manifest digest |
+|---|---|
+| linux/amd64 (B300) | `sha256:9d278f74612e692c90a7ebbb6eb820eed95e2ffd321e62c75fd94a6141ceef74` |
+| linux/arm64 (GB200/GB300) | `sha256:a1e17bbf0e9618364dc6395a4de5f9c3e8dfc9f43d603995b7a6aebc83de6e06` |
+
+Selected manifest-list digest:
+`sha256:9d2a843c706c74bc259c0d9abf360551eb2734e1e7d255ab012a6965f10480b6`.
+Image configurations were created September 7, 2026. Use digest references for
+execution. No source repin is needed. Installed package metadata and native
+module execution still need verification after import.
+
+### Rejected earlier candidate
 
 The [Docker Hub tag API](https://hub.docker.com/v2/repositories/lmsysorg/sglang/tags/qwen38flashnext)
 returned these immutable candidates for `lmsysorg/sglang:qwen38flashnext`:
@@ -29,6 +51,11 @@ prove kernel compatibility or the required source commit. Verify both images
 independently before adopting them.
 `docker manifest inspect lmsysorg/sglang:qwen38flashnext` independently returned
 the same two platform manifests.
+
+Subsequent OCI labels and both platform BuildKit attestations identify source
+`593134d17a6eb0d0fc5f71a970cd2e9dc8e26e8b` and
+[build run 33744460271](https://github.com/sgl-project/sglang/actions/runs/33744460271).
+That image is not the requested source and is not selected for this campaign.
 
 ## Existing evidence and unresolved effective settings
 
@@ -99,3 +126,33 @@ Then run the B300 producer smoke, collect missing operation data, and validate
 held-out FPM steps before E2E replay comparisons. GB200 and GB300 each require
 their own platform smoke and measurements. No numerical acceptance threshold
 has been specified; report errors and coverage without declaring a pass.
+
+## Available compute and next action
+
+On September 14, SSH to `aws-pdx-slurm-2-login-02.nvidia.com` succeeded.
+Personal storage is
+`/lustre/fsw/portfolios/coreai/projects/coreai_comparch_lights-out-inf/users/simonec`.
+Live Slurm showed six idle B300 nodes with eight GPUs each, four idle CPU
+nodes, and no user jobs. Account `coreai_comparch_lights-out-inf` has the
+`cpu-datamover` and `normal` QOS values. No image or model directories were
+found under that personal storage within three directory levels.
+
+The next action is an exact amd64 image import on a CPU data-mover allocation,
+then the package/module checks above. The resolved allocation command is:
+
+```sh
+srun -N1 -A coreai_comparch_lights-out-inf -p cpu_datamover \
+  --qos=cpu-datamover --cpus-per-task=8 --time=01:00:00 --pty bash
+```
+
+Inside that allocation, create the personal image/cache directories according
+to the cluster runbook, and import
+`docker://lmsysorg/sglang@sha256:9d278f74612e692c90a7ebbb6eb820eed95e2ffd321e62c75fd94a6141ceef74`
+to `images/qwen38-4ccff141-cu13-amd64.sqsh` under the personal storage root.
+No image import or allocation was performed during this audit.
+
+Teleport lists `dynamo-gcp-dev-02` and `dynamo-aws-gb300`; their contexts are
+not configured locally. Hardware, namespace, model storage and quota still need
+live verification before ARM deployment. The read-only listing emitted an
+automatic browser-auth notice; no explicit login command or browser flow was
+initiated. B300 access requires no additional human input for the next step.
