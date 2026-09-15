@@ -1025,6 +1025,7 @@ struct EngineBuildRequest {
     comm_quant_mode: Option<String>,
     attention_backend: Option<String>,
     qwen_ple_placement: Option<String>,
+    mamba_ssm_dtype: Option<String>,
     nextn: u32,
     kv_block_size: Option<u32>,
     systems_path: Option<String>,
@@ -1070,6 +1071,7 @@ impl AicEngineBuilder {
                 comm_quant_mode: None,
                 attention_backend: None,
                 qwen_ple_placement: None,
+                mamba_ssm_dtype: None,
                 nextn: 0,
                 kv_block_size: None,
                 systems_path: None,
@@ -1092,6 +1094,12 @@ impl AicEngineBuilder {
     /// Set Qwen PLE placement (`resident`, `pinned`, or `file`).
     pub fn qwen_ple_placement(mut self, value: impl Into<String>) -> Self {
         self.request.qwen_ple_placement = Some(value.into());
+        self
+    }
+
+    /// Override the checkpoint SSM state precision.
+    pub fn mamba_ssm_dtype(mut self, value: impl Into<String>) -> Self {
+        self.request.mamba_ssm_dtype = Some(value.into());
         self
     }
 
@@ -1298,7 +1306,7 @@ mod builder_tests {
             "enable_shared_layer": true,
             "transfer_policy": ["xshape", "xquant"],
             "strict_provenance": true,
-            "extra": {"qwen_ple_placement": "file"}
+            "extra": {"qwen_ple_placement": "file", "mamba_ssm_dtype": "bfloat16"}
         }))
         .expect("deserialize engine config");
 
@@ -1312,6 +1320,7 @@ mod builder_tests {
         );
         assert_eq!(request.strict_provenance, Some(true));
         assert_eq!(request.qwen_ple_placement.as_deref(), Some("file"));
+        assert_eq!(request.mamba_ssm_dtype.as_deref(), Some("bfloat16"));
     }
 
     #[test]
@@ -1371,6 +1380,7 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         kwargs.set_item("comm_quant_mode", request.comm_quant_mode.as_deref())?;
         kwargs.set_item("attention_backend", request.attention_backend.as_deref())?;
         kwargs.set_item("qwen_ple_placement", request.qwen_ple_placement.as_deref())?;
+        kwargs.set_item("mamba_ssm_dtype", request.mamba_ssm_dtype.as_deref())?;
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("database_mode", request.database_mode.as_deref())?;
         kwargs.set_item("shared_layer", request.shared_layer)?;
@@ -1447,6 +1457,7 @@ fn engine_build_request(config: &EngineConfig, systems_path: Option<&str>) -> En
         // Attention backend is not carried on EngineConfig; let Python resolve it.
         attention_backend: None,
         qwen_ple_placement: config.extra.get("qwen_ple_placement").cloned(),
+        mamba_ssm_dtype: config.extra.get("mamba_ssm_dtype").cloned(),
         nextn,
         kv_block_size: config.kv_block_size,
         systems_path: systems_path.map(str::to_owned),

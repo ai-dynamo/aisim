@@ -3,14 +3,13 @@
 
 """GDN dtype routing and SOL contracts.
 
-Packaged GDN rows have no state-dtype key and were collected with FP32 state
-for state-sensitive kernels. Repository collection therefore rejects
-non-FP32 cases. The compiled consumer may reuse causal-convolution rows for
-any dtype, but uses state-sensitive empirical rows only for FP32. Its sole
-exception mirrors SGLang serving's exact predicate: on compute-capability
-major 10 with BF16 state, a logical generation recurrence may use an exact
-FlashInfer physical alias. If that alias is absent, the query falls to
-dtype-aware SOL instead of using the untyped FLA row.
+Legacy packaged GDN rows without a state-dtype column retain FP32 identity.
+Repository collection still rejects non-FP32 cases pending producer work.
+The compiled consumer now separates explicitly typed recurrence rows by
+mamba_ssm_dtype; causal convolution is independent of recurrence dtype.
+On compute-capability major 10 with BF16 state, SGLang logical generation
+recurrence requires an explicitly BF16 FlashInfer physical alias. If absent,
+the query falls to dtype-aware SOL instead of using a legacy FP32 FLA row.
 
 Rebase note (post pyo3 op-unification, #1552/#1555/#1566): lane selection and
 the SOL byte-count formula now live solely in the Rust engine
@@ -18,7 +17,7 @@ the SOL byte-count formula now live solely in the Rust engine
 ``perf_database/state_space.rs::StateSpaceTable::query_gdn``). This module
 exercises real on-disk table absence/default routing and pure-SOL formulas
 through the sanctioned ``Operation._engine_query`` shim. Hypothetical BF16
-FlashInfer presence uses explicit Rust in-memory fixtures; no packaged table
+FlashInfer presence uses authored Rust fixtures, including persisted typed rows; no packaged table
 is claimed to contain such a row.
 
 The Rust unit tests in ``operators/mamba.rs`` and

@@ -158,7 +158,8 @@ class Qwen35Model(BaseModel):
         if self.config.cp_size > 1:
             raise ValueError("Qwen3.5 does not model context parallelism; cp_size must be 1")
 
-        # SSM state dtype, resolved the way sglang's mamba2_state_dtype does
+        # An explicit serving override wins; otherwise resolve SSM state dtype
+        # the way sglang's mamba2_state_dtype does
         # (configs/mamba_utils.py @ pinned v0.5.14:
         # config.text_config.mamba_ssm_dtype takes precedence over
         # config.mamba_ssm_dtype; unsupported declared values fall back to
@@ -167,7 +168,7 @@ class Qwen35Model(BaseModel):
         # lets SM-major-10 sglang serving auto-select the FlashInfer GDN
         # decode backend (server_args.py:4884-4915), which the Rust GDN query
         # gate mirrors.
-        self._mamba_ssm_dtype = self._resolve_mamba_ssm_dtype(raw_config or {})
+        self._mamba_ssm_dtype = self.config.mamba_ssm_dtype or self._resolve_mamba_ssm_dtype(raw_config or {})
 
         if self.config.moe_backend == "megamoe":
             raise ValueError("Qwen3.5 does not model moe_backend='megamoe'; sglang MegaMoE serves DeepSeek-V4 only")

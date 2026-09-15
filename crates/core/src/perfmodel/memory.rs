@@ -329,6 +329,7 @@ fn estimate_kwargs<'py>(
     // comm quant mode, so it does not affect the non-KV breakdown.
     kwargs.set_item("nextn", nextn)?;
     kwargs.set_item("qwen_ple_placement", engine.extra.get("qwen_ple_placement"))?;
+    kwargs.set_item("mamba_ssm_dtype", engine.extra.get("mamba_ssm_dtype"))?;
     for field in [
         "qwen_qsa_request_slots",
         "qwen_qsa_page_size",
@@ -572,6 +573,9 @@ mod tests {
         let mut req = python_forwarding_request();
         req.engine
             .extra
+            .insert("mamba_ssm_dtype".into(), "bfloat16".into());
+        req.engine
+            .extra
             .insert("qwen_ple_placement".to_owned(), "pinned".to_owned());
         req.engine
             .extra
@@ -584,6 +588,13 @@ mod tests {
             .insert("qwen_mamba_state_slots".into(), "1025".into());
         Python::with_gil(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
+            assert_eq!(
+                kwargs
+                    .get_item("mamba_ssm_dtype")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "bfloat16"
+            );
             assert_eq!(
                 kwargs
                     .get_item("qwen_mamba_state_slots")?

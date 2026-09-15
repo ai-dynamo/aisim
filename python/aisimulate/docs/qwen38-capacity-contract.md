@@ -3,6 +3,35 @@
 Supply physical allocation counts when comparing AISimulate with the pinned
 SGLang runtime. Counts are per rank and include reserved slots.
 
+Set optional `mamba_ssm_dtype` (`float32`, `bfloat16`, or `float16`) to the
+effective serving state precision. An explicit value overrides checkpoint
+metadata; omission preserves checkpoint/default resolution. It flows through
+ModelConfig, compile, native EngineConfig.extra, memory and replay, and changes
+engine cache identity. No ambient environment variable is consulted. Explicit
+precision disables naive memory fallback. Runtime kernel/data coverage must
+match the selected precision; this option alone does not establish accuracy.
+
+## Persisted GDN state precision
+
+The GDN consumer accepts optional Parquet column `mamba_ssm_dtype`, with exact
+values `float32`, `bfloat16`, or `float16`. Missing columns retain historical
+FP32 identity; present null or invalid values fail closed. Recurrence/scan
+lookup and donor precedence are independent for each dtype. Causal convolution
+does not consume recurrence state, so those rows share a dtype-independent key.
+The existing untyped raw GDN view exposes FP32 recurrence and shared convolution
+only; it does not merge typed BF16/FP16 recurrence into legacy keys.
+
+SGLang SM-major-10 BF16 decode still requires its physical FlashInfer alias,
+now explicitly labelled BF16. A kernel name alone never establishes precision.
+Missing typed data follows the existing mode-specific miss/fallback behavior;
+it cannot borrow FP32 recurrence measurements.
+
+This is consumer readiness, not producer completion: the collector still
+rejects non-FP32 GDN cases until its runtime invocation, persisted column and
+provenance are implemented and verified. No measured BF16 rows were added.
+
+## Physical capacity
+
 | Input | Meaning | If omitted |
 |---|---|---|
 | `qwen_mamba_state_slots` | Allocated GDN and PLE state slots: effective `max_mamba_cache_size + 1` | One GDN/PLE slot |

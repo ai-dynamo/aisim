@@ -118,6 +118,8 @@ class ModelConfig:
     # Qwen3.8-Flash-Next PLE is too large for placement to be inferred from
     # checkpoint precision. Callers must choose the serving mode explicitly.
     qwen_ple_placement: str | None = None
+    # Explicit serving state precision; omission preserves checkpoint resolution.
+    mamba_ssm_dtype: str | None = None
     # internal — per-phase comm backend {"context": ..., "generation": ...}; set by the enumerator, never a user flag
     moe_comm_backend: dict | None = None
     # internal — set alongside moe_comm_backend by the enumerator (system topology).
@@ -129,6 +131,8 @@ class ModelConfig:
     system: str | None = None
 
     def __post_init__(self) -> None:
+        if self.mamba_ssm_dtype is not None and self.mamba_ssm_dtype not in ("float32", "bfloat16", "float16"):
+            raise ValueError("mamba_ssm_dtype must be float32, bfloat16, or float16")
         self.moe_backend = normalize_kernel_backend(self.moe_backend, common.MoEBackend, "moe_backend")
         self.attention_backend = normalize_kernel_backend(
             self.attention_backend,

@@ -1,8 +1,9 @@
 # Qwen3.8 runtime contract audit
 
-Status: exact-source amd64 image imported and CPU metadata verified; GPU qualification pending.
-Audit date: 2026-09-14. CPU preparation and metadata checks were executed;
-no GPU workload was launched.
+Status: exact-source amd64 image verified; 12 B300 native primitive tests passed.
+Full-module invocation and model qualification remain pending.
+Audit date: 2026-09-14. CPU metadata and a checkpoint-free GPU functional smoke
+were executed; no performance campaign or full server was run.
 
 ## Fixed inputs and candidate images
 
@@ -178,8 +179,10 @@ Installed source root: `/sgl-workspace/sglang/python/sglang`.
 Confirmed boundaries are `Qwen4ExpAttentionDecoderLayer.self_attention`,
 `GatedResidual.mix`/`combine`, and `Qwen4ExpPLELayer.forward` with a native
 `_prepare_ple_batch` result. AST signatures establish interface shape, not GPU
-execution or actual MoE/GDN dispatcher selection. BF16 GDN measurement needs
-a state-dtype-aware persisted contract; existing FP32-state data cannot qualify it.
+execution or actual MoE/GDN dispatcher selection. The consumer now supports
+explicitly typed GDN rows, but the collector remains FP32-only pending producer
+work; existing FP32-state data cannot qualify BF16 serving. See the
+[persisted dtype contract](qwen38-capacity-contract.md#persisted-gdn-state-precision).
 
 Logs under personal storage `results/qwen38-runtime-20260914/`:
 `import-3266.log`, `import-3266-retry.log`, and `preflight-3271.log`.
@@ -196,3 +199,70 @@ not configured locally. Hardware, namespace, model storage and quota still need
 live verification before ARM deployment. The read-only listing emitted an
 automatic browser-auth notice; no explicit login command or browser flow was
 initiated. B300 access requires no additional human input for the next step.
+
+## Full-server smoke proposal for review
+
+### Completed checkpoint-free primitive smoke
+
+Slurm job `3295` ran on `pool0-0004`, with one NVIDIA B300 SXM6 AC,
+275040 MiB memory, driver `580.126.09`, compute capability `(10, 3)`, and
+the verified image. It ran these existing pinned native tests without weights:
+
+```sh
+python -m pytest -q -p no:cacheprovider \
+  test/registered/kernels/ops/embeddings/test_qwen4_ple_offload.py::test_qwen4_ple_pinned_gather_tp1 \
+  test/registered/kernels/ops/attention/test_qsa_indexer.py::test_decode_selection_equivalent \
+  test/registered/kernels/test_qwen4_ple_fusion.py
+```
+
+Result: **12 passed**, 16 warnings, 64.96 seconds of pytest execution.
+Slurm reports `COMPLETED`, exit `0:0`, elapsed 1 minute 41 seconds. The GPU
+allocation ended and the user's queue was empty after reconciliation.
+Warnings concerned pytest's absent asyncio option/plugin and upstream deprecated
+APIs. Save them as environment evidence; no test was skipped or failed.
+This verifies selected native primitives, not full self-attention, HC composition,
+PLE prefetch critical-path timing, or latency accuracy. Logs and JUnit results
+are `native-smoke-3295.log` and `native-smoke-3295.xml` in the result directory.
+
+### Proposed full server
+
+The exact Hugging Face revision is public and ungated: 419 files totaling
+135,253,622,894 bytes (about 126 GiB), including 206 safetensors files totaling
+135,195,303,851 bytes. PLE shards account for 51,200,267,901 bytes. These are
+manifest sizes, not an estimate from parameter count. No weights were downloaded.
+The shared filesystem reports ample free space; personal quota remains unknown.
+
+The plan's `docs/src/snippets/configs/Qwen/qwen3.8-flash-next.jsx` URL returns
+404 at the pinned revision. Use the verified
+[native model source](https://github.com/sgl-project/sglang/blob/4ccff141dbe992794f9da6c3aa23535b4f72000d/python/sglang/srt/models/qwen4_exp.py)
+and [server argument definitions](https://github.com/sgl-project/sglang/blob/4ccff141dbe992794f9da6c3aa23535b4f72000d/python/sglang/srt/server_args.py)
+for this custom functional smoke. Neither link is a measured deployment recipe.
+
+After quota/storage review, download the exact snapshot on a CPU data mover to
+personal `models/Qwen3.8-Flash-Next-NVFP4-7b719225`, preserving all model and
+tokenizer files. Proposed server allocation: one B300, 30 minutes, the verified
+image, and personal storage mounted at `/workspace`. First check image CLI help.
+
+```sh
+python -m sglang.launch_server \
+  --model-path /workspace/models/Qwen3.8-Flash-Next-NVFP4-7b719225 \
+  --tp-size 1 --ep-size 1 \
+  --quantization modelopt_fp4 \
+  --mamba-ssm-dtype bfloat16 \
+  --no-ple-offload-embedding \
+  --cuda-graph-backend-prefill disabled \
+  --cuda-graph-backend-decode disabled \
+  --context-length 2048 --max-total-tokens 4096 \
+  --max-running-requests 4 --max-mamba-cache-size 16 \
+  --mem-fraction-static 0.8 --enable-forward-pass-metrics \
+  --host 127.0.0.1 --port 30000
+```
+
+This proposes resident PLE and eager execution. No speculation flags are passed;
+require effective `speculative_algorithm=None` in the log before sending work.
+Capture effective arguments, selected kernels and state/KV dtypes, allocated
+memory/capacity, and one 128-token prompt with eight requested output tokens.
+Require successful generation and complete step observations; this functional
+smoke has no latency acceptance threshold. Offload, graph capture, overlap and
+TP2/4/8 remain separate follow-up cells. Do not launch this full-server proposal
+until its weights/storage and runtime review are complete.

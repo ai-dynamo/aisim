@@ -1069,6 +1069,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
                         "moe_backend": getattr(model_config, "moe_backend", None),
                         "attention_backend": getattr(model_config, "attention_backend", None),
                         "qwen_ple_placement": getattr(model_config, "qwen_ple_placement", None),
+                        "mamba_ssm_dtype": getattr(model_config, "mamba_ssm_dtype", None),
                         # enable_wideep is gone from the identity: the deprecated
                         # flag is constant False on every Task-built ModelConfig;
                         # moe_comm_backend + num_gpus_per_node below carry the

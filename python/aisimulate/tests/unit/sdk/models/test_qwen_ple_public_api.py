@@ -152,6 +152,7 @@ def test_replay_constructor_receives_placement(model_path, monkeypatch):
         assert kwargs["qwen_qsa_request_slots"] == 257
         assert kwargs["qwen_qsa_page_size"] == 64
         assert kwargs["qwen_mamba_state_slots"] == 257
+        assert kwargs["mamba_ssm_dtype"] == "bfloat16"
         capacity["explicit"] = real_estimate(*args, **kwargs)
         kwargs.pop("qwen_qsa_request_slots")
         kwargs.pop("qwen_qsa_page_size")
@@ -194,6 +195,7 @@ def test_replay_constructor_receives_placement(model_path, monkeypatch):
                         "qwen_qsa_request_slots": 257,
                         "qwen_qsa_page_size": 64,
                         "qwen_mamba_state_slots": 257,
+                        "mamba_ssm_dtype": "bfloat16",
                     },
                 },
             },

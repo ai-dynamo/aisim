@@ -850,6 +850,19 @@ fn view_gdn_like(
         } else {
             raw_ks
         };
+        if alias {
+            // Preserve the legacy FP32 GDN view; typed recurrence rows must not
+            // collapse onto an old shape key. KDA does not enter this branch.
+            let dtype = match r.col_optional("mamba_ssm_dtype") {
+                Some(col) => ctx.row.str_owned(col)?,
+                None => "float32".to_string(),
+            };
+            let dtype_key =
+                crate::perf_database::state_space::gdn_state_dtype_key(&kernel_source, &dtype)?;
+            if !matches!(dtype_key.as_str(), "float32" | "not_applicable") {
+                return Ok(());
+            }
+        }
         let phase = str_cell_or_empty(ctx, "phase")?;
         let b = ctx.row.u32(r.col("batch_size")?)?;
         let s = ctx.row.u32(r.col("seq_len")?)?;

@@ -90,6 +90,7 @@ struct Mamba2Key {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct GdnKey {
     kernel_source: String,
+    mamba_ssm_dtype: String,
     phase: String,
     d_model: u32,
     d_conv: u32,
@@ -266,7 +267,6 @@ impl StateSpaceTable {
         mamba_ssm_dtype: &str,
         sol: &dyn Fn(f64, f64) -> f64,
     ) -> Result<LeafValue, AicError> {
-        let causal_conv = matches!(kernel_source, "causal_conv1d_fn" | "causal_conv1d_update");
         let flashinfer_physical = kernel_source == "flashinfer_gated_delta_rule_decode";
         let flashinfer_bf16_query = self.sglang_sm100_gdn_flashinfer_lane
             && mamba_ssm_dtype == "bfloat16"
@@ -275,20 +275,12 @@ impl StateSpaceTable {
             flashinfer_bf16_query && kernel_source == "fused_sigmoid_gating_delta_rule_update";
         let exact_flashinfer_query = flashinfer_bf16_query && flashinfer_physical;
 
-        // Packaged GDN rows do not carry state dtype in their persisted key.
-        // Causal convolution does not consume recurrent state, but every
-        // other empirical kernel is safe only for the FP32 state used during
-        // collection. The sole exception is sglang's exact SM-major-10 BF16
-        // FlashInfer decode lane.
-        if (flashinfer_physical && !exact_flashinfer_query)
-            || (mamba_ssm_dtype != "float32"
-                && !causal_conv
-                && !requires_flashinfer_alias
-                && !exact_flashinfer_query)
-        {
+        // Physical FlashInfer selection retains its serving-platform guard;
+        // the table key independently requires explicitly typed BF16 data.
+        if flashinfer_physical && !exact_flashinfer_query {
             return Err(AicError::PerfDatabase(format!(
-                "GDN state-sensitive silicon row is not keyed by mamba_ssm_dtype; \
-                 refusing kernel_source={kernel_source}, phase={phase}, \
+                "GDN FlashInfer kernel is not selected for this platform/dtype; \
+                 kernel_source={kernel_source}, phase={phase}, \
                  mamba_ssm_dtype={mamba_ssm_dtype}"
             )));
         }
@@ -296,6 +288,7 @@ impl StateSpaceTable {
         let grids = self.load_gdn()?;
         let key = GdnKey {
             kernel_source: kernel_source.to_string(),
+            mamba_ssm_dtype: gdn_state_dtype_key(kernel_source, mamba_ssm_dtype)?,
             phase: phase.to_string(),
             d_model,
             d_conv,
@@ -364,8 +357,7 @@ impl StateSpaceTable {
         }
         if let Some((_, node)) = alias_matches.first() {
             // `sol` closes over the caller's logical kernel source, not the
-            // winning physical alias. For the only cross-dtype alias allowed
-            // here, both the BF16 logical recurrence and explicit FlashInfer
+            // winning physical alias. Both the BF16 logical recurrence and explicit FlashInfer
             // formula use two-byte state, so beyond-range util-hold stays on
             // the correct byte model.
             return engine_query(node, phase, batch_size, seq_len, sol);
@@ -662,6 +654,24 @@ pub(crate) fn normalize_gdn_kernel_source(kernel_source: String) -> String {
     }
 }
 
+/// Recurrent state is a physical lookup dimension; causal convolution does
+/// not consume it. Keep the same canonicalization in the loader and raw view.
+pub(crate) fn gdn_state_dtype_key(kernel_source: &str, dtype: &str) -> Result<String, AicError> {
+    if !matches!(dtype, "float32" | "bfloat16" | "float16") {
+        return Err(AicError::PerfDatabase(format!(
+            "invalid GDN mamba_ssm_dtype {dtype:?}"
+        )));
+    }
+    Ok(
+        if matches!(kernel_source, "causal_conv1d_fn" | "causal_conv1d_update") {
+            "not_applicable"
+        } else {
+            dtype
+        }
+        .to_string(),
+    )
+}
+
 fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
     let mut by_keys: BTreeMap<GdnKey, Node> = BTreeMap::new();
     let mut any_source = false;
@@ -673,6 +683,7 @@ fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
         any_source = true;
         let reader = PerfReader::open(path)?;
         let kernel_source_col = reader.col("kernel_source")?;
+        let state_dtype_col = reader.col_optional("mamba_ssm_dtype");
         let phase_col = reader.col("phase")?;
         let batch_size_col = reader.col("batch_size")?;
         let seq_len_col = reader.col("seq_len")?;
@@ -691,8 +702,16 @@ fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
                 continue;
             }
             let phase = row.str_owned(phase_col)?;
+            let kernel_source = normalize_gdn_kernel_source(row.str_owned(kernel_source_col)?);
+            // Absence is the historical FP32 contract, not permission to infer
+            // BF16 from a kernel label. Present null/invalid cells fail closed.
+            let state_dtype = match state_dtype_col {
+                Some(col) => row.str_owned(col)?,
+                None => "float32".to_string(),
+            };
             let key = GdnKey {
-                kernel_source: normalize_gdn_kernel_source(row.str_owned(kernel_source_col)?),
+                mamba_ssm_dtype: gdn_state_dtype_key(&kernel_source, &state_dtype)?,
+                kernel_source,
                 phase: phase.clone(),
                 d_model: row.u32(d_model_col)?,
                 d_conv: row.u32(d_conv_col)?,
@@ -873,6 +892,7 @@ mod tests {
         for &(kernel_source, phase, num_v_heads, latency) in rows {
             let key = GdnKey {
                 kernel_source: kernel_source.to_string(),
+                mamba_ssm_dtype: gdn_state_dtype_key(kernel_source, "float32").unwrap(),
                 phase: phase.to_string(),
                 d_model: 5120,
                 d_conv: 4,
@@ -1145,6 +1165,17 @@ mod tests {
         for &(kernel_source, phase, num_v_heads, latency) in rows {
             let key = GdnKey {
                 kernel_source: kernel_source.to_string(),
+                // These explicit fixtures represent typed FlashInfer BF16 rows.
+                // Legacy parquet admission is tested through the real loader.
+                mamba_ssm_dtype: gdn_state_dtype_key(
+                    kernel_source,
+                    if kernel_source == "flashinfer_gated_delta_rule_decode" {
+                        "bfloat16"
+                    } else {
+                        "float32"
+                    },
+                )
+                .unwrap(),
                 phase: phase.to_string(),
                 d_model: 5120,
                 d_conv: 4,
@@ -1529,6 +1560,171 @@ mod tests {
     // NOTE(shared-layer merge): oracle generated pre-shared-layer; regenerate
     // if this fails (the multi-source loaders may now merge sibling/shared
     // rows into these curves).
+    fn write_typed_gdn_fixture(
+        path: &Path,
+        kernel: &'static str,
+        dtypes: Option<Vec<&'static str>>,
+    ) {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        let n = dtypes.as_ref().map_or(1, Vec::len);
+        let mut columns = vec![
+            Col::Str("kernel_source", vec![kernel; n]),
+            Col::Str("phase", vec!["generation"; n]),
+            Col::I64("batch_size", vec![1; n]),
+            Col::I64("seq_len", vec![1; n]),
+            Col::I64("d_model", vec![2048; n]),
+            Col::I64("d_conv", vec![4; n]),
+            Col::I64("num_k_heads", vec![16; n]),
+            Col::I64("head_k_dim", vec![128; n]),
+            Col::I64("num_v_heads", vec![32; n]),
+            Col::I64("head_v_dim", vec![128; n]),
+            Col::F64("latency", (1..=n).map(|v| v as f64).collect()),
+            Col::F64("power", vec![100.0; n]),
+        ];
+        if let Some(dtypes) = dtypes {
+            columns.push(Col::Str("mamba_ssm_dtype", dtypes));
+        }
+        write_parquet(path, &columns);
+    }
+
+    fn query_persisted_gdn(
+        table: &StateSpaceTable,
+        kernel: &str,
+        dtype: &str,
+    ) -> Result<LeafValue, AicError> {
+        table.query_gdn(
+            kernel,
+            "generation",
+            1,
+            1,
+            2048,
+            4,
+            16,
+            128,
+            32,
+            128,
+            dtype,
+            &dummy_sol,
+        )
+    }
+
+    #[test]
+    fn gdn_persisted_state_dtype_separates_recurrence_and_preserves_legacy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gdn_perf.parquet");
+        let kernel = "fused_sigmoid_gating_delta_rule_update";
+        write_typed_gdn_fixture(&path, kernel, Some(vec!["bfloat16", "float32", "float16"]));
+        let table = StateSpaceTable::new(tmp.path().to_path_buf(), "sglang", "test");
+        for (dtype, latency) in [("bfloat16", 1.0), ("float32", 2.0), ("float16", 3.0)] {
+            let value = query_persisted_gdn(&table, kernel, dtype).unwrap();
+            assert_eq!(value.latency, latency);
+            assert_eq!(value.energy, latency * 100.0);
+        }
+        // The old public raw view remains FP32: BF16 cannot win its untyped key.
+        let view = super::super::table_view::view_gdn(&[PerfSource(path.clone(), None)])
+            .unwrap()
+            .unwrap();
+        use super::super::table_view::{ViewNode, ViewValue};
+        fn latencies(node: &ViewNode) -> Vec<f64> {
+            match node {
+                ViewNode::Branch(entries) => entries
+                    .iter()
+                    .flat_map(|(_, node)| latencies(node))
+                    .collect(),
+                ViewNode::Leaf(fields) => fields
+                    .iter()
+                    .filter_map(|(key, value)| match (key, value) {
+                        (&"latency", ViewValue::F64(value)) => Some(*value),
+                        _ => None,
+                    })
+                    .collect(),
+            }
+        }
+        assert_eq!(latencies(&view), vec![2.0]);
+        write_typed_gdn_fixture(&path, kernel, None);
+        let legacy = StateSpaceTable::new(tmp.path().to_path_buf(), "sglang", "test");
+        assert_eq!(
+            query_persisted_gdn(&legacy, kernel, "float32")
+                .unwrap()
+                .latency,
+            1.0
+        );
+        assert!(query_persisted_gdn(&legacy, kernel, "bfloat16").is_err());
+        assert!(query_persisted_gdn(&legacy, kernel, "float16").is_err());
+    }
+
+    #[test]
+    fn gdn_persisted_source_priority_is_per_state_dtype() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("primary.parquet");
+        let donor = tmp.path().join("donor.parquet");
+        let kernel = "fused_sigmoid_gating_delta_rule_update";
+        write_typed_gdn_fixture(&primary, kernel, None);
+        write_typed_gdn_fixture(&donor, kernel, Some(vec!["float32", "bfloat16"]));
+        let sources = PerfDbSources::from([(
+            "gdn_perf.parquet".to_string(),
+            vec![PerfSource(primary, None), PerfSource(donor, None)],
+        )]);
+        let table = StateSpaceTable::with_sources(
+            tmp.path().to_path_buf(),
+            "sglang",
+            "test",
+            None,
+            &SourceResolver::fixed(sources),
+        )
+        .unwrap();
+        assert_eq!(
+            query_persisted_gdn(&table, kernel, "float32")
+                .unwrap()
+                .latency,
+            1.0
+        );
+        assert_eq!(
+            query_persisted_gdn(&table, kernel, "bfloat16")
+                .unwrap()
+                .latency,
+            2.0
+        );
+    }
+
+    #[test]
+    fn gdn_persisted_flashinfer_requires_typed_bf16_and_conv_is_independent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gdn_perf.parquet");
+        let physical = "flashinfer_gated_delta_rule_decode";
+        for dtypes in [None, Some(vec!["bfloat16"])] {
+            let typed = dtypes.is_some();
+            write_typed_gdn_fixture(&path, physical, dtypes);
+            let table = StateSpaceTable::with_sources(
+                tmp.path().to_path_buf(),
+                "sglang",
+                "test",
+                Some(100),
+                &SourceResolver::fixed(PerfDbSources::default()),
+            )
+            .unwrap();
+            for kernel in [physical, "fused_sigmoid_gating_delta_rule_update"] {
+                assert_eq!(
+                    query_persisted_gdn(&table, kernel, "bfloat16").is_ok(),
+                    typed
+                );
+            }
+        }
+        write_typed_gdn_fixture(&path, "causal_conv1d_update", None);
+        let table = StateSpaceTable::new(tmp.path().to_path_buf(), "sglang", "test");
+        for dtype in ["float32", "bfloat16", "float16"] {
+            assert_eq!(
+                query_persisted_gdn(&table, "causal_conv1d_update", dtype)
+                    .unwrap()
+                    .latency,
+                1.0
+            );
+        }
+        write_typed_gdn_fixture(&path, physical, Some(vec!["bf16"]));
+        let invalid = StateSpaceTable::new(tmp.path().to_path_buf(), "sglang", "test");
+        assert!(invalid.load_gdn().is_err());
+    }
+
     #[test]
     fn gdn_energy_matches_python_oracle() {
         use crate::perf_database::energy_test_fixtures::{Col, write_parquet};

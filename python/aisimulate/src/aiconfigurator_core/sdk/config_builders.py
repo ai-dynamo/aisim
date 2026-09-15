@@ -38,6 +38,7 @@ def build_model_config(
     enable_encoder_dp: bool = True,
     attention_backend: str | None = None,
     qwen_ple_placement: str | None = None,
+    mamba_ssm_dtype: str | None = None,
 ) -> ModelConfig:
     """Build a ModelConfig with optional quant mode overrides."""
     return ModelConfig(
@@ -55,6 +56,7 @@ def build_model_config(
         enable_encoder_dp=enable_encoder_dp,
         attention_backend=attention_backend,
         qwen_ple_placement=qwen_ple_placement,
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
 
 

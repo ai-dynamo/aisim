@@ -293,6 +293,7 @@ class KVCacheEstimator:
         fmha_quant_mode: str | None = None,
         comm_quant_mode: str | None = None,
         qwen_ple_placement: str | None = None,
+        mamba_ssm_dtype: str | None = None,
         qwen_qsa_request_slots: int | None = None,
         qwen_qsa_page_size: int | None = None,
         qwen_mamba_state_slots: int | None = None,
@@ -334,6 +335,7 @@ class KVCacheEstimator:
             moe_quant_mode=moe_quant_mode,
             comm_quant_mode=comm_quant_mode,
             qwen_ple_placement=qwen_ple_placement,
+            mamba_ssm_dtype=mamba_ssm_dtype,
         )
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
         # spec-decode aware (e.g. for any draft-module weights). This does NOT scale
@@ -1012,6 +1014,7 @@ def estimate_kv_cache(
     fmha_quant_mode: str | None = None,
     comm_quant_mode: str | None = None,
     qwen_ple_placement: str | None = None,
+    mamba_ssm_dtype: str | None = None,
     qwen_qsa_request_slots: int | None = None,
     qwen_qsa_page_size: int | None = None,
     qwen_mamba_state_slots: int | None = None,
@@ -1115,6 +1118,7 @@ def estimate_kv_cache(
             fmha_quant_mode=fmha_quant_mode,
             comm_quant_mode=comm_quant_mode,
             qwen_ple_placement=qwen_ple_placement,
+            mamba_ssm_dtype=mamba_ssm_dtype,
             qwen_qsa_request_slots=qwen_qsa_request_slots,
             qwen_qsa_page_size=qwen_qsa_page_size,
             qwen_mamba_state_slots=qwen_mamba_state_slots,
@@ -1122,7 +1126,12 @@ def estimate_kv_cache(
             systems_path=systems_path,
         )
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
-        if not allow_naive_fallback or qwen_qsa_request_slots is not None or qwen_mamba_state_slots is not None:
+        if (
+            not allow_naive_fallback
+            or qwen_qsa_request_slots is not None
+            or qwen_mamba_state_slots is not None
+            or mamba_ssm_dtype is not None
+        ):
             raise ValueError(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
@@ -1180,6 +1189,7 @@ def estimate_num_gpu_blocks(
     fmha_quant_mode: str | None = None,
     comm_quant_mode: str | None = None,
     qwen_ple_placement: str | None = None,
+    mamba_ssm_dtype: str | None = None,
     qwen_qsa_request_slots: int | None = None,
     qwen_qsa_page_size: int | None = None,
     qwen_mamba_state_slots: int | None = None,
@@ -1239,6 +1249,7 @@ def estimate_num_gpu_blocks(
         fmha_quant_mode=fmha_quant_mode,
         comm_quant_mode=comm_quant_mode,
         qwen_ple_placement=qwen_ple_placement,
+        mamba_ssm_dtype=mamba_ssm_dtype,
         qwen_qsa_request_slots=qwen_qsa_request_slots,
         qwen_qsa_page_size=qwen_qsa_page_size,
         qwen_mamba_state_slots=qwen_mamba_state_slots,

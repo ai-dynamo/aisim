@@ -160,6 +160,7 @@ struct AicTimingConfig {
     forward_model: Option<String>,
     #[serde(default)]
     qwen_ple_placement: Option<String>,
+    mamba_ssm_dtype: Option<String>,
     #[serde(default)]
     qwen_qsa_request_slots: Option<u32>,
     #[serde(default)]
@@ -282,6 +283,7 @@ impl AicTimingModel {
             kwargs.set_item("systems_path", config.systems_path.as_deref())?;
             kwargs.set_item("forward_model", config.forward_model.as_deref())?;
             kwargs.set_item("qwen_ple_placement", config.qwen_ple_placement.as_deref())?;
+            kwargs.set_item("mamba_ssm_dtype", config.mamba_ssm_dtype.as_deref())?;
             let spec = sdk.getattr("compile_engine")?.call(
                 (
                     config.model.as_str(),
@@ -401,6 +403,7 @@ fn estimate_aic_num_gpu_blocks(config: &AicTimingConfig, role: &ReplayRoleConfig
         kwargs.set_item("kvcache_quant_mode", config.kv_cache_dtype.as_deref())?;
         kwargs.set_item("comm_quant_mode", config.comm_dtype.as_deref())?;
         kwargs.set_item("qwen_ple_placement", config.qwen_ple_placement.as_deref())?;
+        kwargs.set_item("mamba_ssm_dtype", config.mamba_ssm_dtype.as_deref())?;
         kwargs.set_item("qwen_qsa_request_slots", config.qwen_qsa_request_slots)?;
         kwargs.set_item("qwen_qsa_page_size", config.qwen_qsa_page_size)?;
         kwargs.set_item("qwen_mamba_state_slots", config.qwen_mamba_state_slots)?;
@@ -1204,6 +1207,7 @@ mod tests {
             systems_path: None,
             forward_model: None,
             qwen_ple_placement: None,
+            mamba_ssm_dtype: None,
             qwen_qsa_request_slots: None,
             qwen_qsa_page_size: None,
             qwen_mamba_state_slots: None,
@@ -1303,11 +1307,13 @@ mod tests {
             "system": "test-system",
             "tp": 1,
             "forward_model": "fpm",
-            "qwen_ple_placement": "resident"
+            "qwen_ple_placement": "resident",
+            "mamba_ssm_dtype": "bfloat16"
         }))
         .unwrap();
         assert_eq!(config.forward_model.as_deref(), Some("fpm"));
         assert_eq!(config.qwen_ple_placement.as_deref(), Some("resident"));
+        assert_eq!(config.mamba_ssm_dtype.as_deref(), Some("bfloat16"));
     }
 
     #[test]
