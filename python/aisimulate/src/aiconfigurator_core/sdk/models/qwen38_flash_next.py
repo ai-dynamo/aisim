@@ -222,17 +222,29 @@ class Qwen38FlashNextModel(Qwen35Model):
         *,
         qwen_qsa_request_slots: int | None = None,
         qwen_qsa_page_size: int | None = None,
+        qwen_mamba_state_slots: int | None = None,
     ) -> int:
         """Optionally budget physical QSA request slots and its padding page.
 
         Slots include reserved slot zero; page size is the runtime full-KV page
-        size. GDN and PLE retain their existing one-request state estimate.
+        size. Mamba state slots size both GDN and PLE pools independently of
+        QSA request slots. Omission retains the one-slot state estimate.
         """
         fixed = (
             self._gdn_state_bytes_per_request()
             + self._ple_state_bytes_per_request()
             + self._qsa_state_bytes_per_request()
         )
+        if qwen_mamba_state_slots is not None:
+            if (
+                isinstance(qwen_mamba_state_slots, bool)
+                or not isinstance(qwen_mamba_state_slots, int)
+                or not 1 <= qwen_mamba_state_slots <= 2**32 - 1
+            ):
+                raise ValueError("qwen_mamba_state_slots must be a positive u32 integer including the padding slot")
+            fixed += (qwen_mamba_state_slots - 1) * (
+                self._gdn_state_bytes_per_request() + self._ple_state_bytes_per_request()
+            )
         per_token = self._qsa_kv_bytes_per_token()
         page = 1
         if qwen_qsa_request_slots is not None or qwen_qsa_page_size is not None:

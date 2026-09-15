@@ -1,8 +1,8 @@
 # Qwen3.8 runtime contract audit
 
-Status: exact-source images resolved; installed-package and GPU qualification pending.
-Audit date: 2026-09-14. This records source inspection and existing evidence;
-no container or GPU workload was launched.
+Status: exact-source amd64 image imported and CPU metadata verified; GPU qualification pending.
+Audit date: 2026-09-14. CPU preparation and metadata checks were executed;
+no GPU workload was launched.
 
 ## Fixed inputs and candidate images
 
@@ -10,7 +10,7 @@ no container or GPU workload was launched.
   `7b719225242aacd3dbd3f9407468c2ee9a9d2594`.
 - Required SGLang source: `4ccff141dbe992794f9da6c3aa23535b4f72000d`.
 - Initial scope: text, no MTP, within-node TP; B300, GB200, GB300.
-- Actual installed SGLang version: unknown. The pinned source's
+- Actual installed amd64 SGLang version: `0.0.0.dev1+g4ccff141d`. The pinned source's
   [version loader](https://github.com/sgl-project/sglang/blob/4ccff141dbe992794f9da6c3aa23535b4f72000d/python/sglang/version.py)
   obtains build/package metadata; a nearby release number is not evidence.
 
@@ -31,8 +31,8 @@ whose GitHub Actions head SHA independently matches the requested commit.
 Selected manifest-list digest:
 `sha256:9d2a843c706c74bc259c0d9abf360551eb2734e1e7d255ab012a6965f10480b6`.
 Image configurations were created September 7, 2026. Use digest references for
-execution. No source repin is needed. Installed package metadata and native
-module execution still need verification after import.
+execution. No source repin is needed. ARM installed metadata and native GPU
+module execution remain pending.
 
 ### Rejected earlier candidate
 
@@ -137,19 +137,59 @@ nodes, and no user jobs. Account `coreai_comparch_lights-out-inf` has the
 `cpu-datamover` and `normal` QOS values. No image or model directories were
 found under that personal storage within three directory levels.
 
-The next action is an exact amd64 image import on a CPU data-mover allocation,
-then the package/module checks above. The resolved allocation command is:
+The exact amd64 image was imported on a CPU data-mover allocation using:
 
 ```sh
 srun -N1 -A coreai_comparch_lights-out-inf -p cpu_datamover \
   --qos=cpu-datamover --cpus-per-task=8 --time=01:00:00 --pty bash
 ```
 
-Inside that allocation, create the personal image/cache directories according
-to the cluster runbook, and import
+The input was
 `docker://lmsysorg/sglang@sha256:9d278f74612e692c90a7ebbb6eb820eed95e2ffd321e62c75fd94a6141ceef74`
-to `images/qwen38-4ccff141-cu13-amd64.sqsh` under the personal storage root.
-No image import or allocation was performed during this audit.
+and the output is `images/qwen38-4ccff141-cu13-amd64.sqsh` under the personal
+storage root, 31,590,383,616 bytes.
+
+Import step `3266.0` failed at overlay mount because its temporary extraction
+directory was on Lustre. Retry `3266.5` reused all cached layers and succeeded
+with exit `0:0` using the cluster-configured `/raid/enroot/tmp` on local ext4.
+Durable image, registry cache and configuration remain in personal Lustre.
+The original command then automatically retried the unsupported extraction.
+After the corrected image and CPU preflight succeeded, task-owned allocation
+`3266` was cancelled to stop that redundant import. Its cancellation is separate
+from successful image step `3266.5`. Logs and cached layers remain available.
+Do not repeat the unsupported Lustre temporary-directory override.
+
+CPU-only Pyxis preflight job `3271` completed with exit `0:0` in 50 seconds.
+It read package metadata and source AST signatures, without importing CUDA
+model modules or constructing GPU state:
+
+| Installed package | Version |
+|---|---|
+| SGLang | `0.0.0.dev1+g4ccff141d` |
+| sglang-kernel | `0.4.6.post1` |
+| PyTorch | `2.13.0+cu130` |
+| FlashInfer | `0.6.17` |
+
+`SGLANG_BUILD_COMMIT` matches the required revision. SHA-256 hashes of the
+installed `qwen4_exp.py`, `hyperconnection.py`, `qsa_indexer.py` and
+`linear/gdn_backend.py` match the pinned upstream source byte-for-byte.
+Installed source root: `/sgl-workspace/sglang/python/sglang`.
+
+Confirmed boundaries are `Qwen4ExpAttentionDecoderLayer.self_attention`,
+`GatedResidual.mix`/`combine`, and `Qwen4ExpPLELayer.forward` with a native
+`_prepare_ple_batch` result. AST signatures establish interface shape, not GPU
+execution or actual MoE/GDN dispatcher selection. BF16 GDN measurement needs
+a state-dtype-aware persisted contract; existing FP32-state data cannot qualify it.
+
+Logs under personal storage `results/qwen38-runtime-20260914/`:
+`import-3266.log`, `import-3266-retry.log`, and `preflight-3271.log`.
+The preflight log retains package identities, full signatures and source hashes.
+
+No matching checkpoint was found in the documented shared tree search
+(`shared/`, depth four); existing Qwen3.5 artifacts are a different model.
+No checkpoint download was started. Next: resolve the exact checkpoint snapshot,
+review runtime/collector boundary requirements, then run a bounded GPU functional
+smoke with explicit no-MTP, PLE mode, state precision and graph/overlap settings.
 
 Teleport lists `dynamo-gcp-dev-02` and `dynamo-aws-gb300`; their contexts are
 not configured locally. Hardware, namespace, model storage and quota still need

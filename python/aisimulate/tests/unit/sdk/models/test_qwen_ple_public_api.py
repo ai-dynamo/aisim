@@ -129,12 +129,14 @@ def test_replay_capacity_forwards_placement(monkeypatch):
             "aic_qwen_ple_placement": "pinned",
             "qwen_qsa_request_slots": 257,
             "qwen_qsa_page_size": 64,
+            "qwen_mamba_state_slots": 1025,
         }
     )
     assert result["num_gpu_blocks"] == 123
     assert captured["qwen_ple_placement"] == "pinned"
     assert captured["qwen_qsa_request_slots"] == 257
     assert captured["qwen_qsa_page_size"] == 64
+    assert captured["qwen_mamba_state_slots"] == 1025
 
 
 def test_replay_constructor_receives_placement(model_path, monkeypatch):
@@ -149,9 +151,11 @@ def test_replay_constructor_receives_placement(model_path, monkeypatch):
     def estimate(*args, **kwargs):
         assert kwargs["qwen_qsa_request_slots"] == 257
         assert kwargs["qwen_qsa_page_size"] == 64
+        assert kwargs["qwen_mamba_state_slots"] == 257
         capacity["explicit"] = real_estimate(*args, **kwargs)
         kwargs.pop("qwen_qsa_request_slots")
         kwargs.pop("qwen_qsa_page_size")
+        kwargs.pop("qwen_mamba_state_slots")
         capacity["legacy"] = real_estimate(*args, **kwargs)
         return capacity["explicit"]
 
@@ -189,6 +193,7 @@ def test_replay_constructor_receives_placement(model_path, monkeypatch):
                         "qwen_ple_placement": "resident",
                         "qwen_qsa_request_slots": 257,
                         "qwen_qsa_page_size": 64,
+                        "qwen_mamba_state_slots": 257,
                     },
                 },
             },

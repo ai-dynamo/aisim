@@ -8,7 +8,9 @@ CPU regression tests cover public PLE compilation/native FPM construction,
 memory and replay forwarding, placement-aware handle caching, mixed QSA phase
 routing, replicated Q+K indexer geometry, and compressed-K/pending-state bytes.
 Explicit QSA physical request slots and page size reach memory and replay
-capacity estimation. Full GDN/PLE pool-state sizing remains unqualified.
+capacity estimation. Independent physical GDN/PLE state counts are now supported
+through `qwen_mamba_state_slots`; see the [capacity contract](qwen38-capacity-contract.md)
+for defaults and remaining runtime-qualification limits.
 
 These tests use an authored synthetic architecture fixture, not a vendored
 checkpoint config. Runtime image candidates are documented in the
@@ -212,6 +214,8 @@ Explicit layout cannot silently fall back to the naive estimator.
 The runtime obtains the ring count from `req_to_token_pool.req_to_token.shape[0]`
 ([allocator source](https://github.com/sgl-project/sglang/blob/4ccff141dbe992794f9da6c3aa23535b4f72000d/python/sglang/srt/mem_cache/kv_cache_configurator.py#L1578));
 it must not be inferred from scheduler batch size. This makes the QSA pool
-allocation explicit. GDN checkpoint pools and PLE still use their existing
-one-request state estimate, so total runtime capacity remains unqualified until
-their allocation policy is matched. No GPU accuracy evidence is claimed.
+allocation explicit. A subsequent repair adds independent `qwen_mamba_state_slots`
+for GDN/PLE persistent pools, retaining one slot only when omitted; see the
+[capacity contract](qwen38-capacity-contract.md). Total runtime capacity remains
+unqualified until counts, dtype and other reservations are matched.
+No GPU accuracy evidence is claimed.

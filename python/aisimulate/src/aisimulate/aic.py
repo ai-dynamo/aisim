@@ -87,6 +87,7 @@ def materialize_aic_num_gpu_blocks(raw: dict[str, Any]) -> dict[str, Any]:
         qwen_ple_placement=lowered.get("aic_qwen_ple_placement", lowered.get("qwen_ple_placement")),
         qwen_qsa_request_slots=lowered.get("qwen_qsa_request_slots"),
         qwen_qsa_page_size=lowered.get("qwen_qsa_page_size"),
+        qwen_mamba_state_slots=lowered.get("qwen_mamba_state_slots"),
         systems_path=lowered.get("systems_path"),
         cuda_graph_reserved_bytes=lowered.get("cuda_graph_reserved_bytes", 0),
     )
@@ -118,6 +119,7 @@ def estimate_num_gpu_blocks(
     qwen_ple_placement: str | None = None,
     qwen_qsa_request_slots: int | None = None,
     qwen_qsa_page_size: int | None = None,
+    qwen_mamba_state_slots: int | None = None,
     systems_path: str | None = None,
     cuda_graph_reserved_bytes: int = 0,
 ) -> int:
@@ -177,6 +179,7 @@ def estimate_num_gpu_blocks(
             qwen_ple_placement=qwen_ple_placement,
             qwen_qsa_request_slots=qwen_qsa_request_slots,
             qwen_qsa_page_size=qwen_qsa_page_size,
+            qwen_mamba_state_slots=qwen_mamba_state_slots,
             systems_path=systems_path,
             cuda_graph_reserved_bytes=cuda_graph_reserved_bytes,
         )

@@ -89,8 +89,10 @@ integer arguments reach core memory APIs and replay timing-provider `config`
 or flat engine arguments. The Rust memory request accepts their decimal strings
 in `EngineConfig.extra`. They reserve pending rings and a cache padding page,
 then round capacity down to whole pages. Omission preserves the legacy
-one-request estimate. GDN/PLE pool-wide state is still unqualified; these QSA
-inputs alone do not establish complete serving-memory fidelity.
+one-request estimate. Independent `qwen_mamba_state_slots` now budgets physical
+GDN/PLE pools; see the [capacity contract](qwen38-capacity-contract.md).
+These explicit inputs still require matched runtime counts and dtype before
+claiming complete serving-memory fidelity.
 
 ## Existing data audit
 

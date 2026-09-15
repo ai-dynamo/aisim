@@ -164,6 +164,8 @@ struct AicTimingConfig {
     qwen_qsa_request_slots: Option<u32>,
     #[serde(default)]
     qwen_qsa_page_size: Option<u32>,
+    #[serde(default)]
+    qwen_mamba_state_slots: Option<u32>,
 }
 
 const fn one() -> u32 {
@@ -401,6 +403,7 @@ fn estimate_aic_num_gpu_blocks(config: &AicTimingConfig, role: &ReplayRoleConfig
         kwargs.set_item("qwen_ple_placement", config.qwen_ple_placement.as_deref())?;
         kwargs.set_item("qwen_qsa_request_slots", config.qwen_qsa_request_slots)?;
         kwargs.set_item("qwen_qsa_page_size", config.qwen_qsa_page_size)?;
+        kwargs.set_item("qwen_mamba_state_slots", config.qwen_mamba_state_slots)?;
         kwargs.set_item(
             "cuda_graph_reserved_bytes",
             config.cuda_graph_reserved_bytes,
@@ -1203,6 +1206,7 @@ mod tests {
             qwen_ple_placement: None,
             qwen_qsa_request_slots: None,
             qwen_qsa_page_size: None,
+            qwen_mamba_state_slots: None,
         }
     }
 

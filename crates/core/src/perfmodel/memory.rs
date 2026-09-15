@@ -329,7 +329,11 @@ fn estimate_kwargs<'py>(
     // comm quant mode, so it does not affect the non-KV breakdown.
     kwargs.set_item("nextn", nextn)?;
     kwargs.set_item("qwen_ple_placement", engine.extra.get("qwen_ple_placement"))?;
-    for field in ["qwen_qsa_request_slots", "qwen_qsa_page_size"] {
+    for field in [
+        "qwen_qsa_request_slots",
+        "qwen_qsa_page_size",
+        "qwen_mamba_state_slots",
+    ] {
         let value = engine
             .extra
             .get(field)
@@ -575,8 +579,18 @@ mod tests {
         req.engine
             .extra
             .insert("qwen_qsa_page_size".into(), "64".into());
+        req.engine
+            .extra
+            .insert("qwen_mamba_state_slots".into(), "1025".into());
         Python::with_gil(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
+            assert_eq!(
+                kwargs
+                    .get_item("qwen_mamba_state_slots")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                1025
+            );
             assert_eq!(
                 kwargs
                     .get_item("qwen_qsa_request_slots")?
