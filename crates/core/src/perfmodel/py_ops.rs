@@ -35,6 +35,7 @@
 //!   (`_CP_AWARE = False`) reject `seq_split > 1` at construction with the
 //!   retired base-class message shape.
 
+use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -47,7 +48,7 @@ use crate::operators::dsa::DsaProjectionQuants;
 use crate::operators::{
     ContextAttentionOp, ContextMlaOp, CustomAllReduceOp, ElementwiseOp, EmbeddingOp,
     EncoderAttentionOp, GemmOp, GenerationAttentionOp, GenerationMlaOp, MhcModuleOp, MlaBmmOp,
-    MlaModuleOp, NcclOp, Op, P2POp,
+    MlaModuleOp, NcclOp, Op, P2POp, QwenHcOp, QwenPleOp, QwenQsaOp,
 };
 
 // ---------------------------------------------------------------------------
@@ -142,6 +143,9 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         Op::Nccl(_) => wrap!(PyNCCL),
         Op::P2P(_) => wrap!(PyP2P),
         Op::Mhc(_) => wrap!(PyDeepSeekV4MHCModule),
+        Op::QwenQsa(_) => wrap!(PyQwenQSAModule),
+        Op::QwenHc(_) => wrap!(PyQwenHCModule),
+        Op::QwenPle(_) => wrap!(PyQwenPLEModule),
         Op::Moe(_) => wrap!(PyMoE),
         Op::MoeDispatch(_) => wrap!(PyMoEDispatch),
         Op::MoeAllToAll(_) => wrap!(PyMoEAllToAll),
@@ -272,6 +276,9 @@ inner_accessor!(
 inner_accessor!(nccl, nccl_mut, Nccl, NcclOp, "NCCL");
 inner_accessor!(p2p, p2p_mut, P2P, P2POp, "P2P");
 inner_accessor!(mhc, mhc_mut, Mhc, MhcModuleOp, "DeepSeekV4MHCModule");
+inner_accessor!(qwen_qsa, qwen_qsa_mut, QwenQsa, QwenQsaOp, "QwenQSAModule");
+inner_accessor!(qwen_hc, qwen_hc_mut, QwenHc, QwenHcOp, "QwenHCModule");
+inner_accessor!(qwen_ple, qwen_ple_mut, QwenPle, QwenPleOp, "QwenPLEModule");
 
 impl PyOperation {
     /// The MLA module struct regardless of phase variant.
@@ -852,6 +859,263 @@ impl PyP2P {
 // ---------------------------------------------------------------------------
 // DeepSeek-V4 mHC module
 // ---------------------------------------------------------------------------
+
+#[pyclass(extends = PyOperation, subclass, name = "QwenQSAModule", module = "aiconfigurator_core._aiconfigurator_core")]
+pub struct PyQwenQSAModule;
+
+#[pymethods]
+impl PyQwenQSAModule {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _ENGINE_QUERY_SHAPE: &'static str = "module";
+
+    #[getter(_phase)]
+    fn phase(slf: PyRef<'_, Self>) -> PyResult<String> {
+        Ok(slf.as_super().qwen_qsa()?.phase.clone())
+    }
+
+    #[new]
+    #[pyo3(signature = (name, scale_factor, phase, hidden_size, num_heads, num_kv_heads, head_dim, tp_size, indexer_n_heads, indexer_kv_heads, indexer_head_dim, indexer_budget, indexer_compress_ratio, projection_dtype, kv_dtype, graph_mode, overlap_mode))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        scale_factor: f64,
+        phase: String,
+        hidden_size: u32,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        tp_size: u32,
+        indexer_n_heads: u32,
+        indexer_kv_heads: u32,
+        indexer_head_dim: u32,
+        indexer_budget: u32,
+        indexer_compress_ratio: u32,
+        projection_dtype: &Bound<'_, PyAny>,
+        kv_dtype: &Bound<'_, PyAny>,
+        graph_mode: String,
+        overlap_mode: String,
+    ) -> PyResult<(Self, PyOperation)> {
+        if !matches!(phase.as_str(), "context" | "generation") {
+            return Err(PyValueError::new_err(
+                "Qwen QSA phase must be context or generation",
+            ));
+        }
+        let inner = Op::QwenQsa(QwenQsaOp {
+            name,
+            scale_factor,
+            phase,
+            hidden_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            tp_size,
+            indexer_n_heads,
+            indexer_kv_heads,
+            indexer_head_dim,
+            indexer_budget,
+            indexer_compress_ratio,
+            projection_dtype: gemm_quant(projection_dtype)?,
+            kv_dtype: kv_quant(kv_dtype)?,
+            graph_mode,
+            overlap_mode,
+        });
+        Ok((Self, PyOperation { inner }))
+    }
+
+    fn __getnewargs_ex__<'py>(
+        slf: PyRef<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let o = slf.as_super().qwen_qsa()?;
+        let args = PyTuple::new(
+            py,
+            vec![
+                o.name.clone().into_py_any(py)?,
+                o.scale_factor.into_py_any(py)?,
+                o.phase.clone().into_py_any(py)?,
+                o.hidden_size.into_py_any(py)?,
+                o.num_heads.into_py_any(py)?,
+                o.num_kv_heads.into_py_any(py)?,
+                o.head_dim.into_py_any(py)?,
+                o.tp_size.into_py_any(py)?,
+                o.indexer_n_heads.into_py_any(py)?,
+                o.indexer_kv_heads.into_py_any(py)?,
+                o.indexer_head_dim.into_py_any(py)?,
+                o.indexer_budget.into_py_any(py)?,
+                o.indexer_compress_ratio.into_py_any(py)?,
+                enum_token(&o.projection_dtype).into_py_any(py)?,
+                enum_token(&o.kv_dtype).into_py_any(py)?,
+                o.graph_mode.clone().into_py_any(py)?,
+                o.overlap_mode.clone().into_py_any(py)?,
+            ],
+        )?;
+        Ok((args, PyDict::new(py)))
+    }
+}
+
+#[pyclass(extends = PyOperation, subclass, name = "QwenHCModule", module = "aiconfigurator_core._aiconfigurator_core")]
+pub struct PyQwenHCModule;
+
+#[pymethods]
+impl PyQwenHCModule {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _ENGINE_QUERY_SHAPE: &'static str = "tokens";
+
+    #[new]
+    #[pyo3(signature = (name, scale_factor, stage, hidden_size, stream_count, lowrank_width, dtype, graph_mode))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        scale_factor: f64,
+        stage: String,
+        hidden_size: u32,
+        stream_count: u32,
+        lowrank_width: u32,
+        dtype: &Bound<'_, PyAny>,
+        graph_mode: String,
+    ) -> PyResult<(Self, PyOperation)> {
+        if !matches!(stage.as_str(), "mix" | "combine") {
+            return Err(PyValueError::new_err(
+                "Qwen HC stage must be mix or combine",
+            ));
+        }
+        Ok((
+            Self,
+            PyOperation {
+                inner: Op::QwenHc(QwenHcOp {
+                    name,
+                    scale_factor,
+                    stage,
+                    hidden_size,
+                    stream_count,
+                    lowrank_width,
+                    dtype: gemm_quant(dtype)?,
+                    graph_mode,
+                }),
+            },
+        ))
+    }
+
+    fn __getnewargs_ex__<'py>(
+        slf: PyRef<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let o = slf.as_super().qwen_hc()?;
+        let args = (
+            o.name.clone(),
+            o.scale_factor,
+            o.stage.clone(),
+            o.hidden_size,
+            o.stream_count,
+            o.lowrank_width,
+            enum_token(&o.dtype),
+            o.graph_mode.clone(),
+        )
+            .into_pyobject(py)?;
+        Ok((args, PyDict::new(py)))
+    }
+}
+
+#[pyclass(extends = PyOperation, subclass, name = "QwenPLEModule", module = "aiconfigurator_core._aiconfigurator_core")]
+pub struct PyQwenPLEModule;
+
+#[pymethods]
+impl PyQwenPLEModule {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const _ENGINE_QUERY_SHAPE: &'static str = "module";
+
+    #[getter(_phase)]
+    fn phase(slf: PyRef<'_, Self>) -> PyResult<String> {
+        Ok(slf.as_super().qwen_ple()?.phase.clone())
+    }
+
+    #[new]
+    #[pyo3(signature = (name, scale_factor, phase, tp_size, hidden_size, embedding_width, ngram_size, heads_per_ngram, padded_vocab_size, conv_width, table_dtype, placement, graph_mode, prefetch_mode))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        scale_factor: f64,
+        phase: String,
+        tp_size: u32,
+        hidden_size: u32,
+        embedding_width: u32,
+        ngram_size: u32,
+        heads_per_ngram: u32,
+        padded_vocab_size: u64,
+        conv_width: u32,
+        table_dtype: String,
+        placement: String,
+        graph_mode: String,
+        prefetch_mode: String,
+    ) -> PyResult<(Self, PyOperation)> {
+        if !matches!(phase.as_str(), "context" | "generation") {
+            return Err(PyValueError::new_err(
+                "Qwen PLE phase must be context or generation",
+            ));
+        }
+        if !matches!(placement.as_str(), "resident" | "pinned" | "file") {
+            return Err(PyValueError::new_err(
+                "Qwen PLE placement must be resident, pinned, or file",
+            ));
+        }
+        Ok((
+            Self,
+            PyOperation {
+                inner: Op::QwenPle(QwenPleOp {
+                    name,
+                    scale_factor,
+                    phase,
+                    tp_size,
+                    hidden_size,
+                    embedding_width,
+                    ngram_size,
+                    heads_per_ngram,
+                    padded_vocab_size,
+                    conv_width,
+                    table_dtype,
+                    placement,
+                    graph_mode,
+                    prefetch_mode,
+                }),
+            },
+        ))
+    }
+
+    fn __getnewargs_ex__<'py>(
+        slf: PyRef<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let o = slf.as_super().qwen_ple()?;
+        let args = PyTuple::new(
+            py,
+            vec![
+                o.name.clone().into_py_any(py)?,
+                o.scale_factor.into_py_any(py)?,
+                o.phase.clone().into_py_any(py)?,
+                o.tp_size.into_py_any(py)?,
+                o.hidden_size.into_py_any(py)?,
+                o.embedding_width.into_py_any(py)?,
+                o.ngram_size.into_py_any(py)?,
+                o.heads_per_ngram.into_py_any(py)?,
+                o.padded_vocab_size.into_py_any(py)?,
+                o.conv_width.into_py_any(py)?,
+                o.table_dtype.clone().into_py_any(py)?,
+                o.placement.clone().into_py_any(py)?,
+                o.graph_mode.clone().into_py_any(py)?,
+                o.prefetch_mode.clone().into_py_any(py)?,
+            ],
+        )?;
+        Ok((args, PyDict::new(py)))
+    }
+
+    #[getter(_host_weight_bytes)]
+    fn host_weight_bytes(slf: PyRef<'_, Self>) -> PyResult<f64> {
+        Ok(slf.as_super().qwen_ple()?.host_weight_bytes())
+    }
+}
 
 /// DeepSeek-V4 mHC (multi-head compression) module. `architecture` is a new
 /// REQUIRED keyword: the retired serializer injected it from
@@ -4173,6 +4437,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoEExpertCompute>()?;
     m.add_class::<PyDeepSeekV4MegaMoEModule>()?;
     m.add_class::<PyDeepSeekV4MHCModule>()?;
+    m.add_class::<PyQwenQSAModule>()?;
+    m.add_class::<PyQwenHCModule>()?;
+    m.add_class::<PyQwenPLEModule>()?;
     m.add_class::<PyContextDSAModule>()?;
     m.add_class::<PyGenerationDSAModule>()?;
     m.add_class::<PyContextMSAModule>()?;

@@ -322,7 +322,9 @@ def _engine_config_dict(
         # directory, so the Rust reload skips its missing-directory gate for
         # exactly this identity.
         "tolerate_dirless_version": bool(getattr(database, "dirless_next_load", False)),
-        "extra": {},
+        "extra": {"qwen_ple_placement": cfg.qwen_ple_placement}
+        if getattr(cfg, "qwen_ple_placement", None) is not None
+        else {},
     }
     # SpeculativeConfig (flattened, Option<>): emit nextn at the top level
     # when MTP is active. When inactive, omit it so the
@@ -391,6 +393,7 @@ def compile_engine(
     fmha_quant_mode: str | None = None,
     comm_quant_mode: str | None = None,
     attention_backend: str | None = None,
+    qwen_ple_placement: str | None = None,
     nextn: int = 0,
     kv_block_size: int | None = None,
     systems_path: str | None = None,
@@ -425,6 +428,7 @@ def compile_engine(
         comm_quant_mode=comm_quant_mode,
         forward_model=forward_model,
         attention_backend=attention_backend,
+        qwen_ple_placement=qwen_ple_placement,
     )
     # Apply MTP BEFORE get_model so the walked op lists carry the
     # (L+nextn)/L compute scale; accepted-token progress is applied above core.

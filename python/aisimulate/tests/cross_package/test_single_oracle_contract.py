@@ -298,6 +298,13 @@ OPERATIONS_DEF_INVENTORY = {
             "_infer_phase",
         }
     ),
+    "qwen4.py": frozenset(
+        {
+            "_QwenTableShell.clear_cache",
+            "_QwenTableShell.load_data",
+            "_cache_key",
+        }
+    ),
     "util_empirical.py": frozenset(
         {
             "capture_provenance",

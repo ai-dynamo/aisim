@@ -37,6 +37,7 @@ import enum
 import math
 import os
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from aiconfigurator_core.sdk import perf_database
@@ -44,6 +45,7 @@ from aiconfigurator_core.sdk.backends.factory import get_backend
 from aiconfigurator_core.sdk.common import DefaultHFModels
 from aiconfigurator_core.sdk.config_builders import apply_nextn, build_model_config, validate_nextn
 from aiconfigurator_core.sdk.models import get_model
+from aiconfigurator_core.sdk.models.qwen38_flash_next import Qwen38FlashNextModel
 from aiconfigurator_core.sdk.utils import (
     _download_hf_config,
     _load_local_config,
@@ -154,6 +156,14 @@ def _validate_cuda_graph_reservation(cuda_graph_reserved_bytes: int) -> None:
 # a distinct field). Unit-agnostic: pass capacity/non_kv in the same unit.
 # TODO(#1208): point `_check_and_set_kv_cache_oom` at this helper.
 # --------------------------------------------------------------------------- #
+
+
+def _validate_qwen_qsa_pool(request_slots: int | None, page_size: int | None) -> None:
+    if request_slots is None and page_size is None:
+        return
+    for name, value in (("qwen_qsa_request_slots", request_slots), ("qwen_qsa_page_size", page_size)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer; supply both QSA pool inputs")
 
 
 def kv_cache_budget_bytes(
@@ -277,6 +287,9 @@ class KVCacheEstimator:
         kvcache_quant_mode: str | None = None,
         fmha_quant_mode: str | None = None,
         comm_quant_mode: str | None = None,
+        qwen_ple_placement: str | None = None,
+        qwen_qsa_request_slots: int | None = None,
+        qwen_qsa_page_size: int | None = None,
         nextn: int = 0,
         systems_path: str | None = None,
     ) -> KVCacheEstimator:
@@ -299,6 +312,7 @@ class KVCacheEstimator:
         Raises when AIC cannot build the model/backend or the perf DB is missing --
         the signal for the caller to fall back to the naive estimator.
         """
+        _validate_qwen_qsa_pool(qwen_qsa_request_slots, qwen_qsa_page_size)
         resolved_moe_tp = moe_tp_size if moe_tp_size is not None else 1
         resolved_moe_ep = moe_ep_size if moe_ep_size is not None else 1
         model_config = build_model_config(
@@ -312,6 +326,7 @@ class KVCacheEstimator:
             fmha_quant_mode=fmha_quant_mode,
             moe_quant_mode=moe_quant_mode,
             comm_quant_mode=comm_quant_mode,
+            qwen_ple_placement=qwen_ple_placement,
         )
         # Apply nextn/MTP onto the config BEFORE get_model so the built model is
         # spec-decode aware (e.g. for any draft-module weights). This does NOT scale
@@ -321,6 +336,16 @@ class KVCacheEstimator:
         # capacity math.
         apply_nextn(model_config, nextn)
         model = get_model(model_path, model_config, backend)
+        tokens_from_bytes = model.get_kvcache_max_tokens
+        if qwen_qsa_request_slots is not None:
+            if not isinstance(model, Qwen38FlashNextModel):
+                raise ValueError("QSA pool inputs require the Qwen3.8-Flash-Next model")
+            tokens_from_bytes = partial(
+                model.get_kvcache_max_tokens,
+                qwen_qsa_request_slots=qwen_qsa_request_slots,
+                qwen_qsa_page_size=qwen_qsa_page_size,
+            )
+            tokens_from_bytes(0)  # Validate page size against the compression ratio.
         backend_obj = get_backend(backend)
         database = perf_database.get_database(system, backend, backend_version, systems_paths=systems_path)
 
@@ -366,7 +391,7 @@ class KVCacheEstimator:
                 "kv_size_per_token_bytes": float(model.get_kvcache_bytes_per_sequence(1)),
                 "gpu_memory_capacity_bytes": float(database.system_spec["gpu"]["mem_capacity"]),
                 # Model's byte-budget -> token-count inverse (KV-curve aware).
-                "tokens_from_kv_bytes": model.get_kvcache_max_tokens,
+                "tokens_from_kv_bytes": tokens_from_bytes,
             }
         )
 
@@ -978,6 +1003,9 @@ def estimate_kv_cache(
     kvcache_quant_mode: str | None = None,
     fmha_quant_mode: str | None = None,
     comm_quant_mode: str | None = None,
+    qwen_ple_placement: str | None = None,
+    qwen_qsa_request_slots: int | None = None,
+    qwen_qsa_page_size: int | None = None,
     nextn: int = 0,
     systems_path: str | None = None,
     gpu_memory_capacity_bytes_override: int | None = None,
@@ -1007,6 +1035,12 @@ def estimate_kv_cache(
         memory_fraction_kind: ``"of_total"`` (vLLM / SGLang) or ``"of_free"``
             (TRT-LLM); validated against ``backend`` BEFORE any model build.
         memory_fraction_value: the fraction in ``[0, 1]``.
+        qwen_qsa_request_slots: physical QSA request slots, including slot zero.
+            Supply with ``qwen_qsa_page_size`` to reserve every pending ring and
+            the full/compressed cache padding page. GDN/PLE state retains the
+            existing one-request estimate. Omit both for legacy capacity math.
+        qwen_qsa_page_size: runtime full-KV page size, divisible by the QSA
+            compression ratio. Explicit QSA layout disables naive fallback.
         gpu_memory_capacity_bytes_override: when set, wins over the SystemSpec
             capacity on the native path; REQUIRED on the naive fallback.
         cuda_graph_reserved_bytes: fixed rank-local bytes reserved by CUDA graphs
@@ -1041,6 +1075,7 @@ def estimate_kv_cache(
     _validate_tolerance(tolerance_fraction)
     _validate_naive_reservation(naive_kv_reservation)
     _validate_cuda_graph_reservation(cuda_graph_reserved_bytes)
+    _validate_qwen_qsa_pool(qwen_qsa_request_slots, qwen_qsa_page_size)
     fraction = float(memory_fraction_value)
     is_of_free = memory_fraction_kind == "of_free"
 
@@ -1065,11 +1100,14 @@ def estimate_kv_cache(
             kvcache_quant_mode=kvcache_quant_mode,
             fmha_quant_mode=fmha_quant_mode,
             comm_quant_mode=comm_quant_mode,
+            qwen_ple_placement=qwen_ple_placement,
+            qwen_qsa_request_slots=qwen_qsa_request_slots,
+            qwen_qsa_page_size=qwen_qsa_page_size,
             nextn=int(nextn),
             systems_path=systems_path,
         )
     except Exception as exc:  # native model build unsupported (model/backend/perf DB)
-        if not allow_naive_fallback:
+        if not allow_naive_fallback or qwen_qsa_request_slots is not None:
             raise ValueError(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
@@ -1126,6 +1164,9 @@ def estimate_num_gpu_blocks(
     kvcache_quant_mode: str | None = None,
     fmha_quant_mode: str | None = None,
     comm_quant_mode: str | None = None,
+    qwen_ple_placement: str | None = None,
+    qwen_qsa_request_slots: int | None = None,
+    qwen_qsa_page_size: int | None = None,
     nextn: int = 0,
     systems_path: str | None = None,
     gpu_memory_capacity_bytes_override: int | None = None,
@@ -1181,6 +1222,9 @@ def estimate_num_gpu_blocks(
         kvcache_quant_mode=kvcache_quant_mode,
         fmha_quant_mode=fmha_quant_mode,
         comm_quant_mode=comm_quant_mode,
+        qwen_ple_placement=qwen_ple_placement,
+        qwen_qsa_request_slots=qwen_qsa_request_slots,
+        qwen_qsa_page_size=qwen_qsa_page_size,
         nextn=int(nextn),
         systems_path=systems_path,
         gpu_memory_capacity_bytes_override=gpu_memory_capacity_bytes_override,

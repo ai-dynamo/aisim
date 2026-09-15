@@ -124,6 +124,32 @@ fn request(tolerance_fraction: Option<f64>) -> KvCacheEstimateRequest {
 }
 
 #[test]
+fn explicit_qsa_pool_reaches_native_estimator() {
+    if !python_memory_importable() {
+        assert!(
+            std::env::var_os("AIC_REQUIRE_EMBEDDED_ROUND_TRIP").is_none(),
+            "QSA capacity round-trip requires the installed Python SDK"
+        );
+        eprintln!("memory_round_trip: SKIP — Python SDK unavailable for QSA forwarding test");
+        return;
+    }
+    // A bundled non-QSA model must reject the layout in the real estimator.
+    // Dropping EngineConfig.extra would silently size it normally.
+    let mut req = request(None);
+    req.engine
+        .extra
+        .insert("qwen_qsa_request_slots".into(), "257".into());
+    req.engine
+        .extra
+        .insert("qwen_qsa_page_size".into(), "64".into());
+    let error = estimate_kv_cache(req).unwrap_err().to_string();
+    assert!(
+        error.contains("QSA pool inputs require the Qwen3.8-Flash-Next model"),
+        "{error}"
+    );
+}
+
+#[test]
 fn memory_round_trip_forwards_tolerance_and_parses_adjusted() {
     let required = std::env::var_os("AIC_REQUIRE_EMBEDDED_ROUND_TRIP").is_some();
     if !python_memory_importable() {

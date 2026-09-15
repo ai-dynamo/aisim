@@ -2302,6 +2302,90 @@ fn merge_dsv4_split(parts: Vec<Option<ViewNode>>) -> Option<ViewNode> {
     }
 }
 
+/// Qwen QSA raw view. Structural/runtime keys precede the three workload axes.
+pub fn view_qwen_qsa(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
+    let mut root = ViewNode::branch();
+    let found = fold_sources(sources, |ctx| {
+        let r = ctx.reader;
+        let ints = [
+            "hidden_size",
+            "num_heads",
+            "num_kv_heads",
+            "head_dim",
+            "tp_size",
+            "indexer_n_heads",
+            "indexer_kv_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "indexer_compress_ratio",
+        ];
+        let mut path = vec![str_cell_or_empty(ctx, "phase")?];
+        for name in ints {
+            path.push(ctx.row.u32(r.col(name)?)?.to_string());
+        }
+        for name in ["projection_dtype", "kv_dtype", "graph_mode", "overlap_mode"] {
+            path.push(str_cell_or_empty(ctx, name)?);
+        }
+        for name in ["batch_size", "query_length"] {
+            path.push(ctx.row.u32(r.col(name)?)?.to_string());
+        }
+        let last = ctx.row.u32(r.col("kv_length")?)?.to_string();
+        let leaf = classic_leaf(ctx.row.f64(r.col("latency")?)?, ctx.power()?);
+        root.insert_first_wins(&path, &last, leaf);
+        Ok(())
+    })?;
+    Ok(found.map(|_| root))
+}
+
+/// Qwen gated-residual raw view ending in the token-count workload axis.
+pub fn view_qwen_hc(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
+    let mut root = ViewNode::branch();
+    let found = fold_sources(sources, |ctx| {
+        let r = ctx.reader;
+        let path = [
+            str_cell_or_empty(ctx, "stage")?,
+            ctx.row.u32(r.col("hidden_size")?)?.to_string(),
+            ctx.row.u32(r.col("stream_count")?)?.to_string(),
+            ctx.row.u32(r.col("lowrank_width")?)?.to_string(),
+            str_cell_or_empty(ctx, "dtype")?,
+            str_cell_or_empty(ctx, "graph_mode")?,
+        ];
+        let last = ctx.row.u32(r.col("num_tokens")?)?.to_string();
+        let leaf = classic_leaf(ctx.row.f64(r.col("latency")?)?, ctx.power()?);
+        root.insert_first_wins(&path, &last, leaf);
+        Ok(())
+    })?;
+    Ok(found.map(|_| root))
+}
+
+/// Qwen PLE raw view ending in batch/query workload axes.
+pub fn view_qwen_ple(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
+    let mut root = ViewNode::branch();
+    let found = fold_sources(sources, |ctx| {
+        let r = ctx.reader;
+        let path = [
+            str_cell_or_empty(ctx, "phase")?,
+            ctx.row.u32(r.col("tp_size")?)?.to_string(),
+            ctx.row.u32(r.col("hidden_size")?)?.to_string(),
+            ctx.row.u32(r.col("embedding_width")?)?.to_string(),
+            ctx.row.u32(r.col("ngram_size")?)?.to_string(),
+            ctx.row.u32(r.col("heads_per_ngram")?)?.to_string(),
+            ctx.row.u64(r.col("padded_vocab_size")?)?.to_string(),
+            ctx.row.u32(r.col("conv_width")?)?.to_string(),
+            str_cell_or_empty(ctx, "table_dtype")?,
+            str_cell_or_empty(ctx, "placement")?,
+            str_cell_or_empty(ctx, "graph_mode")?,
+            str_cell_or_empty(ctx, "prefetch_mode")?,
+            ctx.row.u32(r.col("batch_size")?)?.to_string(),
+        ];
+        let last = ctx.row.u32(r.col("query_length")?)?.to_string();
+        let leaf = classic_leaf(ctx.row.f64(r.col("latency")?)?, ctx.power()?);
+        root.insert_first_wins(&path, &last, leaf);
+        Ok(())
+    })?;
+    Ok(found.map(|_| root))
+}
+
 /// Attribute registry: every table-view attribute [`table_view_json`]'s
 /// dispatch accepts, with the parquet basenames its fold consumes — exported
 /// over the FFI (`aiconfigurator_core.table_view_attributes()`) so the Python
@@ -2433,6 +2517,9 @@ pub const TABLE_VIEW_ATTRIBUTES: &[(&str, &[&str])] = &[
     ("_mamba2_data", &["mamba2_perf.parquet"]),
     ("_gdn_data", &["gdn_perf.parquet"]),
     ("_kda_data", &["kda_perf.parquet"]),
+    ("_qwen_qsa_data", &["qwen_qsa_perf.parquet"]),
+    ("_qwen_hc_data", &["qwen_hc_perf.parquet"]),
+    ("_qwen_ple_data", &["qwen_ple_perf.parquet"]),
 ];
 
 /// The engine-side table view: `attribute` is the PerfDatabase attribute name
@@ -2563,6 +2650,9 @@ pub fn table_view_json(tables: &PerfTables, attribute: &str) -> Result<Option<St
         "_mamba2_data" => view_mamba2(&src("mamba2_perf.parquet")?)?,
         "_gdn_data" => view_gdn(&src("gdn_perf.parquet")?)?,
         "_kda_data" => view_kda(&src("kda_perf.parquet")?)?,
+        "_qwen_qsa_data" => view_qwen_qsa(&src("qwen_qsa_perf.parquet")?)?,
+        "_qwen_hc_data" => view_qwen_hc(&src("qwen_hc_perf.parquet")?)?,
+        "_qwen_ple_data" => view_qwen_ple(&src("qwen_ple_perf.parquet")?)?,
         other => {
             return Err(AicError::PerfDatabase(format!(
                 "unknown table-view attribute {other:?}"

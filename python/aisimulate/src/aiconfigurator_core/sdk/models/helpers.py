@@ -661,6 +661,17 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         if kv_cache_algo is None or kv_cache_algo != "fp8":
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
 
+    # The pinned Flash-Next ModelOpt export quantizes routed experts only.
+    # QSA/GDN/HC/shared weights and KV cache remain BF16; PLE carries its own
+    # FP8 table identity in the architecture config.
+    if architecture == "Qwen4ExpForConditionalGeneration" and quant_algo == "nvfp4":
+        overrides.update(
+            gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+            moe_quant_mode=common.MoEQuantMode.nvfp4,
+            kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
+            fmha_quant_mode=common.FMHAQuantMode.bfloat16,
+        )
+
     return overrides
 
 

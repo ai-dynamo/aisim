@@ -359,6 +359,33 @@ class Qwen35Config:
 
 
 @dataclass(frozen=True)
+class Qwen38FlashNextConfig(Qwen35Config):
+    """Qwen3.8-Flash-Next text-backbone extensions.
+
+    Qwen3.8-Flash-Next retains Qwen3.5 GDN and MoE geometry, but replaces
+    full attention with compressed QSA, wraps both sub-blocks in Qwen gated
+    residuals, and adds one or more PLE layers.
+    """
+
+    hc_count: int = 4
+    hc_lowrank: int = 320
+    indexer_n_heads: int = 4
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 128
+    indexer_budget: int = 2048
+    indexer_compress_ratio: int = 4
+    ple_layer_ids: tuple[int, ...] = ()
+    ple_embed_dim: int = 0
+    ple_conv_kernel_size: int = 4
+    ngram_size: int = 3
+    heads_per_ngram: int = 8
+    ngram_vocab_size_base: int = 20_000_000
+    make_ngram_vocab_size_divisible_by: int = 128
+    ple_embedding_dtype: str = "float8_e4m3fn"
+    ple_placement: str = "unresolved"
+
+
+@dataclass(frozen=True)
 class KimiK3Config:
     """Config for Kimi-K3 hybrid KDA + MLA LatentMoE model.
 
@@ -818,6 +845,7 @@ ModelFamily = {
     "NEMOTRONH",
     "HYBRIDMOE",
     "QWEN35",
+    "QWEN38_FLASH_NEXT",
     "QWEN3VL",
     "QWEN3VL_MOE",
     "GEMMA4MIX",
@@ -864,6 +892,7 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     # Qwen3.8-Max: FLAT config (no text_config nesting) -- do NOT add to
     # MULTIMODAL_TEXT_CONFIG_KEY below, unlike the two VLM classes above.
     "Qwen3_5MoeForCausalLM": "QWEN35",
+    "Qwen4ExpForConditionalGeneration": "QWEN38_FLASH_NEXT",
     "Gemma4ForConditionalGeneration": "GEMMA4MIX",
     "MuseGlimmerForConditionalGeneration": "MUSEGLIMMER",
 }
@@ -881,6 +910,7 @@ MULTIMODAL_TEXT_CONFIG_KEY = {
     "Llama4ForConditionalGeneration": "text_config",
     "Qwen3_5ForConditionalGeneration": "text_config",
     "Qwen3_5MoeForConditionalGeneration": "text_config",
+    "Qwen4ExpForConditionalGeneration": "text_config",
     "Gemma4ForConditionalGeneration": "text_config",
     "MuseGlimmerForConditionalGeneration": "text_config",
     "Qwen3VLForConditionalGeneration": "text_config",
@@ -1348,6 +1378,9 @@ class PerfDataFilename(Enum):
     msa_context_module = "msa_context_module_perf.parquet"
     msa_generation_module = "msa_generation_module_perf.parquet"
     mhc_module = "mhc_module_perf.parquet"
+    qwen_qsa = "qwen_qsa_perf.parquet"
+    qwen_hc = "qwen_hc_perf.parquet"
+    qwen_ple = "qwen_ple_perf.parquet"
     # DeepSeek-V4 module-level data — one file per (attn_kind ∈ {csa, hca},
     # mode ∈ {context, generation}) = 4 files. Each file contains all
     # (tp_size, gemm_type, b, s) rows for that kind+mode.  SWA layers are

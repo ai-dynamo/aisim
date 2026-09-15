@@ -22,7 +22,8 @@ use crate::operators::{
     ElementwiseOp, EmbeddingOp, EncoderAttentionOp, FpmForwardOp, GdnOp, GemmOp,
     GenerationAttentionOp, GenerationMlaOp, KdaOp, Mamba2Op, MhcModuleOp, MlaBmmOp, MlaModuleOp,
     MoEDispatchOp, MoeAllToAllOp, MoeExpertComputeOp, MoeOp, MsaModuleOp, NcclOp, P2POp,
-    PerformanceResult, Source, VisionEncoderOp, WideEpContextMlaOp, WideEpGenerationMlaOp,
+    PerformanceResult, QwenHcOp, QwenPleOp, QwenQsaOp, Source, VisionEncoderOp, WideEpContextMlaOp,
+    WideEpGenerationMlaOp,
 };
 use crate::perf_database::PerfDatabase;
 
@@ -171,6 +172,12 @@ pub enum Op {
     /// the op's `inference_phase` field selects the slice.
     /// Measured-SILICON-only; see `operators/moe_expert_compute.rs`.
     MoeExpertCompute(MoeExpertComputeOp),
+    /// Qwen3.8-Flash-Next compressed-QSA full self-attention module.
+    QwenQsa(QwenQsaOp),
+    /// Qwen gated-residual mix/combine module.
+    QwenHc(QwenHcOp),
+    /// Qwen predictive language embedding module.
+    QwenPle(QwenPleOp),
 }
 
 /// Inline-defined here (rather than a sibling module under `operators/`)
@@ -230,6 +237,9 @@ impl Op {
             Op::MoeExpertCompute(o) => o.weight_bytes(),
             Op::Dsv4MegaMoe(o) => o.weight_bytes(),
             Op::Mhc(o) => o.weight_bytes(),
+            Op::QwenQsa(o) => o.weight_bytes(),
+            Op::QwenHc(o) => o.weight_bytes(),
+            Op::QwenPle(o) => o.weight_bytes(),
             Op::DsaContext(o) | Op::DsaGeneration(o) => o.weight_bytes(),
             Op::Dsv4Context(o) | Op::Dsv4Generation(o) => o.weight_bytes(),
             Op::FpmForward(o) => o.weight_bytes,
@@ -313,6 +323,9 @@ impl Op {
             Op::Kda(o) => &o.name,
             Op::MoeAllToAll(o) => &o.name,
             Op::MoeExpertCompute(o) => &o.name,
+            Op::QwenQsa(o) => &o.name,
+            Op::QwenHc(o) => &o.name,
+            Op::QwenPle(o) => &o.name,
         }
     }
 
@@ -356,6 +369,9 @@ impl Op {
             Op::Kda(o) => o.name = name,
             Op::MoeAllToAll(o) => o.name = name,
             Op::MoeExpertCompute(o) => o.name = name,
+            Op::QwenQsa(o) => o.name = name,
+            Op::QwenHc(o) => o.name = name,
+            Op::QwenPle(o) => o.name = name,
         }
     }
 
@@ -376,22 +392,24 @@ impl Op {
         }
     }
 
-    /// True if this op's name matches Python's mix-step filter for the
-    /// context-attention bucket. Python uses literal string equality on
-    /// `"context_attention"` — that's the LLAMA / MOE attention op name.
-    /// Models with module-level attention (e.g. Kimi's
-    /// `context_mla_module`) have names that don't match this filter, so
-    /// they're treated as non-attention in the mix-step composition
-    /// (matching Python's intent: the module already represents the full
-    /// fused attention+projection work and shouldn't be re-decomposed).
+    /// Select phase-specific attention work in mixed steps. QSA is a full
+    /// module (including projections): exclude it from the combined pass and
+    /// evaluate each phase once at its own request/KV shape. Its display name
+    /// does not define its phase. Other ops retain the legacy name contract.
     pub fn is_context_attention(&self) -> bool {
-        self.name() == "context_attention"
+        match self {
+            Op::QwenQsa(op) => op.phase == "context",
+            _ => self.name() == "context_attention",
+        }
     }
 
     /// True if this op's name matches Python's mix-step filter for the
     /// generation-attention bucket (`"generation_attention"`).
     pub fn is_generation_attention(&self) -> bool {
-        self.name() == "generation_attention"
+        match self {
+            Op::QwenQsa(op) => op.phase == "generation",
+            _ => self.name() == "generation_attention",
+        }
     }
 
     /// Identifies the logits projection GEMM by name. Python special-cases
@@ -549,6 +567,20 @@ impl Op {
             // each `query`, exactly where Python does it.
             Op::MoeAllToAll(op) => op.query(db, ctx.num_tokens),
             Op::MoeExpertCompute(op) => op.query(db, ctx.num_tokens),
+            Op::QwenQsa(op) => {
+                let query_len = if op.phase == "context" { ctx.s } else { 1 };
+                let kv_len = if op.phase == "context" {
+                    ctx.prefix.saturating_add(ctx.s)
+                } else {
+                    ctx.s
+                };
+                op.query(db, ctx.batch_size, query_len, kv_len)
+            }
+            Op::QwenHc(op) => op.query(db, ctx.num_tokens),
+            Op::QwenPle(op) => {
+                let query_len = if op.phase == "context" { ctx.s } else { 1 };
+                op.query(db, ctx.batch_size, query_len)
+            }
         }
     }
 }

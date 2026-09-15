@@ -34,6 +34,7 @@ mod moe_ll_monte_carlo;
 pub mod msa;
 pub mod op;
 pub mod overlap;
+pub mod qwen4;
 pub mod util_empirical;
 pub mod vision;
 pub mod wideep_mla;
@@ -58,5 +59,6 @@ pub use moe_expert_compute::MoeExpertComputeOp;
 pub use msa::MsaModuleOp;
 #[allow(unused_imports)]
 pub use op::{FallbackOp, Op, OverlapOp, RuntimeContext};
+pub use qwen4::{QwenHcOp, QwenPleOp, QwenQsaOp};
 pub use vision::VisionEncoderOp;
 pub use wideep_mla::{WideEpContextMlaOp, WideEpGenerationMlaOp};

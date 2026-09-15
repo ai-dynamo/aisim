@@ -158,6 +158,12 @@ struct AicTimingConfig {
     systems_path: Option<String>,
     #[serde(default)]
     forward_model: Option<String>,
+    #[serde(default)]
+    qwen_ple_placement: Option<String>,
+    #[serde(default)]
+    qwen_qsa_request_slots: Option<u32>,
+    #[serde(default)]
+    qwen_qsa_page_size: Option<u32>,
 }
 
 const fn one() -> u32 {
@@ -273,6 +279,7 @@ impl AicTimingModel {
             kwargs.set_item("kv_block_size", config.kv_block_size)?;
             kwargs.set_item("systems_path", config.systems_path.as_deref())?;
             kwargs.set_item("forward_model", config.forward_model.as_deref())?;
+            kwargs.set_item("qwen_ple_placement", config.qwen_ple_placement.as_deref())?;
             let spec = sdk.getattr("compile_engine")?.call(
                 (
                     config.model.as_str(),
@@ -391,6 +398,9 @@ fn estimate_aic_num_gpu_blocks(config: &AicTimingConfig, role: &ReplayRoleConfig
         kwargs.set_item("fmha_quant_mode", config.fmha_dtype.as_deref())?;
         kwargs.set_item("kvcache_quant_mode", config.kv_cache_dtype.as_deref())?;
         kwargs.set_item("comm_quant_mode", config.comm_dtype.as_deref())?;
+        kwargs.set_item("qwen_ple_placement", config.qwen_ple_placement.as_deref())?;
+        kwargs.set_item("qwen_qsa_request_slots", config.qwen_qsa_request_slots)?;
+        kwargs.set_item("qwen_qsa_page_size", config.qwen_qsa_page_size)?;
         kwargs.set_item(
             "cuda_graph_reserved_bytes",
             config.cuda_graph_reserved_bytes,
@@ -1190,6 +1200,9 @@ mod tests {
             cuda_graph_reserved_bytes: 0,
             systems_path: None,
             forward_model: None,
+            qwen_ple_placement: None,
+            qwen_qsa_request_slots: None,
+            qwen_qsa_page_size: None,
         }
     }
 
@@ -1285,10 +1298,12 @@ mod tests {
             "backend": "vllm",
             "system": "test-system",
             "tp": 1,
-            "forward_model": "fpm"
+            "forward_model": "fpm",
+            "qwen_ple_placement": "resident"
         }))
         .unwrap();
         assert_eq!(config.forward_model.as_deref(), Some("fpm"));
+        assert_eq!(config.qwen_ple_placement.as_deref(), Some("resident"));
     }
 
     #[test]

@@ -1024,6 +1024,7 @@ struct EngineBuildRequest {
     fmha_quant_mode: Option<String>,
     comm_quant_mode: Option<String>,
     attention_backend: Option<String>,
+    qwen_ple_placement: Option<String>,
     nextn: u32,
     kv_block_size: Option<u32>,
     systems_path: Option<String>,
@@ -1068,6 +1069,7 @@ impl AicEngineBuilder {
                 fmha_quant_mode: None,
                 comm_quant_mode: None,
                 attention_backend: None,
+                qwen_ple_placement: None,
                 nextn: 0,
                 kv_block_size: None,
                 systems_path: None,
@@ -1084,6 +1086,12 @@ impl AicEngineBuilder {
     /// Python's default (op_level).
     pub fn forward_model(mut self, forward_model: &str) -> Self {
         self.request.forward_model = Some(forward_model.to_owned());
+        self
+    }
+
+    /// Set Qwen PLE placement (`resident`, `pinned`, or `file`).
+    pub fn qwen_ple_placement(mut self, value: impl Into<String>) -> Self {
+        self.request.qwen_ple_placement = Some(value.into());
         self
     }
 
@@ -1217,6 +1225,7 @@ mod builder_tests {
         assert!(builder.request.moe_tp_size.is_none());
         assert!(builder.request.moe_ep_size.is_none());
         assert!(builder.request.attention_backend.is_none());
+        assert!(builder.request.qwen_ple_placement.is_none());
         assert!(builder.request.kv_block_size.is_none());
         assert!(builder.request.database_mode.is_none());
         assert!(builder.request.shared_layer.is_none());
@@ -1233,6 +1242,7 @@ mod builder_tests {
             .attention_dp_size(4)
             .moe_parallelism(Some(1), Some(8))
             .attention_backend("fa3")
+            .qwen_ple_placement("pinned")
             .database_mode(DatabaseMode::Empirical)
             .shared_layer(true)
             .transfer_policy(vec!["xshape".to_owned(), "xquant".to_owned()])
@@ -1249,6 +1259,10 @@ mod builder_tests {
             (Some(1), Some(8))
         );
         assert_eq!(builder.request.attention_backend.as_deref(), Some("fa3"));
+        assert_eq!(
+            builder.request.qwen_ple_placement.as_deref(),
+            Some("pinned")
+        );
         assert_eq!(builder.request.database_mode.as_deref(), Some("EMPIRICAL"));
         assert_eq!(builder.request.shared_layer, Some(true));
         assert_eq!(
@@ -1284,7 +1298,7 @@ mod builder_tests {
             "enable_shared_layer": true,
             "transfer_policy": ["xshape", "xquant"],
             "strict_provenance": true,
-            "extra": {}
+            "extra": {"qwen_ple_placement": "file"}
         }))
         .expect("deserialize engine config");
 
@@ -1297,6 +1311,7 @@ mod builder_tests {
             Some(["xshape".to_owned(), "xquant".to_owned()].as_slice())
         );
         assert_eq!(request.strict_provenance, Some(true));
+        assert_eq!(request.qwen_ple_placement.as_deref(), Some("file"));
     }
 
     #[test]
@@ -1355,6 +1370,7 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         kwargs.set_item("fmha_quant_mode", request.fmha_quant_mode.as_deref())?;
         kwargs.set_item("comm_quant_mode", request.comm_quant_mode.as_deref())?;
         kwargs.set_item("attention_backend", request.attention_backend.as_deref())?;
+        kwargs.set_item("qwen_ple_placement", request.qwen_ple_placement.as_deref())?;
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("database_mode", request.database_mode.as_deref())?;
         kwargs.set_item("shared_layer", request.shared_layer)?;
@@ -1430,6 +1446,7 @@ fn engine_build_request(config: &EngineConfig, systems_path: Option<&str>) -> En
         comm_quant_mode: None,
         // Attention backend is not carried on EngineConfig; let Python resolve it.
         attention_backend: None,
+        qwen_ple_placement: config.extra.get("qwen_ple_placement").cloned(),
         nextn,
         kv_block_size: config.kv_block_size,
         systems_path: systems_path.map(str::to_owned),

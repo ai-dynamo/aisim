@@ -2176,6 +2176,100 @@ mod tests {
 
     // ---- FPM whole-model engine branches ----
 
+    #[test]
+    fn qsa_mixed_steps_route_modules_once_at_each_phase_shape() {
+        use crate::fpm::ScheduledRequestMetrics;
+        use crate::operators::QwenQsaOp;
+
+        let qsa = |phase: &str| {
+            Op::QwenQsa(QwenQsaOp {
+                // Deliberately not a legacy attention name: phase is authoritative.
+                name: format!("{phase}_qsa_module"),
+                scale_factor: 12.0,
+                phase: phase.into(),
+                hidden_size: 2560,
+                num_heads: 24,
+                num_kv_heads: 2,
+                head_dim: 256,
+                tp_size: 8,
+                indexer_n_heads: 4,
+                indexer_kv_heads: 1,
+                indexer_head_dim: 128,
+                indexer_budget: 2048,
+                indexer_compress_ratio: 4,
+                projection_dtype: GemmQuantMode::Bfloat16,
+                kv_dtype: KvCacheQuantMode::Bfloat16,
+                graph_mode: "eager".into(),
+                overlap_mode: "serial".into(),
+            })
+        };
+        let mut config = fixture_engine_config(None);
+        config.database_mode = DatabaseMode::Sol;
+        let db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0")
+            .unwrap()
+            .with_mode(DatabaseMode::Sol, TransferPolicy::default());
+        let engine = Engine::build(
+            EngineSpec::new(config, vec![qsa("context")], vec![qsa("generation")]),
+            Arc::new(db),
+        )
+        .unwrap();
+        let mut previous = 0.0;
+        let mut first = 0.0;
+        for kv in [193, 16_513, 131_201] {
+            // Replay's decode coordinate is isl + osl/2 + 1.
+            let osl = 2 * (kv - 129);
+            let parts = engine
+                .mixed_step_breakdown(128, 16, 128, osl, 0, 1.0, 1.0)
+                .unwrap();
+            let (shared, prefill, decode) = engine
+                .mixed_step_breakdown_per_op(128, 16, 128, osl, 0, 1.0, 1.0)
+                .unwrap();
+            assert!(
+                shared.is_empty(),
+                "QSA projections must not run in shared pass"
+            );
+            assert_eq!(prefill.len(), 1);
+            assert_eq!(decode.len(), 1);
+            assert_eq!(parts[1], 0.0);
+            assert!(parts[2] > 0.0 && parts[3] > 0.0);
+            assert!(
+                parts[0] >= previous,
+                "mixed latency must not decrease with KV"
+            );
+            if first == 0.0 {
+                first = parts[0];
+            }
+            previous = parts[0];
+            let expected_prefill = run_context_ops(
+                &engine.context_ops,
+                &engine.db,
+                1,
+                128,
+                0,
+                1.0,
+                ContextOpFilter::All,
+            )
+            .unwrap();
+            let expected_decode =
+                run_generation_ops_step(&engine.generation_ops, &engine.db, 16, kv, 1.0, false)
+                    .unwrap();
+            assert_eq!(parts[2], expected_prefill);
+            assert_eq!(parts[3], expected_decode);
+            let telemetry = ForwardPassMetrics {
+                scheduled_requests: ScheduledRequestMetrics {
+                    num_prefill_requests: 1,
+                    sum_prefill_tokens: 128,
+                    num_decode_requests: 16,
+                    sum_decode_kv_tokens: 16 * kv,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(engine.forward_pass_time_ms(&[telemetry]).unwrap(), parts[0]);
+        }
+        assert!(previous > first, "decode KV must affect mixed latency");
+    }
+
     /// FPM engine over the synthetic pair fixture: context = [FpmForward
     /// prefill], generation = [FpmForward decode], empty sol_ops (grid-exact
     /// queries never call SOL).

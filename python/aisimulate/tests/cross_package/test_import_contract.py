@@ -48,6 +48,7 @@ CORE_SDK_LEAF_MODULES = [
     "models.nemotron_h",
     "models.nemotron_nas",
     "models.qwen35",
+    "models.qwen38_flash_next",
     "models.qwen3vl",
     "models.step3p7",
     "models.vit_ops",
@@ -67,6 +68,7 @@ CORE_SDK_LEAF_MODULES = [
     "operations.moe_comm",
     "operations.msa",
     "operations.overlap",
+    "operations.qwen4",
     "operations.util_empirical",
     "perf_database",
     # perf_interp.* retired with the Python per-call query stack (#1357 PR-5):

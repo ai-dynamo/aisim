@@ -88,6 +88,9 @@ _AIC_TIMING_FIELD_ALIASES = {
     "comm_dtype": ("comm_dtype", "aic_comm_dtype"),
     "systems_path": ("systems_path",),
     "forward_model": ("forward_model", "aic_forward_model"),
+    "qwen_ple_placement": ("qwen_ple_placement", "aic_qwen_ple_placement"),
+    "qwen_qsa_request_slots": ("qwen_qsa_request_slots",),
+    "qwen_qsa_page_size": ("qwen_qsa_page_size",),
 }
 
 _AIC_FORWARD_MODELS = frozenset({"op_level", "fpm"})
@@ -1208,7 +1211,7 @@ def _materialize_engine_role(
         if not configured:
             continue
         value = rank.pop(configured[0])
-        if target in {"pp", "moe_tp_size", "moe_ep_size"}:
+        if target in {"pp", "moe_tp_size", "moe_ep_size", "qwen_qsa_request_slots", "qwen_qsa_page_size"}:
             value = _positive_int(value, f"engine provider {role} {target}")
         elif not isinstance(value, str) or not value:
             raise ValueError(f"engine provider {role} {target} must be a string")

@@ -160,6 +160,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub transfer_policy: Option<Vec<String>>,
 
+    /// Model-specific settings carried through native timing and memory builds.
+    /// Qwen3.8 PLE requires `qwen_ple_placement` (`resident`, `pinned`, or `file`).
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
 }

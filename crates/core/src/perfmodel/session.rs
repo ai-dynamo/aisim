@@ -292,9 +292,9 @@ pub(crate) fn get_mix_step_ops(
     // The non-zero prefix matters for attention ops that travel
     // through pass 1 because they live inside a composite Op (e.g.
     // DSv3's `FallbackOp("context_mla_block")` wraps `MlaModule`).
-    // The pass-1 filter is `op.is_context_attention()`, which only
-    // matches the name `"context_attention"`; an MLA module under a
-    // different name is included in pass 1 and needs the prefix to
+    // The pass-1 filter is `op.is_context_attention()`, which recognizes
+    // QSA by phase and otherwise retains the legacy name contract; an MLA
+    // module under a different name is included in pass 1 and needs the prefix to
     // produce the same `(full_s, prefix_correction)` Python applies.
     // For non-attention ops (GEMM, MoE, etc.) the prefix field is
     // ignored, so threading it through is harmless.

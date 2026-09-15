@@ -168,7 +168,7 @@ mod tests {
         Dsv4ModuleOp, ElementwiseOp, EmbeddingOp, EncoderAttentionOp, GdnOp, GemmOp,
         GenerationAttentionOp, GenerationMlaOp, KdaOp, Mamba2Op, MhcModuleOp, MlaBmmOp,
         MlaModuleOp, MoEDispatchOp, MoeAllToAllOp, MoeExpertComputeOp, MoeOp, NcclOp, P2POp,
-        VisionEncoderOp, WideEpContextMlaOp, WideEpGenerationMlaOp,
+        QwenHcOp, QwenPleOp, QwenQsaOp, VisionEncoderOp, WideEpContextMlaOp, WideEpGenerationMlaOp,
     };
     use crate::perf_database::dsv4::AttnKind;
     use crate::{
@@ -487,6 +487,60 @@ mod tests {
         }
     }
 
+    fn qwen_qsa() -> QwenQsaOp {
+        QwenQsaOp {
+            name: "context_qsa_module".into(),
+            scale_factor: 12.0,
+            phase: "context".into(),
+            hidden_size: 2560,
+            num_heads: 24,
+            num_kv_heads: 2,
+            head_dim: 256,
+            tp_size: 8,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            projection_dtype: GemmQuantMode::Bfloat16,
+            kv_dtype: KvCacheQuantMode::Bfloat16,
+            graph_mode: "eager".into(),
+            overlap_mode: "serial".into(),
+        }
+    }
+
+    fn qwen_hc() -> QwenHcOp {
+        QwenHcOp {
+            name: "context_hc_mix".into(),
+            scale_factor: 97.0,
+            stage: "mix".into(),
+            hidden_size: 2560,
+            stream_count: 4,
+            lowrank_width: 320,
+            dtype: GemmQuantMode::Bfloat16,
+            graph_mode: "eager".into(),
+        }
+    }
+
+    fn qwen_ple() -> QwenPleOp {
+        QwenPleOp {
+            name: "context_ple_module".into(),
+            scale_factor: 1.0,
+            phase: "context".into(),
+            tp_size: 8,
+            hidden_size: 2560,
+            embedding_width: 2560,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            padded_vocab_size: 320_000_000,
+            conv_width: 4,
+            table_dtype: "fp8".into(),
+            placement: "pinned".into(),
+            graph_mode: "eager".into(),
+            prefetch_mode: "overlap_previous_layer".into(),
+        }
+    }
+
     fn mamba2() -> Mamba2Op {
         Mamba2Op {
             name: "mamba2".into(),
@@ -700,6 +754,9 @@ mod tests {
             OpSpec::FpmForward(fpm_forward()),
             OpSpec::MoeAllToAll(moe_all_to_all()),
             OpSpec::MoeExpertCompute(moe_expert_compute()),
+            OpSpec::QwenQsa(qwen_qsa()),
+            OpSpec::QwenHc(qwen_hc()),
+            OpSpec::QwenPle(qwen_ple()),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -740,7 +797,10 @@ mod tests {
                 | OpSpec::Dsv4MegaMoe(_)
                 | OpSpec::Kda(_)
                 | OpSpec::MoeAllToAll(_)
-                | OpSpec::MoeExpertCompute(_) => {}
+                | OpSpec::MoeExpertCompute(_)
+                | OpSpec::QwenQsa(_)
+                | OpSpec::QwenHc(_)
+                | OpSpec::QwenPle(_) => {}
             }
         }
         ops
@@ -780,7 +840,8 @@ mod tests {
         }
     }
 
-    /// Pin the bincode POSITIONAL variant index of the first and the two last
+    /// Pin the bincode POSITIONAL variant index of the first, the former tail,
+    /// and the current tail variants.
     /// `Op` variants. bincode encodes an enum as a leading 4-byte LE variant
     /// index, so inserting or removing a variant mid-enum silently reinterprets
     /// every later variant on the wire.
@@ -795,6 +856,9 @@ mod tests {
         // and after retiring the two mid-enum wideEP MoE variants.
         const MOE_ALL_TO_ALL_INDEX: u32 = 33;
         const MOE_EXPERT_COMPUTE_INDEX: u32 = 34;
+        const QWEN_QSA_INDEX: u32 = 35;
+        const QWEN_HC_INDEX: u32 = 36;
+        const QWEN_PLE_INDEX: u32 = 37;
 
         let index_of = |op: &OpSpec| -> u32 {
             let bytes = bincode::serialize(op).expect("serialize op");
@@ -816,12 +880,17 @@ mod tests {
             MOE_EXPERT_COMPUTE_INDEX,
             "MoeExpertCompute index moved"
         );
+        assert_eq!(index_of(&OpSpec::QwenQsa(qwen_qsa())), QWEN_QSA_INDEX);
+        assert_eq!(index_of(&OpSpec::QwenHc(qwen_hc())), QWEN_HC_INDEX);
+        assert_eq!(index_of(&OpSpec::QwenPle(qwen_ple())), QWEN_PLE_INDEX);
 
-        // The two last variants must stay adjacent and terminal: appending is
-        // the only safe growth direction.
+        // Existing indices stay fixed; new variants remain adjacent and terminal.
         assert_eq!(MOE_EXPERT_COMPUTE_INDEX, MOE_ALL_TO_ALL_INDEX + 1);
+        assert_eq!(QWEN_QSA_INDEX, MOE_EXPERT_COMPUTE_INDEX + 1);
+        assert_eq!(QWEN_HC_INDEX, QWEN_QSA_INDEX + 1);
+        assert_eq!(QWEN_PLE_INDEX, QWEN_HC_INDEX + 1);
         assert_eq!(
-            MOE_EXPERT_COMPUTE_INDEX as usize + 1,
+            QWEN_PLE_INDEX as usize + 1,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

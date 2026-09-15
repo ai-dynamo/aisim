@@ -30,6 +30,27 @@ MiniMax M3. Their bundled Hugging Face configs and quantization metadata remain
 the source of truth for architecture and precision selection, including
 mixed-precision checkpoints.
 
+## Qwen3.8-Flash-Next qualification state
+
+`Qwen4ExpForConditionalGeneration` has an explicit text-backbone model graph
+for the RadixArk NVFP4 checkpoint. It models 36 GDN and 12 compressed-QSA
+layers, Qwen gated residuals, PLE, expert-only NVFP4, and fixed/token-linear
+memory separately. Callers must set `qwen_ple_placement` to `resident`,
+`pinned`, or `file`.
+
+It is not part of default support-matrix generation. Public FPM construction,
+native memory estimation, and replay construction now carry explicit PLE
+placement. Mixed steps route QSA by phase; indexer projections and compressed
+K/pending-state accounting have CPU regression coverage. Explicit QSA slot/page
+inputs support physical pool sizing, while full serving-memory qualification
+remains pending. SOL execution is not an accuracy qualification.
+
+Candidate image digests are recorded in the runtime audit; the SGLang source,
+package version and effective settings still need runtime verification.
+The three new module tables have not been collected. Offloaded PLE
+requires measured transfer/compute overlap. SILICON, serving, multimodal, MTP,
+and accuracy claims remain open. See [the validation report](../qwen38-flash-next-validation.md).
+
 ## Multimodal encoder coverage
 
 The support matrix automatically exercises a checkpoint's vision encoder when

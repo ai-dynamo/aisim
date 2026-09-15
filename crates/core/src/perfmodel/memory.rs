@@ -328,6 +328,20 @@ fn estimate_kwargs<'py>(
     // overhead comes from `system_spec` (`nccl_mem` / `other_mem`), not the
     // comm quant mode, so it does not affect the non-KV breakdown.
     kwargs.set_item("nextn", nextn)?;
+    kwargs.set_item("qwen_ple_placement", engine.extra.get("qwen_ple_placement"))?;
+    for field in ["qwen_qsa_request_slots", "qwen_qsa_page_size"] {
+        let value = engine
+            .extra
+            .get(field)
+            .map(|value| value.parse::<u32>())
+            .transpose()
+            .map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "{field} must be a positive integer"
+                ))
+            })?;
+        kwargs.set_item(field, value)?;
+    }
     kwargs.set_item(
         "systems_path",
         engine.systems_path.as_deref().and_then(|p| p.to_str()),
@@ -551,9 +565,39 @@ mod tests {
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 
         pyo3::prepare_freethreaded_python();
-        let req = python_forwarding_request();
+        let mut req = python_forwarding_request();
+        req.engine
+            .extra
+            .insert("qwen_ple_placement".to_owned(), "pinned".to_owned());
+        req.engine
+            .extra
+            .insert("qwen_qsa_request_slots".into(), "257".into());
+        req.engine
+            .extra
+            .insert("qwen_qsa_page_size".into(), "64".into());
         Python::with_gil(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
+            assert_eq!(
+                kwargs
+                    .get_item("qwen_qsa_request_slots")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                257
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("qwen_qsa_page_size")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                64
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("qwen_ple_placement")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "pinned"
+            );
             assert_eq!(
                 kwargs
                     .get_item("cuda_graph_reserved_bytes")?

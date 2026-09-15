@@ -56,6 +56,7 @@ from aiconfigurator_core.sdk.operations.moe import MoE, MoEDispatch
 from aiconfigurator_core.sdk.operations.moe_comm import MoEAllToAll, MoEExpertCompute
 from aiconfigurator_core.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
 from aiconfigurator_core.sdk.operations.overlap import FallbackOp, OverlapOp
+from aiconfigurator_core.sdk.operations.qwen4 import QwenHCModule, QwenPLEModule, QwenQSAModule
 
 # Re-export commonly-imported names that the prior monolithic operations.py
 # exposed at module level. Some test files and external callers do
@@ -102,6 +103,9 @@ __all__ = [
     "OverlapOp",
     "PerformanceResult",
     "PythonOperation",
+    "QwenHCModule",
+    "QwenPLEModule",
+    "QwenQSAModule",
     "WideEPContextMLA",
     "WideEPGenerationMLA",
     "_afd_send_prob",

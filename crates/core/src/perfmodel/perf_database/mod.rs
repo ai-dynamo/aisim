@@ -201,6 +201,7 @@ mod moe_index;
 pub mod msa;
 pub mod parquet_loader;
 pub mod perf_interp;
+pub mod qwen4;
 pub mod source_resolution;
 pub mod state_space;
 pub mod table_view;
@@ -221,6 +222,7 @@ pub use moe::MoeTable;
 pub use moe_a2a::MoeA2aTable;
 pub use moe_expert_compute::MoeExpertComputeTable;
 pub use msa::MsaTable;
+pub use qwen4::Qwen4Table;
 #[allow(unused_imports)]
 pub use source_resolution::{ResolveCtx, SourceResolver, resolve_one};
 pub use state_space::StateSpaceTable;
@@ -249,6 +251,7 @@ pub struct PerfTables {
     pub dsv4: Dsv4Table,
     pub dsv4_megamoe: Dsv4MegaMoeTable,
     pub mhc: MhcTable,
+    pub qwen4: Qwen4Table,
     pub trtllm_alltoall: TrtllmAlltoallTable,
     pub wideep_mla: WideEpMlaTable,
     pub state_space: StateSpaceTable,
@@ -537,6 +540,7 @@ impl PerfDatabase {
             ),
             msa: MsaTable::with_sources(data_root.clone(), &resolver)?,
             mhc: MhcTable::with_sources(data_root.clone(), &resolver)?,
+            qwen4: Qwen4Table::with_sources(data_root.clone(), &resolver)?,
             trtllm_alltoall: TrtllmAlltoallTable::with_sources(data_root.clone(), &resolver)?,
             wideep_mla: WideEpMlaTable::with_sources(data_root.clone(), spec.clone(), &resolver)?,
             state_space: StateSpaceTable::with_sources(

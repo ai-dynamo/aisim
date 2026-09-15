@@ -30,6 +30,7 @@ from aiconfigurator_core.sdk.common import (
     HybridMoEConfig,
     KimiK3Config,
     Qwen35Config,
+    Qwen38FlashNextConfig,
     VisionEncoderConfig,
 )
 
@@ -1356,6 +1357,80 @@ def _parse_hf_config_json(config: dict) -> dict:
             f"swa_layers={extra_params.layer_types.count('sliding_attention')}, "
             f"global_layers={extra_params.layer_types.count('full_attention')}, "
             f"sw={extra_params.sliding_window_size}"
+        )
+    elif architecture == "Qwen4ExpForConditionalGeneration":
+        layer_types_raw = config.get("layer_types", [])
+        if len(layer_types_raw) != layers:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next layer_types length {len(layer_types_raw)} != num_hidden_layers {layers}"
+            )
+        unknown_layer_types = sorted(set(layer_types_raw) - {"linear_attention", "full_attention"})
+        if unknown_layer_types:
+            raise ValueError(
+                "Qwen3.8-Flash-Next layer_types must contain only "
+                f"'linear_attention' or 'full_attention', got {unknown_layer_types}"
+            )
+        ple_layer_ids = tuple(int(layer_id) for layer_id in config.get("ple_layer_ids", ()))
+        if any(layer_id < 1 or layer_id > layers for layer_id in ple_layer_ids):
+            raise ValueError(
+                f"Qwen3.8-Flash-Next ple_layer_ids are one-based and must be within [1, {layers}], got {ple_layer_ids}"
+            )
+        ple_placement = "unresolved"
+        if config.get("ple_offload_embedding"):
+            ple_placement = str(config.get("ple_offload_backend") or "pinned")
+        if ple_placement not in {"unresolved", "resident", "pinned", "file"}:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next PLE placement must be resident, pinned, or file; got {ple_placement!r}"
+            )
+        extra_params = Qwen38FlashNextConfig(
+            layer_types=tuple(layer_types_raw),
+            linear_num_key_heads=int(config["linear_num_key_heads"]),
+            linear_key_head_dim=int(config["linear_key_head_dim"]),
+            linear_num_value_heads=int(config["linear_num_value_heads"]),
+            linear_value_head_dim=int(config["linear_value_head_dim"]),
+            linear_conv_kernel_dim=int(config["linear_conv_kernel_dim"]),
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            shared_expert_inter_size=int(config.get("shared_expert_intermediate_size", 0)),
+            # Initial qualification is text-only. Preserve no vision execution
+            # contract until Qwen4-Exp VL is separately validated.
+            vision_config=None,
+            image_token_id=image_token_id,
+            video_token_id=video_token_id,
+            hc_count=int(config["hc_count"]),
+            hc_lowrank=int(config["hc_lowrank"]),
+            indexer_n_heads=int(config["indexer_n_heads"]),
+            indexer_kv_heads=int(config["indexer_kv_heads"]),
+            indexer_head_dim=int(config["indexer_head_dim"]),
+            indexer_budget=int(config["indexer_budget"]),
+            indexer_compress_ratio=int(config["indexer_compress_ratio"]),
+            ple_layer_ids=ple_layer_ids,
+            ple_embed_dim=int(config.get("ple_embed_dim") or hidden_size),
+            ple_conv_kernel_size=int(config["ple_conv_kernel_size"]),
+            ngram_size=int(config["ngram_size"]),
+            heads_per_ngram=int(config["heads_per_ngram"]),
+            ngram_vocab_size_base=int(config["ngram_vocab_size_base"]),
+            make_ngram_vocab_size_divisible_by=int(config["make_ngram_vocab_size_divisible_by"]),
+            ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
+            ple_placement=ple_placement,
+        )
+        if extra_params.hc_count <= 1 or extra_params.hc_lowrank <= 0:
+            raise ValueError("Qwen3.8-Flash-Next requires hc_count > 1 and hc_lowrank > 0")
+        if extra_params.indexer_budget % extra_params.indexer_compress_ratio != 0:
+            raise ValueError("Qwen3.8-Flash-Next indexer_budget must be divisible by indexer_compress_ratio")
+        if extra_params.ngram_size < 2:
+            raise ValueError("Qwen3.8-Flash-Next ngram_size must be at least 2")
+        ngram_heads = (extra_params.ngram_size - 1) * extra_params.heads_per_ngram
+        if extra_params.ple_embed_dim % ngram_heads != 0:
+            raise ValueError("Qwen3.8-Flash-Next ple_embed_dim must be divisible by total n-gram heads")
+        logger.info(
+            "Qwen3.8-Flash-Next config: layers=%d, gdn=%d, qsa=%d, ple=%s, placement=%s",
+            layers,
+            extra_params.layer_types.count("linear_attention"),
+            extra_params.layer_types.count("full_attention"),
+            extra_params.ple_layer_ids,
+            extra_params.ple_placement,
         )
     elif architecture in {
         "Step3p7ForConditionalGeneration",

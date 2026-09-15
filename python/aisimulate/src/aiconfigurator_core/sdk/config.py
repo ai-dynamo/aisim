@@ -115,6 +115,9 @@ class ModelConfig:
     # fpm_forward op backed by collected forward-pass data (see
     # operations/fpm_forward.py). Validated in models.get_model.
     forward_model: str = "op_level"
+    # Qwen3.8-Flash-Next PLE is too large for placement to be inferred from
+    # checkpoint precision. Callers must choose the serving mode explicitly.
+    qwen_ple_placement: str | None = None
     # internal — per-phase comm backend {"context": ..., "generation": ...}; set by the enumerator, never a user flag
     moe_comm_backend: dict | None = None
     # internal — set alongside moe_comm_backend by the enumerator (system topology).
