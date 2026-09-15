@@ -2551,6 +2551,13 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa):
     old_fields = fields(old_table.schema)
     new_fields = fields(new_table.schema)
     if old_fields != new_fields:
+        if parquet_path.name == "gdn_perf.parquet" and (
+            ("mamba_ssm_dtype" in old_table.column_names) != ("mamba_ssm_dtype" in new_table.column_names)
+        ):
+            raise RuntimeError(
+                "Cannot merge typed and untyped GDN state identities into gdn_perf.parquet; "
+                "use a fresh output directory/version. Existing parquet and pending input are retained."
+            )
         log.warning(
             "convert_perf_csv_to_parquet: schema mismatch merging %s "
             "(existing=%s, new=%s); overwriting instead of merging.",

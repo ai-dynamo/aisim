@@ -376,7 +376,7 @@ def test_gdn_tp_declarations_fail_loud_and_dedupe_on_loader_key(monkeypatch):
     } | {(phase, 4096, 4, 8, "example/distinct-d-model") for phase in ("context", "generation")}
 
 
-def test_gdn_case_generation_rejects_unkeyed_non_fp32_state_dtype(monkeypatch):
+def test_gdn_case_generation_rejects_unverified_non_fp32_state_dtype(monkeypatch):
     from collector import case_generator
 
     profile = {

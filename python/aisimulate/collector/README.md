@@ -568,6 +568,19 @@ Large-EP MoE uses stock `moe_perf` for modeled local expert compute and
    provenance. The per-world `moe_a2a` outputs need the cross-job merge
    procedure in `network/slurm/README.md` section 4.3.
 
+## GDN state precision and output migration
+
+SGLang GDN rows now record `mamba_ssm_dtype` explicitly. Existing public case
+generation and execution remain FP32-only; this logging change does not enable
+BF16 collection or select a new prefill backend. Use a fresh typed output file:
+typed and legacy untyped GDN parquet schemas must not be merged in place.
+
+Use a fresh output directory/version when the existing `gdn_perf.parquet`
+lacks the column. Normal merge finalization rejects this transition in either
+direction and retains the existing parquet, pending input, and provenance.
+It does not rewrite historical rows or assign them a new dtype. Same-schema
+merges and other tables' schema-mismatch behavior are unchanged.
+
 ## MoE table units and caveats
 
 `moe_a2a_perf` records latency in microseconds; `load_moe_a2a_data` converts

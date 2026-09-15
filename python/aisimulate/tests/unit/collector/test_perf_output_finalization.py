@@ -845,6 +845,41 @@ def test_finalize_merge_falls_back_to_overwrite_on_schema_mismatch(tmp_path):
     assert pq.read_table(parquet).to_pylist() == [{"op": "matmul", "latency": 5.0}]
 
 
+@pytest.mark.parametrize("existing_typed", [False, True])
+def test_gdn_dtype_schema_transition_preserves_existing_and_pending(tmp_path, existing_typed):
+    perf = tmp_path / "gdn_perf.txt"
+    parquet = perf.with_suffix(".parquet")
+    legacy = "kernel_source,latency\nchunk_gated_delta_rule,1.0\n"
+    typed = "kernel_source,mamba_ssm_dtype,latency\nchunk_gated_delta_rule,bfloat16,2.0\n"
+    perf.write_text(typed if existing_typed else legacy)
+    finalize_perf_files([perf])
+    original = parquet.read_bytes()
+    provenance = tmp_path / "collection_meta.yaml"
+    provenance.write_text("tables: {gdn_perf: {status: complete, rows: 1}}\n")
+    original_provenance = provenance.read_bytes()
+    pending = legacy if existing_typed else typed
+    perf.write_text(pending)
+    finalization_info = {}
+
+    with pytest.raises(RuntimeError, match="Cannot merge typed and untyped GDN"):
+        finalize_perf_files([perf], finalization_info=finalization_info)
+
+    assert parquet.read_bytes() == original
+    assert perf.read_text() == pending
+    assert provenance.read_bytes() == original_provenance
+    assert finalization_info == {}
+
+
+def test_gdn_same_dtype_schema_still_merges(tmp_path):
+    perf = tmp_path / "gdn_perf.txt"
+    header = "kernel_source,mamba_ssm_dtype,latency\n"
+    perf.write_text(header + "chunk_gated_delta_rule,float32,1.0\n")
+    finalize_perf_files([perf])
+    perf.write_text(header + "chunk_gated_delta_rule,bfloat16,2.0\n")
+    finalize_perf_files([perf])
+    assert pq.read_table(perf.with_suffix(".parquet")).num_rows == 2
+
+
 def test_finalize_merge_tolerates_metric_column_type_drift(tmp_path):
     """An all-empty optional metric column (e.g. power on a power-off run) is
     inferred as `null` by pyarrow.csv while populated runs infer `double`.

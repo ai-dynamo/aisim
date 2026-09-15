@@ -2027,7 +2027,7 @@ class GdnCommonTestCase:
     # default "float32" — sglang configs/mamba_utils.py @0.5.14). Consumers
     # use it to model the hypothetical bfloat16 FlashInfer serving lane on
     # capability major 10. Official repository collection remains FP32-only
-    # until a state-dtype-keyed persisted identity/schema is separately approved.
+    # until non-FP32 native execution is verified; dtype is a physical key.
     mamba_ssm_dtype: str = "float32"
 
 
@@ -2083,7 +2083,7 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
     sweep grid only, like every other base op.
     """
     test_cases: list[GdnCommonTestCase] = []
-    seen_model_keys: set[tuple[int, int, int, int, int, int]] = set()
+    seen_model_keys: set[tuple[int, int, int, int, int, int, str]] = set()
     gdn_sweep = _required_base_common_case_values("gdn")
     context_seq_lens = _as_int_list(
         gdn_sweep.get("context_sequence_lengths"),
@@ -2112,7 +2112,7 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
         if mamba_ssm_dtype != "float32":
             raise ValueError(
                 "model_case_values.gdn.mamba_ssm_dtype must be float32; only float32 collection is supported "
-                "because the persisted GDN identity has no state-dtype dimension, "
+                "until non-FP32 native invocation is verified, "
                 f"got {mamba_ssm_dtype!r} for {model_name}"
             )
         tp_sizes = _as_int_list(
@@ -2141,6 +2141,7 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
                 local_num_v_heads,
                 head_v_dim,
                 d_conv,
+                mamba_ssm_dtype,
             )
             if model_key in seen_model_keys:
                 continue

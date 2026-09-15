@@ -14,6 +14,14 @@ SOURCE_PATH = Path(__file__).resolve().parents[4] / "collector" / "sglang" / "co
 BACKEND_MAP_PATH = Path(__file__).resolve().parents[4] / "collector" / "kernel_source_backends.yaml"
 
 
+def test_fp32_generation_logs_physical_state_precision_without_changing_kernels():
+    rows = []
+    invoked, _logged, _allocations = _run_generation_case(dtype="float32", flashinfer_kernel=None, rows=rows)
+    assert invoked == ["causal_conv1d_update", "fused_recurrent_gated_delta_rule_packed_decode"]
+    assert len(rows) == 2
+    assert {row["mamba_ssm_dtype"] for row in rows} == {"float32"}
+
+
 def test_gdn_causal_conv_mapping_preserves_version_ambiguity_and_exact_siblings():
     import yaml
 
@@ -299,11 +307,20 @@ class _FakeBenchmark:
 
 
 def _run_generation_case(
-    *, dtype, flashinfer_kernel, flashinfer_error=None, invoked=None, logged=None, allocations=None, resolve=None
+    *,
+    dtype,
+    flashinfer_kernel,
+    flashinfer_error=None,
+    invoked=None,
+    logged=None,
+    allocations=None,
+    resolve=None,
+    rows=None,
 ):
     invoked = [] if invoked is None else invoked
     logged = [] if logged is None else logged
     allocations = [] if allocations is None else allocations
+    rows = [] if rows is None else rows
     fake_torch = _FakeTorch()
     original_zeros = fake_torch.zeros
 
@@ -325,7 +342,9 @@ def _run_generation_case(
             ),
             "_resolve_flashinfer_gdn_decode": resolve or (lambda _dtype: (flashinfer_kernel, flashinfer_error)),
             "benchmark_with_power": lambda *, kernel_func, **_kwargs: _FakeBenchmark(kernel_func),
-            "log_perf": lambda **kwargs: logged.append(kwargs["kernel_source"]) or True,
+            "log_perf": lambda **kwargs: rows.extend(kwargs["item_list"])
+            or logged.append(kwargs["kernel_source"])
+            or True,
         },
     )
 

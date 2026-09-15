@@ -23,8 +23,8 @@ Generation (decode) phase:
       only when the model's mamba_ssm_dtype is bfloat16 — server_args.py
       _handle_linear_attn_backend, :4884-4915 @0.5.14). This describes
       hypothetical consumer-serving behavior: official repository collection
-      remains FP32-only until a state-dtype-keyed persisted identity/schema is
-      separately approved, so it cannot currently select this lane.
+      remains FP32-only until non-FP32 native execution is verified, so it
+      cannot currently select this lane. Rows now persist state dtype.
 
 The in_proj and out_proj GEMMs are standard linear layers modeled by the
 existing GEMM infrastructure. This collector focuses on the unique GDN ops.
@@ -292,6 +292,7 @@ def run_gdn_context_benchmark(
 
                 common_log_data = {
                     "phase": "context",
+                    "mamba_ssm_dtype": "float32",
                     "batch_size": batch_size,
                     "seq_len": seq_len,
                     "num_tokens": total_tokens,
@@ -543,6 +544,7 @@ def run_gdn_generation_benchmark(
 
             common_log_data = {
                 "phase": "generation",
+                "mamba_ssm_dtype": mamba_ssm_dtype,
                 "batch_size": batch_size,
                 "seq_len": 1,
                 "num_tokens": batch_size,
@@ -748,7 +750,7 @@ def run_gdn_torch(
     if mamba_ssm_dtype != "float32":
         raise ValueError(
             "SGLang GDN collection requires mamba_ssm_dtype='float32'; only float32 collection is supported "
-            "because the persisted GDN identity has no state-dtype dimension"
+            "until non-FP32 native invocation is verified"
         )
 
     import contextlib
