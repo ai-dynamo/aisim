@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// SGLang EAGLE-family cache-key selection follows v0.5.20 spec_info.py; see THIRD_PARTY_NOTICES.md.
+// Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
 
 //! Shared speculative role rules for canonical launch and native replay.
 
@@ -63,6 +65,14 @@ pub(crate) fn speculative_role_mismatches(
     mismatches
 }
 
+/// Whether SGLang keys its radix cache by EAGLE bigrams: SGLang's
+/// `SpeculativeAlgorithm.is_eagle()` (EAGLE, EAGLE3, FROZEN_KV_MTP, and the
+/// NEXTN alias of EAGLE). NGRAM, STANDALONE (`draft_model`), DFLASH and DSPARK
+/// keep raw-token keys. Legacy `nextn` without a canonical kind is MTP.
+pub(crate) fn sglang_bigram_cache_keys(aic_nextn: Option<usize>, kind: Option<&str>) -> bool {
+    aic_nextn.is_some() && kind.is_none_or(|kind| matches!(kind, "mtp" | "eagle" | "eagle3"))
+}
+
 /// vLLM prompt lookup defaults to synchronous scheduling and rejects explicit async.
 fn ngram_async_scheduling(rank: &EngineConfig, kind: &str) -> Result<Option<bool>> {
     if kind == "ngram" && rank.backend == Backend::Vllm {
@@ -86,6 +96,7 @@ pub(crate) fn resolve_speculative_role(
     if rank.aic_nextn.is_none() {
         rank.aic_nextn = (depth > 0).then_some(depth as usize);
     }
+    rank.speculation_kind = Some(kind.to_owned());
     if let Some(message) =
         speculative_role_mismatches(rank, kind, timing_backend, depth, capacity_is_explicit)
             .into_iter()
@@ -100,6 +111,28 @@ pub(crate) fn resolve_speculative_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sglang_bigram_keys_follow_eagle_family_kinds_and_the_resolved_descriptor() {
+        assert!(sglang_bigram_cache_keys(Some(2), None));
+        for kind in ["mtp", "eagle", "eagle3"] {
+            assert!(sglang_bigram_cache_keys(Some(2), Some(kind)));
+        }
+        for kind in ["ngram", "draft_model", "dflash", "dspark", "none"] {
+            assert!(!sglang_bigram_cache_keys(Some(2), Some(kind)));
+        }
+        assert!(!sglang_bigram_cache_keys(None, None));
+
+        let mut rank = EngineConfig::for_backend(Backend::Sglang);
+        resolve_speculative_role(&mut rank, "ngram", "sglang", 3, false).unwrap();
+        assert_eq!(rank.speculation_kind.as_deref(), Some("ngram"));
+        // The replayer re-parses the materialized descriptor.
+        let parsed: EngineConfig =
+            serde_json::from_value(serde_json::to_value(&rank).unwrap()).unwrap();
+        assert_eq!(parsed.speculation_kind.as_deref(), Some("ngram"));
+        let legacy = serde_json::to_value(EngineConfig::for_backend(Backend::Sglang)).unwrap();
+        assert!(legacy.get("speculation_kind").is_none());
+    }
 
     #[test]
     fn ngram_defaults_and_explicit_async_follow_the_same_role_rules() {

@@ -3,8 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// EAGLE raw-token waiting-queue comparison adapts SGLang v0.5.20 schedule_policy.py,
+// https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
 
-use crate::engine::common::hashing::compute_next_seq_hash;
+use crate::engine::common::hashing::{
+    block_hashes_with_salt, compute_next_seq_hash, compute_next_sequence_hash,
+};
 
 use crate::engine::kv_manager::SglangKvManager;
 use rustc_hash::FxHashSet;
@@ -50,13 +54,28 @@ pub(super) fn apply_schedule_policy(
                     <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
                     && req.sequence_tokens().len() >= duplicate_prefix_len
                     && {
-                        let duplicate_prefix =
-                            &req.kv_lease.page_hashes()[..duplicate_prefix_len / page_size];
-                        let mut local_hashes = duplicate_prefix.iter().copied();
-                        let first = local_hashes
-                            .next()
-                            .expect("duplicate-prefix threshold must cover at least one page");
-                        let sequence_hash = local_hashes.fold(first.0, compute_next_seq_hash);
+                        let sequence_hash = if req.kv_lease.bigram_keys() {
+                            // SGLang compares queued prompts in a raw-token simulated radix
+                            // tree (`waiting_queue_radix_tree`), not by the device cache's
+                            // EAGLE bigram keys, which need a lookahead token per page.
+                            let mut local_hashes = block_hashes_with_salt(
+                                &req.sequence_tokens[..duplicate_prefix_len],
+                                page_size,
+                                req.kv_lease.cache_salt(),
+                            );
+                            let first = local_hashes
+                                .next()
+                                .expect("duplicate-prefix threshold must cover at least one page");
+                            local_hashes.fold(first, compute_next_sequence_hash)
+                        } else {
+                            let duplicate_prefix =
+                                &req.kv_lease.page_hashes()[..duplicate_prefix_len / page_size];
+                            let mut local_hashes = duplicate_prefix.iter().copied();
+                            let first = local_hashes
+                                .next()
+                                .expect("duplicate-prefix threshold must cover at least one page");
+                            local_hashes.fold(first.0, compute_next_seq_hash)
+                        };
                         !waiting_prefixes.insert(sequence_hash)
                     };
 

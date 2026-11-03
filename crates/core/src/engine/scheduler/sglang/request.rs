@@ -45,14 +45,16 @@ pub(super) struct SglangRequest {
 impl SglangRequest {
     #[cfg(test)]
     pub(super) fn new(req: DirectRequest, block_size: usize, output_storage_hint: usize) -> Self {
-        Self::new_with_prefix_caching(req, block_size, output_storage_hint, true)
+        Self::new_with_prefix_caching(req, block_size, output_storage_hint, true, false)
     }
 
+    /// `bigram_keys` selects SGLang's EAGLE radix keys (adjacent token pairs).
     pub(super) fn new_with_prefix_caching(
         req: DirectRequest,
         block_size: usize,
         output_storage_hint: usize,
         enable_prefix_caching: bool,
+        bigram_keys: bool,
     ) -> Self {
         let prompt_len = req.tokens.len();
         let max_output_tokens = req.effective_max_output_tokens();
@@ -63,7 +65,7 @@ impl SglangRequest {
             .len()
             .checked_add(output_capacity)
             .expect("SGLang request completion length overflow");
-        let mut kv_lease = RadixRequestLease::new(req.cache_salt);
+        let mut kv_lease = RadixRequestLease::new(req.cache_salt).with_bigram_keys(bigram_keys);
         let uuid = req.uuid.unwrap_or_else(Uuid::new_v4);
         kv_lease.request_id = uuid;
         kv_lease.session_id = req.session_id;
@@ -174,7 +176,7 @@ impl SglangRequest {
         debug_assert!(count <= self.output_len());
         let kept = self.sequence_tokens.len() - count;
         self.sequence_tokens.truncate(kept);
-        self.kv_lease.truncate_page_hashes(kept / block_size);
+        self.kv_lease.truncate_page_hashes(kept, block_size);
     }
 
     pub(super) fn debug_assert_invariants(&self, _block_size: usize) {

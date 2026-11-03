@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cache-salt behavior adapted from SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// Modified EAGLE key adaptation: SGLang v0.5.20 radix_cache.py,
+// https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
 
 //! Engine-local KV block hashing.
 //!
@@ -114,6 +116,24 @@ pub(crate) fn compute_block_hash_for_seq(
     block_hashes(tokens, block_size)
         .map(LocalBlockHash)
         .collect()
+}
+
+/// EAGLE indexes adjacent token pairs (SGLang `RadixKey` bigram view), so a
+/// page needs one raw token of lookahead. Hashing the contiguous page plus that
+/// token preserves the pair-sequence identity without expanding the sequence
+/// into pairs. `tokens` must include the lookahead token of its last page.
+/// Raw block hashes used by router events remain unchanged.
+pub(crate) fn bigram_block_hashes_with_salt<'a>(
+    tokens: &'a [Token],
+    block_size: usize,
+    cache_salt: Option<&str>,
+) -> impl Iterator<Item = BlockHash> + 'a {
+    assert!(block_size > 0, "block size must be positive");
+    let seed = cache_salt_seed(cache_salt);
+    tokens
+        .windows(block_size + 1)
+        .step_by(block_size)
+        .map(move |page| compute_block_hash_for_tokens(page, seed))
 }
 
 pub(crate) fn compute_next_seq_hash(parent: SequenceHash, current: LocalBlockHash) -> SequenceHash {

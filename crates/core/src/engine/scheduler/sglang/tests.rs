@@ -691,7 +691,17 @@ mod computed_kv_completion {
         assert_eq!(emitted, planned);
         assert_eq!(terminals, 1);
         sequence.extend(planned);
-        assert_eq!(core.kv_manager.cache().prefix_match_len(&sequence), cached);
+        let matched = if speculative {
+            // EAGLE keys pages by bigrams: each page needs one lookahead token.
+            let keys: Vec<_> =
+                crate::engine::common::hashing::bigram_block_hashes_with_salt(&sequence, 16, None)
+                    .map(crate::engine::common::hashing::LocalBlockHash)
+                    .collect();
+            core.kv_manager.cache().prefix_match_hashes_len(&keys)
+        } else {
+            core.kv_manager.cache().prefix_match_len(&sequence)
+        };
+        assert_eq!(matched, cached);
         sequence.push(9000);
         core.receive(direct_request(sequence, 1));
         let follower = core.execute_hidden_pass(now_ms);
@@ -5072,6 +5082,25 @@ mod forward_pass_metrics {
     }
 
     #[test]
+    fn eagle_admission_uses_bigram_boundary_once() {
+        for eagle in [false, true] {
+            let mut args = fpm_args();
+            args.block_size = 4;
+            args.aic_nextn = eagle.then_some(2);
+            let mut core = SglangCore::new(args);
+            core.receive(direct_request((0..8).collect(), 1));
+            let mut collector = crate::engine::trace::TraceCollector::default();
+            let first = core.execute_pass(&mut collector, 0.0);
+            core.receive(direct_request((0..12).collect(), 1));
+            let second = core.execute_pass(&mut collector, first.end_ms);
+            assert_eq!(
+                second.mocker_metrics.sglang_cache_hit_tokens,
+                if eagle { 4 } else { 8 }
+            );
+        }
+    }
+
+    #[test]
     fn test_mocker_metrics_reports_prefix_cache_reuse() {
         let mut core = SglangCore::new(fpm_args());
 
@@ -8030,5 +8059,108 @@ mod token_usage_metric {
             core.mocker_metrics().sglang_token_usage,
             used as f64 / cache.total_tokens() as f64
         );
+    }
+}
+
+/// SGLang EAGLE keys radix pages by bigrams, so a cached page needs one
+/// materialized lookahead token; the scheduler passes raw extents and the KV
+/// manager applies that lookahead once.
+mod eagle_bigram_keys {
+    use super::*;
+
+    fn core(page_size: usize, eagle: bool, lpm: bool) -> SglangCore {
+        let mut args = test_args(64, page_size, 4096);
+        if eagle {
+            args.aic_nextn = Some(2);
+            args.aic_nextn_accept_rates = Some("1,1".into());
+        }
+        if lpm {
+            args.sglang.as_mut().unwrap().schedule_policy = Some("lpm".into());
+        }
+        SglangCore::new(args)
+    }
+
+    /// Run until drained; return each admission's reused input tokens by request.
+    fn drain(core: &mut SglangCore, now_ms: &mut f64) -> Vec<(Uuid, usize)> {
+        let mut reused = Vec::new();
+        for _ in 0..1024 {
+            if core.is_drained() {
+                return reused;
+            }
+            let pass = core.execute_hidden_pass(*now_ms);
+            *now_ms = pass.end_ms;
+            reused.extend(
+                pass.admissions
+                    .iter()
+                    .map(|admission| (admission.uuid, admission.reused_input_tokens)),
+            );
+        }
+        panic!("SGLang core did not drain");
+    }
+
+    /// SGLang `is_eagle()` keys bigrams for EAGLE, EAGLE3 and MTP (NEXTN); ngram and
+    /// draft-model (STANDALONE) speculation keep raw-token keys. Legacy `nextn` is MTP.
+    #[rstest::rstest]
+    #[case(None, 287_360)]
+    #[case(Some("mtp"), 287_360)]
+    #[case(Some("eagle3"), 287_360)]
+    #[case(Some("ngram"), 287_424)]
+    #[case(Some("draft_model"), 287_424)]
+    fn speculation_kind_selects_bigram_keys(#[case] kind: Option<&str>, #[case] reused: usize) {
+        let mut args = test_args(8192, 64, 16_384);
+        args.aic_nextn = Some(2);
+        args.aic_nextn_accept_rates = Some("1,1".into());
+        args.speculation_kind = kind.map(str::to_owned);
+        let mut core = SglangCore::new(args);
+        let mut now_ms = 0.0;
+        core.receive(direct_request((0..287_424).collect(), 1));
+        drain(&mut core, &mut now_ms);
+        let id = core.receive(direct_request((0..287_424 + 640).collect(), 1));
+        assert_eq!(drain(&mut core, &mut now_ms), [(id, reused)]);
+    }
+
+    #[rstest::rstest]
+    fn extension_reuses_the_page_its_lookahead_completes(#[values(false, true)] eagle: bool) {
+        let mut core = core(64, eagle, false);
+        let mut now_ms = 0.0;
+        let warm: Vec<u32> = (0..65).collect();
+        core.receive(direct_request(warm, 1));
+        drain(&mut core, &mut now_ms);
+        let extended: Vec<u32> = (0..130).collect();
+        let id = core.receive(direct_request(extended, 1));
+        assert_eq!(drain(&mut core, &mut now_ms), [(id, 64)]);
+    }
+
+    #[rstest::rstest]
+    fn shorter_prefix_of_a_cached_prompt_completes(#[values(false, true)] eagle: bool) {
+        let mut core = core(4, eagle, false);
+        let mut now_ms = 0.0;
+        core.receive(direct_request((0..8).collect(), 1));
+        drain(&mut core, &mut now_ms);
+        let id = core.receive(direct_request((0..6).collect(), 1));
+        assert_eq!(drain(&mut core, &mut now_ms), [(id, 4)]);
+        assert!(core.is_drained());
+    }
+
+    #[rstest::rstest]
+    fn longest_prefix_order_compares_queued_prompts_by_raw_tokens(
+        #[values(false, true)] eagle: bool,
+    ) {
+        // A cold 64-token prompt has no complete bigram page at 64-token pages.
+        let mut core = core(64, eagle, true);
+        let cold: Vec<u32> = (0..64).collect();
+        let mut lookahead = cold.clone();
+        lookahead.push(7);
+        let mut other: Vec<u32> = (1000..1064).collect();
+        other.push(8);
+        let first = core.receive(direct_request(cold, 1));
+        let duplicate = core.receive(direct_request(lookahead, 1));
+        let distinct = core.receive(direct_request(other, 1));
+        apply_schedule_policy(&mut core.waiting, &core.kv_manager, &core.config);
+        let order: Vec<_> = core.waiting.iter().map(|req| req.uuid).collect();
+        // The second prompt repeats the first one's raw duplicate-check prefix.
+        assert_eq!(order, [first, distinct, duplicate]);
+        let mut now_ms = 0.0;
+        drain(&mut core, &mut now_ms);
     }
 }

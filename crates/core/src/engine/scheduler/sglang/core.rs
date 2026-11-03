@@ -806,6 +806,7 @@ impl SglangCore {
             self.config.block_size,
             output_storage_hint,
             self.config.enable_prefix_caching,
+            self.config.bigram_cache_keys,
         );
         // Admission, retraction and speculative decode all consume this budget.
         request.max_output_tokens = max_output_tokens;

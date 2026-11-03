@@ -1406,6 +1406,12 @@ pub struct EngineConfig {
     /// non-speculative prefix-cache rules (no trailing-block drop).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_eagle_block_drop: bool,
+    /// Canonical `engine.speculation` kind, set when the speculative role is
+    /// resolved so the materialized descriptor keeps it; absent for legacy
+    /// `nextn` (MTP). SGLang keys its radix cache by EAGLE bigrams only for
+    /// EAGLE-family kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculation_kind: Option<String>,
     /// Scheduler role.
     pub worker_type: WorkerType,
     /// Decode preemption victim order.
@@ -1528,6 +1534,8 @@ struct EngineConfigWire {
     aic_mtp_seed: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disable_eagle_block_drop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speculation_kind: Option<String>,
     #[serde(default)]
     worker_type: WorkerType,
     #[serde(default)]
@@ -1616,6 +1624,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             aic_nextn_accept_rates: wire.aic_nextn_accept_rates,
             aic_mtp_seed: wire.aic_mtp_seed,
             disable_eagle_block_drop: wire.disable_eagle_block_drop,
+            speculation_kind: wire.speculation_kind,
             worker_type: wire.worker_type,
             preemption_mode: wire.preemption_mode,
             emit_kv_events: wire.emit_kv_events,
@@ -1670,6 +1679,7 @@ impl Default for EngineConfig {
             aic_nextn_accept_rates: None,
             aic_mtp_seed: default_aic_mtp_seed(),
             disable_eagle_block_drop: false,
+            speculation_kind: None,
             worker_type: WorkerType::Aggregated,
             preemption_mode: PreemptionMode::Lifo,
             emit_kv_events: false,

@@ -245,6 +245,9 @@ pub(crate) struct MockEngineArgs {
     /// MTP keeps vLLM's non-speculative prefix-cache rules.
     #[builder(default = "false")]
     pub disable_eagle_block_drop: bool,
+    /// Canonical `engine.speculation` kind; `None` for legacy `nextn` (MTP).
+    #[builder(default = "None")]
+    pub speculation_kind: Option<String>,
     #[builder(default = "None")]
     pub kv_transfer_bytes_per_token: Option<usize>,
     #[builder(default = "None")]
