@@ -19,9 +19,49 @@ The upstream TP4 transfer example uses an NVFP4 checkpoint.
 Use Dynamo 1.7.0 with the TRT-LLM GPU timing change applied and the
 TRT-LLM 1.4.0rc2 PyTorch backend. The base linux/amd64 image is
 `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime@sha256:f49b925f4b87dddc8e4ce22bfdfa263720608fcad57126b56fa240032b380157`.
-Run `python3 -m dynamo.trtllm --help` in the worker environment and check
-that `--fpm-timing-source` offers `gpuForwardTimeMS`. Save the publisher
-revision and image digest with the capture.
+The pilot producer is Dynamo commit
+`a00ba2c9b06ad7fd16028665da8f3edcdd19218d`, based on
+`1a96a04cc606e5f36c5a473f5127cf9b860679c2` (v1.7.0). If using the
+pilot Git bundle, first fetch its producer ref into a Dynamo checkout
+containing v1.7.0:
+
+```bash
+git -C "$DYNAMO_SRC" bundle verify "$DYNAMO_BUNDLE"
+git -C "$DYNAMO_SRC" fetch "$DYNAMO_BUNDLE" refs/heads/codex/trtllm-fpm-gpu-timing
+```
+
+Use an image built with this producer or apply its four Python modules to
+a disposable writable copy of the pinned image. In that copy, mount the
+Dynamo source checkout read-only and run these commands in Bash. The
+comparison checks all four installed files against the release before
+replacing any of them.
+
+```bash
+source /opt/dynamo/venv/bin/activate
+(
+  set -euo pipefail
+  base=1a96a04cc606e5f36c5a473f5127cf9b860679c2
+  producer=a00ba2c9b06ad7fd16028665da8f3edcdd19218d
+  subtree=components/src/dynamo/trtllm
+  modules=(backend_args.py constants.py publisher.py workers/llm_worker.py)
+  pkg=$(python3 -c 'from importlib.util import find_spec; print(next(iter(find_spec("dynamo.trtllm").submodule_search_locations)))')
+  staging=$(mktemp -d)
+  for commit in "$base" "$producer"; do
+    mkdir "$staging/$commit"
+    git -C "$DYNAMO_SRC" archive "$commit:$subtree" -- "${modules[@]}" | tar -x -C "$staging/$commit"
+  done
+  for module in "${modules[@]}"; do cmp "$pkg/$module" "$staging/$base/$module"; done
+  for module in "${modules[@]}"; do
+    cp "$staging/$producer/$module" "$pkg/$module"
+    cmp "$pkg/$module" "$staging/$producer/$module"
+  done
+)
+python3 -m dynamo.trtllm --help
+```
+
+Check the help lists `--fpm-timing-source` with `gpuForwardTimeMS`.
+Use the same Python environment for serving. Save the publisher revision,
+module hashes and image digest with the capture.
 
 In Bash, set `MODEL_PATH` to the local pinned snapshot and `RUN` to a new,
 absolute path on a writable volume. All processes in these examples share a
