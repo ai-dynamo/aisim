@@ -129,6 +129,7 @@ export DYN_FPM_MAX_SEGMENTS=64  # size retention for your full run
 | --- | --- | --- |
 | vLLM | Verify its native instrumented scheduler is active. Keep the role `aggregated` for prefill, decode and mixed batches. | Enable capture on both roles, with separate output prefixes and worker identities. Use real KV transfer. |
 | SGLang | Verify forward-pass metrics are enabled and scheduled-prefill counters are correct. The qualified recipe uses serial scheduling with overlap disabled. | Apply those producer checks to both roles, with separate GPUs and reachable KV-transfer addresses. |
+| TRT-LLM pilot | Enable same-batch GPU timing on the PyTorch worker and verify its seconds-valued labels against raw engine stats. | Use separate native trace prefixes and verify a completed request's NIXL transfer. See the [TRT-LLM launch examples](native-trtllm-setup.md). |
 
 For separate roles, the optional [P/D setup reference](native-pd-setup.md) gives
 tested runtime pins and launch settings; use [P/D troubleshooting](native-pd-troubleshooting.md)
@@ -173,6 +174,7 @@ plus that capture change with TRT-LLM 1.4.0rc2's PyTorch backend. Pin
 `deepseek-ai/DeepSeek-V4.1-Flash` and its tokenizer at revision
 `fb2764a5cf321eaa5070ca8f9e892818f477c16d` for both deployments. The
 original checkpoint on four B200s per worker requires a serving pilot.
+[Single-host launch examples](native-trtllm-setup.md) ·
 [Model revision](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/fb2764a5cf321eaa5070ca8f9e892818f477c16d)
 
 | Deployment | Worker configuration |
