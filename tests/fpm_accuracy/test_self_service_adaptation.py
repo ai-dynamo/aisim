@@ -36,6 +36,7 @@ def adaptation(tmp_path, monkeypatch, request):
     rows = [
         {
             "version": 1,
+            "worker_id": "test-worker",
             "dp_rank": 0,
             "counter_id": index,
             "wall_time": 0.01 + index / 1000,
@@ -168,10 +169,43 @@ def test_adaptation_predicts_before_feedback_and_persists_restorable_outputs(ada
     assert receipt["last_admitted_observation_index"] == 1
     assert receipt["flushed_updates"] is flush
     assert receipt["restored_prediction_ms"] == 12.0 + flush
+    assert "predictions" not in receipt
+    assert not (case.output / "predictions.jsonl").exists()
     assert json.loads(capsys.readouterr().out) == {"output_dir": str(case.output), **receipt}
     assert case.source.read_bytes() == original_feedback
     assert list(case.seed.iterdir()) == [case.seed / "original.txt"]
     assert (case.seed / "original.txt").read_text() == "keep the original seed"
+
+
+def test_record_predictions_pairs_the_frozen_seed_with_each_pre_update_estimate(adaptation):
+    case = adaptation
+    case.invoke("--record-predictions")
+    online, frozen, restored = case.models
+    assert not frozen.rows
+    assert frozen.config["estimator_config"]["fpm_learned"] == {
+        "checkpoint_path": str(case.seed),
+        "adaptation": "frozen",
+    }
+    path = case.output / "predictions.jsonl"
+    scores = [json.loads(line) for line in path.read_text().splitlines()]
+    receipt = json.loads((case.output / "adaptation.json").read_text())
+    assert receipt["predictions"] == {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert receipt["admitted_observations"] == len(scores) == len(case.rows)
+    for index, score in enumerate(scores):
+        assert frozen.events[index][1] == online.events[2 * index][1]
+        assert "wall_time" not in frozen.events[index][1][0]
+        assert score == {
+            "observation_index": index,
+            "worker_id": "test-worker",
+            "dp_rank": 0,
+            "counter_id": index,
+            "workload_kind": "pure_decode",
+            "wall_time": case.rows[index]["wall_time"],
+            "frozen_prediction_ms": 10.0,
+            "adaptive_prediction_ms": 10.0 + index,
+        }
+    assert restored.rows == online.rows
+    assert not (case.output / "predictions.jsonl.partial").exists()
 
 
 @pytest.mark.parametrize("problem", ["role", "missing_seed", "inside_seed", "existing_output", "empty_feedback"])
@@ -249,3 +283,13 @@ def test_restore_mismatch_leaves_partial_outputs_without_success_receipt(adaptat
     assert not (case.output / "restore-config.json").exists()
     assert not (case.output / "adaptation.json").exists()
     assert not capsys.readouterr().out
+
+
+def test_record_predictions_finishes_only_after_restore_succeeds(adaptation):
+    case = adaptation
+    case.restore_delta = 1
+    with pytest.raises(RuntimeError, match="Restored prediction does not match"):
+        case.invoke("--record-predictions")
+    assert (case.output / "predictions.jsonl.partial").is_file()
+    assert not (case.output / "predictions.jsonl").exists()
+    assert not (case.output / "adaptation.json").exists()

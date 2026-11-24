@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import math
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 
@@ -55,10 +56,15 @@ def main():
     parser.add_argument("--role", choices=("aggregated", "prefill", "decode"), required=True)
     parser.add_argument("--output-dir", type=Path, required=True, help="new directory for this adaptation attempt")
     parser.add_argument("--flush-updates", action="store_true", help="fit a pending partial update batch before saving")
+    parser.add_argument(
+        "--record-predictions",
+        action="store_true",
+        help="write predictions.jsonl with frozen and adaptive estimates before each feedback update",
+    )
     args = parser.parse_args()
 
     from aisim_core.sdk import RustForwardPassPerfModel
-    from aisim_core.sdk.fpm_learned import iter_fpm_records
+    from aisim_core.sdk.fpm_learned import classify_workload, iter_fpm_records
 
     run, role, output = args.run_dir.resolve(), args.role, args.output_dir.resolve()
     source = run / "selected" / f"{role}.online.jsonl"
@@ -78,17 +84,39 @@ def main():
         "correction": {"enabled": False},
     }
     online = RustForwardPassPerfModel.best_available(config)
+    pending_predictions = output / "predictions.jsonl.partial"
+    if args.record_predictions:
+        frozen_config = deepcopy(online.diagnostics()["provenance"]["config"])
+        frozen_config["estimator_config"]["fpm_learned"]["adaptation"] = "frozen"
+        frozen = RustForwardPassPerfModel.best_available(frozen_config)
+
     admitted, query = 0, None
-    for row in iter_fpm_records([source]):
-        if not compatible_busy(row, role):
-            raise ValueError(f"Feedback observation {admitted} is not role-compatible busy work")
-        query = [{key: value for key, value in row.items() if key != "wall_time"}]
-        prediction = online.estimate_forward_pass_time_ms(query)
-        if prediction is None or not math.isfinite(prediction) or prediction <= 0:
-            raise ValueError(f"No valid prediction for feedback observation {admitted}; inspect seed stores")
-        # Predict before the measured seconds-valued label enters fitting state.
-        online.tune_with_fpms([[row]])
-        admitted += 1
+    with pending_predictions.open("x", encoding="utf-8") if args.record_predictions else nullcontext() as scores:
+        for row in iter_fpm_records([source]):
+            if not compatible_busy(row, role):
+                raise ValueError(f"Feedback observation {admitted} is not role-compatible busy work")
+            query = [{key: value for key, value in row.items() if key != "wall_time"}]
+            prediction = online.estimate_forward_pass_time_ms(query)
+            if prediction is None or not math.isfinite(prediction) or prediction <= 0:
+                raise ValueError(f"No valid prediction for feedback observation {admitted}; inspect seed stores")
+            if scores is not None:
+                baseline = frozen.estimate_forward_pass_time_ms(query)
+                if baseline is None or not math.isfinite(baseline) or baseline <= 0:
+                    raise ValueError(f"No valid frozen prediction for feedback observation {admitted}")
+                record = {
+                    "observation_index": admitted,
+                    "worker_id": row["worker_id"],
+                    "dp_rank": row["dp_rank"],
+                    "counter_id": row.get("counter_id"),
+                    "workload_kind": classify_workload(query, role),
+                    "wall_time": row["wall_time"],
+                    "frozen_prediction_ms": baseline,
+                    "adaptive_prediction_ms": prediction,
+                }
+                scores.write(json.dumps(record, allow_nan=False) + "\n")
+            # Predict before the measured seconds-valued label enters fitting state.
+            online.tune_with_fpms([[row]])
+            admitted += 1
     if admitted != source_rows or fingerprint(source) != (source_hash, source_rows):
         raise ValueError("Feedback changed or the parser skipped records; inspect the validated source")
     if args.flush_updates:
@@ -119,6 +147,10 @@ def main():
         "restored_prediction_ms": actual,
         "restore_check": "last observation prediction only; not an accuracy qualification",
     }
+    if args.record_predictions:
+        predictions = output / "predictions.jsonl"
+        pending_predictions.rename(predictions)
+        receipt["predictions"] = {"file": predictions.name, "sha256": fingerprint(predictions)[0]}
     write_json(output / "adaptation.json", receipt)
     print(json.dumps({"output_dir": str(output), **receipt}, indent=2))
 

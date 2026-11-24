@@ -165,6 +165,52 @@ per-request length lists or variance estimates. The trainer converts the
 seconds-valued `wall_time` to a millisecond target internally. Keep the raw
 label in seconds when supplying feedback through the API too.
 
+### TRT-LLM GPU-forward pilot
+
+Use a Dynamo TRT-LLM worker build that exposes `--fpm-timing-source` in
+`python3 -m dynamo.trtllm --help`. The proposed baseline pairs Dynamo 1.7.0
+plus that capture change with TRT-LLM 1.4.0rc2's PyTorch backend. Pin
+`deepseek-ai/DeepSeek-V4.1-Flash` and its tokenizer at revision
+`fb2764a5cf321eaa5070ca8f9e892818f477c16d` for both deployments. The
+original checkpoint on four B200s per worker requires a serving pilot.
+[Model revision](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/fb2764a5cf321eaa5070ca8f9e892818f477c16d)
+
+| Deployment | Worker configuration |
+| --- | --- |
+| Aggregated | One four-B200 worker. Set `tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`, `pipeline_parallel_size: 1`, `enable_attention_dp: false`, `disable_overlap_scheduler: true` and `iter_perf_stats_interval: 1` in its `--extra-engine-args` YAML. Disable speculation. |
+| P/D | Use the same checkpoint and parallelism per role on disjoint sets of four B200s. Set `--disaggregation-mode prefill` and `--disaggregation-mode decode` on the respective workers, with a NIXL cache transceiver on both. Save each role's resolved engine configuration, including its actual cache format and limits. |
+
+Set the following on every measured worker alongside the full trace settings
+above. Use separate output prefixes for the aggregated, prefill and decode roles.
+
+```bash
+export DYN_TRTLLM_FPM_TIMING_SOURCE=gpuForwardTimeMS
+```
+
+The setting selects the timer for the worker's entire published FPM stream.
+Record the worker image digest, publisher revision and timing source. During
+the smoke, compare raw engine stats with the exported counters and
+`wall_time = gpuForwardTimeMS / 1000` for the same pass. Include a request
+after idle and one spanning multiple prefill chunks. Record skipped queue
+snapshots and busy rows lacking valid GPU timings. The standard
+`iterLatencyMS` may include host waiting and spans multiple engine loops under
+overlap. Retain transfer evidence from a completed multi-token P/D request
+and busy rows from each worker. [TRT-LLM timer](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tensorrt_llm/_torch/pyexecutor/py_executor.py#L2879-L2881)
+
+Use three distinct capture windows per deployment and `backend: trtllm` in
+each role identity. Validate and prepare the first window using step 2.
+In step 3 pass both selected partitions, `ROLE.train.jsonl` and
+`ROLE.test.jsonl`, to `train --fpm` with `--holdout-frac 0` to fit all
+accepted seed rows. Prepare the second window in a separate run directory
+and pass both of its partitions to `evaluate --fpm` with the frozen B
+model. A claim about mixed batches requires observed mixed work in both the
+seed and the independent evaluation.
+
+Keep the third window's files distinct and verify that it starts after the
+second window ends. Use step 5 in the original training directory to score
+and adapt from these later observations. Preserve the native scheduled
+counters and GPU label convention across all three windows.
+
 ### Smoke, then run your workload
 
 Save a short request as `short.json`, replacing the model ID:
@@ -495,6 +541,15 @@ The output directory contains `model.json`, `checkpoint/`, a restore
 configuration and an adaptation receipt. The public
 [online fitting and persistence APIs](../fpm_ml/learned-forward-pass-model.md#online-tree-adaptation)
 provide these operations; a restore check does not qualify prediction accuracy.
+
+Pass `--record-predictions` to also score a frozen copy of the initial seed
+on each feedback observation. The example writes `predictions.jsonl` after
+it verifies the feedback file and restores the adapted checkpoint. Each row
+contains the zero-based observation index, worker and rank, native counter,
+workload class, measured `wall_time` in seconds and the two pre-update
+predictions in milliseconds. The receipt binds the prediction file and the
+ordered feedback input by SHA256. Use the source index to inspect the
+original measurement. A failed attempt can leave a `.partial` file.
 
 Saving retains pending fitting rows. Add `--flush-updates` only when you intend
 to fit a partial update batch. Preserve the model trained offline for comparison.
