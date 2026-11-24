@@ -106,6 +106,7 @@ cuda_graph_config:
   enable_padding: true
   batch_sizes: [1, 2, 4, 8]
 kv_cache_config:
+  host_cache_size: 0
   tokens_per_block: 128
   enable_block_reuse: false
   enable_partial_reuse: false
@@ -149,9 +150,14 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 DYN_SYSTEM_PORT=8081 DYN_FPM_OUTPUT_PATH="$RUN/aggr
 ```
 
 For P/D, start one worker per role with disjoint GPU masks. Both use
-the NIXL Python transceiver, UCX, and a 2 GiB pinned host KV cache tier
-per worker. The pilot saves transfer CSVs under each role's `transfers/`
-directory and records request-to-engine ID mappings in the worker logs.
+the NIXL Python transceiver and UCX. The override enables a 2 GiB host
+KV tier per TP rank, or 8 GiB per role and 16 GiB across both roles.
+The common YAML explicitly disables this tier for aggregated serving.
+Reserve additional host RAM for checkpoint loading, pinned model tables
+and engine warmup. The runtime can size an unspecified KV tier using
+node memory even if the job has a lower cgroup limit. The pilot saves
+transfer CSVs under each role's `transfers/` directory and records
+request-to-engine ID mappings in the worker logs.
 
 ```bash
 mkdir -p "$RUN"/{prefill,decode}/traces
