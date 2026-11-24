@@ -163,6 +163,33 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 DYN_SYSTEM_PORT=8082 DYN_FPM_OUTPUT_PATH="$RUN/deco
   worker decode --disaggregation-mode decode --override-engine-args "$pd" >"$RUN/decode.log" 2>&1 & decode=$!
 ```
 
+### Start ranks explicitly on Slurm
+
+On a host where the default TRT-LLM executor stalls while spawning its MPI
+children, start the four ranks with the release's `trtllm-llmapi-launch`.
+Use the image's matching Open MPI binaries and libraries. On a single
+Pyxis node, launch the container with `srun --mpi=none` and run each local
+`mpirun` outside the outer task's MPI rank environment. Set each role's
+GPU mask and its transfer variables before starting `mpirun` so that
+every rank inherits them. With an MPI environment allowlist, also pass
+the role's `DYN_*`, NIXL and transfer-report settings explicitly with
+`-x NAME`. P/D uses two independent four-rank groups.
+[TRT-LLM Slurm launcher](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/examples/disaggregated/README.md#use-slurm)
+
+For that launch mode, replace the final `exec python3` in the Bash
+`worker` function with the following command. The application writes its
+PID before starting Dynamo. After the client drains, signal the PID in
+`$RUN/$role/app.pid` and wait for the outer launcher to exit. This lets
+the worker close its native traces. A root-mapped container requires the
+Open MPI root-launch settings for that environment.
+
+```bash
+exec mpirun --bind-to none -np 4 -x CUDA_VISIBLE_DEVICES trtllm-llmapi-launch \
+  bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' bash "$RUN/$role/app.pid" \
+  python3 "${entry[@]}" --model-path "$MODEL_PATH" --served-model-name "$MODEL" \
+  --extra-engine-args "$RUN/engine.yaml" --kv-block-size 128 --gpus-per-node 4 "$@"
+```
+
 ## Qualify the native capture
 
 The smoke client waits for the named model at `/v1/models` and issues nine
