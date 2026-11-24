@@ -7,10 +7,13 @@ SPDX-License-Identifier: Apache-2.0
 
 This is the pilot configuration for the original `deepseek-ai/DeepSeek-V4.1-Flash`
 checkpoint and tokenizer at revision `fb2764a5cf321eaa5070ca8f9e892818f477c16d`.
-It targets four B200s for aggregated serving and eight on one host for separate
-prefill and decode. The original checkpoint needs a GPU timing check on each
-role and a completed P/D transfer before using its data for training.
-The upstream TP4 transfer example uses an NVFP4 checkpoint.
+The original checkpoint served on four B200s for aggregated inference and
+eight on one host for separate prefill and decode. The pilot matched the GPU
+timer and all five counters on 99 aggregated, 8 prefill and 106 decode passes.
+A 3,072-token prompt completed across the P/D pair with positive KV transfer
+receipts on all four decode ranks. Repeat the timing and transfer checks
+below when qualifying another deployment. The upstream TP4 transfer example
+uses an NVFP4 checkpoint.
 [Checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/fb2764a5cf321eaa5070ca8f9e892818f477c16d) ·
 [Upstream P/D test](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/disaggregated/test_disaggregated.py#L3056-L3123)
 
@@ -181,6 +184,13 @@ every rank inherits them. With an MPI environment allowlist, also pass
 the role's `DYN_*`, NIXL and transfer-report settings explicitly with
 `-x NAME`. P/D uses two independent four-rank groups.
 [TRT-LLM Slurm launcher](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/examples/disaggregated/README.md#use-slurm)
+
+The measured single-node runs used 48 CPUs and 1,000 GiB of host RAM for
+aggregated serving, and 96 CPUs and 1,800 GiB for the P/D pair. An earlier
+aggregated launch reached a 500 GiB host-memory limit during startup.
+Both topologies set `OMPI_MCA_pml=ob1`,
+`OMPI_MCA_btl=self,tcp` and `OMPI_MCA_btl_tcp_if_include=lo` for MPI
+control traffic on that host. P/D transferred KV blocks with NIXL/UCX.
 
 For that launch mode, replace the final `exec python3` in the Bash
 `worker` function with the following command. The application writes its
