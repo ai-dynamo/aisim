@@ -617,6 +617,8 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
     def __init__(self, branch: BranchSpace, *, seed: int, bound: _QualifyingBound | None = None) -> None:
         super().__init__(replace(branch, prefer_smallest=True), seed=seed)
         self._bound = bound if bound is not None else _QualifyingBound()
+        self._pruned_bound: int | None = None
+        self._visits: dict[tuple[str, Any], int] = {}
         self._selectors = tuple(dict.fromkeys(condition.selector for condition in branch.conditional_dimensions))
         self._unvisited = (
             {canonical_json(values) for values in product(*(branch.knob_choices[name] for name in self._selectors))}
@@ -638,10 +640,29 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
         return self._bound.gpus is None or parallel_config.total_gpus <= self._bound.gpus
 
     def _prune(self) -> None:
-        if self._bound.gpus is None:
+        if self._bound.gpus == self._pruned_bound:
             return
         self._arms = deque(arm for arm in self._arms if self._within_bound(arm[1]))
         self._retries = deque(retry for retry in self._retries if self._within_bound(retry.parallel_config))
+        self._pruned_bound = self._bound.gpus
+
+    @property
+    def next_priority(self) -> tuple[int, int] | None:
+        """Next coverage pass and GPU count, without consuming a suggestion.
+
+        Passes take precedence so a continuous small arm cannot starve larger
+        topologies in other arms. Match RandomBranchSampler's single-slot retry
+        choice, including its alternation between retries and fresh candidates.
+        """
+        self._prune()
+        if self._retries and self._retry_before_fresh(1):
+            suggestion = self._retries[0]
+            backend, parallel = suggestion.selection["backend"], suggestion.parallel_config
+        elif self._arms:
+            backend, parallel, _, _ = self._arms[0]
+        else:
+            return None
+        return self._visits.get((backend, parallel), 0), parallel.total_gpus
 
     @property
     def exhausted(self) -> bool:
@@ -656,6 +677,8 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
         suggestions = super().suggest(count)
         for suggestion in suggestions:
             self._unvisited.discard(canonical_json([suggestion.selection[name] for name in self._selectors]))
+            pair = suggestion.selection["backend"], suggestion.parallel_config
+            self._visits[pair] = self._visits.get(pair, 0) + 1
         return suggestions
 
     def retry(self, suggestion: Suggestion) -> None:
@@ -946,7 +969,8 @@ class ConditionalBranchSampler:
     The installed Vizier designers reject hierarchical search spaces.  Each
     selector assignment therefore owns a normal flat sampler study, while this
     facade preserves the external one-branch lifecycle and delegates observations
-    to the arm that produced the suggestion.
+    to the arm that produced the suggestion. Smallest-first samplers instead
+    share ascending-GPU coverage order across arms, with round-robin ties.
     """
 
     def __init__(
@@ -975,9 +999,51 @@ class ConditionalBranchSampler:
         if not self._samplers:
             raise ValueError("a conditional branch must produce at least one selector arm")
 
+    def _wrap(self, arm_index: int, inner: Suggestion) -> Suggestion:
+        if arm_index in self._fixed_arms:
+            self._used_fixed_arms.add(arm_index)
+        return Suggestion(
+            selection=inner.selection,
+            parallel_config=inner.parallel_config,
+            handle=_ConditionalSuggestionHandle(arm_index, inner),
+            projection=inner.projection,
+            infeasible_reason=inner.infeasible_reason,
+        )
+
+    def _suggest_smallest_first(self, count: int) -> list[Suggestion]:
+        suggestions = []
+        stalled = set()
+        while len(suggestions) < count:
+            priorities = []
+            for offset in range(len(self._samplers)):
+                index = (self._cursor + offset) % len(self._samplers)
+                sampler = self._samplers[index]
+                if (
+                    index not in stalled
+                    and index not in self._used_fixed_arms
+                    and isinstance(sampler, SmallestFirstBranchSampler)
+                ):
+                    priority = sampler.next_priority
+                    if priority is not None:
+                        priorities.append((priority, index))
+            if not priorities:
+                break
+            # min() preserves round-robin order for equal priorities. Advance
+            # one arm at a time so a batch also respects the global order.
+            _, arm_index = min(priorities, key=lambda item: item[0])
+            batch = self._samplers[arm_index].suggest(1)
+            self._cursor = (arm_index + 1) % len(self._samplers)
+            if batch:
+                suggestions.append(self._wrap(arm_index, batch[0]))
+            else:
+                stalled.add(arm_index)
+        return suggestions
+
     def suggest(self, count: int) -> list[Suggestion]:
         if count <= 0:
             return []
+        if self.branch.prefer_smallest:
+            return self._suggest_smallest_first(count)
         size = len(self._samplers)
         active = deque(
             index
@@ -1011,17 +1077,7 @@ class ConditionalBranchSampler:
             inner = next(batches[arm_index], None)
             if inner is None:
                 continue
-            if arm_index in self._fixed_arms:
-                self._used_fixed_arms.add(arm_index)
-            suggestions.append(
-                Suggestion(
-                    selection=inner.selection,
-                    parallel_config=inner.parallel_config,
-                    handle=_ConditionalSuggestionHandle(arm_index, inner),
-                    projection=inner.projection,
-                    infeasible_reason=inner.infeasible_reason,
-                )
-            )
+            suggestions.append(self._wrap(arm_index, inner))
         return suggestions
 
     @property
@@ -1065,8 +1121,10 @@ def make_branch_sampler(
     """Construct the default (Vizier) sampler for a branch. ``objectives`` (name, maximize)
     pairs default to a single maximized ``"objective"``; pass >=2 for a Pareto study."""
 
-    if branch.prefer_smallest:
+    if branch.prefer_smallest and not branch.prefill_interval_choices:
         return SmallestFirstBranchSampler(branch, seed=seed)
+
+    bound = _QualifyingBound() if branch.prefer_smallest else None
 
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
         if flat_branch.prefer_smallest:
