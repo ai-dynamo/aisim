@@ -208,6 +208,17 @@ impl G1Manager {
         self.inner.can_compute(lease, computed_tokens, slot_tokens)
     }
 
+    pub(crate) fn can_continue_prefill(
+        &self,
+        lease: &BlockRequestLease,
+        sequence: &RequestSequence,
+        computed_tokens: usize,
+        budget: PrefillBudget,
+    ) -> bool {
+        self.inner
+            .can_continue_prefill(lease, sequence, computed_tokens, budget)
+    }
+
     pub(crate) fn decode_requirement(
         &self,
         lease: &BlockRequestLease,

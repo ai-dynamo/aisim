@@ -1034,105 +1034,48 @@ impl VllmKvManager {
             junction,
             budget,
         );
-        if let Some(state) = &self.state_cache {
-            let full_budget: PrefillBudget = budget.total.into();
-            let full_checkpoint_end = if budget.remaining == budget.total {
-                checkpoint_end
-            } else {
-                self.admission_checkpoint_end(
+        if self.state_cache.is_some() {
+            let peak = |budget, checkpoint_end| {
+                self.state_prefill_peak(
+                    sequence,
                     cost.cached_tokens,
-                    prompt_tokens,
-                    known_tokens,
                     junction,
-                    full_budget,
+                    budget,
+                    checkpoint_end,
                 )
+                // A partial-page restore also holds its source token page.
+                .saturating_add(usize::from(
+                    !cost.cached_tokens.is_multiple_of(self.block_size),
+                ))
             };
-            let peak = |first_budget: usize, checkpoint: Option<usize>| {
-                // Only scheduled stops can force a second working state. In
-                // particular, a non-final chunk uses its block-floored end.
-                let (split_rotates, first_checkpoint) =
-                    state.align_block_size.map_or((false, false), |block| {
-                        let plan = StatePrefillConfig {
-                            block_size: block,
-                            unit: self.prefix_match_unit.unwrap_or(block),
-                            token_budget: budget.total,
-                            prefill_checkpoint: state.prefill_checkpoint,
-                            speculative_drop: state.speculative_drop(),
-                        };
-                        let (tokens, checkpoint) = plan.plan(
-                            cost.cached_tokens,
-                            prompt_tokens,
-                            known_tokens,
-                            known_tokens
-                                .saturating_sub(cost.cached_tokens)
-                                .min(first_budget),
-                            junction,
-                        );
-                        let first_end = cost.cached_tokens + tokens;
-                        let rotates = first_end < known_tokens
-                            && first_end.saturating_sub(1) / block
-                                < known_tokens.saturating_sub(1) / block;
-                        (rotates, checkpoint.is_some())
-                    });
-                // A retained sub-block state also needs copy-on-write even
-                // when both chunks target the same physical state slot.
-                let retains_state = state.align_block_size.is_some_and(|block| {
-                    let (last_full, resend_full, tail) = state_boundaries(
-                        prompt_tokens,
-                        block,
-                        self.prefix_match_unit.unwrap_or(block),
-                        state.speculative_drop(),
-                    );
-                    [last_full, resend_full, tail]
-                        .into_iter()
-                        .any(|stop| 0 < stop && stop < known_tokens)
-                });
-                let copies = if cost.cached_tokens > 0
-                    || split_rotates
-                    || (retains_state && checkpoint.is_none())
-                {
-                    2
-                } else {
-                    1
-                };
-                let working_peak =
-                    token_blocks.saturating_add(state.blocks_per_state.saturating_mul(copies));
-                // A cold first pass has no previous working state. Its
-                // checkpoint is released before a later pass rotates the
-                // working state, so price those complete footprints apart.
-                // Warm restores and later checkpoint passes still hold their
-                // source state through the checkpoint's forward pass.
-                let checkpoint_peak = checkpoint.map_or(0, |end| {
-                    let working_copies = if first_checkpoint && cost.cached_tokens == 0 {
-                        1
-                    } else {
-                        copies
-                    };
-                    end.div_ceil(self.block_size)
-                        .saturating_add(state.blocks_per_state.saturating_mul(working_copies + 1))
-                });
-                working_peak
-                    .max(checkpoint_peak)
-                    .saturating_add(state.speculative_blocks)
-                    .saturating_add(usize::from(
-                        !cost.cached_tokens.is_multiple_of(self.block_size),
-                    ))
-            };
-            // Feasibility uses an otherwise empty step: sharing a budget must
-            // cause waiting, never permanent rejection of a feasible request.
-            let required_blocks = peak(budget.total, full_checkpoint_end);
+            // Try the available plan first: a smaller first chunk can avoid
+            // a checkpoint that the otherwise-empty-step split would export.
+            let required_blocks = peak(budget, checkpoint_end);
             if known_tokens == 0 || required_blocks > self.pool.capacity() {
+                let full_required_blocks = if budget.remaining == budget.total {
+                    required_blocks
+                } else {
+                    let full_budget = budget.total.into();
+                    let full_checkpoint_end = self.admission_checkpoint_end(
+                        cost.cached_tokens,
+                        prompt_tokens,
+                        known_tokens,
+                        junction,
+                        full_budget,
+                    );
+                    peak(full_budget, full_checkpoint_end)
+                };
+                if known_tokens > 0 && full_required_blocks <= self.pool.capacity() {
+                    // Only the shared-budget split is infeasible. Preserve
+                    // FIFO waiting until an otherwise empty step can run it.
+                    return AllocationRequirement::Blocks(self.pool.capacity() + 1);
+                }
                 tracing::warn!(
-                    required_blocks,
+                    required_blocks = full_required_blocks,
                     available_blocks = self.pool.capacity(),
                     "state_cache admission peak exceeds KV pool capacity"
                 );
                 return AllocationRequirement::Impossible;
-            }
-            if budget.remaining != budget.total
-                && peak(budget.remaining, checkpoint_end) > self.pool.capacity()
-            {
-                return AllocationRequirement::Blocks(self.pool.capacity() + 1);
             }
         }
         let token_peak = checkpoint_end.map_or(token_blocks, |end| {
@@ -1154,6 +1097,121 @@ impl VllmKvManager {
                 )
                 .saturating_add(self.state_restore_overhead(lease, cost.cached_tokens)),
         )
+    }
+
+    /// Peak of the scheduled prefill phases, including later full-budget
+    /// chunks. Admission and running-prefill decisions share this bound.
+    fn state_prefill_peak(
+        &self,
+        sequence: &RequestSequence,
+        prefill_start: usize,
+        junction: Option<usize>,
+        budget: PrefillBudget,
+        checkpoint_end: Option<usize>,
+    ) -> usize {
+        let state = self.state_cache.as_ref().expect("state prefill peak");
+        let known_tokens = sequence.len();
+        let prompt_tokens = sequence.num_input_tokens();
+        let token_blocks = known_tokens.div_ceil(self.block_size);
+        // Only scheduled stops can force a second working state. In
+        // particular, a non-final chunk uses its block-floored end.
+        let (split_rotates, first_checkpoint) =
+            state.align_block_size.map_or((false, false), |block| {
+                let plan = StatePrefillConfig {
+                    block_size: block,
+                    unit: self.prefix_match_unit.unwrap_or(block),
+                    token_budget: budget.total,
+                    prefill_checkpoint: state.prefill_checkpoint,
+                    speculative_drop: state.speculative_drop(),
+                };
+                let (tokens, checkpoint) = plan.plan(
+                    prefill_start,
+                    prompt_tokens,
+                    known_tokens,
+                    known_tokens
+                        .saturating_sub(prefill_start)
+                        .min(budget.remaining),
+                    junction,
+                );
+                let first_end = prefill_start + tokens;
+                let rotates = first_end < known_tokens
+                    && first_end.saturating_sub(1) / block < known_tokens.saturating_sub(1) / block;
+                (rotates, checkpoint.is_some())
+            });
+        // A retained sub-block state also needs copy-on-write even
+        // when both chunks target the same physical state slot.
+        let retains_state = state.align_block_size.is_some_and(|block| {
+            let (last_full, resend_full, tail) = state_boundaries(
+                prompt_tokens,
+                block,
+                self.prefix_match_unit.unwrap_or(block),
+                state.speculative_drop(),
+            );
+            [last_full, resend_full, tail]
+                .into_iter()
+                .any(|stop| 0 < stop && stop < known_tokens)
+        });
+        let copies =
+            if prefill_start > 0 || split_rotates || (retains_state && checkpoint_end.is_none()) {
+                2
+            } else {
+                1
+            };
+        let working_peak =
+            token_blocks.saturating_add(state.blocks_per_state.saturating_mul(copies));
+        // A cold first pass has no previous working state. Its
+        // checkpoint is released before a later pass rotates the
+        // working state, so price those complete footprints apart.
+        // Warm restores and later checkpoint passes still hold their
+        // source state through the checkpoint's forward pass.
+        let checkpoint_peak = checkpoint_end.map_or(0, |end| {
+            let working_copies = if first_checkpoint && prefill_start == 0 {
+                1
+            } else {
+                copies
+            };
+            end.div_ceil(self.block_size)
+                .saturating_add(state.blocks_per_state.saturating_mul(working_copies + 1))
+        });
+        working_peak
+            .max(checkpoint_peak)
+            .saturating_add(state.speculative_blocks)
+    }
+
+    /// A smaller step budget must not strand a running prefill in a plan
+    /// whose later checkpoint cannot fit even after every peer has finished.
+    pub(crate) fn can_continue_prefill(
+        &self,
+        lease: &BlockRequestLease,
+        sequence: &RequestSequence,
+        computed_tokens: usize,
+        budget: PrefillBudget,
+    ) -> bool {
+        if !self
+            .state_cache
+            .as_ref()
+            .is_some_and(|state| state.align_block_size.is_some() && state.prefill_checkpoint)
+            || budget.remaining == budget.total
+            || computed_tokens
+                >= sequence
+                    .num_input_tokens()
+                    .max(sequence.len().saturating_sub(1))
+        {
+            return true;
+        }
+        let junction = lease.junction();
+        let checkpoint_end = self.admission_checkpoint_end(
+            computed_tokens,
+            sequence.num_input_tokens(),
+            sequence.len(),
+            junction,
+            budget,
+        );
+        // Changing a chunk without exporting a checkpoint preserves the
+        // two-working-state bound already established at admission.
+        checkpoint_end.is_none()
+            || self.state_prefill_peak(sequence, computed_tokens, junction, budget, checkpoint_end)
+                <= self.pool.capacity()
     }
 
     /// Check the actual first chunk, then jump to the final full-budget chunk.

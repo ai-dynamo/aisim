@@ -962,6 +962,14 @@ With both checkpoint options enabled, a recorded shared-prefix junction also
 splits prefill. A junction at token 64 with a 192-token budget instead schedules
 chunks of 64 and 129 tokens: the final chunk exports checkpoint 192, so the
 peak is four token blocks plus three two-block states, or ten blocks.
+Admission checks the first chunk's available token budget before the full-step
+budget. With a 128-token batch budget, a peer leaving 64 tokens permits
+64 + 128 + 1 instead of 128 + 65, so the same 193-token prompt fits in eight
+blocks. Later shared-budget chunks wait if their changed boundary would make
+the remaining prefill exceed the pool. For example, after reaching token 64,
+a peer decoding one token leaves 127 tokens: advancing only to 128 would force
+the ten-block final checkpoint. In a nine-block pool the prefill waits for a
+full 128-token budget and continues to 192, then 193, without that checkpoint.
 For
 example, a 65-token prompt with 64-token blocks, 16 KV bytes per token and a
 1,500-byte state needs two token blocks and two two-block states: six blocks.

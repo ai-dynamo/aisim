@@ -4297,6 +4297,20 @@ impl VllmCore {
         } else {
             None
         };
+        if !from_waiting
+            && mtp.is_none()
+            && !self.kv_manager.can_continue_prefill(
+                &request.sequence.lease,
+                &request.sequence.sequence,
+                effective_computed_before,
+                PrefillBudget {
+                    total: self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                    remaining: *token_budget,
+                },
+            )
+        {
+            return Ok(ScheduleOutcome::SkippedForAlignment);
+        }
         // Recorded at the waiting lookup (see the admission loop).
         let junction = request.sequence.lease.junction();
         let (desired_tokens, prefill_checkpoint) = mtp.map_or_else(

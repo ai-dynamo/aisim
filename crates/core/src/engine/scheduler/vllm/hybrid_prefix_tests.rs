@@ -276,6 +276,114 @@ fn shared_first_pass_budget_waits_instead_of_rejecting_a_feasible_prefill() {
 }
 
 #[test]
+fn shared_first_pass_budget_admits_a_plan_that_full_budget_cannot_fit() {
+    let mut config = args(true, true);
+    config.block_size = 64;
+    config.prefix_match_unit = Some(64);
+    config.max_num_batched_tokens = Some(128);
+    config.num_gpu_blocks = 9;
+    config.state_cache.as_mut().unwrap().bytes_per_request = 1500;
+    validate_state_config(&config);
+    let mut core = VllmCore::new(config);
+    let first = submit(&mut core, 940, (1000..1064).collect(), 1);
+    let candidate = submit(&mut core, 941, (0..193).collect(), 1);
+
+    // The available 64-token first chunk permits 64 + 128 + 1, with an
+    // eight-block peak, even though the full-budget 128 + 65 needs ten.
+    let pass = step(&mut core);
+    assert_eq!(pass.admissions.len(), 2);
+    assert_eq!(reused(&pass, candidate), 0);
+    assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 128);
+    assert!(
+        pass.output_signals
+            .iter()
+            .any(|signal| { signal.uuid == first && signal.completed && !signal.rejected })
+    );
+    assert_eq!(core.state.requests[&candidate].num_computed_tokens, 64);
+    let pass = step(&mut core);
+    assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 128);
+    assert_eq!(core.state.requests[&candidate].num_computed_tokens, 192);
+    let pass = step(&mut core);
+    assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 1);
+    assert!(
+        pass.output_signals
+            .iter()
+            .any(|signal| { signal.uuid == candidate && signal.completed && !signal.rejected })
+    );
+    assert!(core.state.requests.is_empty());
+    assert_eq!(core.state.preemptions_total, 0);
+    assert_eq!(core.kv_manager.num_active_blocks(), 0);
+}
+
+#[test]
+fn running_prefill_defers_a_budget_split_that_would_exceed_capacity() {
+    for (older_decode, capacity) in [(false, 9), (true, 9), (true, 10)] {
+        let mut config = args(true, true);
+        config.block_size = 64;
+        config.prefix_match_unit = Some(64);
+        config.max_num_batched_tokens = Some(128);
+        config.num_gpu_blocks = capacity;
+        config.state_cache.as_mut().unwrap().bytes_per_request = 1500;
+        validate_state_config(&config);
+        let mut core = VllmCore::new(config);
+        // Seed an attention-only junction: the 64-token parent's final
+        // retained state is at zero and cannot be a state-cache hit.
+        let parent = submit(&mut core, 942, (0..64).collect(), 1);
+        assert!(
+            step(&mut core)
+                .output_signals
+                .iter()
+                .any(|signal| { signal.uuid == parent && signal.completed && !signal.rejected })
+        );
+        let older = older_decode.then(|| submit(&mut core, 943, (1000..1063).collect(), 2));
+        let candidate = submit(&mut core, 944, (0..193).collect(), 1);
+        let pass = step(&mut core);
+        assert_eq!(reused(&pass, candidate), 0);
+        assert_eq!(
+            core.state.requests[&candidate].sequence.lease.junction(),
+            Some(64)
+        );
+        assert_eq!(core.state.requests[&candidate].num_computed_tokens, 64);
+        if let Some(older) = older {
+            // Its decode leaves 127 tokens. Advancing to 128 would force a
+            // later checkpoint at 192 and a ten-block peak. Only the
+            // ten-block control pool can preserve that path.
+            let pass = step(&mut core);
+            assert!(
+                pass.output_signals
+                    .iter()
+                    .any(|signal| { signal.uuid == older && signal.completed && !signal.rejected })
+            );
+            let computed = if capacity == 10 { 64 } else { 0 };
+            assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, computed);
+            assert_eq!(
+                core.state.requests[&candidate].num_computed_tokens,
+                64 + computed as usize
+            );
+        }
+        let pass = step(&mut core);
+        let pass = if older_decode && capacity == 10 {
+            assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 65);
+            pass
+        } else {
+            assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 128);
+            assert_eq!(core.state.requests[&candidate].num_computed_tokens, 192);
+            let last = step(&mut core);
+            assert_eq!(last.fpm.as_ref().unwrap().sum_prefill_tokens, 1);
+            last
+        };
+        assert!(
+            pass.output_signals
+                .iter()
+                .any(|signal| { signal.uuid == candidate && signal.completed && !signal.rejected })
+        );
+        assert!(core.state.requests.is_empty());
+        assert_eq!(core.state.preemptions_total, 0);
+        assert_eq!(core.kv_manager.num_active_blocks(), 0);
+    }
+}
+
+#[test]
 fn non_block_multiple_budget_accounts_for_the_aligned_rotation() {
     // EAGLE drops all retained boundaries for this prompt, but align mode
     // floors the 100-token budget to 64. Its second pass rotates the state:
@@ -357,6 +465,7 @@ fn cold_prefill_checkpoint_only_replaces_rotation_in_one_pass() {
     for (budget, capacity, admitted) in [
         (64, 8, true),
         (128, 8, false),
+        (128, 9, false),
         (1024, 8, true),
         (128, 10, true),
         (192, 8, true),
