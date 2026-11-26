@@ -439,7 +439,7 @@ impl SglangCore {
         }
         let reservation = self
             .kv_manager
-            .reserve_destination_lease(request.kv_lease.page_hashes(), request.prompt_len());
+            .reserve_destination_lease(&request.kv_lease, request.prompt_len());
         self.pending_destinations.mark_front_attempted(generation);
         let Some(kv) = reservation else {
             return Vec::new();

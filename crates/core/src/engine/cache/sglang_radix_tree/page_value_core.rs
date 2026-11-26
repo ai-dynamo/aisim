@@ -344,6 +344,11 @@ fn empty_insert_leaves_the_donated_mamba_slot_with_the_caller() {
     });
     assert_eq!(result.total_len, 0);
     assert!(result.mamba_exist);
+    assert!(
+        tree.get_component_device_value(tree.root_node_handle(None), MAMBA)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

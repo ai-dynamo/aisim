@@ -3485,6 +3485,8 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             let node = self.arena.node(node_id);
             assert!(!node.evicted() && node.backuped());
         }
+        let parent = self.arena.node(node_id).parent();
+        let parent_was_evictable = self.evictable_device_leaves.contains(parent);
         self.evict_component_and_detach_lru_(
             node_id,
             BASE_COMPONENT_TYPE,
@@ -3510,8 +3512,15 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             EvictLayer::Host,
             /* skip_existing = */ true,
         );
-        let parent = self.arena.node(node_id).parent();
         self.update_evictable_leaf_sets_(parent);
+        if !parent_was_evictable
+            && self.evictable_device_leaves.contains(parent)
+            && self.component_state(FULL).evict_device_cursor != Some(parent)
+        {
+            // Normal select-then-demote requeues this parent incrementally.
+            // A direct demotion has no such cursor and must refresh the heap.
+            self.full_evict_device_heap_dirty = true;
+        }
     }
 
     /// Cascade eviction from trigger to lower-or-equal priority components.
@@ -3864,6 +3873,9 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 },
             );
         }
+        if value && !self.enable_external_cache_linker {
+            self.backfill_missing_hash_values();
+        }
         self.enable_external_cache_linker = value;
         Ok(())
     }
@@ -4163,6 +4175,20 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 value_len: host_value.len(),
                 required_len: total_len,
             });
+        }
+        if total_len > 0 {
+            let rotated = if !anchor.is_root() {
+                anchor.rotation_base.is_some().then_some(anchor.id)
+            } else {
+                self.arena
+                    .child_on_page_in_namespace(node_id, namespace, key.page_at(0, self.page_size))
+                    .map(|child| self.arena.node(child))
+                    .filter(|child| child.rotation_base.is_some())
+                    .map(|child| child.id)
+            };
+            if let Some(node_id) = rotated {
+                return Err(TreeCoreRuntimeError::InsertRotationMismatch { node_id });
+            }
         }
         self.touch_node_(node_id);
         if total_len == 0 {
@@ -4806,7 +4832,11 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                     return Err(invalid());
                 }
             } else if component_type == MAMBA {
-                if host_indices.len() != 1 || self.arena.node(node_id).has_host_value(MAMBA) {
+                let node = self.arena.node(node_id);
+                if host_indices.len() != 1
+                    || !node.has_device_value(MAMBA)
+                    || node.has_host_value(MAMBA)
+                {
                     return Err(invalid());
                 }
             } else if component_type == SWA {
@@ -5006,6 +5036,9 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             }
             for transfer in transfers {
                 let Some(node_ids) = &transfer.nodes_to_load else {
+                    if component_type != MAMBA {
+                        return Err(invalid());
+                    }
                     continue; // Request-owned Mamba CoW destination, not a tree slot.
                 };
                 if component_type == MAMBA && node_ids.as_slice() != [anchor_id] {

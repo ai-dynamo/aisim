@@ -144,7 +144,12 @@ for side in baseline candidate; do
   (cd "$growth_work/$side/python/aisimulate"
     CARGO_TARGET_DIR="$growth_targets/$side-wheel" \
       maturin build --release --locked --out "$growth_work/$side-dist")
-  uv pip install --python "$growth_work/$side-venv/bin/python" "$growth_work/$side-dist/"*.whl
+  uv export --project "$growth_work/$side/python/aisimulate" --frozen \
+    --no-dev --no-emit-project --output-file "$growth_work/$side-requirements.txt"
+  uv pip install --python "$growth_work/$side-venv/bin/python" --require-hashes \
+    --requirements "$growth_work/$side-requirements.txt"
+  uv pip freeze --python "$growth_work/$side-venv/bin/python" > "$growth_work/$side-dependencies.txt"
+  uv pip install --python "$growth_work/$side-venv/bin/python" --no-deps "$growth_work/$side-dist/"*.whl
   "$growth_work/$side-venv/bin/python" - "$growth_work/$side-dist/"*.whl <<'PYCODE'
 import hashlib, importlib, sys, zipfile
 runtime = importlib.import_module("aisimulate._runtime")
@@ -155,7 +160,13 @@ with zipfile.ZipFile(sys.argv[1]) as wheel:
 print(runtime.__file__, loaded)
 PYCODE
 done
+cmp "$growth_work/baseline-dependencies.txt" "$growth_work/candidate-dependencies.txt"
 ```
+
+The exported requirements come from each archived `uv.lock`; `--frozen` forbids
+re-resolution. The inventory comparison must pass before timing. If the archived
+locks install different dependencies, investigate and report the difference
+before attributing a result to the native change.
 
 Copy `tests/e2e/configs/unified_cli/fixtures/tiny-model/config.json` to a scratch
 `tiny-model/config.json` and set `max_position_embeddings` to 131072, as recorded

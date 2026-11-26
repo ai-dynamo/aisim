@@ -12,6 +12,7 @@ the bundled files.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import tempfile
@@ -108,7 +109,12 @@ def synchronize(checkout: Path, *, check: bool) -> None:
 
 def apply_local_fixes(generated: Path) -> None:
     """Apply the reviewed corrections after the mechanical source adaptation."""
-    subprocess.run(["git", "apply", str(LOCAL_PATCH)], cwd=generated, check=True)
+    subprocess.run(
+        ["git", "apply", str(LOCAL_PATCH)],
+        cwd=generated,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(generated.parent)},
+        check=True,
+    )
 
 
 def main() -> None:

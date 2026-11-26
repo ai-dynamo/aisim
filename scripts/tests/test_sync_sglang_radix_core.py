@@ -16,6 +16,7 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("sync_radix", Path(__file__).parents[1] / "sync_sglang_radix_core.py")
 sync = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sync)
+APPLY_LOCAL_FIXES = sync.apply_local_fixes
 
 
 class NativeSourceTests(unittest.TestCase):
@@ -175,6 +176,18 @@ class SyncRadixTests(unittest.TestCase):
         sync.synchronize(self.checkout, check=True)
         (self.destination / "new.rs").write_text("// drift\n")
         with self.assertRaisesRegex(SystemExit, "bundled source differs"):
+            sync.synchronize(self.checkout, check=True)
+
+    def test_overlay_applies_when_temporary_directory_is_inside_a_git_worktree(self):
+        overlay = self.root / "fix.patch"
+        overlay.write_text("--- a/mod.rs\n+++ b/mod.rs\n@@ -1 +1 @@\n-// pinned source\n+// overlay applied\n")
+        with (
+            patch.object(sync, "LOCAL_PATCH", overlay),
+            patch.object(sync, "apply_local_fixes", APPLY_LOCAL_FIXES),
+            patch.object(tempfile, "tempdir", str(self.checkout)),
+        ):
+            sync.synchronize(self.checkout, check=False)
+            self.assertEqual((self.destination / "mod.rs").read_text(), "// overlay applied\n")
             sync.synchronize(self.checkout, check=True)
 
     def test_non_ascii_source_stays_utf8_in_update_and_check_modes(self):

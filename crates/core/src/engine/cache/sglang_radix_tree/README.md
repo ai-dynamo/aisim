@@ -47,6 +47,19 @@ The mechanical modifications are:
 After those adaptations, `scripts/sglang_radix_core_fixes.patch` applies the
 following local corrections to this pinned revision:
 
+- Reject Mamba backups whose source checkpoint was evicted before commit,
+  through both backup entrypoints and before adopting any staged component.
+- Reselect an SWA eviction cursor moved by the bounded match/insert window
+  refresh, including retained ancestors, without a second path walk.
+- Refresh a Full eviction heap when direct demotion exposes a parent outside
+  its saved cursor. Normal select-then-demote retains incremental insertion.
+- Backfill parent-chain hashes when enabling the external-cache linker.
+- Reject unsharded host imports onto rotated anchors or root paths before
+  access updates, edge splits, or host-row adoption.
+- Reject targetless SWA load-back descriptors while preserving Mamba's
+  request-owned copy descriptors and absent resident-window SWA transfers.
+- Assert that an empty Mamba insert leaves the root without the donated slot.
+
 - Require the resumable API for in-window SWA inserts, applying controller
   actions before resuming so terminal backups observe rebuilt SWA rows. Reject
   unsafe single-shot calls before mutation; Full-only inserts, entirely

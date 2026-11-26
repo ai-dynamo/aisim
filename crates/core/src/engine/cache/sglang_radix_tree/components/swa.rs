@@ -384,10 +384,17 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
             LRURefreshPhase::Walkdown => {}
             LRURefreshPhase::MatchEnd | LRURefreshPhase::InsertEnd => {
                 let window = self.sliding_window_size + tree_core.page_size;
+                let cursor = tree_core.component_state(SWA).evict_device_cursor;
+                let mut cursor_moved = false;
                 let (lru, arena) = tree_core.device_lru_list_mut_with_arena(SWA);
                 lru.reset_node_and_window_ancestors_mru(node_id, window, arena, |node| {
-                    node.has_device_value(SWA)
+                    let included = node.has_device_value(SWA);
+                    cursor_moved |= included && Some(node.idx) == cursor;
+                    included
                 });
+                if cursor_moved {
+                    tree_core.component_state_mut(SWA).evict_device_cursor = None;
+                }
             }
         }
     }

@@ -763,7 +763,8 @@ impl RadixCache {
         )
     }
 
-    /// Match and protect a prefix using page hashes already owned by the request.
+    /// Test convenience for matching owned page hashes; requests use a shared key.
+    #[cfg(test)]
     pub(crate) fn match_prefix_hashes_and_lock(
         &mut self,
         page_keys: &[LocalBlockHash],

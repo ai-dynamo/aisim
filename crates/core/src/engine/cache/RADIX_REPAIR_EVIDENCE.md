@@ -124,6 +124,10 @@ for side in baseline candidate; do
   git archive "$revision" Cargo.toml Cargo.lock crates/core \
     python/aisimulate/tests/fixtures | tar -x -C "$snapshot"
   git show "$completion_probe:$completion_path" > "$snapshot/$completion_path"
+  # The historical probe used the shared output variable. Select only this
+  # test; give its writer the dedicated variable used by the current probe.
+  sed -i '/fn radix_completion_ancestor_refresh_matches_recorded_behavior/,/^fn radix_growth_measurement/ s/AISIM_EVICTION_EVIDENCE_OUTPUT/AISIM_COMPLETION_EVIDENCE_OUTPUT/g' \
+    "$snapshot/$completion_path"
   module="$snapshot/crates/core/src/engine/kv_manager/sglang_backend.rs"
   if ! rg -q 'mod radix_lifecycle_evidence;' "$module"; then
     cat >> "$module" <<'RUST'
@@ -137,7 +141,7 @@ RUST
     cd "$snapshot"
     CARGO_TARGET_DIR="$completion_targets-$side" CARGO_BUILD_JOBS=2 \
       CARGO_INCREMENTAL=0 AISIM_EVICTION_EVIDENCE_SIDE="$side" \
-      AISIM_EVICTION_EVIDENCE_OUTPUT="$completion_work/$side.json" \
+      AISIM_COMPLETION_EVIDENCE_OUTPUT="$completion_work/$side.json" \
       cargo test -p aisimulate-core --locked --lib \
         radix_completion_ancestor_refresh_matches_recorded_behavior
   )
@@ -147,6 +151,47 @@ done
 Initial probe attempts exposed two incorrect expectations: Q/X removal order
 was assumed identical, and legacy was expected to remove P last. The passing
 runs above assert the observed ordering and identical final B removal/reuse.
+
+## Exclusive growth cached before completion
+
+`PRRT_kwDOT0t9uc68Q3uU` concerns a different transition from the completion-only
+probe above. After locking and touching B, the request caches X with
+`extend_cached_prefix` **before** finishing. Completion then adds no page.
+Native exclusive append refreshes the leaf; it intentionally preserves the
+native retained ancestors' recency, just as an empty completion refreshes only
+its endpoint. This integration retains that native policy and its eviction
+boundaries. It does not claim legacy eviction or reuse parity for this case.
+
+The new `radix_exclusive_growth_ancestor_recency_matches_recorded_behavior`
+probe repeats the same P→Q topology and B-lock interleaving, with exactly this
+additional cache-growth call. Both revisions remove Q/X while B is locked.
+After B is released, their observations differ:
+
+| Observation | Legacy main | Native adapter |
+| --- | --- | --- |
+| Removal order while B is locked | Q, X | X, Q |
+| Final removed page | B | P |
+| Final `Removed` hash | `13603407971999731239` | `14643705804678351452` |
+| Zero-output repeat of P: reused tokens | 4 | 0 |
+
+This is an evidenced native-policy difference, separate from the unchanged
+completion-only control above. It can reduce prefix reuse for this interleaving;
+it is not a measured serving-accuracy or host-performance result. Refreshing
+all ancestors on each append would change the preserved native policy and
+reintroduce a path walk at every growth step.
+
+The probe has its own `AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT` writer. The
+completion-only probe uses `AISIM_COMPLETION_EVIDENCE_OUTPUT`; ordinary lifecycle
+comparisons keep `AISIM_EVICTION_EVIDENCE_OUTPUT`. Selecting all probes in one
+run cannot overwrite another probe's evidence. Manual ignored benchmarks still
+use the original variable when explicitly selected individually.
+
+For a new comparison, pin `completion_probe` in the preceding recipe to the
+commit containing the new probe, use
+`AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT="$completion_work/$side.json"`, and select
+`radix_exclusive_growth_ancestor_recency_matches_recorded_behavior`. Keep the
+legacy baseline and separate build targets. The machine-readable comparison
+records the exact source revision and probe digest.
 
 ## Growth cost and retained state
 

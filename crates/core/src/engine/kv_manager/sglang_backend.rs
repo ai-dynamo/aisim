@@ -722,10 +722,18 @@ impl SglangKvManager {
 
     pub(crate) fn reserve_destination_lease(
         &mut self,
-        page_hashes: &[LocalBlockHash],
+        lease: &RadixRequestLease,
         token_count: usize,
     ) -> Option<SglangDestinationReservation> {
-        let (prefix_len, last_node, prefix_pages) = self.match_prefix_hashes_and_lock(page_hashes);
+        let (prefix_len, last_node, prefix_pages) = if self.enable_prefix_caching {
+            let key = PageKey::shared(
+                Arc::clone(&lease.page_hashes),
+                token_count / self.cache.page_size(),
+            );
+            self.cache.match_prefix_key_and_lock(&key)
+        } else {
+            (0, self.cache.root(), Vec::new())
+        };
 
         let allocated_tokens = if token_count == 0 {
             0
@@ -845,17 +853,6 @@ impl SglangKvManager {
         lease.materialized_tokens = 0;
         lease.cached_tokens = 0;
         capacity_improved
-    }
-
-    fn match_prefix_hashes_and_lock(
-        &mut self,
-        page_hashes: &[LocalBlockHash],
-    ) -> (usize, NodeId, Vec<KvPageId>) {
-        if self.enable_prefix_caching {
-            self.cache.match_prefix_hashes_and_lock(page_hashes)
-        } else {
-            (0, self.cache.root(), Vec::new())
-        }
     }
 
     /// Evict tokens from the cache, publish BlockRemoved events, and log a trace.
@@ -1064,9 +1061,9 @@ mod tests {
         assert_eq!(warm.prefix_len, 6);
         assert_eq!(&warm.lease.pages()[..3], expected.as_slice());
         mgr.abort(warm.lease);
-        let hashes = compute_block_hash_for_seq(&prompt, 2);
+        let lease = lease_with_hashes(&prompt, 2);
         let destination = mgr
-            .reserve_destination_lease(&hashes, extended.len())
+            .reserve_destination_lease(&lease, extended.len())
             .unwrap();
         assert_eq!(destination.prefix_len, 6);
         assert_eq!(destination.prefix_pages, expected);
@@ -1314,9 +1311,7 @@ mod tests {
             let mut lease = RadixRequestLease::default();
             lease.ensure_page_hashes(&tokens, 4);
 
-            let reservation = mgr
-                .reserve_destination_lease(lease.page_hashes(), 4)
-                .unwrap();
+            let reservation = mgr.reserve_destination_lease(&lease, 4).unwrap();
             assert_eq!(
                 mgr.activate_destination_lease(reservation, &tokens[..4], &mut lease),
                 0
@@ -1549,7 +1544,7 @@ mod tests {
 
         let cold_lease = lease_with_hashes(&prompt, 4);
         let cold = mgr
-            .reserve_destination_lease(cold_lease.page_hashes(), prompt.len())
+            .reserve_destination_lease(&cold_lease, prompt.len())
             .expect("cold destination reservation should fit");
         assert_eq!(cold.transferable_prompt_tokens(), 12);
         mgr.cancel_destination(cold);
@@ -1561,7 +1556,7 @@ mod tests {
         mgr.finish(prefix_tokens, prefix.lease);
         let partial_lease = lease_with_hashes(&prompt, 4);
         let partial = mgr
-            .reserve_destination_lease(partial_lease.page_hashes(), prompt.len())
+            .reserve_destination_lease(&partial_lease, prompt.len())
             .expect("partially cached destination reservation should fit");
         assert_eq!(partial.transferable_prompt_tokens(), 8);
         mgr.cancel_destination(partial);
@@ -1573,7 +1568,7 @@ mod tests {
         mgr.finish(&aligned_tokens, aligned.lease);
         let full_hit_lease = lease_with_hashes(&aligned_tokens, 4);
         let full_hit = mgr
-            .reserve_destination_lease(full_hit_lease.page_hashes(), aligned_tokens.len())
+            .reserve_destination_lease(&full_hit_lease, aligned_tokens.len())
             .expect("fully cached destination reservation should fit");
         assert_eq!(full_hit.transferable_prompt_tokens(), 0);
     }
@@ -1977,6 +1972,55 @@ mod tests {
         // Pool is full
         let result = mgr.allocate_for_request(&[4, 5, 6]);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn destination_reservation_borrows_prepared_hashes_on_miss_and_oom() {
+        for prefix_caching in [false, true] {
+            for fits in [false, true] {
+                for prompt_len in [512, 8192] {
+                    let capacity = if fits { 16384 } else { 8 };
+                    let mut mgr = SglangKvManager::new_with_prefix_caching(
+                        capacity,
+                        4,
+                        KvEventPublishers::default(),
+                        0,
+                        prefix_caching,
+                        false,
+                    );
+                    let prompt = (0..prompt_len).collect::<Vec<_>>();
+                    let lease = lease_with_hashes(&prompt, 4);
+                    let buffer = lease.page_hashes().as_ptr();
+                    PageKey::take_owned_key_atoms();
+                    let reservation = mgr.reserve_destination_lease(&lease, prompt.len());
+                    assert_eq!(reservation.is_some(), fits);
+                    assert_eq!(PageKey::take_owned_key_atoms(), 0);
+                    assert_eq!(lease.page_hashes().as_ptr(), buffer);
+                    assert_eq!(Arc::strong_count(&lease.page_hashes), 1);
+                    if let Some(reservation) = reservation {
+                        assert_eq!(reservation.prefix_len, 0);
+                        mgr.cancel_destination(reservation);
+                    }
+                    assert_eq!(mgr.cache().available_tokens(), capacity);
+                    assert_eq!(mgr.cache().protected_size(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn destination_reservation_bounds_prepared_hashes_to_prompt_length() {
+        let mut mgr = SglangKvManager::new(64, 4, KvEventPublishers::default(), 0);
+        let tokens = (0..16).collect::<Vec<_>>();
+        let alloc = mgr.allocate_for_request(&tokens).unwrap();
+        mgr.finish(&tokens, alloc.lease);
+        let lease = lease_with_hashes(&tokens, 4);
+        let reservation = mgr.reserve_destination_lease(&lease, 8).unwrap();
+        assert_eq!(reservation.prefix_len, 8);
+        assert_eq!(reservation.pages().len(), 2);
+        mgr.cancel_destination(reservation);
+        mgr.evict(64);
+        assert_eq!(mgr.cache().available_tokens(), 64);
     }
 
     #[test]
