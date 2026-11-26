@@ -190,8 +190,14 @@ For a new comparison, pin `completion_probe` in the preceding recipe to the
 commit containing the new probe, use
 `AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT="$completion_work/$side.json"`, and select
 `radix_exclusive_growth_ancestor_recency_matches_recorded_behavior`. Keep the
-legacy baseline and separate build targets. The machine-readable comparison
-records the exact source revision and probe digest.
+legacy baseline and separate build targets. The
+[machine-readable comparison](radix-exclusive-ancestor-comparison.json) records
+the exact source revision and probe digest.
+The source revision is `c2fbc10e8bc32f624ffada005a4cd168f7ad9415`; legacy main is
+`8288046ac88fccaee124714cd60e62b2ad4e184d`. Both use the identical probe and
+Rust 1.91.1's test profile with no optional features. The fresh comparison
+runs the control too and confirms that it still evicts B and reuses four
+tokens on both revisions.
 
 ## Growth cost and retained state
 

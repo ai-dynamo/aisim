@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "probe_revision": "c2fbc10e8bc32f624ffada005a4cd168f7ad9415",
+  "probe_path": "crates/core/src/engine/kv_manager/radix_lifecycle_evidence.rs",
+  "probe_sha256": "8bbf5a6fb6d8637a12b6f4800324aa9f3c49de87d23b712399e8ea685c0dd261",
+  "rustc": "rustc 1.91.1 (ed61e7d7e 2025-11-07)",
+  "profile": "test (unoptimized + debuginfo)",
+  "features": [
+    "default"
+  ],
+  "scope": "Synthetic KV-manager lifecycle and published event hashes; no serving accuracy or performance claim.",
+  "baseline": {
+    "commit": "8288046ac88fccaee124714cd60e62b2ad4e184d",
+    "command": "CARGO_TARGET_DIR=\"$TMPDIR/../legacy-target\" AISIM_EVICTION_EVIDENCE_SIDE=baseline AISIM_COMPLETION_EVIDENCE_OUTPUT=\"$TMPDIR/../legacy-completion.json\" AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT=\"$TMPDIR/../legacy-growth-ancestor.json\" cargo test --manifest-path \"$TMPDIR/../legacy/Cargo.toml\" --locked --lib ancestor_",
+    "exit_code": 0,
+    "scenarios": [
+      {
+        "capacity_tokens": 24,
+        "locked_b_eviction_hashes": [
+          4945711292740353085,
+          12583592247330656132
+        ],
+        "page_size": 4,
+        "prompt_b": [
+          20,
+          21,
+          22,
+          23
+        ],
+        "prompt_p": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "prompt_pq": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "prompt_pqx": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12
+        ],
+        "removed_block_hashes": [
+          13603407971999731239
+        ],
+        "repeat_reused_tokens": 4,
+        "scenario": "exclusive_growth_before_completion_keeps_native_ancestor_recency"
+      }
+    ],
+    "test_binary_sha256": "4991dbd958d59ca8f5578370c36a5d6ceb53d26cafffae120367e9676d2705b8",
+    "cargo_lock_sha256": "247a715c52b7d1256d7776e9e2572f63462ed60e29bf33133cff5e30ac982707"
+  },
+  "candidate": {
+    "commit": "c2fbc10e8bc32f624ffada005a4cd168f7ad9415",
+    "command": "AISIM_EVICTION_EVIDENCE_OUTPUT=\"$TMPDIR/../lifecycle-final.json\" AISIM_COMPLETION_EVIDENCE_OUTPUT=\"$TMPDIR/../completion-final.json\" AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT=\"$TMPDIR/../growth-ancestor-final.json\" cargo test --locked --workspace",
+    "exit_code": 0,
+    "scenarios": [
+      {
+        "capacity_tokens": 24,
+        "locked_b_eviction_hashes": [
+          12583592247330656132,
+          4945711292740353085
+        ],
+        "page_size": 4,
+        "prompt_b": [
+          20,
+          21,
+          22,
+          23
+        ],
+        "prompt_p": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "prompt_pq": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "prompt_pqx": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12
+        ],
+        "removed_block_hashes": [
+          14643705804678351452
+        ],
+        "repeat_reused_tokens": 0,
+        "scenario": "exclusive_growth_before_completion_keeps_native_ancestor_recency"
+      }
+    ],
+    "test_binary_sha256": "50bfa549ad72a1c28c232d22fc8b1b9d7344b4118ebc1406415b8d4c5dc84a60",
+    "cargo_lock_sha256": "0b7c0821753c8b2ffed2783cb6bb38a531e71b511fae4cf89b0a11312cad7c8e"
+  },
+  "qualification": {
+    "expected_difference": "Exclusive cached growth keeps native ancestor recency: legacy evicts B/reuses 4 tokens of P; native evicts P/reuses 0. Completion-only control evicts B/reuses 4 in both arms.",
+    "full_capacity_restored_tokens": 24,
+    "completion_only_control": {
+      "baseline": [
+        {
+          "capacity_tokens": 24,
+          "locked_b_eviction_hashes": [
+            4945711292740353085,
+            12583592247330656132
+          ],
+          "page_size": 4,
+          "prompt_b": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "prompt_p": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "prompt_pq": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "prompt_pqx": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "removed_block_hashes": [
+            13603407971999731239
+          ],
+          "repeat_reused_tokens": 4,
+          "scenario": "complete_with_new_page_refreshes_ancestors"
+        }
+      ],
+      "candidate": [
+        {
+          "capacity_tokens": 24,
+          "locked_b_eviction_hashes": [
+            12583592247330656132,
+            4945711292740353085
+          ],
+          "page_size": 4,
+          "prompt_b": [
+            20,
+            21,
+            22,
+            23
+          ],
+          "prompt_p": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "prompt_pq": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "prompt_pqx": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "removed_block_hashes": [
+            13603407971999731239
+          ],
+          "repeat_reused_tokens": 4,
+          "scenario": "complete_with_new_page_refreshes_ancestors"
+        }
+      ]
+    }
+  },
+  "optional_features": []
+}
