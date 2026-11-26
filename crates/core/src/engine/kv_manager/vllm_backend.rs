@@ -1187,15 +1187,28 @@ impl VllmKvManager {
         computed_tokens: usize,
         budget: PrefillBudget,
     ) -> bool {
-        if !self
-            .state_cache
-            .as_ref()
-            .is_some_and(|state| state.align_block_size.is_some() && state.prefill_checkpoint)
+        let Some(state) = &self.state_cache else {
+            return true;
+        };
+        if state.align_block_size.is_none()
+            || !state.prefill_checkpoint
             || budget.remaining == budget.total
             || computed_tokens
                 >= sequence
                     .num_input_tokens()
                     .max(sequence.len().saturating_sub(1))
+        {
+            return true;
+        }
+        // Most pools fit even the worst checkpoint split: all known token
+        // pages, two working states and one checkpoint. Project chunk ends
+        // only near the capacity edge where their exact positions matter.
+        if sequence
+            .len()
+            .div_ceil(self.block_size)
+            .saturating_add(state.blocks_per_state.saturating_mul(3))
+            .saturating_add(state.speculative_blocks)
+            <= self.pool.capacity()
         {
             return true;
         }
