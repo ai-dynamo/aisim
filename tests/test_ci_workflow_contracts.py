@@ -6136,3 +6136,56 @@ def test_standalone_composition_steps_install_the_download_transport():
     for run in composing:
         before = run.split("compose_systems_root.py")[0]
         assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before), run
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _locked_versions() -> dict[str, set[str]]:
+    """Versions of each package in python/aisim/uv.lock, by normalized name."""
+    lock = tomllib.loads((REPOSITORY_ROOT / "python/aisim/uv.lock").read_text())
+    versions: dict[str, set[str]] = {}
+    for package in lock["package"]:
+        if "version" in package:
+            versions.setdefault(_normalized(package["name"]), set()).add(package["version"])
+    return versions
+
+
+def test_application_tests_install_the_locked_versions():
+    """Each application leg installs the wheel with uv.lock versions and checks them after the data prefetch."""
+    steps = _workflow("ci.yml")["jobs"]["application-tests"]["steps"]
+    install = next(step for step in steps if step.get("id") == "install")["run"]
+    assert "uv export --project python/aisim --locked --no-emit-project --all-extras" in install
+    assert 'uv pip install --system "${wheels[0]}[dev,learned]" --constraints "${constraints}"' in install
+    assert 'echo "AISIM_LOCK_CONSTRAINTS=${constraints}" >> "${GITHUB_ENV}"' in install
+    labels = [step.get("name") or step.get("uses") for step in steps]
+    check = labels.index("Check installed versions against uv.lock")
+    assert labels.index("./.github/actions/prefetch-op-latency-data") < check
+    assert check < labels.index("Run repository and package contracts")
+    assert steps[check]["run"] == 'python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"'
+
+
+def test_workflow_pins_of_locked_packages_match_uv_lock():
+    """A hand-written install pin of a package that AISim locks names the locked version."""
+    locked = _locked_versions()
+    paths = [
+        *sorted(WORKFLOW_ROOT.glob("*.yml")),
+        *sorted(ACTION_ROOT.glob("*/action.yml")),
+        *sorted((REPOSITORY_ROOT / ".github" / "mirror").glob("*.yml")),
+    ]
+    checked, drift = 0, []
+    for path in paths:
+        for line in path.read_text().replace("\\\n", " ").splitlines():
+            if "pip install" not in line:
+                continue
+            for name, version in re.findall(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s'\"]+)", line):
+                allowed = locked.get(_normalized(name))
+                if allowed is None:
+                    continue
+                checked += 1
+                if version not in allowed:
+                    where = path.relative_to(REPOSITORY_ROOT)
+                    drift.append(f"{where}: {name}=={version}; uv.lock has {sorted(allowed)}")
+    assert checked
+    assert not drift, drift
