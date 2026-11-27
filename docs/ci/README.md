@@ -571,7 +571,8 @@ Each job installs the test wheel with the dependency versions in
 `python/aisim/uv.lock`. The install step exports the lock with
 `uv export --locked` and gives the export to `uv pip install` as constraints.
 After the op-latency prefetch, `scripts/ci/check_locked_versions.py` fails the
-job when an installed version differs from the lock. If the lock does not match
+job when an installed version differs from the lock. The contracts job installs
+its script dependency groups with the same constraints and checks them again. If the lock does not match
 `python/aisim/pyproject.toml`, the export fails. Run
 `uv lock --project python/aisim` and commit the result. Some jobs still install
 the newest versions that the package allows, as a user installation does. They

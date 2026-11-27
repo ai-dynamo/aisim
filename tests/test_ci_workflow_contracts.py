@@ -6164,6 +6164,14 @@ def test_application_tests_install_the_locked_versions():
     assert labels.index("./.github/actions/prefetch-op-latency-data") < check
     assert check < labels.index("Run repository and package contracts")
     assert steps[check]["run"] == 'python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"'
+    contracts = steps[labels.index("Run repository and package contracts")]["run"].splitlines()
+    assert contracts[0].endswith(
+        '--group scripts/pyproject.toml:e2e-accuracy --constraints "${AISIM_LOCK_CONSTRAINTS}"'
+    )
+    assert contracts[1:3] == [
+        'python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"',
+        "python -m pip check",
+    ]
 
 
 def test_workflow_pins_of_locked_packages_match_uv_lock():
@@ -6187,5 +6195,23 @@ def test_workflow_pins_of_locked_packages_match_uv_lock():
                 if version not in allowed:
                     where = path.relative_to(REPOSITORY_ROOT)
                     drift.append(f"{where}: {name}=={version}; uv.lock has {sorted(allowed)}")
+    assert checked
+    assert not drift, drift
+
+
+def test_script_group_pins_of_locked_packages_match_uv_lock():
+    """A script group pin of a package that AISim locks names the locked version, so both resolve together."""
+    locked = _locked_versions()
+    groups = tomllib.loads((REPOSITORY_ROOT / "scripts" / "pyproject.toml").read_text())["dependency-groups"]
+    checked, drift = 0, []
+    for group, requirements in groups.items():
+        for requirement in requirements:
+            pin = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s,;]+)", str(requirement))
+            allowed = locked.get(_normalized(pin.group(1))) if pin else None
+            if allowed is None:
+                continue
+            checked += 1
+            if pin.group(2) not in allowed:
+                drift.append(f"{group}: {requirement}; uv.lock has {sorted(allowed)}")
     assert checked
     assert not drift, drift
