@@ -1554,6 +1554,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "model": "test/model", "system": "test-gpu", "backend": backend,
                 "backend_version": "test-version", "worker_type": worker_type,
+                // An unknown width leaves the store checks to the replay role.
+                "attention_dp": "unknown",
                 "estimation_mode": "fpm_learned",
                 "estimator_config": {
                     "fpm_learned": {"artifact_path": artifact, "adaptation": "frozen"},
@@ -1602,6 +1604,29 @@ mod tests {
         let decode_only = learned_model(dir.path(), "decode", "vllm", &[decode]);
         assert!(missing(&prefill_only, "prefill", 1).is_empty());
         assert!(missing(&decode_only, "decode", 4).is_empty());
+        // A model's report lists only its own role's stores, so another role
+        // is refused rather than reported ready.
+        let error = aisim_core::engine::missing_iteration_stores(
+            &prefill_only,
+            serde_json::from_value(serde_json::json!("aggregated")).unwrap(),
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("built for a prefill worker"),
+            "{error:#}"
+        );
+        // A zero width is invalid, as in the canonical identity.
+        let error = aisim_core::engine::missing_iteration_stores(
+            &complete,
+            serde_json::from_value(serde_json::json!("aggregated")).unwrap(),
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("attention_dp must be positive"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -1622,8 +1647,14 @@ mod tests {
         assert!(missing(&complete, "aggregated", 1).is_empty());
         let timing = FittedIterationTiming::from_model(Arc::clone(&complete)).unwrap();
         timing.require_replay_role(1, 1.0).unwrap();
-        assert!(!missing(&complete, "aggregated", 2).is_empty());
-        assert!(timing.require_replay_role(2, 1.0).is_err());
+        // The identity's width is unknown, so attention DP 2 fails on the
+        // cross-rank store itself, as the query reports.
+        assert_eq!(missing(&complete, "aggregated", 2), ["cross_rank_aggregated"]);
+        let error = timing.require_replay_role(2, 1.0).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cross_rank_aggregated"),
+            "{error:#}"
+        );
 
         assert!(!missing(&profiled, "aggregated", 1).is_empty());
         let error = FittedIterationTiming::from_model(profiled).err().unwrap();

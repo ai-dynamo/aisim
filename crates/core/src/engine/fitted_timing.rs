@@ -419,6 +419,9 @@ pub(crate) fn require_fitted_execution(
 /// [`schedules_locally_mixed`]), and its ranks compute different kinds of work
 /// when attention DP is known to be above one. Unknown attention DP adds no
 /// store here; the role checks again with its engine's width.
+///
+/// `worker_type` must be the model's own role: its readiness report lists only
+/// that role's stores, so another role's stores could not be checked.
 pub fn missing_iteration_stores(
     model: &ForwardPassPerfModel,
     worker_type: ForwardPassWorkerType,
@@ -428,6 +431,17 @@ pub fn missing_iteration_stores(
     let provenance = model
         .provenance()
         .context("canonical estimator omitted construction provenance")?;
+    ensure!(
+        provenance.config.worker_type == worker_type,
+        "the {} estimator was built for a {} worker; it cannot price a {} worker's iterations",
+        wire_name(provenance.selected_estimation_mode),
+        wire_name(provenance.config.worker_type),
+        wire_name(worker_type)
+    );
+    ensure!(
+        attention_dp != 0,
+        "attention_dp must be positive or unknown"
+    );
     let mut required = match worker_type {
         ForwardPassWorkerType::Prefill => vec![PurePrefill],
         ForwardPassWorkerType::Decode => vec![PureDecode],
