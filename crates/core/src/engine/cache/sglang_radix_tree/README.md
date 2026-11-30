@@ -47,6 +47,17 @@ The mechanical modifications are:
 After those adaptations, `scripts/sglang_radix_core_fixes.patch` applies the
 following local corrections to this pinned revision:
 
+- Reselect Mamba/SWA device eviction after a final device unlock exposes an
+  older candidate, including SWA window releases. Partial releases preserve
+  locked candidates; a still-valid newer cursor cannot hide an older unlock.
+- Leave root recency and priority unchanged when an insert declines a
+  conflicting rotation, as well as preserving the retained prefix's state.
+- Validate overlapping host-graft digests against resident hashes before any
+  recency update or edge split. Compare hex digests without case sensitivity,
+  preserving imported storage chain seeds and rejecting mismatched prefixes.
+  This adds a borrowed preflight over only the overlapping path, with time
+  proportional to matched key atoms and pages and constant additional memory.
+  Ordinary device inserts and replay cache hits do not perform this preflight.
 - Reject Mamba backups whose source checkpoint was evicted before commit,
   through both backup entrypoints and before adopting any staged component.
 - Reselect an SWA eviction cursor moved by the bounded match/insert window

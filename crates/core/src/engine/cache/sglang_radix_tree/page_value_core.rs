@@ -457,8 +457,10 @@ fn continuation_insert_preserves_rotation_checks_before_prefix_side_effects() {
     for chunked in [true, false] {
         params.chunked = chunked;
         let anchor_state = |tree: &TestCore| {
-            let node = tree.arena.node(tree.arena.resolve(anchor).unwrap());
-            (node.hit_count, node.last_access_counter, node.priority)
+            [tree.root_node_handle(None), anchor].map(|id| {
+                let node = tree.arena.node(tree.arena.resolve(id).unwrap());
+                (node.hit_count, node.last_access_counter, node.priority)
+            })
         };
         let before = anchor_state(&tree);
         let rejected = tree.insert_suffix_from_node(anchor, 2, &params);

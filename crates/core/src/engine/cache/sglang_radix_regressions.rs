@@ -3077,6 +3077,18 @@ fn scoped_review_suspended_insert_rejects_evicted_and_reused_cursor() {
         assert!(step.actions.iter().any(
             |action| matches!(action, CacheAction::BackupKV(backup) if backup.node_ids == vec![leaf])
         ));
+        assert_eq!(
+            step.actions
+                .iter()
+                .filter_map(|action| match action {
+                    CacheAction::FreeDeviceKVFullOnly(chunks) => Some(chunks),
+                    _ => None,
+                })
+                .flatten()
+                .map(|rows| rows.as_slice())
+                .collect::<Vec<_>>(),
+            vec![&[5, 6][..]]
+        );
         assert!(tree.has_ongoing_insert());
 
         // Keep the other branch newer, so the ordinary walk selects the saved cursor.
@@ -3116,9 +3128,20 @@ fn scoped_review_suspended_insert_rejects_evicted_and_reused_cursor() {
             2
         );
         tree.end_insert();
-        let result = tree.try_insert(&params(&key, &[5, 6, 7])).unwrap();
+        // The controller already drained the overlap frees at the barrier;
+        // cancel the remaining donation and allocate fresh rows for the retry.
+        let result = tree.try_insert(&params(&key, &[8, 9, 10])).unwrap();
         assert_eq!(result.total_len, 3);
         assert_eq!(tree.full_kv_prefix_len(&key, Default::default()), 3);
+        assert_eq!(
+            tree.match_prefix(&MatchPrefixParams {
+                key: &key,
+                namespace: Default::default(),
+            })
+            .device_indices
+            .as_slice(),
+            &[8, 9, 10]
+        );
         tree.try_sanity_check(&[], &[]).unwrap();
     }
 }
@@ -3873,6 +3896,112 @@ fn repair_auxiliary_walk_reselects_after_an_initially_empty_cursor() {
             }
             tree.try_sanity_check(&[], &[]).unwrap();
         }
+    }
+}
+
+fn check_auxiliary_walk_reselects_a_nonempty_cursor_after_final_unlock(
+    auxiliary: ComponentType,
+    window_release: bool,
+) {
+    for releases in 0..=2 {
+        let mut tree = Core::new(
+            CacheInitParams {
+                mamba_cache_chunk_size: Some(1),
+                swa_sliding_window_size: Some(1),
+                ..Default::default()
+            },
+            vec![FULL, auxiliary],
+        );
+        let mut leaves = Vec::new();
+        for (token, row) in [(10, 1), (20, 2)] {
+            let key = vec![token];
+            let mut p = params(&key, &[row]);
+            p.mamba_value = (auxiliary == MAMBA).then(|| PageValue::from_vec(vec![row + 10]));
+            let leaf = tree.insert(&p).last_device_node_id.unwrap();
+            if auxiliary == SWA {
+                tree.attach_swa_window(
+                    &key,
+                    Default::default(),
+                    0,
+                    1,
+                    &PageValue::from_vec(vec![row + 10]),
+                )
+                .unwrap();
+            }
+            leaves.push(leaf);
+        }
+        let locks = [
+            tree.inc_lock_ref(leaves[0], ComponentSet::EMPTY).unwrap(),
+            tree.inc_lock_ref(leaves[0], ComponentSet::EMPTY).unwrap(),
+        ];
+        tree.evict_device_start(auxiliary, 1);
+        assert_eq!(
+            tree.component_state(auxiliary).evict_device_cursor,
+            Some(tree.arena.resolve(leaves[1]).unwrap())
+        );
+        for lock in &locks[..releases] {
+            if window_release {
+                let (mut device_frees, mut host_frees) = (HashMap::new(), HashMap::new());
+                tree.dec_swa_lock_only(
+                    leaves[0],
+                    &lock.to_dec_params(),
+                    &mut device_frees,
+                    &mut host_frees,
+                )
+                .unwrap();
+                assert!(device_frees.is_empty());
+                assert!(host_frees.is_empty());
+            } else {
+                tree.dec_lock_ref(leaves[0], &lock.to_dec_params(), false)
+                    .unwrap();
+            }
+        }
+        let expected = if releases == 2 { leaves[0] } else { leaves[1] };
+        let (victim, step) = tree.evict_device_next_node(auxiliary, &HashMap::new());
+        let step = if window_release && releases == 2 {
+            // Full remains locked: the same walk tombstones the newly eligible
+            // SWA state instead of returning a deletable Full leaf.
+            assert_eq!(victim, None);
+            assert_eq!(step.tracker[&SWA], 1);
+            step
+        } else {
+            assert_eq!(victim, Some(expected), "{auxiliary:?}, {releases} releases");
+            assert!(step.device_frees.is_empty());
+            let (backup, step) = tree.evict_device_leaf(expected, false).unwrap();
+            assert!(backup.is_none());
+            step
+        };
+        // SWA frees identify Full rows so the controller can look up their
+        // SWA partners; Mamba frees carry the checkpoint slot itself.
+        let row = if releases == 2 { 1 } else { 2 };
+        assert_eq!(
+            step.device_frees[&auxiliary][0].as_slice(),
+            &[if auxiliary == MAMBA { row + 10 } else { row }]
+        );
+        tree.evict_device_end(auxiliary);
+        if window_release {
+            for lock in &locks[..releases] {
+                tree.dec_lock_ref(leaves[0], &lock.to_dec_params(), true)
+                    .unwrap();
+            }
+        }
+        for lock in &locks[releases..] {
+            tree.dec_lock_ref(leaves[0], &lock.to_dec_params(), false)
+                .unwrap();
+        }
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_mamba_walk_reselects_a_nonempty_cursor_after_final_unlock() {
+    check_auxiliary_walk_reselects_a_nonempty_cursor_after_final_unlock(MAMBA, false);
+}
+
+#[test]
+fn repair_swa_walk_reselects_a_nonempty_cursor_after_final_unlock() {
+    for window_release in [false, true] {
+        check_auxiliary_walk_reselects_a_nonempty_cursor_after_final_unlock(SWA, window_release);
     }
 }
 
@@ -4675,12 +4804,17 @@ fn repair_host_grafts_reject_rotated_anchors_and_root_paths_before_mutation() {
             } else {
                 (a, vec![30])
             };
+            let hashes = if from_root {
+                vec![tree.get_hash_values(a).unwrap()[0].clone(), "a".repeat(64)]
+            } else {
+                vec!["a".repeat(64)]
+            };
             let result = tree.insert_host(
                 anchor,
                 None,
                 key.clone(),
                 PageValue::from_vec(vec![101; key.len()]),
-                vec!["a".repeat(64); key.len()],
+                hashes,
             );
             if rotated {
                 assert!(
@@ -4694,6 +4828,152 @@ fn repair_host_grafts_reject_rotated_anchors_and_root_paths_before_mutation() {
                 assert!(result.unwrap().inserted_host_node.is_some());
             }
             tree.try_sanity_check(&[], &[]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn repair_host_graft_overlap_hashes_are_checked_before_any_path_mutation() {
+    for page_size in [1, 2] {
+        for from_root in [false, true] {
+            for namespaced in [false, true] {
+                // Three overlaps span two edges; the last edge would split.
+                // Matching uppercase digests remain valid storage chain seeds.
+                for mismatch in [Some(0), Some(1), Some(2), None] {
+                    let mut tree = Core::new(
+                        CacheInitParams {
+                            page_size,
+                            enable_hicache: true,
+                            enable_kv_cache_events: true,
+                            ..Default::default()
+                        },
+                        vec![FULL],
+                    );
+                    let namespace = if namespaced {
+                        KeyNamespaceRef::new(Some("tenant"), Some("salt"))
+                    } else {
+                        Default::default()
+                    };
+                    let root = tree.root_node_handle(None);
+                    let anchor = if from_root {
+                        root
+                    } else {
+                        tree.insert_host_in_namespace(
+                            root,
+                            namespace,
+                            vec![5; page_size],
+                            PageValue::from_vec(vec![101; page_size]),
+                            vec!["ab".repeat(32)],
+                        )
+                        .unwrap()
+                        .inserted_host_node
+                        .unwrap()
+                    };
+                    let pages = |tokens: &[i64]| {
+                        tokens
+                            .iter()
+                            .flat_map(|&t| vec![t; page_size])
+                            .collect::<Vec<_>>()
+                    };
+                    // Imported hashes are authoritative, even if they were not
+                    // computed by this tree from the token IDs.
+                    let prefix_hashes = vec!["11".repeat(32), "22".repeat(32)];
+                    let prefix = tree
+                        .insert_host_in_namespace(
+                            anchor,
+                            namespace,
+                            pages(&[10, 20]),
+                            PageValue::from_vec(vec![201; 2 * page_size]),
+                            prefix_hashes.clone(),
+                        )
+                        .unwrap()
+                        .inserted_host_node
+                        .unwrap();
+                    let tail_key = pages(&[30, 40]);
+                    tree.insert_host_in_namespace(
+                        prefix,
+                        namespace,
+                        tail_key.clone(),
+                        PageValue::from_vec(vec![301; 2 * page_size]),
+                        node::get_hash_str::<Vec<i64>>(
+                            &tail_key,
+                            Some(&prefix_hashes[1]),
+                            page_size,
+                        ),
+                    )
+                    .unwrap();
+                    tree.take_events();
+                    let state = |tree: &Core| {
+                        tree.inspect_get_all_node_ids()
+                            .into_iter()
+                            .map(|id| {
+                                let n = tree.arena.node(tree.arena.resolve(id).unwrap());
+                                (
+                                    id,
+                                    n.key.clone(),
+                                    n.last_access_counter,
+                                    n.priority,
+                                    n.hash_value.clone(),
+                                    n.try_host_value(FULL).map(|v| v.as_slice().to_vec()),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let before = state(&tree);
+                    let sizes = tree.total_size();
+                    let key = pages(&[10, 20, 30, 50]);
+                    let mut hashes = prefix_hashes;
+                    hashes.extend(node::get_hash_str::<Vec<i64>>(
+                        &pages(&[30, 50]),
+                        Some(&hashes[1]),
+                        page_size,
+                    ));
+                    if let Some(index) = mismatch {
+                        hashes[index] = "ff".repeat(32);
+                        let rest = node::get_hash_str::<Vec<i64>>(
+                            &key[(index + 1) * page_size..],
+                            Some(&hashes[index]),
+                            page_size,
+                        );
+                        hashes.truncate(index + 1);
+                        hashes.extend(rest);
+                    } else {
+                        hashes
+                            .iter_mut()
+                            .for_each(|hash| hash.make_ascii_uppercase());
+                    }
+                    let result = tree.insert_host_in_namespace(
+                        anchor,
+                        namespace,
+                        key,
+                        PageValue::from_vec(vec![401; 4 * page_size]),
+                        hashes.clone(),
+                    );
+                    if let Some(index) = mismatch {
+                        assert!(matches!(
+                            result,
+                            Err(TreeCoreRuntimeError::InsertHostHashMismatch { page_index, .. })
+                                if page_index == index
+                        ));
+                        assert_eq!(state(&tree), before);
+                        assert_eq!(tree.total_size(), sizes);
+                        assert!(tree.take_events().is_empty());
+                    } else {
+                        let leaf = result.unwrap().inserted_host_node.unwrap();
+                        let spec = tree.build_storage_backup_spec(leaf, true).unwrap().unwrap();
+                        let mut expected = if from_root {
+                            vec![]
+                        } else {
+                            vec!["ab".repeat(32)]
+                        };
+                        expected.extend(hashes[..3].iter().map(|hash| hash.to_ascii_lowercase()));
+                        assert_eq!(spec.prefix_keys.unwrap(), expected);
+                        assert_eq!(spec.hash_value.unwrap(), hashes[3..]);
+                        assert_eq!(spec.host_value.as_slice(), vec![401; page_size]);
+                    }
+                    tree.try_sanity_check(&[], &[]).unwrap();
+                }
+            }
         }
     }
 }

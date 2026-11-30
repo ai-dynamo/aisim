@@ -1355,6 +1355,11 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
             }
             Self::dec_lock_ref(tree_core.arena.node_mut(cur), lock_host);
             if lock_ref == 1 {
+                if !lock_host {
+                    // A newly unlocked older state (or cascade) must be
+                    // reconsidered even when the saved victim is still valid.
+                    tree_core.component_state_mut(SWA).evict_device_cursor = None;
+                }
                 // This may have been the last lock holding the node out of
                 // the evictable-leaf sets; refresh it here rather than rely
                 // on the Full walk running after this one.
@@ -1406,6 +1411,7 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
             node.dec_device_lock_ref(SWA);
             let now_unlocked = node.device_lock_ref(SWA) == 0;
             if now_unlocked {
+                tree_core.component_state_mut(SWA).evict_device_cursor = None;
                 tree_core.update_evictable_leaf_sets_(cur);
             }
             if now_unlocked && has_value {

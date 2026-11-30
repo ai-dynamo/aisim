@@ -532,6 +532,9 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for MambaComponent {
         }
         tree_core.arena.dec_device_lock_ref(node_id, MAMBA);
         if device_lock_ref == 1 {
+            // Unlocking an older checkpoint can outrank a still-valid saved
+            // victim. Defer LRU reselection until the next eviction step.
+            tree_core.component_state_mut(MAMBA).evict_device_cursor = None;
             tree_core.update_evictable_leaf_sets_(node_id);
         }
     }

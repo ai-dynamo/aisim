@@ -2034,10 +2034,6 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             && let Some((matched, node_id)) =
                 self.rotation_conflict_(params, aligned_key_len, params.rotation_base)
         {
-            let root_id = self.arena.root();
-            self.touch_node_(root_id);
-            let root = self.arena.node_mut(root_id);
-            root.priority = root.priority.max(params.priority);
             return Ok(InsertStepResult {
                 actions: Vec::new(),
                 result: Some(InsertResult {
@@ -4189,6 +4185,39 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             if let Some(node_id) = rotated {
                 return Err(TreeCoreRuntimeError::InsertRotationMismatch { node_id });
             }
+        }
+        // Compare authoritative resident hashes before touching recency or
+        // splitting any edge. A mismatch late in the path must leave the
+        // entire graft unchanged. This borrows only the overlapping path;
+        // it neither hashes new pages nor allocates a second path buffer.
+        let mut overlap_node = node_id;
+        let mut overlap_len = 0;
+        while overlap_len < total_len {
+            let Some(child_id) = self.arena.child_on_page_in_namespace(
+                overlap_node,
+                namespace,
+                key.page_at(overlap_len, self.page_size),
+            ) else {
+                break;
+            };
+            let node = self.arena.node(child_id);
+            let prefix_len = key.match_len(overlap_len, &node.key, self.page_size);
+            if let Some(resident_hashes) = &node.hash_value {
+                let first_page = overlap_len / self.page_size;
+                for page in 0..prefix_len / self.page_size {
+                    if !resident_hashes[page].eq_ignore_ascii_case(&hash_value[first_page + page]) {
+                        return Err(TreeCoreRuntimeError::InsertHostHashMismatch {
+                            node_id: node.id,
+                            page_index: first_page + page,
+                        });
+                    }
+                }
+            }
+            overlap_len += prefix_len;
+            if prefix_len < node.key.atom_len() {
+                break;
+            }
+            overlap_node = child_id;
         }
         self.touch_node_(node_id);
         if total_len == 0 {
