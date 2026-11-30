@@ -2526,8 +2526,50 @@ def test_exit_code_64_and_nothing_deleted_when_the_points_file_is_a_result_file(
     assert sorted(path.name for path in results.iterdir()) == before
     assert _stderr_lines(capsys) == [
         f"[sglbench] FAILED: rejected: --benchmark-points-file '{points_file}' is one of the result files of the run",
-        "[sglbench] no result file was written or deleted: one of them is the points file",
+        "[sglbench] no result file was written or deleted: one of them is an input file of the run",
     ]
+
+
+@pytest.mark.parametrize("named", ["the output path", "a link to the file of another rank"])
+def test_exit_code_64_and_nothing_deleted_when_the_local_dataset_is_a_result_file(tmp_path, monkeypatch, capsys, named):
+    # The dataset of a text run is read after the old result files were deleted: under one of their names
+    # it would be gone before it was opened, and the failed artifact would then be written in its place.
+    world = _FakeWorld()
+    _install_fakes(monkeypatch, world)
+    results = tmp_path / "results"
+    results.mkdir()
+    output = results / "benchmark.json"
+    text = b'[{"conversations": []}]'
+    if named == "the output path":
+        dataset = output
+    else:
+        dataset = tmp_path / "dataset.json"
+        dataset.symlink_to(results / "benchmark_dp1.json")
+    dataset.write_bytes(text)
+    before = sorted(path.name for path in results.iterdir())
+    monkeypatch.setenv(launcher.ENV_KVWARM_DATASET, str(dataset))
+
+    code = launcher.main(["--benchmark-mode", "decode", "--benchmark-output-path", str(output)])
+
+    assert code == 64
+    assert world.events == ["clock"]
+    assert dataset.read_bytes() == text
+    assert sorted(path.name for path in results.iterdir()) == before
+    assert _stderr_lines(capsys) == [
+        f"[sglbench] FAILED: rejected: DYN_BENCH_KV_WARMUP_DATASET '{dataset}' is one of the result files of the run",
+        "[sglbench] no result file was written or deleted: one of them is an input file of the run",
+    ]
+
+
+def test_a_dataset_that_is_a_url_or_has_another_name_than_the_result_files_is_taken(tmp_path):
+    dataset = tmp_path / "dataset.json"
+    dataset.write_bytes(b"[]")
+    (tmp_path / "benchmark_dp1.json").write_text("{}")  # left by an earlier run
+    flags = ["--benchmark-output-path", f"{tmp_path}/benchmark.json", "--dump-config-to", f"{tmp_path}/dump.json"]
+
+    for value in (str(dataset), "https://example.invalid/benchmark.json"):
+        options = _options(flags, {launcher.ENV_KVWARM_DATASET: value})
+        assert (options.rejection, options.output_problem, options.input_problem) == (None, None, None)
 
 
 def test_a_points_file_beside_the_result_files_under_another_name_is_taken(tmp_path):
@@ -5013,6 +5055,20 @@ def test_a_dump_path_that_is_the_points_file_is_refused(tmp_path):
     for dump in (str(points_file), str(link), f"{tmp_path}/./benchmark-points.json"):
         assert _options([*flags, dump]).rejection == f"--dump-config-to {dump!r} is the points file of the run"
     assert _options([*flags, f"{tmp_path}/resolved-config.json"]).rejection is None
+
+
+def test_a_dump_path_that_is_the_local_dataset_file_is_refused(tmp_path):
+    # The dump is written before the dataset is read, so it would replace the file.
+    dataset = tmp_path / "dataset.json"
+    dataset.write_bytes(b"[]")
+    link = tmp_path / "resolved.json"
+    link.symlink_to(dataset)
+    env = {launcher.ENV_KVWARM_DATASET: str(dataset)}
+
+    for dump in (str(dataset), str(link)):
+        rejection = _options(["--dump-config-to", dump], env).rejection
+        assert rejection == f"--dump-config-to {dump!r} is the dataset file of the run"
+    assert _options(["--dump-config-to", f"{tmp_path}/resolved-config.json"], env).rejection is None
 
 
 # ---------------------------------------------------------------------------------------------------------------
