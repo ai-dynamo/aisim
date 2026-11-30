@@ -1412,6 +1412,34 @@ def test_glm_anonymous_prefill_chains_need_distinct_eligible_starts(tmp_path, pr
             native_artifact._validate_glm_chunks(*args, expected=requests, seeds=prefixes, block=4)
 
 
+@pytest.mark.parametrize("merge_first", [False, True])
+def test_glm_discarded_prefill_keeps_the_number_of_chunks_from_eligible_starts(tmp_path, merge_first):
+    # The first two prompts can only use the lower starts. Both finish through position 24.
+    # A single chunk into 24 from a lower start cannot serve both, even when two such starts exist.
+    if merge_first:
+        earlier = [[[0, 16], [4, 12], [8, 12], [12, 8]]]
+        low, high = 16, 20
+        prefixes = [4, 4, 12, 12]
+    else:
+        earlier = []
+        low, high = 0, 8
+        prefixes = [0, 0, 8, 8]
+    ends = [32, 36, 40, 44]
+    requests = [[prefix, end - prefix] for prefix, end in zip(prefixes, ends, strict=True)]
+    final = [[24, 8], [24, 12], [28, 12], [28, 16]]
+
+    def validate(via_24, via_28):
+        middle = [[start, 24 - start] for start in via_24] + [[start, 28 - start] for start in via_28]
+        stage = {"rejection_reason": "discarded", "prefill_chunks": [*earlier, middle, final]}
+        return native_artifact._validate_glm_chunks(
+            stage, tmp_path, {"point_type": "prefill", "batch_size": 4}, expected=requests, seeds=prefixes, block=4
+        )
+
+    assert validate([low, low], [high, high])
+    with pytest.raises(ValueError, match="cached prefix"):
+        validate([low, high], [low, high])
+
+
 @pytest.mark.parametrize("swapped", [False, True])
 @pytest.mark.parametrize("split", [False, True])
 def test_glm_discarded_prefill_binds_each_cached_start_to_its_prompt(tmp_path, swapped, split):

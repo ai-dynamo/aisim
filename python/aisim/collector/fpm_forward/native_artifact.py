@@ -708,6 +708,30 @@ def _glm_attempt_specs(
                     raise ValueError(f"GLM cache salt disagrees with its seeded prefix: {path}")
 
 
+def _glm_prefill_routes_fit(parents: list[Counter[int]], available: dict[int, int], destinations: list[int]) -> bool:
+    """Route one unit per destination to an eligible start without exceeding any recorded chunk count."""
+    remaining = [edges.copy() for edges in parents]
+    for destination in destinations:
+        # A reverse edge lets a previous prompt use a different route to free a slot for this one.
+        queue = [destination]
+        previous: dict[int, int | None] = {destination: None}
+        for node in queue:
+            if available.get(node, 0):
+                available[node] -= 1
+                break
+            for parent, count in remaining[node].items():
+                if count and parent not in previous:
+                    previous[parent] = node
+                    queue.append(parent)
+        else:
+            return False
+        while (child := previous[node]) is not None:
+            remaining[child][node] -= 1
+            remaining[node][child] += 1
+            node = child
+    return True
+
+
 def _glm_prefill_starts_match(
     chunks: list[list[list[int]]], initial: Counter[int], requests: list[tuple[int, int]]
 ) -> bool:
@@ -715,25 +739,31 @@ def _glm_prefill_starts_match(
     if all(start <= prefix or start >= end for end, prefix in requests for start in initial):
         return True
 
-    # The compact record keeps offsets and scheduler steps, but omits request IDs. Trace which initial
-    # offsets can reach each live position. A chunk cannot continue another chunk from the same step.
-    live = initial.copy()
-    origins = {start: frozenset({start}) for start in initial}
+    # A node identifies a starting offset or a meeting of previously distinct routes. A single route
+    # may continue through any number of chunks. Only a meeting introduces another choice of origin.
+    live = {start: [node] * count for node, (start, count) in enumerate(initial.items())}
+    origins = [{start} for start in initial]
+    parents: list[Counter[int]] = [Counter() for _ in initial]
     for step in chunks:
-        advanced = [(start + size, origins[start]) for start, size in step]
-        for start, _ in step:
-            live[start] -= 1
-            if live[start] == 0:
+        arrivals: dict[int, list[int]] = {}
+        for start, size in step:
+            arrivals.setdefault(start + size, []).append(live[start].pop())
+            if not live[start]:
                 del live[start]
-                del origins[start]
-        for end, possible in advanced:
-            live[end] += 1
-            origins[end] = origins.get(end, frozenset()) | possible
+        # Chunks recorded in the same scheduler step cannot continue each other.
+        for end, arriving in arrivals.items():
+            routes = live.setdefault(end, [])
+            routes.extend(arriving)
+            if any(route != routes[0] for route in routes[1:]):
+                incoming = Counter(routes)
+                live[end] = [len(parents)] * len(routes)
+                parents.append(incoming)
+                origins.append(set().union(*(origins[node] for node in incoming)))
 
     # Match individual starts, including repeated offsets, to the at-most-32 prompt slots.
     starts = list(initial.elements())
     candidates = [
-        [index for index, start in enumerate(starts) if start <= prefix and start in origins[end]]
+        [index for index, start in enumerate(starts) if start <= prefix and start in origins[live[end][0]]]
         for end, prefix in requests
     ]
     matched = {}
@@ -748,7 +778,18 @@ def _glm_prefill_starts_match(
                 return True
         return False
 
-    return all(assign(slot, set()) for slot in range(len(requests)))
+    if not all(assign(slot, set()) for slot in range(len(requests))):
+        return False
+    # Several eligible starts can reach an endpoint through the same single chunk. For each prefix
+    # limit, the prompts requiring it must also fit on distinct routes from starts within that limit.
+    # Check the limits independently because the archived chunks omit request identities.
+    if len(parents) > len(initial):
+        for limit in {prefix for _, prefix in requests if prefix < max(initial)}:
+            destinations = [live[end][0] for end, prefix in requests if prefix <= limit]
+            available = {node: count for node, (start, count) in enumerate(initial.items()) if start <= limit}
+            if len(destinations) > 1 and not _glm_prefill_routes_fit(parents, available, destinations):
+                return False
+    return True
 
 
 def _validate_glm_chunks(
