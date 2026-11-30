@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from collector.fpm_forward.cli import _parser
@@ -28,7 +30,9 @@ def _plan():
         benchmark_points_json=canonical_json({"schema_version": 1, **{key: [point] for key, point in POINTS.items()}}),
         benchmark_points_sha256="grid",
     )
-    return build_plan(MODEL, SYSTEM, options, load_instrumentation(BUNDLED_MANIFEST), "revision", IMAGE_SHA256)
+    return build_plan(
+        MODEL, SYSTEM, options, load_instrumentation(BUNDLED_MANIFEST, framework="trtllm"), "revision", IMAGE_SHA256
+    )
 
 
 def test_frozen_trtllm_plan_binds_observer_and_points(tmp_path):
@@ -41,16 +45,20 @@ def test_frozen_trtllm_plan_binds_observer_and_points(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("baseline_power", "shutdown", "shifted_reads"),
+    ("baseline_power", "mode", "shifted_reads"),
     [
-        (200.5, True, ()),
-        (None, True, ()),
-        (200.5, False, ()),
-        (200.5, True, ("energy_start", "energy_end")),
-        (200.5, True, ("energy_end",)),
+        (200.5, "shutdown", ()),
+        (None, "shutdown", ()),
+        (200.5, "short", ()),
+        (200.5, "timeout", ()),
+        (200.5, "shutdown", ("energy_start", "energy_end")),
+        (200.5, "shutdown", ("energy_end",)),
     ],
 )
-def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline_power, shutdown, shifted_reads):
+def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline_power, mode, shifted_reads):
+    """Drive both observer ranks through the boundary handshake, then publish from their pods."""
+    from collector.fpm_forward.runtime.trtllm import observer
+
     plan = _plan()
     arms = []
     receipt = {
@@ -65,57 +73,100 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
             raw = out / "raw" / "node-0"
             ctx = _cell_context(plan, cell, cell.cell_id, "1")
             patch.setattr(simulated, "context", lambda _: ctx)
-            simulated.run(
-                raw, patch, phase=cell.workload_kind, read_cost=0.005, count=16 if shutdown else 6, shutdown=shutdown
-            )
+            options = {"count": 16}
+            if mode == "short":
+                options = {"count": 6, "shutdown": False}
+            elif mode == "timeout":
+                # Rank 1 never reports the closing completion; rank 0 gives up at the bound.
+                write_json = observer.write_json
+
+                def drop(path, value, write_json=write_json):
+                    if path.name.startswith("boundary-") and path.name.endswith("-rank1.json"):
+                        return None
+                    return write_json(path, value)
+
+                patch.setattr(observer, "write_json", drop)
+                patch.setattr(observer, "BOUNDARY_WAIT_S", 0.05)
+                options["advance"] = True
+            simulated.run(raw, patch, phase=cell.workload_kind, read_cost=0.005, **options)
             arms.append((cell, cell.cell_id, out, receipt | {"mean_w_per_gpu": baseline_power}, receipt))
-            if shutdown:
-                (leader_path,) = raw.glob("trtllm-*/rank-0.json")
-                leader = json.loads(leader_path.read_text())
-                for read in shifted_reads:
-                    for bound in ("before_s", "after_s"):
-                        leader[read][bound] += 30
-                if shifted_reads:
-                    leader_path.write_text(json.dumps(leader))
-                reason, clock = _validate_clock(raw, {"GPU-0", "GPU-1"}, drive_finished_s=receipt["drive_finished_s"])
-                if shifted_reads:
-                    assert reason == "ambiguous_energy_boundaries"
-                    assert clock["boundary_displacement_s"] == pytest.approx(30.005)
-                else:
-                    assert reason is None
-                    assert clock["boundary_displacement_s"] == pytest.approx(0.005)
-                    assert clock["common_energy_window_s"] == pytest.approx(2.095)
-            else:
+            # The pod's pair is a pair of fixed relative links through the committed generation.
+            for name in ("benchmark.json", "collector-provenance.json"):
+                assert (raw / name).is_symlink()
+                assert not Path(os.readlink(raw / name)).is_absolute()
+            if mode == "short":
                 assert not any(raw.glob("trtllm-*/published.json"))
+                continue
+            if mode == "timeout":
+                continue
+            (leader_path,) = raw.glob("trtllm-*/rank-0.json")
+            leader = json.loads(leader_path.read_text())
+            for read in shifted_reads:
+                for bound in ("before_s", "after_s"):
+                    leader[read][bound] += 30
+            if shifted_reads:
+                leader_path.write_text(json.dumps(leader))
+            reason, clock = _validate_clock(raw, {"GPU-0", "GPU-1"}, drive_finished_s=receipt["drive_finished_s"])
+            if shifted_reads:
+                assert reason == "ambiguous_energy_boundaries"
+                assert clock["boundary_displacement_s"] == pytest.approx(30.005)
+            else:
+                assert reason is None
+                assert clock["boundary_displacement_s"] == pytest.approx(0.005)
+                assert clock["common_energy_window_s"] == pytest.approx(2.305)
+                assert clock["nvml_read_s"] == pytest.approx(0.01)
 
     parquet, rows, summary = publish_campaign(plan, arms, tmp_path / "systems")
     assert parquet.is_file()
     assert {row["workload_kind"] for row in rows} == {"prefill", "decode"}
     assert all(row["latency_ms"] == pytest.approx(210) for row in rows)
-    expected = pytest.approx(620 / 2.1) if shutdown and baseline_power is not None and not shifted_reads else None
+    measured = mode == "shutdown" and baseline_power is not None and not shifted_reads
+    expected = pytest.approx(simulated.POWER_W) if measured else None
+    reasons = {entry["power_unavailable_reason"] for entry in summary.values()}
     if shifted_reads:
-        assert all(entry["power_unavailable_reason"] == "ambiguous_energy_boundaries" for entry in summary.values())
-    elif not shutdown:
+        assert reasons == {"ambiguous_energy_boundaries"}
+    elif mode == "short":
         # The observer's own reason reaches acceptance.json when the collector reports no power.
-        assert all(entry["power_unavailable_reason"] == "window_below_minimum" for entry in summary.values())
+        assert reasons == {"window_below_minimum"}
+    elif mode == "timeout":
+        assert reasons == {"rank_boundary_timeout"}
     elif baseline_power is None:
-        assert all(entry["power_unavailable_reason"] == "matched_power_unavailable" for entry in summary.values())
+        assert reasons == {"matched_power_unavailable"}
     else:
-        assert all(entry["power_unavailable_reason"] is None for entry in summary.values())
+        assert reasons == {None}
     assert all(row["power_w"] == expected for row in rows)
+    # Publication read each pod through its links and left them intact.
+    for cell in plan.cells:
+        raw = tmp_path / cell.workload_kind / "raw" / "node-0"
+        assert all(
+            (raw / name).is_symlink() and (raw / name).is_file()
+            for name in ("benchmark.json", "collector-provenance.json")
+        )
     assert all(entry["serving_rate_change_pct"] == 0 for entry in summary.values())
     # Use the compiled profile query on the same schema-8 file just published.
     query = query_published_profile(plan, parquet, rows)
     assert all(point["power_w"] == expected for point in query.values())
 
 
+ANCHOR = 5
+
+
 def _rank(rank, anchor, completions, outside=0.0, **extra):
-    steps = [{"completed_s": stamp, "outside_s": outside} for stamp in completions]
-    return {"rank": rank, "anchor": {"completed_s": anchor}, "steps": steps, **extra}
+    """A rank record anchored at iteration ANCHOR with one window step per completion."""
+    steps = [
+        {"iteration": ANCHOR + index, "completed_s": stamp, "outside_s": outside}
+        for index, stamp in enumerate(completions, 1)
+    ]
+    return {"rank": rank, "anchor": {"iteration": ANCHOR, "completed_s": anchor}, "steps": steps, **extra}
 
 
-def _clock_files(tmp_path, *, leader=None, peer=None, start=(1.0, 1.001), end=(3.21, 3.211)):
-    """Write two rank records for a 10-step 0.22 s window with a 1 ms NVML read at each end."""
+def _clock_files(tmp_path, *, leader=None, peer=None, start=(1.0, 1.001), end=(3.21, 3.211), handshake=None):
+    """Write the observer's session for a 10-step 0.22 s window with a 1 ms NVML read at each end.
+
+    Besides both rank records, this writes the handshake files the observer
+    leaves: closing.json and, per boundary, rank 1's completion and rank 0's
+    read status. ``handshake`` replaces (or, with None, removes) any of them.
+    """
     scope = tmp_path / "trtllm-scope"
     scope.mkdir()
     energy = {"GPU-0": 1, "GPU-1": 2}
@@ -124,10 +175,18 @@ def _clock_files(tmp_path, *, leader=None, peer=None, start=(1.0, 1.001), end=(3
         _rank(0, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.002)
         | {"energy_start": reads[0], "energy_end": reads[1]}
         | (leader or {}),
-        _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.002) | (peer or {}),
+        _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.002) | (peer or {}),
     )
     for index, record in enumerate(records):
         (scope / f"rank-{index}.json").write_text(json.dumps(record))
+    closing = records[0]["steps"][-1]["iteration"]
+    files = {"closing.json": {"iteration": closing}}
+    for iteration, completion in ((ANCHOR, records[1]["anchor"]), (closing, records[1]["steps"][-1])):
+        files[f"boundary-{iteration}-rank1.json"] = {"completed_s": completion["completed_s"]}
+        files[f"boundary-{iteration}-read.json"] = {"status": "read"}
+    for name, content in (files | (handshake or {})).items():
+        if content is not None:
+            (scope / name).write_text(json.dumps(content))
     return tmp_path
 
 
@@ -142,11 +201,11 @@ def test_direct_rank_records_pass_the_clock_check(tmp_path):
     "peer",
     [
         # Rank 1 completes its anchor 0.5 s after the opening read returns.
-        _rank(1, 1.5, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.002),
+        _rank(1, 1.5, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.002),
         # Rank 1 completes the final window step 0.8 s after the closing read returns.
-        _rank(1, 1.0, [*(1.0 + 0.22 * i for i in range(1, 10)), 4.0, 4.1], outside=0.002),
+        _rank(1, 1.0, [*(1.0 + 0.22 * i for i in range(1, 10)), 4.0], outside=0.002),
         # Rank 1 schedules the first window step before the opening read returns.
-        _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.0005),
+        _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.0005),
     ],
     ids=["late_anchor", "late_closing", "early_schedule"],
 )
@@ -161,21 +220,54 @@ def test_rank_records_must_be_ranks_zero_and_one(tmp_path):
     assert _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0) == ("rank_boundary_mismatch", None)
 
 
+def test_peer_steps_past_the_closing_boundary_are_a_mismatch(tmp_path):
+    # Rank 1 finishes at the announced closing boundary, so it never records an extra step.
+    peer = _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.002)
+    root = _clock_files(tmp_path, peer=peer)
+    assert _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0) == ("rank_boundary_mismatch", None)
+
+
+@pytest.mark.parametrize(
+    ("handshake", "reason"),
+    [
+        ({f"boundary-{ANCHOR}-read.json": {"status": "abandoned"}}, "rank_boundary_timeout"),
+        ({f"boundary-{ANCHOR + 10}-read.json": {"status": "abandoned"}}, "rank_boundary_timeout"),
+        ({f"boundary-{ANCHOR}-read.json": None}, "rank_boundary_mismatch"),
+        ({f"boundary-{ANCHOR + 10}-rank1.json": None}, "rank_boundary_mismatch"),
+        ({f"boundary-{ANCHOR}-rank1.json": {"completed_s": 0.9}}, "rank_boundary_mismatch"),
+        ({"closing.json": {"iteration": ANCHOR + 11}}, "rank_boundary_mismatch"),
+        ({"closing.json": None}, "rank_boundary_mismatch"),
+    ],
+    ids=[
+        "abandoned_opening",
+        "abandoned_closing",
+        "missing_opening_read",
+        "missing_closing_peer",
+        "peer_completion_differs",
+        "other_closing",
+        "missing_closing",
+    ],
+)
+def test_power_requires_both_boundaries_read_after_the_handshake(tmp_path, handshake, reason):
+    root = _clock_files(tmp_path, handshake=handshake)
+    assert _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0) == (reason, None)
+
+
 def test_rank_zero_nvml_stall_is_bounded(tmp_path):
     # A 1 s opening read still precedes rank 0's next schedule, so only its duration exposes the stall.
     leader = _rank(0, 1.0, [2.0 + 0.22 * i for i in range(1, 11)], outside=1.002)
-    peer = _rank(1, 1.0, [2.0 + 0.22 * i for i in range(1, 12)], outside=1.002)
+    peer = _rank(1, 1.0, [2.0 + 0.22 * i for i in range(1, 11)], outside=1.002)
     root = _clock_files(tmp_path, leader=leader, peer=peer, start=(1.0, 2.0), end=(4.21, 4.211))
     reason, details = _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0)
     assert reason == "ambiguous_energy_boundaries"
     assert details["nvml_read_s"] == pytest.approx(1.001)
 
 
-def test_terminal_window_is_bounded_by_the_drive(tmp_path):
-    peer = _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.002)
-    root = _clock_files(tmp_path, peer=peer)
+def test_closing_read_is_bounded_by_the_drive(tmp_path):
+    root = _clock_files(tmp_path)
     assert _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0)[0] is None
     assert _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=3.2)[0] == "ambiguous_energy_boundaries"
+    assert _validate_clock(root, {"GPU-0", "GPU-1"})[0] == "ambiguous_energy_boundaries"
 
 
 class _FakeProcess:
@@ -294,7 +386,9 @@ def _plan_args(tmp_path, *extra, decode=None):
 def _build(tmp_path, *extra, decode=None):
     args = _parser().parse_args(_plan_args(tmp_path, *extra, decode=decode))
     options = FPMCollectionOptions.from_args(args)
-    return build_plan(MODEL, SYSTEM, options, load_instrumentation(BUNDLED_MANIFEST), "revision", IMAGE_SHA256)
+    return build_plan(
+        MODEL, SYSTEM, options, load_instrumentation(BUNDLED_MANIFEST, framework="trtllm"), "revision", IMAGE_SHA256
+    )
 
 
 def test_decode_point_may_omit_zero_prefill_tokens(tmp_path):
@@ -454,10 +548,13 @@ def test_bundled_observer_manifest_is_pinned(tmp_path):
 
     bundle = tmp_path / "bundle"
     shutil.copytree(BUNDLED_MANIFEST.parent, bundle, ignore=shutil.ignore_patterns("__pycache__"))
-    pinned = load_instrumentation(BUNDLED_MANIFEST).sha256
-    assert load_instrumentation(bundle / "manifest.json", "1.3.0rc29").sha256 == pinned
+    pinned = load_instrumentation(BUNDLED_MANIFEST, framework="trtllm").sha256
+    # The loader's default framework is vLLM; the TRT-LLM bundle must be asked for by name.
+    with pytest.raises(ValueError, match="declares framework 'trtllm'; expected 'vllm'"):
+        load_instrumentation(BUNDLED_MANIFEST)
+    assert load_instrumentation(bundle / "manifest.json", "1.3.0rc29", framework="trtllm").sha256 == pinned
     with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
-        load_instrumentation(bundle / "manifest.json", "1.3.0rc28")
+        load_instrumentation(bundle / "manifest.json", "1.3.0rc28", framework="trtllm")
     manifest = json.loads((bundle / "manifest.json").read_text())
     for changed in (
         {**manifest, "files": [*manifest["files"], "extra.py"]},
@@ -466,7 +563,7 @@ def test_bundled_observer_manifest_is_pinned(tmp_path):
     ):
         (bundle / "manifest.json").write_text(json.dumps(changed))
         with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
-            load_instrumentation(bundle / "manifest.json")
+            load_instrumentation(bundle / "manifest.json", framework="trtllm")
 
 
 def test_serve_launcher_parses_the_engine_command():

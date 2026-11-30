@@ -153,16 +153,27 @@ sends SIGTERM to the engine so the observer's shutdown hook can publish. It
 waits up to 60 seconds for `published.json` or engine exit before tearing down
 the frontend and sidecar.
 
-Before publishing a measured power value, the collector checks the leader's
-NVML read brackets against both rank records. The opening read must start
-after both ranks complete the anchor iteration and end before either rank
-schedules the first window iteration. The closing read must start after both
-ranks complete the final window iteration and end before the next recorded
-TP2 completion, or before `drive_finished_s` for a terminal window. Rank 0
-cannot schedule its next iteration until its own read returns, so these checks
-cannot detect an NVML stall on rank 0. The two read brackets together must
-therefore cover at most 1% of the energy window. A failed check reports
+Before publishing a measured power value, the collector checks the session's
+handshake files against both rank records. Both ranks must record the same
+anchor and window iterations, and the last window iteration must be the one
+announced in `closing.json`. For both boundaries, `boundary-<it>-rank1.json`
+must hold rank 1's recorded completion time and `boundary-<it>-read.json` must
+have status `read`. An `abandoned` read reports `rank_boundary_timeout`. Any
+other missing or mismatched file reports `rank_boundary_mismatch`.
+
+The collector then checks the leader's NVML read brackets against both rank
+records. The opening read must start after both ranks complete the anchor
+iteration and end before either rank schedules the first window iteration.
+The closing read must start after both ranks complete the closing iteration and
+end before `drive_finished_s`, because neither rank records a later step. Rank
+0 cannot schedule its next iteration until its own read returns, so these
+checks cannot detect an NVML stall on rank 0. The two read brackets together
+must therefore cover at most 1% of the energy window. A failed check reports
 `ambiguous_energy_boundaries`.
+
+The observer publishes `benchmark.json` and `collector-provenance.json` in the
+pod directory as relative symlinks through `.aisim-published/current`. The
+collector reads them in place and never copies the pod directory.
 
 The collector requires the same two GPU UUIDs across both phases, stores the
 observed decode coordinate, records the number of other jobs on the node at
