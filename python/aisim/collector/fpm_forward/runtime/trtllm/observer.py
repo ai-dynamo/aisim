@@ -232,16 +232,22 @@ class Observer:
             if math.isfinite(step.wall_s) and step.wall_s > 0:
                 self.sample = step
                 if self.rank == 0:
-                    # Persist latency before attempting a power window, even if shutdown never runs.
-                    self.write_artifact({"sample": asdict(step), "steps": []}, unavailable("window_below_minimum"))
                     # Open NVML in the pass before the anchor: its stall stays out
                     # of the latency sample, the energy window and its step times.
                     self.prepare_energy()
+                    # Persist latency before attempting a power window, even if shutdown never runs.
+                    checkpoint = unavailable(self.reason or "window_below_minimum")
+                    self.write_artifact({"sample": asdict(step), "steps": []}, checkpoint)
+                    if self.reason:
+                        self.finish(self.reason)
             return
         if self.anchor is None:
             self.anchor = step
             if self.rank == 0:
                 self.reading = self.read_energy()
+                if self.reason:
+                    # An energy failure ends the window; the peer follows on rank-0.json.
+                    self.finish(self.reason)
             return
         self.steps.append(step)
         if self.rank == 0:
@@ -301,7 +307,9 @@ class Observer:
                 "anchor": asdict(self.anchor) if self.anchor else None,
                 "steps": [asdict(step) for step in self.steps],
                 "window_out_of_span_s": sum(step.outside_s for step in self.steps),
-                "reason": reason,
+                # The first recorded reason wins: an energy failure stays the reason
+                # even when the window later breaks or shutdown cuts it short.
+                "reason": self.reason or reason,
                 "energy_start": self.reading,
                 "energy_end": self.finish_reading,
             },

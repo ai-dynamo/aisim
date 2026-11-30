@@ -78,6 +78,7 @@ def run(
     bad_rank=None,
     shape_change=False,
     energy_failure=None,
+    setup_failure=None,
     count=16,
     omit_peer=False,
     phase="decode",
@@ -95,6 +96,8 @@ def run(
         current[0] += setup_cost
         if setups is not None:
             setups.append(("setup", observer_steps()))
+        if setup_failure:
+            raise observer.EnergyError(setup_failure)
 
         def read():
             if setups is not None:
@@ -227,6 +230,23 @@ def test_unavailable_energy_keeps_latency(tmp_path, monkeypatch, reason):
     result = run(tmp_path, monkeypatch, energy_failure=reason)
     assert result["wall_time"] == pytest.approx(0.21)
     assert result["power"] == observer.unavailable(reason)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"count": 6, "energy_failure": "nvml_permission"},
+        {"count": 6, "energy_failure": "nvml_permission", "shutdown": False},
+        {"shape_change": True, "energy_failure": "nvml_permission"},
+        {"setup_failure": "nvml_permission"},
+        # The latency checkpoint alone, written in the sample pass.
+        {"count": 2, "setup_failure": "nvml_permission", "shutdown": False},
+    ],
+)
+def test_first_energy_reason_wins(tmp_path, monkeypatch, options):
+    result = run(tmp_path, monkeypatch, **options)
+    assert result["wall_time"] == pytest.approx(0.21)
+    assert result["power"] == observer.unavailable("nvml_permission")
 
 
 def test_shape_change_keeps_latency(tmp_path, monkeypatch):
