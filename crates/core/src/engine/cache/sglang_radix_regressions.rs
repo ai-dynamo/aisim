@@ -36,6 +36,10 @@ fn insert(tree: &mut Core, key: Vec<i64>, values: &[u32]) -> NodeId {
 fn complete_backup(tree: &mut Core, leaf: NodeId) {
     tree.commit_backup(leaf, PageValue::from_vec(vec![101, 102]), HashMap::new())
         .unwrap();
+    acknowledge_backup(tree, leaf);
+}
+
+fn acknowledge_backup(tree: &mut Core, leaf: NodeId) {
     let nodes = tree.mark_write_through_pending(vec![leaf], leaf).unwrap();
     tree.finish_write_through(nodes, leaf).unwrap();
 }
@@ -347,9 +351,42 @@ fn scoped_review_full_backup_rejects_a_split_before_any_component_commits() {
                     assert!(!node.has_host_value(FULL));
                     assert!(!node.has_host_value(MAMBA));
                 }
-                // The rejected allocation was never adopted. Re-plan and supply
-                // a fresh host span sized to the surviving suffix.
-                tree.commit_backup(leaf, PageValue::from_vec(vec![102]), HashMap::new())
+                // A correctly sized suffix still cannot be backed before its
+                // newly split prefix. Reject all components without adoption.
+                let suffix_aux = || {
+                    HashMap::from([(
+                        MAMBA,
+                        vec![PoolTransfer {
+                            host_indices: Some(PageValue::from_vec(vec![201])),
+                            ..Default::default()
+                        }],
+                    )])
+                };
+                assert!(
+                    commit_staged_backup(
+                        &mut tree,
+                        leaf,
+                        vec![102],
+                        suffix_aux(),
+                        generic_entrypoint,
+                    )
+                    .is_err()
+                );
+                let idx = tree.arena.resolve(leaf).unwrap();
+                assert!(!tree.arena.node(idx).has_host_value(FULL));
+                assert!(!tree.arena.node(idx).has_host_value(MAMBA));
+                tree.try_sanity_check(&[], &[]).unwrap();
+                let prefix = tree.arena.node(tree.arena.node(idx).parent()).id;
+                commit_staged_backup(
+                    &mut tree,
+                    prefix,
+                    vec![101],
+                    HashMap::new(),
+                    generic_entrypoint,
+                )
+                .unwrap();
+                acknowledge_backup(&mut tree, prefix);
+                commit_staged_backup(&mut tree, leaf, vec![102], suffix_aux(), generic_entrypoint)
                     .unwrap();
             } else {
                 result.unwrap();
@@ -357,6 +394,8 @@ fn scoped_review_full_backup_rejects_a_split_before_any_component_commits() {
                 assert_eq!(node.host_value(FULL).as_slice(), &[101, 102]);
                 assert_eq!(node.host_value(MAMBA).as_slice(), &[201]);
             }
+            acknowledge_backup(&mut tree, leaf);
+            tree.try_sanity_check(&[], &[]).unwrap();
         }
     }
 }
@@ -374,6 +413,9 @@ fn scoped_review_swa_backup_checks_all_targets_before_adopting_full_or_swa() {
         );
         tree.set_has_swa_host_pool();
         let parent = insert(&mut tree, vec![5], &[1]);
+        tree.commit_backup(parent, PageValue::from_vec(vec![101]), HashMap::new())
+            .unwrap();
+        acknowledge_backup(&mut tree, parent);
         let key = vec![5, 10, 20];
         let leaf = insert(&mut tree, key.clone(), &[1, 2, 3]);
         tree.attach_swa_window(
@@ -392,10 +434,15 @@ fn scoped_review_swa_backup_checks_all_targets_before_adopting_full_or_swa() {
         auxiliary.get_mut(&SWA).unwrap()[0].host_indices =
             Some(PageValue::from_vec(vec![201, 202, 203]));
         if split {
-            tree.match_prefix(&MatchPrefixParams {
-                key: &vec![5, 10],
-                namespace: Default::default(),
-            });
+            let prefix = tree
+                .match_prefix(&MatchPrefixParams {
+                    key: &vec![5, 10],
+                    namespace: Default::default(),
+                })
+                .last_device_node_id;
+            tree.commit_backup(prefix, PageValue::from_vec(vec![102]), HashMap::new())
+                .unwrap();
+            acknowledge_backup(&mut tree, prefix);
         }
         // Full's current span is valid in both cases, so the SWA guard must
         // reject before Full or an earlier SWA target has adopted anything.
@@ -414,7 +461,7 @@ fn scoped_review_swa_backup_checks_all_targets_before_adopting_full_or_swa() {
             ));
             for id in tree.inspect_get_all_node_ids() {
                 let node = tree.arena.node(tree.arena.resolve(id).unwrap());
-                assert!(!node.has_host_value(FULL));
+                assert_eq!(node.has_host_value(FULL), id != leaf && id != 0);
                 assert!(!node.has_host_value(SWA));
             }
             let (_, mut auxiliary) = tree.build_backup_spec(leaf).unwrap();
@@ -454,6 +501,8 @@ fn scoped_review_swa_backup_checks_all_targets_before_adopting_full_or_swa() {
                 vec![vec![201], vec![202, 203]]
             }
         );
+        acknowledge_backup(&mut tree, leaf);
+        tree.try_sanity_check(&[], &[]).unwrap();
     }
 }
 
@@ -2656,6 +2705,172 @@ fn ring_layout_host_match_builds_a_full_only_load_back() {
 }
 
 #[test]
+fn repair_review_ring_match_keeps_device_boundaries_and_deeper_host_matches() {
+    for host_tail in [false, true] {
+        for components in [vec![FULL, SWA], vec![SWA, FULL]] {
+            let mut tree = Core::new(
+                CacheInitParams {
+                    enable_hicache: true,
+                    swa_req_ring: true,
+                    has_swa_host_pool: true,
+                    swa_sliding_window_size: Some(2),
+                    ..Default::default()
+                },
+                components,
+            );
+            let a = insert(&mut tree, vec![10], &[1]);
+            tree.commit_backup(a, PageValue::from_vec(vec![101]), HashMap::new())
+                .unwrap();
+            acknowledge_backup(&mut tree, a);
+            let key = vec![10, 20];
+            let b = insert(&mut tree, key.clone(), &[1, 2]);
+            tree.attach_swa_window(
+                &key,
+                Default::default(),
+                1,
+                2,
+                &PageValue::from_vec(vec![12]),
+            )
+            .unwrap();
+            let swa_backup = |node, row| {
+                HashMap::from([(
+                    SWA,
+                    vec![PoolTransfer {
+                        name: PoolName::Swa,
+                        host_indices: Some(PageValue::from_vec(vec![row])),
+                        nodes_to_load: Some(vec![node]),
+                        ..Default::default()
+                    }],
+                )])
+            };
+            tree.commit_backup(b, PageValue::from_vec(vec![102]), swa_backup(b, 202))
+                .unwrap();
+            acknowledge_backup(&mut tree, b);
+            evict_auxiliary(&mut tree, b, SWA);
+            // A is a ring tombstone. B's single host SWA row is shorter than
+            // the window, while the device-only ring validator still admits B.
+            let (query, best) = if host_tail {
+                let query = vec![10, 20, 30];
+                let c = insert(&mut tree, query.clone(), &[1, 2, 3]);
+                tree.attach_swa_window(
+                    &query,
+                    Default::default(),
+                    2,
+                    3,
+                    &PageValue::from_vec(vec![13]),
+                )
+                .unwrap();
+                tree.commit_backup(c, PageValue::from_vec(vec![103]), swa_backup(c, 203))
+                    .unwrap();
+                acknowledge_backup(&mut tree, c);
+                tree.demote(c).unwrap();
+                (query, c)
+            } else {
+                (key, b)
+            };
+            tree.try_sanity_check(&[], &[]).unwrap();
+            let matched = tree.match_prefix(&MatchPrefixParams {
+                key: &query,
+                namespace: Default::default(),
+            });
+            assert_eq!(matched.best_match_node_id, best);
+            assert_eq!(matched.last_device_node_id, b);
+            assert_eq!(matched.device_indices.as_slice(), &[1, 2]);
+            assert_eq!(matched.host_hit_length, usize::from(host_tail));
+            tree.try_sanity_check(&[], &[]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn repair_review_write_back_allows_backup_below_an_unbacked_prefix() {
+    for generic_entrypoint in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                enable_hicache: true,
+                is_write_back: true,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        let a = insert(&mut tree, vec![10], &[1]);
+        let b = insert(&mut tree, vec![10, 20], &[1, 2]);
+        commit_staged_backup(&mut tree, b, vec![102], HashMap::new(), generic_entrypoint).unwrap();
+        acknowledge_backup(&mut tree, b);
+        assert!(!tree.arena.node(tree.arena.resolve(a).unwrap()).backuped());
+        assert_eq!(
+            tree.arena
+                .node(tree.arena.resolve(b).unwrap())
+                .host_value(FULL)
+                .as_slice(),
+            &[102]
+        );
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_review_swa_walk_visits_a_host_insert_split_prefix_before_its_suffix() {
+    let mut tree = Core::new(
+        CacheInitParams {
+            enable_hicache: true,
+            has_swa_host_pool: true,
+            swa_sliding_window_size: Some(2),
+            ..Default::default()
+        },
+        vec![FULL, SWA],
+    );
+    let key = vec![10, 20];
+    let suffix = insert(&mut tree, key.clone(), &[1, 2]);
+    tree.attach_swa_window(
+        &key,
+        Default::default(),
+        0,
+        2,
+        &PageValue::from_vec(vec![11, 12]),
+    )
+    .unwrap();
+    backup_components(&mut tree, suffix, SWA);
+    tree.evict_device_start(SWA, 2);
+    let prefix = tree
+        .insert_host(
+            tree.root_node_handle(None),
+            None,
+            vec![10],
+            PageValue::from_vec(vec![101]),
+            vec!["a".repeat(64)],
+        )
+        .unwrap()
+        .inserted_host_node
+        .unwrap();
+    assert_ne!(prefix, suffix);
+    tree.try_sanity_check(&[], &[]).unwrap();
+    let (victim, step) = tree.evict_device_next_node(SWA, &HashMap::new());
+    assert_eq!(victim, None);
+    assert_eq!(
+        PageValue::concat(&step.device_frees[&SWA]).as_slice(),
+        &[1] // SWA frees carry the Full indices used by the pool mapping.
+    );
+    assert!(!step.device_frees.contains_key(&FULL));
+    let prefix_idx = tree.arena.resolve(prefix).unwrap();
+    let suffix_idx = tree.arena.resolve(suffix).unwrap();
+    assert!(!tree.arena.node(prefix_idx).has_device_value(SWA));
+    assert_eq!(
+        tree.arena.node(suffix_idx).device_value(SWA).as_slice(),
+        &[12]
+    );
+    assert_eq!(
+        tree.evict_device_next_node(SWA, &step.tracker).0,
+        Some(suffix)
+    );
+    let (backup, last) = tree.evict_device_leaf(suffix, false).unwrap();
+    assert!(backup.is_none());
+    assert_eq!(PageValue::concat(&last.device_frees[&SWA]).as_slice(), &[2]);
+    tree.evict_device_end(SWA);
+    tree.try_sanity_check(&[], &[]).unwrap();
+}
+
+#[test]
 fn deferred_demote_rechecks_leaf_eligibility_after_an_insert() {
     for grows_child in [false, true] {
         let mut tree = Core::new(
@@ -3520,6 +3735,9 @@ fn repair_duplicate_swa_backup_is_atomic_and_distinct_targets_succeed() {
             vec![FULL, SWA],
         );
         let a = insert(&mut tree, vec![10], &[1]);
+        tree.commit_backup(a, PageValue::from_vec(vec![101]), HashMap::new())
+            .unwrap();
+        acknowledge_backup(&mut tree, a);
         let b = insert(&mut tree, vec![10, 20], &[1, 2]);
         tree.attach_swa_window(
             &vec![10, 20],
@@ -3551,11 +3769,13 @@ fn repair_duplicate_swa_backup_is_atomic_and_distinct_targets_succeed() {
         ));
         for id in [a, b] {
             let node = tree.arena.node(tree.arena.resolve(id).unwrap());
-            assert!(!node.has_host_value(FULL));
+            if id == a {
+                assert_eq!(node.host_value(FULL).as_slice(), &[101]);
+            } else {
+                assert!(!node.has_host_value(FULL));
+            }
             assert!(!node.has_host_value(SWA));
         }
-        tree.commit_backup(a, PageValue::from_vec(vec![101]), HashMap::new())
-            .unwrap();
         commit_staged_backup(&mut tree, b, vec![102], transfer(vec![a, b]), generic).unwrap();
         let pending = tree.mark_write_through_pending(vec![a, b], b).unwrap();
         tree.finish_write_through(pending, b).unwrap();
@@ -4243,6 +4463,11 @@ fn repair_failed_backup_drop_preserves_a_new_host_copy_or_pending_backup() {
             vec![FULL],
         );
         let leaf = insert(&mut tree, vec![10, 20], &[1, 2]);
+        tree.evict_device_start(FULL, 2);
+        assert_eq!(
+            tree.evict_device_next_node(FULL, &HashMap::new()).0,
+            Some(leaf)
+        );
         assert!(tree.evict_device_leaf(leaf, true).unwrap().0.is_some());
         // A second backup can install its host rows before the first fails.
         tree.commit_backup(leaf, PageValue::from_vec(vec![101, 102]), HashMap::new())
@@ -4279,8 +4504,13 @@ fn repair_failed_backup_drop_preserves_a_new_host_copy_or_pending_backup() {
         );
         if pending {
             assert_eq!(tree.arena.node(idx).write_through_pending_id, Some(leaf));
+            assert_eq!(tree.evict_device_next_node(FULL, &HashMap::new()).0, None);
             tree.finish_write_through(nodes, leaf).unwrap();
         }
+        assert_eq!(
+            tree.evict_device_next_node(FULL, &HashMap::new()).0,
+            Some(leaf)
+        );
         let (backup, step) = tree.evict_device_leaf(leaf, true).unwrap();
         assert!(backup.is_none());
         assert_eq!(step.device_frees[&FULL][0].as_slice(), &[1, 2]);
@@ -4289,6 +4519,8 @@ fn repair_failed_backup_drop_preserves_a_new_host_copy_or_pending_backup() {
             tree.arena.node(idx).host_value(FULL).as_slice(),
             &[101, 102]
         );
+        assert_eq!(tree.evict_device_next_node(FULL, &step.tracker).0, None);
+        tree.evict_device_end(FULL);
         tree.try_sanity_check(&[], &[]).unwrap();
     }
 }

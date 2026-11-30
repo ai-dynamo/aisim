@@ -1561,6 +1561,10 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 .iter_mut()
                 .fold(true, |acc, validator| validator(tree, node_id) & acc)
             {
+                // A ring-layout device boundary can be valid even when the
+                // combined SWA window is incomplete. Keep it eligible here;
+                // a deeper valid host boundary can still replace it later.
+                *best_match_node_id = node_id;
                 *best_match_device_value_len = value_len;
                 *best_match_device_node_id = node_id;
             }
@@ -2827,6 +2831,14 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             EvictLayer::Device,
             /* skip_existing = */ true,
         );
+        if self.component_state(SWA).is_evict_device_ongoing
+            && self.device_lru_list(SWA).in_list(Some(new_node_id))
+            && self.arena.node(new_node_id).device_lock_ref(SWA) == 0
+        {
+            // The prefix was inserted on the older side of the saved suffix.
+            // A host-only walk will not refresh SWA recency and reset it for us.
+            self.component_state_mut(SWA).evict_device_cursor = None;
+        }
         let tick = self.arena.get_and_bump_access_counter();
         self.arena.node_mut(child_id).last_access_counter = tick;
         if self.evictable_device_leaves.contains(child_id) {
@@ -2969,6 +2981,19 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             self.evictable_host_leaves.add(node_id);
         } else {
             self.evictable_host_leaves.discard(node_id);
+        }
+    }
+
+    /// Reconsider one popped victim without rebuilding the active Full heap.
+    fn requeue_full_device_leaf_(&mut self, node_id: NodeIdx_) {
+        if self.component_state(FULL).is_evict_device_ongoing
+            && self.evictable_device_leaves.contains(node_id)
+        {
+            let priority = self
+                .eviction_strategy
+                .get_priority(self.arena.node(node_id));
+            self.full_evict_device_heap
+                .push(Reverse((priority, node_id)));
         }
     }
 
@@ -3263,6 +3288,9 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             // failed. Preserve its host copy and any in-flight device reads;
             // the caller can use normal demotion once the backup completes.
             if node.backuped() || node.write_through_pending_id.is_some() {
+                if node.write_through_pending_id.is_none() {
+                    self.requeue_full_device_leaf_(node_id);
+                }
                 return Ok((false, result));
             }
             if node.is_host_locked() {
@@ -4911,6 +4939,28 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         Ok(())
     }
 
+    /// Validate Full rows and the write-through ancestor invariant before adoption.
+    fn validate_full_backup_(
+        &self,
+        node_id: NodeIdx_,
+        host_indices: &V,
+    ) -> Result<(), TreeCoreRuntimeError> {
+        let node = self.arena.node(node_id);
+        let unbacked_parent = !self.is_write_back
+            && node.try_parent().is_some_and(|parent| {
+                let parent = self.arena.node(parent);
+                !parent.is_root() && !parent.backuped()
+            });
+        if node.has_host_value(FULL) || host_indices.len() != node.key.atom_len() || unbacked_parent
+        {
+            return Err(TreeCoreRuntimeError::InvalidBackupSpec {
+                node_id: node.id,
+                component_type: FULL,
+            });
+        }
+        Ok(())
+    }
+
     /// Validate staged backup spans before any component adopts host rows.
     fn validate_backup_transfers_(
         &self,
@@ -4931,10 +4981,7 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 continue;
             };
             if component_type == FULL {
-                let node = self.arena.node(node_id);
-                if node.has_host_value(FULL) || host_indices.len() != node.key.atom_len() {
-                    return Err(invalid());
-                }
+                self.validate_full_backup_(node_id, host_indices)?;
             } else if component_type == MAMBA {
                 let node = self.arena.node(node_id);
                 if host_indices.len() != 1
@@ -4990,14 +5037,8 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 component_type: FULL,
             });
         }
-        let node = self.arena.node(node_id);
-        if !host_indices.is_empty()
-            && (node.has_host_value(FULL) || host_indices.len() != node.key.atom_len())
-        {
-            return Err(TreeCoreRuntimeError::InvalidBackupSpec {
-                node_id: self.arena.node(node_id).id,
-                component_type: FULL,
-            });
+        if !host_indices.is_empty() {
+            self.validate_full_backup_(node_id, &host_indices)?;
         }
         for (&component_type, transfers) in &comp_xfers {
             self.validate_backup_transfers_(node_id, component_type, transfers)?;
@@ -5450,6 +5491,9 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             let node = self.arena.node_mut(node_idx);
             if node.write_through_pending_id == Some(ack_id) {
                 node.write_through_pending_id = None;
+                // An earlier failed attempt may have consumed this victim's
+                // heap entry while the replacement backup was still pending.
+                self.requeue_full_device_leaf_(node_idx);
                 self.update_full_coexisting_host_tracking_(node_idx);
                 self.record_store_event_(
                     node_idx,

@@ -407,7 +407,7 @@ fn radix_growth_measurement() {
         }
     }
     let output = serde_json::to_string_pretty(&observations).unwrap() + "\n";
-    if let Ok(path) = std::env::var("AISIM_EVICTION_EVIDENCE_OUTPUT") {
+    if let Ok(path) = std::env::var("AISIM_GROWTH_MEASUREMENT_OUTPUT") {
         std::fs::write(path, &output).unwrap();
     }
     println!("{output}");
@@ -455,7 +455,7 @@ fn radix_warm_readmission_measurement() {
             "checkpoint_ns": checkpoint_ns, "warm_admission_ns": warm_admission_ns}));
     }
     let output = serde_json::to_string_pretty(&observations).unwrap() + "\n";
-    if let Ok(path) = std::env::var("AISIM_EVICTION_EVIDENCE_OUTPUT") {
+    if let Ok(path) = std::env::var("AISIM_WARM_READMISSION_MEASUREMENT_OUTPUT") {
         std::fs::write(path, &output).unwrap();
     }
     println!("{output}");

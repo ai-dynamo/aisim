@@ -249,6 +249,17 @@ following local corrections to this pinned revision:
   anchor and echo it to `finish_load_back`; late or duplicate acknowledgments
   cannot clear another operation's pins, including after a split. The nonzero
   ID keeps the optional pin in the original `Option<NodeId>` memory footprint.
+- Accept every device-valid ring match as a combined boundary while retaining
+  deeper valid host matches, so the Full finalizer always walks toward an
+  ancestor device boundary.
+- Requeue a backed Full victim after a stale backup-failure callback, or on the
+  replacement backup's acknowledgement if it is still pending. Requeue only
+  that candidate in the active heap rather than rebuilding all Full leaves.
+- Validate the backed-parent invariant before either Full write-through backup
+  entrypoint adopts rows. Reject suffix-first retries after a split without
+  adopting auxiliary rows; write-back permits independent suffix backups.
+- Reset an active SWA cursor when a split inserts an unlocked prefix on the
+  older side of its saved suffix, including splits reached by host insertion.
 - Compare all freed duplicate rows in the compressed-overlap regression so an
   additional free of retained rows fails the assertion.
 

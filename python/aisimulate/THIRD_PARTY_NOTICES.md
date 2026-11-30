@@ -162,6 +162,8 @@ suffix-eviction state assertions strengthened.
 Local corrections also preserve split host-receipt spans, bind load-back pins
 to controller operation IDs, validate SWA transfer bounds and destinations, and
 refresh Full eviction after split-priority changes and descendant host unlocks.
+They also keep ring match boundaries compatible, requeue replacement-backed
+victims, validate write-through backup parents, and invalidate split SWA cursors.
 The bundled source is part of the existing
 `aisimulate-core` crate and the `aisimulate` wheel, not an additional artifact.
 
