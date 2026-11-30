@@ -18,7 +18,7 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 
 from .model_capability import ResolvedModelConfig
 from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, validate_native_collection
-from .planner import BackendPolicy, FPMCell, _canonical_hash
+from .planner import BackendPolicy, FPMCell, _canonical_hash, pinned_container_sha256
 from .runtime.fpm_memory_observer import (
     _LEGACY_SPECS,
     _MAMBA_SPEC,
@@ -123,6 +123,12 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
 
 def validate_saved_plan(payload: dict[str, Any]) -> None:
     """Verify current and historical producer hashes without rewriting identity."""
+    if saved_plan_sha256(payload) != payload.get("sha256"):
+        raise ValueError("saved collection plan SHA-256 does not match its immutable inputs")
+
+
+def saved_plan_sha256(payload: dict[str, Any]) -> str:
+    """Recompute the identity hash of a saved plan from its immutable inputs."""
     if (
         not isinstance(payload, dict)
         or payload.get("schema_name") != "aic_fpm_collection_plan"
@@ -176,8 +182,7 @@ def validate_saved_plan(payload: dict[str, Any]) -> None:
             raise ValueError("saved collection plan requires unique cells")
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"invalid saved collection plan: {error}") from error
-    if _canonical_hash(canonical) != payload.get("sha256"):
-        raise ValueError("saved collection plan SHA-256 does not match its immutable inputs")
+    return _canonical_hash(canonical)
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +191,8 @@ class _SavedOptions:
     benchmark_points_json: str | None
     # Saved (and hashed) only when enabled, so plans without the key read False.
     measure_power: bool = False
+    benchmark_points_sha256: str | None = None
+    slurm_container_image: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +220,22 @@ class SavedCollectionIdentity:
     cells: tuple[FPMCell, ...]
     backend_version: str | None = None
     runtime_backend_version: str | None = None
+    _runtime_observation_json: str | None = None
+
+    @property
+    def runtime_instrumentation(self):
+        """The plan's frozen instrumentation bundle, reloaded and verified against its saved digest."""
+        if self._runtime_observation_json is None:
+            return None
+        from .runtime_instrumentation import load_planned_instrumentation
+
+        return load_planned_instrumentation(
+            self._runtime_observation_json, self.runtime_backend_version, framework=self.backend
+        )
+
+    @property
+    def container_sha256(self) -> str | None:
+        return pinned_container_sha256(self.options.slurm_container_image)
 
 
 def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
@@ -233,10 +256,15 @@ def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
         generator_config_sha256=payload["generator_config_sha256"],
         backend_version=payload.get("backend_version"),
         runtime_backend_version=payload.get("runtime_backend_version"),
+        _runtime_observation_json=(
+            json.dumps(payload["runtime_observation"], sort_keys=True) if "runtime_observation" in payload else None
+        ),
         options=_SavedOptions(
             warmup_iterations=payload["options"]["global_warmup_iterations"],
             benchmark_points_json=json.dumps(points["payload"]) if points is not None else None,
             measure_power=payload["options"].get("measure_power") is True,
+            benchmark_points_sha256=points["sha256"] if points is not None else None,
+            slurm_container_image=payload["options"].get("slurm_container_image") or "",
         ),
         cells=tuple(cell_from_dict(item) for item in payload["cells"]),
         capability=_SavedCapability(
