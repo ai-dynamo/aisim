@@ -1863,7 +1863,8 @@ def _parse_hf_config_json(config: dict) -> dict:
         # rejects real checkpoints and silently sizes every sliding layer with the
         # global head count.
         other = config.get("attention_other_setting") or {}
-        n_kv = config.get("num_attention_groups") or n_kv
+        if "num_attention_groups" in config:
+            n_kv = layout_integer(config["num_attention_groups"], "num_attention_groups")
         swa_n_heads = int(other.get("num_attention_heads", 0) or 0)
         swa_hd_other = int(other.get("head_dim", 0) or 0)
         layer_types_raw = config.get("layer_types", [])

@@ -927,26 +927,60 @@ def test_naive_estimate_of_a_known_architecture_fails_with_the_parser_message(co
     assert type(error.value.__cause__) is cause
 
 
-def test_naive_estimate_names_the_parser_for_a_valid_folder_whose_config_the_parser_refuses(tmp_path):
-    from importlib import resources
+def test_llama4_capacity_reads_the_checkpoint_processor(tmp_path):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
 
-    from aisim_core.sdk.utils import _load_model_config_from_model_path, _parse_hf_config_json
-
-    # A Llama 4 folder in the form that the hub publishes keeps the image processor config in preprocessor_config.json.
-    # The op-level loader attaches that file, so the folder parses. The naive estimate reads config.json alone, and the
-    # parser refuses that config.
-    name = "meta-llama--Llama-4-Scout-17B-16E-Instruct_config.json"
-    document = json.loads(resources.files("aisim_core").joinpath("model_configs", name).read_text())
-    (tmp_path / "preprocessor_config.json").write_text(json.dumps(document.pop("image_processor_config")))
-    (tmp_path / "config.json").write_text(json.dumps(document))
-    parsed = _parse_hf_config_json(_load_model_config_from_model_path(str(tmp_path)))
-    assert parsed["architecture"] == "Llama4ForConditionalGeneration"
-    with pytest.raises(ValueError) as error:
-        NaiveKVCacheEstimator.from_model_path(str(tmp_path), tp_size=1, pp_size=1, allow_hf_config_download=False)
-    assert str(error.value) == (
-        "the config parser refuses the HF config of the supported architecture Llama4ForConditionalGeneration: "
-        "TypeError: Llama 4 config must preserve image_processor_config metadata or provide preprocessor_config.json"
+    name = "meta-llama/Llama-4-Scout-17B-16E-Instruct"
+    document = _load_pre_downloaded_hf_config(name)
+    processor = document.pop("image_processor_config")
+    model = _write_config(tmp_path, document)
+    processor_path = tmp_path / "preprocessor_config.json"
+    options = dict(tp_size=1, pp_size=1, backend="vllm", backend_version="0.33.0")
+    with pytest.raises(ValueError, match="provide preprocessor_config.json"):
+        NaiveKVCacheEstimator.from_model_path(model, allow_hf_config_download=False, **options)
+    processor_path.write_text(json.dumps({"image_processor_type": "UnknownProcessor"}))
+    with pytest.raises(ValueError, match="Unsupported Llama 4 image_processor_type"):
+        estimate_kv_bytes_per_token(model, **options)
+    processor_path.write_text(json.dumps(processor))
+    # The config dictionary alone still lacks the processor. Folders and bundled checkpoints supply it.
+    with pytest.raises(ValueError, match="provide preprocessor_config.json"):
+        NaiveKVCacheEstimator.from_hf_config(document, **options)
+    width = 48 * 8 * 128 * 2 * 2
+    for checkpoint in (model, name):
+        assert estimate_kv_bytes_per_token(checkpoint, **options) == width
+    weights = 207_477_800_960
+    assert (
+        NaiveKVCacheEstimator.from_model_path(model, allow_hf_config_download=False, **options).weight_bytes()
+        == weights
     )
+    budget = _missing_system_cache_options(tmp_path, tp_size=1, capacity=weights + 1024 * width)
+    result = memory.estimate_kv_cache(model, "missing", "vllm", "0.33.0", **budget)
+    # Of 64 available 16-token pages, vLLM reserves one null page.
+    assert (result["kv_size_per_token_bytes"], result["total_kv_size_tokens"]) == (width, 1008)
+
+
+def test_llama4_processor_download_respects_the_offline_setting(monkeypatch):
+    from aisim_core.sdk import utils
+
+    name = "custom/llama4-scout"
+    document = utils._load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct")
+    files = {"preprocessor_config.json": document.pop("image_processor_config"), "config.json": document}
+    calls = []
+
+    def download(model, filename, **kwargs):
+        assert model == name
+        calls.append(filename)
+        return files[filename]
+
+    monkeypatch.setattr(utils, "_download_hf_json", download)
+    options = dict(tp_size=1, pp_size=1, backend="vllm", backend_version="0.33.0")
+    with pytest.raises(ValueError, match="HF download is disabled"):
+        NaiveKVCacheEstimator.from_model_path(name, allow_hf_config_download=False, **options)
+    assert calls == []
+    estimator = NaiveKVCacheEstimator.from_model_path(name, allow_hf_config_download=True, **options)
+    assert estimator.kv_bytes_per_token() == 196_608
+    assert calls == ["config.json", "preprocessor_config.json"]
 
 
 @pytest.mark.parametrize(
@@ -1527,6 +1561,32 @@ def test_unknown_wrapper_uses_step_decoder_attention_groups(tmp_path, other_grou
             function(checkpoint, "missing-memory-spec", "sglang", "0.5.20", **options, **extra)
 
 
+@pytest.mark.parametrize(
+    ("fields", "heads"),
+    [
+        ({}, 8),
+        ({"num_attention_groups": 4}, 4),
+        ({"num_attention_groups": 0}, None),
+        ({"num_attention_groups": True}, None),
+    ],
+)
+def test_step_global_attention_groups_override_kv_heads_only_with_a_positive_integer(tmp_path, fields, heads):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config, get_model_config_from_model_path
+
+    decoder = _load_pre_downloaded_hf_config("stepfun-ai/Step-3.7-Flash")
+    model = _write_config(tmp_path, dict(decoder, **fields))
+    options = dict(backend="vllm", backend_version="0.33.0", tp_size=1, pp_size=1)
+    if heads is None:
+        with pytest.raises(ValueError, match="num_attention_groups"):
+            get_model_config_from_model_path(model)
+        with pytest.raises(ValueError, match="num_attention_groups"):
+            estimate_kv_bytes_per_token(model, **options)
+    else:
+        assert get_model_config_from_model_path(model)["n_kv"] == heads
+        assert estimate_kv_bytes_per_token(model, **options) == 45 * heads * 128 * 2 * 2
+
+
 def test_step_cache_uses_each_query_group_when_the_decoder_omits_its_head_dimension(tmp_path):
     from aisim.capacity import estimate_kv_bytes_per_token
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
@@ -1853,7 +1913,11 @@ def test_nested_scalar_requires_explicit_dcp_only_when_tp_can_partition_the_cach
     assert memory.estimate_kv_cache(*args, **opts, dcp_size=1)["source"] == "naive_fallback"
     with pytest.raises(ValueError, match="context parallelism"):
         memory.estimate_kv_cache(*args, **opts, dcp_size=2)
-    assert memory.estimate_num_gpu_blocks(*args, **opts, scheduler_block_size=16) > 0
+    blocks = memory.estimate_num_gpu_blocks(*args, **opts, scheduler_block_size=16)
+    assert blocks > 0
+    assert blocks == memory.estimate_num_gpu_blocks(*args, **opts, scheduler_block_size=16, dcp_size=1)
+    with pytest.raises(ValueError, match="context parallelism"):
+        memory.estimate_num_gpu_blocks(*args, **opts, scheduler_block_size=16, dcp_size=2)
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -3847,6 +3911,23 @@ def test_legacy_sglang_transformers_model_checks_the_parent_attention_shape():
         NaiveKVCacheEstimator.from_hf_config({**text, **parent, "head_dim": 128}, **options)
 
 
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_vllm_non_model_export_cannot_select_transformers(version):
+    root = dict(model_type="llava", text_config=dict(_UNKNOWN_DECODER, model_type="llama"))
+    options = dict(backend="vllm", backend_version=version, tp_size=1, pp_size=1)
+    native = "LlavaForConditionalGeneration"
+    for auto_map in ({}, {"AutoModel": "modeling_local.CustomModel"}):
+        for name in ("AddedToken", "LlamaConfig", "AutoModelForCausalLM", "Chunk", "DynamicLayer"):
+            for names in ([name], [name, "LlavaLMHeadModel"]):
+                with pytest.raises(ValueError, match=f"{name}.*PreTrainedModel"):
+                    NaiveKVCacheEstimator.from_hf_config(dict(root, architectures=names, auto_map=auto_map), **options)
+        for names in (["AddedToken", native], [native, "AddedToken"]):
+            estimate = NaiveKVCacheEstimator.from_hf_config(
+                dict(root, architectures=names, auto_map=auto_map), **options
+            )
+            assert estimate.kv_bytes_per_token() == _UNKNOWN_DECODER_KV_BYTES
+
+
 @pytest.mark.parametrize("version", ["0.5.6.post2", "0.5.9", "0.5.10", "0.5.23"])
 def test_idefics2_compares_constructed_mistral_dimensions_and_checks_all_alternatives(version):
     dimensions = dict(
@@ -3907,6 +3988,91 @@ def test_sglang_transformers_checks_exported_alternatives(family, model_type, hi
     for incompatible in ("MissingModelExport", "Wav2Vec2PreTrainedModel"):
         with pytest.raises(ValueError, match="compatible model class for every architecture"):
             NaiveKVCacheEstimator.from_hf_config(dict(root, architectures=[generation, incompatible]), **options)
+
+
+@pytest.mark.parametrize("model_type", ["llava", "idefics2", "qwen3_vl"])
+def test_sglang_stock_wrapper_requires_resolvable_architectures(model_type):
+    text = dict(_UNKNOWN_DECODER, model_type="llama")
+    root = dict(model_type=model_type, text_config=text, architectures=["UnregisteredWrapper"])
+    options = dict(backend="sglang", backend_version="0.5.23", tp_size=1, pp_size=1)
+    for auto_map in ({}, {"AutoModelForCausalLM": "modeling_local.CustomModel"}):
+        with pytest.raises(ValueError, match="compatible model class for every architecture"):
+            NaiveKVCacheEstimator.from_hf_config(dict(root, auto_map=auto_map), **options)
+    for supported in (
+        dict(root, model_type="custom_wrapper"),
+        dict(root, auto_map={"AutoModel": "modeling_local.CustomModel"}),
+        dict(root, architectures=["UnregisteredWrapper", "LlavaForConditionalGeneration"]),
+    ):
+        assert (
+            NaiveKVCacheEstimator.from_hf_config(supported, **options).kv_bytes_per_token() == _UNKNOWN_DECODER_KV_BYTES
+        )
+    assert (
+        NaiveKVCacheEstimator.from_hf_config(root, **(options | {"backend_version": "0.5.5"})).kv_bytes_per_token()
+        == _UNKNOWN_DECODER_KV_BYTES
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AddedToken",
+        "LlamaConfig",
+        "Chunk",
+        "BertLayer",
+        "Qwen2RMSNorm",
+        "AutoModelForCausalLM",
+        "TransformersCustomWrapper",
+    ],
+)
+def test_sglang_stock_checkpoints_require_model_architectures_for_offline_sizing(name):
+    root = dict(model_type="llava", text_config=dict(_UNKNOWN_DECODER, model_type="llama"), architectures=[name])
+    options = dict(backend="sglang", backend_version="0.5.23", tp_size=1, pp_size=1)
+    for mapping in (
+        {},
+        {"AutoModel": None},
+        {"AutoModel": "UnqualifiedName"},
+        {"AutoModelForCausalLM": "modeling_local.CustomModel"},
+    ):
+        with pytest.raises(ValueError, match=rf"offline estimator.*{name}"):
+            NaiveKVCacheEstimator.from_hf_config(dict(root, auto_map=mapping), **options)
+    for supported in (
+        dict(root, auto_map={"AutoModel": "modeling_local.CustomModel"}),
+        dict(root, auto_map={"AutoModel": "owner/checkpoint--modeling_local.CustomModel"}),
+        dict(root, architectures=[name, "LlavaForConditionalGeneration"]),
+        dict(root, architectures=["LlavaForConditionalGeneration", name]),
+    ):
+        assert (
+            NaiveKVCacheEstimator.from_hf_config(supported, **options).kv_bytes_per_token() == _UNKNOWN_DECODER_KV_BYTES
+        )
+
+
+@pytest.mark.parametrize("version", ["0.5.6.post2", "0.5.9", "0.5.10", "0.5.23"])
+def test_sglang_transformers_imports_all_auto_map_entries_before_model_lookup(version):
+    text = dict(_UNKNOWN_DECODER, model_type="llama", vocab_size=32000)
+    root = dict(text, model_type="llava", text_config=text)
+    options = dict(backend="sglang", backend_version=version, tp_size=1, pp_size=1)
+
+    def width(names, mapping):
+        config = dict(root, architectures=names, auto_map=mapping)
+        return NaiveKVCacheEstimator.from_hf_config(config, **options).kv_bytes_per_token()
+
+    custom = ["UnregisteredWrapper"]
+    native = "LlavaForConditionalGeneration"
+    valid = {"AutoModel": "modeling-local.CustomModel"}
+    assert width(custom, valid) == _UNKNOWN_DECODER_KV_BYTES
+    for malformed in (
+        {"AutoModel": "owner--checkpoint--modeling_local.CustomModel"},
+        {**valid, "AutoTokenizer": [None, "tokenization_local.LocalTokenizer"]},
+    ):
+        with pytest.raises(ValueError, match="SGLang"):
+            width(custom, malformed)
+        if version in ("0.5.6.post2", "0.5.9"):
+            with pytest.raises(ValueError, match="auto_map"):
+                width(["LlamaModel"], malformed)
+        else:
+            assert width(["LlamaModel"], malformed) == _UNKNOWN_DECODER_KV_BYTES
+        for names in ([*custom, native], [native, *custom]):
+            assert width(names, malformed) == _UNKNOWN_DECODER_KV_BYTES
 
 
 @pytest.mark.parametrize("version", ["0.5.8", "0.5.9", "0.5.23"])
@@ -4780,13 +4946,11 @@ def test_vllm_stops_at_a_registered_decoder_even_when_its_geometry_is_unknown():
         width("Phi3ForCausalLM", "0.32.0")
     assert width("VLlama3ForCausalLM", "0.32.0", "LlamaLMHeadModel", {"AutoConfig": "remote.Config"}) == 524_288
     assert width("ReformerModel", "0.32.0", "LlamaLMHeadModel", {"AutoModel": "remote.Model"}) == 524_288
-    for first, auto_map in (
-        ("BertConfig", None),
-        ("AlbertModel", {"AutoModel": "remote.Model"}),
-        ("VLlama3ForCausalLM", {"AutoModel": "remote.Model"}),
-    ):
+    with pytest.raises(ValueError, match="BertConfig.*PreTrainedModel"):
+        width("BertConfig", "0.32.0", "LlamaLMHeadModel")
+    for first in ("AlbertModel", "VLlama3ForCausalLM"):
         with pytest.raises(ValueError, match="conflicts with architectures"):
-            width(first, "0.32.0", "LlamaLMHeadModel", auto_map)
+            width(first, "0.32.0", "LlamaLMHeadModel", {"AutoModel": "remote.Model"})
 
 
 def test_bare_normalized_decoders_use_their_local_layers_and_experts(tmp_path):
@@ -6131,6 +6295,7 @@ def test_wrapped_checkpoint_kv_precision_prices_transfers_and_blocks(tmp_path, n
             model=model,
             hardware="gb300",
             backend=backend,
+            backend_version=version,
             context_length=4096,
             workers={"prefill": worker, "decode": worker},
             kv_transfer={"bytes_per_token": "auto", "bandwidth_gb_per_second": 50},
@@ -6147,7 +6312,9 @@ def test_wrapped_checkpoint_kv_precision_prices_transfers_and_blocks(tmp_path, n
         assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == automatic
         for override, width in ((None, automatic), ("fp8", 20_480), ("bfloat16", 40_960)):
             assert (
-                estimate_kv_bytes_per_token(model, tp_size=8, pp_size=1, backend=backend, kvcache_quant_mode=override)
+                estimate_kv_bytes_per_token(
+                    model, tp_size=8, pp_size=1, backend=backend, backend_version=version, kvcache_quant_mode=override
+                )
                 == width
             )
             args = (model, "missing", backend, version)

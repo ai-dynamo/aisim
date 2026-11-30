@@ -32,7 +32,8 @@ class _Registry(NamedTuple):
 @cache
 def _registry(version: str) -> _Registry:
     names: dict[str, set[str]] = {
-        key: set() for key in ("vllm", "multimodal", "other_multimodal", "hf", "hf_incompatible", "config")
+        key: set()
+        for key in ("vllm", "multimodal", "other_multimodal", "hf", "hf_incompatible", "hf_non_model", "config")
     }
     causal_lms: dict[str, str] = {}
     minor = version.split(".")[1]
@@ -138,7 +139,7 @@ def has_remote_model(auto_map: object) -> bool:
     return isinstance(auto_map, dict) and any(isinstance(key, str) and key.startswith("AutoModel") for key in auto_map)
 
 
-def _select(names: list[str], version: str, remote_model: bool) -> tuple[str | None, bool]:
+def _select(names: list[str], version: str, remote_model: bool, *, recorded: bool = True) -> tuple[str | None, bool]:
     """Return the native class and whether the Transformers backend handles this lookup."""
     registrations = _registry(version).names
     stock = registrations["vllm"]
@@ -146,6 +147,10 @@ def _select(names: list[str], version: str, remote_model: bool) -> tuple[str | N
         # An installed export takes precedence over AutoModel. An incompatible
         # stock class returns control to native dispatch even when AutoModel exists.
         first = names[0]
+        if first in registrations["hf_non_model"]:
+            if recorded:
+                raise ValueError(f"vLLM cannot use Transformers export {first} as a PreTrainedModel")
+            return None, True
         if first in registrations["hf"] or (remote_model and first not in registrations["hf_incompatible"]):
             return None, True
     for name in names:
@@ -172,7 +177,7 @@ def wrapper_runtime(
     transformers = True
     choices = set()
     for candidate in candidates:
-        selected, fallback = _select(names, candidate, remote_model)
+        selected, fallback = _select(names, candidate, remote_model, recorded=version is None or release is not None)
         transformers &= fallback
         choices.add(selected)
         if selected is None:

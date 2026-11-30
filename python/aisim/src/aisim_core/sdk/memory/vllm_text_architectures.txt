@@ -3,13 +3,23 @@
 # SPDX-FileCopyrightText: Copyright the HuggingFace Team
 # SPDX-License-Identifier: Apache-2.0
 # Each row lists the source, vLLM minor releases, class suffix (- for none), and class prefixes.
-# vllm entries are stock registrations. hf entries can stop the Transformers lookup before native dispatch.
+# vllm entries are stock registrations. hf entries can select the Transformers backend before native dispatch.
 # multimodal entries identify registered native and Transformers multimodal implementations.
 # other_multimodal entries are additional multimodal names from v0.7.0–v0.30.0 and v0.34.0, for unrecorded releases.
 # https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/registry.py
+# hf_non_model entries are exports that cannot be a PreTrainedModel in any eligible wheel for the release.
 # hf_incompatible entries exist in all eligible wheels, shadow AutoModel and decline the Transformers backend.
 # config entries are AutoConfig model types available in every eligible Transformers wheel.
 # Release-specific wheel inventories and source attribution are described in THIRD_PARTY_NOTICES.md.
+# PyTorch-enabled auxiliary exports present in every permitted Transformers wheel for these releases.
+hf_non_model 31/32/33 - BackboneConfigMixin BackboneMixin CacheLayerMixin Chunk Concatenate ContinuousBatchingManager
+hf_non_model 31/32/33 - ContinuousMixin ConversionOps DynamicLayer GreedyLR HQQQuantizedLayer MergeModulelist PermuteForRope
+hf_non_model 31/32/33 - PilBackend QuantoQuantizedLayer RopeParameters SplitModulelist StaticLayer StaticSlidingWindowLayer
+hf_non_model 31/32/33 - TopHLogitsWarper WeightConverter get_cosine_with_min_lr_schedule_with_warmup
+hf_non_model 31/32/33 - get_cosine_with_min_lr_schedule_with_warmup_lr_rate get_greedy_schedule
+hf_non_model 31/32/33 - get_reduce_on_plateau_schedule
+hf_non_model 32/33 - DynamicIndexedLayer GroupWeightRename StaticIndexedLayer VisionFuseAndPermuteForRope
+hf_non_model 32/33 - VisionUnfuseAndPermuteForRope kernelize
 vllm 31/32 Model Medusa
 vllm 31/32/33 - ColQwen3 ColQwen3_5 Exaone4_5_MTP ExaoneMoeMTP HF_ColBERT HfMoondream InternS2MobiusMTP
 vllm 31/32/33 - Llama_Nemotron_Nano_VL MiniCPMO MiniCPMV MiniMaxM3MTP NVLM_D NemotronH_Nano_Omni_Reasoning_V3
@@ -226,235 +236,262 @@ config 31/32/33 - vit_mae vit_msn vitdet vitmatte vitpose vitpose_backbone vits 
 config 31/32/33 - voxtral_encoder voxtral_realtime voxtral_realtime_encoder voxtral_realtime_text wav2vec2
 config 31/32/33 - wav2vec2-bert wav2vec2-conformer wavlm whisper xclip xclip_text_model xclip_vision_model xcodec
 config 31/32/33 - xglm xlm xlm-roberta xlm-roberta-xl xlnet xlstm xmod yolos yoso youtu zamba zamba2 zoedepth
-hf 31/32/33 - Adafactor AddedToken AriaImageProcessorPil AsyncTextIteratorStreamer AttentionInterface
-hf 31/32/33 - AttentionMaskInterface AudioKwargs BatchEncoding BatchFeature BeitImageProcessorPil BertLayer
-hf 31/32/33 - BertTokenizerLegacy BigBirdLayer BitImageProcessorPil Blip2TextModelWithProjection
-hf 31/32/33 - Blip2VisionModelWithProjection BlipImageProcessorPil BltPatcher BridgeTowerImageProcessorPil
-hf 31/32/33 - CLIPImageProcessorPil CLIPTextModelWithProjection CLIPVisionModelWithProjection CONFIG_MAPPING
-hf 31/32/33 - CONFIG_NAME Cache CanineLayer ChameleonImageProcessorPil ChameleonVQVAE CharSpan
-hf 31/32/33 - ChineseCLIPImageProcessorPil ClapAudioModelWithProjection ClapTextModelWithProjection
-hf 31/32/33 - CohereCompassImageProcessorPil ConditionalDetrImageProcessorPil Conv1D ConvBertLayer
-hf 31/32/33 - ConvNextImageProcessorPil Cosmos3EdgeImageProcessorPil DPRPretrainedReader DPRReader
-hf 31/32/33 - DPTImageProcessorPil DataCollator DataCollatorWithFlattening DataCollatorWithPadding
-hf 31/32/33 - DeepseekOcr2ImageProcessorPil DeepseekVLHybridImageProcessorPil DeepseekVLImageProcessorPil
-hf 31/32/33 - DefaultDataCollator DefaultFlowCallback DeformableDetrImageProcessorPil DeiTImageProcessorPil
-hf 31/32/33 - DetrImageProcessorPil DonutImageProcessorPil DummyObject EarlyStoppingCallback
-hf 31/32/33 - EdgeTamVideoInferenceSession EfficientLoFTRImageProcessorPil EfficientNetImageProcessorPil Emu3VQVAE
-hf 31/32/33 - EntropyBoundSampler EomtImageProcessorPil EosTokenCriteria EpsilonLogitsWarper
-hf 31/32/33 - Ernie4_5_VLMoeImageProcessorPil Ernie4_5_VL_MoeImageProcessorPil EtaLogitsWarper EvalPrediction
-hf 31/32/33 - ExponentialDecayLengthPenalty FEATURE_EXTRACTOR_MAPPING FNetLayer FlavaImageProcessorPil
-hf 31/32/33 - FuyuImageProcessorPil GLPNImageProcessorPil GLPNLayer GPTNeoXJapaneseLayer GPTNeoXLayer
-hf 31/32/33 - Gemma3ImageProcessorPil Gemma4ImageProcessorPil Glm46VImageProcessorPil Glm4vImageProcessorPil
-hf 31/32/33 - Glm5NextImageProcessorPil GlmImageImageProcessorPil GlmImageVQVAE GlmgaImageProcessorPil
-hf 31/32/33 - GlueDataTrainingArguments GlueDataset GotOcr2ImageProcessorPil GradientCheckpointingLayer
-hf 31/32/33 - GroundingDinoImageProcessorPil HfArgumentParser HunYuanVLImageProcessorPil HunYuanVLVisionTransformer
-hf 31/32/33 - IMAGE_PROCESSOR_MAPPING Idefics2ImageProcessorPil Idefics3ImageProcessorPil Idefics3VisionTransformer
-hf 31/32/33 - IdeficsImageProcessorPil ImageGPTImageProcessorPil ImagesKwargs InputExample InputFeatures
-hf 31/32/33 - IntervalStrategy JanusImageProcessorPil JanusVQVAE JinaEmbeddingsV3Layer Kosmos2_5ImageProcessorPil
-hf 31/32/33 - LayoutLMv2ImageProcessorPil LayoutLMv2Layer LayoutLMv3ImageProcessorPil LevitImageProcessorPil
-hf 31/32/33 - LightGlueImageProcessorPil LlavaImageProcessorPil LlavaNextImageProcessorPil
-hf 31/32/33 - LlavaOnevisionImageProcessorPil LogitNormalization LogitsProcessorList LongformerSelfAttention
-hf 31/32/33 - LxmertXLayer MODEL_CARD_NAME MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING
-hf 31/32/33 - MODEL_FOR_AUDIO_FRAME_CLASSIFICATION_MAPPING MODEL_FOR_AUDIO_TOKENIZATION_MAPPING
-hf 31/32/33 - MODEL_FOR_AUDIO_XVECTOR_MAPPING MODEL_FOR_BACKBONE_MAPPING MODEL_FOR_CAUSAL_IMAGE_MODELING_MAPPING
-hf 31/32/33 - MODEL_FOR_CAUSAL_LM_MAPPING MODEL_FOR_CTC_MAPPING MODEL_FOR_DEPTH_ESTIMATION_MAPPING
-hf 31/32/33 - MODEL_FOR_DOCUMENT_QUESTION_ANSWERING_MAPPING MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING
-hf 31/32/33 - MODEL_FOR_IMAGE_MAPPING MODEL_FOR_IMAGE_MATTING_MAPPING MODEL_FOR_IMAGE_SEGMENTATION_MAPPING
-hf 31/32/33 - MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING MODEL_FOR_IMAGE_TO_IMAGE_MAPPING
-hf 31/32/33 - MODEL_FOR_INSTANCE_SEGMENTATION_MAPPING MODEL_FOR_KEYPOINT_DETECTION_MAPPING
-hf 31/32/33 - MODEL_FOR_KEYPOINT_MATCHING_MAPPING MODEL_FOR_MASKED_IMAGE_MODELING_MAPPING
-hf 31/32/33 - MODEL_FOR_MASKED_LM_MAPPING MODEL_FOR_MASK_GENERATION_MAPPING MODEL_FOR_MULTIMODAL_LM_MAPPING
-hf 31/32/33 - MODEL_FOR_MULTIPLE_CHOICE_MAPPING MODEL_FOR_NEXT_SENTENCE_PREDICTION_MAPPING
-hf 31/32/33 - MODEL_FOR_NORMAL_ESTIMATION_MAPPING MODEL_FOR_OBJECT_DETECTION_MAPPING
-hf 31/32/33 - MODEL_FOR_POINTMAP_ESTIMATION_MAPPING MODEL_FOR_POSE_ESTIMATION_MAPPING MODEL_FOR_PRETRAINING_MAPPING
-hf 31/32/33 - MODEL_FOR_QUESTION_ANSWERING_MAPPING MODEL_FOR_RETRIEVAL_MAPPING MODEL_FOR_RNNT_MAPPING
-hf 31/32/33 - MODEL_FOR_SEMANTIC_SEGMENTATION_MAPPING MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING
-hf 31/32/33 - MODEL_FOR_SEQ_TO_SEQ_CAUSAL_LM_MAPPING MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING
-hf 31/32/33 - MODEL_FOR_TABLE_QUESTION_ANSWERING_MAPPING MODEL_FOR_TABLE_RECOGNITION_MAPPING MODEL_FOR_TDT_MAPPING
-hf 31/32/33 - MODEL_FOR_TEXT_ENCODING_MAPPING MODEL_FOR_TEXT_RECOGNITION_MAPPING
-hf 31/32/33 - MODEL_FOR_TEXT_TO_SPECTROGRAM_MAPPING MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING
-hf 31/32/33 - MODEL_FOR_TIME_SERIES_CLASSIFICATION_MAPPING MODEL_FOR_TIME_SERIES_PREDICTION_MAPPING
-hf 31/32/33 - MODEL_FOR_TIME_SERIES_REGRESSION_MAPPING MODEL_FOR_TOKEN_CLASSIFICATION_MAPPING
-hf 31/32/33 - MODEL_FOR_UNIVERSAL_SEGMENTATION_MAPPING MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING
-hf 31/32/33 - MODEL_FOR_VISUAL_QUESTION_ANSWERING_MAPPING MODEL_FOR_ZERO_SHOT_IMAGE_CLASSIFICATION_MAPPING
-hf 31/32/33 - MODEL_FOR_ZERO_SHOT_OBJECT_DETECTION_MAPPING MODEL_MAPPING MPNetLayer MaxLengthCriteria
-hf 31/32/33 - MaxTimeCriteria MetaClip2TextModelWithProjection MetaClip2VisionModelWithProjection MinPLogitsWarper
-hf 31/32/33 - MiniCPMV4_6ImageProcessorPil MistralCommonBackend MllamaImageProcessorPil MobileBertLayer
-hf 31/32/33 - MobileNetV1ImageProcessorPil MobileNetV2ImageProcessorPil MobileViTImageProcessorPil MraLayer
-hf 31/32/33 - NllbMoeSparseMLP NllbMoeTop2Router NougatImageProcessorPil NystromformerLayer Ovis2ImageProcessorPil
-hf 31/32/33 - OwlViTImageProcessorPil Owlv2ImageProcessorPil PPChart2TableImageProcessorPil
+hf 31 - CohereCompassImageProcessorPil Cosmos3EdgeImageProcessorPil EntropyBoundSampler Glm5NextImageProcessorPil
+hf 31 - HunYuanVLImageProcessorPil MODEL_FOR_RNNT_MAPPING
+hf 31/32/33 - Blip2TextModelWithProjection Blip2VisionModelWithProjection BltPatcher CLIPTextModelWithProjection
+hf 31/32/33 - CLIPVisionModelWithProjection ChameleonVQVAE ClapAudioModelWithProjection ClapTextModelWithProjection
+hf 31/32/33 - DPRPretrainedReader DPRReader Emu3VQVAE GlmImageVQVAE HunYuanVLVisionTransformer Idefics3VisionTransformer
+hf 31/32/33 - JanusVQVAE MetaClip2TextModelWithProjection MetaClip2VisionModelWithProjection
+hf 33 - GlueDataTrainingArguments GlueDataset InputExample InputFeatures
+hf_non_model 31/32 - GlueDataTrainingArguments GlueDataset InputExample InputFeatures
+hf_non_model 31/32/33 - Adafactor AddedToken AriaImageProcessorPil AsyncTextIteratorStreamer AttentionInterface
+hf_non_model 31/32/33 - AttentionMaskInterface AudioKwargs BatchEncoding BatchFeature BeitImageProcessorPil BertLayer
+hf_non_model 31/32/33 - BertTokenizerLegacy BigBirdLayer BitImageProcessorPil BlipImageProcessorPil
+hf_non_model 31/32/33 - BridgeTowerImageProcessorPil CLIPImageProcessorPil CONFIG_MAPPING CONFIG_NAME Cache CanineLayer
+hf_non_model 31/32/33 - ChameleonImageProcessorPil CharSpan ChineseCLIPImageProcessorPil ConditionalDetrImageProcessorPil
+hf_non_model 31/32/33 - Conv1D ConvBertLayer ConvNextImageProcessorPil DPTImageProcessorPil DataCollator
+hf_non_model 31/32/33 - DataCollatorWithFlattening DataCollatorWithPadding DeepseekOcr2ImageProcessorPil
+hf_non_model 31/32/33 - DeepseekVLHybridImageProcessorPil DeepseekVLImageProcessorPil DefaultDataCollator DefaultFlowCallback
+hf_non_model 31/32/33 - DeformableDetrImageProcessorPil DeiTImageProcessorPil DetrImageProcessorPil DonutImageProcessorPil
+hf_non_model 31/32/33 - DummyObject EarlyStoppingCallback EdgeTamVideoInferenceSession EfficientLoFTRImageProcessorPil
+hf_non_model 31/32/33 - EfficientNetImageProcessorPil EomtImageProcessorPil EosTokenCriteria EpsilonLogitsWarper
+hf_non_model 31/32/33 - Ernie4_5_VLMoeImageProcessorPil Ernie4_5_VL_MoeImageProcessorPil EtaLogitsWarper EvalPrediction
+hf_non_model 31/32/33 - ExponentialDecayLengthPenalty FEATURE_EXTRACTOR_MAPPING FNetLayer FlavaImageProcessorPil
+hf_non_model 31/32/33 - FuyuImageProcessorPil GLPNImageProcessorPil GLPNLayer GPTNeoXJapaneseLayer GPTNeoXLayer
+hf_non_model 31/32/33 - Gemma3ImageProcessorPil Gemma4ImageProcessorPil Glm46VImageProcessorPil Glm4vImageProcessorPil
+hf_non_model 31/32/33 - GlmImageImageProcessorPil GlmgaImageProcessorPil GotOcr2ImageProcessorPil GradientCheckpointingLayer
+hf_non_model 31/32/33 - GroundingDinoImageProcessorPil HfArgumentParser IMAGE_PROCESSOR_MAPPING Idefics2ImageProcessorPil
+hf_non_model 31/32/33 - Idefics3ImageProcessorPil IdeficsImageProcessorPil ImageGPTImageProcessorPil ImagesKwargs
+hf_non_model 31/32/33 - IntervalStrategy JanusImageProcessorPil JinaEmbeddingsV3Layer Kosmos2_5ImageProcessorPil
+hf_non_model 31/32/33 - LayoutLMv2ImageProcessorPil LayoutLMv2Layer LayoutLMv3ImageProcessorPil LevitImageProcessorPil
+hf_non_model 31/32/33 - LightGlueImageProcessorPil LlavaImageProcessorPil LlavaNextImageProcessorPil
+hf_non_model 31/32/33 - LlavaOnevisionImageProcessorPil LogitNormalization LogitsProcessorList LongformerSelfAttention
+hf_non_model 31/32/33 - LxmertXLayer MODEL_CARD_NAME MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_AUDIO_FRAME_CLASSIFICATION_MAPPING MODEL_FOR_AUDIO_TOKENIZATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_AUDIO_XVECTOR_MAPPING MODEL_FOR_BACKBONE_MAPPING MODEL_FOR_CAUSAL_IMAGE_MODELING_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_CAUSAL_LM_MAPPING MODEL_FOR_CTC_MAPPING MODEL_FOR_DEPTH_ESTIMATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_DOCUMENT_QUESTION_ANSWERING_MAPPING MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_IMAGE_MAPPING MODEL_FOR_IMAGE_MATTING_MAPPING MODEL_FOR_IMAGE_SEGMENTATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING MODEL_FOR_IMAGE_TO_IMAGE_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_INSTANCE_SEGMENTATION_MAPPING MODEL_FOR_KEYPOINT_DETECTION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_KEYPOINT_MATCHING_MAPPING MODEL_FOR_MASKED_IMAGE_MODELING_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_MASKED_LM_MAPPING MODEL_FOR_MASK_GENERATION_MAPPING MODEL_FOR_MULTIMODAL_LM_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_MULTIPLE_CHOICE_MAPPING MODEL_FOR_NEXT_SENTENCE_PREDICTION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_NORMAL_ESTIMATION_MAPPING MODEL_FOR_OBJECT_DETECTION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_POINTMAP_ESTIMATION_MAPPING MODEL_FOR_POSE_ESTIMATION_MAPPING MODEL_FOR_PRETRAINING_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_QUESTION_ANSWERING_MAPPING MODEL_FOR_RETRIEVAL_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_SEMANTIC_SEGMENTATION_MAPPING MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_SEQ_TO_SEQ_CAUSAL_LM_MAPPING MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_TABLE_QUESTION_ANSWERING_MAPPING MODEL_FOR_TABLE_RECOGNITION_MAPPING MODEL_FOR_TDT_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_TEXT_ENCODING_MAPPING MODEL_FOR_TEXT_RECOGNITION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_TEXT_TO_SPECTROGRAM_MAPPING MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_TIME_SERIES_CLASSIFICATION_MAPPING MODEL_FOR_TIME_SERIES_PREDICTION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_TIME_SERIES_REGRESSION_MAPPING MODEL_FOR_TOKEN_CLASSIFICATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_UNIVERSAL_SEGMENTATION_MAPPING MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_VISUAL_QUESTION_ANSWERING_MAPPING MODEL_FOR_ZERO_SHOT_IMAGE_CLASSIFICATION_MAPPING
+hf_non_model 31/32/33 - MODEL_FOR_ZERO_SHOT_OBJECT_DETECTION_MAPPING MODEL_MAPPING MPNetLayer MaxLengthCriteria
+hf_non_model 31/32/33 - MaxTimeCriteria MinPLogitsWarper MiniCPMV4_6ImageProcessorPil MistralCommonBackend
+hf_non_model 31/32/33 - MllamaImageProcessorPil MobileBertLayer MobileNetV1ImageProcessorPil MobileNetV2ImageProcessorPil
+hf_non_model 31/32/33 - MobileViTImageProcessorPil MraLayer NllbMoeSparseMLP NllbMoeTop2Router NougatImageProcessorPil
+hf_non_model 31/32/33 - NystromformerLayer Ovis2ImageProcessorPil OwlViTImageProcessorPil Owlv2ImageProcessorPil
+hf_non_model 31/32/33 - PPChart2TableImageProcessorPil
+hf_non_model 32/33 - CohereCompassImageProcessorPil Cosmos3EdgeImageProcessorPil EntropyBoundSampler
+hf_non_model 32/33 - Glm5NextImageProcessorPil HunYuanVLImageProcessorPil MODEL_FOR_RNNT_MAPPING
 hf 31/32/33 - PPDocLayoutV2ReadingOrder PPOCRV5MobileRecEncoderWithSVTR PPOCRV5ServerRecEncoderWithSVTR
-hf 31/32/33 - PPOCRV6SmallRecEncoderWithSVTR PROCESSOR_MAPPING PaddleOCRVLImageProcessorPil
-hf 31/32/33 - PaddleOCRVisionTransformer PerceiverImageProcessorPil PerceiverLayer Pipeline
-hf 31/32/33 - Pix2StructImageProcessorPil PixtralImageProcessorPil PreTrainedTokenizerBase PrinterCallback
-hf 31/32/33 - ProcessingKwargs ProgressCallback PromptDepthAnythingImageProcessorPil PvtImageProcessorPil
-hf 31/32/33 - PythonBackend Qwen2RMSNorm Qwen2VLImageProcessorPil Qwen3OmniMoeCode2Wav
-hf 31/32/33 - Qwen3OmniMoeCode2WavDecoderBlock ROPE_INIT_FUNCTIONS RTDetrImageProcessorPil RagRetriever
-hf 31/32/33 - ReformerAttention ReformerLayer RemBertLayer RoCBertLayer SLOW_TO_FAST_CONVERTERS SPIECE_UNDERLINE
-hf 31/32/33 - Sam2VideoInferenceSession Sam3TrackerVideoInferenceSession Sam3VideoInferenceSession
-hf 31/32/33 - SamImageProcessorPil SchedulerType SeamlessM4TCodeHifiGan SeamlessM4THifiGan SegGptImageProcessorPil
-hf 31/32/33 - SegformerDecodeHead SegformerImageProcessorPil SegformerLayer SentencePieceBackend Seq2SeqTrainer
-hf 31/32/33 - Seq2SeqTrainingArguments Siglip2ImageProcessorPil SiglipImageProcessorPil SmolVLMImageProcessorPil
-hf 31/32/33 - SmolVLMVisionTransformer SplinterLayer SquadDataTrainingArguments SquadDataset SquadExample
-hf 31/32/33 - SquadFeatures SqueezeBertModule StableAndConfidentStoppingCriteria StopStringCriteria
-hf 31/32/33 - StoppingCriteria StoppingCriteriaList SuperGlueImageProcessorPil SuperPointImageProcessorPil
-hf 31/32/33 - Swin2SRImageProcessorPil SwitchTransformersSparseMLP SwitchTransformersTop1Router
-hf 31/32/33 - SynthIDTextWatermarkDetector TOKENIZER_MAPPING TemperatureLogitsWarper TensorType
-hf 31/32/33 - TextDiffusionStreamer TextIteratorStreamer TextKwargs TextNetImageProcessorPil TextStreamer TokenSpan
-hf 31/32/33 - TokenizersBackend TopKLogitsWarper TopPLogitsWarper TorchvisionBackend Trainer TrainerCallback
-hf 31/32/33 - TrainerControl TrainerState TrainingArguments TvpImageProcessorPil TypicalLogitsWarper UVDocBridge
-hf 31/32/33 - VIDEO_PROCESSOR_MAPPING ViTImageProcessorPil VideoLlama3ImageProcessorPil VideoMAEImageProcessorPil
-hf 31/32/33 - VideosKwargs ViltImageProcessorPil ViltLayer VisualBertLayer VitMatteImageProcessorPil
-hf 31/32/33 - VitPoseImageProcessorPil WEIGHTS_NAME WatermarkDetector Wav2Vec2ProcessorWithLM
-hf 31/32/33 - YolosImageProcessorPil YosoLayer ZOEDEPTH_PRETRAINED_CONFIG_ARCHIVE_MAP ZoeDepthImageProcessorPil
-hf 31/32/33 - add_end_docstrings add_start_docstrings apply_chunking_to_forward convert_and_export_with_cache
-hf 31/32/33 - convert_slow_tokenizer default_data_collator dynamic_rope_update enable_full_determinism
-hf 31/32/33 - get_constant_schedule get_constant_schedule_with_warmup get_cosine_schedule_with_warmup
-hf 31/32/33 - get_cosine_with_hard_restarts_schedule_with_warmup get_inverse_sqrt_schedule
-hf 31/32/33 - get_linear_schedule_with_warmup get_polynomial_decay_schedule_with_warmup get_scheduler get_values
-hf 31/32/33 - get_wsd_schedule glue_compute_metrics glue_convert_examples_to_features glue_output_modes
-hf 31/32/33 - glue_processors glue_tasks_num_labels is_apex_available is_av_available is_bitsandbytes_available
-hf 31/32/33 - is_clearml_available is_comet_available is_datasets_available is_dvclive_available is_faiss_available
-hf 31/32/33 - is_matplotlib_available is_mlx_available is_neptune_available is_optuna_available
-hf 31/32/33 - is_phonemizer_available is_psutil_available is_py3nvml_available is_pyctcdecode_available
-hf 31/32/33 - is_ray_available is_ray_tune_available is_sacremoses_available is_scipy_available
-hf 31/32/33 - is_sentencepiece_available is_sklearn_available is_speech_available is_swanlab_available
-hf 31/32/33 - is_tensorboard_available is_timm_available is_tokenizers_available is_torch_available
-hf 31/32/33 - is_torch_hpu_available is_torch_mlu_available is_torch_musa_available is_torch_neuroncore_available
-hf 31/32/33 - is_torch_npu_available is_torch_xla_available is_torch_xpu_available is_torchvision_available
-hf 31/32/33 - is_trackio_available is_vision_available is_wandb_available logging model_addition_debugger_context
-hf 31/32/33 - pipeline requires_backends set_seed squad_convert_examples_to_features torch_distributed_zero_first
-hf 31/32/33 - xnli_compute_metrics xnli_output_modes xnli_processors xnli_tasks_num_labels
+hf 31 - StableAndConfidentStoppingCriteria TextDiffusionStreamer
+hf 31/32/33 - PPOCRV6SmallRecEncoderWithSVTR PaddleOCRVisionTransformer Qwen3OmniMoeCode2Wav Qwen3OmniMoeCode2WavDecoderBlock
+hf 31/32/33 - SeamlessM4TCodeHifiGan SmolVLMVisionTransformer UVDocBridge
+hf 33 - SquadDataTrainingArguments SquadDataset SquadExample SquadFeatures glue_compute_metrics
+hf 33 - glue_convert_examples_to_features glue_output_modes glue_processors glue_tasks_num_labels
+hf 33 - squad_convert_examples_to_features xnli_compute_metrics xnli_output_modes xnli_processors xnli_tasks_num_labels
+hf_non_model 31/32 - SquadDataTrainingArguments SquadDataset SquadExample SquadFeatures glue_compute_metrics
+hf_non_model 31/32 - glue_convert_examples_to_features glue_output_modes glue_processors glue_tasks_num_labels
+hf_non_model 31/32 - squad_convert_examples_to_features xnli_compute_metrics xnli_output_modes xnli_processors
+hf_non_model 31/32 - xnli_tasks_num_labels
+hf_non_model 31/32/33 - PROCESSOR_MAPPING PaddleOCRVLImageProcessorPil PerceiverImageProcessorPil PerceiverLayer Pipeline
+hf_non_model 31/32/33 - Pix2StructImageProcessorPil PixtralImageProcessorPil PreTrainedTokenizerBase PrinterCallback
+hf_non_model 31/32/33 - ProcessingKwargs ProgressCallback PromptDepthAnythingImageProcessorPil PvtImageProcessorPil
+hf_non_model 31/32/33 - PythonBackend Qwen2RMSNorm Qwen2VLImageProcessorPil ROPE_INIT_FUNCTIONS RTDetrImageProcessorPil
+hf_non_model 31/32/33 - RagRetriever ReformerAttention ReformerLayer RemBertLayer RoCBertLayer SLOW_TO_FAST_CONVERTERS
+hf_non_model 31/32/33 - SPIECE_UNDERLINE Sam2VideoInferenceSession Sam3TrackerVideoInferenceSession Sam3VideoInferenceSession
+hf_non_model 31/32/33 - SamImageProcessorPil SchedulerType SeamlessM4THifiGan SegGptImageProcessorPil SegformerDecodeHead
+hf_non_model 31/32/33 - SegformerImageProcessorPil SegformerLayer SentencePieceBackend Seq2SeqTrainer
+hf_non_model 31/32/33 - Seq2SeqTrainingArguments Siglip2ImageProcessorPil SiglipImageProcessorPil SmolVLMImageProcessorPil
+hf_non_model 31/32/33 - SplinterLayer SqueezeBertModule StopStringCriteria StoppingCriteria StoppingCriteriaList
+hf_non_model 31/32/33 - SuperGlueImageProcessorPil SuperPointImageProcessorPil Swin2SRImageProcessorPil
+hf_non_model 31/32/33 - SwitchTransformersSparseMLP SwitchTransformersTop1Router SynthIDTextWatermarkDetector
+hf_non_model 31/32/33 - TOKENIZER_MAPPING TemperatureLogitsWarper TensorType TextIteratorStreamer TextKwargs
+hf_non_model 31/32/33 - TextNetImageProcessorPil TextStreamer TokenSpan TokenizersBackend TopKLogitsWarper TopPLogitsWarper
+hf_non_model 31/32/33 - TorchvisionBackend Trainer TrainerCallback TrainerControl TrainerState TrainingArguments
+hf_non_model 31/32/33 - TvpImageProcessorPil TypicalLogitsWarper VIDEO_PROCESSOR_MAPPING ViTImageProcessorPil
+hf_non_model 31/32/33 - VideoLlama3ImageProcessorPil VideoMAEImageProcessorPil VideosKwargs ViltImageProcessorPil ViltLayer
+hf_non_model 31/32/33 - VisualBertLayer VitMatteImageProcessorPil VitPoseImageProcessorPil WEIGHTS_NAME WatermarkDetector
+hf_non_model 31/32/33 - Wav2Vec2ProcessorWithLM YolosImageProcessorPil YosoLayer ZOEDEPTH_PRETRAINED_CONFIG_ARCHIVE_MAP
+hf_non_model 31/32/33 - ZoeDepthImageProcessorPil add_end_docstrings add_start_docstrings apply_chunking_to_forward
+hf_non_model 31/32/33 - convert_and_export_with_cache convert_slow_tokenizer default_data_collator dynamic_rope_update
+hf_non_model 31/32/33 - enable_full_determinism get_constant_schedule get_constant_schedule_with_warmup
+hf_non_model 31/32/33 - get_cosine_schedule_with_warmup get_cosine_with_hard_restarts_schedule_with_warmup
+hf_non_model 31/32/33 - get_inverse_sqrt_schedule get_linear_schedule_with_warmup get_polynomial_decay_schedule_with_warmup
+hf_non_model 31/32/33 - get_scheduler get_values get_wsd_schedule is_apex_available is_av_available is_bitsandbytes_available
+hf_non_model 31/32/33 - is_clearml_available is_comet_available is_datasets_available is_dvclive_available is_faiss_available
+hf_non_model 31/32/33 - is_matplotlib_available is_mlx_available is_neptune_available is_optuna_available
+hf_non_model 31/32/33 - is_phonemizer_available is_psutil_available is_py3nvml_available is_pyctcdecode_available
+hf_non_model 31/32/33 - is_ray_available is_ray_tune_available is_sacremoses_available is_scipy_available
+hf_non_model 31/32/33 - is_sentencepiece_available is_sklearn_available is_speech_available is_swanlab_available
+hf_non_model 31/32/33 - is_tensorboard_available is_timm_available is_tokenizers_available is_torch_available
+hf_non_model 31/32/33 - is_torch_hpu_available is_torch_mlu_available is_torch_musa_available is_torch_neuroncore_available
+hf_non_model 31/32/33 - is_torch_npu_available is_torch_xla_available is_torch_xpu_available is_torchvision_available
+hf_non_model 31/32/33 - is_trackio_available is_vision_available is_wandb_available logging model_addition_debugger_context
+hf_non_model 31/32/33 - pipeline requires_backends set_seed torch_distributed_zero_first
+hf_non_model 32/33 - StableAndConfidentStoppingCriteria TextDiffusionStreamer
 hf_incompatible 31/32/33 Backbone SLANeXt SLANet
-hf 31/32/33 Backbone Auto Beit Bit ConvNext ConvNextV2 DINOv3ConvNext DINOv3ViT Dinat Dinov2 Dinov2WithRegisters
+hf 31/32/33 Backbone Beit Bit ConvNext ConvNextV2 DINOv3ConvNext DINOv3ViT Dinat Dinov2 Dinov2WithRegisters
+hf_non_model 31/32/33 Backbone Auto
 hf 31/32/33 Backbone Florence2Vision FocalNet HGNetV2 Hiera LwDetrViT PPLCNet PPLCNetV3 PPLCNetV4 Pixio PvtV2
 hf 31/32/33 Backbone RTDetrResNet ResNet RfDetrDinov2 Sapiens2 Swin Swinv2 TextNet Timm Tipsv2Vision UVDoc VitDet
 hf 31/32/33 Backbone VitPose
-hf 31/32/33 Cache Dynamic EncoderDecoder Quantized Static TorchExportableModuleWithStatic
-hf 31/32/33 Config AST AXK1 AXK2 Afmoe Aimv2 Aimv2Text Aimv2Vision Albert Align AlignText AlignVision AltCLIP
-hf 31/32/33 Config AltCLIPText AltCLIPVision Apertus Aqlm Arcee Aria AriaText AudioFlamingo3 AudioFlamingo3Encoder
-hf 31/32/33 Config Auto AutoRound Autoformer Awq AyaVision Bamba Bark BarkCoarse BarkFine BarkSemantic Bart
-hf 31/32/33 Config BayesianDetector Beit Bert BertGeneration BigBird BigBirdPegasus BioGpt Bit BitNet BitNetQuant
-hf 31/32/33 Config BitsAndBytes Blenderbot BlenderbotSmall Blip Blip2 Blip2Vision BlipText BlipVision Bloom Blt
-hf 31/32/33 Config BltGlobalTransformer BltLocalDecoder BltLocalEncoder BltPatcher BridgeTower BridgeTowerText
-hf 31/32/33 Config BridgeTowerVision Bros CHMv2 CLIP CLIPSeg CLIPSegText CLIPSegVision CLIPText CLIPVision CTRL
-hf 31/32/33 Config Camembert Canary CanaryDecoder Canine Chameleon ChameleonVQVAE ChineseCLIP ChineseCLIPText
-hf 31/32/33 Config ChineseCLIPVision Clap ClapAudio ClapText Clvp ClvpDecoder ClvpEncoder CodeGen Cohere Cohere2
-hf 31/32/33 Config Cohere2Moe Cohere2Vision CohereAsr CohereCompass CohereCompassText CohereCompassVision
-hf 31/32/33 Config ColModernVBert ColPali ColQwen2 Compile CompressedTensors ConditionalDetr ContinuousBatching
-hf 31/32/33 Config ConvBert ConvNext ConvNextV2 Cosmos3Edge Cosmos3EdgeText Cosmos3EdgeVision Cosmos3Omni CpmAnt
-hf 31/32/33 Config Csm CsmDepthDecoder Cvt Cwm DFine DINOv3ConvNext DINOv3ViT DPR DPT DabDetr Dac Data2VecAudio
-hf 31/32/33 Config Data2VecText Data2VecVision Dbrx Deberta DebertaV2 DecisionTransformer DeepseekOcr2
-hf 31/32/33 Config DeepseekOcr2SamVision DeepseekOcr2Text DeepseekOcr2Vision DeepseekOcr2VisionEncoder DeepseekV2
-hf 31/32/33 Config DeepseekV3 DeepseekV32 DeepseekV4 DeepseekVL DeepseekVLHybrid DeformableDetr DeiT Deimv2
-hf 31/32/33 Config DepthAnything DepthPro Detr Dia DiaDecoder DiaEncoder DiffLlama DiffusionGemma
-hf 31/32/33 Config DiffusionGemmaGeneration DiffusionGemmaText Dinat Dinov2 Dinov2WithRegisters DistilBert
-hf 31/32/33 Config Distributed Doge DonutSwin Dots1 EdgeTam EdgeTamMaskDecoder EdgeTamPromptEncoder EdgeTamVideo
-hf 31/32/33 Config EdgeTamVideoMaskDecoder EdgeTamVideoPromptEncoder EdgeTamVision Eetq EfficientLoFTR EfficientNet
-hf 31/32/33 Config Electra Emu3 Emu3Text Emu3VQVAE Encodec EncoderDecoder EntropyBoundSampler Eomt EomtDinov3 Ernie
-hf 31/32/33 Config Ernie4_5 Ernie4_5_Moe Ernie4_5_VLMoe Ernie4_5_VLMoeText Ernie4_5_VLMoeVision Ernie4_5_VL_Moe
-hf 31/32/33 Config Ernie4_5_VL_MoeText Ernie4_5_VL_MoeVision Esm EsmFold2 Esmc EuroBert Evolla Exaone4 Exaone4_5_
-hf 31/32/33 Config Exaone4_5_Vision ExaoneMoe FNet FPQuant FSMT Falcon FalconH1 FalconMamba FastSpeech2Conformer
-hf 31/32/33 Config FastSpeech2ConformerHifiGan FastSpeech2ConformerWithHifiGan FastVlm FbgemmFp8 FineGrainedFP8
-hf 31/32/33 Config Flaubert Flava FlavaImage FlavaImageCodebook FlavaMultimodal FlavaText FlexOlmo Florence2
-hf 31/32/33 Config Florence2Vision FocalNet FourOverSix FunAsrNano FunAsrNanoAdaptor FunAsrNanoEncoder Funnel Fuyu
-hf 31/32/33 Config GLPN GPT2 GPTBigCode GPTJ GPTNeo GPTNeoX GPTNeoXJapanese GPTQ Gemma Gemma2 Gemma3 Gemma3Text
-hf 31/32/33 Config Gemma3n Gemma3nAudio Gemma3nText Gemma3nVision Gemma4 Gemma4Assistant Gemma4Audio Gemma4Text
-hf 31/32/33 Config Gemma4Unified Gemma4UnifiedAssistant Gemma4UnifiedAudio Gemma4UnifiedText Gemma4UnifiedVision
-hf 31/32/33 Config Gemma4Vision GemmaQuantization Generation Gguf Git GitVision Glm Glm4 Glm46V Glm4Moe Glm4MoeLite
-hf 31/32/33 Config Glm4v Glm4vMoe Glm4vMoeText Glm4vMoeVision Glm4vText Glm4vVision Glm5Next Glm5NextText
-hf 31/32/33 Config Glm5NextVision GlmAsr GlmAsrEncoder GlmImage GlmImageText GlmImageVQVAE GlmImageVision GlmMoeDsa
-hf 31/32/33 Config GlmOcr GlmOcrText GlmOcrVision Glmga GotOcr2 GotOcr2Vision GptOss Granite Granite4Vision
-hf 31/32/33 Config Granite4VisionText GraniteMoe GraniteMoeHybrid GraniteMoeSWA GraniteMoeShared GraniteSWA
-hf 31/32/33 Config GraniteSpeech GraniteSpeech5CTC GraniteSpeech5Encoder GraniteSpeechEncoder GraniteSpeechPlus
-hf 31/32/33 Config GraniteSpeechPlusEncoder GroundingDino GroupViT GroupViTText GroupViTVision HGNetV2 HYV3 HYV4
-hf 31/32/33 Config Helium Hiera Higgs HiggsAudioV2 HiggsAudioV2Tokenizer Hqq HrmText Hubert HunYuanDenseV1
-hf 31/32/33 Config HunYuanMoEV1 HunYuanVL HunYuanVLText HunYuanVLVision HyperCLOVAX IBert IJepa Idefics Idefics2
-hf 31/32/33 Config Idefics2Perceiver Idefics2Vision Idefics3 Idefics3Vision IdeficsPerceiver IdeficsVision ImageGPT
-hf 31/32/33 Config Informer Inkling InklingAudio InklingText InklingVision InstructBlip InstructBlipVideo
-hf 31/32/33 Config InstructBlipVideoVision InstructBlipVision InternVL InternVLVision Jais2 Jamba Janus JanusVQVAE
-hf 31/32/33 Config JanusVision JetMoe JinaEmbeddingsV3 Kernel KimiLinear Kimi_K25 Kimi_K25Vision Kosmos2
-hf 31/32/33 Config Kosmos2Text Kosmos2Vision Kosmos2_5 Kosmos2_5Text Kosmos2_5Vision KyutaiSpeechToText LED Laguna
-hf 31/32/33 Config LasrCTC LasrEncoder LayoutLM LayoutLMv2 LayoutLMv3 LayoutXLM Levit Lfm2 Lfm2Moe Lfm2Vl LightGlue
-hf 31/32/33 Config LightOnOcr Lilt Llama Llama4 Llama4Text Llama4Vision Llava LlavaNext LlavaNextVideo
-hf 31/32/33 Config LlavaOnevision LongT5 LongcatFlash Longformer Luke LwDetr LwDetrViT Lxmert M2M100 MBart
-hf 31/32/33 Config MLCDVision MMGroundingDino MPNet MT5 Mamba Mamba2 Marian MarkupLM MegatronBert Mellum MetaClip2
-hf 31/32/33 Config MetaClip2Text MetaClip2Vision Metal Mgpstr MiMoV2Flash Mimi MiniCPM3 MiniCPMV4_6
-hf 31/32/33 Config MiniCPMV4_6Vision MiniMax MiniMaxM2 MiniMaxM3VL MiniMaxM3VLText MiniMaxM3VLVision Ministral
-hf 31/32/33 Config Ministral3 Mistral Mistral3 Mistral4 Mixtral Mllama MllamaText MllamaVision MobileBert
-hf 31/32/33 Config MobileNetV1 MobileNetV2 MobileViT MobileViTV2 ModernBert ModernBertDecoder ModernVBert Moonshine
-hf 31/32/33 Config MoonshineStreaming MoonshineStreamingEncoder Moshi MoshiDepth Mpt Mra MuseGlimmer
-hf 31/32/33 Config MuseGlimmerAssistant MuseGlimmerText MuseGlimmerVision MusicFlamingo Musicgen MusicgenDecoder
-hf 31/32/33 Config MusicgenMelody MusicgenMelodyDecoder Mvp Mxfp4 NVFP4 NanoChat Nemotron Nemotron3_5Asr
-hf 31/32/33 Config NemotronAsrStreaming NemotronAsrStreamingEncoder NemotronH NeoMME NeuCodec NllbMoe NomicBert
-hf 31/32/33 Config Nougat Nystromformer OPT Olmo Olmo2 Olmo3 OlmoHybrid Olmoe OmDetTurbo OpenAIGPT
-hf 31/32/33 Config OpenAIPrivacyFilter Ovis2 Ovis2Vision OwlViT OwlViTText OwlViTVision Owlv2 Owlv2Text Owlv2Vision
-hf 31/32/33 Config PI0 PLBart PPChart2Table PPDocLayoutV2 PPDocLayoutV3 PPLCNet PPLCNetV3 PPLCNetV4
-hf 31/32/33 Config PPOCRV5MobileDet PPOCRV5MobileRec PPOCRV5ServerDet PPOCRV5ServerRec PPOCRV6MediumDet
-hf 31/32/33 Config PPOCRV6SmallDet PPOCRV6SmallRec PPOCRV6TinyRec PaddleOCRText PaddleOCRVL PaddleOCRVision
-hf 31/32/33 Config PaliGemma ParakeetCTC ParakeetEncoder ParakeetRNNT ParakeetTDT PatchTSMixer PatchTST PeAudio
-hf 31/32/33 Config PeAudioEncoder PeAudioVideo PeAudioVideoEncoder PeVideo PeVideoEncoder Pegasus PegasusX
-hf 31/32/33 Config Perceiver PerceptionLM Persimmon Phi Phi3 Phi4Multimodal Phi4MultimodalAudio
-hf 31/32/33 Config Phi4MultimodalVision Phimoe Pix2Struct Pix2StructText Pix2StructVision Pixio PixtralVision
-hf 31/32/33 Config Pop2Piano PreTrained Pretrained PromptDepthAnything ProphetNet Pvt PvtV2 QianfanOCR
-hf 31/32/33 Config QianfanOCRVision Quanto Quark Qwen2 Qwen2Audio Qwen2AudioEncoder Qwen2Moe Qwen2VL Qwen2VLText
-hf 31/32/33 Config Qwen2VLVision Qwen2_5Omni Qwen2_5OmniAudioEncoder Qwen2_5OmniBigVGAN Qwen2_5OmniDiT
-hf 31/32/33 Config Qwen2_5OmniTalker Qwen2_5OmniText Qwen2_5OmniThinker Qwen2_5OmniToken2Wav
-hf 31/32/33 Config Qwen2_5OmniVisionEncoder Qwen2_5_VL Qwen2_5_VLText Qwen2_5_VLVision Qwen3 Qwen3ASR
-hf 31/32/33 Config Qwen3ASREncoder Qwen3Moe Qwen3Next Qwen3OmniMoe Qwen3OmniMoeAudioEncoder Qwen3OmniMoeTalker
-hf 31/32/33 Config Qwen3OmniMoeTalkerCodePredictor Qwen3OmniMoeTalkerText Qwen3OmniMoeText Qwen3OmniMoeThinker
-hf 31/32/33 Config Qwen3OmniMoeVisionEncoder Qwen3VL Qwen3VLMoe Qwen3VLMoeText Qwen3VLMoeVision Qwen3VLText
-hf 31/32/33 Config Qwen3VLVision Qwen3_5 Qwen3_5Moe Qwen3_5MoeText Qwen3_5MoeVision Qwen3_5Text Qwen3_5Vision
-hf 31/32/33 Config Qwen4Exp Qwen4ExpText Qwen4ExpVision RTDetr RTDetrResNet RTDetrV2 Radio Rag RecurrentGemma
-hf 31/32/33 Config Reformer RegNet RemBert ResNet RfDetr RfDetrDinov2 RoCBert Roberta RobertaPreLayerNorm Rwkv SEW
-hf 31/32/33 Config SEWD SLANeXt SLANet Sam Sam2 Sam2HieraDet Sam2MaskDecoder Sam2PromptEncoder Sam2Video
-hf 31/32/33 Config Sam2VideoMaskDecoder Sam2VideoPromptEncoder Sam2Vision Sam3 Sam3DETRDecoder Sam3DETREncoder
-hf 31/32/33 Config Sam3GeometryEncoder Sam3LiteText Sam3LiteTextDETRDecoder Sam3LiteTextDETREncoder
-hf 31/32/33 Config Sam3LiteTextGeometryEncoder Sam3LiteTextMaskDecoder Sam3LiteTextText Sam3MaskDecoder Sam3Tracker
-hf 31/32/33 Config Sam3TrackerMaskDecoder Sam3TrackerPromptEncoder Sam3TrackerVideo Sam3TrackerVideoMaskDecoder
-hf 31/32/33 Config Sam3TrackerVideoPromptEncoder Sam3ViT Sam3Video Sam3Vision SamHQ SamHQMaskDecoder
-hf 31/32/33 Config SamHQPromptEncoder SamHQVision SamMaskDecoder SamPromptEncoder SamVision Sapiens2 Sapiens2Head
-hf 31/32/33 Config SeamlessM4T SeamlessM4Tv2 SeedOss SegGpt Segformer ShieldGemma2 Siglip Siglip2 Siglip2Text
-hf 31/32/33 Config Siglip2Vision SiglipText SiglipVision Sinq SmolLM3 SmolVLM SmolVLMVision SolarOpen SpQR
-hf 31/32/33 Config Speech2Text SpeechEncoderDecoder SpeechT5 SpeechT5HifiGan Splinter SqueezeBert StableLm
-hf 31/32/33 Config Starcoder2 Step3p7 Step3p7Text Step3p7Vision SuperGlue SuperPoint Swin Swin2SR Swinv2
-hf 31/32/33 Config SwitchTransformers SynthIDTextWatermarking T5 T5Gemma T5Gemma2 T5Gemma2Decoder T5Gemma2Encoder
-hf 31/32/33 Config T5Gemma2Text T5GemmaModule TableTransformer Tapas TextNet TimeSeriesTransformer TimesFm
-hf 31/32/33 Config TimesFm2_5 Timesformer TimmBackbone TimmWrapper Tipsv2 Tipsv2Dpt Tipsv2Text Tipsv2Vision TorchAo
-hf 31/32/33 Config TrOCR Tvp UMT5 UVDoc UVDocBackbone Udop UniSpeech UniSpeechSat UnivNet UperNet VJEPA2 VaultGemma
-hf 31/32/33 Config ViT ViTMAE ViTMSN VibeVoice VibeVoiceAcousticTokenizer VibeVoiceAcousticTokenizerDecoder
-hf 31/32/33 Config VibeVoiceAcousticTokenizerEncoder VibeVoiceAsr VibeVoiceDiffusionHead VideoLlama3
-hf 31/32/33 Config VideoLlama3Vision VideoLlava VideoMAE VideoPrism VideoPrismText VideoPrismVision Videomt Vilt
-hf 31/32/33 Config VipLlava VisionEncoderDecoder VisionTextDualEncoder VisualBert VitDet VitMatte VitPose
-hf 31/32/33 Config VitPoseBackbone Vits Vivit Voxtral VoxtralEncoder VoxtralRealtime VoxtralRealtimeEncoder
-hf 31/32/33 Config VoxtralRealtimeText Vptq Watermarking Wav2Vec2 Wav2Vec2Bert Wav2Vec2Conformer WavLM Whisper
-hf 31/32/33 Config XCLIP XCLIPText XCLIPVision XGLM XLM XLMRoberta XLMRobertaXL XLNet Xcodec Xcodec2 Xmod Yolos
-hf 31/32/33 Config Yoso Youtu Zamba Zamba2 Zaya ZoeDepth xLSTM
+hf_non_model 31/32/33 Cache Dynamic EncoderDecoder Quantized Static TorchExportableModuleWithStatic
+hf 31 Config AXK1 AXK2 CohereCompass CohereCompassText CohereCompassVision Cosmos3Edge Cosmos3EdgeText Cosmos3EdgeVision
+hf 31 Config Cosmos3Omni DeepseekV32 DiffusionGemma DiffusionGemmaGeneration DiffusionGemmaText Distributed
+hf 31 Config EntropyBoundSampler EsmFold2 Esmc GemmaQuantization Glm5Next Glm5NextText Glm5NextVision GraniteMoeSWA
+hf 31 Config GraniteSWA GraniteSpeech5CTC GraniteSpeech5Encoder HunYuanVL HunYuanVLText HunYuanVLVision Inkling InklingAudio
+hf 31 Config InklingText InklingVision Kimi_K25 Kimi_K25Vision MiMoV2Flash MiniCPM3 MiniMaxM3VL MiniMaxM3VLText
+hf 31 Config MiniMaxM3VLVision MuseGlimmer MuseGlimmerAssistant MuseGlimmerText MuseGlimmerVision NVFP4 Nemotron3_5Asr
+hf 31 Config NemotronAsrStreaming NemotronAsrStreamingEncoder ParakeetRNNT Qwen3ASR Qwen3ASREncoder Qwen4Exp Qwen4ExpText
+hf 31 Config Qwen4ExpVision Radio Step3p7 Step3p7Text Step3p7Vision Tipsv2 Tipsv2Dpt Tipsv2Text Tipsv2Vision VideoPrism
+hf 31 Config VideoPrismText VideoPrismVision Xcodec2 Zaya
+hf 31/32/33 Config Canary CanaryDecoder FunAsrNano FunAsrNanoAdaptor FunAsrNanoEncoder Gguf HYV4 KimiLinear NeoMME NeuCodec
+hf 31/32/33 Config VibeVoice VibeVoiceDiffusionHead
+hf_non_model 31/32/33 Config AST Afmoe Aimv2 Aimv2Text Aimv2Vision Albert Align AlignText AlignVision AltCLIP AltCLIPText
+hf_non_model 31/32/33 Config AltCLIPVision Apertus Aqlm Arcee Aria AriaText AudioFlamingo3 AudioFlamingo3Encoder Auto
+hf_non_model 31/32/33 Config AutoRound Autoformer Awq AyaVision Bamba Bark BarkCoarse BarkFine BarkSemantic Bart
+hf_non_model 31/32/33 Config BayesianDetector Beit Bert BertGeneration BigBird BigBirdPegasus BioGpt Bit BitNet BitNetQuant
+hf_non_model 31/32/33 Config BitsAndBytes Blenderbot BlenderbotSmall Blip Blip2 Blip2Vision BlipText BlipVision Bloom Blt
+hf_non_model 31/32/33 Config BltGlobalTransformer BltLocalDecoder BltLocalEncoder BltPatcher BridgeTower BridgeTowerText
+hf_non_model 31/32/33 Config BridgeTowerVision Bros CHMv2 CLIP CLIPSeg CLIPSegText CLIPSegVision CLIPText CLIPVision CTRL
+hf_non_model 31/32/33 Config Camembert Canine Chameleon ChameleonVQVAE ChineseCLIP ChineseCLIPText ChineseCLIPVision Clap
+hf_non_model 31/32/33 Config ClapAudio ClapText Clvp ClvpDecoder ClvpEncoder CodeGen Cohere Cohere2 Cohere2Moe Cohere2Vision
+hf_non_model 31/32/33 Config CohereAsr ColModernVBert ColPali ColQwen2 Compile CompressedTensors ConditionalDetr
+hf_non_model 31/32/33 Config ContinuousBatching ConvBert ConvNext ConvNextV2 CpmAnt Csm CsmDepthDecoder Cvt Cwm DFine
+hf_non_model 31/32/33 Config DINOv3ConvNext DINOv3ViT DPR DPT DabDetr Dac Data2VecAudio Data2VecText Data2VecVision Dbrx
+hf_non_model 31/32/33 Config Deberta DebertaV2 DecisionTransformer DeepseekOcr2 DeepseekOcr2SamVision DeepseekOcr2Text
+hf_non_model 31/32/33 Config DeepseekOcr2Vision DeepseekOcr2VisionEncoder DeepseekV2 DeepseekV3 DeepseekV4 DeepseekVL
+hf_non_model 31/32/33 Config DeepseekVLHybrid DeformableDetr DeiT Deimv2 DepthAnything DepthPro Detr Dia DiaDecoder
+hf_non_model 31/32/33 Config DiaEncoder DiffLlama Dinat Dinov2 Dinov2WithRegisters DistilBert Doge DonutSwin Dots1 EdgeTam
+hf_non_model 31/32/33 Config EdgeTamMaskDecoder EdgeTamPromptEncoder EdgeTamVideo EdgeTamVideoMaskDecoder
+hf_non_model 31/32/33 Config EdgeTamVideoPromptEncoder EdgeTamVision Eetq EfficientLoFTR EfficientNet Electra Emu3 Emu3Text
+hf_non_model 31/32/33 Config Emu3VQVAE Encodec EncoderDecoder Eomt EomtDinov3 Ernie Ernie4_5 Ernie4_5_Moe Ernie4_5_VLMoe
+hf_non_model 31/32/33 Config Ernie4_5_VLMoeText Ernie4_5_VLMoeVision Ernie4_5_VL_Moe Ernie4_5_VL_MoeText
+hf_non_model 31/32/33 Config Ernie4_5_VL_MoeVision Esm EuroBert Evolla Exaone4 Exaone4_5_ Exaone4_5_Vision ExaoneMoe FNet
+hf_non_model 31/32/33 Config FPQuant FSMT Falcon FalconH1 FalconMamba FastSpeech2Conformer FastSpeech2ConformerHifiGan
+hf_non_model 31/32/33 Config FastSpeech2ConformerWithHifiGan FastVlm FbgemmFp8 FineGrainedFP8 Flaubert Flava FlavaImage
+hf_non_model 31/32/33 Config FlavaImageCodebook FlavaMultimodal FlavaText FlexOlmo Florence2 Florence2Vision FocalNet
+hf_non_model 31/32/33 Config FourOverSix Funnel Fuyu GLPN GPT2 GPTBigCode GPTJ GPTNeo GPTNeoX GPTNeoXJapanese GPTQ Gemma
+hf_non_model 31/32/33 Config Gemma2 Gemma3 Gemma3Text Gemma3n Gemma3nAudio Gemma3nText Gemma3nVision Gemma4 Gemma4Assistant
+hf_non_model 31/32/33 Config Gemma4Audio Gemma4Text Gemma4Unified Gemma4UnifiedAssistant Gemma4UnifiedAudio Gemma4UnifiedText
+hf_non_model 31/32/33 Config Gemma4UnifiedVision Gemma4Vision Generation Git GitVision Glm Glm4 Glm46V Glm4Moe Glm4MoeLite
+hf_non_model 31/32/33 Config Glm4v Glm4vMoe Glm4vMoeText Glm4vMoeVision Glm4vText Glm4vVision GlmAsr GlmAsrEncoder GlmImage
+hf_non_model 31/32/33 Config GlmImageText GlmImageVQVAE GlmImageVision GlmMoeDsa GlmOcr GlmOcrText GlmOcrVision Glmga GotOcr2
+hf_non_model 31/32/33 Config GotOcr2Vision GptOss Granite Granite4Vision Granite4VisionText GraniteMoe GraniteMoeHybrid
+hf_non_model 31/32/33 Config GraniteMoeShared GraniteSpeech GraniteSpeechEncoder GraniteSpeechPlus GraniteSpeechPlusEncoder
+hf_non_model 31/32/33 Config GroundingDino GroupViT GroupViTText GroupViTVision HGNetV2 HYV3 Helium Hiera Higgs HiggsAudioV2
+hf_non_model 31/32/33 Config HiggsAudioV2Tokenizer Hqq HrmText Hubert HunYuanDenseV1 HunYuanMoEV1 HyperCLOVAX IBert IJepa
+hf_non_model 31/32/33 Config Idefics Idefics2 Idefics2Perceiver Idefics2Vision Idefics3 Idefics3Vision IdeficsPerceiver
+hf_non_model 31/32/33 Config IdeficsVision ImageGPT Informer InstructBlip InstructBlipVideo InstructBlipVideoVision
+hf_non_model 31/32/33 Config InstructBlipVision InternVL InternVLVision Jais2 Jamba Janus JanusVQVAE JanusVision JetMoe
+hf_non_model 31/32/33 Config JinaEmbeddingsV3 Kernel Kosmos2 Kosmos2Text Kosmos2Vision Kosmos2_5 Kosmos2_5Text
+hf_non_model 31/32/33 Config Kosmos2_5Vision KyutaiSpeechToText LED Laguna LasrCTC LasrEncoder LayoutLM LayoutLMv2 LayoutLMv3
+hf_non_model 31/32/33 Config LayoutXLM Levit Lfm2 Lfm2Moe Lfm2Vl LightGlue LightOnOcr Lilt Llama Llama4 Llama4Text
+hf_non_model 31/32/33 Config Llama4Vision Llava LlavaNext LlavaNextVideo LlavaOnevision LongT5 LongcatFlash Longformer Luke
+hf_non_model 31/32/33 Config LwDetr LwDetrViT Lxmert M2M100 MBart MLCDVision MMGroundingDino MPNet MT5 Mamba Mamba2 Marian
+hf_non_model 31/32/33 Config MarkupLM MegatronBert Mellum MetaClip2 MetaClip2Text MetaClip2Vision Metal Mgpstr Mimi
+hf_non_model 31/32/33 Config MiniCPMV4_6 MiniCPMV4_6Vision MiniMax MiniMaxM2 Ministral Ministral3 Mistral Mistral3 Mistral4
+hf_non_model 31/32/33 Config Mixtral Mllama MllamaText MllamaVision MobileBert MobileNetV1 MobileNetV2 MobileViT MobileViTV2
+hf_non_model 31/32/33 Config ModernBert ModernBertDecoder ModernVBert Moonshine MoonshineStreaming MoonshineStreamingEncoder
+hf_non_model 31/32/33 Config Moshi MoshiDepth Mpt Mra MusicFlamingo Musicgen MusicgenDecoder MusicgenMelody
+hf_non_model 31/32/33 Config MusicgenMelodyDecoder Mvp Mxfp4 NanoChat Nemotron NemotronH NllbMoe NomicBert Nougat
+hf_non_model 31/32/33 Config Nystromformer OPT Olmo Olmo2 Olmo3 OlmoHybrid Olmoe OmDetTurbo OpenAIGPT OpenAIPrivacyFilter
+hf_non_model 31/32/33 Config Ovis2 Ovis2Vision OwlViT OwlViTText OwlViTVision Owlv2 Owlv2Text Owlv2Vision PI0 PLBart
+hf_non_model 31/32/33 Config PPChart2Table PPDocLayoutV2 PPDocLayoutV3 PPLCNet PPLCNetV3 PPLCNetV4 PPOCRV5MobileDet
+hf_non_model 31/32/33 Config PPOCRV5MobileRec PPOCRV5ServerDet PPOCRV5ServerRec PPOCRV6MediumDet PPOCRV6SmallDet
+hf_non_model 31/32/33 Config PPOCRV6SmallRec PPOCRV6TinyRec PaddleOCRText PaddleOCRVL PaddleOCRVision PaliGemma ParakeetCTC
+hf_non_model 31/32/33 Config ParakeetEncoder ParakeetTDT PatchTSMixer PatchTST PeAudio PeAudioEncoder PeAudioVideo
+hf_non_model 31/32/33 Config PeAudioVideoEncoder PeVideo PeVideoEncoder Pegasus PegasusX Perceiver PerceptionLM Persimmon Phi
+hf_non_model 31/32/33 Config Phi3 Phi4Multimodal Phi4MultimodalAudio Phi4MultimodalVision Phimoe Pix2Struct Pix2StructText
+hf_non_model 31/32/33 Config Pix2StructVision Pixio PixtralVision Pop2Piano PreTrained Pretrained PromptDepthAnything
+hf_non_model 31/32/33 Config ProphetNet Pvt PvtV2 QianfanOCR QianfanOCRVision Quanto Quark Qwen2 Qwen2Audio Qwen2AudioEncoder
+hf_non_model 31/32/33 Config Qwen2Moe Qwen2VL Qwen2VLText Qwen2VLVision Qwen2_5Omni Qwen2_5OmniAudioEncoder
+hf_non_model 31/32/33 Config Qwen2_5OmniBigVGAN Qwen2_5OmniDiT Qwen2_5OmniTalker Qwen2_5OmniText Qwen2_5OmniThinker
+hf_non_model 31/32/33 Config Qwen2_5OmniToken2Wav Qwen2_5OmniVisionEncoder Qwen2_5_VL Qwen2_5_VLText Qwen2_5_VLVision Qwen3
+hf_non_model 31/32/33 Config Qwen3Moe Qwen3Next Qwen3OmniMoe Qwen3OmniMoeAudioEncoder Qwen3OmniMoeTalker
+hf_non_model 31/32/33 Config Qwen3OmniMoeTalkerCodePredictor Qwen3OmniMoeTalkerText Qwen3OmniMoeText Qwen3OmniMoeThinker
+hf_non_model 31/32/33 Config Qwen3OmniMoeVisionEncoder Qwen3VL Qwen3VLMoe Qwen3VLMoeText Qwen3VLMoeVision Qwen3VLText
+hf_non_model 31/32/33 Config Qwen3VLVision Qwen3_5 Qwen3_5Moe Qwen3_5MoeText Qwen3_5MoeVision Qwen3_5Text Qwen3_5Vision
+hf_non_model 31/32/33 Config RTDetr RTDetrResNet RTDetrV2 Rag RecurrentGemma Reformer RegNet RemBert ResNet RfDetr
+hf_non_model 31/32/33 Config RfDetrDinov2 RoCBert Roberta RobertaPreLayerNorm Rwkv SEW SEWD SLANeXt SLANet Sam Sam2
+hf_non_model 31/32/33 Config Sam2HieraDet Sam2MaskDecoder Sam2PromptEncoder Sam2Video Sam2VideoMaskDecoder
+hf_non_model 31/32/33 Config Sam2VideoPromptEncoder Sam2Vision Sam3 Sam3DETRDecoder Sam3DETREncoder Sam3GeometryEncoder
+hf_non_model 31/32/33 Config Sam3LiteText Sam3LiteTextDETRDecoder Sam3LiteTextDETREncoder Sam3LiteTextGeometryEncoder
+hf_non_model 31/32/33 Config Sam3LiteTextMaskDecoder Sam3LiteTextText Sam3MaskDecoder Sam3Tracker Sam3TrackerMaskDecoder
+hf_non_model 31/32/33 Config Sam3TrackerPromptEncoder Sam3TrackerVideo Sam3TrackerVideoMaskDecoder
+hf_non_model 31/32/33 Config Sam3TrackerVideoPromptEncoder Sam3ViT Sam3Video Sam3Vision SamHQ SamHQMaskDecoder
+hf_non_model 31/32/33 Config SamHQPromptEncoder SamHQVision SamMaskDecoder SamPromptEncoder SamVision Sapiens2 Sapiens2Head
+hf_non_model 31/32/33 Config SeamlessM4T SeamlessM4Tv2 SeedOss SegGpt Segformer ShieldGemma2 Siglip Siglip2 Siglip2Text
+hf_non_model 31/32/33 Config Siglip2Vision SiglipText SiglipVision Sinq SmolLM3 SmolVLM SmolVLMVision SolarOpen SpQR
+hf_non_model 31/32/33 Config Speech2Text SpeechEncoderDecoder SpeechT5 SpeechT5HifiGan Splinter SqueezeBert StableLm
+hf_non_model 31/32/33 Config Starcoder2 SuperGlue SuperPoint Swin Swin2SR Swinv2 SwitchTransformers SynthIDTextWatermarking
+hf_non_model 31/32/33 Config T5 T5Gemma T5Gemma2 T5Gemma2Decoder T5Gemma2Encoder T5Gemma2Text T5GemmaModule TableTransformer
+hf_non_model 31/32/33 Config Tapas TextNet TimeSeriesTransformer TimesFm TimesFm2_5 Timesformer TimmBackbone TimmWrapper
+hf_non_model 31/32/33 Config TorchAo TrOCR Tvp UMT5 UVDoc UVDocBackbone Udop UniSpeech UniSpeechSat UnivNet UperNet VJEPA2
+hf_non_model 31/32/33 Config VaultGemma ViT ViTMAE ViTMSN VibeVoiceAcousticTokenizer VibeVoiceAcousticTokenizerDecoder
+hf_non_model 31/32/33 Config VibeVoiceAcousticTokenizerEncoder VibeVoiceAsr VideoLlama3 VideoLlama3Vision VideoLlava VideoMAE
+hf_non_model 31/32/33 Config Videomt Vilt VipLlava VisionEncoderDecoder VisionTextDualEncoder VisualBert VitDet VitMatte
+hf_non_model 31/32/33 Config VitPose VitPoseBackbone Vits Vivit Voxtral VoxtralEncoder VoxtralRealtime VoxtralRealtimeEncoder
+hf_non_model 31/32/33 Config VoxtralRealtimeText Vptq Watermarking Wav2Vec2 Wav2Vec2Bert Wav2Vec2Conformer WavLM Whisper
+hf_non_model 31/32/33 Config XCLIP XCLIPText XCLIPVision XGLM XLM XLMRoberta XLMRobertaXL XLNet Xcodec Xmod Yolos Yoso Youtu
+hf_non_model 31/32/33 Config Zamba Zamba2 ZoeDepth xLSTM
+hf_non_model 32/33 Config AXK1 AXK2 CohereCompass CohereCompassText CohereCompassVision Cosmos3Edge Cosmos3EdgeText
+hf_non_model 32/33 Config Cosmos3EdgeVision Cosmos3Omni DeepseekV32 DiffusionGemma DiffusionGemmaGeneration
+hf_non_model 32/33 Config DiffusionGemmaText Distributed EntropyBoundSampler EsmFold2 Esmc GemmaQuantization Glm5Next
+hf_non_model 32/33 Config Glm5NextText Glm5NextVision GraniteMoeSWA GraniteSWA GraniteSpeech5CTC GraniteSpeech5Encoder
+hf_non_model 32/33 Config HunYuanVL HunYuanVLText HunYuanVLVision Inkling InklingAudio InklingText InklingVision Kimi_K25
+hf_non_model 32/33 Config Kimi_K25Vision MiMoV2Flash MiniCPM3 MiniMaxM3VL MiniMaxM3VLText MiniMaxM3VLVision MuseGlimmer
+hf_non_model 32/33 Config MuseGlimmerAssistant MuseGlimmerText MuseGlimmerVision NVFP4 Nemotron3_5Asr NemotronAsrStreaming
+hf_non_model 32/33 Config NemotronAsrStreamingEncoder ParakeetRNNT Qwen3ASR Qwen3ASREncoder Qwen4Exp Qwen4ExpText
+hf_non_model 32/33 Config Qwen4ExpVision Radio Step3p7 Step3p7Text Step3p7Vision Tipsv2 Tipsv2Dpt Tipsv2Text Tipsv2Vision
+hf_non_model 32/33 Config VideoPrism VideoPrismText VideoPrismVision Xcodec2 Zaya
 hf_incompatible 31/32/33 Decoder Clvp ProphetNet
 hf 31/32/33 Decoder BertGeneration
 hf_incompatible 31/32/33 Encoder Clvp ProphetNet
 hf 31/32/33 Encoder AudioFlamingo3 BertGeneration DPRContext DPRPretrainedContext DPRPretrainedQuestion DPRQuestion
-hf 31/32/33 Encoder FunAsrNano Gemma3nAudio GlmAsr GraniteSpeech5 GraniteSpeechCTC GraniteSpeechPlusCTC Lasr Lxmert
-hf 31/32/33 Encoder LxmertVisualFeature NemotronAsrStreaming Parakeet PeAudio PeAudioVideo PeVideo Qwen2Audio
+hf 31/32/33 Encoder FunAsrNano Gemma3nAudio GlmAsr GraniteSpeech5 GraniteSpeechCTC GraniteSpeechPlusCTC Lasr
+hf 31/32/33 Encoder NemotronAsrStreaming Parakeet PeAudio PeAudioVideo PeVideo Qwen2Audio
+hf_non_model 31/32/33 Encoder Lxmert LxmertVisualFeature
 hf 31/32/33 Encoder Qwen3ASR T5Gemma2 Voxtral VoxtralRealtime
-hf 31/32/33 FeatureExtractor AST Auto Clap Clvp CohereAsr Dac Dia Encodec FunAsrNano Gemma3nAudio Gemma4Audio
-hf 31/32/33 FeatureExtractor Gemma4UnifiedAudio GraniteSpeech GraniteSpeech5 Inkling KyutaiSpeechToText Lasr
-hf 31/32/33 FeatureExtractor MarkupLM MusicgenMelody NemotronAsrStreaming NeuCodec Parakeet PeAudio Phi4Multimodal
-hf 31/32/33 FeatureExtractor Pop2Piano Qwen3ASR SeamlessM4T Sequence Speech2Text SpeechT5 UnivNet
-hf 31/32/33 FeatureExtractor VibeVoiceAcousticTokenizer VoxtralRealtime Wav2Vec2 Whisper Xcodec2
-hf 31/32/33 ForAudioClassification AST AutoModel Whisper
+hf 31 FeatureExtractor GraniteSpeech5 Inkling NemotronAsrStreaming Qwen3ASR Xcodec2
+hf 31/32/33 FeatureExtractor FunAsrNano NeuCodec
+hf_non_model 31/32/33 FeatureExtractor AST Auto Clap Clvp CohereAsr Dac Dia Encodec Gemma3nAudio Gemma4Audio
+hf_non_model 31/32/33 FeatureExtractor Gemma4UnifiedAudio GraniteSpeech KyutaiSpeechToText Lasr MarkupLM MusicgenMelody
+hf_non_model 31/32/33 FeatureExtractor Parakeet PeAudio Phi4Multimodal Pop2Piano SeamlessM4T Sequence Speech2Text SpeechT5
+hf_non_model 31/32/33 FeatureExtractor UnivNet VibeVoiceAcousticTokenizer VoxtralRealtime Wav2Vec2 Whisper
+hf_non_model 32/33 FeatureExtractor GraniteSpeech5 Inkling NemotronAsrStreaming Qwen3ASR Xcodec2
+hf 31/32/33 ForAudioClassification AST Whisper
+hf_non_model 31/32/33 ForAudioClassification AutoModel
 hf_incompatible 31/32/33 ForAudioFrameClassification WavLM
-hf 31/32/33 ForAudioFrameClassification AutoModel Data2VecAudio UniSpeechSat Wav2Vec2 Wav2Vec2Bert
+hf 31/32/33 ForAudioFrameClassification Data2VecAudio UniSpeechSat Wav2Vec2 Wav2Vec2Bert
+hf_non_model 31/32/33 ForAudioFrameClassification AutoModel
 hf 31/32/33 ForAudioFrameClassification Wav2Vec2Conformer
-hf 31/32/33 ForAudioTokenization AutoModel
-hf 31/32/33 ForAudioXVector AutoModel
+hf_non_model 31/32/33 ForAudioTokenization AutoModel
+hf_non_model 31/32/33 ForAudioXVector AutoModel
 hf_incompatible 31/32/33 ForCTC SEWD WavLM
-hf 31/32/33 ForCTC AutoModel Data2VecAudio GraniteSpeech5 Hubert Lasr Parakeet SEW UniSpeech UniSpeechSat Wav2Vec2
+hf 31/32/33 ForCTC Data2VecAudio GraniteSpeech5 Hubert Lasr Parakeet SEW UniSpeech UniSpeechSat Wav2Vec2
+hf_non_model 31/32/33 ForCTC AutoModel
 hf 31/32/33 ForCTC Wav2Vec2Bert Wav2Vec2Conformer
 hf_incompatible 31/32/33 ForCausalImageModeling ImageGPT
 hf_incompatible 31/32/33 ForCausalLM BigBird Clvp CodeGen CpmAnt GPTNeo GPTNeoXJapanese MegatronBert Mpt Mvp
 hf_incompatible 31/32/33 ForCausalLM ProphetNet RemBert RoFormer Rwkv TrOCR XGLM
-hf 31/32/33 ForCausalLM AXK2 AriaText AutoModel Bamba Bart BigBirdPegasus BioGpt BitNet Blenderbot BlenderbotSmall
+hf 31/32/33 ForCausalLM AXK2 AriaText Bamba Bart BigBirdPegasus BioGpt BitNet Blenderbot BlenderbotSmall
+hf_non_model 31/32/33 ForCausalLM AutoModel
 hf 31/32/33 ForCausalLM Blt Camembert CohereCompass CsmDepthDecoder Data2VecText DiffLlama Doge Dots1 Electra Emu3
 hf 31/32/33 ForCausalLM Ernie Fuyu Gemma4Assistant Gemma4Unified Gemma4UnifiedAssistant Git Helium JetMoe MBart
 hf 31/32/33 ForCausalLM Marian MiniMax MiniMaxM3VL Ministral Mistral4 Mllama ModernBertDecoder Moshi Musicgen
@@ -478,8 +515,9 @@ hf 31/32/33 ForConditionalGeneration VideoLlama3 VideoLlava VipLlava VoxtralReal
 hf 31/32/33 ForContrastiveLearning BridgeTower
 hf 31/32/33 ForDensePrediction Tipsv2Dpt
 hf_incompatible 31/32/33 ForDepthEstimation GLPN ZoeDepth
-hf 31/32/33 ForDepthEstimation AutoModel CHMv2 DPT DepthAnything DepthPro PromptDepthAnything Tipsv2Dpt
-hf 31/32/33 ForDocumentQuestionAnswering AutoModel
+hf 31/32/33 ForDepthEstimation CHMv2 DPT DepthAnything DepthPro PromptDepthAnything Tipsv2Dpt
+hf_non_model 31/32/33 ForDepthEstimation AutoModel
+hf_non_model 31/32/33 ForDocumentQuestionAnswering AutoModel
 hf_incompatible 31/32/33 ForEntityClassification Luke
 hf_incompatible 31/32/33 ForEntityPairClassification Luke
 hf_incompatible 31/32/33 ForEntitySpanClassification Luke
@@ -488,7 +526,8 @@ hf_incompatible 31/32/33 ForImageAndTextRetrieval Vilt
 hf 31/32/33 ForImageAndTextRetrieval BridgeTower
 hf_incompatible 31/32/33 ForImageClassification Cvt Data2VecVision Dinat DonutSwin Hiera ImageGPT Levit MobileViT
 hf_incompatible 31/32/33 ForImageClassification MobileViTV2 Pvt PvtV2 SwiftFormer Swinv2
-hf 31/32/33 ForImageClassification AutoModel Beit Bit CLIP ConvNext ConvNextV2 DeiT Dinov2 Dinov2WithRegisters
+hf 31/32/33 ForImageClassification Beit Bit CLIP ConvNext ConvNextV2 DeiT Dinov2 Dinov2WithRegisters
+hf_non_model 31/32/33 ForImageClassification AutoModel
 hf 31/32/33 ForImageClassification EfficientNet FocalNet HGNetV2 IJepa MetaClip2 MobileNetV1 MobileNetV2 PPLCNet
 hf 31/32/33 ForImageClassification PoolFormer RegNet ResNet Segformer ShieldGemma2 Siglip Siglip2 Swin TextNet
 hf 31/32/33 ForImageClassification TimmWrapper ViT ViTMSN
@@ -497,50 +536,64 @@ hf_incompatible 31/32/33 ForImageClassificationFourier Perceiver
 hf_incompatible 31/32/33 ForImageClassificationLearned Perceiver
 hf_incompatible 31/32/33 ForImageClassificationWithTeacher Levit
 hf 31/32/33 ForImageClassificationWithTeacher DeiT
-hf 31/32/33 ForImageMatting AutoModel Sapiens2 VitMatte
+hf 31/32/33 ForImageMatting Sapiens2 VitMatte
+hf_non_model 31/32/33 ForImageMatting AutoModel
 hf_incompatible 31/32/33 ForImageSegmentation SegGpt
-hf 31/32/33 ForImageSegmentation AutoModel CLIPSeg
+hf 31/32/33 ForImageSegmentation CLIPSeg
+hf_non_model 31/32/33 ForImageSegmentation AutoModel
 hf_incompatible 31/32/33 ForImageSuperResolution Swin2SR
 hf_incompatible 31/32/33 ForImageTextRetrieval Blip
 hf 31/32/33 ForImageTextRetrieval Blip2
-hf 31/32/33 ForImageTextToText AutoModel
-hf 31/32/33 ForImageToImage AutoModel
+hf_non_model 31/32/33 ForImageTextToText AutoModel
+hf_non_model 31/32/33 ForImageToImage AutoModel
 hf_incompatible 31/32/33 ForImagesAndTextClassification Vilt
-hf 31/32/33 ForInstanceSegmentation AutoModel MaskFormer RfDetr
-hf 31/32/33 ForKeypointDetection AutoModel SuperPoint
+hf 31/32/33 ForInstanceSegmentation MaskFormer RfDetr
+hf_non_model 31/32/33 ForInstanceSegmentation AutoModel
+hf 31/32/33 ForKeypointDetection SuperPoint
+hf_non_model 31/32/33 ForKeypointDetection AutoModel
 hf_incompatible 31/32/33 ForKeypointMatching SuperGlue
-hf 31/32/33 ForKeypointMatching AutoModel EfficientLoFTR LightGlue
-hf 31/32/33 ForLanguageModeling DataCollator
-hf 31/32/33 ForMaskGeneration AutoModel
+hf 31/32/33 ForKeypointMatching EfficientLoFTR LightGlue
+hf_non_model 31/32/33 ForKeypointMatching AutoModel
+hf_non_model 31/32/33 ForLanguageModeling DataCollator
+hf_non_model 31/32/33 ForMaskGeneration AutoModel
 hf_incompatible 31/32/33 ForMaskedImageModeling Swinv2
-hf 31/32/33 ForMaskedImageModeling AutoModel Beit DeiT FocalNet Swin ViT
+hf 31/32/33 ForMaskedImageModeling Beit DeiT FocalNet Swin ViT
+hf_non_model 31/32/33 ForMaskedImageModeling AutoModel
 hf_incompatible 31/32/33 ForMaskedLM BigBird ConvBert Deberta DebertaV2 Funnel IBert Longformer Luke MPNet
 hf_incompatible 31/32/33 ForMaskedLM MegatronBert Mra Nystromformer Perceiver Reformer RemBert RoFormer SqueezeBert
 hf_incompatible 31/32/33 ForMaskedLM Tapas Vilt Yoso
-hf 31/32/33 ForMaskedLM Albert AutoModel BridgeTower Camembert Data2VecText DistilBert Electra Ernie Esm Esmc
+hf 31/32/33 ForMaskedLM Albert BridgeTower Camembert Data2VecText DistilBert Electra Ernie Esm Esmc
+hf_non_model 31/32/33 ForMaskedLM AutoModel
 hf 31/32/33 ForMaskedLM EuroBert FNet JinaEmbeddingsV3 LayoutLM MobileBert ModernBert ModernVBert NeoMME NomicBert
 hf 31/32/33 ForMaskedLM RoCBert RobertaPreLayerNorm XLMRoberta XLMRobertaXL Xmod
 hf_incompatible 31/32/33 ForMultimodalAutoencoding Perceiver
-hf 31/32/33 ForMultimodalLM AutoModel
+hf_non_model 31/32/33 ForMultimodalLM AutoModel
 hf_incompatible 31/32/33 ForMultipleChoice BigBird Canine ConvBert DebertaV2 Flaubert Funnel IBert Longformer Luke
 hf_incompatible 31/32/33 ForMultipleChoice MPNet MegatronBert Mra Nystromformer RemBert RoFormer SqueezeBert
 hf_incompatible 31/32/33 ForMultipleChoice VisualBert XLM XLNet Yoso
-hf 31/32/33 ForMultipleChoice Albert AutoModel Bert Camembert Data2VecText DataCollator DistilBert Electra Ernie
+hf 31/32/33 ForMultipleChoice Albert Bert Camembert Data2VecText DistilBert Electra Ernie
+hf_non_model 31/32/33 ForMultipleChoice AutoModel DataCollator
 hf 31/32/33 ForMultipleChoice FNet MobileBert ModernBert RoCBert Roberta RobertaPreLayerNorm XLMRoberta
 hf 31/32/33 ForMultipleChoice XLMRobertaXL Xmod
 hf_incompatible 31/32/33 ForNextSentencePrediction MegatronBert
-hf 31/32/33 ForNextSentencePrediction AutoModel Bert Ernie FNet MobileBert
-hf 31/32/33 ForNormalEstimation AutoModel Sapiens2 Tipsv2Dpt
+hf 31/32/33 ForNextSentencePrediction Bert Ernie FNet MobileBert
+hf_non_model 31/32/33 ForNextSentencePrediction AutoModel
+hf 31/32/33 ForNormalEstimation Sapiens2 Tipsv2Dpt
+hf_non_model 31/32/33 ForNormalEstimation AutoModel
 hf_incompatible 31/32/33 ForObjectDetection DabDetr GroundingDino MMGroundingDino OmDetTurbo TableTransformer
-hf 31/32/33 ForObjectDetection AutoModel ConditionalDetr DFine DeformableDetr Deimv2 Detr LwDetr OwlViT Owlv2
+hf 31/32/33 ForObjectDetection ConditionalDetr DFine DeformableDetr Deimv2 Detr LwDetr OwlViT Owlv2
+hf_non_model 31/32/33 ForObjectDetection AutoModel
 hf 31/32/33 ForObjectDetection PPDocLayoutV2 PPDocLayoutV3 PPOCRV5MobileDet PPOCRV5ServerDet PPOCRV6MediumDet
 hf 31/32/33 ForObjectDetection PPOCRV6SmallDet RTDetr RTDetrV2 RfDetr Yolos
 hf_incompatible 31/32/33 ForOpticalFlow Perceiver
-hf 31/32/33 ForPermutationLanguageModeling DataCollator
-hf 31/32/33 ForPointmapEstimation AutoModel Sapiens2
-hf 31/32/33 ForPoseEstimation AutoModel Sapiens2 VitPose
+hf_non_model 31/32/33 ForPermutationLanguageModeling DataCollator
+hf 31/32/33 ForPointmapEstimation Sapiens2
+hf_non_model 31/32/33 ForPointmapEstimation AutoModel
+hf 31/32/33 ForPoseEstimation Sapiens2 VitPose
+hf_non_model 31/32/33 ForPoseEstimation AutoModel
 hf_incompatible 31/32/33 ForPreTraining BigBird Flava Funnel Hiera Lxmert MegatronBert VisualBert
-hf 31/32/33 ForPreTraining Albert AutoModel Bert Electra Ernie FNet MobileBert RoCBert Splinter UniSpeech
+hf 31/32/33 ForPreTraining Albert Bert Electra Ernie FNet MobileBert RoCBert Splinter UniSpeech
+hf_non_model 31/32/33 ForPreTraining AutoModel
 hf 31/32/33 ForPreTraining UniSpeechSat ViTMAE VideoMAE Wav2Vec2 Wav2Vec2Conformer
 hf_incompatible 31/32/33 ForPrediction Autoformer
 hf 31/32/33 ForPrediction Informer PatchTSMixer PatchTST TimeSeriesTransformer TimesFm2_5Model TimesFmModel
@@ -551,29 +604,35 @@ hf_incompatible 31/32/33 ForQuestionAnswering BigBird Blip Bloom Canine ConvBert
 hf_incompatible 31/32/33 ForQuestionAnswering Funnel GPTJ GPTNeo IBert LED LayoutLMv2 LayoutLMv3 Lilt Longformer
 hf_incompatible 31/32/33 ForQuestionAnswering Luke Lxmert MPNet MegatronBert Mpt Mra Mvp Nystromformer Reformer
 hf_incompatible 31/32/33 ForQuestionAnswering RemBert RoFormer SqueezeBert Tapas Vilt VisualBert XLM XLNet Yoso
-hf 31/32/33 ForQuestionAnswering Albert Arcee AutoModel Bart Bert BigBirdPegasus Camembert Data2VecText DiffLlama
+hf 31/32/33 ForQuestionAnswering Albert Arcee Bart Bert BigBirdPegasus Camembert Data2VecText DiffLlama
+hf_non_model 31/32/33 ForQuestionAnswering AutoModel
 hf 31/32/33 ForQuestionAnswering DistilBert Electra Ernie Exaone4 FNet GPT2 GPTNeoX JinaEmbeddingsV3 LayoutLM Llama
 hf 31/32/33 ForQuestionAnswering MBart MT5 MarkupLM MiniMax Ministral Ministral3 Mistral Mixtral MobileBert
 hf 31/32/33 ForQuestionAnswering ModernBert Nemotron OPT Qwen2 Qwen2Moe Qwen3 Qwen3Moe Qwen3Next RoCBert Roberta
 hf 31/32/33 ForQuestionAnswering RobertaPreLayerNorm SeedOss SmolLM3 Splinter T5 UMT5 XLMRoberta XLMRobertaXL Xmod
 hf_incompatible 31/32/33 ForQuestionAnsweringSimple Flaubert XLM XLNet
-hf 31/32/33 ForRNNT AutoModel Nemotron3_5Asr NemotronAsrStreaming Parakeet
+hf 31 ForRNNT AutoModel
+hf 31/32/33 ForRNNT Nemotron3_5Asr NemotronAsrStreaming Parakeet
+hf_non_model 32/33 ForRNNT AutoModel
 hf_incompatible 31/32/33 ForRegionToPhraseAlignment VisualBert
 hf 31/32/33 ForRegression PatchTSMixer PatchTST
 hf 31/32/33 ForRetrieval ColQwen2 NeoMME
-hf 31/32/33 ForSOP DataCollator
+hf 33 ForSOP DataCollator
+hf_non_model 31/32 ForSOP DataCollator
 hf_incompatible 31/32/33 ForSceneTextRecognition Mgpstr
 hf 31/32/33 ForSegmentation ConditionalDetr Detr
 hf_incompatible 31/32/33 ForSemanticSegmentation Data2VecVision MobileViT MobileViTV2
-hf 31/32/33 ForSemanticSegmentation AutoModel Beit DPT MobileNetV2 Sapiens2 Segformer Tipsv2Dpt UperNet
-hf 31/32/33 ForSeq2Seq DataCollator
-hf 31/32/33 ForSeq2SeqLM AutoModel
+hf 31/32/33 ForSemanticSegmentation Beit DPT MobileNetV2 Sapiens2 Segformer Tipsv2Dpt UperNet
+hf_non_model 31/32/33 ForSemanticSegmentation AutoModel
+hf_non_model 31/32/33 ForSeq2Seq DataCollator
+hf_non_model 31/32/33 ForSeq2SeqLM AutoModel
 hf_incompatible 31/32/33 ForSequenceClassification BigBird Bloom Canine ConvBert Deberta DebertaV2 Falcon Flaubert
 hf_incompatible 31/32/33 ForSequenceClassification Funnel GPTJ GPTNeo IBert LayoutLMv2 LayoutLMv3 Lilt Longformer
 hf_incompatible 31/32/33 ForSequenceClassification Luke MPNet MegatronBert Mpt Mra Mvp Nystromformer OpenAIGPT
 hf_incompatible 31/32/33 ForSequenceClassification Perceiver Reformer RemBert RoFormer SEWD SqueezeBert Tapas WavLM
 hf_incompatible 31/32/33 ForSequenceClassification XLM XLNet Yoso
-hf 31/32/33 ForSequenceClassification AXK1 AXK2 Albert Arcee AutoModel Bart BigBirdPegasus BioGpt CTRL Camembert
+hf 31/32/33 ForSequenceClassification AXK1 AXK2 Albert Arcee Bart BigBirdPegasus BioGpt CTRL Camembert
+hf_non_model 31/32/33 ForSequenceClassification AutoModel
 hf 31/32/33 ForSequenceClassification CohereCompassText Data2VecAudio Data2VecText DeepseekV2 DeepseekV3 DiffLlama
 hf 31/32/33 ForSequenceClassification DistilBert Doge Electra Ernie Esm Esmc EuroBert Exaone4 FNet GPTBigCode
 hf 31/32/33 ForSequenceClassification GPTNeoX Gemma Gemma2 Gemma3 Gemma3Text Glm Glm4 GptOss Helium Hubert
@@ -584,30 +643,33 @@ hf 31/32/33 ForSequenceClassification Olmo3 PLBart Persimmon Phi Phi3 Phimoe Qwe
 hf 31/32/33 ForSequenceClassification Qwen3Next Qwen3_5 Qwen3_5Text RoCBert RobertaPreLayerNorm SEW SeedOss SmolLM3
 hf 31/32/33 ForSequenceClassification StableLm Starcoder2 T5 T5Gemma T5Gemma2 UMT5 UniSpeech UniSpeechSat Wav2Vec2
 hf 31/32/33 ForSequenceClassification Wav2Vec2Bert Wav2Vec2Conformer XLMRobertaXL Xmod Zamba Zamba2
-hf 31/32/33 ForSpeechSeq2Seq AutoModel
+hf_non_model 31/32/33 ForSpeechSeq2Seq AutoModel
 hf_incompatible 31/32/33 ForSpeechToSpeech SpeechT5
 hf 31/32/33 ForSpeechToSpeech SeamlessM4T SeamlessM4Tv2
 hf_incompatible 31/32/33 ForSpeechToText SpeechT5
 hf 31/32/33 ForSpeechToText SeamlessM4T SeamlessM4Tv2
-hf 31/32/33 ForTDT AutoModel Parakeet
-hf 31/32/33 ForTableQuestionAnswering AutoModel
+hf 31/32/33 ForTDT Parakeet
+hf_non_model 31/32/33 ForTDT AutoModel
+hf_non_model 31/32/33 ForTableQuestionAnswering AutoModel
 hf_incompatible 31/32/33 ForTableRecognition SLANeXt SLANet
-hf 31/32/33 ForTableRecognition AutoModel
-hf 31/32/33 ForTextEncoding AutoModel
-hf 31/32/33 ForTextRecognition AutoModel PPOCRV5MobileRec PPOCRV5ServerRec PPOCRV6SmallRec PPOCRV6TinyRec
-hf 31/32/33 ForTextToSpectrogram AutoModel
+hf_non_model 31/32/33 ForTableRecognition AutoModel
+hf_non_model 31/32/33 ForTextEncoding AutoModel
+hf 31/32/33 ForTextRecognition PPOCRV5MobileRec PPOCRV5ServerRec PPOCRV6SmallRec PPOCRV6TinyRec
+hf_non_model 31/32/33 ForTextRecognition AutoModel
+hf_non_model 31/32/33 ForTextToSpectrogram AutoModel
 hf_incompatible 31/32/33 ForTextToSpeech SpeechT5
 hf 31/32/33 ForTextToSpeech SeamlessM4T SeamlessM4Tv2
 hf 31/32/33 ForTextToText SeamlessM4T SeamlessM4Tv2
-hf 31/32/33 ForTextToWaveform AutoModel
+hf_non_model 31/32/33 ForTextToWaveform AutoModel
 hf 31/32/33 ForTimeSeriesClassification PatchTSMixer
-hf 31/32/33 ForTimeSeriesPrediction AutoModel
+hf_non_model 31/32/33 ForTimeSeriesPrediction AutoModel
 hf_incompatible 31/32/33 ForTokenClassification BigBird Bloom Bros BrosSpadeEE BrosSpadeEL Canine ConvBert Deberta
 hf_incompatible 31/32/33 ForTokenClassification DebertaV2 Falcon Flaubert Funnel GPTNeo IBert LayoutLMv2 LayoutLMv3
 hf_incompatible 31/32/33 ForTokenClassification Lilt Longformer Luke MPNet MegatronBert Mpt Mra Nystromformer
 hf_incompatible 31/32/33 ForTokenClassification RemBert RoFormer SqueezeBert Vilt XLM XLNet Yoso
-hf 31/32/33 ForTokenClassification AXK1 AXK2 Albert Apertus Arcee AutoModel BioGpt Camembert Data2VecText
-hf 31/32/33 ForTokenClassification DataCollator DeepseekV3 DiffLlama DistilBert Electra Ernie Esm Esmc EuroBert
+hf 31/32/33 ForTokenClassification AXK1 AXK2 Albert Apertus Arcee BioGpt Camembert Data2VecText DeepseekV3 DiffLlama
+hf 31/32/33 ForTokenClassification DistilBert Electra Ernie Esm Esmc EuroBert
+hf_non_model 31/32/33 ForTokenClassification AutoModel DataCollator
 hf 31/32/33 ForTokenClassification Exaone4 FNet GPT2 GPTBigCode GPTNeoX Gemma Gemma2 Glm Glm4 GptOss Helium
 hf 31/32/33 ForTokenClassification JinaEmbeddingsV3 LayoutLM Llama MT5 MarkupLM MiniMax Ministral Ministral3
 hf 31/32/33 ForTokenClassification Mistral Mistral4 Mixtral MobileBert ModernVBert Nemotron NomicBert Persimmon Phi
@@ -615,61 +677,69 @@ hf 31/32/33 ForTokenClassification Phi3 Qwen2 Qwen2Moe Qwen3 Qwen3ASR Qwen3Moe Q
 hf 31/32/33 ForTokenClassification RobertaPreLayerNorm SeedOss SmolLM3 StableLm Starcoder2 T5 T5Gemma T5Gemma2 UMT5
 hf 31/32/33 ForTokenClassification XLMRobertaXL Xmod
 hf_incompatible 31/32/33 ForUniversalSegmentation Mask2Former OneFormer
-hf 31/32/33 ForUniversalSegmentation AutoModel Eomt EomtDinov3 Videomt
+hf 31/32/33 ForUniversalSegmentation Eomt EomtDinov3 Videomt
+hf_non_model 31/32/33 ForUniversalSegmentation AutoModel
 hf_incompatible 31/32/33 ForVideoClassification Timesformer
-hf 31/32/33 ForVideoClassification AutoModel VJEPA2 VideoMAE VideoPrism Vivit
+hf 31/32/33 ForVideoClassification VJEPA2 VideoMAE VideoPrism Vivit
+hf_non_model 31/32/33 ForVideoClassification AutoModel
 hf_incompatible 31/32/33 ForVideoGrounding Tvp
 hf 31/32/33 ForVisionText2Text Idefics
-hf 31/32/33 ForVisualQuestionAnswering AutoModel
+hf_non_model 31/32/33 ForVisualQuestionAnswering AutoModel
 hf_incompatible 31/32/33 ForVisualReasoning VisualBert
-hf 31/32/33 ForWholeWordMask DataCollator
+hf 33 ForWholeWordMask DataCollator
+hf_non_model 31/32 ForWholeWordMask DataCollator
 hf_incompatible 31/32/33 ForXVector WavLM
 hf 31/32/33 ForXVector Data2VecAudio UniSpeechSat Wav2Vec2 Wav2Vec2Bert Wav2Vec2Conformer
-hf 31/32/33 ForZeroShotImageClassification AutoModel
-hf 31/32/33 ForZeroShotObjectDetection AutoModel
-hf 31/32/33 Format CsvPipelineData JsonPipelineData PipedPipelineData PipelineData
-hf 31/32/33 FormerConfig Blip2Q InstructBlipQ InstructBlipVideoQ Mask Mask2 One Pool Ro Swift
-hf 31/32/33 FormerDetrConfig Mask
+hf_non_model 31/32/33 ForZeroShotImageClassification AutoModel
+hf_non_model 31/32/33 ForZeroShotObjectDetection AutoModel
+hf_non_model 31/32/33 Format CsvPipelineData JsonPipelineData PipedPipelineData PipelineData
+hf_non_model 31/32/33 FormerConfig Blip2Q InstructBlipQ InstructBlipVideoQ Mask Mask2 One Pool Ro Swift
+hf_non_model 31/32/33 FormerDetrConfig Mask
 hf 31/32/33 FormerDetrPreTrainedModel Mask
-hf 31/32/33 FormerImageProcessor Mask Mask2 One Pool
-hf 31/32/33 FormerImageProcessorPil Mask Mask2 One Pool
-hf 31/32/33 FormerLayer Ro
+hf_non_model 31/32/33 FormerImageProcessor Mask Mask2 One Pool
+hf_non_model 31/32/33 FormerImageProcessorPil Mask Mask2 One Pool
+hf_non_model 31/32/33 FormerLayer Ro
 hf_incompatible 31/32/33 FormerModel Mask2 One Ro Swift
 hf 31/32/33 FormerModel Blip2Q InstructBlipQ InstructBlipVideoQ Mask Pool
 hf_incompatible 31/32/33 FormerPreTrainedModel Mask2 One Ro Swift
 hf 31/32/33 FormerPreTrainedModel Mask Pool
-hf 31/32/33 FormerProcessor One
+hf_non_model 31/32/33 FormerProcessor One
 hf 31/32/33 FormerSwinBackbone Mask
-hf 31/32/33 FormerSwinConfig Mask
+hf_non_model 31/32/33 FormerSwinConfig Mask
 hf_incompatible 31/32/33 FormerSwinModel Mask
 hf_incompatible 31/32/33 FormerSwinPreTrainedModel Mask
-hf 31/32/33 FormerTokenizer Ro
-hf 31/32/33 FormerTokenizerFast Ro
-hf 31/32/33 FormulaNetConfig PP
-hf 31/32/33 FormulaNetImageProcessor PP
+hf_non_model 31/32/33 FormerTokenizer Ro
+hf_non_model 31/32/33 FormerTokenizerFast Ro
+hf_non_model 31/32/33 FormulaNetConfig PP
+hf_non_model 31/32/33 FormulaNetImageProcessor PP
 hf 31/32/33 FormulaNetModel PP
 hf 31/32/33 FormulaNetPreTrainedModel PP
-hf 31/32/33 FormulaNetProcessor PP
-hf 31/32/33 FormulaNetTextConfig PP
+hf_non_model 31/32/33 FormulaNetProcessor PP
+hf_non_model 31/32/33 FormulaNetTextConfig PP
 hf 31/32/33 FormulaNetTextModel PP
-hf 31/32/33 FormulaNetVisionConfig PP
+hf_non_model 31/32/33 FormulaNetVisionConfig PP
 hf 31/32/33 FormulaNetVisionModel PP
-hf 31/32/33 ImageProcessor Aria Auto Base Beit Bit Blip BridgeTower CHMv2 CLIP Chameleon ChineseCLIP Cohere2Vision
-hf 31/32/33 ImageProcessor CohereCompass ConditionalDetr ConvNext Cosmos3Edge DINOv3ViT DPT DeepseekOcr2 DeepseekVL
-hf 31/32/33 ImageProcessor DeepseekVLHybrid DeformableDetr DeiT DepthPro Detr Donut EfficientLoFTR EfficientNet
-hf 31/32/33 ImageProcessor Emu3 Eomt Ernie4_5_VLMoe Ernie4_5_VL_Moe Flava Fuyu GLPN Gemma3 Gemma4 Gemma4Unified Glm
-hf 31/32/33 ImageProcessor Glm46V Glm4v Glm5Next GlmImage Glmga GotOcr2 GroundingDino HunYuanVL Idefics Idefics2
-hf 31/32/33 ImageProcessor Idefics3 ImageGPT Inkling Janus Kimi_K25 Kosmos2_5 LayoutLMv2 LayoutLMv3 Levit Lfm2Vl
-hf 31/32/33 ImageProcessor LightGlue Llama4 Llava LlavaNext LlavaOnevision MiniCPMV4_6 MiniMaxM3VL Mllama
-hf 31/32/33 ImageProcessor MobileNetV1 MobileNetV2 MobileViT MuseGlimmer NeoMME Nougat Ovis2 OwlViT Owlv2 PI0
-hf 31/32/33 ImageProcessor PPChart2Table PPDocLayoutV2 PPDocLayoutV3 PPLCNet PPOCRV5ServerDet PPOCRV5ServerRec
-hf 31/32/33 ImageProcessor PPOCRV6SmallRec PaddleOCRVL Perceiver PerceptionLM Phi4Multimodal Pix2Struct Pixtral
-hf 31/32/33 ImageProcessor PromptDepthAnything Pvt Qwen2VL RTDetr RfDetr SLANeXt Sam Sam2 Sam3 Sapiens2 SegGpt
-hf 31/32/33 ImageProcessor Segformer Siglip Siglip2 SmolVLM Step3p7 SuperGlue SuperPoint Swin2SR TextNet
-hf 31/32/33 ImageProcessor TimmWrapper Tipsv2 Tipsv2Dpt Tvp UVDoc ViT VideoLlama3 VideoLlava VideoMAE Vilt VitMatte
-hf 31/32/33 ImageProcessor VitPose Vivit Yolos ZoeDepth
-hf 31/32/33 Mixin DiffusionGemmaGeneration FeatureExtraction Generation ImageFeatureExtraction ImageProcessing
-hf 31/32/33 Mixin Processor
+hf 31 ImageProcessor CohereCompass Cosmos3Edge Glm5Next HunYuanVL Inkling Kimi_K25 MiniMaxM3VL MuseGlimmer Step3p7 Tipsv2
+hf 31 ImageProcessor Tipsv2Dpt
+hf 31/32/33 ImageProcessor NeoMME
+hf_non_model 31/32/33 ImageProcessor Aria Auto Base Beit Bit Blip BridgeTower CHMv2 CLIP Chameleon ChineseCLIP Cohere2Vision
+hf_non_model 31/32/33 ImageProcessor ConditionalDetr ConvNext DINOv3ViT DPT DeepseekOcr2 DeepseekVL DeepseekVLHybrid
+hf_non_model 31/32/33 ImageProcessor DeformableDetr DeiT DepthPro Detr Donut EfficientLoFTR EfficientNet Emu3 Eomt
+hf_non_model 31/32/33 ImageProcessor Ernie4_5_VLMoe Ernie4_5_VL_Moe Flava Fuyu GLPN Gemma3 Gemma4 Gemma4Unified Glm Glm46V
+hf_non_model 31/32/33 ImageProcessor Glm4v GlmImage Glmga GotOcr2 GroundingDino Idefics Idefics2 Idefics3 ImageGPT Janus
+hf_non_model 31/32/33 ImageProcessor Kosmos2_5 LayoutLMv2 LayoutLMv3 Levit Lfm2Vl LightGlue Llama4 Llava LlavaNext
+hf_non_model 31/32/33 ImageProcessor LlavaOnevision MiniCPMV4_6 Mllama MobileNetV1 MobileNetV2 MobileViT Nougat Ovis2 OwlViT
+hf_non_model 31/32/33 ImageProcessor Owlv2 PI0 PPChart2Table PPDocLayoutV2 PPDocLayoutV3 PPLCNet PPOCRV5ServerDet
+hf_non_model 31/32/33 ImageProcessor PPOCRV5ServerRec PPOCRV6SmallRec PaddleOCRVL Perceiver PerceptionLM Phi4Multimodal
+hf_non_model 31/32/33 ImageProcessor Pix2Struct Pixtral PromptDepthAnything Pvt Qwen2VL RTDetr RfDetr SLANeXt Sam Sam2 Sam3
+hf_non_model 31/32/33 ImageProcessor Sapiens2 SegGpt Segformer Siglip Siglip2 SmolVLM SuperGlue SuperPoint Swin2SR TextNet
+hf_non_model 31/32/33 ImageProcessor TimmWrapper Tvp UVDoc ViT VideoLlama3 VideoLlava VideoMAE Vilt VitMatte VitPose Vivit
+hf_non_model 31/32/33 ImageProcessor Yolos ZoeDepth
+hf_non_model 32/33 ImageProcessor CohereCompass Cosmos3Edge Glm5Next HunYuanVL Inkling Kimi_K25 MiniMaxM3VL MuseGlimmer
+hf_non_model 32/33 ImageProcessor Step3p7 Tipsv2 Tipsv2Dpt
+hf 31 Mixin DiffusionGemmaGeneration
+hf_non_model 31/32/33 Mixin FeatureExtraction Generation ImageFeatureExtraction ImageProcessing Processor
+hf_non_model 32/33 Mixin DiffusionGemmaGeneration
 hf_incompatible 31/32/33 Model Autoformer Bark BarkCausal BarkCoarse BarkFine BarkSemantic BigBird Blip
 hf_incompatible 31/32/33 Model BlipTextLMHead BlipVision Bloom Bros Canine Clvp CodeGen ConvBert CpmAnt Cvt DabDetr
 hf_incompatible 31/32/33 Model Data2VecVision Deberta DebertaV2 Dinat DonutSwin FSMT Falcon FastSpeech2Conformer
@@ -683,7 +753,8 @@ hf_incompatible 31/32/33 Model SqueezeBert Swin2SR Swinv2 TableTransformer Tapas
 hf_incompatible 31/32/33 Model VitDet Vits WavLM XGLM XLM XLMWithLMHead XLNet XLNetLMHead Yoso
 config 31/32/33 Model Evolla
 hf 31/32/33 Model AST AXK1 AXK2 Afmoe Aimv2 Aimv2Text Aimv2Vision Albert Align AlignText AlignVision AltCLIP
-hf 31/32/33 Model AltCLIPText AltCLIPVision Apertus Arcee Aria AriaText AudioFlamingo3 Auto AyaVision Bamba Bart
+hf 31/32/33 Model AltCLIPText AltCLIPVision Apertus Arcee Aria AriaText AudioFlamingo3 AyaVision Bamba Bart
+hf_non_model 31/32/33 Model Auto
 hf 31/32/33 Model BayesianDetector Beit BertLMHead BigBirdPegasus BioGpt Bit BitNet Blenderbot BlenderbotSmall
 hf 31/32/33 Model Blip2 Blip2Vision BlipText Blt BridgeTower CLIPSeg CLIPSegText CLIPSegVision CLIPText CLIPVision
 hf 31/32/33 Model CTRL CTRLLMHead Camembert Canary Chameleon ChineseCLIP ChineseCLIPText ChineseCLIPVision Clap
@@ -696,8 +767,8 @@ hf 31/32/33 Model DeepseekV32 DeepseekV4 DeepseekVL DeepseekVLHybrid DeformableD
 hf 31/32/33 Model DiffLlama DiffusionGemma DiffusionGemmaDecoder DiffusionGemmaEncoder DiffusionGemmaEncoderText
 hf 31/32/33 Model Dinov2 Dinov2WithRegisters DistilBert Doge Dots1 EdgeTam EdgeTamVideo EdgeTamVision
 hf 31/32/33 Model EfficientLoFTR EfficientNet Electra Emu3 Emu3Text Encodec EncoderDecoder Ernie Ernie4_5
-hf 31/32/33 Model Ernie4_5_Moe Ernie4_5_VLMoe Ernie4_5_VLMoeText Ernie4_5_VLMoeVariableResolutionResampler
-hf 31/32/33 Model Ernie4_5_VL_Moe Ernie4_5_VL_MoeText Ernie4_5_VL_MoeVariableResolutionResampler Esm EsmFold2 Esmc
+hf 31/32/33 Model Ernie4_5_Moe Ernie4_5_VLMoe Ernie4_5_VLMoeText Ernie4_5_VL_Moe Ernie4_5_VL_MoeText Esm EsmFold2 Esmc
+hf_non_model 31/32/33 Model Ernie4_5_VLMoeVariableResolutionResampler Ernie4_5_VL_MoeVariableResolutionResampler
 hf 31/32/33 Model EuroBert Evolla Exaone4 Exaone4_5_ Exaone4_5_Vision ExaoneMoe FNet FalconH1 FalconMamba FastVlm
 hf 31/32/33 Model FlexOlmo Florence2 FocalNet FunAsrNano Fuyu GPT2 GPT2DoubleHeads GPTBigCode GPTNeoX Gemma Gemma3
 hf 31/32/33 Model Gemma3n Gemma3nText Gemma4 Gemma4Audio Gemma4Text Gemma4Unified Gemma4UnifiedText Gemma4Vision
@@ -745,14 +816,16 @@ hf 31/32/33 Model VideoLlama3Vision VideoLlava VideoMAE VideoPrismClip VideoPris
 hf 31/32/33 Model VideoPrismVision VipLlava VisionEncoderDecoder VisionTextDualEncoder Vivit Voxtral
 hf 31/32/33 Model VoxtralRealtime Wav2Vec2 Wav2Vec2Bert Wav2Vec2Conformer Whisper XCLIP XCLIPText XCLIPVision
 hf 31/32/33 Model XLMRobertaXL Xcodec Xcodec2 Xmod Yolos Youtu Zamba Zamba2 Zaya xLSTM
-hf 31/32/33 Output DPRReader DiffusionGemmaGeneration Nemotron3_5AsrRNNT NemotronAsrStreamingEncoderModel
-hf 31/32/33 Output NemotronAsrStreamingRNNT Sam3VideoSegmentation
-hf 31/32/33 Pipeline AnyToAny AudioClassification AutomaticSpeechRecognition DepthEstimation
-hf 31/32/33 Pipeline DocumentQuestionAnswering FeatureExtraction FillMask ImageClassification
-hf 31/32/33 Pipeline ImageFeatureExtraction ImageSegmentation ImageTextToText KeypointMatching MaskGeneration Ner
-hf 31/32/33 Pipeline ObjectDetection TableQuestionAnswering TextClassification TextGeneration TextToAudio
-hf 31/32/33 Pipeline TokenClassification VideoClassification ZeroShotAudioClassification ZeroShotClassification
-hf 31/32/33 Pipeline ZeroShotImageClassification ZeroShotObjectDetection
+hf 31 Output DiffusionGemmaGeneration Nemotron3_5AsrRNNT NemotronAsrStreamingEncoderModel NemotronAsrStreamingRNNT
+hf_non_model 31/32/33 Output DPRReader Sam3VideoSegmentation
+hf_non_model 32/33 Output DiffusionGemmaGeneration Nemotron3_5AsrRNNT NemotronAsrStreamingEncoderModel
+hf_non_model 32/33 Output NemotronAsrStreamingRNNT
+hf_non_model 31/32/33 Pipeline AnyToAny AudioClassification AutomaticSpeechRecognition DepthEstimation
+hf_non_model 31/32/33 Pipeline DocumentQuestionAnswering FeatureExtraction FillMask ImageClassification
+hf_non_model 31/32/33 Pipeline ImageFeatureExtraction ImageSegmentation ImageTextToText KeypointMatching MaskGeneration Ner
+hf_non_model 31/32/33 Pipeline ObjectDetection TableQuestionAnswering TextClassification TextGeneration TextToAudio
+hf_non_model 31/32/33 Pipeline TokenClassification VideoClassification ZeroShotAudioClassification ZeroShotClassification
+hf_non_model 31/32/33 Pipeline ZeroShotImageClassification ZeroShotObjectDetection
 hf_incompatible 31/32/33 PreTrainedModel Autoformer Bark BigBird Blip BlipText Bloom Bros Canine Clvp CodeGen
 hf_incompatible 31/32/33 PreTrainedModel ConvBert CpmAnt Cvt DabDetr Data2VecVision Deberta DebertaV2 Dinat
 hf_incompatible 31/32/33 PreTrainedModel DonutSwin Falcon FastSpeech2Conformer Flaubert Flava Funnel GLPN GPTJ
@@ -813,47 +886,55 @@ hf 31/32/33 PreTrainedModel VideoMAE VideoPrism Videomt VipLlava VitMatte VitPos
 hf 31/32/33 PreTrainedModel VoxtralRealtime Wav2Vec2 Wav2Vec2Bert Wav2Vec2Conformer Whisper XCLIP XLMRoberta
 hf 31/32/33 PreTrainedModel XLMRobertaXL Xcodec Xcodec2 Xmod Yolos Youtu Zamba Zamba2 Zaya xLSTM
 hf 31/32/33 PretrainedModel Bart Ernie4_5_VLMoeVisionTransformer Ernie4_5_VL_MoeVisionTransformer
-hf 31/32/33 Processor Align AltCLIP AlternatingCodebooksLogits Aria AudioFlamingo3 Auto AutoVideo AyaVision Bark
-hf 31/32/33 Processor BaseVideo Blip Blip2 BridgeTower Bros CLIP CLIPSeg Canary Chameleon ChineseCLIP Clap
-hf 31/32/33 Processor ClassifierFreeGuidanceLogits Clvp Cohere2Vision CohereAsr CohereCompass CohereCompassVideo
-hf 31/32/33 Processor ColModernVBert ColPali ColQwen2 Cosmos3Edge Cosmos3EdgeVideo Csm Data DeepseekOcr2 DeepseekVL
-hf 31/32/33 Processor DeepseekVLHybrid Dia Donut Emu3 EncoderNoRepeatNGramLogits EncoderRepetitionPenaltyLogits
-hf 31/32/33 Processor Ernie4_5_VLMoe Ernie4_5_VLMoeVideo Evolla Exaone4_5_ Flava Florence2 ForcedBOSTokenLogits
-hf 31/32/33 Processor ForcedEOSTokenLogits FunAsrNano Fuyu Gemma3 Gemma3n Gemma4 Gemma4Unified Gemma4UnifiedVideo
-hf 31/32/33 Processor Gemma4Video Git Glm46V Glm46VVideo Glm4v Glm4vVideo Glm5Next Glm5NextVideo GlmAsr GlmgaVideo
-hf 31/32/33 Processor GotOcr2 Granite4Vision GraniteSpeech GraniteSpeech5 GroundingDino HiggsAudioV2 HunYuanVL
-hf 31/32/33 Processor Idefics Idefics2 Idefics3 InfNanRemoveLogits Inkling InstructBlip InstructBlipVideo
-hf 31/32/33 Processor InstructBlipVideoVideo InternVL InternVLVideo Janus Kimi_K25 Kimi_K25Video Kosmos2 Kosmos2_5
-hf 31/32/33 Processor KyutaiSpeechToText Lasr LayoutLMv2 LayoutLMv3 LayoutXLM Lfm2Vl LightOnOcr
-hf 31/32/33 Processor LinearTemperatureScheduleLogits Llama4 Llava LlavaNext LlavaNextVideo LlavaNextVideoVideo
-hf 31/32/33 Processor LlavaOnevision LlavaOnevisionVideo Logits MarkupLM Mgpstr MinLengthLogits
-hf 31/32/33 Processor MinNewTokensLengthLogits MiniCPMV4_6 MiniCPMV4_6Video MiniMaxM3VL MiniMaxM3VLVideo Mllama
-hf 31/32/33 Processor MoonshineStreaming MuseGlimmer MuseGlimmerVideo MusicFlamingo Musicgen MusicgenMelody
-hf 31/32/33 Processor Nemotron3_5Asr NemotronAsrStreaming NeoMME NoBadWordsLogits NoRepeatNGramLogits Nougat
-hf 31/32/33 Processor OmDetTurbo Ovis2 OwlViT Owlv2 PI0 PPChart2Table PaddleOCRVL PaliGemma Parakeet PeAudio
-hf 31/32/33 Processor PeAudioVideo PeVideo PeVideoVideo PerceptionLM PerceptionLMVideo Phi4Multimodal Pix2Struct
-hf 31/32/33 Processor Pixtral Pop2Piano PrefixConstrainedLogits QianfanOCR Qwen2Audio Qwen2VL Qwen2VLVideo
-hf 31/32/33 Processor Qwen2_5Omni Qwen2_5_VL Qwen3ASR Qwen3OmniMoe Qwen3VL Qwen3VLVideo RepetitionPenaltyLogits Sam
-hf 31/32/33 Processor Sam2 Sam2Video Sam2VideoVideo Sam3 Sam3Tracker Sam3TrackerVideo Sam3Video SamHQ SeamlessM4T
-hf 31/32/33 Processor SequenceBiasLogits ShieldGemma2 Siglip Siglip2 SingleSentenceClassification SmolVLM
-hf 31/32/33 Processor SmolVLMVideo Speech2Text SpeechT5 SquadV1 SquadV2 Step3p7 SuppressTokensAtBeginLogits
-hf 31/32/33 Processor SuppressTokensLogits SynthIDTextWatermarkLogits TimesformerVideo Tipsv2 TrOCR Tvp Udop
-hf 31/32/33 Processor UnbatchedClassifierFreeGuidanceLogits VJEPA2Video VibeVoice VibeVoiceAsr VideoLlama3
-hf 31/32/33 Processor VideoLlama3Video VideoLlava VideoLlavaVideo VideoMAEVideo VideoPrism VideomtVideo Vilt
-hf 31/32/33 Processor VisionTextDualEncoder VivitVideo Voxtral VoxtralRealtime WatermarkLogits Wav2Vec2
-hf 31/32/33 Processor Wav2Vec2Bert Whisper WhisperTimeStampLogits XCLIP
-hf 31/32/33 Tokenizer Albert Auto Bart Barthez Bartpho Basic Bert BertGeneration BertJapanese Bertweet BigBird
-hf 31/32/33 Tokenizer BioGpt Blenderbot BlenderbotSmall ByT5 CLIP CTRL Camembert Canine Character Clvp CodeGen
-hf 31/32/33 Tokenizer CodeLlama Cohere ConvBert Cpm CpmAnt DPRContextEncoder DPRQuestionEncoder DPRReader Deberta
-hf 31/32/33 Tokenizer DebertaV2 Dia DistilBert Esm Esmc FNet FSMT FastSpeech2Conformer Flaubert Funnel GPT2 GPTNeoX
-hf 31/32/33 Tokenizer GPTNeoXJapanese GPTSw3 Gemma Herbert Lasr LayoutLMv2 LayoutLMv3 LayoutXLM Llama Luke M2M100
-hf 31/32/33 Tokenizer MBart MBart50 MLuke MPNet Marian MarkupLM Mecab Mgpstr MobileBert MyT5 Nllb Nougat OpenAIGPT
-hf 31/32/33 Tokenizer PLBart Parakeet Pegasus Perceiver Phobert Pop2Piano PreTrained ProphetNet Qwen2 Qwen3_5 Rag
-hf 31/32/33 Tokenizer Reformer RemBert RoCBert Roberta SeamlessM4T Siglip Siglip2 Speech2Text SpeechT5 Splinter
-hf 31/32/33 Tokenizer SqueezeBert T5 Tapas Tipsv2 Udop VideoPrism Vits Wav2Vec2CTC Wav2Vec2PhonemeCTC Whisper
-hf 31/32/33 Tokenizer Wordpiece XGLM XLM XLMRoberta XLNet
-hf 31/32/33 TokenizerFast Bart CodeLlama Cpm DPRContextEncoder DPRQuestionEncoder DPRReader DistilBert FNet
-hf 31/32/33 TokenizerFast LayoutLMv3 Llama MarkupLM MobileBert PreTrained Roberta SqueezeBert
+hf 31 Processor CohereCompass CohereCompassVideo Cosmos3Edge Cosmos3EdgeVideo Glm5Next Glm5NextVideo GraniteSpeech5 HunYuanVL
+hf 31 Processor Inkling Kimi_K25 Kimi_K25Video LinearTemperatureScheduleLogits MiniMaxM3VL MiniMaxM3VLVideo MuseGlimmer
+hf 31 Processor MuseGlimmerVideo Nemotron3_5Asr NemotronAsrStreaming Qwen3ASR Step3p7 TimesformerVideo Tipsv2 VideoPrism
+hf 31 Processor VivitVideo
+hf 31/32/33 Processor Canary FunAsrNano NeoMME VibeVoice
+hf 33 Processor Data SingleSentenceClassification SquadV1 SquadV2
+hf_non_model 31/32 Processor Data SingleSentenceClassification SquadV1 SquadV2
+hf_non_model 31/32/33 Processor Align AltCLIP AlternatingCodebooksLogits Aria AudioFlamingo3 Auto AutoVideo AyaVision Bark
+hf_non_model 31/32/33 Processor BaseVideo Blip Blip2 BridgeTower Bros CLIP CLIPSeg Chameleon ChineseCLIP Clap
+hf_non_model 31/32/33 Processor ClassifierFreeGuidanceLogits Clvp Cohere2Vision CohereAsr ColModernVBert ColPali ColQwen2 Csm
+hf_non_model 31/32/33 Processor DeepseekOcr2 DeepseekVL DeepseekVLHybrid Dia Donut Emu3 EncoderNoRepeatNGramLogits
+hf_non_model 31/32/33 Processor EncoderRepetitionPenaltyLogits Ernie4_5_VLMoe Ernie4_5_VLMoeVideo Evolla Exaone4_5_ Flava
+hf_non_model 31/32/33 Processor Florence2 ForcedBOSTokenLogits ForcedEOSTokenLogits Fuyu Gemma3 Gemma3n Gemma4 Gemma4Unified
+hf_non_model 31/32/33 Processor Gemma4UnifiedVideo Gemma4Video Git Glm46V Glm46VVideo Glm4v Glm4vVideo GlmAsr GlmgaVideo
+hf_non_model 31/32/33 Processor GotOcr2 Granite4Vision GraniteSpeech GroundingDino HiggsAudioV2 Idefics Idefics2 Idefics3
+hf_non_model 31/32/33 Processor InfNanRemoveLogits InstructBlip InstructBlipVideo InstructBlipVideoVideo InternVL
+hf_non_model 31/32/33 Processor InternVLVideo Janus Kosmos2 Kosmos2_5 KyutaiSpeechToText Lasr LayoutLMv2 LayoutLMv3 LayoutXLM
+hf_non_model 31/32/33 Processor Lfm2Vl LightOnOcr Llama4 Llava LlavaNext LlavaNextVideo LlavaNextVideoVideo LlavaOnevision
+hf_non_model 31/32/33 Processor LlavaOnevisionVideo Logits MarkupLM Mgpstr MinLengthLogits MinNewTokensLengthLogits
+hf_non_model 31/32/33 Processor MiniCPMV4_6 MiniCPMV4_6Video Mllama MoonshineStreaming MusicFlamingo Musicgen MusicgenMelody
+hf_non_model 31/32/33 Processor NoBadWordsLogits NoRepeatNGramLogits Nougat OmDetTurbo Ovis2 OwlViT Owlv2 PI0 PPChart2Table
+hf_non_model 31/32/33 Processor PaddleOCRVL PaliGemma Parakeet PeAudio PeAudioVideo PeVideo PeVideoVideo PerceptionLM
+hf_non_model 31/32/33 Processor PerceptionLMVideo Phi4Multimodal Pix2Struct Pixtral Pop2Piano PrefixConstrainedLogits
+hf_non_model 31/32/33 Processor QianfanOCR Qwen2Audio Qwen2VL Qwen2VLVideo Qwen2_5Omni Qwen2_5_VL Qwen3OmniMoe Qwen3VL
+hf_non_model 31/32/33 Processor Qwen3VLVideo RepetitionPenaltyLogits Sam Sam2 Sam2Video Sam2VideoVideo Sam3 Sam3Tracker
+hf_non_model 31/32/33 Processor Sam3TrackerVideo Sam3Video SamHQ SeamlessM4T SequenceBiasLogits ShieldGemma2 Siglip Siglip2
+hf_non_model 31/32/33 Processor SmolVLM SmolVLMVideo Speech2Text SpeechT5 SuppressTokensAtBeginLogits SuppressTokensLogits
+hf_non_model 31/32/33 Processor SynthIDTextWatermarkLogits TrOCR Tvp Udop UnbatchedClassifierFreeGuidanceLogits VJEPA2Video
+hf_non_model 31/32/33 Processor VibeVoiceAsr VideoLlama3 VideoLlama3Video VideoLlava VideoLlavaVideo VideoMAEVideo
+hf_non_model 31/32/33 Processor VideomtVideo Vilt VisionTextDualEncoder Voxtral VoxtralRealtime WatermarkLogits Wav2Vec2
+hf_non_model 31/32/33 Processor Wav2Vec2Bert Whisper WhisperTimeStampLogits XCLIP
+hf_non_model 32/33 Processor CohereCompass CohereCompassVideo Cosmos3Edge Cosmos3EdgeVideo Glm5Next Glm5NextVideo
+hf_non_model 32/33 Processor GraniteSpeech5 HunYuanVL Inkling Kimi_K25 Kimi_K25Video LinearTemperatureScheduleLogits
+hf_non_model 32/33 Processor MiniMaxM3VL MiniMaxM3VLVideo MuseGlimmer MuseGlimmerVideo Nemotron3_5Asr NemotronAsrStreaming
+hf_non_model 32/33 Processor Qwen3ASR Step3p7 TimesformerVideo Tipsv2 VideoPrism VivitVideo
+hf 31 Tokenizer Esmc Tipsv2 VideoPrism
+hf_non_model 31/32/33 Tokenizer Albert Auto Bart Barthez Bartpho Basic Bert BertGeneration BertJapanese Bertweet BigBird
+hf_non_model 31/32/33 Tokenizer BioGpt Blenderbot BlenderbotSmall ByT5 CLIP CTRL Camembert Canine Character Clvp CodeGen
+hf_non_model 31/32/33 Tokenizer CodeLlama Cohere ConvBert Cpm CpmAnt DPRContextEncoder DPRQuestionEncoder DPRReader Deberta
+hf_non_model 31/32/33 Tokenizer DebertaV2 Dia DistilBert Esm FNet FSMT FastSpeech2Conformer Flaubert Funnel GPT2 GPTNeoX
+hf_non_model 31/32/33 Tokenizer GPTNeoXJapanese GPTSw3 Gemma Herbert Lasr LayoutLMv2 LayoutLMv3 LayoutXLM Llama Luke M2M100
+hf_non_model 31/32/33 Tokenizer MBart MBart50 MLuke MPNet Marian MarkupLM Mecab Mgpstr MobileBert MyT5 Nllb Nougat OpenAIGPT
+hf_non_model 31/32/33 Tokenizer PLBart Parakeet Pegasus Perceiver Phobert Pop2Piano PreTrained ProphetNet Qwen2 Qwen3_5 Rag
+hf_non_model 31/32/33 Tokenizer Reformer RemBert RoCBert Roberta SeamlessM4T Siglip Siglip2 Speech2Text SpeechT5 Splinter
+hf_non_model 31/32/33 Tokenizer SqueezeBert T5 Tapas Udop Vits Wav2Vec2CTC Wav2Vec2PhonemeCTC Whisper Wordpiece XGLM XLM
+hf_non_model 31/32/33 Tokenizer XLMRoberta XLNet
+hf_non_model 32/33 Tokenizer Esmc Tipsv2 VideoPrism
+hf_non_model 31/32/33 TokenizerFast Bart CodeLlama Cpm DPRContextEncoder DPRQuestionEncoder DPRReader DistilBert FNet
+hf_non_model 31/32/33 TokenizerFast LayoutLMv3 Llama MarkupLM MobileBert PreTrained Roberta SqueezeBert
 config 32/33 - axk1 axk2 cohere_compass cohere_compass_text cohere_compass_vision cosmos3_edge cosmos3_edge_text
 config 32/33 - cosmos3_edge_vision cosmos3_omni deepseek_v32 diffusion_gemma diffusion_gemma_text esmc esmfold2
 config 32/33 - glm5_next glm5_next_text glm5_next_vision granite_speech5_ctc granite_speech5_encoder granite_swa

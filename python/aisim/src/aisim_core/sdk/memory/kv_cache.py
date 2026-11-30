@@ -116,6 +116,7 @@ from aisim_core.sdk.models.helpers import (
 from aisim_core.sdk.utils import (
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
     _attach_inferred_quant_fields,
+    _attach_llama4_processor_config,
     _download_hf_config,
     _download_hf_json,
     _load_local_config,
@@ -364,7 +365,7 @@ def _sglang_model_registries() -> dict[int, dict[str, set[str]]]:
         for line in source:
             if not line.startswith("#"):
                 kind, first, last, *names = line.split()
-                if kind in ("compatible", "incompatible"):
+                if kind in ("compatible", "incompatible", "factory"):
                     suffix, *prefixes = names
                     names = [prefix + suffix if suffix != "-" else prefix for prefix in prefixes]
                 for patch in range(int(first), int(last) + 1):
@@ -372,41 +373,62 @@ def _sglang_model_registries() -> dict[int, dict[str, set[str]]]:
     return releases
 
 
+def _is_dynamic_class_reference(reference: object) -> bool:
+    """Transformers splits an optional repository from the module filename and class name."""
+    if not isinstance(reference, str):
+        return False
+    parts = reference.split("--")
+    symbol = parts[-1].split(".")
+    return len(parts) <= 2 and all(parts) and len(symbol) == 2 and all(symbol)
+
+
 def _sglang_wrapper(
     names: list[str], version: str | None, document: dict, decoder: dict
 ) -> tuple[str | None, bool, bool]:
     """The first registered entrypoint wins. Only a known text decoder establishes decoder-only residency."""
-    auto_map = document.get("auto_map")
+    auto_map = document.get("auto_map") or {}
     remote = has_remote_model(auto_map)
-    remote_auto = isinstance(auto_map, dict) and "AutoModel" in auto_map
     if not names:
         return None, remote, False
+    valid_map = isinstance(auto_map, dict) and all(_is_dynamic_class_reference(target) for target in auto_map.values())
+    remote_auto = valid_map and "AutoModel" in auto_map
     release = parse_support_matrix_version(version)
     registries = _sglang_model_registries()
-    if (
+    recorded = (
         release is not None
         and release.micro in registries
         and release.public == ("0.5.6.post2" if release.micro == 6 else f"0.5.{release.micro}")
-    ):
-        candidates = (registries[release.micro],)
-    else:
-        candidates = registries.values()
+    )
+    candidates = (release.micro,) if recorded else registries
+    parent_type = document.get("model_type")
+    stock_parent = (
+        (version is None or recorded)
+        and isinstance(parent_type, str)
+        and all(parent_type in registries[patch]["config"] for patch in candidates)
+    )
     choices = set()
     needs_weights = False
     transformers = True
-    for entries in candidates:
+    for patch in candidates:
+        entries = registries[patch]
         native = next((name for name in names if name in entries["native"]), None)
         choices.add(native or names[0])
         if native is None:
-            fallback = bool(entries["transformers"].intersection(names))
-            # SGLang consults AutoModel only when the architecture has no local Transformers export.
+            fallback = stock_parent or bool(entries["transformers"].intersection(names))
+            # Until 0.5.10, a failed dynamic import aborts before looking up even an installed model class.
+            if fallback and patch < 10 and not valid_map:
+                raise ValueError("SGLang's Transformers fallback requires a module and class for every auto_map entry")
+            factories = entries.get("factory", set())
             if entries["incompatible"].intersection(names) or (
                 fallback
                 and not remote_auto
-                and any(name not in entries["transformers"] and name not in entries["compatible"] for name in names)
+                and (
+                    factories.issuperset(names)
+                    or set(names).difference(entries["transformers"], entries["compatible"], factories)
+                )
             ):
                 raise ValueError(
-                    "SGLang Transformers fallback requires a compatible model class for every architecture"
+                    f"SGLang offline estimator requires a compatible model class for every architecture in {names!r}"
                 )
             fallback |= remote_auto
             needs_weights |= fallback or remote or bool(entries["multimodal"].intersection(names))
@@ -1770,6 +1792,8 @@ class NaiveKVCacheEstimator:
         decoder = hf_config.get(key, hf_config)
         names = hf_config.get("architectures")
         architecture = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else None
+        if architecture == "Llama4ForConditionalGeneration":
+            hf_config = _attach_llama4_processor_config(hf_config, model_path)
         gemma4 = isinstance(decoder, dict) and (
             architecture == "Gemma4ForConditionalGeneration" or decoder.get("model_type") == "gemma4_text"
         )
@@ -4241,6 +4265,7 @@ def estimate_num_gpu_blocks(
 
     Args:
         scheduler_block_size: KV block size the scheduler allocates in (tokens).
+        dcp_size: decode context parallel size. Defaults to 1, including for an unregistered nested decoder.
         memory_fraction_kind: ``"of_total"`` (vLLM / SGLang) or ``"of_free"``
             (TRT-LLM); validated against ``backend``.
         memory_fraction_value: the fraction in ``[0, 1]``.

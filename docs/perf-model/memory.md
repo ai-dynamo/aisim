@@ -149,6 +149,8 @@ Marginal KV bytes describe the selected text decoder. Whole-rank capacity also r
 
 A registered vLLM or SGLang multimodal class can construct an encoder even when the checkpoint omits its configuration. For example, `InternVLChatModel` builds its default vision tower from a checkpoint containing only its language configuration. When the selected wrapper’s resident weights cannot be determined from the configuration, supply measured resident weights for whole-rank capacity. ModelOpt MXFP8 requires BF16 execution. For routed experts, the fallback reserves execution-width weights until the rank-local quantized matrices and their scales can be sized together.
 
+For a stock SGLang wrapper, the offline estimator requires a native architecture, a compatible Transformers model class, or a custom implementation declared in `auto_map.AutoModel`. SGLang imports every entry in `auto_map` together. A malformed entry prevents custom model selection. From 0.5.10, SGLang can still select a compatible installed model after that failure. Exact native classes bypass these imports. A utility such as `AddedToken` alone is unsupported for offline sizing, even when the serving runtime can construct the parent model. An unregistered custom wrapper can supply its nested decoder geometry directly.
+
 For the released Idefics2 checkpoint, the Transformers backend constructs a Mistral decoder and a vision encoder. With the checkpoint’s FP32 declaration, vLLM 0.32 uses BF16 on H100 and SGLang 0.5.23 uses FP16. Both allocate 131,072 KV bytes per token at TP1 for 32 layers, eight KV heads and a 128-element head. Whole-rank capacity also requires the encoder and connector weights, even when the checkpoint omits the vision configuration. When vLLM selects its native Qwen2 class from the checkpoint’s architecture list, the decoder reads `text_config` and allocates only its own weights.
 
 For a sliding-window decoder, the config-only shared pool estimate allows every
@@ -171,8 +173,9 @@ budget yields 29 independently schedulable 16-token blocks. The scalar API accep
 `scheduler_block_size` to reserve that row once. Without a block size it allows
 room for a null row even if the caller chooses just one large scheduler block.
 When the fallback reads an unregistered wrapper’s nested decoder at TP greater
-than one, the scalar request must supply the actual `dcp_size`. At TP1 the
-only legal value is one. The block API passes its DCP setting explicitly.
+than one, `estimate_kv_cache` requires an explicit `dcp_size`. At TP1 the
+only legal value is one. The SDK block-count helper `estimate_num_gpu_blocks`
+defaults an omitted `dcp_size` to one at every TP size.
 
 A selected decoder’s automatic KV precision follows the requested backend release. For a symmetric per-tensor FP8 compressed-tensors checkpoint, vLLM selects FP8 from 0.22.0 and SGLang from 0.5.19. Earlier releases keep the model dtype. For a 32-layer BF16 Llama decoder at TP8 with one 128-element KV head per rank, that changes the transfer from 16,384 to 8,192 bytes per token. A config-only deployment with an unknown release uses the model dtype for these checkpoints.
 
