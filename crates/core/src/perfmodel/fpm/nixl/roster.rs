@@ -891,16 +891,128 @@ fn check_tensor_blocks(
     Ok(())
 }
 
-fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> {
+// Each stock class inherits a hook that calls the same raw observer. A custom class may
+// stage or import that observer without using it to write its cache plan.
+fn stock_raw_writer(record: &Value) -> bool {
+    let (key, class) = match record["kind"].as_str() {
+        Some("worker") => ("worker_class", "instrumentation.vllm_033.ObservedWorker"),
+        Some("scheduler") => (
+            "scheduler_class",
+            "instrumentation.vllm_033.ObservedInstrumentedScheduler",
+        ),
+        _ => return false,
+    };
+    let binding = &record["instrumentation_binding"];
+    record["runtime"]["version"] == "0.33.0"
+        && binding["status"] == "verified"
+        && binding["classes"][key] == class
+        && HYBRID_RAW_WRITER_IMPORTS
+            .iter()
+            .all(|&(module, sha)| binding["imports"][module]["sha256"] == sha)
+        && matches!(
+            binding["imports"]["instrumentation.observer"]["sha256"].as_str(),
+            Some(
+                "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839"
+                    | "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116"
+            )
+        )
+}
+
+fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
+    // The UniformType wrapper records its own aggregate page. Its inner specs supply the
+    // per-layer state and retention in the normalized group, not in the raw wrapper.
+    if group["spec_type"] == super::UNIFORM_SPEC {
+        return true;
+    }
+    let Some(first) = group["layer_names"][0]
+        .as_str()
+        .and_then(|name| group["layer_specs"].get(name))
+    else {
+        return false;
+    };
+    if raw.get("tokens_per_state").is_none()
+        || raw["tokens_per_state"] != first["tokens_per_state"]
+        || raw["cache_role"] != first["cache_role"]
+    {
+        return false;
+    }
+    if group["spec_type"] == "vllm.v1.kv_cache_interface.MambaSpec" {
+        let state = &group["state"];
+        let Some(padded) = raw.get("page_size_padded") else {
+            return false;
+        };
+        let page = if padded.is_null() {
+            &state["real_page_size_bytes"]
+        } else {
+            padded
+        };
+        return page == &group["spec_page_size_bytes"]
+            && [
+                "mamba_cache_mode",
+                "num_speculative_blocks",
+                "num_prefill_checkpoint_blocks",
+                "prefill_checkpoint_alignment",
+                "shapes",
+                "dtypes",
+            ]
+            .iter()
+            .all(|&k| raw.get(k).is_some_and(|v| Some(v) == state.get(k)));
+    }
+    // Only SlidingWindowSpec and its MLA subclass define extra_retained_tokens.
+    let window = matches!(
+        group["spec_type"].as_str(),
+        Some(
+            "vllm.v1.kv_cache_interface.SlidingWindowSpec"
+                | "vllm.v1.kv_cache_interface.SlidingWindowMLASpec"
+        )
+    );
+    ["dtype", "sliding_window", "attention_chunk_size"]
+        .iter()
+        .all(|&k| raw[k] == group[k])
+        && (!(window || raw.get("extra_retained_tokens").is_some())
+            || raw["extra_retained_tokens"].is_u64()
+                && raw["extra_retained_tokens"] == group["extra_retained_tokens"])
+}
+
+fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(), AicError> {
     let cache = &record["cache"];
     let raw = &record["raw_cache_config"];
     pool_field("num_blocks", &[cache, raw])?;
+    if stock
+        && (!raw["num_blocks"].is_u64()
+            || raw["num_blocks"] != cache["num_blocks"]
+            || raw.get("groups").is_none())
+    {
+        return Err(capacity_conflict());
+    }
+    // cache_groups in the archived GPU and two released helpers reads block and page directly
+    // from the spec that _raw_cache observes. A custom helper may normalize a different spec.
+    let stock_specs = stock
+        && matches!(
+            record["instrumentation_binding"]["imports"]["fpm_memory_observer"]["sha256"].as_str(),
+            Some(
+                "91c0fcc7aa1a9682e4efc6593d999a3006f547a88d7c0c155f64f3f6c893dfac"
+                    | "1f7acf72410b8b95a2f590f398c43f05458b1e602ed8dd127b4c0882e75bdb88"
+                    | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
+            )
+        );
     if let Some(saved) = raw.get("groups") {
         let saved = saved
             .as_array()
             .filter(|rows| rows.len() == groups.len())
             .ok_or_else(capacity_conflict)?;
         for (original, group) in saved.iter().zip(groups) {
+            if stock
+                && (original["layer_names"].as_array().is_none_or(|names| {
+                    names.is_empty() || names.iter().any(|n| n.as_str().is_none_or(str::is_empty))
+                }) || original["spec_type"].as_str().is_none_or(str::is_empty))
+                || stock_specs
+                    && (super::positive(&original["block_size"]).is_none()
+                        || super::positive(&original["page_size_bytes"]).is_none()
+                        || !stock_group_spec_matches(original, group))
+            {
+                return Err(capacity_conflict());
+            }
             // The audited recorder binds one GPU pool of transferable, non-draft, default-role groups.
             if [
                 ("host_resident", false),
@@ -934,22 +1046,14 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
             }
         }
     }
-    // The stock worker inherits its lifecycle hook, which calls the audited observer.
-    // A custom worker may stage or import that observer without using it to write the plan.
-    let binding = &record["instrumentation_binding"];
-    let complete_plan = record["runtime"]["version"] == "0.33.0"
-        && binding["status"] == "verified"
-        && binding["classes"]["worker_class"] == "instrumentation.vllm_033.ObservedWorker"
-        && HYBRID_RAW_WRITER_IMPORTS
-            .iter()
-            .all(|&(module, sha)| binding["imports"][module]["sha256"] == sha)
-        && matches!(
-            binding["imports"]["instrumentation.observer"]["sha256"].as_str(),
-            Some(
-                "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839"
-                    | "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116"
-            )
-        );
+    Ok(())
+}
+
+fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> {
+    let cache = &record["cache"];
+    let raw = &record["raw_cache_config"];
+    let complete_plan = stock_raw_writer(record);
+    check_raw_groups(record, groups, complete_plan)?;
     if complete_plan && raw.get("tensor_allocations").is_none() {
         return Err(capacity_conflict());
     }
@@ -1082,8 +1186,15 @@ pub(super) fn has_measured_worker_pool(record: &Value) -> bool {
 pub(super) fn check_measured_workers<'a>(
     records: impl Iterator<Item = &'a Value>,
 ) -> Result<(), AicError> {
-    for record in records.filter(|r| has_measured_worker_pool(r)) {
-        check_indexed_worker(record)?;
+    for record in records {
+        if has_measured_worker_pool(record) {
+            check_indexed_worker(record)?;
+        } else if stock_raw_writer(record) {
+            let groups = record["cache"]["groups"]
+                .as_array()
+                .ok_or_else(capacity_conflict)?;
+            check_raw_groups(record, groups, true)?;
+        }
     }
     Ok(())
 }
@@ -1180,7 +1291,12 @@ fn rank_limits(entry: &Value, mut page: Option<u64>) -> Result<(Option<u64>, boo
                 );
             }
             Some("scheduler") => {
-                pool_field("num_blocks", &[cache, &record["raw_cache_config"]])?;
+                if stock_raw_writer(record) {
+                    let groups = cache["groups"].as_array().ok_or_else(capacity_conflict)?;
+                    check_raw_groups(record, groups, true)?;
+                } else {
+                    pool_field("num_blocks", &[cache, &record["raw_cache_config"]])?;
+                }
                 schedulers.insert(pool(record), cache);
             }
             _ => {}

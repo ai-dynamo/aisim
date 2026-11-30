@@ -6700,22 +6700,32 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
                 _merge_resources([cell], {}, source_references=True)
 
 
-@pytest.mark.parametrize("observer", ["archived", "packaged"])
-def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
-    from aisim import _runtime
-
+def _stock_probe_record(observer, kind):
     fixture = FIXTURES / "glm53flash_vllm_0330_probe"
-    worker = json.loads(next(fixture.rglob("runtime-observation-worker-dp0-tp0-pp0.json")).read_text())
+    record = json.loads(next(fixture.rglob(f"runtime-observation-{kind}-dp0*.json")).read_text())
     root = (
         next(fixture.rglob("instrumentation/manifest.json")).parent
         if observer == "archived"
         else Path(runtime_observations.__file__).parent / "runtime"
     )
-    binding = worker["instrumentation_binding"]
-    for module in ("instrumentation.vllm_033", "instrumentation.hooks", "instrumentation.observer"):
+    binding = record["instrumentation_binding"]
+    for module in (
+        "instrumentation.vllm_033",
+        "instrumentation.hooks",
+        "instrumentation.observer",
+        "fpm_memory_observer",
+    ):
         relative = module.replace(".", "/") + ".py"
         digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
         binding["files"][relative] = binding["imports"][module]["sha256"] = digest
+    return record
+
+
+@pytest.mark.parametrize("observer", ["archived", "packaged"])
+def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
+    from aisim import _runtime
+
+    worker = _stock_probe_record(observer, "worker")
     runtime_observations._validate_raw_cache(worker)
     assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
     for field in ("offset", "tensor_allocations"):
@@ -6726,6 +6736,80 @@ def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
             runtime_observations._validate_raw_cache(changed)
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _runtime.nixl_worker_observations(json.dumps([changed]))
+
+
+@pytest.mark.parametrize("observer", ["archived", "packaged"])
+@pytest.mark.parametrize("kind", ["worker", "scheduler"])
+def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observer, kind):
+    from aisim import _runtime
+
+    record = _stock_probe_record(observer, kind)
+    raw = record["raw_cache_config"]
+    _runtime.nixl_worker_observations(json.dumps([record]))
+    edits = [
+        lambda r: r.pop("num_blocks"),
+        lambda r: r.update(num_blocks=True),
+        lambda r: r.pop("groups"),
+        lambda r: r["groups"].pop(),
+        lambda r: r.update(groups=[42, *r["groups"][1:]]),
+        lambda r: r["groups"][0].update(layer_names=None),
+    ]
+    for field in ("layer_names", "spec_type", "block_size", "page_size_bytes"):
+        edits.append(lambda r, k=field: r["groups"][0].pop(k))
+        edits.append(lambda r, k=field: r["groups"][0].update({k: "wrong"}))
+    if kind == "scheduler":
+        # The scheduler's first group is a concrete MambaSpec. The worker records the UniformType wrapper.
+        assert raw["groups"][0]["spec_type"] == _MAMBA
+        edits.extend(
+            [
+                lambda r: r["groups"][0].pop("prefill_checkpoint_alignment"),
+                lambda r: r["groups"][0].update(num_prefill_checkpoint_blocks=0),
+                lambda r: r["groups"][4].update(cache_role="SPARSE"),
+                lambda r: r["groups"][5].update(dtype="torch.float16"),
+            ]
+        )
+    else:
+        assert raw["groups"][0].keys() == {"layer_names", "spec_type", "block_size", "page_size_bytes"}
+    for edit in edits:
+        record["raw_cache_config"] = copy.deepcopy(raw)
+        edit(record["raw_cache_config"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.nixl_worker_observations(json.dumps([record]))
+
+
+@pytest.mark.parametrize("kind", ["worker", "scheduler"])
+def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, kind):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+    def edit(record):
+        if record["kind"] != kind:
+            return
+        raw = record["raw_cache_config"]
+        if kind == "worker":
+            del raw["groups"]
+        else:
+            raw["groups"][0]["num_prefill_checkpoint_blocks"] = 0
+
+    _mutate(path, edit, configuration=label, derive=False)
+    with pytest.raises(ValueError, match=_RAW):
+        _import(campaign)
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("prefill", (saved, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([resources], {}, source_references=True)
 
 
 @pytest.mark.parametrize(
