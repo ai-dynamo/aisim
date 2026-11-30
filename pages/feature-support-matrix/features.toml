@@ -274,8 +274,8 @@ note = "Sequential lane recycling only (no random or shuffle); AIPerf --cache-bu
 name = "G2 host offload"
 doc = "replay/engine/kv-cache.md#agentic-g2"
 # crates/core/src/python.rs agentic host-offload checks cover vLLM host_offload; SGLang hicache has no agentic check.
-cells = ["limited", "limited:HiCache unqualified", "not_supported"]
-note = "vLLM: static workers of any count and attention DP, local or shared pool; canonical MTP (local pool on an aggregated worker), MTP on a hybrid G2, or no speculation; no G3. SGLang HiCache is accepted on aggregated workers under its G2 local limits but is not qualified for AgentX."
+cells = ["limited", "limited:HiCache", "not_supported"]
+note = "vLLM: static workers of any count and attention DP, local or shared pool; canonical MTP (local pool on an aggregated worker), MTP on a hybrid G2, or no speculation; no G3. SGLang HiCache on aggregated workers, under its G2 local limits."
 
 [[sections.rows]]
 name = "G3 offload, KVCR"

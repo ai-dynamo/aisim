@@ -717,3 +717,54 @@ def test_agentic_canonical_mtp_executes_on_static_local_g2_fleets(replicas, atte
     assert report["completed_requests"] == 4
     assert report["total_output_tokens"] == 24
     assert report["agentic_qualification"] == "functional_only"
+
+
+def test_weka_sglang_hicache_restores_a_parent_evicted_by_its_subagent(tmp_path) -> None:
+    def request(t, first):
+        return {
+            "t": t,
+            "type": "s",
+            "model": "synthetic-model",
+            "in": 64,
+            "out": 1,
+            "hash_ids": list(range(first, first + 16)),
+            "api_time": 0.002,
+        }
+
+    subagent = {
+        "t": 1.0,
+        "type": "subagent",
+        "agent_id": "pressure",
+        "subagent_type": "Explore",
+        "duration_ms": 2,
+        "status": "completed",
+        "models": ["synthetic-model"],
+        "requests": [request(1.0, 101)],
+    }
+    play = {
+        "id": "hicache-parent-resume",
+        "models": ["synthetic-model"],
+        "block_size": 4,
+        "hash_id_scope": "local",
+        "requests": [request(0.0, 1), subagent, request(2.0, 1)],
+    }
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(json.dumps(play) + "\n")
+    config = _config("agentx-g2-local.yaml")
+    config["traffic"]["source"]["paths"] = [str(trace)]
+    config["engine"]["backend"] = "sglang"
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["scheduler"]["max_batched_tokens"] = 256
+    cache = worker["kv_cache"]
+    # 24 blocks hold one 16-block prompt, so the subagent evicts the parent's tail.
+    cache["capacity"] = {"type": "fixed", "blocks": 24}
+    del cache["host_offload"]
+    hbm = _run(copy.deepcopy(config))
+    cache["hicache"] = {"num_host_blocks": 128}
+    hicache = _run(config)
+    restored = _restored(hicache)
+    # The host returns every block but the last, which prefill always recomputes.
+    assert restored["first_admission_host_reused_input_tokens"] == 60
+    assert restored["reused_input_tokens"] > _restored(hbm)["reused_input_tokens"] > 0
+    assert hicache["completed_requests"] == hbm["completed_requests"] == 3
+    assert hicache["agentic_qualification"] == "functional_only"
