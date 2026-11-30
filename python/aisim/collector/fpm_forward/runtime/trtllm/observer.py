@@ -25,6 +25,12 @@ CONTAINER_SHA256 = re.compile(r"[0-9a-f]{64}")
 # publishes without it.
 PEER_WAIT_S = 30.0
 PEER_POLL_S = 0.05
+# Both ranks meet at the anchor and closing completions so that rank 0 reads
+# NVML only after both ranks complete the boundary iteration, and rank 1 does
+# not schedule its next step before the read returns. A missing peer is a
+# named reason after this bound, never a hang.
+BOUNDARY_WAIT_S = 5.0
+BOUNDARY_POLL_S = 0.0001
 SCHEDULED_KEYS = (
     "num_prefill_requests",
     "sum_prefill_tokens",
@@ -229,6 +235,7 @@ class Observer:
         self.reading = self.finish_reading = None
         self.reader = None
         self.reason = None
+        self.closing = None
         self.finished = False
         self.published = False
 
@@ -295,21 +302,66 @@ class Observer:
         if self.anchor is None:
             self.anchor = step
             if self.rank == 0:
-                self.reading = self.read_energy()
+                self.reading = self.boundary_read(iteration)
                 if self.reason:
                     # An energy failure ends the window; the peer follows on rank-0.json.
                     self.finish(self.reason)
+            elif not self.boundary_wait(iteration, stamp):
+                self.finish("rank_boundary_timeout")
             return
         self.steps.append(step)
         if self.rank == 0:
-            start = self.reading["after_s"] if self.reading else self.anchor.completed_s
-            if stamp - start >= self.window_s:
-                self.finish_reading = self.read_energy()
+            if iteration == self.closing:
+                self.finish_reading = self.boundary_read(iteration)
                 self.finish(self.reason)
+                return
+            start = self.reading["after_s"] if self.reading else self.anchor.completed_s
+            if self.closing is None and stamp - start >= self.window_s:
+                # Close at the next completion. The peer learns the closing
+                # iteration before it can complete that iteration, because
+                # rank 0 announces it before the next pass's TP collectives.
+                self.closing = iteration + 1
+                write_json(self.scope / "closing.json", {"iteration": self.closing})
+            return
+        if self.closing is None and (self.scope / "closing.json").exists():
+            self.closing = json.loads((self.scope / "closing.json").read_text())["iteration"]
+        if iteration == self.closing:
+            self.finish(None if self.boundary_wait(iteration, stamp) else "rank_boundary_timeout")
         elif (self.scope / "rank-0.json").exists():
             self.finish(None)
         elif len(self.steps) >= 4096:
             self.finish("window_below_minimum")
+
+    def boundary_files(self, iteration):
+        return self.scope / f"boundary-{iteration}-rank1.json", self.scope / f"boundary-{iteration}-read.json"
+
+    def wait_for(self, path, peer_record):
+        """Poll until ``path`` exists (True), the peer finished (None), or the bound expires (False)."""
+        deadline = self.clock() + BOUNDARY_WAIT_S
+        while not path.exists():
+            if peer_record.exists():
+                return None
+            if self.clock() >= deadline:
+                return False
+            self.sleep(BOUNDARY_POLL_S)
+        return True
+
+    def boundary_wait(self, iteration, stamp):
+        """Rank 1: publish this completion, then hold until rank 0 has read the counters."""
+        completed, read = self.boundary_files(iteration)
+        write_json(completed, {"completed_s": stamp})
+        return self.wait_for(read, self.scope / "rank-0.json") is not False
+
+    def boundary_read(self, iteration):
+        """Rank 0: read the counters once rank 1 has completed this iteration, then release it."""
+        completed, read = self.boundary_files(iteration)
+        arrived = self.wait_for(completed, self.scope / "rank-1.json")
+        if arrived is False and not self.reason:
+            self.reason = "rank_boundary_timeout"
+        # A finished peer leaves the rank records to show the mismatch.
+        reading = self.read_energy()
+        write_json(read, {"status": "read" if reading else "abandoned"})
+        return reading
 
     def prepare_energy(self):
         if self.reader is not None or self.reason:
@@ -450,7 +502,7 @@ class Observer:
 def qualify(phase, leader, peer):
     if leader["reason"]:
         return unavailable(leader["reason"])
-    if peer and peer["reason"] == "latency_evidence_invalid":
+    if peer and peer["reason"] in ("latency_evidence_invalid", "rank_boundary_timeout"):
         return unavailable(peer["reason"])
     steps = leader["steps"]
     anchor = leader["anchor"]

@@ -66,6 +66,22 @@ vLLM runtime observation importer rejects it. Inspect the rank
 records to confirm contiguous iteration IDs, per-rank timings, shape, counter
 bounds and the out-of-span diagnostic.
 
+Rank 0 reads the NVML counters of both GPUs at two boundaries: the anchor
+completion and the closing completion. Both ranks meet at each boundary
+through small files in the session directory. Rank 1 writes
+`boundary-<iteration>-rank1.json` with its completion stamp and holds in its
+completion hook until rank 0 writes `boundary-<iteration>-read.json`. Rank 0
+waits for the rank 1 stamp, reads the counters, then writes the release.
+Both waits happen after `_handle_responses` returns and before the next pass's
+TP collectives, so neither rank can hold up the other inside a collective. The
+read bracket (`before_s`, `after_s`) times only the counter reads. The closing
+boundary is the completion after the one at which the window first reaches
+`power_window_s`. Rank 0 announces it in `closing.json`, which rank 1 sees
+before it can complete that iteration, so the window holds one more repeat
+than the minimum. A rank that waits longer than 5 seconds records
+`rank_boundary_timeout`, and the cell keeps its latency. The waits add time to
+the first repeat after the anchor on both ranks.
+
 The rank that writes its record second publishes the native rank artifact once
 both rank records exist. An exclusive `publish.lock` in the session directory
 lets only one rank publish. The leader publishes alone when its own record

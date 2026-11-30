@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
+import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -22,6 +25,10 @@ from collector.fpm_forward.runtime_observations import _validate_import_binding
 from .test_fpm_power import _trtllm_fixture
 
 pytestmark = pytest.mark.unit
+
+# The anchor completes at 1.44 and the closing read follows the completion at
+# 3.75: 11 repeats over 2.31 s for 620 J per GPU from the fake counters.
+POWER_W = 620 / 2.31
 
 
 def context(phase="decode"):
@@ -95,16 +102,31 @@ def run(
     stamps=None,
     order="leader_first",
     executors=None,
+    lag_s=0.0,
+    advance=False,
 ):
-    # stamps maps (rank, iteration, hook) to an absolute clock value for that hook.
+    """Drive both ranks in their own threads, as the two TP processes run.
+
+    A barrier before each pass stands in for the TP collectives that keep the
+    ranks in lockstep. Each thread keeps its own copy of the shared monotonic
+    clock, set from the iteration's nominal stamps. ``order`` names the rank
+    that reaches each completion first; the other one lags in real time and,
+    by ``lag_s``, on the clock. ``stamps`` maps (rank, iteration, hook) to an
+    absolute clock value.
+    """
     stamps = stamps or {}
-    current = [0.0]
+    local = threading.local()
+    latest, lock = [0.0], threading.Lock()
+
+    def now():
+        return getattr(local, "now", 0.0)
+
     readings = iter((1000, 621_000))
     settings = {**observer.SETTINGS, "max_batch_size": 4}
 
     def energy(uuids):
         # Model NVML init and handle lookup as wall time on the observer's clock.
-        current[0] += setup_cost
+        local.now = now() + setup_cost
         if setups is not None:
             setups.append(("setup", observer_steps()))
         if setup_failure:
@@ -130,32 +152,55 @@ def run(
     pending = []
 
     def sleep(seconds):
-        current[0] += seconds
-        while pending:
-            assert pending.pop(0).shutdown() == "shutdown complete"
+        if threading.current_thread() is threading.main_thread():
+            # Shutdown waits: a rank still pending runs its shutdown meanwhile.
+            local.now = now() + seconds
+            while pending:
+                assert pending.pop(0).shutdown() == "shutdown complete"
+            return
+        # A boundary wait yields to the peer thread. Time on the shared clock
+        # passes at least to the latest stamp either rank has taken, so the
+        # window stays deterministic; ``advance`` also lets a deadline expire.
+        local.spins = getattr(local, "spins", 0) + 1
+        assert local.spins < 100_000, "boundary wait did not end"
+        local.slept = True
+        local.now = now() + (seconds if advance else 0.0)
+        time.sleep(0.0001)
+
+    def clock():
+        # After a wait, this rank's next reading is no earlier than the stamps
+        # it waited for.
+        if getattr(local, "slept", False):
+            with lock:
+                local.now = max(now(), latest[0])
+        return now()
 
     real_observer = observer.Observer
     monkeypatch.setattr(
         observer,
         "Observer",
-        lambda *args: real_observer(*args, clock=lambda: current[0], energy=energy, sleep=sleep),
+        lambda *args: real_observer(*args, clock=clock, energy=energy, sleep=sleep),
     )
-    monkeypatch.setattr(observer, "time", SimpleNamespace(monotonic=lambda: current[0]))
+    monkeypatch.setattr(observer, "time", SimpleNamespace(monotonic=now))
     monkeypatch.setattr(observer, "device_uuid", lambda executor: f"GPU-{executor.global_rank}")
     monkeypatch.setattr(observer, "effective_settings", lambda _: settings)
     observer.install_hooks(Executor, {**context(phase), **(extra or {})}, tmp_path)
     ranks = [Executor(rank) for rank in range(2)]
+    barrier = threading.Barrier(2, timeout=30)
+    lagging = {"leader_first": 1, "peer_first": 0}[order]
 
     def observer_steps():
         leader = ranks[0]._aisim_trtllm_observer
         return ("anchor" if leader.anchor else "sample" if leader.sample else "none", len(leader.steps))
 
-    for i in range(count):
-        for executor in ranks if order == "leader_first" else ranks[::-1]:
+    def drive(executor):
+        for i in range(count):
+            barrier.wait()
             executor.iter_counter = i
             # Rank-local jitter leaves ordering and shape intact while failing the 10% gate.
             jitter = max(0, i - 8) * 0.025 if executor.global_rank == bad_rank else 0.0
-            current[0] = stamps.get((executor.global_rank, i, "schedule"), 1 + i * 0.21 + jitter)
+            local.now = stamps.get((executor.global_rank, i, "schedule"), 1 + i * 0.21 + jitter)
+            local.slept = False
             assert executor._prepare_and_schedule_batch() == ("batch", None)
             if omit_peer and i == 5 and executor.global_rank == 1:
                 continue
@@ -167,8 +212,32 @@ def run(
                 num_gen_kv_tokens=0 if phase == "prefill" else 32764 + 4 * i,
             )
             assert executor._collect_scheduled_batch_stats(stats) is stats
-            current[0] = stamps.get((executor.global_rank, i, "complete"), current[0] + 0.02)
+            lag = executor.global_rank == lagging
+            if lag:
+                time.sleep(0.002)
+            local.now = stamps.get((executor.global_rank, i, "complete"), now() + 0.02 + lag * lag_s)
+            with lock:
+                if math.isfinite(now()):
+                    latest[0] = max(latest[0], now())
             assert executor._handle_responses() == ["response"]
+
+    errors = []
+
+    def guarded(executor):
+        try:
+            drive(executor)
+        except BaseException as error:  # re-raised in the test thread
+            errors.append(error)
+            barrier.abort()
+
+    threads = [threading.Thread(target=guarded, args=(executor,)) for executor in ranks]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+        assert not thread.is_alive(), "rank thread hung"
+    if errors:
+        raise errors[0]
     if shutdown:
         # Ranks shut down concurrently: a rank still pending runs its shutdown
         # while an earlier one sleeps waiting for it.
@@ -219,8 +288,8 @@ def test_rank_gate_and_collector_contract(tmp_path, monkeypatch, bad_rank):
     }
     assert (json.loads(benchmark)["run_id"], json.loads(benchmark)["grid_digest"]) == ("run", "grid")
     if bad_rank is None:
-        assert result["power"]["window_iterations"] == 10
-        assert point.power_w == pytest.approx(620 / 2.1)
+        assert result["power"]["window_iterations"] == 11
+        assert point.power_w == pytest.approx(POWER_W)
     else:
         assert result["power"] == observer.unavailable("latency_drift")
         assert point.power_w is None
@@ -233,7 +302,7 @@ def test_observer_artifact_aggregates_under_the_plan_pins(tmp_path, monkeypatch)
     extra = {"bundle_sha256": plan.runtime_instrumentation.sha256, "plan_sha256": plan.sha256}
     run(cell_dir / "raw" / "pod-0", monkeypatch, extra=extra)
     (row,) = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
-    assert row["power_w"] == pytest.approx(620 / 2.1)
+    assert row["power_w"] == pytest.approx(POWER_W)
 
 
 @pytest.mark.parametrize(
@@ -286,11 +355,11 @@ def test_nvml_setup_stays_outside_the_energy_window(tmp_path, monkeypatch):
     result = run(tmp_path, monkeypatch, setup_cost=0.5, setups=setups)
     (leader,) = (json.loads(path.read_text()) for path in tmp_path.glob("trtllm-*/rank-0.json"))
     # NVML opens once, in the sample pass; the anchor and closing passes only read counters.
-    assert setups == [("setup", ("sample", 0)), ("read", ("anchor", 0)), ("read", ("anchor", 10))]
+    assert setups == [("setup", ("sample", 0)), ("read", ("anchor", 0)), ("read", ("anchor", 11))]
     for reading in (leader["energy_start"], leader["energy_end"]):
         assert reading["after_s"] == reading["before_s"]
     assert result["power"]["status"] == "measured"
-    assert result["power"]["window_iterations"] == 10
+    assert result["power"]["window_iterations"] == 11
 
 
 def test_nvml_reader_initializes_once(monkeypatch):
@@ -395,39 +464,90 @@ def test_incomplete_window_keeps_latency(tmp_path, monkeypatch, options, reason)
     assert result["power"] == observer.unavailable(reason)
 
 
-@pytest.mark.parametrize("count", [13, 16])
+@pytest.mark.parametrize("count", [14, 16])
 def test_valid_window_publishes_power_without_shutdown(tmp_path, monkeypatch, count):
-    # The window closes on iteration 12. With 13 passes that is the last one, so
-    # the peer, finishing second, publishes with no shutdown callback.
+    # The window crosses two seconds on iteration 12 and closes at the next
+    # completion. With 14 passes that is the last one; the rank finishing
+    # second publishes with no shutdown callback.
     result = run(tmp_path, monkeypatch, count=count, shutdown=False)
     assert result["wall_time"] == pytest.approx(0.21)
     assert result["power"]["status"] == "measured"
-    assert result["power"]["window_iterations"] == 10
+    assert result["power"]["window_iterations"] == 11
 
 
-@pytest.mark.parametrize("shutdown", [True, "reversed"])
+@pytest.mark.parametrize("shutdown", [True, "reversed", False])
 @pytest.mark.parametrize("order", ["leader_first", "peer_first"])
-def test_shutdown_in_either_rank_order_publishes_power(tmp_path, monkeypatch, shutdown, order):
-    # Peer first, the peer misses rank-0.json on the closing pass and writes its
-    # record only in its own shutdown, possibly after the leader's has started.
-    result = run(tmp_path, monkeypatch, count=13, order=order, shutdown=shutdown)
+def test_either_rank_order_publishes_power(tmp_path, monkeypatch, shutdown, order):
+    result = run(tmp_path, monkeypatch, count=14, order=order, shutdown=shutdown)
     assert result["power"]["status"] == "measured"
-    assert result["power"]["window_iterations"] == 10
+    assert result["power"]["window_iterations"] == 11
     (published,) = tmp_path.glob("trtllm-*/published.json")
     assert json.loads(published.read_text())["power"] == result["power"]
 
 
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_reads_follow_both_ranks_boundary_completions(tmp_path, monkeypatch, order):
+    """The rank arriving second completes 1 ms later; each read still follows both ranks."""
+    result = run(tmp_path, monkeypatch, count=14, order=order, lag_s=0.001)
+    assert result["power"]["status"] == "measured"
+    leader, peer = (json.loads(next(tmp_path.glob(f"trtllm-*/rank-{rank}.json")).read_text()) for rank in (0, 1))
+    start, end = leader["energy_start"], leader["energy_end"]
+    repeats = len(leader["steps"])
+    assert repeats == len(peer["steps"]) == 11
+    opening = (leader["anchor"]["completed_s"], peer["anchor"]["completed_s"])
+    closing = (leader["steps"][-1]["completed_s"], peer["steps"][-1]["completed_s"])
+    first_schedule = min(opening[0] + leader["steps"][0]["outside_s"], opening[1] + peer["steps"][0]["outside_s"])
+    # The same ordering that the campaign's clock validation requires.
+    assert max(opening) <= start["before_s"] <= start["after_s"] <= first_schedule
+    assert max(closing) <= end["before_s"] <= end["after_s"]
+    assert max(opening) - min(opening) == pytest.approx(0.001)
+    # The bracket holds only the counter reads, never the wait for the peer.
+    assert start["after_s"] == start["before_s"] and end["after_s"] == end["before_s"]
+    for iteration in (leader["anchor"]["iteration"], leader["steps"][-1]["iteration"]):
+        read = next(tmp_path.glob(f"trtllm-*/boundary-{iteration}-read.json"))
+        assert json.loads(read.read_text()) == {"status": "read"}
+
+
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+@pytest.mark.parametrize("dropped", ["rank1", "read"])
+def test_missing_boundary_peer_times_out_and_keeps_latency(tmp_path, monkeypatch, order, dropped):
+    # A rank whose handshake file never appears: the waiting rank gives up at
+    # the bound instead of hanging, and the window reports the timeout.
+    write_json = observer.write_json
+
+    def drop(path, value):
+        if path.name.startswith("boundary-") and path.name.endswith(f"-{dropped}.json"):
+            return None
+        return write_json(path, value)
+
+    monkeypatch.setattr(observer, "write_json", drop)
+    monkeypatch.setattr(observer, "BOUNDARY_WAIT_S", 0.05)
+    result = run(tmp_path, monkeypatch, order=order, advance=True)
+    assert result["wall_time"] == pytest.approx(0.21)
+    assert result["power"] == observer.unavailable("rank_boundary_timeout")
+
+
+def test_pending_close_at_shutdown_keeps_latency(tmp_path, monkeypatch):
+    # The leader announced the close but the drive ended first: no closing read.
+    result = run(tmp_path, monkeypatch, count=13)
+    assert result["wall_time"] == pytest.approx(0.21)
+    assert result["power"] == observer.unavailable("window_below_minimum")
+
+
 def test_leader_publishes_without_a_peer_after_the_deadline(tmp_path, monkeypatch):
-    result = run(tmp_path, monkeypatch, count=13, order="peer_first", shutdown="leader_only")
+    # The peer process dies before writing its record.
+    finish = observer.Observer.finish
+    monkeypatch.setattr(observer.Observer, "finish", lambda self, reason: None if self.rank else finish(self, reason))
+    result = run(tmp_path, monkeypatch, count=14, shutdown="leader_only")
     assert result["wall_time"] == pytest.approx(0.21)
     assert result["power"] == observer.unavailable("rank_boundary_mismatch")
 
 
 def test_publication_happens_once(tmp_path, monkeypatch):
     executors = []
-    assert run(tmp_path, monkeypatch, count=13, shutdown=False, executors=executors)["power"]["status"] == "measured"
+    assert run(tmp_path, monkeypatch, count=14, shutdown=False, executors=executors)["power"]["status"] == "measured"
     (published,) = tmp_path.glob("trtllm-*/published.json")
-    assert json.loads(published.read_text())["publisher_rank"] == 1
+    assert json.loads(published.read_text())["publisher_rank"] in (0, 1)
     (tmp_path / "benchmark.json").unlink()
     for executor in executors:
         executor._aisim_trtllm_observer.published = False
@@ -485,7 +605,7 @@ def test_interrupted_publication_keeps_a_valid_pair(tmp_path, monkeypatch, fault
         assert [name for name, _ in steps] == ["replace", "replace", "symlink", "replace", "rmtree"]
 
 
-@pytest.mark.parametrize(("window", "iterations"), [(None, 10), (2.5, 12)])
+@pytest.mark.parametrize(("window", "iterations"), [(None, 11), (2.5, 13)])
 def test_power_window_sets_and_records_the_window(tmp_path, monkeypatch, window, iterations):
     extra = {} if window is None else {"power_window_s": window}
     result = run(tmp_path, monkeypatch, extra=extra)
@@ -551,7 +671,7 @@ def test_off_target_decode_coordinate_is_recorded(tmp_path, monkeypatch):
     run(cell_dir / "raw" / "pod-0", monkeypatch, extra=extra)
     (point,) = collect(plan, cell, cell_dir).points
     assert point.point["total_kv_read_tokens"] == 32768
-    assert point.power_w == pytest.approx(620 / 2.1)
+    assert point.power_w == pytest.approx(POWER_W)
 
 
 @pytest.mark.parametrize(
