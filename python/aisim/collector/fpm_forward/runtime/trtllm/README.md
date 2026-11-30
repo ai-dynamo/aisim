@@ -170,9 +170,10 @@ end before `drive_finished_s`, because neither rank records a later step. Rank
 checks cannot detect an NVML stall on rank 0. Rank 0 also waits for rank 1's
 closing completion before the closing read, and that wait is idle time inside
 the window. The two read brackets plus that closing wait must therefore cover
-at most 1% of the energy window. The opening wait ends before the window
-starts and is not counted. `acceptance.json` records `nvml_read_s`,
-`closing_wait_s` and `idle_budget_used`, the fraction of that 1% used. A
+at most 2% of the energy window. This is the pilot's accepted measurement-overhead
+tolerance, not a bound on total power-measurement error. The opening wait ends
+before the window starts and is not counted. `acceptance.json` records `nvml_read_s`,
+`closing_wait_s` and `idle_budget_used`, the fraction of that 2% used. A
 failed check reports `ambiguous_energy_boundaries`.
 
 The observer publishes `benchmark.json` and `collector-provenance.json` in the
