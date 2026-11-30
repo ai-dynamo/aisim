@@ -690,6 +690,10 @@ def _glm_attempt_specs(
     salts = stage.get("salts")
     if not isinstance(salts, list) or len(salts) != len(expected) or not all(isinstance(salt, str) for salt in salts):
         raise ValueError(f"GLM cache salts do not match the recorded request slots: {path}")
+    if point["point_type"] == "decode" and any(
+        segments[0][0] != 131 * slot + 17 * point["benchmark_id"] for slot, segments in enumerate(parts)
+    ):
+        raise ValueError(f"GLM decode prompt rotation disagrees with its recorded slot: {path}")
     if point["point_type"] == "prefill" and type(stage.get("attempt")) is int:
         attempt = stage["attempt"]
         for slot, segments in enumerate(parts):
@@ -1037,6 +1041,19 @@ def _glm_variance_possible(
         groups = ((low,) * (count - n) + (high,) * n for n in range(least, most + 1))
     else:
         # The archive omits request IDs for chunks. Avoid enumerating large anonymous subsets.
+        if not advance:
+            # A minimum-variance subset is consecutive in sorted prompt order. Scan its windows in linear time;
+            # integer sums keep the bound exact even when the prompts share a large cached prefix.
+            window_sum = sum(prompts[:count])
+            window_squares = sum(p * p for p in prompts[:count])
+            minimum = count * window_squares - window_sum**2
+            for previous, following in zip(prompts, prompts[count:], strict=False):
+                window_sum += following - previous
+                window_squares += following**2 - previous**2
+                minimum = min(minimum, count * window_squares - window_sum**2)
+            lower_bound = minimum / count**2
+            if variance < lower_bound and not math.isclose(variance, lower_bound, rel_tol=1e-9):
+                return False
         return True
     for group in groups:
         original = sum(group)

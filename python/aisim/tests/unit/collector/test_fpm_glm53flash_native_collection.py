@@ -1213,6 +1213,70 @@ def test_glm_seed_matches_the_injected_requests_of_its_slots(tmp_path, phase, fa
     _check_altered_repetition(tmp_path, cell, payload, artifact, alter, "seed" if fault else None)
 
 
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("changed_slot", [None, 0, -1])
+@pytest.mark.parametrize("discarded", [False, True])
+def test_glm_unseeded_decode_checks_every_prompt_rotation(tmp_path, batch, changed_slot, discarded):
+    cell = glm_cell("decode")
+    point = {**DECODE_POINTS[0], "batch_size": batch, "total_kv_read_tokens": 5 * batch}
+    payload = glm_native_payload("decode", points=[point])
+    payload["serving_config"].update(hash_block_size=4, block_size=4)
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def rotate(record):
+        assert record["seed"]["request_ids"] == []
+        stage = _insert_discarded_decode(record) if discarded else record["repetitions"][0]
+        if changed_slot is not None:
+            stage["prompt_specs"][changed_slot][0][0] += 1
+
+    _check_altered_repetition(
+        tmp_path, cell, payload, artifact, rotate, "rotation" if changed_slot is not None else None
+    )
+
+
+@pytest.mark.parametrize("variance", [32 / 3, (32 / 3) * (1 - 1e-10), 1])
+def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_path, variance):
+    cell = glm_cell("prefill")
+    prompts = [4, 8, 12, 16, 20, 24]
+    point = {**PREFILL_COLD, "batch_size": 6, "total_prefill_tokens": sum(prompts), "rows": [[n, 0] for n in prompts]}
+    payload = glm_native_payload("prefill", points=[point])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def insert_discard(record):
+        dropped = copy.deepcopy(record["repetitions"][0])
+        dropped.pop("role")
+        dropped.pop("repetition")
+        for accepted in record["repetitions"]:
+            accepted["attempt"] += 1
+            for slot, segments in enumerate(accepted["prompt_specs"]):
+                segments[0][0] += 53
+                accepted["salts"][slot] = f"run-p{record['benchmark_id']}-s{slot}-r{accepted['attempt']}"
+        dropped["prefill_chunks"] = [[[0, n] for n in group] for group in (prompts[:3], prompts[3:])]
+        dropped["rejection_reason"] = "recorded 2 native FPMs, expected 1"
+        (template,) = dropped["fpms"]
+        dropped.update(fpms=[], dispatches=[], scheduled_token_counts=[])
+        for index, chunks in enumerate(dropped["prefill_chunks"]):
+            fpm = copy.deepcopy(template)
+            count = sum(n for _, n in chunks)
+            fpm["scheduled_requests"].update(
+                num_prefill_requests=3,
+                sum_prefill_tokens=count,
+                var_prefill_length=variance if index == 0 else statistics.pvariance(prompts[3:]),
+            )
+            sample = fpm["benchmark_sample"]
+            sample.update(sample_index=index, forward_index=index)
+            sample["timing"].update(start_monotonic=float(index), end_monotonic=index + fpm["wall_time"])
+            sample["cudagraph"].update(num_padded_tokens=count, num_unpadded_tokens=count)
+            dropped["fpms"].append(fpm)
+            dropped["dispatches"].append({k: v for k, v in sample["cudagraph"].items() if k != "status"})
+            dropped["scheduled_token_counts"].append(count)
+        record["rejected_repetitions"] = [dropped]
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, "variance" if variance == 1 else None)
+
+
 @pytest.mark.parametrize(
     ("partial", "variance", "error"),
     [
