@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "probe_revision": "c2fbc10e8bc32f624ffada005a4cd168f7ad9415",
+  "probe_revision": "a785a860708fe5a7a4d393c0084155e21b77357c",
   "probe_path": "crates/core/src/engine/kv_manager/radix_lifecycle_evidence.rs",
-  "probe_sha256": "8bbf5a6fb6d8637a12b6f4800324aa9f3c49de87d23b712399e8ea685c0dd261",
+  "probe_sha256": "756416d4be3fb31586ec730dd2e325855bbb48e4ebd611d91bd8d9be209e9c3d",
   "rustc": "rustc 1.91.1 (ed61e7d7e 2025-11-07)",
   "profile": "test (unoptimized + debuginfo)",
   "features": [
@@ -11,7 +11,7 @@
   "scope": "Synthetic KV-manager lifecycle and published event hashes; no serving accuracy or performance claim.",
   "baseline": {
     "commit": "8288046ac88fccaee124714cd60e62b2ad4e184d",
-    "command": "CARGO_TARGET_DIR=\"$TMPDIR/../legacy-target\" AISIM_EVICTION_EVIDENCE_SIDE=baseline AISIM_COMPLETION_EVIDENCE_OUTPUT=\"$TMPDIR/../legacy-completion.json\" AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT=\"$TMPDIR/../legacy-growth-ancestor.json\" cargo test --manifest-path \"$TMPDIR/../legacy/Cargo.toml\" --locked --lib ancestor_",
+    "command": "CARGO_TARGET_DIR=\"$TMPDIR/../cargo-target/legacy\" AISIM_EVICTION_EVIDENCE_SIDE=baseline AISIM_LIFECYCLE_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/baseline-lifecycle.json\" AISIM_COMPLETION_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/baseline-completion.json\" AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/baseline-growth-ancestor.json\" cargo test --manifest-path \"$TMPDIR/../probe-repair/legacy/Cargo.toml\" --locked --lib radix_",
     "exit_code": 0,
     "scenarios": [
       {
@@ -64,12 +64,12 @@
         "scenario": "exclusive_growth_before_completion_keeps_native_ancestor_recency"
       }
     ],
-    "test_binary_sha256": "4991dbd958d59ca8f5578370c36a5d6ceb53d26cafffae120367e9676d2705b8",
+    "test_binary_sha256": "00294d229a4c51d243ee7f858cb54ae6dbb2266082a88cf8e57258db5d9b6c72",
     "cargo_lock_sha256": "247a715c52b7d1256d7776e9e2572f63462ed60e29bf33133cff5e30ac982707"
   },
   "candidate": {
-    "commit": "c2fbc10e8bc32f624ffada005a4cd168f7ad9415",
-    "command": "AISIM_EVICTION_EVIDENCE_OUTPUT=\"$TMPDIR/../lifecycle-final.json\" AISIM_COMPLETION_EVIDENCE_OUTPUT=\"$TMPDIR/../completion-final.json\" AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT=\"$TMPDIR/../growth-ancestor-final.json\" cargo test --locked --workspace",
+    "commit": "a785a860708fe5a7a4d393c0084155e21b77357c",
+    "command": "AISIM_EVICTION_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/candidate-selection.json\" AISIM_LIFECYCLE_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/candidate-lifecycle.json\" AISIM_COMPLETION_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/candidate-completion.json\" AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT=\"$TMPDIR/../probe-repair/candidate-growth-ancestor.json\" cargo test --locked --workspace evidence::",
     "exit_code": 0,
     "scenarios": [
       {
@@ -122,7 +122,7 @@
         "scenario": "exclusive_growth_before_completion_keeps_native_ancestor_recency"
       }
     ],
-    "test_binary_sha256": "50bfa549ad72a1c28c232d22fc8b1b9d7344b4118ebc1406415b8d4c5dc84a60",
+    "test_binary_sha256": "0f18abc28e174566804d03f7f151170c36a273cac29b3d95a37dd31a8d1c9bee",
     "cargo_lock_sha256": "0b7c0821753c8b2ffed2783cb6bb38a531e71b511fae4cf89b0a11312cad7c8e"
   },
   "qualification": {
@@ -231,6 +231,21 @@
           "scenario": "complete_with_new_page_refreshes_ancestors"
         }
       ]
+    },
+    "independent_probe_outputs": {
+      "scope": "The selection, lifecycle, completion, and growth-ancestor probes ran in the same workspace invocation. Each separate JSON file exactly matches its committed candidate scenarios.",
+      "selection": {
+        "environment_variable": "AISIM_EVICTION_EVIDENCE_OUTPUT",
+        "record": "eviction-selection-comparison.json",
+        "scenario_count": 9,
+        "sha256": "642ad645413853886896950d5e12f9b6902041380b630c82903008c590203836"
+      },
+      "lifecycle": {
+        "environment_variable": "AISIM_LIFECYCLE_EVIDENCE_OUTPUT",
+        "record": "radix-matched-prefix-comparison.json",
+        "scenario_count": 3,
+        "sha256": "b085d065b920ab783e1694329a7b8f515cc2e90ad7306d7a5aa99e1a2dc02a9e"
+      }
     }
   },
   "optional_features": []

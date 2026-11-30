@@ -194,11 +194,15 @@ commit containing the new probe, use
 legacy baseline and separate build targets. The
 [machine-readable comparison](radix-exclusive-ancestor-comparison.json) records
 the exact source revision and probe digest.
-The source revision is `c2fbc10e8bc32f624ffada005a4cd168f7ad9415`; legacy main is
+The refreshed probe and candidate use revision
+`a785a860708fe5a7a4d393c0084155e21b77357c`; legacy main is
 `8288046ac88fccaee124714cd60e62b2ad4e184d`. Both use the identical probe and
 Rust 1.91.1's test profile with no optional features. The fresh comparison
 runs the control too and confirms that it still evicts B and reuses four
-tokens on both revisions.
+tokens on both revisions. The candidate command also selects the selection and
+lifecycle probes in the same workspace invocation. Their independent outputs
+match all nine selection scenarios and all three lifecycle scenarios; the
+comparison records each output variable, scenario count, and digest.
 
 ## Growth cost and retained state
 
