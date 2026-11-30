@@ -4563,8 +4563,8 @@ def test_power_window_cannot_be_set_through_the_environment(name, source):
     [
         *[("slurm_probe", value, True) for value in ("true", "", "0.0", "0x0")],
         *[("slurm_probe", value, False) for value in (None, "0", "00", " 0", "\u0660", "1", "2", "-1")],
-        ("kubernetes_probe", "1", False),
-        ("slurm_collection", "1", False),
+        ("kubernetes_probe", "true", False),
+        ("slurm_collection", "true", False),
     ],
 )
 def test_slurm_v033_probe_validates_the_inherited_batch_invariant_integer(

@@ -888,14 +888,23 @@ def test_glm_publication_matches_each_dispatch_to_its_scheduled_tokens(tmp_path,
                 "num_paddings": 0,
             }
             graph.update(receipt)
-            repetition["dispatches"][step] = receipt
+            output = step - len(repetition["fpms"])
+            repetition["dispatches"][output] = receipt
+            repetition["scheduled_token_counts"][output] = wrong
             if phase == "prefill" and repetition_index == 5:
                 # All three copies of the retained observation can agree while naming the wrong workload.
                 payload["results"][0]["fpms"][0]["benchmark_measurement"]["raw_fpms"][0]["benchmark_sample"][
                     "cudagraph"
                 ].update(receipt)
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, corrupt, "scheduled token count")
+    expected = "scheduled token count"
+    if fault == "dispatch":
+        expected = (
+            "prefill chunk contradicts the scheduled token counts"
+            if phase == "prefill"
+            else "dispatch differs from the scheduled token count 1 for"
+        )
+    _check_altered_repetition(tmp_path, cell, payload, artifact, corrupt, expected)
 
 
 @pytest.mark.parametrize(
@@ -1387,6 +1396,79 @@ def test_glm_prefill_can_finish_one_request_at_another_requests_cached_prefix(tm
     assert native_artifact._validate_glm_chunks(
         stage, tmp_path, point, counts=counts, expected=[[2176, 2176], [4352, 64]], seeds=[2176, 4352], block=2176
     ) == [(n, n) for n in counts]
+
+
+@pytest.mark.parametrize("prefixes,valid", [([0, 4, 8], False), ([0, 8, 4], True)])
+def test_glm_anonymous_prefill_chains_need_distinct_eligible_starts(tmp_path, prefixes, valid):
+    # The first two prompts can start at 0 or 8. The third is the one that actually started at 4.
+    chunks = [[[0, 12], [8, 4], [4, 24]], [[12, 4], [12, 8]]]
+    stage = {"rejection_reason": "discarded", "prefill_chunks": chunks}
+    requests = [[prefix, end - prefix] for end, prefix in zip((16, 20, 28), prefixes, strict=True)]
+    args = (stage, tmp_path, {"point_type": "prefill", "batch_size": 3})
+    if valid:
+        assert native_artifact._validate_glm_chunks(*args, expected=requests, seeds=prefixes, block=4)
+    else:
+        with pytest.raises(ValueError, match="cached prefix"):
+            native_artifact._validate_glm_chunks(*args, expected=requests, seeds=prefixes, block=4)
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_glm_discarded_prefill_binds_each_cached_start_to_its_prompt(tmp_path, swapped, split):
+    cell = glm_cell("prefill")
+    point = {**PREFILL_CACHED, "batch_size": 2, "total_prefill_tokens": 5064, "total_kv_read_tokens": 4352}
+    point["rows"] = [[5000, 0], [64, 4352]]
+    payload = glm_native_payload("prefill", points=[point])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def insert_rejection(record):
+        rejected = copy.deepcopy(record["repetitions"][0])
+        rejected.pop("role")
+        rejected.pop("repetition")
+        for accepted in record["repetitions"]:
+            accepted["attempt"] += 1
+            accepted["prompt_specs"][1][1][0] += 7
+        # The two complete prompts have different eligible cache starts. One may span two native forwards.
+        long_start, short_start = (4352, 0) if swapped else (0, 4352)
+        chunks = [[long_start, 5000 - long_start], [short_start, 4416 - short_start]]
+        if split:
+            chunks[0:1] = [[long_start, 4368 - long_start], [4368, 5000 - 4368]]
+        rejected.update(
+            prefill_chunks=[[chunk] for chunk in chunks],
+            rejection_reason=f"recorded {len(chunks)} native FPMs, expected 1",
+        )
+        (template,) = rejected["fpms"]
+        rejected["fpms"] = []
+        rejected["dispatches"] = []
+        rejected["scheduled_token_counts"] = []
+        for index, (prefix, fresh) in enumerate(chunks):
+            fpm = copy.deepcopy(template)
+            fpm["scheduled_requests"].update(
+                num_prefill_requests=1, sum_prefill_kv_tokens=prefix, sum_prefill_tokens=fresh, var_prefill_length=0
+            )
+            sample = fpm["benchmark_sample"]
+            sample.update(sample_index=index, forward_index=index)
+            sample["timing"].update(start_monotonic=float(index), end_monotonic=index + fpm["wall_time"])
+            sample["cudagraph"].update(num_unpadded_tokens=fresh, num_padded_tokens=fresh)
+            rejected["fpms"].append(fpm)
+            rejected["dispatches"].append({key: value for key, value in sample["cudagraph"].items() if key != "status"})
+            rejected["scheduled_token_counts"].append(fresh)
+        record["rejected_repetitions"] = [rejected]
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_rejection, "cached prefix" if swapped else None)
+
+
+def test_glm_prefill_matches_a_full_batch_at_a_shared_chunk_boundary(tmp_path):
+    # Every request reaches 128 before the second step. Its next chunk can appear anywhere in that step.
+    prefixes = list(range(0, 128, 4))
+    ends = list(range(132, 260, 4))
+    chunks = [[[prefix, 128 - prefix] for prefix in prefixes], [[128, end - 128] for end in reversed(ends)]]
+    stage = {"rejection_reason": "discarded", "prefill_chunks": chunks}
+    requests = [[prefix, end - prefix] for prefix, end in zip(prefixes, ends, strict=True)]
+    assert native_artifact._validate_glm_chunks(
+        stage, tmp_path, {"point_type": "prefill", "batch_size": 32}, expected=requests, seeds=prefixes, block=4
+    )
 
 
 @pytest.mark.parametrize("record_limit", [True, False])

@@ -708,6 +708,49 @@ def _glm_attempt_specs(
                     raise ValueError(f"GLM cache salt disagrees with its seeded prefix: {path}")
 
 
+def _glm_prefill_starts_match(
+    chunks: list[list[list[int]]], initial: Counter[int], requests: list[tuple[int, int]]
+) -> bool:
+    """Each recorded prompt must have its own reachable start within its cached prefix."""
+    if all(start <= prefix or start >= end for end, prefix in requests for start in initial):
+        return True
+
+    # The compact record keeps offsets and scheduler steps, but omits request IDs. Trace which initial
+    # offsets can reach each live position. A chunk cannot continue another chunk from the same step.
+    live = initial.copy()
+    origins = {start: frozenset({start}) for start in initial}
+    for step in chunks:
+        advanced = [(start + size, origins[start]) for start, size in step]
+        for start, _ in step:
+            live[start] -= 1
+            if live[start] == 0:
+                del live[start]
+                del origins[start]
+        for end, possible in advanced:
+            live[end] += 1
+            origins[end] = origins.get(end, frozenset()) | possible
+
+    # Match individual starts, including repeated offsets, to the at-most-32 prompt slots.
+    starts = list(initial.elements())
+    candidates = [
+        [index for index, start in enumerate(starts) if start <= prefix and start in origins[end]]
+        for end, prefix in requests
+    ]
+    matched = {}
+
+    def assign(slot: int, seen: set[int]) -> bool:
+        for index in candidates[slot]:
+            if index in seen:
+                continue
+            seen.add(index)
+            if index not in matched or assign(matched[index], seen):
+                matched[index] = slot
+                return True
+        return False
+
+    return all(assign(slot, set()) for slot in range(len(requests)))
+
+
 def _validate_glm_chunks(
     stage: dict,
     path: Path,
@@ -820,6 +863,10 @@ def _validate_glm_chunks(
             )
         ):
             raise ValueError(f"GLM initial chunk exceeds or misaligns the available cached prefix: {path}")
+        if not seed and seeds is not None and point["point_type"] == "prefill":
+            requests = [(sum(parts), prefix) for parts, prefix in zip(expected, seeds, strict=True)]
+            if not _glm_prefill_starts_match(chunks, initial, requests):
+                raise ValueError(f"GLM prefill chunks cannot match each prompt to its available cached prefix: {path}")
     elif point["point_type"] == "prefill" and "repetition" in stage:
         requested = Counter((parts[-2] if len(parts) > 1 else 0, parts[-1]) for parts in expected)
         if len(chunks) != 1 or Counter(tuple(part) for part in chunks[0]) != requested:

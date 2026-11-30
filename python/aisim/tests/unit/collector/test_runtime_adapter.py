@@ -73,14 +73,18 @@ def test_detected_versions_are_read_after_the_launch_sources_for_each_configurat
 
     from collector.fpm_forward import runtime_probe
 
+    from .test_fpm_runtime_probe import _inputs
+
+    facts, _, _ = _inputs(tmp_path)
+
     def missing(version):
         return rf"^no bundled runtime observer for vLLM {version}; provide campaign-local --instrumentation$"
 
     def launch(label, runtime=None):
-        identity = {"framework_version": label}
+        identity = {**facts["identity"], "framework_version": label}
         if runtime is not None:
             identity["runtime_framework_version"] = runtime
-        return {"identity": identity}
+        return {**facts, "identity": identity}
 
     one_version = "^bundled instrumentation selection requires one pinned runtime version$"
     # The runtime version of the launch identity comes before a detected version.
@@ -89,7 +93,19 @@ def test_detected_versions_are_read_after_the_launch_sources_for_each_configurat
             {"a": launch("0.33.1", "0.33.1")}, output_dir=tmp_path / "s1", detected_versions={"a": "0.33.2"}
         )
     # The bundle of the requested version comes before a detected version.
-    runtime_probe.probe_runtime({"a": launch("0.33.0")}, output_dir=tmp_path / "s2", detected_versions={"a": "0.33.1"})
+    preview = runtime_probe.probe_runtime(
+        {"a": launch("0.33.0"), "b": launch("0.33.0")},
+        output_dir=tmp_path / "s2",
+        detected_versions={"a": "0.33.1", "b": "0.33.0"},
+    )
+    assert preview["configurations"]["a"] == {
+        "status": "failed",
+        "diagnostics": [
+            "instrumentation runtime version 0.33.0 differs from vLLM 0.33.1 detected in the target container; "
+            "provide campaign-local --instrumentation for vLLM 0.33.1"
+        ],
+    }
+    assert preview["configurations"]["b"]["status"] == "preview"
     saved = json.loads((tmp_path / "s2" / "probe-plan.json").read_text())
     assert saved["bundle_sha256"] == bundled_instrumentation("0.33.0").sha256
     # A preview reads a detected version too.
