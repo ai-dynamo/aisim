@@ -580,7 +580,9 @@ class CollectionEvidence:
             return None
         from .runtime_instrumentation import load_planned_instrumentation
 
-        return load_planned_instrumentation(self._runtime_observation_json, self.runtime_backend_version)
+        return load_planned_instrumentation(
+            self._runtime_observation_json, self.runtime_backend_version, framework=self.backend
+        )
 
     @property
     def container_sha256(self) -> str | None:
@@ -1691,10 +1693,13 @@ def build_collection_plan(
         if runtime_launch is None:
             raise ValueError("formal runtime instrumentation requires the accepted probe launch facts")
         bundle = (
-            load_instrumentation(runtime_instrumentation, expected_version=runtime_backend_version)
+            load_instrumentation(runtime_instrumentation, expected_version=runtime_backend_version, framework=backend)
             if isinstance(runtime_instrumentation, (str, Path))
             else runtime_instrumentation
         )
+        framework = bundle.manifest["runtime"]["framework"]
+        if framework != backend:
+            raise ValueError(f"instrumentation manifest declares framework {framework!r}; expected {backend!r}")
         if runtime_backend_version is not None and bundle.manifest["runtime"]["version"] != runtime_backend_version:
             raise ValueError("instrumentation runtime version differs from the observed backend version")
         launch = normalize_probe_launch(runtime_launch)

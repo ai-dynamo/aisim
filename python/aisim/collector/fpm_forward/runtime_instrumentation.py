@@ -127,8 +127,15 @@ class InstrumentationBundle:
         return json.loads(self._files_json)
 
 
-def load_instrumentation(path: str | Path, expected_version: str | None = None) -> InstrumentationBundle:
-    """Parse a safe manifest and hash its complete declared bundle, without imports."""
+def load_instrumentation(
+    path: str | Path, expected_version: str | None = None, *, framework: str = "vllm"
+) -> InstrumentationBundle:
+    """Parse a safe manifest and hash its complete declared bundle, without imports.
+
+    ``framework`` is the backend that will run the bundle. A manifest for another framework is rejected before
+    any other check, so a caller cannot plan or stage a bundle whose hooks its runtime cannot load. The default
+    keeps every vLLM caller fail-closed; the TRT-LLM observer path passes ``framework="trtllm"``.
+    """
     path = Path(path).absolute()
     if path.is_symlink():
         raise ValueError("instrumentation manifest cannot be a symlink")
@@ -138,7 +145,11 @@ def load_instrumentation(path: str | Path, expected_version: str | None = None) 
         canonical_json(manifest)
     except (OSError, UnicodeError, yaml.YAMLError, TypeError, RecursionError, ValueError) as error:
         raise ValueError(f"invalid instrumentation manifest: {error}") from error
-    if isinstance(manifest, dict) and manifest.get("schema_version") == TRTLLM_OBSERVER_SCHEMA:
+    runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+    declared = runtime.get("framework") if isinstance(runtime, dict) else None
+    if declared != framework:
+        raise ValueError(f"instrumentation manifest declares framework {declared!r}; expected {framework!r}")
+    if manifest.get("schema_version") == TRTLLM_OBSERVER_SCHEMA:
         from .native_artifact import TRTLLM_RUNTIME_VERSION
 
         names = ["sitecustomize.py", "observer.py", "runtime-source-sha256.json"]
@@ -225,10 +236,12 @@ def load_instrumentation(path: str | Path, expected_version: str | None = None) 
     )
 
 
-def load_planned_instrumentation(reference_json: str, expected_version: str | None) -> InstrumentationBundle:
-    """Reload a plan's ``runtime_observation`` bundle and require the digest that the plan froze."""
+def load_planned_instrumentation(
+    reference_json: str, expected_version: str | None, *, framework: str
+) -> InstrumentationBundle:
+    """Reload a plan's ``runtime_observation`` bundle for the plan's backend and require its frozen digest."""
     reference = json.loads(reference_json)
-    bundle = load_instrumentation(reference["manifest"], expected_version=expected_version)
+    bundle = load_instrumentation(reference["manifest"], expected_version=expected_version, framework=framework)
     if bundle.sha256 != reference["bundle_sha256"]:
         raise ValueError("formal collection instrumentation changed after planning")
     return bundle
@@ -255,7 +268,9 @@ def freeze_instrumentation(bundle: InstrumentationBundle, target: str | Path) ->
     target = Path(target).absolute()
     if target.exists() or target.is_symlink():
         raise ValueError("instrumentation freezing requires a fresh directory")
-    if load_instrumentation(bundle.manifest_path).sha256 != bundle.sha256:
+    # A verified bundle already passed its caller's framework check; keep its own framework when reloading.
+    framework = bundle.manifest["runtime"]["framework"]
+    if load_instrumentation(bundle.manifest_path, framework=framework).sha256 != bundle.sha256:
         raise ValueError("instrumentation changed after it was loaded")
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".instrumentation-", dir=target.parent))
@@ -268,10 +283,10 @@ def freeze_instrumentation(bundle: InstrumentationBundle, target: str | Path) ->
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(raw)
         (temporary / "manifest.json").write_text(bundle._manifest_json + "\n", encoding="utf-8")
-        if load_instrumentation(temporary / "manifest.json").sha256 != bundle.sha256:
+        if load_instrumentation(temporary / "manifest.json", framework=framework).sha256 != bundle.sha256:
             raise ValueError("instrumentation bundle changed while freezing")
         temporary.rename(target)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
-    return load_instrumentation(target / "manifest.json")
+    return load_instrumentation(target / "manifest.json", framework=framework)
