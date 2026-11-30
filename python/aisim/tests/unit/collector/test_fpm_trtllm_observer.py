@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from collector.fpm_forward.native_artifact import _decode_latency_gate, validate_native_collection
 from collector.fpm_forward.runtime.trtllm import observer, sitecustomize
+from collector.fpm_forward.runtime_instrumentation import load_instrumentation
 from collector.fpm_forward.runtime_observations import _validate_import_binding
 
 from .test_fpm_power import _trtllm_fixture
@@ -29,6 +30,7 @@ def context(phase="decode"):
         "plan_sha256": "plan-sha",
         "collector_attempt_id": "attempt",
         "cell_id": f"fpm-power-{phase}",
+        "container_sha256": "c" * 64,
     }
 
 
@@ -191,6 +193,8 @@ def test_rank_gate_and_collector_contract(tmp_path, monkeypatch, bad_rank):
     )
     (point,) = collection.points
     assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+    provenance = json.loads((cell_dir / "raw" / "pod-0" / "collector-provenance.json").read_text())
+    assert provenance["runtime"] == {"backend": "trtllm", "backend_version": "1.3.0rc29", "container_sha256": "c" * 64}
     if bad_rank is None:
         assert result["power"]["window_iterations"] == 10
         assert point.power_w == pytest.approx(620 / 2.1)
@@ -386,7 +390,8 @@ def first_batch(tmp_path, monkeypatch, *, extra=None, settings=None, dist=(2, 1)
     monkeypatch.setattr(
         observer, "effective_settings", lambda _: {**observer.SETTINGS, "max_batch_size": 4, **(settings or {})}
     )
-    observer.install_hooks(Executor, {**context(), **(extra or {})}, tmp_path)
+    session = {key: value for key, value in {**context(), **(extra or {})}.items() if value is not None}
+    observer.install_hooks(Executor, session, tmp_path)
     executor = Executor(0)
     executor.iter_counter = 0
     return executor._prepare_and_schedule_batch()
@@ -396,6 +401,18 @@ def first_batch(tmp_path, monkeypatch, *, extra=None, settings=None, dist=(2, 1)
 def test_invalid_power_window_raises_at_the_first_batch(tmp_path, monkeypatch, window):
     with pytest.raises(ValueError, match="rank or window"):
         first_batch(tmp_path, monkeypatch, extra={"power_window_s": window})
+
+
+@pytest.mark.parametrize("digest", [None, "", "c" * 63, "C" * 64, "sha512:" + "c" * 64, 7])
+def test_missing_or_invalid_container_digest_raises_at_the_first_batch(tmp_path, monkeypatch, digest):
+    # None removes the field from the context.
+    with pytest.raises(ValueError, match="container_sha256"):
+        first_batch(tmp_path, monkeypatch, extra={"container_sha256": digest})
+
+
+@pytest.mark.parametrize("digest", ["c" * 64, "sha256:" + "c" * 64])
+def test_container_digest_accepts_sha256_forms(tmp_path, monkeypatch, digest):
+    assert first_batch(tmp_path, monkeypatch, extra={"container_sha256": digest}) == ("batch", None)
 
 
 @pytest.mark.parametrize("tolerance", [0, 128])
@@ -457,12 +474,42 @@ def test_observer_matches_collector_latency_gate(walls, repeats):
     assert observer.latency_gate(walls, repeats) == _decode_latency_gate(walls, repeats)
 
 
-def test_source_hash_mismatch_fails_before_executor_runs(tmp_path, monkeypatch):
+def test_collector_loader_accepts_the_pinned_manifest():
     root = Path(sitecustomize.__file__).parent
-    manifest_path = root / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    files = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in manifest["files"]}
-    bound = hashlib.sha256(observer.canonical({"manifest": manifest, "files": files}).encode()).hexdigest()
+    bundle = load_instrumentation(root / "manifest.json", "1.3.0rc29")
+    assert bundle.files == {
+        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+        for name in ("sitecustomize.py", "observer.py", "runtime-source-sha256.json")
+    }
+    assert (
+        bundle.sha256
+        == hashlib.sha256(observer.canonical({"manifest": bundle.manifest, "files": bundle.files}).encode()).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "version"),
+    [
+        ({"runtime": {"framework": "trtllm", "version": "1.3.0rc30", "source_revision": "v1.3.0rc30"}}, None),
+        ({"runtime": {"framework": "vllm", "version": "1.3.0rc29", "source_revision": "v1.3.0rc29"}}, None),
+        ({"files": ["sitecustomize.py", "observer.py"]}, None),
+        ({"worker_class": "x"}, None),
+        ({}, "1.3.0rc30"),
+    ],
+)
+def test_collector_loader_rejects_an_invalid_pinned_manifest(tmp_path, change, version):
+    root = Path(sitecustomize.__file__).parent
+    for name in ("sitecustomize.py", "observer.py", "runtime-source-sha256.json"):
+        (tmp_path / name).write_bytes((root / name).read_bytes())
+    manifest = {**json.loads((root / "manifest.json").read_text()), **change}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
+        load_instrumentation(tmp_path / "manifest.json", version)
+
+
+def test_source_hash_mismatch_fails_before_executor_runs(tmp_path, monkeypatch):
+    manifest_path = Path(sitecustomize.__file__).parent / "manifest.json"
+    bound = load_instrumentation(manifest_path, "1.3.0rc29").sha256
     source = tmp_path / "py_executor.py"
     source.write_text("raise AssertionError('executor ran before verification')")
     monkeypatch.setattr(sitecustomize.importlib.metadata, "version", lambda _: "1.3.0rc29")
@@ -499,11 +546,7 @@ def load_executor(tmp_path, monkeypatch, verify):
 
 
 def test_import_receipt_is_not_the_collector_binding(tmp_path, monkeypatch):
-    root = Path(sitecustomize.__file__).parent
-    files = {
-        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-        for name in json.loads((root / "manifest.json").read_text())["files"]
-    }
+    files = load_instrumentation(Path(sitecustomize.__file__).parent / "manifest.json").files
     receipt, module = load_executor(
         tmp_path, monkeypatch, lambda context, manifest, path: (path.read_bytes(), files, "e" * 64)
     )
