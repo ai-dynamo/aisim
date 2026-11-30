@@ -356,11 +356,16 @@ def test_cli_plan_only_prints_the_pinned_plan(tmp_path, capsys):
     [
         (
             ["--fpm-tp-sizes", "1", "--fpm-weight-quantizations", "fp16"],
-            "remove --fpm-tp-sizes, --fpm-weight-quantizations",
+            "does not use --fpm-tp-sizes, --fpm-weight-quantizations",
         ),
         (["--sm", "90"], "does not use --sm"),
         (["--fpm-orchestrator", "grove"], "does not use --fpm-orchestrator"),
         (["--fpm-backend-version", "1.2.0"], "supports only v1.3.0rc29"),
+        # Each value equals the normalized default, but the pilot fixes Slurm, one warmup and TP2.
+        (["--fpm-executor", "kubernetes"], "does not use --fpm-executor"),
+        (["--fpm-warmup-iterations", "5"], "does not use --fpm-warmup-iterations"),
+        (["--fpm-gpu-counts", "1", "2"], "does not use --fpm-gpu-counts"),
+        (["--checkpoint-dir", ".collector_checkpoint"], "does not use --checkpoint-dir"),
     ],
 )
 def test_cli_rejects_unsupported_trtllm_options(tmp_path, capsys, extra, message):
@@ -370,6 +375,64 @@ def test_cli_rejects_unsupported_trtllm_options(tmp_path, capsys, extra, message
         cli.main(_plan_args(tmp_path, *extra))
     assert raised.value.code == 2
     assert message in capsys.readouterr().err
+
+
+# Explicit flags the pilot honors; every other supplied --fpm-* flag is an error.
+_HONORED_FPM_FLAGS = {
+    "--fpm-max-gpus": ["2"],
+    "--fpm-benchmark-points-file": None,
+    "--fpm-measure-power": [],
+    "--fpm-worker-type": ["aggregated"],
+    "--fpm-backend-version": ["1.3.0rc29"],
+    "--fpm-runtime-backend-version": ["1.3.0rc29"],
+    "--fpm-trtllm-model-snapshot": None,
+    "--fpm-trtllm-bindings": None,
+    "--fpm-trtllm-sidecar-python": None,
+    "--fpm-artifact-root": None,
+    "--fpm-database-root": None,
+}
+
+
+def _fpm_actions():
+    for action in _parser()._actions:
+        flag = action.option_strings[0] if action.option_strings else ""
+        if flag.startswith("--fpm-") and flag not in _HONORED_FPM_FLAGS:
+            yield pytest.param(action, id=flag)
+
+
+@pytest.mark.parametrize("action", list(_fpm_actions()))
+def test_cli_rejects_every_other_supplied_fpm_flag(tmp_path, capsys, action):
+    from collector.fpm_forward import cli
+
+    flag = action.option_strings[0]
+    if action.nargs == 0:
+        values = []
+    elif action.choices:
+        values = [list(action.choices)[-1]]
+    elif action.type is None:
+        values = ["value"]
+    else:
+        values = ["0.5" if "fraction" in action.type.__name__ else "2"]
+    with pytest.raises(SystemExit) as raised:
+        cli.main(_plan_args(tmp_path, flag, *values))
+    assert raised.value.code == 2
+    assert f"does not use {flag}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--fpm-max-gpus", "2"],
+        ["--fpm-measure-power"],
+        ["--fpm-worker-type", "aggregated"],
+        ["--fpm-backend-version", "1.3.0rc29", "--fpm-runtime-backend-version", "1.3.0rc29"],
+    ],
+)
+def test_cli_accepts_flags_the_pilot_honors(tmp_path, capsys, extra):
+    from collector.fpm_forward import cli
+
+    assert cli.main(_plan_args(tmp_path, *extra)) == 0
+    assert json.loads(capsys.readouterr().out)["schema_name"] == "aisim_trtllm_fpm_plan"
 
 
 def test_scontrol_failure_is_an_input_error(monkeypatch):

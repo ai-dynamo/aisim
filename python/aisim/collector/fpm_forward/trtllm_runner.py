@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -35,7 +36,6 @@ from .trtllm_plan import (
     IMAGE_SHA256,
     MODEL,
     MODEL_REVISION,
-    OPTION_DESTS,
     POINTS,
     build_plan,
 )
@@ -43,13 +43,19 @@ from .trtllm_plan import (
 # Sizes and SHA-256 of every file in the pinned checkpoint, from Hugging Face.
 MODEL_MANIFEST = Path(__file__).with_name("trtllm_model_manifest.json")
 
-# Arguments run_cli reads itself, besides the FPMCollectionOptions flags.
-_CLI_DESTS = frozenset(
+# The only arguments the pilot honors when supplied. build_plan and run_cli
+# check their values: two GPUs, the pinned points, power on, aggregated serving
+# and rc29.
+_HONORED_DESTS = frozenset(
     {
         "backend",
         "model_path",
         "gpu",
         "plan_only",
+        "fpm_max_gpus",
+        "fpm_benchmark_points_file",
+        "fpm_measure_power",
+        "fpm_worker_type",
         "fpm_trtllm_model_snapshot",
         "fpm_trtllm_bindings",
         "fpm_trtllm_sidecar_python",
@@ -59,6 +65,17 @@ _CLI_DESTS = frozenset(
         "fpm_runtime_backend_version",
     }
 )
+
+
+class _Unset(list):
+    """Parse-time placeholder. Append actions copy it, so a supplied flag never keeps this object."""
+
+
+def _supplied(parser, args, argv):
+    unset = _Unset()
+    parsed = parser.parse_args(argv, namespace=argparse.Namespace(**dict.fromkeys(vars(args), unset)))
+    return {dest for dest, value in vars(parsed).items() if value is not unset}
+
 
 # The two NVML read brackets together may cover at most 1% of the energy window.
 MAX_NVML_READ_FRACTION = 0.01
@@ -616,7 +633,7 @@ def _require_allocation():
     return {"job_id": job, "node": nodes[0], "other_jobs_at_start": other_jobs}
 
 
-def run_cli(args, parser):
+def run_cli(args, parser, argv):
     if args.resume or args.smoke or args.limit is not None or args.repeatability_source_campaign:
         parser.error("TRT-LLM FPM pilot requires a fresh explicit two-point campaign")
     if args.fpm_runtime_backend_version not in (None, TRTLLM_RUNTIME_VERSION) or args.fpm_backend_version not in (
@@ -624,13 +641,9 @@ def run_cli(args, parser):
         TRTLLM_RUNTIME_VERSION,
     ):
         parser.error("TRT-LLM FPM supports only v1.3.0rc29")
-    # build_plan checks the FPMCollectionOptions flags. Reject every other
-    # argument the pilot would otherwise ignore.
-    ignored = sorted(
-        dest
-        for dest, value in vars(args).items()
-        if dest not in OPTION_DESTS | _CLI_DESTS and value != parser.get_default(dest)
-    )
+    # Check what was supplied, not the normalized values: an explicit value
+    # equal to a default still names a setting the pilot does not honor.
+    ignored = sorted(_supplied(parser, args, argv) - _HONORED_DESTS)
     if ignored:
         parser.error(f"TRT-LLM FPM pilot does not use {', '.join('--' + dest.replace('_', '-') for dest in ignored)}")
     plan = build_plan(
