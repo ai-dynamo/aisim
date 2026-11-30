@@ -202,6 +202,15 @@ this producer. The cell selects these rules, not the artifact:
   rows. The `repetition_evidence_sha256` of each row must be the SHA-256 of
   the line of that file with the `benchmark_id` of the row. Each line must
   record five accepted warmups followed by ten measurements of that point.
+  Without explicit rows, the producer divides each prefill token total evenly
+  across the slots, assigning any remainder to the first slots. A partition
+  requires explicit rows. A positive seed records its lengths, slot-specific
+  prompt offsets, consecutive request IDs, start and completion times, and
+  the chunks that prepared the prefixes. A point with zero seed tokens skips
+  preparation.
+  Discarded prefill forwards report the population variance of the complete
+  prompt lengths of their scheduled prefill requests. When every request ran,
+  the collector verifies that variance against the recorded prompts.
   Each repetition has its own index and an increasing attempt number. Prefill
   records one forward. Decode records two forwards for the full batch, with
   one fewer KV token per request in the first. The reader verifies each

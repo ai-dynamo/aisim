@@ -289,6 +289,19 @@ def glm_native_payload(phase: str, *, points: list[dict], rank: int = 0, dp: int
     return payload
 
 
+def _glm_seed_record(benchmark_id, lengths):
+    slots = [slot for slot, length in enumerate(lengths) if length]
+    seed = {
+        "lengths": lengths,
+        "specs": [[[131 * slot + 17 * benchmark_id, lengths[slot]]] for slot in slots],
+        "request_ids": [f"run-seed-{i}" for i in range(len(slots))],
+        "started_unix_ns": 1,
+    }
+    if slots:
+        seed.update(completed_unix_ns=2, prefill_chunks=[[[0, lengths[slot]] for slot in slots]])
+    return seed
+
+
 def write_glm_rank(directory: Path, payload: dict) -> Path:
     """Write ``payload`` as ``benchmark.json`` and its sidecar of repetition evidence next to it.
 
@@ -317,8 +330,11 @@ def write_glm_rank(directory: Path, payload: dict) -> Path:
             chunks = [[prefix + int(i < kv_remainder), fresh + int(i < new_remainder)] for i in range(batch)]
         if point["point_type"] == "decode":
             rows = {"prompt": [n for _, n in chunks], "context": [n + 1 for _, n in chunks], "measured_decode_step": 2}
+            block = payload["serving_config"]["hash_block_size"]
+            seed_lengths = [(n - 1) // block * block for n in rows["prompt"]]
         else:
             rows = {"prefix": [prefix for prefix, _ in chunks], "new": [n for _, n in chunks]}
+            seed_lengths = rows["prefix"]
         for index in range(15):
             observed = raw[index - 5] if isinstance(raw, list) and 5 <= index < 5 + len(raw) else None
             steps = 2 if point["point_type"] == "decode" else 1
@@ -404,6 +420,7 @@ def write_glm_rank(directory: Path, payload: dict) -> Path:
             "benchmark_id": point["benchmark_id"],
             "point_type": point["point_type"],
             "rows": rows,
+            "seed": _glm_seed_record(point["benchmark_id"], seed_lengths),
             "repetitions": repetitions,
             "rejected_repetitions": [],
         }
@@ -1080,6 +1097,186 @@ def test_discarded_schedule_starts_at_or_after_the_previous_output(tmp_path, sta
     _check_altered_repetition(tmp_path, cell, payload, artifact, insert_rejection, reason)
 
 
+@pytest.mark.parametrize(
+    ("rows", "explicit", "partition", "error"),
+    [
+        ([[64, 0], [64, 0]], False, False, None),
+        ([[32, 0], [96, 0]], False, False, "default prefill split"),
+        ([[32, 0], [96, 0]], True, False, None),
+        ([[64, 2176], [64, 2176]], False, False, None),
+        ([[64, 0], [64, 4352]], False, False, "default prefill split"),
+        ([[64, 0], [64, 4352]], True, False, None),
+        ([[32, 0], [96, 0]], False, True, "partition requires explicit"),
+        ([[64, 0], [64, 0]], False, True, "partition requires explicit"),
+        ([[32, 0], [96, 0]], True, True, None),
+    ],
+)
+def test_glm_publication_reconciles_default_and_explicit_prefill_rows(tmp_path, rows, explicit, partition, error):
+    from collector.fpm_forward.measurement_evidence import _content_key
+
+    cell = glm_cell("prefill")
+    cached = sum(prefix for _, prefix in rows)
+    point = {**(PREFILL_CACHED if cached else PREFILL_COLD), "batch_size": 2, "total_prefill_tokens": 128}
+    payload = glm_native_payload("prefill", points=[{**point, "total_kv_read_tokens": cached, "rows": rows}])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def declare_point(_record):
+        row = payload["results"][0]
+        if not explicit:
+            del row["point"]["rows"]
+        if partition:
+            row["point"]["partition"] = {"axis": "new", "high_count": 1, "fraction": 0.75}
+        row["fpms"][0]["benchmark_measurement"]["point_key"] = _content_key(row["point"])
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, declare_point, error)
+
+
+@pytest.mark.parametrize(
+    ("phase", "point", "field", "error"),
+    [
+        ("prefill", PREFILL_COLD, "seed", None),
+        ("prefill", PREFILL_COLD, "cold-completion", "prefix seed"),
+        ("prefill", PREFILL_COLD, "invalid-start", "prefix seed"),
+        ("decode", {**DECODE_POINTS[0], "total_kv_read_tokens": 64}, "seed", None),
+        ("prefill", PREFILL_CACHED, "seed", "prefix seed"),
+        ("decode", DECODE_POINTS[0], "seed", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "lengths", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "specs", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "request_ids", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "started_unix_ns", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "completed_unix_ns", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "prefill_chunks", "prefix seed"),
+        ("prefill", PREFILL_CACHED, "reversed", "prefix seed"),
+    ],
+)
+def test_glm_publication_requires_completion_for_each_positive_seed(tmp_path, phase, point, field, error):
+    cell = glm_cell(phase)
+    payload = glm_native_payload(phase, points=[point])
+    _glm_producer_shape(tmp_path)(phase, payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def remove_evidence(record):
+        if field == "seed":
+            del record["seed"]
+        elif field == "cold-completion":
+            record["seed"].update(completed_unix_ns=2, prefill_chunks=[])
+        elif field == "invalid-start":
+            record["seed"]["started_unix_ns"] = True
+        elif field == "reversed":
+            record["seed"]["started_unix_ns"] = record["seed"]["completed_unix_ns"] + 1
+        else:
+            del record["seed"][field]
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, remove_evidence, error)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "fault", [None, "duplicate-id", "skipped-id", "swapped-ids", "different-namespace", "offset", "attempt-id", "clock"]
+)
+def test_glm_seed_matches_the_injected_requests_of_its_slots(tmp_path, phase, fault):
+    cell = glm_cell(phase)
+    prefill = {**PREFILL_CACHED, "batch_size": 2, "total_prefill_tokens": 128, "total_kv_read_tokens": 4352}
+    payload = glm_native_payload(phase, points=[prefill if phase == "prefill" else DECODE_POINTS[1]])
+    _glm_producer_shape(tmp_path)(phase, payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def alter(record):
+        seed = record["seed"]
+        seed["request_ids"] = ["run-seed-12", "run-seed-13"]
+        for stage in record["repetitions"]:
+            attempt = stage["attempt"]
+            stage["request_ids"] = [f"run-r{attempt}-{14 + 2 * attempt + slot}" for slot in range(2)]
+            stage["started_unix_ns"] = 3 + attempt
+        if fault == "duplicate-id":
+            seed["request_ids"][1] = seed["request_ids"][0]
+        elif fault == "skipped-id":
+            seed["request_ids"][1] = "run-seed-14"
+        elif fault == "swapped-ids":
+            seed["request_ids"].reverse()
+        elif fault == "different-namespace":
+            seed["request_ids"][1] = "other-seed-13"
+            for stage in record["repetitions"]:
+                stage["salts"][1] = f"other-p{record['benchmark_id']}-s1"
+        elif fault == "offset":
+            shift = seed["specs"][1][0][0] - seed["specs"][0][0][0]
+            seed["specs"][1][0][0] -= shift
+            for stage in record["repetitions"]:
+                for segment in stage["prompt_specs"][1]:
+                    segment[0] -= shift
+        elif fault == "attempt-id":
+            record["repetitions"][5]["request_ids"][1] = "run-r5-24"
+        elif fault == "clock":
+            seed["completed_unix_ns"] = record["repetitions"][0]["started_unix_ns"] + 1
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, alter, "seed" if fault else None)
+
+
+@pytest.mark.parametrize(
+    ("partial", "variance", "error"),
+    [
+        (False, 1280, None),
+        (False, 1279, "variance"),
+        (False, -3, "variance"),
+        (True, 256, None),
+        (True, 1024, None),
+        (True, 2305, "variance"),
+        (True, float("inf"), "variance"),
+        (True, float("nan"), "variance"),
+        (True, False, "variance"),
+    ],
+)
+def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, partial, variance, error):
+    cell = glm_cell("prefill")
+    fresh = [160, 192, 224, 256]
+    point = {
+        **PREFILL_CACHED,
+        "batch_size": 4,
+        "total_prefill_tokens": sum(fresh),
+        "total_kv_read_tokens": 4 * 2176,
+        "rows": [[n, 2176] for n in fresh],
+    }
+    payload = glm_native_payload("prefill", points=[point])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def insert_discard(record):
+        dropped = copy.deepcopy(record["repetitions"][0])
+        dropped.pop("role")
+        dropped.pop("repetition")
+        for accepted in record["repetitions"]:
+            accepted["attempt"] += 1
+            for segments in accepted["prompt_specs"]:
+                segments[1][0] += 7
+        # Any two slots could own the first two chunks. All four finish in the last forward.
+        pair = [[2176, 32], [2176, 32]]
+        dropped["prefill_chunks"] = [pair, pair, [[2208, n - 32] for n in fresh]]
+        dropped["rejection_reason"] = "recorded 3 native FPMs, expected 1"
+        (template,) = dropped["fpms"]
+        dropped.update(fpms=[], dispatches=[], scheduled_token_counts=[])
+        variances = [variance, variance, 1280] if partial else [256, 256, variance]
+        for index, chunks in enumerate(dropped["prefill_chunks"]):
+            fpm = copy.deepcopy(template)
+            count = sum(n for _, n in chunks)
+            fpm["scheduled_requests"].update(
+                num_prefill_requests=len(chunks),
+                sum_prefill_kv_tokens=sum(start for start, _ in chunks),
+                sum_prefill_tokens=count,
+                var_prefill_length=variances[index],
+            )
+            sample = fpm["benchmark_sample"]
+            sample.update(sample_index=index, forward_index=index)
+            sample["timing"].update(start_monotonic=float(index), end_monotonic=index + fpm["wall_time"])
+            sample["cudagraph"].update(num_padded_tokens=count, num_unpadded_tokens=count)
+            dropped["fpms"].append(fpm)
+            dropped["dispatches"].append({k: v for k, v in sample["cudagraph"].items() if k != "status"})
+            dropped["scheduled_token_counts"].append(count)
+        record["rejected_repetitions"] = [dropped]
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, error)
+
+
 @pytest.mark.parametrize("reused", [None, "offset", "salt"])
 def test_glm_cold_prefill_identifies_the_prompt_of_each_measurement(tmp_path, reused):
     cell = glm_cell("prefill")
@@ -1156,10 +1353,7 @@ def test_glm_published_decode_requires_each_seeded_prompt_and_lockstep(tmp_path,
         payload["input_provenance"]["decode_contexts_sha256"] = hashlib.sha256(b"custom split").hexdigest()
 
     def mutate(record):
-        record["rows"] = {"context": [4096, 4096], "prompt": [4095, 4095], "measured_decode_step": 2}
-        record["seed"] = {"lengths": [2176, 2176], "specs": [[[0, 2176]], [[131, 2176]]]}
         stage = record["repetitions"][0]
-        stage["prompt_specs"] = [[[0, 4095]], [[131, 4095]]]
         stage["prefill_chunks"] = [[[0, 4095]], [[0, 4095]]]
         counts = [4095, 4095]
         if fault == "seed":
@@ -1171,7 +1365,6 @@ def test_glm_published_decode_requires_each_seeded_prompt_and_lockstep(tmp_path,
             counts = [3, 3]
         elif fault == "seed-without-rows":
             del record["rows"]
-            record["seed"] = {"lengths": [4352, 4352], "specs": [[[0, 4352]], [[131, 4352]]]}
         elif fault == "no-preparation":
             stage["prefill_chunks"] = []
             counts = []
@@ -1180,7 +1373,6 @@ def test_glm_published_decode_requires_each_seeded_prompt_and_lockstep(tmp_path,
         elif fault == "rotation":
             stage["prompt_specs"][1][0][0] += 1
         elif fault == "salt":
-            record["seed"]["request_ids"] = ["run-seed-0", "run-seed-1"]
             stage["salts"] = [f"run-p{record['benchmark_id']}-s0", "different-salt"]
         else:
             counts[-1] += 1
@@ -1220,6 +1412,8 @@ def test_glm_variable_decode_contexts_match_the_observed_variance(
 
     def vary(record):
         record["rows"] = {"context": contexts, "prompt": [n - 1 for n in contexts], "measured_decode_step": 2}
+        block = payload["serving_config"]["hash_block_size"]
+        record["seed"] = _glm_seed_record(record["benchmark_id"], [(n - 2) // block * block for n in contexts])
         for stage in record["repetitions"]:
             for slot, spec in enumerate(stage["prompt_specs"]):
                 spec[0][1] = contexts[slot] - 1
@@ -1673,7 +1867,6 @@ def test_glm_publication_checks_preparation_and_rank_time(tmp_path, corruption, 
     def corrupt(record):
         repetition = record["repetitions"][0]
         repetition["prefill_chunks"] = [[[0, 2176]], [[2176, 1919]]]
-        record["seed"] = {"prefill_chunks": [[[0, 2176]]]}
         repetition["scheduled_token_counts"][:-2] = [2176, 1919]
         repetition["dispatches"][:-2] = [
             {"runtime_mode": "NONE", "num_unpadded_tokens": count, "num_padded_tokens": count, "num_paddings": 0}
@@ -1732,7 +1925,6 @@ def test_glm_decode_preparation_must_finish_every_prompt_in_the_batched_forward(
     def corrupt(record):
         first = record["repetitions"][0]
         # B=2. A single 1,919-token chunk can finish only one of the two 4,095-token prompts.
-        first["prompt_specs"] = [[[0, 4095]], [[128, 4095]]]
         first["prefill_chunks"] = [[[2176, 1919]]]
         first["scheduled_token_counts"][0] = 1919
         first["dispatches"][0] = {

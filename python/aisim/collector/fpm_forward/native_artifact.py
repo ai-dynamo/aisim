@@ -618,6 +618,10 @@ def _glm_request_lengths(
             raise ValueError(f"invalid GLM per-request lengths: {path}")
         return value
 
+    def balanced(total: int) -> list[int]:
+        common, remainder = divmod(total, batch)
+        return [common + int(slot < remainder) for slot in range(batch)]
+
     if decode:
         contexts = lengths(rows.get("context"), 3)
         prompts = lengths(rows.get("prompt"), 2)
@@ -625,10 +629,8 @@ def _glm_request_lengths(
             raise ValueError(f"GLM decode contexts disagree with the recorded prompts or point: {path}")
         if context_limit and max(contexts) > context_limit:
             raise ValueError(f"GLM request exceeds the producer's measured context limit: {path}")
-        if balanced_decode:
-            common, remainder = divmod(point["total_kv_read_tokens"], batch)
-            if contexts != [common + int(slot < remainder) for slot in range(batch)]:
-                raise ValueError(f"GLM decode prompts disagree with the producer's default context split: {path}")
+        if balanced_decode and contexts != balanced(point["total_kv_read_tokens"]):
+            raise ValueError(f"GLM decode prompts disagree with the producer's default context split: {path}")
         if not _same(rows.get("measured_decode_step"), 2):
             raise ValueError(f"GLM measured decode step must follow the first lockstep decode: {path}")
         expected = [[n] for n in prompts]
@@ -642,10 +644,16 @@ def _glm_request_lengths(
                 raise ValueError(f"invalid GLM prefill point rows: {path}")
             if lengths([p[0] for p in pairs], 1) != fresh or lengths([p[1] for p in pairs], 0) != prefixes:
                 raise ValueError(f"GLM request lengths disagree with the explicit prefill point rows: {path}")
+        elif point.get("partition") is not None:
+            raise ValueError(f"GLM prefill partition requires explicit executed rows: {path}")
         if sum(prefixes) != point["total_kv_read_tokens"] or sum(fresh) != point["total_prefill_tokens"]:
             raise ValueError(f"GLM prefill rows disagree with the point's prefix or new token totals: {path}")
         if any(n % CHUNK_ALIGN for n in fresh) or any(p % (block or CHUNK_ALIGN) for p in prefixes):
             raise ValueError(f"GLM prefill prompt specs violate the producer's request alignment: {path}")
+        if point.get("rows") is None and (
+            fresh != balanced(point["total_prefill_tokens"]) or prefixes != balanced(point["total_kv_read_tokens"])
+        ):
+            raise ValueError(f"GLM request lengths disagree with the producer's default prefill split: {path}")
         if context_limit and any(n + p > context_limit for n, p in zip(fresh, prefixes, strict=True)):
             raise ValueError(f"GLM request exceeds the producer's measured context limit: {path}")
         seeds = prefixes
@@ -659,8 +667,11 @@ def _glm_request_lengths(
         raise ValueError(f"GLM seed lengths must be aligned to the hash block: {path}")
     if "specs" in seed:
         segments = _glm_spec_lengths(seed["specs"], path)
-        if any(len(parts) != 1 for parts in segments) or (seeds is not None and segments != [[n] for n in seeds if n]):
-            raise ValueError(f"GLM seed prompt specs disagree with the seed lengths: {path}")
+        if any(len(parts) != 1 for parts in segments) or (
+            seeds is not None
+            and seed["specs"] != [[[131 * slot + 17 * point["benchmark_id"], n]] for slot, n in enumerate(seeds) if n]
+        ):
+            raise ValueError(f"GLM seed prompt specs disagree with the seed lengths or slot offsets: {path}")
     return expected, seeds
 
 
@@ -705,27 +716,42 @@ def _glm_attempt_specs(
                         and ids[slot][len(stem) :].isdecimal()
                     ):
                         raise ValueError(f"GLM cold prefill cache salt disagrees with its recorded request: {path}")
-    if seeds is not None:
-        slots = [i for i, n in enumerate(seeds) if n]
-        if "specs" in seed and any(
-            parts[slot][0][0] != seeded[0][0] for slot, seeded in zip(slots, seed["specs"], strict=True)
-        ):
-            raise ValueError(f"GLM prompt rotation disagrees with its seeded prefix: {path}")
-        if "request_ids" in seed:
-            ids = seed["request_ids"]
-            if not isinstance(ids, list) or len(ids) != len(slots):
-                raise ValueError(f"GLM cache salts do not match the seeded request slots: {path}")
-            for slot, request_id in zip(slots, ids, strict=True):
-                # The seed records its injected request ID, whose namespace also keys its cache salt.
-                prefix, separator, sequence = (
-                    request_id.rpartition("-seed-") if isinstance(request_id, str) else ("", "", "")
-                )
-                if (
-                    not separator
-                    or not sequence.isdecimal()
-                    or salts[slot] != f"{prefix}-p{point['benchmark_id']}-s{slot}"
-                ):
-                    raise ValueError(f"GLM cache salt disagrees with its seeded prefix: {path}")
+    if seeds is None:
+        return
+    slots = [i for i, n in enumerate(seeds) if n]
+    if "specs" in seed and any(
+        parts[slot][0][0] != seeded[0][0] for slot, seeded in zip(slots, seed["specs"], strict=True)
+    ):
+        raise ValueError(f"GLM prompt rotation disagrees with its seeded prefix: {path}")
+    if "request_ids" not in seed:
+        return
+    ids = seed["request_ids"]
+    if not isinstance(ids, list) or len(ids) != len(slots):
+        raise ValueError(f"GLM cache salts do not match the seeded request slots: {path}")
+    if not ids:
+        return
+    namespace, _, sequence = ids[0].rpartition("-seed-") if isinstance(ids[0], str) else ("", "", "")
+    if not namespace or not sequence.isascii() or not sequence.isdecimal():
+        raise ValueError(f"invalid GLM seed request IDs: {path}")
+    # One injector allocates consecutive request IDs, first for the seed and then for each full attempt.
+    first = int(sequence)
+    if ids != [f"{namespace}-seed-{first + index}" for index in range(len(ids))]:
+        raise ValueError(f"GLM seed request IDs disagree with the injected slot order: {path}")
+    attempt = stage.get("attempt")
+    for slot, length in enumerate(seeds):
+        salt = f"{namespace}-p{point['benchmark_id']}-s{slot}"
+        if point["point_type"] == "prefill" and not length:
+            salt += f"-r{attempt}"
+        if salts[slot] != salt:
+            raise ValueError(f"GLM cache salt disagrees with its seeded prefix: {path}")
+    if "request_ids" in stage and type(attempt) is int:
+        start = first + len(ids) + attempt * len(seeds)
+        if stage["request_ids"] != [f"{namespace}-r{attempt}-{start + slot}" for slot in range(len(seeds))]:
+            raise ValueError(f"GLM repetition request IDs disagree with its seed and slot order: {path}")
+    if "started_unix_ns" in stage and (
+        type(stage["started_unix_ns"]) is not int or stage["started_unix_ns"] < seed["completed_unix_ns"]
+    ):
+        raise ValueError(f"GLM repetition start contradicts its recorded seed completion: {path}")
 
 
 def _glm_prefill_routes_fit(parents: list[Counter[int]], available: dict[int, int], destinations: list[int]) -> bool:
@@ -968,8 +994,8 @@ def _validate_glm_rejected_outputs(
     """Match the producer's ordered FPMs and prefill chunks to the same positive scheduler outputs."""
     events = []
     decode = point["point_type"] == "decode"
-    prompts = sorted(sum(parts) for parts in specs) if decode else []
-    available_contexts = Counter(p + step for p in prompts for step in (0, 1))
+    prompts = sorted(sum(parts) for parts in specs)
+    available_contexts = Counter(p + step for p in prompts for step in (0, 1)) if decode else Counter()
     remaining = 2 * point["batch_size"]
     if decode and sum(counts) - sum(low for low, _ in chunks) != remaining:
         raise ValueError(
@@ -992,15 +1018,10 @@ def _validate_glm_rejected_outputs(
         ):
             raise ValueError(f"GLM rejected forward contradicts its recorded phase or scheduled requests: {path}")
         remaining -= decodes
-        variance = "var_decode_kv_tokens" if decode else "var_prefill_length"
-        singleton = (decodes if decode else prefills) == 1
-        if (decode and remaining < 0) or (
-            singleton
-            and variance in scheduled
-            and (type(scheduled[variance]) not in (int, float) or scheduled[variance] != 0)
-        ):
-            raise ValueError(f"GLM rejected forward contradicts its request count or variance: {path}")
         if decode:
+            variance = scheduled.get("var_decode_kv_tokens", 0)
+            if remaining < 0 or (decodes == 1 and (type(variance) not in (int, float) or variance != 0)):
+                raise ValueError(f"GLM rejected forward contradicts its request count or variance: {path}")
             # Each request gets two pure or mixed decode steps, reading p or p+1 cached tokens.
             context = scheduled.get("sum_decode_kv_tokens")
             if type(context) is not int or not _glm_decode_context_possible(prompts, decodes, context):
@@ -1016,6 +1037,19 @@ def _validate_glm_rejected_outputs(
                 available_contexts.subtract(p + offset for p in prompts)
             if any(value < 0 for value in available_contexts.values()):
                 raise ValueError(f"GLM rejected decode contexts contradict the remaining request steps: {path}")
+        else:
+            # Dynamo measures complete prompt lengths. An anonymous subset's variance is bounded by its range.
+            observed = scheduled.get("var_prefill_length")
+            upper = (prompts[-1] - prompts[0]) ** 2 / 4
+            if (
+                type(observed) not in (int, float)
+                or not 0 <= observed <= upper * (1 + 1e-9)
+                or (prefills == 1 and observed != 0)
+                or (
+                    prefills == len(prompts) and not math.isclose(observed, statistics.pvariance(prompts), rel_tol=1e-9)
+                )
+            ):
+                raise ValueError(f"GLM rejected prefill variance contradicts the recorded prompt lengths: {path}")
         tokens = fresh + decodes
         sample = fpm.get("benchmark_sample")
         graph = sample.get("cudagraph") if isinstance(sample, dict) else None
@@ -1206,7 +1240,21 @@ def _validate_glm_repetitions(
         raise ValueError(f"{error}: invalid prefix seed evidence: {path}")
     expected_specs, seeds = _glm_request_lengths(record, point, seed, block, path, balanced_decode, context_limit)
     # The writer skips the seed stage when no request has a prefix to seed.
+    start = seed.get("started_unix_ns")
+    if "started_unix_ns" in seed and (type(start) is not int or start <= 0):
+        raise ValueError(f"{error}: invalid prefix seed start: {path}")
+    if seeds and any(seeds):
+        end = seed.get("completed_unix_ns")
+        if (
+            not {"lengths", "specs", "request_ids", "prefill_chunks"} <= seed.keys()
+            or start is None
+            or type(end) is not int
+            or end < start
+        ):
+            raise ValueError(f"{error}: positive prefix seed lacks its recorded requests or completion: {path}")
     if "prefill_chunks" in seed or "completed_unix_ns" in seed:
+        if seeds is not None and not any(seeds):
+            raise ValueError(f"{error}: zero-length prefix seed claims a completed preparation stage: {path}")
         _validate_glm_chunks(seed, path, point, expected=expected_specs, seed=True, seeds=seeds)
     rejected = record.get("rejected_repetitions", [])
     if not isinstance(rejected, list) or any(not isinstance(attempt, dict) for attempt in rejected):
