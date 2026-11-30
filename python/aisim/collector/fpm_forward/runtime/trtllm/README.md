@@ -47,6 +47,12 @@ loader, `observer.py` and the upstream `py_executor.py`. It is not the
 collector's `aisimulate-runtime-instrumentation-imports/v1` binding, and the
 vLLM runtime observation importer rejects it. Inspect the rank
 records to confirm contiguous iteration IDs, per-rank timings, shape, counter
-bounds and the out-of-span diagnostic. The leader is the only process that
-publishes the native rank artifact. The integrated launch and publication
+bounds and the out-of-span diagnostic.
+
+The rank that writes its record second publishes the native rank artifact once
+both rank records exist. An exclusive `publish.lock` in the session directory
+lets only one rank publish. The leader publishes alone when its own record
+already names a reason. At shutdown it waits up to 30 seconds for the peer's
+record, then publishes without it, which reports `rank_boundary_mismatch`.
+The integrated launch and publication
 qualification are tracked separately in AISIM-2520 PR 3.
