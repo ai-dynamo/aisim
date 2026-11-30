@@ -25,6 +25,7 @@ import copy
 import itertools
 import math
 import re
+from collections import Counter, deque
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -76,6 +77,12 @@ _SEMANTICS = {
 # common KVCacheTensor.size, binding each layer the 4D [B, H, N, C] view from
 # v1/kv_cache_interface.py:create_kv_cache_views (L377-L441).
 _LAYER_STRIDED_VERSIONS = frozenset({"0.32.0"})
+# v0.32.0 GPUModelRunner initializes its kernel sizes in worker/utils.py and creates views in kv_cache_interface.py.
+_V032_GPU_ALLOCATOR_SOURCES = {
+    "vllm/v1/worker/gpu_model_runner.py": "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
+    "vllm/v1/worker/utils.py": "85b23497017e5db07ea8f3fa56807c44dd7dd269f1977031bd86acdadfb0b5ec",
+    "vllm/v1/kv_cache_interface.py": "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
+}
 _VIEW_FIELDS = ("shape", "stride_bytes", "element_size_bytes", "block_axis", "kernel_block_size_tokens")
 # The released worker inherits its lifecycle hook, which calls the observer that records the raw KVCacheTensor plan.
 _HYBRID_RAW_WRITER_IMPORTS = {
@@ -813,7 +820,11 @@ def _layer_strided_views(
 
 
 def _physical_views(
-    cache: dict[str, Any], scheduled: dict[str, Any], precision: str, runtime_version: str
+    cache: dict[str, Any],
+    scheduled: dict[str, Any],
+    precision: str,
+    runtime_version: str,
+    record: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     _same(cache.get("semantics"), _SEMANTICS, "supported allocation semantics")
     accounting = runtime_memory.validate_shared_pool_accounting(cache, scheduled)
@@ -913,8 +924,21 @@ def _physical_views(
         _layer_strided_views(allocations, tensors, storages, layer_groups, count, precision, kernels)
         return groups, accounting
     if runtime_version in _LAYER_STRIDED_VERSIONS:
+        runner = cache.get("model_runner") or {}
+        sources = record["runtime"].get("source_files", {}) if record else {}
+        stock_allocator = (
+            isinstance(runner, dict)
+            and runner.get("class") == "vllm.v1.worker.gpu_model_runner.GPUModelRunner"
+            and all(sources.get(path) == digest for path, digest in _V032_GPU_ALLOCATOR_SOURCES.items())
+        )
         covered, used_storage = _layer_strided_allocations(
-            allocations, storages, tensors, layer_groups, count=count, precision=precision
+            allocations,
+            storages,
+            tensors,
+            layer_groups,
+            count=count,
+            precision=precision,
+            stock_record=record if stock_allocator else None,
         )
     else:
         covered, used_storage = _shared_slot_allocations(
@@ -1079,7 +1103,7 @@ def _shared_slot_allocations(
 
 
 def _validate_raw_allocations(worker: dict[str, Any]) -> None:
-    """Match named entries in the raw v0.33 plan one-to-one with its bound allocation views."""
+    """Match each raw allocation with a distinct bound view using the fields its writer retained."""
     binding = worker.get("instrumentation_binding", {})
     imports = binding.get("imports", {})
     complete_plan = (
@@ -1105,19 +1129,62 @@ def _validate_raw_allocations(worker: dict[str, Any]) -> None:
         # Older raw writers did not record allocation layer lists.
         return
     unmatched = {tuple(row["layers"]): row for row in cache["tensor_allocations"] if "layers" in row}
+    fields = ("offset", "layer_stride", "block_stride", "size")
+    anonymous = []
     for raw in rows:
+        if "shared_by" in raw or any(type(raw[field]) is not int for field in fields if field in raw):
+            raise ValueError("raw cache allocation has invalid layer-strided geometry")
+        if "layers" not in raw and not complete_plan:
+            anonymous.append({field: raw[field] for field in fields if field in raw})
+            continue
         names = raw.get("layers")
-        if not isinstance(names, list) or any(not isinstance(name, str) for name in names) or "shared_by" in raw:
+        if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
             raise ValueError("raw cache allocation lacks a valid layer list")
         bound = unmatched.pop(tuple(names), None)
         if bound is None or any(
-            type(raw.get(field)) is not int or raw[field] != bound.get(field)
-            for field in ("offset", "layer_stride", "block_stride", "size")
-            if complete_plan or field in raw
+            raw.get(field) != bound.get(field) for field in fields if complete_plan or field in raw
         ):
             raise ValueError("raw cache allocation contradicts the bound tensor allocation")
-    if unmatched:
-        raise ValueError("raw cache allocation plan omits a bound tensor allocation")
+    if not _anonymous_allocations_match(anonymous, list(unmatched.values())):
+        raise ValueError("raw cache allocation plan contradicts the bound tensor allocations")
+
+
+def _anonymous_allocations_match(raw: list[dict], bound: list[dict]) -> bool:
+    if len(raw) != len(bound):
+        return False
+    if not raw:
+        return True
+    fields = tuple(raw[0])
+    if all(row.keys() == raw[0].keys() for row in raw):
+        # The default _raw_cache(config) writer projects the same scalar fields from every row.
+        return Counter(tuple(row[key] for key in fields) for row in raw) == Counter(
+            tuple(row[key] for key in fields) for row in bound
+        )
+    # Different projections can overlap. Reassign earlier matches along an augmenting path
+    # so a raw row's position never decides whether the saved allocation is valid.
+    owners: dict[int, int] = {}
+    assignments: dict[int, int] = {}
+    for start in range(len(raw)):
+        queue = deque([start])
+        parent = {}
+        free = None
+        while queue and free is None:
+            left = queue.popleft()
+            for right, row in enumerate(bound):
+                if right in parent or any(row[key] != value for key, value in raw[left].items()):
+                    continue
+                parent[right] = left
+                if right not in owners:
+                    free = right
+                    break
+                queue.append(owners[right])
+        if free is None:
+            return False
+        while free is not None:
+            left = parent[free]
+            owners[free] = left
+            free, assignments[left] = assignments.get(left), free
+    return True
 
 
 def _layer_strided_allocations(
@@ -1128,6 +1195,7 @@ def _layer_strided_allocations(
     *,
     count: int,
     precision: str,
+    stock_record: dict[str, Any] | None,
 ) -> tuple[set[str], set[str]]:
     """vLLM 0.32 plan: layer ``layers[l]``'s block ``b`` starts at ``offset + l*layer_stride + b*block_stride``.
 
@@ -1138,6 +1206,9 @@ def _layer_strided_allocations(
     byte. Tensors at different offsets must not overlap; vLLM interleaves them
     only for mixed-spec groups, which have no audited mapping here.
     """
+    if len(storages) != 1:
+        raise ValueError("vLLM 0.32 layer-strided allocations require one GPU backing storage")
+    group_kernels = {}
     covered: set[str] = set()
     used_storage: set[str] = set()
     alias_sets: dict[tuple[str, int], list[tuple[int, dict[str, Any], int, int]]] = {}
@@ -1156,6 +1227,36 @@ def _layer_strided_allocations(
         offset = _nonnegative(allocation.get("offset"), "allocation byte offset")
         first = tensors[names[0]]
         ratio, _span = _checked_view(first, group, count, precision)
+        if len(first["shape"]) != 4 or first["block_axis"] != 0:
+            raise ValueError("vLLM 0.32 layer-strided views require four dimensions with the block axis first")
+        if stock_record is not None:
+            kernels = stock_record["cache"]["model_runner"].get("kernel_block_sizes")
+            kernel = first["kernel_block_size_tokens"]
+            if group_kernels.setdefault(group_id, kernel) != kernel or (
+                kernels is not None
+                and (
+                    not isinstance(kernels, list)
+                    or len(kernels) != len(stock_record["cache"]["groups"])
+                    or type(kernels[group_id]) is not int
+                    or kernels[group_id] != kernel
+                )
+            ):
+                raise ValueError("initialized kernel block size contradicts the recorded vLLM GPU view")
+            if ratio > 1:
+                _, heads, kernel_states, content = first["shape"]
+                states, remainder = divmod(block_stride, heads * content * first["element_size_bytes"])
+                raw_groups = stock_record.get("raw_cache_config", {}).get("groups", [])
+                # A compressed spec stores floor(manager_states / ratio) states per kernel block.
+                # A fixed-state spec stores one state for both block sizes.
+                if (
+                    block_stride > layer_stride
+                    or block_stride != group["spec_page_size_bytes"]
+                    or remainder
+                    or (states // ratio != kernel_states and (states, kernel_states) != (1, 1))
+                    or group.get("page_size_padded") is not None
+                    or (group_id < len(raw_groups) and raw_groups[group_id].get("page_size_padded") is not None)
+                ):
+                    raise ValueError("kernel block splitting requires dense unpadded pages in the vLLM GPU allocation")
         for index, name in enumerate(names):
             view = tensors[name]
             observed_offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
@@ -1649,6 +1750,7 @@ def _configuration(
                 scheduler["cache"],
                 runtime_memory._resolved_cache_dtype(worker["resolved_config"]),
                 release,
+                worker,
             )
             _validate_raw_allocations(worker)
 

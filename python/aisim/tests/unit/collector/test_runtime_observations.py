@@ -504,6 +504,7 @@ def observation_fixture(
     layout="attention",
     decode_prefix_caching=True,
     checkpoint=None,
+    runtime_sources=None,
 ):
     """Synthetic source, rank and runtime records; no GPU or runtime qualification.
 
@@ -517,7 +518,9 @@ def observation_fixture(
     root.mkdir(parents=True, exist_ok=True)
     path, manifest = _manifest(root)
     manifest["runtime"]["version"] = version
-    manifest["runtime"]["source_files"] = {"vllm/v1/core/block_pool.py": "b" * 64}
+    manifest["runtime"]["source_files"] = (
+        {"vllm/v1/core/block_pool.py": "b" * 64} if runtime_sources is None else runtime_sources
+    )
     path.write_text(json.dumps(manifest))
     bundle = load_instrumentation(path)
     model = root / "model.json"
@@ -1490,10 +1493,99 @@ def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, head
             }
 
 
-def _strided_fixture(root, version="0.32.0", **layout):
-    path, launch = observation_fixture(root, dense=True, version=version)
+def _strided_fixture(root, version="0.32.0", *, runtime_sources=None, **layout):
+    path, launch = observation_fixture(root, dense=True, version=version, runtime_sources=runtime_sources)
     _mutate(path, lambda record: _layer_strided(record, **layout))
     return path, launch
+
+
+@pytest.mark.parametrize(
+    "layout,kernel,recorded_kernel,runner,change,valid",
+    [
+        ("BLHNC", 8, 8, "GPUModelRunner", None, False),
+        ("BLHNC", 16, 16, "GPUModelRunner", None, True),
+        ("LBHNC", 8, 8, "GPUModelRunner", None, True),
+        ("LBHNC", 16, 16, "GPUModelRunner", None, True),
+        ("LBHNC", 8, 16, "GPUModelRunner", None, False),
+        ("BLHNC", 8, 8, "CustomRunner", None, True),
+        ("BLHNC", 8, 8, "GPUModelRunner", "vllm/v1/worker/utils.py", True),
+        ("BLHNC", 8, 8, "GPUModelRunner", "vllm/v1/worker/gpu_model_runner.py", True),
+        ("BLHNC", 8, 8, "GPUModelRunner", "vllm/v1/kv_cache_interface.py", True),
+        ("BLHNC", 8, None, "GPUModelRunner", None, False),
+        ("LBHNC", 8, None, "GPUModelRunner", None, True),
+        ("LBHNC", 8, 8, "GPUModelRunner", "padded", False),
+        ("LBHNC", 16, 16, "GPUModelRunner", "padded", True),
+        ("LBHNC", 8, 8, "GPUModelRunner", "declared_padding", False),
+        ("LBHNC", 16, None, "GPUModelRunner", "two_rows", True),
+        ("LBHNC", 16, None, "GPUModelRunner", "two_kernel_sizes", False),
+    ],
+)
+def test_stock_vllm_032_split_blocks_before_import_and_compaction(
+    tmp_path, layout, kernel, recorded_kernel, runner, change, valid
+):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    # Hashes of the installed allocator, runner and view constructor at vLLM 5df63a720.
+    sources = {
+        "vllm/v1/worker/utils.py": "85b23497017e5db07ea8f3fa56807c44dd7dd269f1977031bd86acdadfb0b5ec",
+        "vllm/v1/worker/gpu_model_runner.py": "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
+        "vllm/v1/kv_cache_interface.py": "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
+    }
+    if change in sources:
+        sources[change] = "a" * 64
+    path, launch = _strided_fixture(tmp_path, layout=layout, kernel=kernel, runtime_sources=sources)
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+    resources = original["resources"]
+
+    def identify(record):
+        if record["kind"] == "worker":
+            record["cache"]["model_runner"] = {"class": f"vllm.v1.worker.gpu_model_runner.{runner}"}
+            if recorded_kernel is not None:
+                record["cache"]["model_runner"]["kernel_block_sizes"] = [recorded_kernel]
+            if change == "padded":
+                for view in record["cache"]["layer_tensors"].values():
+                    view["shape"][-1] //= 2
+            if change == "declared_padding":
+                page = record["cache"]["groups"][0]["spec_page_size_bytes"]
+                record["raw_cache_config"] = {"groups": [{"page_size_padded": page}]}
+            if change in ("two_rows", "two_kernel_sizes"):
+                cache = record["cache"]
+                (allocation,) = cache["tensor_allocations"]
+                cache["tensor_allocations"] = [
+                    {**allocation, "layers": [name], "offset": i * allocation["layer_stride"]}
+                    for i, name in enumerate(allocation["layers"])
+                ]
+                if change == "two_kernel_sizes":
+                    view = cache["layer_tensors"][allocation["layers"][1]]
+                    view["shape"][0] *= 2
+                    view["shape"][2] //= 2
+                    view["stride_bytes"][0] //= 2
+                    view["stride_bytes"][1] //= 2
+                    view["kernel_block_size_tokens"] //= 2
+
+    _mutate(path, identify)
+    imported = validate_observations(path, launch)["tp2"]
+    assert (imported["status"] == "complete") == valid, imported["diagnostics"]
+    # Detached evidence also enters replay and the public profile saver without rerunning indexed import.
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    for artifact in provenance["artifacts"]:
+        identify(artifact["evidence"])
+    resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+
+    def bind():
+        _runtime.GroupedPdObservation("decode", (resources["runtime_memory"]["provenance"], None, "auto"))
+
+    if valid:
+        bind()
+        _merge_resources([resources], {}, source_references=True)
+    else:
+        assert "kernel block" in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            bind()
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
 
 
 @pytest.mark.parametrize("layout", sorted(_LAYOUTS))
@@ -1511,6 +1603,63 @@ def test_vllm_032_layer_strided_plan_imports_every_layout(tmp_path, layout, grou
     assert [group.num_layers for group in resources.cache_groups] == [2] * len(groups)
     assert {group.page_size_bytes for group in resources.cache_groups} == {512}
     _runtime.GroupedPdObservation("decode", (resources.runtime_memory.provenance, None, "auto"))
+
+
+@pytest.mark.parametrize("mutation", ["block_axis", "rank", "storages"])
+def test_vllm_032_typed_attention_layout_cannot_drop_its_binding(tmp_path, mutation):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = _strided_fixture(tmp_path, layout="BLHNC", heads=1, content=16)
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        if mutation == "storages":
+            (allocation,) = cache["tensor_allocations"]
+            (storage,) = cache["storages"]
+            page, size = allocation["block_stride"] // 2, storage["size_bytes"] // 2
+            cache["storages"], cache["tensor_allocations"] = [], []
+            for i, name in enumerate(allocation["layers"]):
+                key = f"storage{i}"
+                cache["storages"].append({**storage, "storage_id": key, "size_bytes": size, "pointer": 1024 + i * size})
+                cache["tensor_allocations"].append(
+                    {
+                        **allocation,
+                        "storage_id": key,
+                        "layers": [name],
+                        "size": size,
+                        "layer_stride": size,
+                        "block_stride": page,
+                    }
+                )
+                view = cache["layer_tensors"][name]
+                view.update(storage_id=key, storage_offset_bytes=0)
+                view["stride_bytes"][0] = page
+        else:
+            for view in cache["layer_tensors"].values():
+                for field in ("shape", "stride_bytes"):
+                    if mutation == "block_axis":
+                        view[field][0], view[field][1] = view[field][1], view[field][0]
+                    else:
+                        view[field].pop(1)  # Removing a singleton head preserves every byte offset.
+                view["block_axis"] = int(mutation == "block_axis")
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    assert imported["status"] == "incomplete", imported["diagnostics"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    resources = original["resources"]
+    provenance = json.dumps(original["provenance"])
+    resources["runtime_memory"]["provenance"] = provenance
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("decode", (provenance, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([resources], {}, source_references=True)
 
 
 @pytest.mark.parametrize("field", ["cache", "raw_cache_config"])
@@ -1665,12 +1814,33 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         _merge_resources([resources], {}, source_references=True)
 
 
-@pytest.mark.parametrize("plan", ["reordered", "duplicate", "omitted", "empty"])
-def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, plan):
+@pytest.mark.parametrize(
+    "plan",
+    [
+        "reordered",
+        "duplicate",
+        "omitted",
+        "empty",
+        "scalar_only",
+        "scalar_extra",
+        "scalar_changed",
+        "mixed",
+        "mixed_reversed",
+        "mixed_duplicate",
+        "mixed_duplicate_reversed",
+    ],
+)
+def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, plan):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "fpm_memory_observer", legacy)
+    from collector.fpm_forward.runtime.instrumentation.observer import _raw_cache
+
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
 
-    path, launch = observation_fixture(tmp_path, layout="mamba_hybrid")
+    path, launch = observation_fixture(tmp_path, layout="glm_tp4" if plan.startswith("mixed") else "mamba_hybrid")
     original = validate_observations(path, launch)["tp2"]
     assert original["status"] == "complete", original["diagnostics"]
 
@@ -1680,7 +1850,32 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
         fields = ("layers", "offset", "size", "block_stride", "layer_stride")
         raw = [{key: row[key] for key in fields} for row in reversed(record["cache"]["tensor_allocations"])]
         assert len(raw) > 1
-        if plan == "duplicate":
+        if plan.startswith("scalar_"):
+            config = SimpleNamespace(
+                num_blocks=record["cache"]["num_blocks"],
+                kv_cache_groups=[],
+                kv_cache_tensors=[SimpleNamespace(**row) for row in raw],
+            )
+            raw = _raw_cache(config)["tensor_allocations"]
+            assert all(row.keys() == {"offset", "size", "block_stride"} for row in raw)
+        if plan.startswith("mixed"):
+            zero = next(row for row in reversed(raw) if row["offset"] == 0)
+            other = next(row for row in raw if row["offset"] > 0)
+            raw.remove(zero)
+            raw.remove(other)
+            # Both rows share block_stride and size. Only one can satisfy the specific offset.
+            # The two anonymous projections still have to bind distinct allocations.
+            flexible = {"size": zero["size"], "block_stride": zero["block_stride"]}
+            specific = {"size": zero["size"], "offset": zero["offset"]}
+            if "duplicate" in plan:
+                flexible = {"block_stride": other["block_stride"], "offset": other["offset"]}
+                specific["offset"] = other["offset"]
+            raw.extend([specific, flexible] if plan.endswith("reversed") else [flexible, specific])
+        elif plan == "scalar_extra":
+            raw.append(raw[0])
+        elif plan == "scalar_changed":
+            raw[0]["block_stride"] += 1
+        elif plan == "duplicate":
             raw[1] = raw[0]
         elif plan == "omitted":
             raw.pop()
@@ -1695,7 +1890,7 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
         edit(artifact["evidence"])
     memory = resources["runtime_memory"]
     memory["provenance"] = json.dumps(original["provenance"])
-    if plan == "reordered":
+    if plan in ("reordered", "scalar_only", "mixed", "mixed_reversed"):
         assert imported["status"] == "complete", imported["diagnostics"]
         _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
         _merge_resources([resources], {}, source_references=True)
