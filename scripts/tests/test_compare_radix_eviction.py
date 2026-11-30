@@ -123,9 +123,10 @@ class CompareRadixTests(unittest.TestCase):
                         "advance during baseline build",
                     )
                 if not missing_output:
-                    Path(kwargs["env"]["AISIM_EVICTION_EVIDENCE_OUTPUT"]).write_text(
-                        json.dumps([] if empty_output else observations)
+                    output_variable = (
+                        "AISIM_LIFECYCLE_EVIDENCE_OUTPUT" if lifecycle else "AISIM_EVICTION_EVIDENCE_OUTPUT"
                     )
+                    Path(kwargs["env"][output_variable]).write_text(json.dumps([] if empty_output else observations))
                 return subprocess.CompletedProcess(command, 0)
 
             argv = [

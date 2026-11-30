@@ -115,7 +115,7 @@ def main() -> None:
             "CARGO_BUILD_JOBS": "2",
             "CARGO_TARGET_DIR": str(target_root / "radix-evidence" / snapshot_id),
             "CARGO_INCREMENTAL": "0",
-            "AISIM_EVICTION_EVIDENCE_OUTPUT": str(observed),
+            "AISIM_LIFECYCLE_EVIDENCE_OUTPUT" if lifecycle else "AISIM_EVICTION_EVIDENCE_OUTPUT": str(observed),
             "AISIM_EVICTION_EVIDENCE_SIDE": side,
         }
         with (work / f"{side}.log").open("w") as log:

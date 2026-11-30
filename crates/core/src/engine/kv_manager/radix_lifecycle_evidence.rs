@@ -149,7 +149,7 @@ fn radix_lifecycle_matches_recorded_behavior() {
     mgr.abort(active);
     mgr.evict(24);
     assert_eq!(mgr.cache.available_tokens(), 24);
-    if let Ok(path) = std::env::var("AISIM_EVICTION_EVIDENCE_OUTPUT") {
+    if let Ok(path) = std::env::var("AISIM_LIFECYCLE_EVIDENCE_OUTPUT") {
         std::fs::write(
             path,
             serde_json::to_string_pretty(&observations).unwrap() + "\n",

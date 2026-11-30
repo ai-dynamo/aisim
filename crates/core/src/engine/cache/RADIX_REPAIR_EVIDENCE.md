@@ -182,9 +182,10 @@ reintroduce a path walk at every growth step.
 
 The probe has its own `AISIM_GROWTH_ANCESTOR_EVIDENCE_OUTPUT` writer. The
 completion-only probe uses `AISIM_COMPLETION_EVIDENCE_OUTPUT`; ordinary lifecycle
-comparisons keep `AISIM_EVICTION_EVIDENCE_OUTPUT`. Selecting all probes in one
-run cannot overwrite another probe's evidence. Manual ignored benchmarks still
-use the original variable when explicitly selected individually.
+comparisons use `AISIM_LIFECYCLE_EVIDENCE_OUTPUT`, while selection comparisons
+use `AISIM_EVICTION_EVIDENCE_OUTPUT`. Selecting all probes in one run keeps
+their evidence separate. Manual ignored benchmarks still use the selection
+variable when explicitly selected individually.
 
 For a new comparison, pin `completion_probe` in the preceding recipe to the
 commit containing the new probe, use
