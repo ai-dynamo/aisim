@@ -544,6 +544,19 @@ class _FakeEngine:
             first["extend_lens"][0] += 1
         elif fault == "wrong_prefix_lens":
             first["prefix_lens"][0] += 1
+        elif fault == "tokens_traded":
+            # FAKE: the first request has one cached token fewer and computes one more; the second makes up
+            # for it. Both sums of the line stay the planned ones.
+            assert len(rids) > 1 and first["extend_lens"][1] > 1, "a trade needs two requests of two new tokens"
+            first["prefix_lens"][0] -= 1
+            first["extend_lens"][0] += 1
+            first["prefix_lens"][1] += 1
+            first["extend_lens"][1] -= 1
+        elif fault == "uneven_extend_lens":
+            # FAKE: one request computes a token more and another a token fewer. The sum stays the planned one.
+            assert len(rids) > 1 and first["extend_lens"][1] > 1, "this needs two requests of two new tokens"
+            first["extend_lens"][0] += 1
+            first["extend_lens"][1] -= 1
         elif fault == "line_missed_the_cache":
             first["extend_lens"] = [len(prompt) for prompt in prompts]
             first["prefix_lens"] = [0] * len(prompts)
@@ -1355,6 +1368,28 @@ def test_cached_tokens_of_the_measured_batch_that_differ_from_the_plan_restage_t
     )
 
 
+def test_requests_of_the_kept_batch_that_trade_tokens_restage_the_point(tmp_path):
+    # FAKE: the first request has one cached token fewer than planned and computes one more, and the second
+    # makes up for it, so both sums of the recorder line are the planned ones. Each request is held to the
+    # shape of the point: it is staged again as after an eviction, and fails as one on the second miss.
+    victim = _victim(_plan_only(tmp_path, "prefill"))
+    once = _start(tmp_path / "once", "prefill", faults={(victim.benchmark_id, "meas", 0): "tokens_traded"})
+    assert _assert_accepted(once)["producer"]["restaged_points"] == [victim.benchmark_id]
+
+    faults = {(victim.benchmark_id, "meas", attempt): "tokens_traded" for attempt in (0, 1)}
+    twice = _start(tmp_path / "twice", "prefill", faults=faults)
+    last = twice.calls_of(victim.benchmark_id, "meas")[-1]
+    (line,) = [line for line in twice.rank_lines(0) if set(line["rids"]) & set(last.rids)]
+    planned = (victim.batch_size * victim.cached_tokens, victim.batch_size * victim.new_tokens)
+    assert (sum(line["prefix_lens"]), line["extend_num_tokens"]) == planned
+    _assert_point_failed(
+        twice,
+        victim,
+        f"real_seed_cache_validation_failed: a request of the kept batch (seq {line['seq']}) has "
+        f"{victim.cached_tokens - 1} cached tokens, the point plans {victim.cached_tokens} for each",
+    )
+
+
 def test_a_kept_batch_that_missed_the_cache_is_restaged_and_not_blamed_on_its_token_count(tmp_path):
     # The recorder line of the kept batch says that nothing was cached and every prompt was computed whole,
     # while the responses report the planned counts. Two counters then differ from the plan. The cached tokens
@@ -1386,7 +1421,8 @@ _RECORDER = "recorder_fault: sched-4100.jsonl"
 # The reasons are filled in from the victim and from the FAKE leader log. "{seq}" is the seq of the first batch
 # of the faulty call, "{b}" the batch size, "{bn}" the planned new tokens of the batch, "{p}" the prompt tokens
 # of a request, "{m}" the output tokens asked for and "{e}" the tokens a request computes in the extend batch
-# of a decode run. A digit after a name is added, and a zero subtracts one: "{b1}" is b + 1, "{b0}" is b - 1.
+# of a decode run. "{n}" is the planned new tokens of one request. A digit after a name is added, and a zero
+# subtracts one: "{b1}" is b + 1, "{b0}" is b - 1.
 _FOREIGN_IN_EXTEND = (
     _SIZE + ": the extend batch (seq {seq}) holds {b1} request(s), 1 of them foreign, "
     "expected exactly the {b} of the call"
@@ -1396,6 +1432,7 @@ _CHUNKED = _TOKENS + ": {rid0} is in 2 extend batches: the request was chunked"
 _DECODE_AFTER = _TOKENS + ": a DECODE batch (seq {seq1}) holds requests of a one-token call"
 _TOKENS_REPORTED = _TOKENS + ": the extend batch (seq {seq}) reports {bn1} computed tokens and its requests sum to {bn}"
 _TOKENS_COUNTED = _TOKENS + ": sum_prefill_tokens is {bn1} in the kept batch, the point plans {bn}"
+_UNEVEN = _TOKENS + ": a request of the kept batch (seq {seq}) computes {n1} tokens, the point plans {n} for each"
 _PROMPT = _TOKENS + ": {rid0}: the engine reports {p1} prompt tokens, the prompt has {p}"
 _RETRACTED = _INCOMPLETE + ": {rid_last}: finish_type='length', completion_tokens={m} of {m}, num_retractions=1"
 _STOPPED = _INCOMPLETE + ": {rid0}: finish_type='stop', completion_tokens={m} of {m}, num_retractions=0"
@@ -1421,6 +1458,8 @@ PREFILL_FAULTS = [
     ("meas", "decode_follows", _DECODE_AFTER),
     ("meas", "wrong_extend_tokens", _TOKENS_REPORTED),
     ("meas", "wrong_extend_lens", _TOKENS_COUNTED),
+    # The sum is the planned one and the requests are not alike.
+    ("meas", "uneven_extend_lens", _UNEVEN),
     ("meas", "prompt_count", _PROMPT),
     ("seed", "prompt_count", _PROMPT),
     ("meas", "retraction", _RETRACTED),
@@ -1490,6 +1529,8 @@ def _fill(reason: str | None, fake: _FakeRun, victim: grid.Point, stage: str) ->
         b1=batch + 1,
         bn=planned_new,
         bn1=planned_new + 1,
+        n=victim.new_tokens,
+        n1=victim.new_tokens + 1,
         p=len(call.prompts[0]),
         p1=len(call.prompts[0]) + 1,
         m=call.max_new_tokens,
@@ -1585,6 +1626,30 @@ def test_a_fault_line_after_the_last_point_fails_a_run_that_has_every_row(tmp_pa
     assert fake.run.reason == "recorder_fault: sched-4100.jsonl: header: FAKE late fault (and 1 more)"
     on_disk = _assert_rejected(fake, "failed")
     assert on_disk["coverage"] == {"expected_points": last, "completed_points": last, "skipped_points": 0}
+
+
+def test_a_fault_line_read_before_a_call_fails_the_run_and_the_call_is_not_sent(tmp_path, monkeypatch):
+    # FAKE: the recorder writes a fault line after the seed of a point was checked, and the engine would
+    # raise in the warm shot. The run reports the fault, not the call that followed it.
+    victim = _victim(_plan_only(tmp_path, "prefill"))
+    fake = _start(tmp_path, "prefill", faults={(victim.benchmark_id, "warm", 0): "raise"}, execute=False)
+    real = content.request_id
+    written = []
+
+    def request_id_then_fault(run_id, benchmark_id, stage, attempt, rank, slot):
+        # The driver names the requests of a call just before it reads the logs for that call.
+        if (benchmark_id, stage) == (victim.benchmark_id, "warm") and not written:
+            written.append(stage)
+            record = {"type": "fault", "where": "process_batch_result", "error": "FAKE recorder fault"}
+            fake.engine.logs[0].write(record)
+        return real(run_id, benchmark_id, stage, attempt, rank, slot)
+
+    monkeypatch.setattr(content, "request_id", request_id_then_fault)
+    fake.execute()
+
+    assert written == ["warm"]
+    _assert_point_failed(fake, victim, _FAULT_LINE)
+    assert [call.key[1] for call in fake.calls_of(victim.benchmark_id)] == ["seed"]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2171,6 +2236,22 @@ def test_write_leaves_the_launcher_blocks_out_when_they_cannot_be_written(tmp_pa
     assert text.startswith("TypeError: producer is not JSON data: ")
     assert (on_disk["config"], on_disk["producer"]["omitted_launcher_blocks"]) == ({"mode": "decode"}, text)
     assert len(on_disk["results"]) == len(fake.built.points)
+
+
+def test_write_leaves_the_rows_out_when_no_artifact_can_hold_them(tmp_path):
+    # FAKE: a kept sample that is longer than the whole run. No artifact with that row can be built, with or
+    # without the launcher blocks, so the failed artifact is written without rows and the pod has its reason.
+    fake = _start(tmp_path, "prefill")
+    assert fake.run.status == "complete"
+    for fpm in fake.run._measurements[0]["rank_fpms"].values():
+        fpm["wall_time"] = 10.0
+
+    on_disk = _assert_rejected(fake, "failed")
+    text = fake.run.reason.removeprefix("internal_error: ")
+    assert text.startswith("ValueError: the measured steps sum to ")
+    assert (on_disk["error"], on_disk["results"]) == (fake.run.reason, [])
+    assert on_disk["coverage"]["completed_points"] == 0
+    assert on_disk["producer"]["omitted_launcher_blocks"] == text
 
 
 def test_write_writes_once(tmp_path, monkeypatch):

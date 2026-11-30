@@ -223,8 +223,10 @@ FORBIDDEN_TOP_LEVEL_KEYS = (
 
 # The four fpm keys this module owns, and two evidence keys that measurement_evidence.py reads with the vLLM
 # layout ("benchmark_measurement" raises when no measurement_protocol is present). Callers may not supply them.
+# "power" is refused with them: this producer measures none, and the validator rejects the key in an artifact
+# of this schema (native_artifact.py, ``_validate_fpm``).
 _FPM_CORE_KEYS = ("counter_id", "dp_rank", "wall_time", "scheduled_requests")
-_FPM_RESERVED_EVIDENCE_KEYS = ("benchmark_measurement", "benchmark_sample")
+_FPM_RESERVED_EVIDENCE_KEYS = ("benchmark_measurement", "benchmark_sample", "power")
 
 _POINT_INT_KEYS = ("benchmark_id", "total_prefill_tokens", "total_kv_read_tokens", "batch_size")
 _POINT_KEYS = ("point_type", *_POINT_INT_KEYS, "sample_reasons")
@@ -1114,6 +1116,12 @@ def _check_complete_payload(payload: dict[str, Any]) -> None:
     if recorded != measured:
         raise ValueError(
             f"{label}: timing.measured_iteration_seconds is {recorded!r}, the group times sum to {measured!r}"
+        )
+    # The validator's timing rule: the run took at least as long as its samples.
+    elapsed = timing.get("benchmark_elapsed_seconds")
+    if type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < measured:
+        raise ValueError(
+            f"{label}: timing.benchmark_elapsed_seconds is {elapsed!r}, the group times sum to {measured!r}"
         )
     mode = payload["config"].get("mode")
     if mode in (DECODE, AGG):

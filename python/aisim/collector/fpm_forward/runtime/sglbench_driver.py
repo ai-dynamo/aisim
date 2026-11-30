@@ -1528,8 +1528,9 @@ class BenchmarkRun:
         call_rids = [parts[rank].rids[slot] for slot in range(batch) for rank in range(size)]
         call_prompts = [parts[rank].prompts[slot] for slot in range(batch) for rank in range(size)]
         # The lines of earlier calls are read and dropped: the request ids of this call are new, so its
-        # batches can only be among the lines that follow.
-        self.logs.poll()
+        # batches can only be among the lines that follow. A fault line among them fails the run here,
+        # before the call is sent: after it, the call's own failure would be reported in its place.
+        self._require_no_fault()
         self._refuse_late_batches()
         self.logs.forget()
         try:
@@ -2113,6 +2114,21 @@ class BenchmarkRun:
                 "sum_decode_kv_tokens": 0,
             }
             _compare_counters(expected, observed, where)
+            # The sums can hold while two requests of the batch trade tokens: one that missed d tokens of its
+            # prefix computes d more, and another makes up for it. Every request of a point has the same
+            # shape, so each one is held to it. This comes after the sums, whose texts name the totals.
+            uneven = [count for count in prefix_lens if count != expected_cached]
+            if uneven:
+                raise _CacheMiss(
+                    f"{where}a request of the kept batch (seq {line['seq']}) has {uneven[0]} cached tokens, "
+                    f"the point plans {expected_cached} for each"
+                )
+            uneven = [count for count in extend_lens if count != new]
+            if uneven:
+                raise _Failure(
+                    f"{REASON_PREFILL_TOKENS}: {where}a request of the kept batch (seq {line['seq']}) computes "
+                    f"{uneven[0]} tokens, the point plans {new} for each"
+                )
         self._require_same_step([[line] for line in lines])
         # The sample of a rank: from ``batch.launch_ts``, which SGLang sets in ``Scheduler.run_batch`` once the
         # batch is formed (srt/managers/scheduler.py), to the result being on the host. Both are readings of
@@ -2444,7 +2460,9 @@ class BenchmarkRun:
         artifact module), the run becomes failed with that text and the failed artifact is written instead.
         If that one cannot be built either, it is written without the launcher's ``config`` and ``producer``
         blocks, and in a text run without the launcher's record of the dataset, and says so in ``producer``.
-        A run without an outcome is written as failed. Other errors, such as a missing directory, are raised.
+        If that fails too, the rows of the completed points are left out, so that the pod still holds a
+        failed artifact with the reason. A run without an outcome is written as failed. Other errors, such
+        as a missing directory, are raised.
 
         A second call returns the result of the first and touches no file. After a call that raised, a
         second call raises ``RuntimeError``: the files of a run are never written twice.
@@ -2466,6 +2484,11 @@ class BenchmarkRun:
                     self._fail(f"{REASON_INTERNAL}: {text}", None)
                 elif self._omitted_blocks is None:
                     self._omitted_blocks = text
+                elif self._measurements:
+                    # The rows themselves cannot be written (a sample longer than the run, for one). The
+                    # failure keeps its sentence and loses its point, which is a row no longer.
+                    self._failure = {"point": None, "reason": self.reason}
+                    self._measurements = []
                 else:
                     raise
         paths = list(written["rank_files"])

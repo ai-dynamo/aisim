@@ -910,6 +910,8 @@ def test_one_cached_token_in_total_is_a_cached_prefill_point(tmp_path):
         ({"counter_id": 1}, ValueError),
         ({"scheduled_requests": {}}, ValueError),
         ({"benchmark_measurement": {"schema_version": 1}}, ValueError),
+        # This producer measures no power, and the validator rejects the key in an artifact of this schema.
+        ({"power": {}}, ValueError),
         ([("worker_id", "w")], TypeError),
     ],
 )
@@ -1332,6 +1334,11 @@ COMPLETE_ARTIFACT_EDITS = {
         r"timing\.measured_iteration_seconds",
     ),
     "timing-removed": (lambda payload: payload.pop("timing"), r"timing\.measured_iteration_seconds"),
+    # A run that took less time than its samples: the validator's timing rule.
+    "elapsed-zero": (
+        lambda payload: payload["timing"].update(benchmark_elapsed_seconds=0.0),
+        r"timing\.benchmark_elapsed_seconds",
+    ),
     "kvwarm-not-eligible": (
         lambda payload: payload["kvwarm"].update(warm_eligible=False, skip_reason="fake reason"),
         r"kvwarm",
