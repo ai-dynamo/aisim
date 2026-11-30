@@ -1041,6 +1041,36 @@ def test_glm_publication_accounts_for_each_attempt_and_its_measured_chunks(tmp_p
     _check_altered_repetition(tmp_path, cell, payload, artifact, corrupt, reason)
 
 
+@pytest.mark.parametrize("start_offset", [-0.5, 0, 0.5], ids=["overlap", "touching", "gap"])
+def test_discarded_schedule_starts_at_or_after_the_previous_output(tmp_path, start_offset):
+    cell = glm_cell("prefill")
+    payload = glm_native_payload("prefill", points=[PREFILL_CACHED])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def insert_rejection(record):
+        repetitions = record["repetitions"]
+        previous = repetitions[0]["fpms"][0]["benchmark_sample"]
+        previous["forward_index"] -= 1  # Leave room for the discarded forward between the first two warmups.
+        rejected = copy.deepcopy(repetitions[1])
+        for repetition in repetitions[1:]:
+            repetition["attempt"] += 1
+            repetition["prompt_specs"][0][1][0] += 7
+        rejected.pop("role")
+        rejected.pop("repetition")
+        rejected["rejection_reason"] = "missing actual graph dispatch receipt"
+        rejected["dispatches"][0] = None
+        fpm = rejected["fpms"][0]
+        sample = fpm["benchmark_sample"]
+        sample.update(forward_index=previous["forward_index"] + 1, cudagraph={"status": "unavailable"})
+        start = previous["timing"]["end_monotonic"] + start_offset * fpm["wall_time"]
+        sample["timing"].update(start_monotonic=start, end_monotonic=start + fpm["wall_time"])
+        record["rejected_repetitions"] = [rejected]
+
+    reason = "discarded forward starts before the preceding output" if start_offset < 0 else None
+    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_rejection, reason)
+
+
 @pytest.mark.parametrize(
     ("fault", "error"),
     [

@@ -1018,7 +1018,7 @@ def _glm_rejection_reason(attempt: dict, point: dict) -> str | None:
 
 def _glm_discarded_forwards(
     attempt: dict, point: dict, rank: object, path: Path
-) -> list[tuple[int, float, float | None]]:
+) -> list[tuple[int, float | None, float, str]]:
     """Collect each discarded model-runner output in its rank's sequence and monotonic clock."""
     benchmark_id = point["benchmark_id"]
     error = f"native GLM-5.3-Flash result lacks valid repetition_evidence for benchmark_id={benchmark_id}"
@@ -1050,7 +1050,7 @@ def _glm_discarded_forwards(
             raise ValueError(f"{error}: discarded forward lacks the clock required by its measured interval: {path}")
         if timing["basis"] == "inter_output" and (point["point_type"] == "prefill" or step == 0):
             raise ValueError(f"{error}: discarded forward has an invalid timing basis for its phase or step: {path}")
-        observations.append((sample["forward_index"], completion, start if timing["basis"] == "inter_output" else None))
+        observations.append((sample["forward_index"], start, completion, timing["basis"]))
     return observations
 
 
@@ -1137,13 +1137,14 @@ def _validate_glm_repetitions(
             raise ValueError(f"{error}: invalid accepted {role} at repetition {index}: {path}")
         for attempt_id in sorted(discarded_forwards):
             if previous_attempt < attempt_id < repetition["attempt"]:
-                for forward, completion, prior_end in discarded_forwards[attempt_id]:
-                    if prior_end is not None and (
-                        prior_end < previous_output
+                for forward, start, completion, basis in discarded_forwards[attempt_id]:
+                    overlaps = start is not None and start < previous_output
+                    if basis == "inter_output" and (
+                        overlaps
                         or (
                             forward == previous_forward + 1
                             and math.isfinite(previous_output)
-                            and prior_end != previous_output
+                            and start != previous_output
                         )
                     ):
                         raise ValueError(
@@ -1153,6 +1154,8 @@ def _validate_glm_repetitions(
                         raise ValueError(f"{error}: repeated or unordered discarded forward: {path}")
                     if completion < previous_output:
                         raise ValueError(f"{error}: discarded completion precedes an earlier forward: {path}")
+                    if overlaps:
+                        raise ValueError(f"{error}: discarded forward starts before the preceding output: {path}")
                     previous_forward, previous_output = forward, completion
         previous_attempt = repetition["attempt"]
         fpms = repetition.get("fpms")
