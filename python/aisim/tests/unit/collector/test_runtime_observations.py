@@ -129,7 +129,9 @@ def _raw_cache_config(record: dict, allocations: list[dict] | None = None) -> di
                     entry["sliding_window"] = group["sliding_window"]
                     # SlidingWindowSpec and SlidingWindowMLASpec hold no attention_chunk_size
                     # (kv_cache_interface.py:901-908, :1008).
-                    if not spec_type.startswith(_V033_SPEC + "SlidingWindow"):
+                    if spec_type.startswith(_V033_SPEC + "SlidingWindow"):
+                        entry["extra_retained_tokens"] = group["extra_retained_tokens"]
+                    else:
                         entry["attention_chunk_size"] = group["attention_chunk_size"]
                 if spec_type == _V033_SPEC + "MLAAttentionSpec":
                     entry["cache_role"] = first["cache_role"]
@@ -2930,6 +2932,42 @@ def test_v033_views_of_one_layer_must_share_a_kernel_block_and_stride(tmp_path, 
     assert result["diagnostics"] == ["tp2: layer view kernel block contradicts its cache spec: mamba.0"]
 
 
+@pytest.mark.parametrize(
+    "layout,entry,field,value,layer",
+    [
+        ("mamba_hybrid", 0, "kernel_block_size", 32, "attn.0"),
+        ("mamba_hybrid", 0, "kernel_block_stride", False, "attn.0"),
+        ("mamba_hybrid", 0, "kernel_block_size", 16.0, "attn.0"),
+        # The runner gives this group 16 tokens, so an unset override still matches both layers.
+        ("mamba_hybrid", 0, "kernel_block_size", None, None),
+        # The Mamba state views use the manager block and stride zero independently of these group fields.
+        ("mamba_hybrid", 1, "kernel_block_size", 32, None),
+        ("mamba_hybrid", 1, "kernel_block_stride", 16, None),
+        # The two layers of this uniform cache group have separate attention groups. The indexer uses a
+        # 32-token kernel and a stride of 32, while the runner gives the cache group 64 tokens.
+        ("kernel_view", 1, "kernel_block_size", None, "indexer.0"),
+        ("kernel_view", 1, "kernel_block_stride", 16, "indexer.0"),
+        ("kernel_view", 1, "kernel_block_stride", 32, None),
+    ],
+)
+def test_v033_attention_group_geometry_must_match_its_layer_views(tmp_path, layout, entry, field, value, layer):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["tp_rank"]) == ("worker", "decode", 1):
+            record["attention_groups"][entry][field] = value
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if layer is None:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+    else:
+        assert (result["status"], result["diagnostics"]) == (
+            "incomplete",
+            [f"tp2: layer view kernel block contradicts its attention group: {layer}"],
+        )
+
+
 def _edit_view(path, name, **change):
     """Change the one view of layer ``name`` in every worker record."""
 
@@ -3347,11 +3385,10 @@ def test_v033_prefix_match_unit_must_agree_between_worker_and_scheduler(tmp_path
     assert result["diagnostics"] == ["tp2: runtime prefix-match unit differs between scheduler and worker"]
 
 
-# The indexer view of the kernel_view layout in elements of 1, 2 or 4 bytes: the same 128-byte kernel page of 8
-# states in each kernel block.
+# The indexer view has the same 128-byte page of 8 states for every element width.
 _INDEXER_VIEWS = {
     width: {"element_size_bytes": width, "shape": [226, 8, 16 // width], "stride_bytes": [128, 16, width]}
-    for width in (1, 2, 4)
+    for width in (1, 2, 4, 8, 16)
 }
 
 
@@ -3370,6 +3407,10 @@ _INDEXER_VIEWS = {
                 ("torch.float16", 2),
                 ("torch.bfloat16", 2),
                 ("torch.float32", 4),
+                ("torch.qint8", 1),
+                ("torch.qint32", 4),
+                ("torch.float64", 8),
+                ("torch.complex128", 16),
             ]
         ],
         *[
@@ -3383,10 +3424,12 @@ _INDEXER_VIEWS = {
                 ("torch.bfloat16", 1),
                 ("torch.bfloat16", 4),
                 ("torch.float32", 2),
+                ("torch.qint8", 2),
+                ("torch.qint32", 1),
+                ("not-a-torch-dtype", 1),
+                ("torch.float33", 4),
             ]
         ],
-        # A dtype outside the table gets no check.
-        ("torch.qint8", 1, True),
         # The observer records a dtype by its name, so a dtype that is not a string is no dtype.
         (["torch.uint8"], 1, False),
     ],
@@ -3776,6 +3819,7 @@ _OUTSIDE = "attention group layers lie outside their cache group: ['attn.0', 'at
         ("kernel_view", "second_backend", _UNAUDITED),
         ("kernel_view", "second_entry_missing", _VIEWS),
         ("kernel_view", "layer_twice", "duplicate attention group layer: latent.0"),
+        ("kernel_view", "merged_entries", "layer view kernel block contradicts its attention group: indexer.0"),
         ("kernel_view", "nested_class", None),
         # Only the last worker of the second DP rank names the backend.
         ("mamba_hybrid", "one_rank_backend", _UNAUDITED),
@@ -3882,6 +3926,8 @@ def test_v033_import_requires_audited_runner_and_backends(tmp_path, phase, layou
             del groups[1]
         elif case == "layer_twice":
             groups[1]["layer_names"] = ["latent.0", "indexer.0"]
+        elif case == "merged_entries":
+            groups[0]["layer_names"].extend(groups.pop(1)["layer_names"])
         elif case == "no_groups":
             del record["attention_groups"]
         elif case == "empty":
@@ -4189,16 +4235,20 @@ def test_v033_raw_tensor_allocation_number_one_is_no_boolean(tmp_path, kind, val
 
 
 @pytest.mark.parametrize(
-    "kind,case,complete",
+    "kind,field,value,complete",
     [
-        ("worker", "unchanged", True),
-        ("worker", "window_64", False),
-        ("scheduler", "window_missing", False),
-        ("worker", "window_float", False),
-        ("scheduler", "window_string", False),
+        ("worker", "sliding_window", 32, True),
+        ("worker", "sliding_window", 64, False),
+        ("scheduler", "sliding_window", "missing", False),
+        ("worker", "sliding_window", 32.0, False),
+        ("scheduler", "sliding_window", "32", False),
+        ("worker", "extra_retained_tokens", 64, False),
+        ("scheduler", "extra_retained_tokens", 64, False),
+        ("worker", "extra_retained_tokens", False, False),
+        ("scheduler", "extra_retained_tokens", "missing", False),
     ],
 )
-def test_v033_raw_window_must_be_the_window_of_the_cache_record(tmp_path, kind, case, complete):
+def test_v033_raw_window_must_be_the_window_of_the_cache_record(tmp_path, kind, field, value, complete):
     # The attention group of mamba_hybrid as a sliding-window group of 32 tokens. Its raw group takes the form that
     # vLLM writes for SlidingWindowSpec, which has extra_retained_tokens and no attention_chunk_size
     # (vLLM 0.33.0 v1/kv_cache_interface.py:901-908).
@@ -4209,24 +4259,38 @@ def test_v033_raw_window_must_be_the_window_of_the_cache_record(tmp_path, kind, 
         group = record["raw_cache_config"]["groups"][0]
         assert (group["spec_type"], group["sliding_window"]) == (_V033_SPEC + "SlidingWindowSpec", 32)
         assert "attention_chunk_size" not in group
-        group["extra_retained_tokens"] = 0
+        assert group["extra_retained_tokens"] == 0
         if (record["kind"], record["phase"], record["dp_rank"]) != (kind, "decode", 1):
             return
-        if case == "window_64":
-            group["sliding_window"] = 64
-        elif case == "window_missing":
-            del group["sliding_window"]
-        elif case == "window_float":
-            group["sliding_window"] = 32.0
-        elif case == "window_string":
-            group["sliding_window"] = "32"
+        if value == "missing":
+            del group[field]
+        else:
+            group[field] = value
 
     _mutate(path, edit, derive=False)
     result = validate_observations(path, launches)["tp2"]
     if complete:
         assert (result["status"], result["diagnostics"]) == ("complete", [])
     else:
-        assert result["diagnostics"] == [_raw_refusal("decode", kind, 1, "group 0 sliding_window")]
+        assert (result["status"], result["diagnostics"]) == (
+            "incomplete",
+            [_raw_refusal("decode", kind, 1, f"group 0 {field}")],
+        )
+
+
+def test_v033_scheduler_window_retention_must_be_an_integer_in_both_copies(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    _mutate(path, _window_attention)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("scheduler", "decode", 1):
+            for key in ("cache", "raw_cache_config"):
+                record[key]["groups"][0]["extra_retained_tokens"] = False
+
+    _mutate(path, edit, derive=False)
+    assert _import_diagnostics(path, launches) == [
+        _raw_refusal("decode", "scheduler", 1, "group 0 extra_retained_tokens")
+    ]
 
 
 def _reorder_allocations(record):

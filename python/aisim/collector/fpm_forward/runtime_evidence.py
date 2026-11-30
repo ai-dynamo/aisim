@@ -13,7 +13,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .runtime.fpm_memory_observer import _MAMBA_SPEC, _UNIFORM_SPEC
+from .runtime.fpm_memory_observer import _MAMBA_SPEC, _SPEC_MODULE, _UNIFORM_SPEC, _WINDOW_SPECS
 from .runtime_instrumentation import canonical_json
 
 
@@ -71,8 +71,9 @@ def _check_audited_sources(record: dict[str, Any], source_files: Mapping[str, st
         raise ValueError(views)
     for entry in entries:
         _check_audited_class(entry.get("backend_class"), source_files, "backend")
-    _check_audited_class(record["cache"]["model_runner"]["class"], source_files, "model runner")
-    groups = record["cache"]["groups"]
+    cache = record["cache"]
+    _check_audited_class(cache["model_runner"]["class"], source_files, "model runner")
+    groups = cache["groups"]
     seen: set[str] = set()
     for entry in entries:
         index, names = entry.get("kv_cache_group_id"), entry.get("layer_names")
@@ -84,10 +85,24 @@ def _check_audited_sources(record: dict[str, Any], source_files: Mapping[str, st
             or not set(names) <= set(groups[index]["layer_names"])
         ):
             raise ValueError(f"attention group layers lie outside their cache group: {names}")
+        kernel, stride = entry.get("kernel_block_size"), entry.get("kernel_block_stride")
+        if kernel is None and "kernel_block_size" in entry:
+            kernel = cache["model_runner"]["kernel_block_sizes"][index]
         for name in names:
             if name in seen:
                 raise ValueError(f"duplicate attention group layer: {name}")
             seen.add(name)
+            # observer._view_kernel_block uses the manager block and zero stride for Mamba. _layer_views
+            # already checked that case and that every view of a layer has the same integer kernel and stride.
+            if groups[index]["layer_specs"][name]["spec_type"] == _MAMBA_SPEC:
+                continue
+            view = cache["layer_tensors"][name][0]
+            if (
+                type(kernel) is not int
+                or type(stride) is not int
+                or (kernel, stride) != (view["kernel_block_size_tokens"], view["kernel_block_stride"])
+            ):
+                raise ValueError(f"layer view kernel block contradicts its attention group: {name}")
     if seen != {name for group in groups for name in group["layer_names"]}:
         raise ValueError(views)
 
@@ -182,10 +197,8 @@ _MAMBA_STATE_FIELDS = (
 # a deep copy of the first worker's (vLLM 0.33.0 v1/core/kv_cache_utils.py:1109-1117), and with one pipeline stage,
 # the only one that the import accepts, every worker of an engine core is planned from the groups of the whole model
 # with the smallest block count (v1/core/kv_cache_planning.py:1436-1437, :1505-1508, :1583-1595), one spec for each
-# layer in all workers (:1620-1628). The raw fields that the cache record does not hold (kv_cache_layout; head_size,
-# num_kv_heads, kv_quant_mode; the padded page of a group that is no MambaSpec) are not compared, and neither is
-# extra_retained_tokens: the cache record gives 0 for a class without the field, whose raw group holds no key, and the
-# retention check of the import requires 0.
+# layer in all workers (:1620-1628). SlidingWindowSpec and SlidingWindowMLASpec declare extra_retained_tokens
+# (kv_cache_interface.py:901-908, :1008). Other specs omit it from the raw record and normalize it to zero.
 def _check_raw_cache_config(record: dict[str, Any], workers: Sequence[dict[str, Any]]) -> None:
     def refuse(what: str) -> ValueError:
         return ValueError(f"{label}: raw cache configuration contradicts the cache record: {what}")
@@ -219,6 +232,10 @@ def _check_raw_cache_config(record: dict[str, Any], workers: Sequence[dict[str, 
         expected: list[tuple[str, Any]] = [(field, first.get(field)) for field in ("tokens_per_state", "cache_role")]
         if group["spec_type"] != _MAMBA_SPEC:
             expected += [(field, group.get(field)) for field in ("dtype", "sliding_window", "attention_chunk_size")]
+        if group["spec_type"].removeprefix(_SPEC_MODULE) in _WINDOW_SPECS or "extra_retained_tokens" in entry:
+            if type(entry.get("extra_retained_tokens")) is not int:
+                raise refuse(f"group {index} extra_retained_tokens")
+            expected.append(("extra_retained_tokens", group["extra_retained_tokens"]))
         for field, value in expected:
             if canonical_json(entry.get(field)) != canonical_json(value):
                 raise refuse(f"group {index} {field}")

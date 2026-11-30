@@ -613,19 +613,38 @@ def _check_element_size(item_size: int, precision: str) -> None:
 # The element bytes of the vLLM 0.33.0 Mamba state dtypes. MambaStateDtypeCalculator gives every state the model
 # dtype, a MambaDType choice (config/cache.py:175) or float32 (model_executor/layers/mamba/mamba_utils.py:53-150).
 _STATE_DTYPE_BYTES = {"torch.float32": 4, "torch.float16": 2, "torch.bfloat16": 2}
-# The element bytes of the dtypes that an indexer spec may hold. vLLM views each layer in the dtype of its spec
-# (kv_cache_interface.py:467, :479-480), and both indexer caches only drop the head axis when they bind the view
-# (models/deepseek_v2.py:653-656, models/minimax_m3/common/indexer.py:141-143). A dtype outside the table gets no check.
-# The observer records the dtype of such a spec by its name (runtime/fpm_memory_observer.py, _spec_dtype), so a value
-# that is not a string is refused.
+# vLLM 0.33.0 views the indexer in its spec dtype (kv_cache_interface.py:467, :479-480) and pins torch 2.14.0
+# (requirements/cuda.txt). The offline importer checks the recorded element width using str(dtype) and dtype.itemsize
+# for that release's torch.dtype objects.
 _INDEXER_DTYPE_BYTES = {
-    "torch.uint8": 1,
-    "torch.int8": 1,
-    "torch.float8_e4m3fn": 1,
-    "torch.float8_e5m2": 1,
-    "torch.float16": 2,
-    "torch.bfloat16": 2,
-    "torch.float32": 4,
+    **dict.fromkeys(
+        (
+            *(f"torch.int{bits}" for bits in range(1, 9)),
+            *(f"torch.uint{bits}" for bits in range(1, 9)),
+            "torch.bits1x8",
+            "torch.bits2x4",
+            "torch.bits4x2",
+            "torch.bits8",
+            "torch.bool",
+            "torch.float4_e2m1fn_x2",
+            "torch.float8_e4m3fn",
+            "torch.float8_e4m3fnuz",
+            "torch.float8_e5m2",
+            "torch.float8_e5m2fnuz",
+            "torch.float8_e8m0fnu",
+            "torch.qint8",
+            "torch.quint2x4",
+            "torch.quint4x2",
+            "torch.quint8",
+        ),
+        1,
+    ),
+    **dict.fromkeys(("torch.bfloat16", "torch.bits16", "torch.float16", "torch.int16", "torch.uint16"), 2),
+    **dict.fromkeys(
+        ("torch.bcomplex32", "torch.complex32", "torch.float32", "torch.int32", "torch.qint32", "torch.uint32"), 4
+    ),
+    **dict.fromkeys(("torch.complex64", "torch.float64", "torch.int64", "torch.uint64"), 8),
+    "torch.complex128": 16,
 }
 
 
@@ -711,7 +730,7 @@ def _layer_views(
         if group["kind"] == "attention" and not _indexer(spec):
             _check_element_size(item_size, precision)
         elif _indexer(spec) and (
-            not isinstance(spec.get("dtype"), str) or _INDEXER_DTYPE_BYTES.get(spec["dtype"], item_size) != item_size
+            not isinstance(spec.get("dtype"), str) or _INDEXER_DTYPE_BYTES.get(spec["dtype"]) != item_size
         ):
             raise ValueError("tensor element size contradicts cache dtype")
         intervals.append((start, start + within))
