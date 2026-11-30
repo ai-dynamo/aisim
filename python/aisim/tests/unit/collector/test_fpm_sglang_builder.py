@@ -279,6 +279,14 @@ def _files(cell_dir: Path) -> dict[str, str]:
     return {path.name: path.read_text() for path in sorted(cell_dir.iterdir())}
 
 
+def _bare_environ() -> dict[str, str]:
+    """The environment of a child that must not read this session's variables: ``PATH``, and what the dynamic
+    loader reads. A Python built with a shared library (the one a CI runner installs) finds ``libpython``
+    through ``LD_LIBRARY_PATH`` and does not start without it."""
+    loader = {name: os.environ[name] for name in ("LD_LIBRARY_PATH",) if name in os.environ}
+    return {"PATH": os.environ.get("PATH", ""), **loader}
+
+
 def _policy(*extra_cli_args: str, **deployment) -> BackendPolicy:
     overrides: dict = {"params": {"agg": {"extra_cli_args": list(extra_cli_args)}}}
     if deployment:
@@ -599,7 +607,7 @@ def test_run_script_starts_the_launcher_by_path_in_its_own_session(tmp_path, mon
 
     completed = subprocess.run(
         ["bash", str(tmp_path / "cell" / "run.sh")],
-        env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+        env={**_bare_environ(), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
         text=True,
         timeout=60,

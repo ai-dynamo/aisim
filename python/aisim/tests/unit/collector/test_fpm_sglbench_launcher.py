@@ -2653,6 +2653,14 @@ def test_a_launch_whose_stderr_takes_no_lines_ends_with_the_code_and_the_files_o
     assert sys.stderr is not gone and sys.stderr.name == os.devnull
 
 
+def _bare_environ() -> dict[str, str]:
+    """The environment of a child that must not read this session's variables: ``PATH``, and what the dynamic
+    loader reads. A Python built with a shared library (the one a CI runner installs) finds ``libpython``
+    through ``LD_LIBRARY_PATH`` and does not start without it."""
+    loader = {name: os.environ[name] for name in ("LD_LIBRARY_PATH",) if name in os.environ}
+    return {"PATH": os.environ.get("PATH", ""), **loader}
+
+
 # A child process that runs the launcher without SGLang. It waits until the test has closed its standard input,
 # which the test does once the reader of the child's standard error is gone, or kept.
 _LAUNCH_WITHOUT_SGLANG = """
@@ -2699,7 +2707,7 @@ def test_a_process_whose_stderr_reader_has_gone_exits_with_the_code_of_its_outco
             child = subprocess.Popen(
                 command,
                 cwd=tmp_path,
-                env={"PATH": os.environ.get("PATH", "")},
+                env=_bare_environ(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=write_end,
@@ -3353,7 +3361,7 @@ def test_started_by_path_the_script_reads_its_flags_and_exits_2_without_a_mode(t
     command = [sys.executable, "-S", "-B", str(MODULE_PATH)]
     options = {
         "cwd": tmp_path,
-        "env": {"PATH": os.environ.get("PATH", "")},
+        "env": _bare_environ(),
         "capture_output": True,
         "text": True,
         "check": False,
