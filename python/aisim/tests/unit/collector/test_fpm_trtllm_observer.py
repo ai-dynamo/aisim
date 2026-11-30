@@ -86,7 +86,10 @@ def run(
     setups=None,
     shutdown=True,
     extra=None,
+    stamps=None,
 ):
+    # stamps maps (rank, iteration, hook) to an absolute clock value for that hook.
+    stamps = stamps or {}
     current = [0.0]
     readings = iter((1000, 621_000))
     settings = {**observer.SETTINGS, "max_batch_size": 4}
@@ -135,7 +138,7 @@ def run(
             executor.iter_counter = i
             # Rank-local jitter leaves ordering and shape intact while failing the 10% gate.
             jitter = max(0, i - 8) * 0.025 if executor.global_rank == bad_rank else 0.0
-            current[0] = 1 + i * 0.21 + jitter
+            current[0] = stamps.get((executor.global_rank, i, "schedule"), 1 + i * 0.21 + jitter)
             assert executor._prepare_and_schedule_batch() == ("batch", None)
             if omit_peer and i == 5 and executor.global_rank == 1:
                 continue
@@ -147,7 +150,7 @@ def run(
                 num_gen_kv_tokens=0 if phase == "prefill" else 32764 + 4 * i,
             )
             assert executor._collect_scheduled_batch_stats(stats) is stats
-            current[0] += 0.02
+            current[0] = stamps.get((executor.global_rank, i, "complete"), current[0] + 0.02)
             assert executor._handle_responses() == ["response"]
     if shutdown:
         for executor in reversed(ranks):
@@ -247,6 +250,43 @@ def test_first_energy_reason_wins(tmp_path, monkeypatch, options):
     result = run(tmp_path, monkeypatch, **options)
     assert result["wall_time"] == pytest.approx(0.21)
     assert result["power"] == observer.unavailable("nvml_permission")
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize(
+    ("hook", "stamp"),
+    [
+        # Iteration 4 completes at 1.86 and iteration 5 is scheduled at 2.05.
+        ("complete", 1 + 4 * 0.21 + 0.02),
+        ("complete", 1.80),
+        ("complete", float("nan")),
+        ("complete", float("inf")),
+        ("schedule", float("nan")),
+    ],
+)
+def test_invalid_step_timing_is_a_named_reason(tmp_path, monkeypatch, phase, rank, hook, stamp):
+    # Iteration 5 is a window step: the sample is iteration 1 and the anchor iteration 2.
+    result = run(tmp_path, monkeypatch, phase=phase, stamps={(rank, 5, hook): stamp})
+    assert result["wall_time"] == pytest.approx(0.21)
+    assert result["power"] == observer.unavailable("latency_evidence_invalid")
+    for path in tmp_path.glob("trtllm-*/*.json"):
+        json.loads(path.read_text(), parse_constant=lambda name: pytest.fail(f"{path.name} has {name}"))
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("rank", ["leader", "peer"])
+@pytest.mark.parametrize(("field", "value"), [("wall_s", 0.0), ("wall_s", -0.1), ("outside_s", float("nan"))])
+def test_qualify_requires_finite_positive_steps_on_both_ranks(tmp_path, monkeypatch, phase, rank, field, value):
+    assert run(tmp_path, monkeypatch, phase=phase)["power"]["status"] == "measured"
+    records = {
+        name: json.loads(next(tmp_path.glob(f"trtllm-*/rank-{index}.json")).read_text())
+        for index, name in enumerate(("leader", "peer"))
+    }
+    records[rank]["steps"][3][field] = value
+    assert observer.qualify(phase, records["leader"], records["peer"]) == observer.unavailable(
+        "latency_evidence_invalid"
+    )
 
 
 def test_shape_change_keeps_latency(tmp_path, monkeypatch):
