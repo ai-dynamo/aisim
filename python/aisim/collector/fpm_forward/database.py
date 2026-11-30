@@ -27,6 +27,7 @@ from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
 from .measurement_evidence import GLM_PRODUCER_PROTOCOL, extract_measurement_evidence
 from .native_artifact import (
     GLM_TIMING_BOUNDARY,
+    TRTLLM_RUNTIME_VERSION,
     NativeCollection,
     _rank_artifacts,
     plan_is_moe,
@@ -35,6 +36,7 @@ from .native_artifact import (
     validate_native_collection,
 )
 from .planner import FPMCell, FPMCollectionPlan, backend_identity_columns
+from .runtime_instrumentation import bind_backend_instrumentation
 
 if TYPE_CHECKING:
     from aisim_core.sdk.fpm_profile import FpmDeploymentProfile
@@ -367,21 +369,26 @@ def aggregate_cell(
         raise ValueError(f"cannot aggregate {cell.cell_id} without an expected Collector attempt identity")
     _validate_backend_markers(cell, cell_dir)
     plan_deployment = plan.deployment_profile(cell) if getattr(plan, "fpm_profile", None) is not None else None
+    attempt_pins: dict[str, str | None] = {}
+    if plan.backend == "trtllm":
+        # The observer bundle must be the plan's TRT-LLM bundle, not just a bundle with a matching digest.
+        attempt_pins = {
+            "expected_bundle_sha256": bind_backend_instrumentation(
+                plan.runtime_instrumentation, "trtllm", TRTLLM_RUNTIME_VERSION
+            ),
+            "expected_container_sha256": plan.container_sha256,
+            "expected_grid_digest": plan.options.benchmark_points_sha256,
+        }
     collection = validate_native_collection(
         cell,
         cell_dir / "raw",
         expected_backend=plan.backend,
-        expected_bundle_sha256=(
-            getattr(getattr(plan, "runtime_instrumentation", None), "sha256", None)
-            if plan.backend == "trtllm"
-            else None
-        ),
         expected_plan_sha256=plan.sha256,
         expected_attempt_id=expected_attempt_id,
-        expected_backend=plan.backend,
         expected_moe=plan_is_moe(plan),
         expected_points=plan_points_source(plan),
         deployment=deployment or plan_deployment,
+        **attempt_pins,
     )
     require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":

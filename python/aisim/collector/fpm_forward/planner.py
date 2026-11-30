@@ -521,6 +521,12 @@ class GlmProducerDigests(NamedTuple):
         )
 
 
+def pinned_container_sha256(image: str | None) -> str | None:
+    """The digest of an immutable ``<image>@sha256:<hex>`` reference, or None for a mutable or absent one."""
+    match = re.fullmatch(r"[^@\s]+@sha256:([0-9a-f]{64})", image or "")
+    return match[1] if match else None
+
+
 @dataclass(frozen=True, slots=True)
 class FPMCell:
     cell_id: str
@@ -572,13 +578,13 @@ class CollectionEvidence:
     def runtime_instrumentation(self):
         if self._runtime_observation_json is None:
             return None
-        from .runtime_instrumentation import load_instrumentation
+        from .runtime_instrumentation import load_planned_instrumentation
 
-        reference = json.loads(self._runtime_observation_json)
-        bundle = load_instrumentation(reference["manifest"], expected_version=self.runtime_backend_version)
-        if bundle.sha256 != reference["bundle_sha256"]:
-            raise ValueError("formal collection instrumentation changed after planning")
-        return bundle
+        return load_planned_instrumentation(self._runtime_observation_json, self.runtime_backend_version)
+
+    @property
+    def container_sha256(self) -> str | None:
+        return pinned_container_sha256(self.options.slurm_container_image)
 
     @property
     def runtime_launch(self) -> dict[str, Any] | None:

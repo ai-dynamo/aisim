@@ -19,6 +19,8 @@ import yaml
 INSTRUMENTATION_SCHEMA = "aisimulate-runtime-instrumentation/v1"
 OBSERVATION_SCHEMA = "aisimulate-runtime-observation/v1"
 INSTRUMENTATION_LOADER = "fpm_runtime_instrumentation.py"
+# The engine-local TRT-LLM observer bundle (runtime/trtllm/manifest.json).
+TRTLLM_OBSERVER_SCHEMA = "aisim-trtllm-fpm-observer/v1"
 
 
 def runtime_binding() -> dict[str, str]:
@@ -136,6 +138,23 @@ def load_instrumentation(path: str | Path, expected_version: str | None = None) 
         canonical_json(manifest)
     except (OSError, UnicodeError, yaml.YAMLError, TypeError, RecursionError, ValueError) as error:
         raise ValueError(f"invalid instrumentation manifest: {error}") from error
+    if isinstance(manifest, dict) and manifest.get("schema_version") == TRTLLM_OBSERVER_SCHEMA:
+        from .native_artifact import TRTLLM_RUNTIME_VERSION
+
+        names = ["sitecustomize.py", "observer.py", "runtime-source-sha256.json"]
+        if manifest != {
+            "schema_version": TRTLLM_OBSERVER_SCHEMA,
+            "runtime": {
+                "framework": "trtllm",
+                "version": TRTLLM_RUNTIME_VERSION,
+                "source_revision": f"v{TRTLLM_RUNTIME_VERSION}",
+            },
+            "files": names,
+        } or expected_version not in (None, TRTLLM_RUNTIME_VERSION):
+            raise ValueError("invalid pinned TRT-LLM FPM observer manifest")
+        files = {name: sha256_bytes(contained_file(path.parent, name).read_bytes()) for name in names}
+        identity = sha256_bytes(canonical_json({"manifest": manifest, "files": files}).encode())
+        return InstrumentationBundle(path.parent, path, canonical_json(manifest), canonical_json(files), identity)
     required = {"schema_version", "runtime", "files", "worker_class", "scheduler_class", "observation_schema"}
     if (
         not isinstance(manifest, dict)
@@ -204,6 +223,31 @@ def load_instrumentation(path: str | Path, expected_version: str | None = None) 
     return InstrumentationBundle(
         path.parent, path, canonical_json(manifest), canonical_json(files), identity, sha256_bytes(manifest_bytes)
     )
+
+
+def load_planned_instrumentation(reference_json: str, expected_version: str | None) -> InstrumentationBundle:
+    """Reload a plan's ``runtime_observation`` bundle and require the digest that the plan froze."""
+    reference = json.loads(reference_json)
+    bundle = load_instrumentation(reference["manifest"], expected_version=expected_version)
+    if bundle.sha256 != reference["bundle_sha256"]:
+        raise ValueError("formal collection instrumentation changed after planning")
+    return bundle
+
+
+def bind_backend_instrumentation(bundle: object, backend: str, version: str) -> str:
+    """Return the digest of a verified bundle whose runtime is this backend and package version.
+
+    A digest alone does not identify the producer: a vLLM bundle hashes as well as a TRT-LLM one.
+    """
+    if not isinstance(bundle, InstrumentationBundle):
+        raise ValueError(f"{backend} FPM aggregation requires the plan's verified instrumentation bundle")
+    runtime = bundle.manifest.get("runtime")
+    if not isinstance(runtime, dict) or (runtime.get("framework"), runtime.get("version")) != (backend, version):
+        found = (runtime.get("framework"), runtime.get("version")) if isinstance(runtime, dict) else None
+        raise ValueError(
+            f"plan instrumentation runtime {found!r} does not match the plan backend {(backend, version)!r}"
+        )
+    return bundle.sha256
 
 
 def freeze_instrumentation(bundle: InstrumentationBundle, target: str | Path) -> InstrumentationBundle:
