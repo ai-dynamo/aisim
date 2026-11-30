@@ -266,6 +266,223 @@ def test_arm_stops_the_engine_before_waiting_for_publication(tmp_path, monkeypat
     assert "arm_finished_s" not in saved
 
 
+def _points_file(tmp_path, *, decode=None):
+    payload = {"schema_version": 1, "prefill": [POINTS["prefill"]], "decode": [decode or POINTS["decode"]]}
+    path = tmp_path / "points.json"
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def _plan_args(tmp_path, *extra, decode=None):
+    points = _points_file(tmp_path, decode=decode)
+    return [
+        "--backend",
+        "trtllm",
+        "--gpu",
+        SYSTEM,
+        "--model-path",
+        MODEL,
+        "--fpm-max-gpus",
+        "2",
+        "--fpm-benchmark-points-file",
+        str(points),
+        "--plan-only",
+        *extra,
+    ]
+
+
+def _build(tmp_path, *extra, decode=None):
+    args = _parser().parse_args(_plan_args(tmp_path, *extra, decode=decode))
+    options = FPMCollectionOptions.from_args(args)
+    return build_plan(MODEL, SYSTEM, options, load_instrumentation(BUNDLED_MANIFEST), "revision", IMAGE_SHA256)
+
+
+def test_decode_point_may_omit_zero_prefill_tokens(tmp_path):
+    decode = {key: value for key, value in POINTS["decode"].items() if key != "total_prefill_tokens"}
+    plan = _build(tmp_path, decode=decode)
+    assert [cell.workload_kind for cell in plan.cells] == ["prefill", "decode"]
+    # The launch identity uses the normalized point, so both spellings plan the same cells.
+    assert plan.sha256 == _build(tmp_path).sha256
+
+
+@pytest.mark.parametrize(
+    ("extra", "flags"),
+    [
+        (["--fpm-tp-sizes", "1"], ["--fpm-tp-sizes"]),
+        (["--fpm-dp-sizes", "2"], ["--fpm-dp-sizes"]),
+        (["--fpm-gpu-counts", "1"], ["--fpm-gpu-counts"]),
+        (["--fpm-weight-quantizations", "fp16"], ["--fpm-weight-quantizations"]),
+        (["--fpm-kv-cache-dtypes", "fp8"], ["--fpm-kv-cache-dtypes"]),
+        (["--fpm-worker-type", "aggregated", "--fpm-cudagraph-mode", "FULL"], ["--fpm-cudagraph-mode"]),
+        (["--fpm-warmup-iterations", "3"], ["--fpm-warmup-iterations"]),
+        (["--fpm-decoder-replay"], ["--fpm-decoder-replay"]),
+        (["--fpm-max-model-len", "4096"], ["--fpm-max-model-len"]),
+        (
+            ["--fpm-tp-sizes", "1", "--fpm-dp-sizes", "2", "--fpm-kv-cache-dtypes", "fp8"],
+            ["--fpm-dp-sizes", "--fpm-kv-cache-dtypes", "--fpm-tp-sizes"],
+        ),
+    ],
+)
+def test_pinned_fpm_options_reject_overrides(tmp_path, extra, flags):
+    with pytest.raises(ValueError, match="TRT-LLM FPM pins these options") as raised:
+        _build(tmp_path, *extra)
+    named = str(raised.value).split("remove ", 1)[1].split(", ")
+    assert sorted(named) == sorted(flags)
+
+
+@pytest.mark.parametrize("worker", ["prefill", "decode"])
+def test_disaggregated_worker_type_is_rejected(tmp_path, worker):
+    with pytest.raises(ValueError, match="--fpm-worker-type aggregated"):
+        _build(tmp_path, "--fpm-worker-type", worker)
+
+
+def test_aggregated_worker_type_is_accepted(tmp_path):
+    assert len(_build(tmp_path, "--fpm-worker-type", "aggregated").cells) == 2
+
+
+def test_cli_plan_only_prints_the_pinned_plan(tmp_path, capsys):
+    from collector.fpm_forward import cli
+
+    assert cli.main(_plan_args(tmp_path)) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["schema_name"] == "aisim_trtllm_fpm_plan"
+    assert plan["container_sha256"] == IMAGE_SHA256
+    assert [cell["workload_kind"] for cell in plan["cells"]] == ["prefill", "decode"]
+    assert {cell["topology"]["tp"] for cell in plan["cells"]} == {2}
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (
+            ["--fpm-tp-sizes", "1", "--fpm-weight-quantizations", "fp16"],
+            "remove --fpm-tp-sizes, --fpm-weight-quantizations",
+        ),
+        (["--sm", "90"], "does not use --sm"),
+        (["--fpm-orchestrator", "grove"], "does not use --fpm-orchestrator"),
+        (["--fpm-backend-version", "1.2.0"], "supports only v1.3.0rc29"),
+    ],
+)
+def test_cli_rejects_unsupported_trtllm_options(tmp_path, capsys, extra, message):
+    from collector.fpm_forward import cli
+
+    with pytest.raises(SystemExit) as raised:
+        cli.main(_plan_args(tmp_path, *extra))
+    assert raised.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_scontrol_failure_is_an_input_error(monkeypatch):
+    from collector.fpm_forward import trtllm_runner
+
+    def fail(*args, **kwargs):
+        raise trtllm_runner.subprocess.CalledProcessError(1, args[0])
+
+    monkeypatch.setenv("SLURM_JOB_ID", "646")
+    monkeypatch.setenv("SLURM_JOB_NODELIST", "pilot-[1")
+    monkeypatch.setenv("SLURM_JOB_NUM_NODES", "1")
+    monkeypatch.setattr(trtllm_runner.subprocess, "check_output", fail)
+    with pytest.raises(ValueError, match="scontrol could not expand SLURM_JOB_NODELIST"):
+        trtllm_runner._require_allocation()
+
+
+def test_bundled_observer_manifest_is_pinned(tmp_path):
+    import shutil
+
+    bundle = tmp_path / "bundle"
+    shutil.copytree(BUNDLED_MANIFEST.parent, bundle, ignore=shutil.ignore_patterns("__pycache__"))
+    pinned = load_instrumentation(BUNDLED_MANIFEST).sha256
+    assert load_instrumentation(bundle / "manifest.json", "1.3.0rc29").sha256 == pinned
+    with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
+        load_instrumentation(bundle / "manifest.json", "1.3.0rc28")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    for changed in (
+        {**manifest, "files": [*manifest["files"], "extra.py"]},
+        {**manifest, "runtime": {**manifest["runtime"], "version": "1.3.0rc28"}},
+        {**manifest, "worker_class": "PyExecutor"},
+    ):
+        (bundle / "manifest.json").write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
+            load_instrumentation(bundle / "manifest.json")
+
+
+def test_serve_launcher_parses_the_engine_command():
+    from collector.fpm_forward import trtllm_serve
+
+    argv = ["--engine", "--snapshot", "/snap", "--port", "9000", "--gpus", "/g.json", "--options", "/o.json"]
+    args = trtllm_serve._parser().parse_args(argv)
+    assert (args.engine, args.snapshot, args.port, args.gpus, args.options) == (
+        True,
+        "/snap",
+        9000,
+        "/g.json",
+        "/o.json",
+    )
+    for missing in ("--engine", "--snapshot", "--port", "--gpus", "--options"):
+        index = argv.index(missing)
+        reduced = argv[:index] + argv[index + (1 if missing == "--engine" else 2) :]
+        with pytest.raises(SystemExit):
+            trtllm_serve._parser().parse_args(reduced)
+    with pytest.raises(SystemExit):
+        trtllm_serve._parser().parse_args([*argv[:5], "nine", *argv[6:]])
+
+
+def _serve(tmp_path, monkeypatch, devices, version="1.3.0rc29"):
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import trtllm_serve
+
+    cuda = SimpleNamespace(device_count=lambda: len(devices), get_device_properties=lambda index: devices[index])
+    monkeypatch.setitem(__import__("sys").modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: version)
+    executed = []
+    monkeypatch.setattr(trtllm_serve.os, "execv", lambda path, argv: executed.append(argv))
+    args = trtllm_serve._parser().parse_args(
+        [
+            "--engine",
+            "--snapshot",
+            "/snap",
+            "--port",
+            "9000",
+            "--gpus",
+            str(tmp_path / "gpus.json"),
+            "--options",
+            "/o.json",
+        ]
+    )
+    trtllm_serve._engine(args)
+    return executed
+
+
+def test_serve_launcher_execs_tp2_serve(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    devices = [SimpleNamespace(name="NVIDIA H200", uuid=uuid) for uuid in ("a", "GPU-b")]
+    (argv,) = _serve(tmp_path, monkeypatch, devices)
+    assert json.loads((tmp_path / "gpus.json").read_text())["uuids"] == ["GPU-a", "GPU-b"]
+    assert argv[1:5] == ["-m", "tensorrt_llm.commands.serve", "/snap", "--grpc"]
+    assert argv[argv.index("--tp_size") + 1] == "2"
+    assert argv[argv.index("--port") + 1] == "9000"
+    assert argv[-2:] == ["--extra_llm_api_options", "/o.json"]
+
+
+@pytest.mark.parametrize(
+    ("names", "version", "message"),
+    [
+        (["NVIDIA H200"], "1.3.0rc29", "exactly two visible H200"),
+        (["NVIDIA H100", "NVIDIA H200"], "1.3.0rc29", "exactly two visible H200"),
+        (["NVIDIA H200"] * 2, "1.3.0rc28", "requires TensorRT-LLM 1.3.0rc29"),
+    ],
+)
+def test_serve_launcher_rejects_other_runtimes(tmp_path, monkeypatch, names, version, message):
+    from types import SimpleNamespace
+
+    devices = [SimpleNamespace(name=name, uuid=str(index)) for index, name in enumerate(names)]
+    with pytest.raises(RuntimeError, match=message):
+        _serve(tmp_path, monkeypatch, devices, version)
+
+
 def test_shared_node_allocation_is_allowed(monkeypatch):
     from types import SimpleNamespace
 

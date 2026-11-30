@@ -57,11 +57,15 @@ def _engine(args):
     )
 
 
-if __name__ == "__main__":
+def _parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", required=True, action="store_true")
     parser.add_argument("--snapshot", required=True)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--gpus", required=True)
     parser.add_argument("--options", required=True)
-    _engine(parser.parse_args())
+    return parser
+
+
+if __name__ == "__main__":
+    _engine(_parser().parse_args())

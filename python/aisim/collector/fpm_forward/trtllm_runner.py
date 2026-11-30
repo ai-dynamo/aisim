@@ -28,7 +28,33 @@ from .native_artifact import TRTLLM_RUNTIME_VERSION
 from .planner import _git_revision
 from .runner import _sigterm_as_interrupt
 from .runtime_instrumentation import freeze_instrumentation, load_instrumentation
-from .trtllm_plan import BUNDLED_MANIFEST, DECODE_KV_TOLERANCE, IMAGE, IMAGE_SHA256, MODEL_REVISION, POINTS, build_plan
+from .trtllm_plan import (
+    BUNDLED_MANIFEST,
+    DECODE_KV_TOLERANCE,
+    IMAGE,
+    IMAGE_SHA256,
+    MODEL_REVISION,
+    OPTION_DESTS,
+    POINTS,
+    build_plan,
+)
+
+# Arguments run_cli reads itself, besides the FPMCollectionOptions flags.
+_CLI_DESTS = frozenset(
+    {
+        "backend",
+        "model_path",
+        "gpu",
+        "plan_only",
+        "fpm_trtllm_model_snapshot",
+        "fpm_trtllm_bindings",
+        "fpm_trtllm_sidecar_python",
+        "fpm_artifact_root",
+        "fpm_database_root",
+        "fpm_backend_version",
+        "fpm_runtime_backend_version",
+    }
+)
 
 # The two NVML read brackets together may cover at most 1% of the energy window.
 MAX_NVML_READ_FRACTION = 0.01
@@ -524,7 +550,10 @@ def _require_allocation():
     node_list = os.environ.get("SLURM_JOB_NODELIST")
     if not job or not node_list or os.environ.get("SLURM_JOB_NUM_NODES") != "1":
         raise ValueError("run TRT-LLM FPM pilot inside a one-node Slurm allocation with two H200s")
-    nodes = subprocess.check_output(["scontrol", "show", "hostnames", node_list], text=True).split()
+    try:
+        nodes = subprocess.check_output(["scontrol", "show", "hostnames", node_list], text=True).split()
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"scontrol could not expand SLURM_JOB_NODELIST={node_list!r}: {error}") from error
     if nodes != [socket.gethostname().split(".")[0]]:
         raise ValueError("the pilot must run on the allocated Slurm node")
     jobs = subprocess.run(
@@ -545,6 +574,15 @@ def run_cli(args, parser):
         TRTLLM_RUNTIME_VERSION,
     ):
         parser.error("TRT-LLM FPM supports only v1.3.0rc29")
+    # build_plan checks the FPMCollectionOptions flags. Reject every other
+    # argument the pilot would otherwise ignore.
+    ignored = sorted(
+        dest
+        for dest, value in vars(args).items()
+        if dest not in OPTION_DESTS | _CLI_DESTS and value != parser.get_default(dest)
+    )
+    if ignored:
+        parser.error(f"TRT-LLM FPM pilot does not use {', '.join('--' + dest.replace('_', '-') for dest in ignored)}")
     plan = build_plan(
         args.model_path,
         args.gpu,
