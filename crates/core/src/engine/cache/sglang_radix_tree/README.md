@@ -50,6 +50,8 @@ following local corrections to this pinned revision:
 - Reselect Mamba/SWA device eviction after a final device unlock exposes an
   older candidate, including SWA window releases. Partial releases preserve
   locked candidates; a still-valid newer cursor cannot hide an older unlock.
+  A final Mamba unlock also reconsiders older SWA candidates whose cascades
+  were blocked by that lock within the same walk.
 - Leave root recency and priority unchanged when an insert declines a
   conflicting rotation, as well as preserving the retained prefix's state.
 - Validate overlapping host-graft digests against resident hashes before any
@@ -100,6 +102,8 @@ following local corrections to this pinned revision:
 - Refresh an active Full eviction walk after load-back acknowledgments and
   final auxiliary host-lock releases expose eligible leaves. Keep normal
   eviction's incremental parent insertion.
+  Final host unlocks also re-admit write-back victims popped before a failed
+  backup's subtree deletion was deferred by their host receipts.
 - Report freed unbacked Full rows when a failed write-back backup drops its
   subtree; successful host-backed demotion still reports zero.
 - Rebuild Full eviction candidates after accesses and final device-lock releases,
@@ -142,6 +146,8 @@ following local corrections to this pinned revision:
   pool allocations and rebuilds the spec before retrying.
 - Bind Mamba load-back's first tree transfer to the restore anchor, preserving
   subsequent request-owned copies without treating them as tree destinations.
+  Reject any subsequent Mamba descriptor naming a tree destination before
+  adopting any staged rows.
 - Preserve integer-first T-LRU arithmetic when it fits; convert positive
   history-plus-estimate overflow to finite floating-point arithmetic.
 - Defer demotion while device locks are held or device children have appeared,
@@ -205,6 +211,8 @@ following local corrections to this pinned revision:
   and refresh Mamba's saved victim after exact inserts as well as matches.
 - Refresh Full eviction after the final device receipt release in either driver
   registration order. Defer failed-backup drops whose victim became ineligible.
+  Preserve newly backed or backup-pending victims when a stale failure arrives;
+  after completion, the caller can use normal host-backed demotion.
   Validate SWA cascade locks before taking rows, both on selection and after a
   deferred backup; skip blocked candidates and continue the walk.
 - Hold a Full-only lock receipt on consumed prefixes while SWA inserts suspend.

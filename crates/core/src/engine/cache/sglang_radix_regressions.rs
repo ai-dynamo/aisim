@@ -595,7 +595,7 @@ fn scoped_review_host_input_validation_precedes_recency_splits_and_allocation() 
 
 #[test]
 fn scoped_review_mamba_load_back_binds_tree_transfer_to_its_anchor() {
-    for invalid_kind in 0..3 {
+    for invalid_kind in 0..4 {
         let mut tree = Core::new(
             CacheInitParams {
                 enable_hicache: true,
@@ -626,8 +626,24 @@ fn scoped_review_mamba_load_back_binds_tree_transfer_to_its_anchor() {
         match invalid_kind {
             0 => transfers[0].nodes_to_load = Some(vec![a]),
             1 => transfers.swap(0, 1),
-            _ => {
+            2 => {
                 transfers.remove(0);
+            }
+            _ => {
+                // Both descriptors independently match the empty tree slot,
+                // but the component hook only adopts the first destination.
+                let second = PoolTransfer {
+                    name: PoolName::Mamba,
+                    host_indices: transfers[0]
+                        .host_indices
+                        .as_ref()
+                        .map(RadixValue::shallow_clone),
+                    device_indices: Some(PageValue::from_vec(vec![502])),
+                    nodes_to_load: Some(vec![b]),
+                    node_row_counts: Some(vec![1]),
+                    ..Default::default()
+                };
+                transfers.push(second);
             }
         }
         tree.take_events();
@@ -4064,6 +4080,184 @@ fn repair_full_walk_observes_the_last_auxiliary_unlock_in_either_order() {
             Some(leaf)
         );
         tree.evict_device_end(FULL);
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_swa_walk_reconsiders_a_cascade_after_the_final_mamba_unlock() {
+    for unlock in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                swa_sliding_window_size: Some(1),
+                mamba_cache_chunk_size: Some(1),
+                ..Default::default()
+            },
+            vec![FULL, SWA, MAMBA],
+        );
+        let mut leaves = Vec::new();
+        for (key, row) in [(vec![10], 1), (vec![30], 3), (vec![40], 4)] {
+            let mut p = params(&key, &[row]);
+            p.mamba_value = Some(PageValue::from_vec(vec![20 + row]));
+            let leaf = tree.insert(&p).last_device_node_id.unwrap();
+            tree.attach_swa_window(
+                &key,
+                Default::default(),
+                0,
+                1,
+                &PageValue::from_vec(vec![10 + row]),
+            )
+            .unwrap();
+            // Keep A internal so its SWA eviction cascades to Mamba.
+            if row == 1 {
+                let key = vec![10, 20];
+                let mut p = params(&key, &[1, 2]);
+                p.mamba_value = Some(PageValue::from_vec(vec![22]));
+                tree.insert(&p);
+            }
+            leaves.push(leaf);
+        }
+        let [a, b, c] = leaves[..] else {
+            unreachable!()
+        };
+        let first = tree.inc_lock_ref(a, ComponentSet::of(SWA)).unwrap();
+        let second = tree.inc_lock_ref(a, ComponentSet::of(SWA)).unwrap();
+        tree.evict_device_start(SWA, 2);
+        assert_eq!(tree.evict_device_next_node(SWA, &HashMap::new()).0, Some(b));
+        let (_, freed) = tree.evict_device_leaf(b, false).unwrap();
+        tree.dec_lock_ref(a, &first.to_dec_params(), false).unwrap();
+        if unlock {
+            tree.dec_lock_ref(a, &second.to_dec_params(), false)
+                .unwrap();
+        }
+        let (victim, step) = tree.evict_device_next_node(SWA, &freed.tracker);
+        if unlock {
+            assert_eq!(victim, None);
+            assert_eq!(step.device_frees[&SWA][0].as_slice(), &[1]);
+            assert_eq!(step.device_frees[&MAMBA][0].as_slice(), &[21]);
+        } else {
+            assert_eq!(victim, Some(c));
+            assert!(step.device_frees.is_empty());
+            tree.dec_lock_ref(a, &second.to_dec_params(), false)
+                .unwrap();
+        }
+        assert!(tree.get_component_device_value(c, SWA).unwrap().is_some());
+        tree.evict_device_end(SWA);
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_write_back_walk_retries_a_failed_drop_after_the_final_host_unlock() {
+    for locked in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                enable_hicache: true,
+                is_write_back: true,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        let leaf = insert(&mut tree, vec![10, 20], &[1, 2]);
+        let locks = locked.then(|| {
+            [
+                tree.inc_host_lock_ref(leaf).unwrap(),
+                tree.inc_host_lock_ref(leaf).unwrap(),
+            ]
+        });
+        tree.evict_device_start(FULL, 1);
+        assert_eq!(
+            tree.evict_device_next_node(FULL, &HashMap::new()).0,
+            Some(leaf)
+        );
+        assert!(tree.evict_device_leaf(leaf, true).unwrap().0.is_some());
+        let (dropped, step) = tree.drop_subtree_no_host(leaf).unwrap();
+        assert_eq!(dropped, !locked);
+        if let Some([first, second]) = locks {
+            assert!(step.device_frees.is_empty());
+            assert_eq!(tree.evict_device_next_node(FULL, &HashMap::new()).0, None);
+            tree.dec_host_lock_ref(leaf, &first.to_dec_params())
+                .unwrap();
+            assert_eq!(tree.evict_device_next_node(FULL, &HashMap::new()).0, None);
+            tree.dec_host_lock_ref(leaf, &second.to_dec_params())
+                .unwrap();
+            assert_eq!(
+                tree.evict_device_next_node(FULL, &HashMap::new()).0,
+                Some(leaf)
+            );
+            let (dropped, step) = tree.drop_subtree_no_host(leaf).unwrap();
+            assert!(dropped);
+            assert_eq!(step.device_frees[&FULL][0].as_slice(), &[1, 2]);
+            assert_eq!(step.unbacked_tokens, 2);
+        } else {
+            assert_eq!(step.device_frees[&FULL][0].as_slice(), &[1, 2]);
+            assert_eq!(step.unbacked_tokens, 2);
+        }
+        tree.evict_device_end(FULL);
+        assert_eq!(tree.total_size(), (0, 0));
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_failed_backup_drop_preserves_a_new_host_copy_or_pending_backup() {
+    for pending in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                enable_hicache: true,
+                is_write_back: true,
+                enable_kv_cache_events: true,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        let leaf = insert(&mut tree, vec![10, 20], &[1, 2]);
+        assert!(tree.evict_device_leaf(leaf, true).unwrap().0.is_some());
+        // A second backup can install its host rows before the first fails.
+        tree.commit_backup(leaf, PageValue::from_vec(vec![101, 102]), HashMap::new())
+            .unwrap();
+        let nodes = tree.mark_write_through_pending(vec![leaf], leaf).unwrap();
+        if !pending {
+            tree.finish_write_through(nodes.clone(), leaf).unwrap();
+        }
+        tree.take_events();
+        let sizes = (
+            tree.total_size(),
+            tree.evictable_size(),
+            tree.protected_size(),
+        );
+        let (dropped, step) = tree.drop_subtree_no_host(leaf).unwrap();
+        assert!(!dropped);
+        assert!(step.device_frees.is_empty());
+        assert!(step.host_frees.is_empty());
+        assert_eq!(step.unbacked_tokens, 0);
+        assert_eq!(
+            (
+                tree.total_size(),
+                tree.evictable_size(),
+                tree.protected_size()
+            ),
+            sizes
+        );
+        assert!(tree.take_events().is_empty());
+        let idx = tree.arena.resolve(leaf).unwrap();
+        assert_eq!(tree.arena.node(idx).device_value(FULL).as_slice(), &[1, 2]);
+        assert_eq!(
+            tree.arena.node(idx).host_value(FULL).as_slice(),
+            &[101, 102]
+        );
+        if pending {
+            assert_eq!(tree.arena.node(idx).write_through_pending_id, Some(leaf));
+            tree.finish_write_through(nodes, leaf).unwrap();
+        }
+        let (backup, step) = tree.evict_device_leaf(leaf, true).unwrap();
+        assert!(backup.is_none());
+        assert_eq!(step.device_frees[&FULL][0].as_slice(), &[1, 2]);
+        assert_eq!(step.unbacked_tokens, 0);
+        assert_eq!(
+            tree.arena.node(idx).host_value(FULL).as_slice(),
+            &[101, 102]
+        );
         tree.try_sanity_check(&[], &[]).unwrap();
     }
 }

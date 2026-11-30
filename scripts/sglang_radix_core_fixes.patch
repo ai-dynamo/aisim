@@ -148,6 +148,15 @@
                  tree_core.update_evictable_leaf_sets_(node_id);
 --- a/components/mamba.rs
 +++ b/components/mamba.rs
+@@ -11,7 +11,7 @@
+ use std::collections::HashMap;
+
+ use crate::engine::cache::sglang_radix_tree::components::TreeComponent;
+-use crate::engine::cache::sglang_radix_tree::components::{ComponentType, FULL, MAMBA};
++use crate::engine::cache::sglang_radix_tree::components::{ComponentType, FULL, MAMBA, SWA};
+ use crate::engine::cache::sglang_radix_tree::node::ChildKeyType;
+ use crate::engine::cache::sglang_radix_tree::node::Node;
+ use crate::engine::cache::sglang_radix_tree::node::{
 @@ -45,6 +45,10 @@
          let mamba_cache_chunk_size = params
              .mamba_cache_chunk_size
@@ -227,17 +236,22 @@
              cursor = tree_core
                  .device_lru_list(MAMBA)
                  .get_lru_no_lock(&tree_core.arena);
-@@ -514,6 +532,9 @@
+@@ -514,6 +532,14 @@
          }
          tree_core.arena.dec_device_lock_ref(node_id, MAMBA);
          if device_lock_ref == 1 {
 +            // Unlocking an older checkpoint can outrank a still-valid saved
 +            // victim. Defer LRU reselection until the next eviction step.
 +            tree_core.component_state_mut(MAMBA).evict_device_cursor = None;
++            if tree_core.arena.has_device_value(node_id, SWA) {
++                // This lock may also have blocked an older SWA candidate's
++                // cascade to Mamba while SWA advanced to a newer victim.
++                tree_core.component_state_mut(SWA).evict_device_cursor = None;
++            }
              tree_core.update_evictable_leaf_sets_(node_id);
          }
      }
-@@ -557,6 +578,7 @@
+@@ -557,6 +583,7 @@
                          name: PoolName::Mamba,
                          host_indices: Some(host_value.shallow_clone()),
                          nodes_to_load: Some(vec![node.id]),
@@ -967,22 +981,30 @@
 
          // Drop strictly-lower-priority locks co-located on the node, skipping
          // any the paired inc never took.
-@@ -1328,8 +1356,14 @@
+@@ -1328,8 +1356,22 @@
      ) -> Result<DecLockRefResult, NodeAccessError> {
          let node_idx = self.arena.resolve(node_id)?;
          self.assert_receipt_anchor_(node_idx, params);
 +        let was_evictable = self.evictable_device_leaves.contains(node_idx);
++        let was_deletion_blocked = self.is_write_back
++            && !self.arena.node(node_idx).backuped()
++            && self.arena.node(node_idx).is_host_locked();
          self.release_components_(node_idx, params, /* lock_host = */ true, false);
          self.update_evictable_leaf_sets_(node_idx);
-+        if !was_evictable && self.evictable_device_leaves.contains(node_idx) {
++        if self.evictable_device_leaves.contains(node_idx)
++            && (!was_evictable
++                || (was_deletion_blocked && !self.arena.node(node_idx).is_host_locked()))
++        {
 +            // The final auxiliary receipt can expose an unbacked Full leaf
-+            // after an active eviction walk built its heap.
++            // after an active eviction walk built its heap. Write-back leaves
++            // can already be eligible for backup, but a failed drop consumed
++            // their heap entry while the host receipt still blocked deletion.
 +            self.full_evict_device_heap_dirty = true;
 +        }
          Ok(DecLockRefResult::default())
      }
 
-@@ -1351,8 +1385,9 @@
+@@ -1351,8 +1393,9 @@
              best_match_device_value_len,
              full_kv_hit_length,
              action,
@@ -993,7 +1015,7 @@
              params,
              root_id,
              value,
-@@ -1361,7 +1396,9 @@
+@@ -1361,7 +1404,9 @@
              best_match_device_value_len,
              full_kv_hit_length,
              action,
@@ -1004,7 +1026,7 @@
      }
 
      /// Length of the longest device-resident Full-KV prefix of `key`, read-only:
-@@ -1444,6 +1481,7 @@
+@@ -1444,6 +1489,7 @@
          usize,
          usize,
          Option<CacheAction<V>>,
@@ -1012,7 +1034,7 @@
      ) {
          // Non-HiCache mode has only device-resident matches, so the scheduler
          // device anchor follows the best match. In HiCache mode, host-backed
-@@ -1458,6 +1496,7 @@
+@@ -1458,6 +1504,7 @@
          let mut best_match_device_value_len = 0;
          let mut full_kv_hit_length = 0;
          let mut action: Option<CacheAction<V>> = None;
@@ -1020,7 +1042,7 @@
          let separate_device_match = self.enable_hicache;
          let mut validators = Vec::with_capacity(self.components.len());
          let mut device_validators = if separate_device_match {
-@@ -1529,6 +1568,9 @@
+@@ -1529,6 +1576,9 @@
              let prefix_len = key.match_len(offset, &child.key, self.page_size);
              full_kv_hit_length += prefix_len;
              if prefix_len < child.key.atom_len() {
@@ -1030,7 +1052,7 @@
                  let (split_node_id, split_action) = self.split_node_(child_id, prefix_len);
                  node_id = split_node_id;
                  action = split_action;
-@@ -1575,6 +1617,7 @@
+@@ -1575,6 +1625,7 @@
              best_match_device_value_len,
              full_kv_hit_length,
              action,
@@ -1038,7 +1060,7 @@
          )
      }
 
-@@ -1599,11 +1642,14 @@
+@@ -1599,11 +1650,14 @@
              component.refresh_lru(self, LRURefreshPhase::MatchEnd, best_match_node_id);
          }
 
@@ -1053,7 +1075,7 @@
              cur = self.arena.node(id).try_parent();
          }
          let newest_tick = self
-@@ -1639,10 +1685,17 @@
+@@ -1639,10 +1693,17 @@
              swa_host_hit_length: 0,
              swa_branching_seqlen: None,
              full_kv_hit_length,
@@ -1073,7 +1095,7 @@
              result = component.finalize_match_result_in_tree_core(
                  self,
                  result,
-@@ -1651,6 +1704,7 @@
+@@ -1651,6 +1712,7 @@
                  params,
                  &value,
                  best_match_device_value_len,
@@ -1081,7 +1103,7 @@
              );
          }
          result.cache_actions = action.into_iter().collect();
-@@ -1671,6 +1725,7 @@
+@@ -1671,6 +1733,7 @@
              full_kv_hit_length: 0,
              mamba_host_hit_length: 0,
              mamba_branching_seqlen: None,
@@ -1089,7 +1111,7 @@
              cache_actions: Vec::new(),
          }
      }
-@@ -1706,6 +1761,7 @@
+@@ -1706,6 +1769,7 @@
 
      /// Refresh a node's access tick and component LRU positions.
      pub(crate) fn touch_node_(&mut self, node_id: NodeIdx_) {
@@ -1097,7 +1119,7 @@
          let tick = self.arena.get_and_bump_access_counter();
          let node = self.arena.node_mut(node_id);
          node.last_access_counter = tick;
-@@ -1728,10 +1784,10 @@
+@@ -1728,10 +1792,10 @@
          if node.evicted() || chunked {
              return false;
          }
@@ -1109,7 +1131,7 @@
 
          if self.enable_external_cache_linker {
              return Self::needs_external_linker_offload_(node)
-@@ -1742,6 +1798,8 @@
+@@ -1742,6 +1806,8 @@
      }
 
      /// Insert device values to the tree per the provided key.
@@ -1118,7 +1140,7 @@
      pub fn insert(&mut self, params: &InsertParams<'_, K, V>) -> InsertResult<V> {
          self.try_insert(params)
              .unwrap_or_else(|error| panic!("{error}"))
-@@ -1767,8 +1825,15 @@
+@@ -1767,8 +1833,15 @@
      /// root first: access tick and LRU refresh, priority floor, hit count, and the
      /// write-through backup trigger, at O(depth) cost. A chunked insert never bumps
      /// hit counts, so it touches only the anchor. Anchor validation still walks
@@ -1136,7 +1158,7 @@
      /// component overlap hooks (SWA tombstone recovery, duplicate-slot release)
      /// are never replayed because they need the prefix KV, which this API does
      /// not receive.
-@@ -1791,6 +1856,30 @@
+@@ -1791,6 +1864,30 @@
      ) -> Result<InsertResult<V>, TreeCoreRuntimeError> {
          let prefix_node_idx = self.arena.resolve(prefix_node_id)?;
          self.try_insert_at_(prefix_node_idx, prefix_len, params)
@@ -1167,7 +1189,7 @@
      }
 
      fn validate_insert_anchor_(
-@@ -1809,14 +1898,23 @@
+@@ -1809,14 +1906,23 @@
              return Err(TreeCoreRuntimeError::InsertAnchorNotDeviceResident { node_id: anchor.id });
          }
 
@@ -1191,7 +1213,7 @@
              cursor = node.parent();
          }
          if node_prefix_len != prefix_len {
-@@ -1826,28 +1924,8 @@
+@@ -1826,28 +1932,8 @@
                  prefix_len,
              });
          }
@@ -1222,7 +1244,7 @@
          }
          Ok(())
      }
-@@ -1861,7 +1939,7 @@
+@@ -1861,7 +1947,7 @@
          // Single-shot pump over the resumable walk: run every step inline and
          // fold the step actions into the result for the caller to apply.
          let mut actions = Vec::new();
@@ -1231,7 +1253,7 @@
          loop {
              actions.append(&mut step.actions);
              if let Some(mut result) = step.result {
-@@ -1884,7 +1962,7 @@
+@@ -1884,7 +1970,7 @@
          params: &InsertParams<'_, K, V>,
      ) -> Result<InsertStepResult<V>, TreeCoreRuntimeError> {
          let root_id = self.arena.root();
@@ -1240,7 +1262,7 @@
      }
 
      fn try_begin_insert_at_(
-@@ -1892,6 +1970,7 @@
+@@ -1892,6 +1978,7 @@
          prefix_node_idx: NodeIdx_,
          prefix_len: usize,
          params: &InsertParams<'_, K, V>,
@@ -1248,7 +1270,7 @@
      ) -> Result<InsertStepResult<V>, TreeCoreRuntimeError> {
          // Insert walks are single-flight; a live walk means re-entrancy.
          if self.ongoing_insert_walk_state.is_some() {
-@@ -1918,16 +1997,43 @@
+@@ -1918,16 +2005,43 @@
                  required_len: value_len,
              });
          }
@@ -1298,7 +1320,7 @@
              return Ok(InsertStepResult {
                  actions: Vec::new(),
                  result: Some(InsertResult {
-@@ -1942,23 +2048,52 @@
+@@ -1942,23 +2056,52 @@
          let mut prefix_actions = Vec::new();
          self.visit_retained_prefix_(prefix_node_idx, params, &mut prefix_actions);
          if aligned_key_len == prefix_len {
@@ -1367,7 +1389,7 @@
              });
          }
          // The walk owns only [prefix_len, aligned_key_len); the ragged tail and
-@@ -1966,6 +2101,7 @@
+@@ -1966,6 +2109,7 @@
          self.ongoing_insert_walk_state = Some(InsertWalkState {
              phase: InsertPhase::Walk,
              node_id: prefix_node_idx,
@@ -1375,7 +1397,7 @@
              key: K::from(params.key.as_ref()[prefix_len..aligned_key_len].to_vec()),
              key_offset: prefix_len,
              aligned_key_len,
-@@ -1983,17 +2119,20 @@
+@@ -1983,17 +2127,20 @@
              total_prefix_length: prefix_len,
              is_new_leaf: false,
              target_node_id: None,
@@ -1396,7 +1418,7 @@
              return Ok(InsertStepResult {
                  actions: prefix_actions,
                  result: None,
-@@ -2008,7 +2147,8 @@
+@@ -2008,7 +2155,8 @@
      /// bumps its hit count, which is where write-through backups originate. A
      /// non-chunked continuation replays that root first so LRU, LFU/SLRU, and
      /// write-through behavior match a root insert. Chunked inserts never bump hit
@@ -1406,7 +1428,7 @@
      fn visit_retained_prefix_(
          &mut self,
          anchor: NodeIdx_,
-@@ -2056,7 +2196,7 @@
+@@ -2056,7 +2204,7 @@
          &self,
          params: &InsertParams<'_, K, V>,
          aligned_key_len: usize,
@@ -1415,7 +1437,7 @@
      ) -> Option<(usize, NodeIdx_)> {
          let mut node_id = self.arena.root();
          let mut matched = 0;
-@@ -2069,18 +2209,26 @@
+@@ -2069,18 +2217,26 @@
                  break;
              };
              let child = self.arena.node(child_id);
@@ -1444,7 +1466,7 @@
      }
 
      /// Continue the suspended insert after its step actions were executed.
-@@ -2090,9 +2238,67 @@
+@@ -2090,9 +2246,67 @@
      }
 
      /// Fallible variant of [`Self::resume_insert`].
@@ -1514,7 +1536,7 @@
          }
          Ok(self.advance_insert_())
      }
-@@ -2104,10 +2310,35 @@
+@@ -2104,10 +2318,35 @@
 
      /// Finish the insert (idempotent); returns still-pending actions to drain.
      pub fn end_insert(&mut self) -> Vec<CacheAction<V>> {
@@ -1554,7 +1576,7 @@
      }
 
      /// Run the in-flight insert to its next barrier or to completion.
-@@ -2135,6 +2366,7 @@
+@@ -2135,6 +2374,7 @@
              if !new_actions.is_empty() && !new_actions.iter().all(Self::is_deferrable_action_) {
                  let flushed = std::mem::take(&mut state.pending_actions);
                  self.ongoing_insert_walk_state = Some(state);
@@ -1562,7 +1584,7 @@
                  return InsertStepResult {
                      actions: flushed,
                      result: None,
-@@ -2172,10 +2404,18 @@
+@@ -2172,10 +2412,18 @@
              return;
          };
          let mut node_id = child_id;
@@ -1581,7 +1603,7 @@
              let (split_node_id, action) = self.split_node_(node_id, prefix_len);
              node_id = split_node_id;
              if let Some(action) = action {
-@@ -2185,6 +2425,7 @@
+@@ -2185,6 +2433,7 @@
          {
              let node = self.arena.node_mut(node_id);
              node.priority = node.priority.max(state.priority);
@@ -1589,7 +1611,7 @@
          }
 
          let params = InsertParams {
-@@ -2326,6 +2567,7 @@
+@@ -2326,6 +2575,7 @@
              state.node_id
          };
          state.target_node_id = Some(target_node_id);
@@ -1597,7 +1619,7 @@
 
          // Finalize: let each component attach its data to the target node.
          // e.g. Mamba attaches mamba_value to the leaf node
-@@ -2336,7 +2578,7 @@
+@@ -2336,7 +2586,7 @@
              .as_mut()
              .expect("insert result exists during commit");
          result.prefix_len = state.total_prefix_length;
@@ -1606,7 +1628,7 @@
          let params = InsertParams {
              rotation_base: state.rotation_base,
              key: &state.key,
-@@ -2387,6 +2629,10 @@
+@@ -2387,6 +2637,10 @@
              return self.inc_hit_count_and_check_(target_node_id, state.chunked);
          }
 
@@ -1617,7 +1639,7 @@
          let node = self.arena.node(target_node_id);
          self.enable_hicache
              && node.backuped()
-@@ -2449,7 +2695,7 @@
+@@ -2449,7 +2703,7 @@
              Some(child.creation_counter),
              child_namespace.as_ref(),
          );
@@ -1626,7 +1648,7 @@
              (child_namespace.clone(), key_tail.child_key(page_size)),
              child_id,
          );
-@@ -2614,6 +2860,9 @@
+@@ -2614,6 +2868,9 @@
 
          self.update_evictable_leaf_sets_(new_node_id);
          self.update_evictable_leaf_sets_(parent_id);
@@ -1636,7 +1658,7 @@
          self.record_store_event_(new_node_id, StorageMedium::Gpu, session_id);
          new_node_id
      }
-@@ -2637,6 +2886,9 @@
+@@ -2637,6 +2894,9 @@
              self.inc_evictable_size(FULL, tokens);
          }
          self.update_evictable_leaf_sets_(node_id);
@@ -1646,7 +1668,7 @@
          self.update_full_coexisting_host_tracking_(node_id);
          if let Some(parent_id) = self.arena.node(node_id).try_parent() {
              self.update_evictable_leaf_sets_(parent_id);
-@@ -2846,6 +3098,7 @@
+@@ -2846,6 +3106,7 @@
              || self.arena.device_lock_ref(node_idx, component_type) > 0
              || (component_type == MAMBA && node.is_load_back_pending())
              || !self.device_lru_list(component_type).in_list(Some(node_idx))
@@ -1654,7 +1676,7 @@
          {
              return result;
          }
-@@ -2944,10 +3197,9 @@
+@@ -2944,13 +3205,15 @@
          let mut result = EvictionStepResult::default();
          {
              let node = self.arena.node(node_id);
@@ -1662,13 +1684,22 @@
 -                self.is_evictable_device_leaf_(node),
 -                "node {node_id} is not a D-leaf"
 -            );
+-            // A failed backup never issues the D->H copy, so the subtree root has
+-            // no host state and no in-flight DMA reading its device slots.
+-            assert!(!node.backuped() && node.write_through_pending_id.is_none());
 +            if !self.is_evictable_device_leaf_(node) {
 +                return Ok((false, result));
 +            }
-             // A failed backup never issues the D->H copy, so the subtree root has
-             // no host state and no in-flight DMA reading its device slots.
-             assert!(!node.backuped() && node.write_through_pending_id.is_none());
-@@ -2963,13 +3215,18 @@
++            // Another backup may have committed or started since this attempt
++            // failed. Preserve its host copy and any in-flight device reads;
++            // the caller can use normal demotion once the backup completes.
++            if node.backuped() || node.write_through_pending_id.is_some() {
++                return Ok((false, result));
++            }
+             if node.is_host_locked() {
+                 return Ok((false, result));
+             }
+@@ -2963,13 +3226,18 @@
              .values()
              .copied()
              .collect();
@@ -1687,7 +1718,7 @@
          }
          for &desc_id in descendants.iter().rev() {
              {
-@@ -2991,12 +3248,17 @@
+@@ -2991,12 +3259,17 @@
              );
              self.remove_leaf_from_parent_(desc_id);
          }
@@ -1705,7 +1736,7 @@
          Ok((true, result))
      }
 
-@@ -3178,7 +3440,7 @@
+@@ -3178,7 +3451,7 @@
      ) -> Result<EvictionStepResult<V>, TreeCoreRuntimeError> {
          let node_id = self.arena.resolve(node_id)?;
          let mut result = EvictionStepResult::default();
@@ -1714,7 +1745,7 @@
          if self.arena.node(node_id).is_load_back_pending() {
              return Ok(result);
          }
-@@ -3191,6 +3453,12 @@
+@@ -3191,6 +3464,12 @@
                      backuped: node.backuped(),
                  });
              }
@@ -1727,7 +1758,7 @@
          }
          self.demote_(
              node_id,
-@@ -3213,6 +3481,8 @@
+@@ -3213,6 +3492,8 @@
              let node = self.arena.node(node_id);
              assert!(!node.evicted() && node.backuped());
          }
@@ -1736,7 +1767,7 @@
          self.evict_component_and_detach_lru_(
              node_id,
              BASE_COMPONENT_TYPE,
-@@ -3238,8 +3508,15 @@
+@@ -3238,8 +3519,15 @@
              EvictLayer::Host,
              /* skip_existing = */ true,
          );
@@ -1753,7 +1784,7 @@
      }
 
      /// Cascade eviction from trigger to lower-or-equal priority components.
-@@ -3298,6 +3575,28 @@
+@@ -3298,6 +3586,28 @@
          }
 
          self.update_evictable_leaf_sets_(node_id);
@@ -1782,7 +1813,7 @@
      }
 
      /// Decide whether one component participates in a cascade eviction.
-@@ -3496,6 +3795,12 @@
+@@ -3496,6 +3806,12 @@
          if node.is_device_locked() {
              return false;
          }
@@ -1795,7 +1826,7 @@
          if node.is_load_back_pending() {
              return false;
          }
-@@ -3546,6 +3851,9 @@
+@@ -3546,6 +3862,9 @@
 
      /// Whether the storage tier (L3) is wired; storage attaches after tree construction.
      pub fn set_enable_storage(&mut self, value: bool) {
@@ -1805,7 +1836,7 @@
          self.enable_storage = value;
      }
 
-@@ -3560,6 +3868,9 @@
+@@ -3560,6 +3879,9 @@
                      component_type: MAMBA,
                  },
              );
@@ -1815,7 +1846,7 @@
          }
          self.enable_external_cache_linker = value;
          Ok(())
-@@ -3834,6 +4145,80 @@
+@@ -3834,6 +4156,80 @@
          if !anchor.is_root() && anchor.namespace.as_ref() != namespace {
              return Err(TreeCoreRuntimeError::InsertHostNamespaceMismatch { node_id: anchor.id });
          }
@@ -1896,7 +1927,7 @@
          self.touch_node_(node_id);
          if total_len == 0 {
              return Ok(InsertResult {
-@@ -3846,6 +4231,7 @@
+@@ -3846,6 +4242,7 @@
                  mamba_exist: true,
                  swa_branch_inserted: false,
                  adopted_ranges: None,
@@ -1904,7 +1935,7 @@
                  cache_actions: Vec::new(),
              });
          }
-@@ -3887,6 +4273,7 @@
+@@ -3887,6 +4284,7 @@
              mamba_exist: false,
              swa_branch_inserted: false,
              adopted_ranges: None,
@@ -1912,7 +1943,7 @@
              cache_actions,
          };
          if matched_length == total_len {
-@@ -4072,7 +4459,21 @@
+@@ -4072,7 +4470,21 @@
              )
      }
 
@@ -1934,7 +1965,7 @@
      pub fn build_load_back_spec(
          &self,
          node_id: NodeId,
-@@ -4086,6 +4487,7 @@
+@@ -4086,6 +4498,7 @@
      > {
          let anchor_id = node_id;
          let node_id = self.arena.resolve(node_id)?;
@@ -1942,7 +1973,7 @@
          // Component hooks take primitives, not Req: extract its fields here.
          let mamba_pool_idx = req.and_then(|r| r.mamba_pool_idx.as_ref());
          let mut kv_transfers = self
-@@ -4147,6 +4549,8 @@
+@@ -4147,6 +4560,8 @@
                  name: PoolName::Kv,
                  host_indices: Some(V::empty()),
                  nodes_to_load: Some(Vec::new()),
@@ -1951,7 +1982,7 @@
                  ..Default::default()
              };
              return Ok((empty_kv, HashMap::new()));
-@@ -4389,9 +4793,26 @@
+@@ -4389,9 +4804,26 @@
          cache_actions: &mut Vec<CacheAction<V>>,
          mut insert_result: Option<&mut InsertResult<V>>,
          pool_storage_result: Option<&PoolTransferResult>,
@@ -1979,7 +2010,7 @@
          if let Some(insert_result) = insert_result.as_deref() {
              if let Some(last_device_node_id) = insert_result.last_device_node_id {
                  self.arena.resolve(last_device_node_id)?;
-@@ -4415,15 +4836,97 @@
+@@ -4415,15 +4847,97 @@
          Ok(())
      }
 
@@ -2078,7 +2109,7 @@
          let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
          if !host_indices.is_empty() {
              let kv_xfer = PoolTransfer {
-@@ -4469,9 +4972,10 @@
+@@ -4469,9 +4983,10 @@
          device_indices: V,
          mut kv_xfer: PoolTransfer<V>,
          comp_xfers: HashMap<ComponentType, Vec<PoolTransfer<V>>>,
@@ -2090,7 +2121,7 @@
          let loaded_node_indices = kv_xfer
              .nodes_to_load
              .iter()
-@@ -4479,6 +4983,148 @@
+@@ -4479,6 +4994,150 @@
              .map(|&loaded_id| self.arena.resolve(loaded_id))
              .collect::<Result<Vec<_>, _>>()?;
          self.validate_pool_transfer_handles(comp_xfers.values().flatten())?;
@@ -2174,14 +2205,16 @@
 +            {
 +                return Err(invalid());
 +            }
-+            for transfer in transfers {
++            for (transfer_index, transfer) in transfers.iter().enumerate() {
 +                let Some(node_ids) = &transfer.nodes_to_load else {
 +                    if component_type != MAMBA {
 +                        return Err(invalid());
 +                    }
 +                    continue; // Request-owned Mamba CoW destination, not a tree slot.
 +                };
-+                if component_type == MAMBA && node_ids.as_slice() != [anchor_id] {
++                if component_type == MAMBA
++                    && (transfer_index != 0 || node_ids.as_slice() != [anchor_id])
++                {
 +                    return Err(invalid());
 +                }
 +                let counts = transfer.node_row_counts.as_deref().ok_or_else(invalid)?;
@@ -2239,7 +2272,7 @@
          let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
          kv_xfer.device_indices = Some(device_indices);
          let nodes_to_load = kv_xfer.nodes_to_load.clone();
-@@ -4547,6 +5193,9 @@
+@@ -4547,6 +5206,9 @@
                  self.arena.node_mut(idx).load_back_pending_id = None;
                  // The pin blocked leaf-set membership; re-evaluate it.
                  self.update_evictable_leaf_sets_(idx);
@@ -2249,7 +2282,7 @@
              }
              self.update_full_coexisting_host_tracking_(idx);
              node_id = self.arena.node(idx).try_parent();
-@@ -4709,8 +5358,12 @@
+@@ -4709,8 +5371,12 @@
              if node.write_through_pending_id == Some(ack_id) {
                  node.write_through_pending_id = None;
                  self.update_full_coexisting_host_tracking_(node_idx);
@@ -2264,7 +2297,7 @@
          }
          Ok(())
      }
-@@ -4830,6 +5483,11 @@
+@@ -4830,6 +5496,11 @@
              if pos + prefix_len <= window_start {
                  continue;
              }
@@ -2276,7 +2309,7 @@
              if self.arena.has_device_value(child_id, SWA) {
                  return Err(format!(
                      "attach_swa_window over live SWA at [{}, {})",
-@@ -5026,7 +5684,8 @@
+@@ -5026,7 +5697,8 @@
          }
          // Parent ↔ child bidirectional consistency
          for &node_id in &all_nodes {
@@ -2286,7 +2319,7 @@
                  let child = self.arena.node(child_id);
                  let child_parent = child.try_parent();
                  if child_parent != Some(node_id) {
-@@ -5601,14 +6260,7 @@
+@@ -5601,14 +6273,7 @@
      /// Whether the node is currently eligible as a Full device leaf.
      pub fn inspect_is_device_leaf(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
          let node_id = self.arena.resolve(node_id)?;
@@ -2302,7 +2335,7 @@
      }
 
      /// Materialize every live tree node handle.
-@@ -5833,6 +6485,12 @@
+@@ -5833,6 +6498,12 @@
          let last_device_node_idx = self.arena.resolve(result.last_device_node_id)?;
          self.arena.resolve(result.last_host_node_id)?;
          let best_match_node_idx = self.arena.resolve(result.best_match_node_id)?;
@@ -2315,7 +2348,7 @@
          Ok(self
              .component_by_type_(component_type)
              .finalize_match_result_in_tree_core(
-@@ -5843,6 +6501,7 @@
+@@ -5843,6 +6514,7 @@
                  params,
                  value_chunks,
                  best_value_len,

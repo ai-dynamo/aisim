@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use crate::engine::cache::sglang_radix_tree::components::TreeComponent;
-use crate::engine::cache::sglang_radix_tree::components::{ComponentType, FULL, MAMBA};
+use crate::engine::cache::sglang_radix_tree::components::{ComponentType, FULL, MAMBA, SWA};
 use crate::engine::cache::sglang_radix_tree::node::ChildKeyType;
 use crate::engine::cache::sglang_radix_tree::node::Node;
 use crate::engine::cache::sglang_radix_tree::node::{
@@ -535,6 +535,11 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for MambaComponent {
             // Unlocking an older checkpoint can outrank a still-valid saved
             // victim. Defer LRU reselection until the next eviction step.
             tree_core.component_state_mut(MAMBA).evict_device_cursor = None;
+            if tree_core.arena.has_device_value(node_id, SWA) {
+                // This lock may also have blocked an older SWA candidate's
+                // cascade to Mamba while SWA advanced to a newer victim.
+                tree_core.component_state_mut(SWA).evict_device_cursor = None;
+            }
             tree_core.update_evictable_leaf_sets_(node_id);
         }
     }

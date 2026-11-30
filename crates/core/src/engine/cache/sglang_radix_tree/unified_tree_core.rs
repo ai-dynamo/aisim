@@ -1357,11 +1357,19 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         let node_idx = self.arena.resolve(node_id)?;
         self.assert_receipt_anchor_(node_idx, params);
         let was_evictable = self.evictable_device_leaves.contains(node_idx);
+        let was_deletion_blocked = self.is_write_back
+            && !self.arena.node(node_idx).backuped()
+            && self.arena.node(node_idx).is_host_locked();
         self.release_components_(node_idx, params, /* lock_host = */ true, false);
         self.update_evictable_leaf_sets_(node_idx);
-        if !was_evictable && self.evictable_device_leaves.contains(node_idx) {
+        if self.evictable_device_leaves.contains(node_idx)
+            && (!was_evictable
+                || (was_deletion_blocked && !self.arena.node(node_idx).is_host_locked()))
+        {
             // The final auxiliary receipt can expose an unbacked Full leaf
-            // after an active eviction walk built its heap.
+            // after an active eviction walk built its heap. Write-back leaves
+            // can already be eligible for backup, but a failed drop consumed
+            // their heap entry while the host receipt still blocked deletion.
             self.full_evict_device_heap_dirty = true;
         }
         Ok(DecLockRefResult::default())
@@ -3200,9 +3208,12 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             if !self.is_evictable_device_leaf_(node) {
                 return Ok((false, result));
             }
-            // A failed backup never issues the D->H copy, so the subtree root has
-            // no host state and no in-flight DMA reading its device slots.
-            assert!(!node.backuped() && node.write_through_pending_id.is_none());
+            // Another backup may have committed or started since this attempt
+            // failed. Preserve its host copy and any in-flight device reads;
+            // the caller can use normal demotion once the backup completes.
+            if node.backuped() || node.write_through_pending_id.is_some() {
+                return Ok((false, result));
+            }
             if node.is_host_locked() {
                 return Ok((false, result));
             }
@@ -5063,14 +5074,16 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             {
                 return Err(invalid());
             }
-            for transfer in transfers {
+            for (transfer_index, transfer) in transfers.iter().enumerate() {
                 let Some(node_ids) = &transfer.nodes_to_load else {
                     if component_type != MAMBA {
                         return Err(invalid());
                     }
                     continue; // Request-owned Mamba CoW destination, not a tree slot.
                 };
-                if component_type == MAMBA && node_ids.as_slice() != [anchor_id] {
+                if component_type == MAMBA
+                    && (transfer_index != 0 || node_ids.as_slice() != [anchor_id])
+                {
                     return Err(invalid());
                 }
                 let counts = transfer.node_row_counts.as_deref().ok_or_else(invalid)?;
