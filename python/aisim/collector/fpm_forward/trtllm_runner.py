@@ -72,6 +72,16 @@ def _process(command, log, environment):
                     process.wait()
 
 
+def _stop_engine(engine, published, timeout=60):
+    """Start graceful engine shutdown and wait, bounded, for the observer to publish."""
+    if engine.poll() is None:
+        os.killpg(engine.pid, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    while not published() and engine.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.5)
+    return published()
+
+
 def _wait(probe, processes, label, timeout=240):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -327,22 +337,14 @@ def _run_arm(plan, cell, attempt, root, *, bundle, snapshot, image, bindings, si
         with _energy_counter(gpus) as read:
             start = read()
             replies = _drive(url, model, cell.workload_kind)
+            drive_finished = time.monotonic()
             end = read()
         receipt = _rates(gpus, start, end, replies)
+        receipt["drive_finished_s"] = drive_finished
         if enabled:
-
-            def observation_finished():
-                return any(raw.glob("trtllm-*/published.json")) or any(
-                    process.poll() is not None for process in processes
-                )
-
-            try:
-                _wait(observation_finished, (), "TRT-LLM observer artifact", timeout=12)
-            except TimeoutError:
-                # Use the latency artifact already saved by the observer if
-                # shutdown cannot finish the power window.
-                pass
-    receipt["arm_finished_s"] = time.monotonic()
+            # Without a later pass the observer publishes from its shutdown
+            # hook. A missing publication keeps the saved latency artifact.
+            receipt["observer_published"] = _stop_engine(engine, lambda: any(raw.glob("trtllm-*/published.json")))
     _save(raw / "throughput-energy.json", receipt)
     if enabled and not ((raw / "benchmark.json").is_file() and (raw / "collector-provenance.json").is_file()):
         raise RuntimeError("TRT-LLM observer finished without a latency artifact; see rank records and engine log")
@@ -363,7 +365,7 @@ def _validate_coordinates(cell, rows):
         raise ValueError(f"{cell.cell_id} reported a point outside the frozen serving workload")
 
 
-def _validate_clock(raw, gpus, *, arm_finished_s=None):
+def _validate_clock(raw, gpus, *, drive_finished_s=None):
     """Verify the energy counter brackets and the two completion boundaries."""
     rank_paths = sorted(raw.glob("trtllm-*/rank-*.json"))
     if len(rank_paths) != 2:
@@ -388,7 +390,7 @@ def _validate_clock(raw, gpus, *, arm_finished_s=None):
     )
     # The next TP completion, when recorded, requires rank 0 to have resumed.
     # For a terminal window use the end of the serving drive.
-    next_completion = peer["steps"][repeats]["completed_s"] if len(peer["steps"]) > repeats else arm_finished_s
+    next_completion = peer["steps"][repeats]["completed_s"] if len(peer["steps"]) > repeats else drive_finished_s
     brackets = (start["before_s"], start["after_s"], end["before_s"], end["after_s"])
     if next_completion is None or not all(
         math.isfinite(stamp) for stamp in (*opening, *closing, *brackets, next_schedule, next_completion)
@@ -438,7 +440,7 @@ def publish_campaign(plan, arms, systems_root):
         paired_power = off_power is not None and on_power is not None
         if measured[0]["power_w"] is not None:
             reason, details = _validate_clock(
-                observed / "raw" / "node-0", gpus, arm_finished_s=on.get("arm_finished_s")
+                observed / "raw" / "node-0", gpus, drive_finished_s=on.get("drive_finished_s")
             )
             if not paired_power and reason is None:
                 reason = "matched_power_unavailable"
