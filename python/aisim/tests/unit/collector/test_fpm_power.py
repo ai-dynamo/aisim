@@ -607,7 +607,7 @@ def _trtllm_bundle(root, *, framework="trtllm"):
             }
         )
     )
-    return load_instrumentation(root / "manifest.json")
+    return load_instrumentation(root / "manifest.json", framework="trtllm")
 
 
 def _seal_trtllm_attempt(cell_dir, **fields):
@@ -809,15 +809,15 @@ def test_trtllm_manifest_must_match_the_pinned_observer(tmp_path, manifest):
     path = bundle.manifest_path
     path.write_text(json.dumps({**json.loads(path.read_text()), **manifest}))
     with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
-        load_instrumentation(path)
+        load_instrumentation(path, framework="trtllm")
     with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
-        load_instrumentation(_trtllm_bundle(tmp_path / "good").manifest_path, expected_version="0.27.0")
+        load_instrumentation(
+            _trtllm_bundle(tmp_path / "good").manifest_path, expected_version="0.27.0", framework="trtllm"
+        )
 
 
-@pytest.mark.usefixtures("no_models_or_timing_data")
-def test_trtllm_bundle_binding_survives_the_saved_plan_round_trip(tmp_path):
-    bundle = _trtllm_bundle(tmp_path / "bundle")
-    _fixture_plan, cell, cell_dir = _trtllm_fixture(tmp_path, bundle=bundle)
+def _trtllm_collection_plan(cell, bundle):
+    """A hash-verified TRT-LLM FPMCollectionPlan whose runtime observation references ``bundle``, and its saved form."""
     base = _plan(_profile())
     live = replace(
         base,
@@ -844,9 +844,17 @@ def test_trtllm_bundle_binding_survives_the_saved_plan_round_trip(tmp_path):
     payload = live.to_dict()
     live = replace(live, sha256=saved_plan_sha256(payload))
     payload["sha256"] = live.sha256
+    return live, json.loads(json.dumps(payload))
+
+
+@pytest.mark.usefixtures("no_models_or_timing_data")
+def test_trtllm_bundle_binding_survives_the_saved_plan_round_trip(tmp_path):
+    bundle = _trtllm_bundle(tmp_path / "bundle")
+    _fixture_plan, cell, cell_dir = _trtllm_fixture(tmp_path, bundle=bundle)
+    live, payload = _trtllm_collection_plan(cell, bundle)
     _seal_trtllm_attempt(cell_dir, plan_sha256=live.sha256)
 
-    frozen = saved_plan_identity(json.loads(json.dumps(payload)))
+    frozen = saved_plan_identity(payload)
     assert frozen.runtime_instrumentation.sha256 == bundle.sha256
     assert frozen.container_sha256 == _TRTLLM_IMAGE_SHA256
     for plan in (live, frozen):
@@ -858,6 +866,29 @@ def test_trtllm_bundle_binding_survives_the_saved_plan_round_trip(tmp_path):
     (bundle.root / "observer.py").write_text("# changed\n")
     with pytest.raises(ValueError, match="instrumentation changed after planning"):
         aggregate_cell(frozen, cell, cell_dir, expected_attempt_id="attempt")
+
+
+@pytest.mark.usefixtures("no_models_or_timing_data")
+def test_trtllm_plan_referencing_a_vllm_manifest_fails_to_load_its_bundle(tmp_path):
+    # The reverse of a vLLM probe given the TRT-LLM manifest: the plan backend selects the framework to load.
+    vllm = _trtllm_bundle(tmp_path / "bundle", framework="vllm")
+    _fixture_plan, cell, cell_dir = _trtllm_fixture(tmp_path, bundle=vllm)
+    live, payload = _trtllm_collection_plan(cell, vllm)
+    _seal_trtllm_attempt(cell_dir, plan_sha256=live.sha256)
+    for plan in (live, saved_plan_identity(payload)):
+        with pytest.raises(ValueError, match="declares framework 'vllm'; expected 'trtllm'"):
+            aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    assert not (tmp_path / "systems").exists()
+
+
+def test_trtllm_manifest_loads_only_for_the_trtllm_framework(tmp_path):
+    manifest = _trtllm_bundle(tmp_path / "bundle").manifest_path
+    with pytest.raises(ValueError, match="declares framework 'trtllm'; expected 'vllm'"):
+        load_instrumentation(manifest)
+    with pytest.raises(ValueError, match="declares framework 'vllm'; expected 'trtllm'"):
+        load_instrumentation(
+            Path(collector.fpm_forward.__file__).parent / "runtime" / "vllm-0.27.0.json", framework="trtllm"
+        )
 
 
 def test_sglang_schema_two_is_not_admitted_for_publication(tmp_path):

@@ -229,7 +229,9 @@ class SavedCollectionIdentity:
             return None
         from .runtime_instrumentation import load_planned_instrumentation
 
-        return load_planned_instrumentation(self._runtime_observation_json, self.runtime_backend_version)
+        return load_planned_instrumentation(
+            self._runtime_observation_json, self.runtime_backend_version, framework=self.backend
+        )
 
     @property
     def container_sha256(self) -> str | None:
