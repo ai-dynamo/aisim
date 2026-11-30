@@ -310,16 +310,25 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
 | GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
+| SGLang self-benchmark cells (`--backend sglang`) | Collected without a power window; the launcher has none. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 
 ### Collection requirement
 
-The FPM collector measures power by default. A power-measuring plan needs a
+The FPM collector measures power by default for vLLM plans
+(`--backend vllm`). A power-measuring plan needs a
 Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`, and
 fails before model loading on an older image. Opt out with
 `--no-fpm-measure-power`, or `collection.measure_power: false` in guided
 onboarding; see the
 [onboarding guide](fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+An SGLang plan (`--backend sglang`) measures no power, because its launcher
+has no power window. The option is off by default for this backend,
+`--no-fpm-measure-power` changes nothing, and `--fpm-measure-power` is
+refused when the plan is made. The rows of an SGLang table carry no
+`power_w`; see the
+[collector README](../../python/aisim/collector/README.md).
 
 An archived latency-only campaign has power disabled, including when its
 saved plan predates the `measure_power` field. Guided readiness rejects it
