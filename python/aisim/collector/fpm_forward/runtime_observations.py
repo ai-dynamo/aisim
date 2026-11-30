@@ -583,6 +583,13 @@ def _view_shape(view: dict[str, Any]) -> tuple[list[int], list[int], int]:
     return shape, strides, item_size
 
 
+def _view_offset(view: dict[str, Any]) -> int:
+    offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
+    if offset % _positive(view.get("element_size_bytes"), "tensor element bytes"):
+        raise ValueError("tensor storage byte offset must align to its element size")
+    return offset
+
+
 def _view_extent(shape: list[int], strides: list[int], item_size: int, start: int, size: int) -> int:
     """The byte span of a view that starts at byte ``start`` of a ``size``-byte backing storage.
 
@@ -672,7 +679,7 @@ def _layer_views(
         raise ValueError(f"layer view kernel block contradicts its cache spec: {name}")
     views, intervals, dense = [], [], 0
     for view in entries:
-        start = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset") - region
+        start = _view_offset(view) - region
         shape, strides, item_size = _view_shape(view)
         kernel = _positive(view.get("kernel_block_size_tokens"), "kernel block tokens")
         stride = _nonnegative(view["kernel_block_stride"], "kernel block stride")
@@ -1061,7 +1068,7 @@ def _shared_slot_allocations(
         for name in names:
             view = tensors[name]
             group = layer_groups[name][1]
-            observed_offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
+            observed_offset = _view_offset(view)
             if view.get("storage_id") != storage_id or observed_offset != offset:
                 raise ValueError("layer tensor aliases or offsets contradict the allocation plan")
             shape, strides, item_size = _view_shape(view)
@@ -1094,8 +1101,8 @@ def _shared_slot_allocations(
     return covered, used_storage
 
 
-def _validate_raw_allocations(worker: dict[str, Any]) -> None:
-    """Match each raw allocation with a distinct bound view using the fields its writer retained."""
+def _validate_raw_cache(worker: dict[str, Any]) -> None:
+    """Check retained placement and match raw allocations to the bound GPU views."""
     binding = worker.get("instrumentation_binding", {})
     imports = binding.get("imports", {})
     complete_plan = (
@@ -1105,6 +1112,17 @@ def _validate_raw_allocations(worker: dict[str, Any]) -> None:
         and all(imports.get(module, {}).get("sha256") == sha for module, sha in _HYBRID_RAW_WRITER_IMPORTS.items())
     )
     raw_config = worker.get("raw_cache_config", {})
+    for group in raw_config.get("groups", []):
+        if (
+            group.get("host_resident", False) is not False
+            or group.get("enable_kv_transfer", True) is not True
+            or group.get("is_eagle_group", False) is not False
+            or group.get("role", "default") not in ("DEFAULT", "default")
+        ):
+            raise ValueError("raw cache group contradicts the transferable GPU cache groups")
+    cache = worker["cache"]
+    if any(row.get("host_resident", False) is not False for row in cache["tensor_allocations"]):
+        raise ValueError("bound cache allocation contradicts GPU placement")
     if "tensor_allocations" not in raw_config:
         if complete_plan:
             raise ValueError("raw cache allocation plan is missing")
@@ -1112,7 +1130,8 @@ def _validate_raw_allocations(worker: dict[str, Any]) -> None:
     rows = raw_config["tensor_allocations"]
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError("raw cache allocation plan must be a list of allocations")
-    cache = worker["cache"]
+    if any(row.get("host_resident", False) is not False for row in rows):
+        raise ValueError("raw cache allocation contradicts GPU placement")
     if (
         not complete_plan
         and not any("layer_specs" in group for group in cache["groups"])
@@ -1288,7 +1307,7 @@ def _layer_strided_allocations(
                     raise ValueError("kernel block splitting requires dense unpadded pages in the vLLM GPU allocation")
         for index, name in enumerate(names):
             view = tensors[name]
-            observed_offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
+            observed_offset = _view_offset(view)
             if view.get("storage_id") != storage_id or observed_offset != offset + index * layer_stride:
                 raise ValueError("layer tensor aliases or offsets contradict the allocation plan")
             if any(view.get(field) != first.get(field) for field in _VIEW_FIELDS):
@@ -1781,7 +1800,7 @@ def _configuration(
                 release,
                 worker,
             )
-            _validate_raw_allocations(worker)
+            _validate_raw_cache(worker)
 
             geometry = [
                 {key: value for key, value in group.items() if key != "pool_id"} for group in worker["cache"]["groups"]

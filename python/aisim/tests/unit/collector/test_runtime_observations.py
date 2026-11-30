@@ -1897,9 +1897,14 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         ("0.33.0", "mixed_reversed"),
         ("0.33.0", "mixed_duplicate"),
         ("0.33.0", "mixed_duplicate_reversed"),
+        ("0.33.0", "device_resident"),
+        ("0.33.0", "host_resident"),
+        ("0.33.0", "bound_host_resident"),
         ("0.32.0", "scalar_only"),
         ("0.32.0", "scalar_extra"),
         ("0.32.0", "scalar_changed"),
+        ("0.32.0", "scalar_device_resident"),
+        ("0.32.0", "scalar_host_resident"),
     ],
 )
 def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, version, plan):
@@ -1933,7 +1938,11 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
             )
             raw = _raw_cache(config)["tensor_allocations"]
             assert all(row.keys() == {"offset", "size", "block_stride"} for row in raw)
-        if plan.startswith("mixed"):
+        if plan == "bound_host_resident":
+            record["cache"]["tensor_allocations"][0]["host_resident"] = True
+        elif plan.endswith("_resident"):
+            raw[0]["host_resident"] = "host" in plan
+        elif plan.startswith("mixed"):
             zero = next(row for row in reversed(raw) if row["offset"] == 0)
             other = next(row for row in raw if row["offset"] > 0)
             raw.remove(zero)
@@ -1965,13 +1974,67 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
         edit(artifact["evidence"])
     memory = resources["runtime_memory"]
     memory["provenance"] = json.dumps(original["provenance"])
-    if plan in ("reordered", "scalar_only", "mixed", "mixed_reversed"):
+    if plan in ("reordered", "scalar_only", "mixed", "mixed_reversed", "device_resident", "scalar_device_resident"):
         assert imported["status"] == "complete", imported["diagnostics"]
         _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
         _merge_resources([resources], {}, source_references=True)
     else:
         assert imported["status"] == "incomplete"
-        assert "raw cache allocation" in " ".join(imported["diagnostics"])
+        assert "cache allocation" in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize(
+    "group,offset,valid",
+    [
+        ({}, 1, False),
+        ({}, 2, True),
+        ({"host_resident": True}, 0, False),
+        ({"enable_kv_transfer": False}, 0, False),
+        ({"is_eagle_group": True}, 0, False),
+        ({"role": "hisparse_indexer"}, 0, False),
+        ({"role": "HISPARSE_SOURCE"}, 0, False),
+        ({"host_resident": False, "enable_kv_transfer": True, "is_eagle_group": False, "role": "DEFAULT"}, 0, True),
+        ({"role": "default"}, 0, True),
+    ],
+)
+def test_grouped_gpu_pool_checks_retained_group_placement_and_tensor_offset(tmp_path, group, offset, valid):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = _strided_fixture(tmp_path, layout="LBHNC")
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        allocation = cache["tensor_allocations"][0]
+        allocation["offset"] = offset
+        record["raw_cache_config"] = {"groups": [group], "tensor_allocations": [dict(allocation)]}
+        for view in cache["layer_tensors"].values():
+            # Leave two padding bytes in each row. Either offset fits the allocation.
+            view["shape"][-1] -= 1
+            view["storage_offset_bytes"] += offset
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    assert (imported["status"] == "complete") == valid, imported["diagnostics"]
+    resources = original["resources"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(original["provenance"])
+    if valid:
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
+    else:
+        diagnostic = "tensor storage byte offset" if offset else "raw cache group"
+        assert diagnostic in " ".join(imported["diagnostics"])
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
         with pytest.raises(ValueError, match="kv_cache_bytes"):
@@ -3290,8 +3353,12 @@ def test_import_uses_the_audited_layer_strided_mapping_for_patch_releases(tmp_pa
     assert result["status"] == "complete", result["diagnostics"]
 
 
-def test_import_accepts_the_kernel_block_view_of_the_indexer(tmp_path):
+@pytest.mark.parametrize("byte_offset", [3840, 3841])
+def test_import_accepts_the_kernel_block_view_of_the_indexer(tmp_path, byte_offset):
     path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    if byte_offset == 3841:
+        # The uint8 view can start one byte into the page when the last dimension leaves room.
+        _edit_view(path, "indexer.0", shape=[226, 8, 15], storage_offset_bytes=byte_offset)
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
     (group,) = result["resources"]["cache_groups"]
@@ -3931,6 +3998,31 @@ def test_v033_mamba_layer_views_must_match_the_recorded_state_tensors(tmp_path, 
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "incomplete"
     assert result["diagnostics"] == ["tp2: layer views do not match the recorded state tensors: mamba.0"]
+
+
+@pytest.mark.parametrize("first_state_elements,valid", [(398, True), (399, False)])
+def test_v033_mamba_float32_state_starts_at_a_whole_element(tmp_path, first_state_elements, valid):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    first_state_bytes = 2 * first_state_elements
+
+    def edit(record):
+        cache = record["cache"]
+        group = cache["groups"][1]
+        state = group["state"]
+        state["shapes"][0] = [1, first_state_elements]
+        state["real_page_size_bytes"] += first_state_bytes - 800
+        if record["kind"] == "worker":
+            for name in group["layer_names"]:
+                first, second = cache["layer_tensors"][name]
+                first["shape"][1:] = state["shapes"][0]
+                first["stride_bytes"][1] = first_state_bytes
+                second["storage_offset_bytes"] = first["storage_offset_bytes"] + first_state_bytes
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"] == "complete") == valid, result["diagnostics"]
+    if not valid:
+        assert "tensor storage byte offset" in str(result["diagnostics"])
 
 
 def test_v033_state_group_layer_specs_stay_compared_across_phases(tmp_path):

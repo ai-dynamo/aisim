@@ -687,7 +687,11 @@ fn check_tensor_blocks(
             .as_str()
             .ok_or_else(capacity_conflict)?;
         let size = storages.get(id).ok_or_else(capacity_conflict)?;
-        if allocation["size"].as_u64() != Some(*size) {
+        if allocation["size"].as_u64() != Some(*size)
+            || allocation
+                .get("host_resident")
+                .is_some_and(|v| v.as_bool() != Some(false))
+        {
             return Err(capacity_conflict());
         }
         used_storage.insert(id);
@@ -783,6 +787,12 @@ fn check_tensor_blocks(
                 let offset = view["storage_offset_bytes"]
                     .as_u64()
                     .ok_or_else(capacity_conflict)?;
+                if let Some(width) = view.get("element_size_bytes") {
+                    let width = super::positive(width).ok_or_else(capacity_conflict)?;
+                    if !offset.is_multiple_of(width) {
+                        return Err(capacity_conflict());
+                    }
+                }
                 if view["storage_id"] != storage
                     || if hybrid {
                         offset < start
@@ -891,6 +901,23 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
             .filter(|rows| rows.len() == groups.len())
             .ok_or_else(capacity_conflict)?;
         for (original, group) in saved.iter().zip(groups) {
+            // The audited recorder binds one GPU pool of transferable, non-draft, default-role groups.
+            if [
+                ("host_resident", false),
+                ("enable_kv_transfer", true),
+                ("is_eagle_group", false),
+            ]
+            .iter()
+            .any(|&(key, expected)| {
+                original
+                    .get(key)
+                    .is_some_and(|v| v.as_bool() != Some(expected))
+            }) || original
+                .get("role")
+                .is_some_and(|v| !matches!(v.as_str(), Some("DEFAULT" | "default")))
+            {
+                return Err(capacity_conflict());
+            }
             if [
                 ("block_size", "block_size_tokens"),
                 ("page_size_bytes", "spec_page_size_bytes"),
@@ -921,6 +948,12 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
     }
     if let Some(raw_allocations) = raw.get("tensor_allocations") {
         let rows = raw_allocations.as_array().ok_or_else(capacity_conflict)?;
+        if rows.iter().any(|row| {
+            row.get("host_resident")
+                .is_some_and(|v| v.as_bool() != Some(false))
+        }) {
+            return Err(capacity_conflict());
+        }
         let bound = cache["tensor_allocations"]
             .as_array()
             .ok_or_else(capacity_conflict)?;
