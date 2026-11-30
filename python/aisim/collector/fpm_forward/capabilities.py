@@ -494,6 +494,10 @@ def resolve_model_capability(
     # SGLang has the layout as well: with its default expert-parallel size of 1
     # every tensor-parallel rank holds a slice of every expert, so --tp-size N
     # alone is pure TP (sglang_fpm_builder.py, ``_EXPERT_PARALLEL_SWITCH``).
+    # The DeepSeek-V4.1 profile above keeps the vLLM-only form: no SGLang plan
+    # is made for that model, which the planner refuses for its execution
+    # identity (planner.py, "does not support a model with an FPM execution
+    # identity").
     allow_pure_tp = is_moe and backend in ("vllm", "sglang")
     return ModelCapabilityProfile(
         architecture=architecture,
