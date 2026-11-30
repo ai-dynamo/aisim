@@ -1000,7 +1000,9 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
         except OSError:
             result_files = list(_result_paths(output_path))
         for name, path in inputs:
-            if any(_same_file(path, result) for result in result_files):
+            # The files that are there, and the names the writer will use: the file of a rank need not exist
+            # yet, and a dataset that is fetched to such a name would be put where that rank's file goes.
+            if _is_result_file(output_path, path) or any(_same_file(path, result) for result in result_files):
                 input_problem = f"{name} {path!r} is one of the result files of the run"
                 break
 

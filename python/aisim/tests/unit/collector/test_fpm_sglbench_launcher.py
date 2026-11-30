@@ -2571,6 +2571,26 @@ def test_exit_code_64_and_nothing_deleted_when_the_dataset_file_is_a_result_file
     ]
 
 
+def test_exit_code_64_when_a_dataset_url_would_be_fetched_to_the_name_of_a_rank_file(tmp_path, monkeypatch, capsys):
+    # A cold cache: nothing is there yet. The download would put the dataset where the file of rank 1 goes.
+    world = _FakeWorld()
+    _install_fakes(monkeypatch, world)
+    results = tmp_path / "results"
+    results.mkdir()
+    place = results / "benchmark_dp1.json"
+    monkeypatch.setenv(launcher.ENV_KVWARM_CACHE_DIR, str(results))
+    monkeypatch.setenv(launcher.ENV_KVWARM_DATASET, "https://example.invalid/data/benchmark_dp1.json")
+
+    code = launcher.main(["--benchmark-mode", "decode", "--benchmark-output-path", f"{results}/benchmark.json"])
+
+    assert code == 64
+    assert world.events == ["clock"] and list(results.iterdir()) == []
+    assert _stderr_lines(capsys) == [
+        f"[sglbench] FAILED: rejected: the cached dataset file '{place}' is one of the result files of the run",
+        "[sglbench] no result file was written or deleted: one of them is an input file of the run",
+    ]
+
+
 def test_a_dataset_that_is_a_url_or_has_another_name_than_the_result_files_is_taken(tmp_path):
     dataset = tmp_path / "dataset.json"
     dataset.write_bytes(b"[]")
