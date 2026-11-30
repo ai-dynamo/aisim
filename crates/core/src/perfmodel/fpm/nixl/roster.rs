@@ -918,12 +918,43 @@ fn stock_raw_writer(record: &Value) -> bool {
         )
 }
 
-fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
-    // The UniformType wrapper records its own aggregate page. Its inner specs supply the
-    // per-layer state and retention in the normalized group, not in the raw wrapper.
-    if group["spec_type"] == super::UNIFORM_SPEC {
+fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value) -> bool {
+    // The hybrid importer accepts a recorded fractional token state as a string.
+    if spec["tokens_per_state"].is_null() || super::positive(&spec["page_size_bytes"]).is_none() {
+        return false;
+    }
+    let (kind, window) = match spec["spec_type"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("vllm.v1.kv_cache_interface."))
+    {
+        Some("MLAAttentionSpec")
+            if matches!(spec["cache_role"].as_str(), Some("SPARSE" | "INDEXER")) =>
+        {
+            ("attention", false)
+        }
+        Some("FullAttentionSpec" | "SinkFullAttentionSpec" | "HiddenStateCacheSpec") => {
+            ("attention", false)
+        }
+        Some("SlidingWindowSpec" | "SlidingWindowMLASpec") => ("attention", true),
+        Some("CircularBufferSpec" | "MambaSpec") => ("state", false),
+        _ => return false,
+    };
+    if group["spec_type"] != super::UNIFORM_SPEC {
         return true;
     }
+    // Uniform members share a kind, window and state. Inkling's convolution uses a four-token window.
+    let mamba = "vllm.v1.kv_cache_interface.MambaSpec";
+    (group["kind"] == kind
+        || kind == "attention" && group["kind"] == "convolution" && group["sliding_window"] == 4)
+        && (if window {
+            super::positive(&group["sliding_window"]).is_some()
+        } else {
+            group["sliding_window"].is_null()
+        })
+        && (spec["spec_type"] == mamba) == (first["spec_type"] == mamba)
+}
+
+fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
     let (Some(names), Some(specs)) = (
         group["layer_names"].as_array(),
         group["layer_specs"].as_object(),
@@ -933,13 +964,24 @@ fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
     let Some(first) = specs.values().next() else {
         return false;
     };
-    // cache_groups uses the same concrete spec for every named layer.
     let mut seen = BTreeSet::new();
     if names.len() != specs.len()
         || !names.iter().all(|name| {
             name.as_str()
-                .is_some_and(|n| seen.insert(n) && specs.get(n) == Some(first))
+                .is_some_and(|n| seen.insert(n) && specs.contains_key(n))
         })
+        || !specs
+            .values()
+            .all(|spec| valid_stock_layer_spec(spec, group, first))
+    {
+        return false;
+    }
+    // The UniformType wrapper has its own aggregate page and independently typed members.
+    // For a concrete group, cache_groups records the same spec for every named layer.
+    if group["spec_type"] == super::UNIFORM_SPEC {
+        return true;
+    }
+    if !specs.values().all(|spec| spec == first)
         || first["spec_type"] != raw["spec_type"]
         || first["page_size_bytes"] != raw["page_size_bytes"]
         || first["dtype"] != group["dtype"]
@@ -987,6 +1029,18 @@ fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
                 && raw["extra_retained_tokens"] == group["extra_retained_tokens"])
 }
 
+fn stock_cache_normalizer(record: &Value) -> bool {
+    matches!(
+        record["instrumentation_binding"]["imports"]["fpm_memory_observer"]["sha256"].as_str(),
+        Some(
+            "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
+                | "91c0fcc7aa1a9682e4efc6593d999a3006f547a88d7c0c155f64f3f6c893dfac"
+                | "1f7acf72410b8b95a2f590f398c43f05458b1e602ed8dd127b4c0882e75bdb88"
+                | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
+        )
+    )
+}
+
 fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(), AicError> {
     let cache = &record["cache"];
     let raw = &record["raw_cache_config"];
@@ -1000,16 +1054,7 @@ fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(),
     }
     // These stock cache_groups helpers read the spec that _raw_cache observes. A custom
     // helper may normalize a different spec even when it imports the same raw writer.
-    let stock_specs = stock
-        && matches!(
-            record["instrumentation_binding"]["imports"]["fpm_memory_observer"]["sha256"].as_str(),
-            Some(
-                "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
-                    | "91c0fcc7aa1a9682e4efc6593d999a3006f547a88d7c0c155f64f3f6c893dfac"
-                    | "1f7acf72410b8b95a2f590f398c43f05458b1e602ed8dd127b4c0882e75bdb88"
-                    | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
-            )
-        );
+    let stock_specs = stock && stock_cache_normalizer(record);
     if let Some(saved) = raw.get("groups") {
         let saved = saved
             .as_array()
@@ -1063,6 +1108,119 @@ fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(),
     Ok(())
 }
 
+fn same_fields_except(left: &Value, right: &Value, fields: &[&str]) -> bool {
+    let Some((left, right)) = left.as_object().zip(right.as_object()) else {
+        return false;
+    };
+    left.iter()
+        .all(|(key, value)| fields.contains(&key.as_str()) || right.get(key) == Some(value))
+        && right
+            .keys()
+            .all(|key| fields.contains(&key.as_str()) || left.contains_key(key))
+}
+
+fn same_stock_groups(left: &[Value], right: &[Value], across_phases: bool) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            // Across phases, the prefix-caching mode may change the state block and startup reservation.
+            if across_phases && left["kind"] == "state" {
+                same_fields_except(left, right, &["pool_id", "block_size_tokens", "state"])
+                    && same_fields_except(
+                        &left["state"],
+                        &right["state"],
+                        &["mamba_cache_mode", "startup_blocks_per_request"],
+                    )
+            } else {
+                same_fields_except(left, right, &["pool_id"])
+            }
+        })
+}
+
+fn check_stock_cache_plans<'a>(
+    records: impl Iterator<Item = &'a Value> + Clone,
+    single_capture: bool,
+) -> Result<(), AicError> {
+    // A source envelope binds one collection; the bare array can project workers from several attempts.
+    let capture = |r: &'a Value| {
+        if single_capture {
+            return None;
+        }
+        r["configuration"]
+            .as_str()
+            .zip(r["attempt_id"].as_str())
+            .zip(r["bundle_sha256"].as_str())
+    };
+    let pool = |r: &'a Value| {
+        r["phase"]
+            .as_str()
+            .zip(r["dp_rank"].as_u64())
+            .map(|key| (capture(r), key))
+    };
+    let mut schedulers = BTreeMap::new();
+    for record in records
+        .clone()
+        .filter(|r| r["kind"] == "scheduler" && stock_raw_writer(r))
+    {
+        let raw = record["raw_cache_config"]["tensor_allocations"]
+            .as_array()
+            .filter(|rows| rows.iter().all(Value::is_object))
+            .ok_or_else(capacity_conflict)?;
+        if stock_cache_normalizer(record)
+            && let Some(key) = pool(record)
+            && schedulers.insert(key, raw).is_some_and(|old| old != raw)
+        {
+            return Err(capacity_conflict());
+        }
+    }
+    let mut phase_groups = BTreeMap::new();
+    for record in records
+        .filter(|r| r["kind"] == "worker" && stock_raw_writer(r) && stock_cache_normalizer(r))
+    {
+        let raw = record["raw_cache_config"]["tensor_allocations"]
+            .as_array()
+            .ok_or_else(capacity_conflict)?;
+        let bound = record["cache"]["tensor_allocations"]
+            .as_array()
+            .ok_or_else(capacity_conflict)?;
+        // Both stock writers enumerate the same KVCacheTensors. Only the bound row adds
+        // the worker's storage ID. The scheduler retains that pool's original plan.
+        if pool(record)
+            .and_then(|key| schedulers.get(&key))
+            .is_some_and(|&scheduled| scheduled != raw)
+            || raw.len() != bound.len()
+            || !raw.iter().zip(bound).all(|(raw, bound)| {
+                raw.get("storage_id").is_none() && same_fields_except(raw, bound, &["storage_id"])
+            })
+        {
+            return Err(capacity_conflict());
+        }
+        // Every worker in a phase reports the same group geometry, even across DP pools.
+        // For a uniform group only its workers retain the distinct specs of all named layers.
+        let groups = record["cache"]["groups"]
+            .as_array()
+            .ok_or_else(capacity_conflict)?;
+        let (phase, other) = match record["phase"].as_str() {
+            Some("prefill") => ("prefill", "decode"),
+            Some("decode") => ("decode", "prefill"),
+            _ => continue,
+        };
+        let capture = capture(record);
+        let matches = match phase_groups.insert((capture, phase), groups) {
+            Some(previous) => same_stock_groups(previous, groups, false),
+            None => {
+                !single_capture && capture.is_none()
+                    || phase_groups
+                        .get(&(capture, other))
+                        .is_none_or(|previous| same_stock_groups(previous, groups, true))
+            }
+        };
+        if !matches {
+            return Err(capacity_conflict());
+        }
+    }
+    Ok(())
+}
+
 fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> {
     let cache = &record["cache"];
     let raw = &record["raw_cache_config"];
@@ -1101,8 +1259,7 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
                         None => !complete_plan,
                     })
             };
-            // Both stock helpers enumerate the binding's original KVCacheTensors in order.
-            // A custom writer may reorder or partially project them, so try a one-to-one assignment.
+            // A custom writer may reorder or partially project the rows, so try a one-to-one assignment.
             if rows.len() != bound.len()
                 || (!rows
                     .iter()
@@ -1198,8 +1355,9 @@ pub(super) fn has_measured_worker_pool(record: &Value) -> bool {
 }
 
 pub(super) fn check_measured_workers<'a>(
-    records: impl Iterator<Item = &'a Value>,
+    records: impl Iterator<Item = &'a Value> + Clone,
 ) -> Result<(), AicError> {
+    check_stock_cache_plans(records.clone(), false)?;
     for record in records {
         if has_measured_worker_pool(record) {
             check_indexed_worker(record)?;
@@ -1254,12 +1412,13 @@ fn rank_limits(entry: &Value, mut page: Option<u64>) -> Result<(Option<u64>, boo
     }
     let mut workers = BTreeMap::new();
     let mut schedulers = BTreeMap::new();
-    for record in entry["artifacts"]
+    let records = entry["artifacts"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|f| &f["evidence"])
-    {
+        .map(|f| &f["evidence"]);
+    check_stock_cache_plans(records.clone(), true)?;
+    for record in records {
         let cache = &record["cache"];
         let measured = has_measured_worker_pool(record);
         // Old summaries can carry only rank settings. A raw cache plan within the

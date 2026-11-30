@@ -2052,6 +2052,7 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         ("0.33.0", "device_resident"),
         ("0.33.0", "host_resident"),
         ("0.33.0", "bound_host_resident"),
+        ("0.32.0", "reordered"),
         ("0.32.0", "scalar_only"),
         ("0.32.0", "scalar_extra"),
         ("0.32.0", "scalar_changed"),
@@ -2139,6 +2140,8 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
         assert imported["status"] == "incomplete"
         assert "cache allocation" in " ".join(imported["diagnostics"])
     if valid:
+        records = [artifact["evidence"] for artifact in original["provenance"]["artifacts"]]
+        assert json.loads(_runtime.nixl_worker_observations(json.dumps(records)))
         _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
         _merge_resources([resources], {}, source_references=True)
     else:
@@ -6739,6 +6742,131 @@ def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
             runtime_observations._validate_raw_cache(changed)
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _runtime.nixl_worker_observations(json.dumps([changed]))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scheduler_missing",
+        "scheduler_stride",
+        "worker_order",
+        "storage_id",
+        "tp3_order",
+        "member_missing_tokens",
+        "member_null_tokens",
+        "member_invalid_role",
+        "member_wrong_kind",
+        "tp3_role",
+    ],
+)
+def test_stock_cache_plans_match_each_worker_before_compaction(tmp_path, change):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+    def edit(record):
+        raw = record["raw_cache_config"]
+        plan = raw["tensor_allocations"]
+        if record["kind"] == "scheduler":
+            if change == "scheduler_missing":
+                del raw["tensor_allocations"]
+            elif change == "scheduler_stride":
+                plan[0]["block_stride"] += 1
+        elif record["tp_rank"] == 3 or change == "member_wrong_kind":
+            if change.startswith("member_") or change == "tp3_role":
+                group = record["cache"]["groups"][4]
+                member = group["layer_specs"][group["layer_names"][-1]]
+                assert group["spec_type"] == _V033_SPEC + "UniformTypeKVCacheSpecs"
+                assert len(group["layer_names"]) == 22 and member["cache_role"] == "SPARSE"
+                if change == "member_missing_tokens":
+                    del member["tokens_per_state"]
+                elif change == "member_null_tokens":
+                    member["tokens_per_state"] = None
+                elif change == "member_wrong_kind":
+                    member["spec_type"] = _MAMBA
+                else:
+                    member["cache_role"] = "INDEXER" if change == "tp3_role" else "unknown"
+            elif change == "storage_id":
+                plan[0]["storage_id"] = record["cache"]["tensor_allocations"][0]["storage_id"]
+            elif change in ("worker_order", "tp3_order"):
+                assert len(plan) > 1 and plan[0] != plan[-1]
+                plan.reverse()
+                if change == "tp3_order":
+                    # This worker still agrees with its own raw plan, but its scheduler kept the original order.
+                    record["cache"]["tensor_allocations"].reverse()
+
+    _mutate(path, edit, configuration=label, derive=False)
+    diagnostic = _RAW + "tensor_allocations"
+    if change == "member_wrong_kind":
+        diagnostic = "cache group kind contradicts its spec classes"
+    elif change.startswith("member_"):
+        diagnostic = "lacks complete layer spec evidence"
+    elif change == "tp3_role":
+        diagnostic = "cache geometry across phases/ranks"
+    with pytest.raises(ValueError, match=diagnostic):
+        _import(campaign)
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    records = [a["evidence"] for a in provenance["artifacts"]]
+    worker = next(r for r in records if r["kind"] == "worker" and r["tp_rank"] == 3)
+    if change.startswith("member_"):
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.nixl_worker_observations(json.dumps([worker]))
+    elif change in ("tp3_role", "tp3_order"):
+        assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps(records))
+    saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("prefill", (saved, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([resources], {}, source_references=True)
+
+
+def test_stock_worker_groups_agree_across_dp_pools_while_allocation_order_can_differ():
+    from aisim import _runtime
+
+    worker = _stock_probe_record("archived", "worker")
+    peer = copy.deepcopy(worker)
+    peer["dp_rank"] = 1
+    peer["cache"]["pool_id"] = "dp1-shared-pool"
+    for group in peer["cache"]["groups"]:
+        group["pool_id"] = peer["cache"]["pool_id"]
+    peer["cache"]["tensor_allocations"].reverse()
+    peer["raw_cache_config"]["tensor_allocations"].reverse()
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker, peer])))
+    group = peer["cache"]["groups"][4]
+    group["layer_specs"][group["layer_names"][-1]]["cache_role"] = "INDEXER"
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker, peer]))
+    peer["phase"] = peer["instrumentation_binding"]["phase"] = "decode"
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([peer])))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker, peer]))
+    peer["attempt_id"] = peer["instrumentation_binding"]["attempt_id"] = "independent-attempt"
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker, peer])))
+
+
+def test_bare_stock_records_match_scheduler_plans_within_each_capture():
+    from aisim import _runtime
+
+    first = [_stock_probe_record("archived", kind) for kind in ("worker", "scheduler")]
+    second = copy.deepcopy(first)
+    for record in second:
+        record["attempt_id"] = record["instrumentation_binding"]["attempt_id"] = "independent-attempt"
+        record["raw_cache_config"]["tensor_allocations"].reverse()
+        if record["kind"] == "worker":
+            record["cache"]["tensor_allocations"].reverse()
+    projected = json.loads(_runtime.nixl_worker_observations(json.dumps(first)))
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps(first + second))) == projected * 2
 
 
 @pytest.mark.parametrize("observer", ["archived", "minimax", "packaged"])
