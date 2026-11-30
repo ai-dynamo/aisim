@@ -706,7 +706,7 @@ def test_observer_matches_collector_latency_gate(walls, repeats):
 
 def test_collector_loader_accepts_the_pinned_manifest():
     root = Path(sitecustomize.__file__).parent
-    bundle = load_instrumentation(root / "manifest.json", "1.3.0rc29")
+    bundle = load_instrumentation(root / "manifest.json", "1.3.0rc29", framework="trtllm")
     assert bundle.files == {
         name: hashlib.sha256((root / name).read_bytes()).hexdigest()
         for name in ("sitecustomize.py", "observer.py", "runtime-source-sha256.json")
@@ -733,13 +733,14 @@ def test_collector_loader_rejects_an_invalid_pinned_manifest(tmp_path, change, v
         (tmp_path / name).write_bytes((root / name).read_bytes())
     manifest = {**json.loads((root / "manifest.json").read_text()), **change}
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest"):
-        load_instrumentation(tmp_path / "manifest.json", version)
+    # A manifest declaring another framework fails the loader's framework check first.
+    with pytest.raises(ValueError, match="invalid pinned TRT-LLM FPM observer manifest|declares framework 'vllm'"):
+        load_instrumentation(tmp_path / "manifest.json", version, framework="trtllm")
 
 
 def test_source_hash_mismatch_fails_before_executor_runs(tmp_path, monkeypatch):
     manifest_path = Path(sitecustomize.__file__).parent / "manifest.json"
-    bound = load_instrumentation(manifest_path, "1.3.0rc29").sha256
+    bound = load_instrumentation(manifest_path, "1.3.0rc29", framework="trtllm").sha256
     source = tmp_path / "py_executor.py"
     source.write_text("raise AssertionError('executor ran before verification')")
     monkeypatch.setattr(sitecustomize.importlib.metadata, "version", lambda _: "1.3.0rc29")
@@ -776,7 +777,7 @@ def load_executor(tmp_path, monkeypatch, verify):
 
 
 def test_import_receipt_is_not_the_collector_binding(tmp_path, monkeypatch):
-    files = load_instrumentation(Path(sitecustomize.__file__).parent / "manifest.json").files
+    files = load_instrumentation(Path(sitecustomize.__file__).parent / "manifest.json", framework="trtllm").files
     receipt, module = load_executor(
         tmp_path, monkeypatch, lambda context, manifest, path: (path.read_bytes(), files, "e" * 64)
     )
