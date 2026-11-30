@@ -776,6 +776,23 @@ def test_a_pool_refuses_what_is_not_lists_of_plain_ints_and_changes_nothing(conv
     assert _pool_facts(pool) == before
 
 
+def test_a_plan_built_while_conversations_are_read_refuses_the_addition():
+    pool = content.TextPool(_fake_conversations(1, 20, LOW, HIGH), LOW, HIGH)
+    before = _pool_facts(pool)
+
+    def conversations():
+        yield [LOW + 1, LOW + 2]
+        content.ContentPlan("0", LOW, HIGH, pool)
+        yield [LOW + 3]
+
+    with pytest.raises(RuntimeError, match="a ContentPlan was built on it while the conversations were read"):
+        pool.add(conversations())
+
+    # The plan froze the pool, and nothing the iterable gave was added to it.
+    assert pool.frozen is True
+    assert _pool_facts(pool)[1:] == before[1:]
+
+
 def test_the_first_plan_built_on_a_pool_freezes_it():
     pool = content.TextPool(_fake_conversations(1, 20, LOW, HIGH), LOW, HIGH)
     pool.add([[LOW + 1, LOW + 2]])  # a pool grows in batches before a plan exists

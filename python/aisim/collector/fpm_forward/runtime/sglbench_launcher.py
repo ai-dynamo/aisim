@@ -54,8 +54,10 @@ Exit codes
     exits 2 for the launcher's own flags. From step 3 on every failure leaves a failed rank artifact at the
     output path and one line ``[sglbench] FAILED: <reason>`` on stderr, unless the artifact cannot be written:
     an output path that names no file, or a directory that cannot be made or written to. The write error is
-    then printed after the reason. When standard error cannot be written to, as with a reader that has gone,
-    the launcher's own lines are lost and the artifact is the same (``_say``). The exit code is the same too,
+    then printed after the reason. A points file that is one of the result files of the run is refused with 64
+    as well, before anything is deleted or written, so that the file stays as it was. When standard error
+    cannot be written to, as with a reader that has gone, the launcher's own lines are lost and the artifact
+    is the same (``_say``). The exit code is the same too,
     unless the last flush of the Python process fails for another reason, which makes it 120: argparse's own
     message, bytes left on a standard output that has no reader either, or a null device that cannot be
     opened (``_give_up_stderr``). An unknown value of ``DYN_BENCHMARK_MODE`` is refused with 64 and no
@@ -716,6 +718,8 @@ class _Options:
     rejection: str | None
     # Set when the output path names no file. No artifact can be written then.
     output_problem: str | None
+    # Set when the points file is one of the result files of the run. Nothing is deleted or written then.
+    input_problem: str | None = None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -800,6 +804,14 @@ def _is_result_file(output_path: str, path: str) -> bool:
         return True
     beside = os.path.dirname(absolute) == os.path.dirname(os.path.abspath(output_path))
     return beside and _is_rank_file_name(os.path.basename(absolute), *_rank_file_frame(output_path))
+
+
+def _same_file(first: str, second: str) -> bool:
+    """Whether two paths name one file: the file itself when both exist, else where the paths resolve to."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.realpath(first) == os.path.realpath(second)
 
 
 def _refused_switches(flags: argparse.Namespace, environ: Mapping[str, str]) -> list[str]:
@@ -959,6 +971,20 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
             manifest, points_sha256 = _read_points_file(points_file)
         except (OSError, ValueError) as error:
             problems.append(f"--benchmark-points-file {points_file!r}: {_one_line(error)}")
+        if dump_config_to and _same_file(points_file, dump_config_to):
+            # The dump is written after the points file was read, and would replace it.
+            problems.append(f"--dump-config-to {dump_config_to!r} is the points file of the run")
+    # The launcher deletes the result files of an earlier run at its start and writes its own at its end, a
+    # failed one for a refused launch too. A points file under one of those names, or a link to one, would
+    # be lost, so such a launch is refused before anything is deleted or written.
+    input_problem = None
+    if points_file is not None and output_problem is None:
+        try:
+            result_files = _old_outputs(output_path)
+        except OSError:
+            result_files = list(_result_paths(output_path))
+        if any(_same_file(points_file, path) for path in result_files):
+            input_problem = f"--benchmark-points-file {points_file!r} is one of the result files of the run"
 
     # SGLang gets every other flag as it was typed, and the streaming flag when it is not among them.
     sglang_argv = list(rest)
@@ -983,6 +1009,7 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
         sglang_argv=sglang_argv,
         rejection=problems[0] if problems else None,
         output_problem=output_problem,
+        input_problem=input_problem,
     )
 
 
@@ -1901,8 +1928,11 @@ def _load_dataset(environ: Mapping[str, str]) -> tuple[dict, list[str]]:
 
     The file is found and hashed (``_resolve_dataset``), read whole and parsed as JSON, and its texts are
     taken by ``sglbench_content.conversation_texts``, which restates the recipe of Dynamo's
-    ``_kvwarm_load_texts``. The record has the four keys Dynamo writes into its ``kvwarm`` block (``path``,
-    ``sha256``, ``collection_pool``, ``conversations``, the number of kept texts) and two of this module:
+    ``_kvwarm_load_texts``. The bytes that are parsed are hashed once more: when they are not the ones that
+    were hashed first, the run fails, so the digest of the record is the one of the texts that were used.
+
+    The record has the four keys Dynamo writes into its ``kvwarm`` block (``path``, ``sha256``,
+    ``collection_pool``, ``conversations``, the number of kept texts) and two of this module:
     ``url``, the URL the dataset variable named or None for a local file, and ``downloaded``, whether this run
     fetched it. A file this run did not fetch is whatever lay in the cache directory under that name; its
     digest is recorded, and compared when a digest is expected. A file that cannot be read or parsed fails
@@ -1911,8 +1941,19 @@ def _load_dataset(environ: Mapping[str, str]) -> tuple[dict, list[str]]:
     resolved = _resolve_dataset(environ)
     path = resolved["path"]
     try:
-        with open(path, encoding="utf-8") as handle:
-            records = json.loads(handle.read())
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        # The file was hashed when it was found, and another launcher may have put a file of its own in its
+        # place since. The bytes that are parsed must be the ones the record gives the digest of.
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != resolved["sha256"]:
+            raise _unavailable(
+                f"{path} changed while it was read: its SHA-256 was {resolved['sha256']} and is now {digest}"
+            )
+        text = raw.decode("utf-8")
+        del raw
+        records = json.loads(text)
+        del text
         texts = content.conversation_texts(records)
     except (OSError, ValueError) as error:
         raise _unavailable(f"{path}: {_described(error)}") from error
@@ -2063,7 +2104,9 @@ def _old_outputs(output_path: str) -> list[str]:
     and every name of the form ``_rank_file_frame`` describes is taken, whatever its rank.
     """
     paths = list(_result_paths(output_path))
-    directory = os.path.dirname(os.path.abspath(output_path))
+    # The directory as the output path spells it, which is where the writer puts the files. An absolute
+    # spelling with ``..`` collapsed names another directory when a part before the ``..`` is a link.
+    directory = os.path.dirname(output_path) or os.curdir
     head, tail = _rank_file_frame(output_path)
     try:
         names = sorted(os.listdir(directory))
@@ -2248,6 +2291,10 @@ def main(argv: list[str] | None = None) -> int:
     if options.output_problem is not None:
         _say(f"FAILED: {driver.REASON_REJECTED}: {options.output_problem}")
         _say("no result file was written: the output path names no file")
+        return EXIT_REJECTED
+    if options.input_problem is not None:
+        _say(f"FAILED: {driver.REASON_REJECTED}: {options.input_problem}")
+        _say("no result file was written or deleted: one of them is the points file")
         return EXIT_REJECTED
 
     # New for every launch, as in Dynamo's vLLM benchmark: AISim refuses a run id it has seen before.

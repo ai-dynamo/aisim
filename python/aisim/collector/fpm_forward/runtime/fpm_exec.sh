@@ -581,6 +581,12 @@ while true; do
         # trap clears what is left of the launcher's process group.
         exit 1
       fi
+      if (( result_status != 10 && result_status != 11 )); then
+        # The rule of the loop above again: any status but the two pending
+        # ones is a checker that broke, not an output that is missing.
+        echo "FPM result checker failed with unexpected status ${result_status}" >&2
+        exit 1
+      fi
     fi
     terminate_engine "$engine_pid"
     engine_pid=""

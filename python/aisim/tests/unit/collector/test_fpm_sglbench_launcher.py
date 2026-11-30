@@ -104,6 +104,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -2489,6 +2490,75 @@ def test_exit_code_64_without_an_artifact_when_the_output_path_names_no_file(tmp
     ]
 
 
+@pytest.mark.parametrize("named", ["the output path", "the file of another rank", "a link to the merged file"])
+def test_exit_code_64_and_nothing_deleted_when_the_points_file_is_a_result_file(tmp_path, monkeypatch, capsys, named):
+    world = _FakeWorld()
+    _install_fakes(monkeypatch, world)
+    results = tmp_path / "results"
+    results.mkdir()
+    output = results / "benchmark.json"
+    manifest = b'{"schema_version": 1, "prefill": [], "decode": []}'
+    if named == "the output path":
+        points_file = output
+    elif named == "the file of another rank":
+        points_file = results / "benchmark_dp3.json"
+    else:
+        points_file = tmp_path / "points.json"
+        points_file.symlink_to(results / "benchmark_merged.json")
+    points_file.write_bytes(manifest)
+    before = sorted(path.name for path in results.iterdir())
+
+    code = launcher.main(
+        [
+            "--benchmark-mode",
+            "prefill",
+            "--benchmark-output-path",
+            str(output),
+            "--benchmark-points-file",
+            str(points_file),
+        ]
+    )
+
+    # Refused before the cleanup that would delete the file and before the failed artifact that would replace it.
+    assert code == 64
+    assert world.events == ["clock"]
+    assert points_file.read_bytes() == manifest
+    assert sorted(path.name for path in results.iterdir()) == before
+    assert _stderr_lines(capsys) == [
+        f"[sglbench] FAILED: rejected: --benchmark-points-file '{points_file}' is one of the result files of the run",
+        "[sglbench] no result file was written or deleted: one of them is the points file",
+    ]
+
+
+def test_a_points_file_beside_the_result_files_under_another_name_is_taken(tmp_path):
+    points_file = tmp_path / "benchmark-points.json"
+    points_file.write_bytes(b'{"schema_version": 1, "prefill": [], "decode": []}')
+    (tmp_path / "benchmark_dp1.json").write_text("{}")  # left by an earlier run
+
+    options = _options(
+        ["--benchmark-output-path", f"{tmp_path}/benchmark.json", "--benchmark-points-file", str(points_file)]
+    )
+
+    assert (options.rejection, options.output_problem, options.input_problem) == (None, None, None)
+
+
+def test_old_rank_files_are_deleted_in_the_directory_the_output_path_reaches(tmp_path):
+    # /a/link is a link to /b/subdir, so /a/link/../benchmark.json is /b/benchmark.json: that is where the
+    # writer puts the files, and not /a, which the path names once ``..`` is collapsed as text.
+    (tmp_path / "b" / "subdir").mkdir(parents=True)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "link").symlink_to(tmp_path / "b" / "subdir")
+    stale = tmp_path / "b" / "benchmark_dp1.json"
+    bystander = tmp_path / "a" / "benchmark_dp1.json"
+    for path in (stale, bystander, tmp_path / "b" / "benchmark.json", tmp_path / "b" / "benchmark_merged.json"):
+        path.write_text("{}")
+
+    launcher._remove_old_outputs(f"{tmp_path}/a/link/../benchmark.json")
+
+    assert sorted(path.name for path in (tmp_path / "b").iterdir()) == ["subdir"]
+    assert bystander.exists()
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Order at the end: shutdown, write, wait
 # ---------------------------------------------------------------------------------------------------------------
@@ -2714,13 +2784,22 @@ def test_a_process_whose_stderr_reader_has_gone_exits_with_the_code_of_its_outco
             )
         finally:
             os.close(write_end)
-        with os.fdopen(read_end, encoding="utf-8") as stderr:
-            if reader == "gone":
-                stderr.close()
-            # The child starts the launcher now.
-            child.stdin.close()
-            said = "" if stderr.closed else stderr.read()
-        returncode = child.wait(timeout=120)
+        # A child that stalls is killed: that ends the read of its standard error too, which has no timeout.
+        watchdog = threading.Timer(120, child.kill)
+        watchdog.start()
+        try:
+            with os.fdopen(read_end, encoding="utf-8") as stderr:
+                if reader == "gone":
+                    stderr.close()
+                # The child starts the launcher now.
+                child.stdin.close()
+                said = "" if stderr.closed else stderr.read()
+            returncode = child.wait(timeout=120)
+        finally:
+            watchdog.cancel()
+            if child.poll() is None:
+                child.kill()
+                child.wait()
         on_disk = json.loads(output.read_text(encoding="utf-8"))
         seen[reader] = (returncode, on_disk["status"], on_disk["error"])
         if reader == "kept":
@@ -3450,6 +3529,11 @@ SGLANG_SECRET_FIELD_ROWS = (
 )
 
 
+def test_the_driver_repeats_the_tested_releases_of_the_compat_module():
+    # The driver may not import the compat module, so it has a list of its own; the two must not drift apart.
+    assert driver.TESTED_SGLANG_VERSIONS == compat.TESTED_VERSIONS
+
+
 def test_the_hidden_fields_are_in_the_sglang_source_at_both_tags(monkeypatch):
     # Every field the launcher hides has a row.
     assert {name.partition(".")[2] for _module, name, _kind in SGLANG_SECRET_FIELD_ROWS} == set(launcher._SECRET_FIELDS)
@@ -3896,6 +3980,29 @@ def test_a_dataset_with_another_digest_fails_the_run_as_dataset_unavailable(tmp_
     reason = f"dataset_unavailable: the dataset file {path} has the SHA-256 {digest}, expected {wrong}"
     _assert_failed_before_the_grid(launch, 65, reason)
     assert "build_engine" not in launch.world.events
+
+
+def test_a_dataset_file_that_is_replaced_after_it_was_hashed_fails_the_run(tmp_path, monkeypatch):
+    path = tmp_path / "prompts.json"
+    path.write_bytes(b'[{"FAKE": "the file that was hashed"}]')
+    hashed = hashlib.sha256(path.read_bytes()).hexdigest()
+    replaced = b'[{"FAKE": "the file another launcher put in its place"}]'
+    resolve = launcher._resolve_dataset
+
+    def resolve_then_replace(environ):
+        resolved = resolve(environ)
+        path.write_bytes(replaced)
+        return resolved
+
+    monkeypatch.setattr(launcher, "_resolve_dataset", resolve_then_replace)
+
+    with pytest.raises(launcher._Failed) as raised:
+        launcher._load_dataset({ENV_DATASET: str(path)})
+
+    assert raised.value.reason == (
+        f"dataset_unavailable: {path} changed while it was read: its SHA-256 was {hashed} and is now "
+        f"{hashlib.sha256(replaced).hexdigest()}"
+    )
 
 
 def test_a_dataset_that_is_not_a_list_of_records_fails_the_run_as_dataset_unavailable(tmp_path, monkeypatch):
@@ -4894,6 +5001,18 @@ def test_a_dump_path_that_is_the_file_of_another_rank_is_refused(tmp_path, monke
     options = _options(["--benchmark-output-path", f"{tmp_path}/benchmark.json", "--dump-config-to", name])
 
     assert options.rejection == f"--dump-config-to {name!r} is one of the result files of the run"
+
+
+def test_a_dump_path_that_is_the_points_file_is_refused(tmp_path):
+    points_file = tmp_path / "benchmark-points.json"
+    points_file.write_bytes(b'{"schema_version": 1, "prefill": [], "decode": []}')
+    link = tmp_path / "resolved.json"
+    link.symlink_to(points_file)
+    flags = ["--benchmark-points-file", str(points_file), "--dump-config-to"]
+
+    for dump in (str(points_file), str(link), f"{tmp_path}/./benchmark-points.json"):
+        assert _options([*flags, dump]).rejection == f"--dump-config-to {dump!r} is the points file of the run"
+    assert _options([*flags, f"{tmp_path}/resolved-config.json"]).rejection is None
 
 
 # ---------------------------------------------------------------------------------------------------------------

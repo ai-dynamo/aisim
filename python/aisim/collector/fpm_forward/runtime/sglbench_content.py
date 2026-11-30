@@ -513,6 +513,11 @@ class TextPool:
                 kept_tokens += len(kept)
             else:
                 dropped_conversations += 1
+        # The iterable ran code of the caller, which may have built a plan on the pool meanwhile.
+        if self._frozen:
+            raise RuntimeError(
+                "the text pool is frozen: a ContentPlan was built on it while the conversations were read"
+            )
         # Everything was checked: the pool changes only now, so a refused call leaves it as it was.
         self._conversations.extend(kept_conversations)
         self._tokens += kept_tokens

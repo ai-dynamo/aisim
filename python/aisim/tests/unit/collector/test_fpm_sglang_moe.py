@@ -1074,11 +1074,10 @@ def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_p
     # Every cell passed. The record of a cell counts its rank files.
     checkpoint = json.loads((tmp_path / "checkpoints" / "fpm_forward.json").read_text())
     assert {record["status"] for record in checkpoint["cells"].values()} == {"passed"}
-    assert {cell.parallel_strategy: checkpoint["cells"][cell.cell_id]["runtime_rank_count"] for cell in plan.cells} == {
-        "single": 1,
-        "pure_tp": 1,
-        "tep": 1,
-        "dep": 2,
+    ranks_of_strategy = {"single": 1, "pure_tp": 1, "tep": 1, "dep": 2}
+    # By cell, so that the prefill cell and the decode cell of a strategy are both looked at.
+    assert {cell.cell_id: checkpoint["cells"][cell.cell_id]["runtime_rank_count"] for cell in plan.cells} == {
+        cell.cell_id: ranks_of_strategy[cell.parallel_strategy] for cell in plan.cells
     }
     # The record of a decode cell keeps the kvwarm block with the dataset.
     for cell in plan.cells:
@@ -1203,7 +1202,11 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
 
     # A resume looks at the complete files of a failed cell again, to take them without a rerun. They are refused
     # again, so the cell stays failed and is not run: the cluster double of the resume would leave good files.
-    def reject_rerun(*_arguments, **_keywords):
+    # The runner catches what a render raises and marks the cell failed, so the calls are counted here.
+    rendered_again = []
+
+    def reject_rerun(*arguments, **_keywords):
+        rendered_again.append(arguments)
         raise AssertionError("a failed cell is not run again without --resume-retry-failed")
 
     monkeypatch.setattr(runner, "_render_cell", reject_rerun)
@@ -1217,10 +1220,12 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
         database_root=str(tmp_path / "systems"),
     )
 
+    assert rendered_again == []
     resumed = json.loads((tmp_path / "checkpoints" / "fpm_forward.json").read_text())
     assert {cell_id: record["status"] for cell_id, record in resumed["cells"].items()} == {
         cell.cell_id: "failed" if cell is seeded else "passed" for cell in plan.cells
     }
+    assert resumed["cells"][seeded.cell_id]["error"] == refusal
     assert "artifact_recovery" not in resumed["cells"][seeded.cell_id]
     assert "database" not in resumed
     assert not (tmp_path / "systems").exists()

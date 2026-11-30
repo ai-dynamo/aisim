@@ -172,7 +172,8 @@ _SGLANG_KV_CACHE_DTYPES = ("auto", "fp8_e5m2", "fp8_e4m3", "mxfp8", "bf16", "bfl
 # The two switches of real cached state and the values the launcher accepts for each
 # (runtime/sglbench_launcher.py ``_REAL_STATE_SWITCHES``; a test compares the two tables). The host admits
 # off, 0 and false as well (config.py ``with_kv_warmup_defaults``). The launcher would refuse those only
-# after the pod was scheduled.
+# after the pod was scheduled. The host does not admit ``auto`` in ``K8sConfig.extra_env``, so that word
+# reaches a cell only from ``K8sConfig.worker_extra_pod_spec`` or the image; the launcher reads it as ``on``.
 _REAL_STATE_SWITCHES = {
     "DYN_BENCH_KV_WARMUP": ("on", "1", "true"),
     "DYN_BENCH_PREFILL_REAL_SEED": ("on", "1", "true", "auto"),
@@ -319,11 +320,13 @@ _DROPPED_SWITCH = _Row(takes_value=False)
 # rank becomes ``chunked_prefill_size // D`` (``python/sglang/srt/arg_groups/parallel_hook.py``
 # ``handle_data_parallelism``), and the running requests of one rank become ``max_running_requests // D``
 # (``python/sglang/srt/mem_cache/kv_cache_configurator.py`` ``resolve_max_num_reqs``; v0.5.23 keeps at least
-# 1). Both were read at both tags. So for D above 1 the cell writes B * D and N * D, and each rank gets B and
-# N, as a vLLM rank does. The other token bound of a prefill batch, --max-prefill-tokens, is not divided and
-# is written as B. The chunk bounds the new tokens of a rank's batch summed over its requests, not those of
-# one request (runtime/sglbench_grid.py ``prefill_unfit_reason``, the chunk budget). The launcher plans the
-# grid of a cell from the limits its schedulers report and never reads the written numbers back.
+# 1). Both were read at both tags. So for D above 1 the cell writes B * D and N * D, and each rank gets B as
+# its chunk and asks for N running requests, as a vLLM rank does. SGLang then lowers the request cap of a
+# rank to half the tokens of its KV pool when that is smaller (the same function), whatever was written.
+# The other token bound of a prefill batch, --max-prefill-tokens, is not divided and is written as B. The
+# chunk bounds the new tokens of a rank's batch summed over its requests, not those of one request
+# (runtime/sglbench_grid.py ``prefill_unfit_reason``, the chunk budget). The launcher plans the grid of a
+# cell from the limits its schedulers report and never reads the written numbers back.
 # Run on H200 (the collector README, "DEP cells"): with ``--chunked-prefill-size 16384 --max-prefill-tokens
 # 8192`` both ranks of a two-rank engine reported 8,192 for both in the launcher's run of the default grid on
 # 2026-11-18, and the prefill table reached 8,192 new tokens for a rank. Before that, with 8,192 written and
@@ -437,7 +440,7 @@ _TRANSLATION: dict[str, _Row] = {
         times_writes=("--chunked-prefill-size",),
     ),
     # vLLM's request cap of one data-parallel rank. SGLang divides its own by the attention-DP size (the same
-    # note), so it is multiplied by that size.
+    # note), so it is multiplied by that size. That keeps the cap a rank asks for, not the one SGLang resolves.
     "--max-num-seqs": _Row(writes=("--max-running-requests",), times=_DATA_PARALLEL_FLAG),
 }
 

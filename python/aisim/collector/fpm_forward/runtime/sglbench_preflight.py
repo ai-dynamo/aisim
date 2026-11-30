@@ -149,7 +149,7 @@ class _SeamLookup:
             return False
         try:
             problem = _KIND_PROBLEMS[kind](module, name)
-        except Exception as error:
+        except _RECORDED_ERRORS as error:
             problem = f"cannot be looked up: {_describe(error)}"
         if problem is not None:
             self._failures.append(f"{module_name}: {kind} {name} {problem}")

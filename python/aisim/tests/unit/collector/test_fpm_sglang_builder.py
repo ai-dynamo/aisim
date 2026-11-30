@@ -1211,7 +1211,9 @@ def test_each_rank_of_a_dep_cell_gets_the_whole_token_budget_and_request_cap(siz
     )
 
     # What SGLang gives one rank is the written number divided by the attention-DP size, rounded down
-    # (``test_sglang_divides_the_chunk_size_and_the_request_cap_of_a_rank_at_each_tested_release``).
+    # (``test_sglang_divides_the_chunk_size_and_the_request_cap_of_a_rank_at_each_tested_release``). For the
+    # request cap that is what the rank asks for: SGLang lowers it to half the tokens of the rank's KV pool
+    # when that is smaller.
     ranks = int(size)
     assert command[command.index("--chunked-prefill-size") + 1] == str(8192 * ranks)
     assert command[command.index("--max-running-requests") + 1] == str(64 * ranks)

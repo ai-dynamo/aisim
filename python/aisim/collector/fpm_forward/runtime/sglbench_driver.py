@@ -204,7 +204,7 @@ import sglbench_grid as grid
 
 # What the recorder writes, repeated here because this module may import only the three sibling modules named
 # in its docstring. The end-to-end tests of tests/unit/collector/test_fpm_sglbench_launcher.py run this driver on
-# the logs of the real recorder; no test compares the version list with the one of sglbench_compat.py.
+# the logs of the real recorder, and one of them compares the version list with the one of sglbench_compat.py.
 RECORD_FORMAT = 3
 RECORDER_CLASS_NAME = "SglbenchRecorderScheduler"
 LOG_FILE_PREFIX = "sched-"

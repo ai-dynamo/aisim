@@ -324,6 +324,29 @@ def test_the_second_check_gives_1_for_a_file_that_is_not_complete_as_the_first_d
     assert ENGINE_EXITED not in done.stderr
 
 
+def test_the_second_check_reports_a_checker_that_broke_and_not_missing_outputs(tmp_path):
+    staged = _stage_cell(tmp_path)
+    first_check_done = tmp_path / "first-check-done"
+    _hold_the_liveness_test(staged, first_check_done)
+    # The gate's python3 runs the checker (``python3 - ...``) the first time and ends with 1 the second time.
+    calls = shlex.quote(str(tmp_path / "checker-calls"))
+    _write_executable(
+        tmp_path / "bin" / "python3",
+        f'#!/bin/sh\nif [ "$1" = "-" ]; then\n  n=0\n  if [ -f {calls} ]; then read n < {calls}; fi\n'
+        f'  n=$((n + 1))\n  echo "$n" > {calls}\n  if [ "$n" -ge 2 ]; then exit 1; fi\nfi\n'
+        f'exec {shlex.quote(shutil.which("python3"))} "$@"\n',
+    )
+    files = _complete_files(staged)
+    _fake_launcher(tmp_path, staged, files=files, exit_code=0, final_wait=0, wait_for=first_check_done)
+    done = _run(staged)
+
+    # The files are complete, and the check that would have said so broke: that is what the gate reports.
+    assert (tmp_path / "checker-calls").read_text() == "2\n"
+    assert done.returncode == 1
+    assert done.stderr.endswith("FPM result checker failed with unexpected status 1\n")
+    assert ENGINE_EXITED not in done.stderr
+
+
 @pytest.mark.parametrize(("exit_code", "expected"), [(launcher.EXIT_COMPLETE, 1)], ids=["launcher-0"])
 def test_the_second_check_does_not_accept_a_rank_file_without_its_merged_file(tmp_path, exit_code, expected):
     staged = _stage_cell(tmp_path)
@@ -342,9 +365,9 @@ def test_the_second_check_does_not_accept_a_rank_file_without_its_merged_file(tm
 
 def test_the_shipped_preflight_under_the_gate_ends_a_cell_whose_image_has_no_sglang(tmp_path):
     staged = _stage_cell(tmp_path)
-    # The pod's python3 is the interpreter of the tests without the packages of this machine, so that no
-    # SGLang can be found whatever is installed here.
-    _write_executable(tmp_path / "bin" / "python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -S "$@"\n')
+    # The pod's python3 is the interpreter of the tests without the packages of this machine and without its
+    # PYTHONPATH, so that no SGLang can be found whatever is installed or checked out here.
+    _write_executable(tmp_path / "bin" / "python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -E -S "$@"\n')
     # The launcher's files and the preflight as the collector stages them: flat, beside the gate's inputs.
     for path in RUNTIME.glob("sglbench_*.py"):
         text = path.read_text(encoding="utf-8")

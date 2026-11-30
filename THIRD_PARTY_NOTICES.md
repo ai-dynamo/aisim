@@ -2950,4 +2950,6 @@ strings and compares them with a local checkout of each release when one is give
 `sglang_fpm_builder.py` and `sglbench_launcher.py` name `handle_deprecated_dp_attention`,
 `derive_attn_tp_size` and `derive_parallel_widths` in comments and docstrings only.
 SGLang is not a dependency of AISim:
-these files run inside an SGLang container, where SGLang is already installed.
+only the staged runtime files (`runtime/sglbench_*.py` and `fpm_exec.sh`) run inside an SGLang
+container, where SGLang is already installed. `sglang_fpm_builder.py`, `native_artifact.py` and the
+tests run on the collector host and import no SGLang.

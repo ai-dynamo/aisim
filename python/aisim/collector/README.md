@@ -1277,8 +1277,8 @@ writes, for a tensor-parallel size T and a data-parallel size D:
 The DEP cell of two GPUs gets `--tp-size 2 --ep-size 2 --attn-dp-size 2`, and
 its prefill command carries `--chunked-prefill-size 16384 --max-prefill-tokens
 8192` for the default budget of 8,192. The last two rows give each rank the
-budget and the cap a vLLM rank gets; "The token budget and the request cap of
-one rank" below has the reason. A cell with one data-parallel rank gets the
+budget a vLLM rank gets and the request cap a vLLM rank asks for; "The token
+budget and the request cap of one rank" below has the reason. A cell with one data-parallel rank gets the
 command it got before.
 `--data-parallel-size` above 1 without `--enable-expert-parallel` refuses the
 cell. vLLM's `--data-parallel-size` is never passed on: in SGLang that name is
@@ -1363,7 +1363,10 @@ Four things differ from serving or from the vLLM table of the same cell:
   `--fpm-max-num-batched-tokens` B and the whole `--fpm-max-num-seqs` N.
   Under DP attention SGLang divides its chunk size and its running-request
   cap by D, so the cell writes `--chunked-prefill-size B*D` and
-  `--max-running-requests N*D`, and each rank gets B and N. SGLang does not
+  `--max-running-requests N*D`, and each rank gets B and asks for N. SGLang
+  then lowers the request cap of a rank to half the tokens of its KV pool
+  when that is smaller, so N is the cap that was asked for and not always
+  the one in effect. SGLang does not
   divide `--max-prefill-tokens`, which is written as B. With the default B of
   8,192 the prefill cell of two ranks carries `--chunked-prefill-size 16384
   --max-prefill-tokens 8192`. Both ranks then reported 8,192 for both, and

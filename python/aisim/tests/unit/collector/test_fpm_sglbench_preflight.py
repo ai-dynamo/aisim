@@ -75,13 +75,16 @@ def sglang_names_reached_by_import(tree: ast.Module) -> set:
 
     ``import M`` gives ``(M, None)`` and, for a read of ``M.x``, ``(M, "x")``. ``from M import N`` gives
     ``(M, "N")`` and, for a read of ``N.x``, ``(M, "N.x")``. The launcher's modules import SGLang inside
-    functions only, so each function is looked at on its own: its imports, then its attribute reads.
+    functions only, so each function is looked at on its own: its imports, then its attribute reads. An SGLang
+    import outside every function is refused here: its reads would not be followed.
     """
     reached = set()
+    in_functions = set()
     for function in ast.walk(tree):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
         bound = {}
+        in_functions.update(id(node) for node in ast.walk(function))
         for node in ast.walk(function):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -99,6 +102,17 @@ def sglang_names_reached_by_import(tree: ast.Module) -> set:
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in bound:
                 module, prefix = bound[node.value.id]
                 reached.add((module, prefix + node.attr))
+    for node in ast.walk(tree):
+        if id(node) in in_functions:
+            continue
+        if isinstance(node, ast.Import):
+            imported = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            imported = [node.module or ""]
+        else:
+            continue
+        outside = [name for name in imported if name.split(".")[0] == ROOT_PACKAGE]
+        assert not outside, f"line {node.lineno}: {outside} is imported outside a function"
     return reached
 
 
@@ -382,6 +396,23 @@ def test_a_missing_module_level_name_fails(fake_tree, monkeypatch, capsys, row):
     assert bool(others) == (module_name == ROOT_PACKAGE)
 
 
+def test_a_lookup_that_ends_the_interpreter_fails_and_the_audit_is_written(fake_tree, monkeypatch, capsys):
+    _source, module_name, name, _kind = next(row for row in ROWS_OF_KIND["name"] if row[1] != ROOT_PACKAGE)
+    module = sys.modules[module_name]
+    monkeypatch.delattr(module, name)
+
+    def lazy(attribute):
+        # A module that resolves a name on first use and ends the interpreter in doing so, with status 0.
+        if attribute == name:
+            raise SystemExit(0)
+        raise AttributeError(attribute)
+
+    monkeypatch.setattr(module, "__getattr__", lazy, raising=False)
+
+    failures = _fails(capsys, [other for other in ALL_ROWS if other[1:3] == (module_name, name)])
+    assert failures == [f"{module_name}: name {name} cannot be looked up: SystemExit: 0"]
+
+
 @pytest.mark.parametrize("row", ROWS_OF_KIND["class"], ids=_row_id)
 def test_a_class_that_is_missing_or_is_no_class_fails(fake_tree, monkeypatch, capsys, row):
     _source, module_name, name, _kind = row
@@ -449,6 +480,22 @@ def test_a_launcher_module_that_does_not_import_fails(fake_tree, monkeypatch, ca
 # ---------------------------------------------------------------------------------------------------------------
 # The module's own lists and the form of the rows
 # ---------------------------------------------------------------------------------------------------------------
+
+
+def test_an_sglang_import_outside_a_function_is_refused_by_the_helper_of_the_seam_tests():
+    module = f"{ROOT_PACKAGE}.srt.server_args"
+    inside = ast.parse(f"def f():\n    from {module} import ServerArgs\n    return ServerArgs.x\n")
+    assert sglang_names_reached_by_import(inside) == {(module, "ServerArgs"), (module, "ServerArgs.x")}
+    # Outside a function the helper would not follow the reads, so it refuses the import.
+    for source in (
+        f"from {module} import ServerArgs\n",
+        f"import {module} as server_args\n",
+        f"class Holder:\n    import {ROOT_PACKAGE}\n",
+    ):
+        with pytest.raises(AssertionError, match="is imported outside a function"):
+            sglang_names_reached_by_import(ast.parse(source))
+    # Another package at module level is not this helper's concern.
+    assert sglang_names_reached_by_import(ast.parse("import json\nfrom os import path\n")) == set()
 
 
 def test_the_launcher_modules_are_the_runtime_files_and_the_seam_modules_are_those_that_import_sglang():
