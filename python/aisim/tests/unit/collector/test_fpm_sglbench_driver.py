@@ -695,6 +695,10 @@ class _FakeEngine:
             # The ranks run a step together: it takes as long as the slowest of them.
             self.clock.advance(max(batch["ticks"] for batch in row))
             self._write_step(fault, target, row, start)
+        if fault == "follower_extra":
+            # FAKE: every other scheduler process of the rank writes the last batch of the call a second time.
+            for log in self._rank_logs(target)[1:]:
+                log.batch(dict(rank_batches[target][-1]), self.clock.ticks)
         if fault == "follower_late":
             sleeps_then = self.clock.sleeps
 
@@ -1620,6 +1624,23 @@ def test_a_follower_log_without_the_batches_of_a_call_fails_the_point_at_the_dea
     _assert_point_failed(fake, victim, f"no_fpm_before_deadline: {reason} after 2.0 s")
     # The driver waited on the FAKE clock for the whole of log_wait_seconds, in steps of the poll interval.
     assert fake.clock.sleeps == 2.0 / driver.POLL_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("mode", "stage", "reason"),
+    [("prefill", "meas", "measured_prefill_tokens_mismatch"), ("decode", "run", "measured_decode_context_mismatch")],
+)
+def test_a_follower_log_with_a_batch_of_a_call_that_the_leader_does_not_hold_fails_the_point(
+    tmp_path, mode, stage, reason
+):
+    # The TP ranks of a call run the same batches. A follower that lacks one is waited for; one that holds a
+    # batch more did not run the steps the leader was timed in, and nothing is waited for.
+    victim = _victim(_plan_only(tmp_path, mode, processes=2))
+    fake = _start(tmp_path, mode, processes=2, faults={(victim.benchmark_id, stage, 0): "follower_extra"})
+
+    detail = "sched-4101.jsonl holds 1 batch(es) of the call that sched-4100.jsonl does not hold"
+    _assert_point_failed(fake, victim, f"{reason}: {detail}")
+    assert fake.clock.sleeps < 2.0 / driver.POLL_SECONDS
 
 
 def test_a_follower_that_writes_late_is_waited_for(tmp_path):

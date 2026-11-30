@@ -1645,6 +1645,9 @@ class BenchmarkRun:
     def _missing_batches(self, part: _RankCall, output_tokens: int, followers: bool) -> str | None:
         """What the logs still lack for one rank of a call, or ``None`` when they hold every batch it must have.
 
+        A follower log that holds a batch of the call which the leader's log does not is no lack: it fails the
+        point (``_Failure``).
+
         A call of ``m`` output tokens must have an extend batch for every request, which yields the first
         token, and ``m - 1`` decode batches. With overlap scheduling on there is no decode batch beyond
         them: SGLang drops a request from the next decode batch when the result still in the queue will
@@ -1683,8 +1686,10 @@ class BenchmarkRun:
             # call passed this check. The files of those launches are not kept in this repository; the probe
             # driver kept in benchmarks/evidence/collector/sglbench-engine-probe-20261113 read the leader's
             # log only. Each of the leader's batches must be in every other log with the same mode and the
-            # same requests. A run with several attention-DP ranks has no such log: ``_check_headers``
-            # refuses one.
+            # same requests, and a follower must hold no other batch of these requests: one that is still
+            # missing is waited for, and one too many fails the point at once, since the TP ranks then did
+            # not run the same steps. A batch that a follower writes after this look is not seen. A run with
+            # several attention-DP ranks has no such log: ``_check_headers`` refuses one.
             needed = collections.Counter(_batch_key(line) for _position, line in batches)
             for name in self._followers:
                 found = collections.Counter(
@@ -1693,6 +1698,13 @@ class BenchmarkRun:
                 short = needed - found
                 if short:
                     return f"{name} lacks {sum(short.values())} of the {len(batches)} batch(es) of the call"
+                extra = found - needed
+                if extra:
+                    reason = REASON_DECODE_CONTEXT if output_tokens > 1 else REASON_PREFILL_TOKENS
+                    raise _Failure(
+                        f"{reason}: {name} holds {sum(extra.values())} batch(es) of the call that {part.log} "
+                        "does not hold"
+                    )
         return None
 
     def _require_cached(self, call: _Stage, expected: int) -> None:
