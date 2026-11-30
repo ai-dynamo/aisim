@@ -282,7 +282,7 @@ impl ReplayRoleConfig {
         let model_dtype = config["model_dtype"]
             .as_str()
             .and_then(FpmRuntimeMemoryConfig::normalize_model_dtype);
-        let mut observed = NixlIdentity::observed(
+        let mut observed = NixlIdentity::observed_for_phase(
             memory.and_then(|m| m["model_dtype"].as_str()),
             memory
                 .and_then(|m| m["provenance"].as_str())
@@ -290,6 +290,7 @@ impl ReplayRoleConfig {
             Some(u64::from(self.tensor_parallel_size) * u64::from(self.dp_size)),
             Some(u64::from(self.tensor_parallel_size)),
             profile.and_then(|p| p["architecture"].as_str()),
+            role.as_str(),
         )?;
         if let (Some(memory), Some(resources)) =
             (memory, deployment.and_then(|d| d.get("resources")))

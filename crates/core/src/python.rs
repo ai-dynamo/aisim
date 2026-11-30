@@ -4916,12 +4916,13 @@ impl GroupedPdObservation {
     ) -> PyResult<Self> {
         let (provenance, dtype, backend) = evidence;
         let select = || {
-            let mut identity = crate::perfmodel::fpm::NixlIdentity::observed(
+            let mut identity = crate::perfmodel::fpm::NixlIdentity::observed_for_phase(
                 dtype,
                 provenance,
                 row.map(|r| r.3),
                 tp_size,
                 architecture,
+                Some(role),
             )?;
             if let Some(memory) = memory {
                 identity.selected_memory(

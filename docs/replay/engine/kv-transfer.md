@@ -105,6 +105,10 @@ The probe records backend names per TP rank. It sorts mixed layers, so the
 first registered backend is unknown. Two disjoint sets cannot match through
 either the first backend or the packed transfer's joined names. A complete
 anonymous phase retains one slot per worker, including unknown backends.
+When a collected launch is bound to a single role, selecting its deployment
+for the other role produces an error. In historical shared deployments, a
+worker with no recorded phase can supply evidence for either role. A worker
+tagged prefill or decode supplies evidence only for its recorded role.
 Observations from different cells must describe the same workers in the selected
 phase. Each TP rank can route to every DP peer at that TP rank. Their measured
 backend sets must admit one common choice for those routes, even when the other

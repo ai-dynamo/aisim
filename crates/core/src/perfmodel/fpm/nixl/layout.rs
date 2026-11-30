@@ -1023,7 +1023,9 @@ pub(super) fn from_strides(
     rank: &Value,
     heads: &mut BTreeMap<String, HeadGeometry>,
 ) -> Result<Option<Layouts>, AicError> {
-    if rank["schema_version"] != "aisimulate-runtime-observation/v1" {
+    if rank["schema_version"] != super::roster::INDEXED_SCHEMA
+        && !super::roster::has_measured_worker_pool(rank)
+    {
         return Ok(None);
     }
     let block_first = block_first_probe(rank);
@@ -1121,6 +1123,13 @@ pub(super) fn from_strides(
             let saved = tensors.get(name).unwrap_or(&Value::Null);
             let views = layer_views(saved, block_first);
             for view in views {
+                let item = view
+                    .get("element_size_bytes")
+                    .map(|value| {
+                        super::positive(value)
+                            .ok_or_else(|| conflict("kv_cache_layout element_size_bytes"))
+                    })
+                    .transpose()?;
                 let Some(dims) =
                     view_dimensions(cache, allocation, layers.len(), view, block_first)
                 else {
@@ -1133,7 +1142,7 @@ pub(super) fn from_strides(
                         .as_str()
                         .and_then(|id| storage_sizes.get(id)),
                     view["storage_offset_bytes"].as_u64(),
-                    view["element_size_bytes"].as_u64(),
+                    item,
                 ) {
                     let end = view_span(&dims[1..], item)
                         .and_then(|span| u128::from(start).checked_add(span));
@@ -1159,7 +1168,7 @@ pub(super) fn from_strides(
                         })?;
                 }
                 candidates.retain(|(_, order)| {
-                    let mut span = u128::from(view["element_size_bytes"].as_u64().unwrap_or(1));
+                    let mut span = u128::from(item.unwrap_or(1));
                     for &axis in order.iter().rev() {
                         let (size, stride) = dims[axis];
                         if size == 0 || (size > 1 && u128::from(stride) < span) {
@@ -1348,6 +1357,15 @@ mod tests {
                 "block_axis":0,"shape":[2,1,2,2],"stride_bytes":[16,8,4,2]}}}});
         let project = |rank: &Value| from_strides(rank, &mut BTreeMap::new());
         assert!(project(&rank).is_ok());
+        let mut historical = rank.clone();
+        historical["cache"]["layer_tensors"]["a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("element_size_bytes");
+        assert!(super::Worker::observed(&historical, None).is_ok());
+        let mut zero = rank.clone();
+        zero["cache"]["layer_tensors"]["a"]["element_size_bytes"] = json!(0);
+        assert!(super::Worker::observed(&zero, None).is_err());
         rank["cache"]["groups"][0]["spec_type"] =
             json!("vllm.v1.kv_cache_interface.MLAAttentionSpec");
         assert!(project(&rank).is_err());

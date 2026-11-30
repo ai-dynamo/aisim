@@ -331,6 +331,12 @@ def test_draft_verifies_bound_geometry_from_its_staged_checkpoint(tmp_path, lega
         return _merge_resources([cell], {"runtime_probe": manifest}, source_references=True)
 
     original = finalized()
+    (saved_cell,) = json.loads(original["runtime_memory"]["provenance"])["cell_observations"]
+    compact = json.loads(saved_cell["runtime_memory"]["provenance"])
+    assert sorted(
+        (row["phase"], row["tp_rank"], row["dp_rank"], row["model_heads"]["num_kv_heads"])
+        for row in compact["worker_observations"]
+    ) == [(phase, tp, 0, 4) for phase in ("decode", "prefill") for tp in range(2)]
     Path(launch["model_config"]["path"]).rename(tmp_path / "moved-original.json")
     assert finalized() == original
     assert verify_runtime_profile(request) == expected
@@ -338,6 +344,107 @@ def test_draft_verifies_bound_geometry_from_its_staged_checkpoint(tmp_path, lega
     staged.write_text("{}")
     with pytest.raises(ValueError, match="source artifact changed"):
         verify_runtime_profile(request)
+
+
+def test_resume_reports_invalid_compact_cell_lists(tmp_path, capsys):
+    from aisim.support.runtime import verify_runtime_profile
+
+    checkpoint, _, request, _ = _imported(tmp_path, capsys)
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    saved = json.loads(checkpoint.read_text())
+    memory = request.profile_deployment().resources.runtime_memory
+    legacy = {"schema_version": "aisimulate-onboarding-finalization/v1"}
+    for cells in ({}, {"cell_observations": []}):
+        memory.provenance = json.dumps({**legacy, **cells})
+        assert verify_runtime_profile(request) is None
+    memory.provenance = json.dumps({**legacy, "cell_observations": None})
+    with pytest.raises(ValueError, match="finalized cell_observations must be a list"):
+        verify_runtime_profile(request)
+    for version in ("source_references", "source_references_v2"):
+        for cells in ({}, {"cell_observations": None}, {"cell_observations": []}, {"cell_observations": "invalid"}):
+            memory.provenance = json.dumps({**legacy, "observation_provenance": version, **cells})
+            saved["configurations"]["tp2"]["draft_request"] = request.model_dump(mode="json", exclude_none=True)
+            _write(checkpoint, saved)
+            assert cli.main(["onboard", "resume", "--checkpoint", str(checkpoint)]) == 2
+            status = json.loads(capsys.readouterr().out)
+            assert not status["configurations"]["tp2"]["profile_accepted"]
+            assert any("cell_observations" in issue["detail"] for issue in status["integrity_issues"])
+
+
+@pytest.mark.parametrize("omit_schema", [False, True])
+def test_compact_worker_observations_check_physical_block_ids(tmp_path, omit_schema):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.runtime import _worker_observations
+
+    from .collector.test_runtime_observations import _move
+
+    path, launches = observation_fixture(tmp_path, layout="layer_outer_short")
+    cell = validate_observations(path, launches)["tp2"]["resources"]
+    evidence = json.loads(cell["runtime_memory"]["provenance"])
+    worker = next(item["evidence"] for item in evidence["artifacts"] if item["evidence"]["kind"] == "worker")
+    projected = json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
+    saved = _worker_observations(evidence)
+    assert len(projected) == 1 and saved
+    if omit_schema:
+        del worker["schema_version"]
+        assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None)) == projected
+        assert _worker_observations(evidence) == saved
+    _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+    # Shift half a page so one state block aliases two distinct attention blocks.
+    _move(worker["cache"], ["mamba.1"], 4096)
+    for allocation in worker.get("raw_cache_config", {}).get("tensor_allocations", []):
+        if allocation["layers"] == ["mamba.1"]:
+            allocation["offset"] += 4096
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _worker_observations(evidence)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("kind", None), ("kind", "unknown"), ("kind", "scheduler"), ("schema_version", "unknown/v99")]
+)
+def test_measured_worker_checks_its_record_identity(tmp_path, field, value):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.runtime import _worker_observations
+
+    path, launches = observation_fixture(tmp_path, layout="layer_outer_short")
+    cell = validate_observations(path, launches)["tp2"]["resources"]
+    evidence = json.loads(cell["runtime_memory"]["provenance"])
+    worker = next(item["evidence"] for item in evidence["artifacts"] if item["evidence"]["kind"] == "worker")
+    if value is None:
+        del worker[field]
+    else:
+        worker[field] = value
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
+    with pytest.raises(ValueError, match="worker roster"):
+        _worker_observations(evidence)
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+
+
+def test_single_role_worker_capture_retains_its_role_after_compaction(tmp_path):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    _, index, launch = _campaign(tmp_path, worker_type="prefill")
+    cell = validate_observations(index, {"tp2": launch})["tp2"]["resources"]
+    compact = _merge_resources([cell], {}, source_references=True)
+    for observation in (cell, compact):
+        evidence = (observation["runtime_memory"]["provenance"], None, "auto")
+        _runtime.GroupedPdObservation("prefill", evidence)
+        with pytest.raises(ValueError, match="no bound collection phase for decode"):
+            _runtime.GroupedPdObservation("decode", evidence)
 
 
 def test_probe_public_preview_does_not_need_geometry_or_execute_bundle(tmp_path, capsys, monkeypatch):

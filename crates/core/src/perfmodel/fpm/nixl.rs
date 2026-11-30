@@ -806,6 +806,7 @@ impl NixlIdentity {
         records: &[Value],
         architecture: Option<&str>,
     ) -> Result<Value, AicError> {
+        roster::check_measured_workers(records.iter())?;
         Ok(serde_json::json!(Self::project_workers(
             records.iter(),
             architecture
@@ -1130,6 +1131,10 @@ impl NixlIdentity {
             }
         }
         if let Some(artifacts) = entry["artifacts"].as_array() {
+            if !identified {
+                // Anonymous captures have no measured rank limits, but can carry complete worker geometry.
+                roster::check_measured_workers(artifacts.iter().map(|a| &a["evidence"]))?;
+            }
             let mut phase_groups: BTreeMap<Option<&str>, Self> = BTreeMap::new();
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
@@ -1216,9 +1221,32 @@ impl NixlIdentity {
         Ok(self.workers.len() != start)
     }
 
-    fn collection(&mut self, entry: &Value, capture: Capture) -> Result<bool, AicError> {
+    fn require_bound_phase<'a>(
+        phase: Option<&str>,
+        mut captured: impl Iterator<Item = Option<&'a str>>,
+    ) -> Result<(), AicError> {
+        // A complete capture also owns the capacity and scheduler limits for this role.
+        if let Some(phase @ ("prefill" | "decode")) = phase
+            && !captured.any(|recorded| recorded.is_none_or(|p| p == phase))
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "no bound collection phase for {phase}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn collection(
+        &mut self,
+        entry: &Value,
+        capture: Capture,
+        selected_phase: Option<&str>,
+    ) -> Result<bool, AicError> {
         let mut found = self.observation(entry, None, capture, false)?;
         if let Some(phases) = roster::bound_phases(entry)? {
+            if entry["source"] == "bound_collection_phases" {
+                Self::require_bound_phase(selected_phase, phases.keys().map(|p| Some(p.as_str())))?;
+            }
             let prefill = entry
                 .pointer("/phases/prefill/prefix_caching/prefill/mamba_cache_mode")
                 .and_then(Value::as_str);
@@ -1244,6 +1272,20 @@ impl NixlIdentity {
                     rank.phase.get_or_insert_with(|| phase.clone());
                 }
                 found = true;
+            }
+        }
+        if roster::identified_source(entry) {
+            if let Some(ranks) = entry["rank_capacities"].as_array() {
+                Self::require_bound_phase(
+                    selected_phase,
+                    ranks.iter().map(|r| r["phase"].as_str()),
+                )?;
+            } else if let Some(files) = entry["artifacts"].as_array() {
+                let workers = files
+                    .iter()
+                    .map(|f| &f["evidence"])
+                    .filter(|r| r["kind"] == "worker");
+                Self::require_bound_phase(selected_phase, workers.map(|r| r["phase"].as_str()))?;
             }
         }
         Ok(found)
@@ -1411,8 +1453,8 @@ impl NixlIdentity {
         Ok(())
     }
 
-    fn probe(&mut self, entry: &Value) -> Result<(), AicError> {
-        self.collection(entry, Capture::Full)?;
+    fn probe(&mut self, entry: &Value, selected_phase: Option<&str>) -> Result<(), AicError> {
+        self.collection(entry, Capture::Full, selected_phase)?;
         let version = entry["schema_version"].as_str();
         let current = version == Some("aisimulate-onboarding-runtime-probe/v2");
         let snapshot = &entry["nixl_observation"];
@@ -1496,10 +1538,19 @@ impl NixlIdentity {
                     },
                     false,
                 )?;
+                if current {
+                    let ranks = snapshot["worker_observations"]
+                        .as_array()
+                        .ok_or_else(roster::invalid)?;
+                    Self::require_bound_phase(
+                        selected_phase,
+                        ranks.iter().map(|r| r["phase"].as_str()),
+                    )?;
+                }
                 if let Some(nested) = memory["provenance"].as_str()
                     && let Ok(direct) = serde_json::from_str(nested)
                 {
-                    self.probe(&direct)?;
+                    self.probe(&direct, selected_phase)?;
                 }
             }
             Some(other) if other.starts_with(PROBE_FAMILY) => {
@@ -1519,6 +1570,24 @@ impl NixlIdentity {
         tp_size: Option<u64>,
         architecture: Option<&str>,
     ) -> Result<Self, AicError> {
+        Self::observed_for_phase(
+            recorded_dtype,
+            provenance,
+            phase_width,
+            tp_size,
+            architecture,
+            None,
+        )
+    }
+
+    pub(crate) fn observed_for_phase(
+        recorded_dtype: Option<&str>,
+        provenance: &str,
+        phase_width: Option<u64>,
+        tp_size: Option<u64>,
+        architecture: Option<&str>,
+        selected_phase: Option<&str>,
+    ) -> Result<Self, AicError> {
         let mut identity = Self {
             phase_width,
             tp_size,
@@ -1529,7 +1598,7 @@ impl NixlIdentity {
         let Ok(evidence) = serde_json::from_str::<Value>(provenance) else {
             return Ok(identity);
         };
-        identity.probe(&evidence)?;
+        identity.probe(&evidence, selected_phase)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
         let schema = evidence["schema_version"].as_str().unwrap_or_default();
         let finalized = schema == FINALIZATION;
@@ -1544,7 +1613,7 @@ impl NixlIdentity {
             ));
         }
         if let Some(probe) = evidence.get("runtime_probe") {
-            identity.probe(probe)?;
+            identity.probe(probe, selected_phase)?;
         }
         let format = evidence["observation_provenance"].as_str();
         let capture = match format {
@@ -1668,8 +1737,8 @@ impl NixlIdentity {
                         .as_str()
                         .is_some_and(|s| s.starts_with(PROBE_FAMILY))
                 {
-                    identity.probe(&nested)?;
-                } else if !identity.collection(&nested, capture)? {
+                    identity.probe(&nested, selected_phase)?;
+                } else if !identity.collection(&nested, capture, selected_phase)? {
                     identity.workers.push(Worker::default());
                 }
             }
@@ -1824,11 +1893,13 @@ impl NixlIdentity {
                 worker.requires_hma = true;
             }
         }
-        if self
-            .workers
-            .iter()
-            .any(|w| w.phase.as_deref() == Some(phase))
+        if matches!(phase, "prefill" | "decode")
+            || self
+                .workers
+                .iter()
+                .any(|w| w.phase.as_deref() == Some(phase))
         {
+            // Historical workers without a phase can serve either role.
             let selected = |w: &Worker| w.phase.as_deref().is_none_or(|p| p == phase);
             self.workers.retain(selected);
             for roster in &mut self.rosters {
@@ -2850,13 +2921,143 @@ mod tests {
 
     #[test]
     fn bound_drafts_require_ranked_observations_and_their_source_digest() {
-        let raw = json!({"tp_rank":0,"dp_rank":0,"phase":"prefill"});
-        let mut probe = json!({"schema_version":"aisimulate-onboarding-runtime-probe/v2",
-            "nixl_observation":{"runtime":{"version":"0.33.0"},"runtime_settings":{"model_config":{"model":"example","dtype":"bfloat16"},"cache_config":{"cache_dtype":"auto"}},
-            "worker_observations":NixlIdentity::compact_workers(&[raw], None).unwrap()}});
-        assert!(NixlIdentity::observed(None, &probe.to_string(), Some(1), Some(1), None).is_err());
-        probe["nixl_observation"]["worker_observations"][0]["dp_rank"] = Value::Null;
-        assert!(NixlIdentity::observed(None, &probe.to_string(), Some(1), Some(1), None).is_err());
+        let mut probe = legacy_probe(json!([]));
+        probe["schema_version"] = json!("aisimulate-onboarding-runtime-probe/v2");
+        for (source, kind) in probe["source_artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(["observations_index", "launch", "model_config"])
+        {
+            source["kind"] = json!(kind);
+        }
+        probe["observed_resources"]["runtime_memory"]["kv_cache_bytes"] = json!(2048);
+        probe["nixl_observation"] = json!({"runtime":{"version":"0.33.0"},
+            "runtime_settings":{"model_config":{"model":"example","dtype":"bfloat16"},"cache_config":{"cache_dtype":"auto"}},
+            "worker_observations":NixlIdentity::compact_workers(&[json!({"tp_rank":0,"dp_rank":0,"phase":"prefill"})], None).unwrap()});
+        let seal = |probe: &mut Value| {
+            probe["nixl_observation"]["worker_observations_sha256"] = json!(
+                roster::digest(
+                    &probe["nixl_observation"],
+                    probe["source_artifacts"][0]["sha256"].as_str(),
+                    probe,
+                    true,
+                    probe.get("observed_resources")
+                )
+                .unwrap()
+            );
+        };
+        seal(&mut probe);
+        let valid = |receipt: &Value| {
+            NixlIdentity::observed(None, &receipt.to_string(), Some(1), Some(1), None)
+        };
+        valid(&probe).unwrap();
+        replay_with_phase_receipt("prefill", &probe).unwrap();
+        let error = replay_with_phase_receipt("decode", &probe).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no bound collection phase for decode"),
+            "{error}"
+        );
+        let mut bad = probe.clone();
+        bad["nixl_observation"]["worker_observations_sha256"] = json!("1".repeat(64));
+        assert!(valid(&bad).is_err());
+        assert!(replay_with_phase_receipt("prefill", &bad).is_err());
+        let mut unranked = probe;
+        unranked["nixl_observation"]["worker_observations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("dp_rank");
+        // Bind the edited list so a stale digest cannot hide a missing rank check.
+        seal(&mut unranked);
+        assert!(valid(&unranked).is_err());
+        assert!(replay_with_phase_receipt("prefill", &unranked).is_err());
+    }
+
+    fn replay_with_phase_receipt(
+        selected: &str,
+        receipt: &Value,
+    ) -> crate::replay::ReplayResult<()> {
+        use crate::replay::{ReplayEngineConfig, ReplayTopology};
+        let groups = json!([{"name":"full","kind":"attention","num_layers":1,"block_size_tokens":16,
+            "page_size_bytes":64,"prefix_cacheable":true,"transfer_bytes_per_block":64}]);
+        let role = |phase| {
+            // An old shared deployment row omits worker_type. A bound capture still identifies its role.
+            let provenance = if phase == selected {
+                receipt.to_string()
+            } else {
+                String::new()
+            };
+            json!({"rank":{"worker_type":phase,"vllm_version":"0.33.0","enable_prefix_caching":false,
+                "kv_cache_groups":groups,"kv_cache_capacity_bytes":2048,
+                "timing_model":{"type":"external","provider":"ais","config":{
+                    "system":"gpu","backend":"vllm","backend_version":"0.33.0","model":"example",
+                    "fpm_profile":{"model":"example","deployments":[{"system":"gpu","backend":"vllm",
+                        "backend_version":"0.33.0","tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                        "resources":{"cache_layout":"grouped","cache_groups":groups,
+                            "runtime_memory":{"kv_cache_bytes":2048,"provenance":provenance}}}]}}}}})
+        };
+        let engine: ReplayEngineConfig =
+            serde_json::from_value(json!({"prefill":role("prefill"),"decode":role("decode")}))
+                .unwrap();
+        let topology: ReplayTopology = serde_json::from_value(json!({"kind":"disaggregated","prefill":{"initial_workers":1},"decode":{"initial_workers":1}})).unwrap();
+        engine.validate_topology(&topology)
+    }
+
+    #[test]
+    fn bound_single_phase_receipts_apply_only_to_the_captured_role() {
+        for (phase, other) in [("prefill", "decode"), ("decode", "prefill")] {
+            let receipt = json!({"source":"bound_collection_phases","phases":{(phase):{
+                "source":"runtime_observations","launch":{"worker_type":phase,"topology":{"tp":1,"dp":1}},
+                "rank_capacities":[{"phase":phase,"tp_rank":0,"dp_rank":0,"kv_cache_bytes":2048}],
+                "artifacts":[{"evidence":{"kind":"worker","phase":phase,"tp_rank":0,"dp_rank":0}},
+                    {"evidence":{"kind":"scheduler","phase":phase,"dp_rank":0}}]}}});
+            replay_with_phase_receipt(phase, &receipt).unwrap();
+            let error = replay_with_phase_receipt(other, &receipt).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("no bound collection phase for {other}")),
+                "{error}"
+            );
+
+            let mut limited = receipt;
+            limited["phases"][phase]["rank_capacities"][0]["kv_cache_bytes"] = json!(1024);
+            let error = replay_with_phase_receipt(phase, &limited).unwrap_err();
+            assert!(error.to_string().contains("kv_cache_bytes"), "{error}");
+            let error = replay_with_phase_receipt(other, &limited).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("no bound collection phase for {other}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn historical_shared_workers_supply_only_evidence_for_the_selected_phase() {
+        let prefill = json!({"evidence":{"kind":"worker","phase":"prefill","attention_backend":"prefill_backend",
+            "raw_cache_config":{"kv_cache_layout":"HND"}}});
+        let shared = json!({"evidence":{"kind":"worker","attention_backend":"shared",
+            "raw_cache_config":{"kv_cache_layout":"NHD"}}});
+        let tagged_only = json!({"artifacts":[prefill]});
+        assert_eq!(observe(tagged_only.clone(), "prefill").workers.len(), 1);
+        assert!(observe(tagged_only.clone(), "decode").workers.is_empty());
+        replay_with_phase_receipt("decode", &tagged_only).unwrap();
+
+        let mixed = json!({"artifacts":[prefill, shared]});
+        let mut decode = observe(mixed, "decode");
+        decode
+            .select("decode", Some("shared"), None, None, None, false)
+            .unwrap();
+        assert_eq!(decode.workers.len(), 1);
+        assert_eq!(decode.workers[0].backends, ["shared"]);
+        assert_eq!(
+            decode.workers[0].gpu_cache_layout.as_ref().unwrap().names(),
+            ["LBNHC"]
+        );
     }
 
     #[test]

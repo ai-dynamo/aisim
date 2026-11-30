@@ -407,9 +407,11 @@ def _worker_observations(
     records = []
     for item in evidence["artifacts"]:
         record = item["evidence"]
-        if record["kind"] not in ("worker", "scheduler"):
-            continue
-        if checkpoint is not None and (reference := record.get("launch", {}).get("model_config")):
+        if (
+            checkpoint is not None
+            and record.get("kind") in ("worker", "scheduler")
+            and (reference := record.get("launch", {}).get("model_config"))
+        ):
             # Preserve the observer's digest. Rust verifies the staged content against it.
             launch = {**record["launch"], "model_config": {**reference, "path": str(checkpoint)}}
             record = {**record, "launch": launch}
@@ -620,7 +622,12 @@ def _ordered_runtime_evidence(value: Any) -> Any:
 def _has_indexed_cell(manifest: dict[str, Any]) -> bool:
     indexed = False
     compact = manifest.get("observation_provenance") in ("source_references", "source_references_v2")
-    for cell in manifest.get("cell_observations", []):
+    cells = manifest.get("cell_observations", [])
+    if not isinstance(cells, list):
+        raise ValueError("finalized cell_observations must be a list")
+    if compact and not cells:
+        raise ValueError("compact finalization requires a nonempty cell_observations list")
+    for cell in cells:
         try:
             evidence = json.loads(cell["runtime_memory"]["provenance"])
         except (KeyError, TypeError, ValueError) as error:
