@@ -88,6 +88,16 @@ Serialized Rust requests and estimates that omit the field remain compatible
 because deserialization defaults it to zero. See [Rust literal migration](../aic-backward-compatibility/migration.md#rust-resource-and-memory-literals)
 for required source changes to request and memory-breakdown structs.
 
+A Llama 4 config-only estimate reads the checkpoint's processor metadata and
+accounts for the individual dense and MoE layers, including the shared expert.
+For a single pipeline stage with BF16 or FP16 weights, it reserves the complete
+vision tower, both adapter projections and the vision-to-text connector. It
+also reserves the full shared expert on each rank, which covers the replicated
+layout used by sequence-parallel MoE. Quantized and pipeline-parallel layouts
+require measured rank-local weights. The published BF16 tensors total
+217,283,587,072 bytes for Scout and 803,167,562,752 bytes for Maverick.
+[Scout tensor inventory](https://huggingface.co/api/models/meta-llama/Llama-4-Scout-17B-16E-Instruct/revision/92f3b1597a195b523d8d9e5700e57e4fbb8f20d3?expand%5B%5D=safetensors) · [Maverick tensor inventory](https://huggingface.co/api/models/meta-llama/Llama-4-Maverick-17B-128E-Instruct/revision/73d14711bcc77c16df3470856949c3764056b617?expand%5B%5D=safetensors).
+
 A naive estimate reads the model's `config.json`. When the first entry
 of `architectures` is an architecture that AISim supports, the config must
 pass AISim's config parser. If the parser refuses it, the estimate fails

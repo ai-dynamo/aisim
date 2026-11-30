@@ -679,12 +679,32 @@ def _glm_attempt_specs(
     if not isinstance(salts, list) or len(salts) != len(expected) or not all(isinstance(salt, str) for salt in salts):
         raise ValueError(f"GLM cache salts do not match the recorded request slots: {path}")
     if point["point_type"] == "prefill" and type(stage.get("attempt")) is int:
-        # Seeded requests retain their prefix and use a fresh suffix rotation on each attempt.
-        for segments in parts:
+        attempt = stage["attempt"]
+        for slot, segments in enumerate(parts):
             if len(segments) == 2:
                 (base, prefix), (suffix, _) = segments
-                if suffix != base + prefix + 1 + 7 * (stage["attempt"] + 1):
+                if suffix != base + prefix + 1 + 7 * (attempt + 1):
                     raise ValueError(f"GLM prefill suffix rotation disagrees with its recorded attempt: {path}")
+            else:
+                # The producer rotates an unseeded prompt and gives it a slot- and attempt-specific cache salt.
+                base = 131 * slot + 17 * point["benchmark_id"]
+                salt_suffix = f"-p{point['benchmark_id']}-s{slot}-r{attempt}"
+                namespace = salts[slot].removesuffix(salt_suffix)
+                if segments[0][0] != base + 53 * attempt or not namespace or namespace == salts[slot]:
+                    raise ValueError(
+                        f"GLM cold prefill rotation or cache salt disagrees with its recorded attempt: {path}"
+                    )
+                if "request_ids" in stage:
+                    ids = stage["request_ids"]
+                    stem = f"{namespace}-r{attempt}-"
+                    if not (
+                        isinstance(ids, list)
+                        and len(ids) == len(parts)
+                        and isinstance(ids[slot], str)
+                        and ids[slot].startswith(stem)
+                        and ids[slot][len(stem) :].isdecimal()
+                    ):
+                        raise ValueError(f"GLM cold prefill cache salt disagrees with its recorded request: {path}")
     if seeds is not None:
         slots = [i for i, n in enumerate(seeds) if n]
         if "specs" in seed and any(
@@ -944,7 +964,7 @@ def _validate_glm_rejected_outputs(
     counts: list[int],
     chunks: list[tuple[int, int]],
     specs: list[list[int]],
-) -> None:
+) -> set[int | None]:
     """Match the producer's ordered FPMs and prefill chunks to the same positive scheduler outputs."""
     events = []
     decode = point["point_type"] == "decode"
@@ -1044,7 +1064,7 @@ def _validate_glm_rejected_outputs(
             or (len(indices) > 1 or any(start < 0 for start in indices))
         ):
             raise ValueError(f"GLM rejected prefill forward contradicts its dispatch: {path}")
-        return
+        return indices or {None}
 
     # Each positive output is either a prefill/mixed step (one chunk list), or pure decode
     # (one FPM). Equal token counts can make the ordering ambiguous, especially with a missing receipt.
@@ -1061,10 +1081,12 @@ def _validate_glm_rejected_outputs(
             if chunk < len(chunks) and chunks[chunk][0] <= count <= chunks[chunk][1]:
                 following.add((chunk + 1, offset))
         positions = following
-    if len(counts) != len(chunks) + len(events) or not any(chunk == len(chunks) for chunk, _ in positions):
+    starts = {offset for chunk, offset in positions if chunk == len(chunks)}
+    if len(counts) != len(chunks) + len(events) or not starts:
         raise ValueError(
             f"GLM rejected decode forwards or chunks contradict their dispatches or scheduled token counts: {path}"
         )
+    return starts
 
 
 def _glm_rejection_reason(attempt: dict, point: dict) -> str | None:
@@ -1196,7 +1218,7 @@ def _validate_glm_repetitions(
         chunks = _validate_glm_chunks(
             attempt, path, point, counts=counts, expected=expected_specs, seeds=seeds, block=block
         )
-        _validate_glm_rejected_outputs(attempt, path, point, counts, chunks, expected_specs)
+        starts = _validate_glm_rejected_outputs(attempt, path, point, counts, chunks, expected_specs)
         attempt_id = attempt.get("attempt")
         if type(attempt_id) is not int or attempt_id < 0 or attempt_id in discarded_forwards:
             raise ValueError(f"{error}: invalid or duplicate rejected attempt ID: {path}")
@@ -1204,8 +1226,9 @@ def _validate_glm_repetitions(
             raise ValueError(f"{error}: discarded attempt lacks its rejection reason: {path}")
         if attempt["rejection_reason"] != _glm_rejection_reason(attempt, point):
             raise ValueError(f"{error}: the recorded forwards do not support the rejection reason: {path}")
-        discarded_forwards[attempt_id] = _glm_discarded_forwards(attempt, point, rank, path)
+        discarded_forwards[attempt_id] = (starts, len(counts), _glm_discarded_forwards(attempt, point, rank, path))
     previous_forward, previous_output = previous
+    last_dispatch = previous_forward
     # The GLM scheduler drains the preceding attempt before starting the next one.
     previous_attempt = -1
     variance_field = "var_decode_kv_tokens" if point["point_type"] == "decode" else "var_prefill_length"
@@ -1225,7 +1248,19 @@ def _validate_glm_repetitions(
             raise ValueError(f"{error}: invalid accepted {role} at repetition {index}: {path}")
         for attempt_id in sorted(discarded_forwards):
             if previous_attempt < attempt_id < repetition["attempt"]:
-                for forward, start, completion, basis in discarded_forwards[attempt_id]:
+                starts, count, observations = discarded_forwards[attempt_id]
+                # A discarded decode can include preparation before, between, or after its observed forwards.
+                # Keep the earliest feasible full dispatch interval when equal counts leave its position ambiguous.
+                if None in starts:
+                    last_dispatch += count
+                else:
+                    first = min((index for index in starts if index > last_dispatch), default=None)
+                    if first is None:
+                        raise ValueError(
+                            f"{error}: repeated or unordered discarded forward or preparation dispatch: {path}"
+                        )
+                    last_dispatch = first + count - 1
+                for forward, start, completion, basis in observations:
                     overlaps = start is not None and start < previous_output
                     if basis == "inter_output" and (
                         overlaps
@@ -1297,7 +1332,7 @@ def _validate_glm_repetitions(
             forward = sample.get("forward_index") if isinstance(sample, dict) else None
             if type(forward) is not int or forward <= previous_forward or not _same(sample.get("sample_index"), step):
                 raise ValueError(f"{error}: missing, repeated or unordered forward at repetition {index}: {path}")
-            if step == 0 and forward - previous_forward <= len(dispatches) - len(steps):
+            if step == 0 and forward - last_dispatch <= len(dispatches) - len(steps):
                 raise ValueError(f"{error}: forward indices do not account for the preparation dispatches: {path}")
             if step and forward != previous_forward + 1:
                 raise ValueError(f"{error}: lockstep decode forwards must have consecutive indices: {path}")
@@ -1328,6 +1363,7 @@ def _validate_glm_repetitions(
                     f"{error}: dispatch differs from the scheduled token count {tokens} for {role} {index}: {path}"
                 )
             previous_forward = forward
+            last_dispatch = forward
     # Attempt IDs include every rejection.
     if previous_attempt + 1 - len(repetitions) > _GLM_MAX_REJECTED_REPETITIONS:
         raise ValueError(

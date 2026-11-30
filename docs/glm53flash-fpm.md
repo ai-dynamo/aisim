@@ -89,8 +89,9 @@ included, before the scheduler loads.
   its prompt segments, cache salts, scheduled token counts and dispatches.
   The collector matches chunks to these lengths and counts, including mixed
   prefill/decode steps in a discarded attempt. A missing graph receipt leaves
-  its runtime mode and padding unknown. Each positive preparation output
-  consumes a forward index before the accepted decode steps.
+  its runtime mode and padding unknown. Each cold prefill slot uses its own
+  token rotation and cache salt for each attempt. Every positive preparation
+  output consumes a forward index, including in discarded decode attempts.
 - Each point runs 5 warmups and 10 measurements. The table stores the median
   of measurements 2 to 10, which is Dynamo's `adjacent_upper_median` estimate.
   Measurement 1 is a valid measured repetition that this estimate leaves out.

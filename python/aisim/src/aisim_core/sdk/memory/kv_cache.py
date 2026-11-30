@@ -2171,6 +2171,9 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
         )
         estimator.architecture = architecture
+        if architecture == "Llama4ForConditionalGeneration":
+            estimator._wrapper_config = hf_config
+            estimator._checkpoint_dir = checkpoint_dir
         effective = hf_config.get(MULTIMODAL_TEXT_CONFIG_KEY.get(architecture), hf_config)
         if effective.get("model_type") == "deepseek_v41_text" or (
             effective.get("compress_ratios") is not None and "deepseek_v4" not in estimator.geometry
@@ -3149,10 +3152,12 @@ class NaiveKVCacheEstimator:
 
     def weight_bytes(self) -> int | None:
         """Estimate the whole rank's resident decoder and colocated auxiliary weights."""
-        decoder = self._decoder_weight_bytes()
-        if decoder is None or self._wrapper_config is None:
-            return decoder
         document = self._wrapper_config
+        if document is not None and self.architecture == "Llama4ForConditionalGeneration":
+            return self._llama4_weight_bytes(document)
+        decoder = self._decoder_weight_bytes()
+        if decoder is None or document is None:
+            return decoder
         wrapper = document["architectures"][0]
         vision = document.get("vision_config")
         family = document.get("model_type") or _TEXT_CONFIG_DEFAULTS.get(wrapper, (None,))[0]
@@ -3227,6 +3232,62 @@ class NaiveKVCacheEstimator:
         # Reserve projection biases, norms, layer scales, special embeddings and connector norms at FP32.
         vectors = layers * (13 * hidden + inter) + 8 * hidden + 2 * projector_in + 3 * text
         return decoder + max(2, self._embedding_dtype_bytes) * matrices + 4 * vectors
+
+    def _llama4_weight_bytes(self, document: dict) -> int:
+        """Reserve the unquantized text and vision weights on one pipeline stage."""
+        text, vision = document["text_config"], document["vision_config"]
+        if (
+            self.pp_size != 1
+            or any(
+                config.get("quantization_config")
+                or config.get("compression_config")
+                or config.get("quant_algo")
+                or config.get("dtype", config.get("torch_dtype", "bfloat16")) not in ("bfloat16", "float16")
+                for config in (document, text, vision)
+            )
+            or (self._checkpoint_dir and (self._checkpoint_dir / "hf_quant_config.json").is_file())
+        ):
+            raise ValueError(
+                "Llama 4 capacity requires measured rank-local weights for this precision or pipeline layout"
+            )
+        self._validate_attention_tp()
+        tp = self.tp_size
+        hidden, layers = self.geometry["hidden"], self.geometry["layers"]
+        experts = layout_integer(text.get("num_local_experts"), "num_local_experts")
+        expert_width = layout_integer(text.get("intermediate_size"), "intermediate_size")
+        routed = layers // text.get("interleave_moe_layer_step", 1)
+        dense_width = (
+            layout_integer(text.get("intermediate_size_mlp"), "intermediate_size_mlp") if routed < layers else 0
+        )
+        if (
+            expert_width % self.moe_tp_size
+            or dense_width % tp
+            or experts < self.moe_ep_size
+            or vision["num_attention_heads"] % tp
+        ):
+            raise ValueError("Llama 4 capacity requires divisible projection widths and a supported expert partition")
+        heads = self.geometry["num_attention_heads"] // tp
+        kv_heads = max(1, self.geometry["num_kv_heads"] // tp)
+        attention = 2 * hidden * self.geometry["head_dim"] * (heads + kv_heads)
+        local_experts = -(-experts // self.moe_ep_size)
+        # Routed experts shard over MoE TP/EP. Sequence-parallel MoE can replicate the shared MLP.
+        expert_mlp = 3 * hidden * expert_width
+        moe = local_experts * expert_mlp // self.moe_tp_size + expert_mlp + hidden * experts
+        dense = 3 * hidden * dense_width // tp
+        vocab = -(-self.geometry["vocab"] // 64) * 64
+        language = 2 * (-(-vocab // tp)) * hidden + (2 * layers + 1) * hidden
+        language += layers * attention + routed * moe + (layers - routed) * dense
+
+        # Keep the complete ViT, pixel-shuffle MLP and vision-to-text projection for a replicated encoder.
+        width, inner = vision["hidden_size"], vision["intermediate_size"]
+        patches = (vision["image_size"] // vision["patch_size"]) ** 2
+        tower = vision["num_channels"] * vision["patch_size"] ** 2 * width + (patches + 6) * width
+        tower += vision["num_hidden_layers"] * (4 * width**2 + 2 * width * inner + 9 * width + inner)
+        adapter, output = vision["projector_input_dim"], vision["projector_output_dim"]
+        tower += inner * adapter + adapter * output + output * hidden
+        if vision.get("multi_modal_projector_bias"):
+            tower += adapter + output
+        return 2 * (language + tower)
 
     def _decoder_weight_bytes(self) -> int | None:
         """Rough per-rank weight estimate (bytes) from the geometry, or ``None``.

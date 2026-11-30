@@ -949,7 +949,8 @@ def test_llama4_capacity_reads_the_checkpoint_processor(tmp_path):
     width = 48 * 8 * 128 * 2 * 2
     for checkpoint in (model, name):
         assert estimate_kv_bytes_per_token(checkpoint, **options) == width
-    weights = 207_477_800_960
+    # The released Scout safetensors contain 108,641,793,536 BF16 parameters, including the vision tower.
+    weights = 217_283_587_072
     assert (
         NaiveKVCacheEstimator.from_model_path(model, allow_hf_config_download=False, **options).weight_bytes()
         == weights
@@ -958,6 +959,40 @@ def test_llama4_capacity_reads_the_checkpoint_processor(tmp_path):
     result = memory.estimate_kv_cache(model, "missing", "vllm", "0.33.0", **budget)
     # Of 64 available 16-token pages, vLLM reserves one null page.
     assert (result["kv_size_per_token_bytes"], result["total_kv_size_tokens"]) == (width, 1008)
+    former_budget = _missing_system_cache_options(tmp_path, tp_size=1, capacity=207_679_127_552)
+    with pytest.raises(ValueError, match="no KV budget"):
+        memory.estimate_kv_cache(model, "missing", "vllm", "0.33.0", **former_budget)
+
+
+@pytest.mark.parametrize(("backend", "version"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize(
+    ("variant", "expected", "replicated"),
+    [("Scout-17B-16E", 217_283_587_072, 13_832_317_952), ("Maverick-17B-128E", 803_167_562_752, 7_816_113_152)],
+)
+def test_llama4_capacity_includes_every_checkpoint_weight(backend, version, variant, expected, replicated):
+    # The checkpoint totals cover Scout's 48 MoE layers and Maverick's 24 MoE and 24 dense layers.
+    model = f"meta-llama/Llama-4-{variant}-Instruct"
+    options = dict(pp_size=1, allow_hf_config_download=False, backend=backend, backend_version=version)
+    one = NaiveKVCacheEstimator.from_model_path(model, tp_size=1, **options)
+    assert one.weight_bytes() == expected
+    four = NaiveKVCacheEstimator.from_model_path(model, tp_size=4, moe_tp_size=4, **options)
+    assert four.kv_bytes_per_token() * 4 == one.kv_bytes_per_token()
+    # Retain the full vision tower, connector, routers, norms and shared experts at their checkpoint sizes.
+    assert four.weight_bytes() == replicated + (expected - replicated) // 4
+
+
+def test_llama4_requires_rank_weights_for_unknown_storage_or_pipeline_layout(tmp_path):
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct")
+    model = _write_config(tmp_path, document)
+    options = dict(tp_size=1, backend="vllm", backend_version="0.33.0", allow_hf_config_download=False)
+    for pipeline_stages in (2, 1):
+        if pipeline_stages == 1:
+            (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quant_algo": "FP8"}))
+        estimator = NaiveKVCacheEstimator.from_model_path(model, pp_size=pipeline_stages, **options)
+        with pytest.raises(ValueError, match="measured rank-local weights"):
+            estimator.weight_bytes()
 
 
 def test_llama4_processor_download_respects_the_offline_setting(monkeypatch):

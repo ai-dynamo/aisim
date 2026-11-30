@@ -1080,6 +1080,58 @@ def test_discarded_schedule_starts_at_or_after_the_previous_output(tmp_path, sta
     _check_altered_repetition(tmp_path, cell, payload, artifact, insert_rejection, reason)
 
 
+@pytest.mark.parametrize("reused", [None, "offset", "salt"])
+def test_glm_cold_prefill_identifies_the_prompt_of_each_measurement(tmp_path, reused):
+    cell = glm_cell("prefill")
+    point = {**PREFILL_CACHED, "batch_size": 2, "total_prefill_tokens": 5064, "total_kv_read_tokens": 4352}
+    point["rows"] = [[5000, 0], [64, 4352]]
+    payload = glm_native_payload("prefill", points=[point])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def repeat_measurement(record):
+        previous, current = record["repetitions"][6:8]
+        if reused == "offset":
+            current["prompt_specs"][0] = previous["prompt_specs"][0]
+        elif reused == "salt":
+            current["salts"][0] = previous["salts"][0]
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, repeat_measurement, "cold prefill" if reused else None)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_discarded_decode_reserves_its_preparation_forward_after_the_previous_attempt(tmp_path, overlap):
+    cell = glm_cell("decode")
+    payload = glm_native_payload("decode", points=[DECODE_POINTS[0]])
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def insert_rejection(record):
+        repetitions = record["repetitions"]
+        for fpm in repetitions[0]["fpms"]:
+            fpm["benchmark_sample"]["forward_index"] -= 3  # Make room before the next accepted warmup.
+        previous = repetitions[0]["fpms"][-1]["benchmark_sample"]
+        rejected = copy.deepcopy(repetitions[1])
+        for repetition in repetitions[1:]:
+            repetition["attempt"] += 1
+        rejected.pop("role")
+        rejected.pop("repetition")
+        rejected["rejection_reason"] = "missing actual graph dispatch receipt"
+        rejected["dispatches"][-1] = None
+        rejected["fpms"][-1]["benchmark_sample"]["cudagraph"] = {"status": "unavailable"}
+        start = previous["timing"]["end_monotonic"]
+        for step, fpm in enumerate(rejected["fpms"]):
+            sample = fpm["benchmark_sample"]
+            sample["forward_index"] = previous["forward_index"] + 2 - int(overlap) + step
+            sample["timing"].update(start_monotonic=start, end_monotonic=start + fpm["wall_time"])
+            start += fpm["wall_time"]
+        record["rejected_repetitions"] = [rejected]
+
+    _check_altered_repetition(
+        tmp_path, cell, payload, artifact, insert_rejection, "discarded forward" if overlap else None
+    )
+
+
 @pytest.mark.parametrize(
     ("fault", "error"),
     [
@@ -1456,6 +1508,8 @@ def test_glm_discarded_prefill_binds_each_cached_start_to_its_prompt(tmp_path, s
         rejected.pop("repetition")
         for accepted in record["repetitions"]:
             accepted["attempt"] += 1
+            accepted["prompt_specs"][0][0][0] += 53
+            accepted["salts"][0] = f"run-p{record['benchmark_id']}-s0-r{accepted['attempt']}"
             accepted["prompt_specs"][1][1][0] += 7
         # The two complete prompts have different eligible cache starts. One may span two native forwards.
         long_start, short_start = (4352, 0) if swapped else (0, 4352)
