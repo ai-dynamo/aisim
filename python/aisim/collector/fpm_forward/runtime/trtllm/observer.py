@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
 import re
+import shutil
 import statistics
 import time
 from dataclasses import asdict, dataclass
@@ -51,8 +53,28 @@ def write_json(path, value):
     data = (canonical(value) + "\n").encode()
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
     temporary.write_bytes(data)
-    temporary.replace(path)
+    os.replace(temporary, path)
     return hashlib.sha256(data).hexdigest()
+
+
+def link(path, target):
+    """Atomically point the symlink ``path`` at the relative ``target``."""
+    if os.path.islink(path) and os.readlink(path) == target:
+        return
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.unlink(missing_ok=True)
+    os.symlink(target, temporary)
+    os.replace(temporary, path)
+
+
+# The published pair lives in one generation directory. The collector reads
+# benchmark.json and collector-provenance.json, which are fixed symlinks
+# through PUBLISHED/current, so one atomic rename of that link switches both
+# files: an interrupted publication leaves the previous valid pair in place.
+# The staged names do not match the collector's benchmark*.json glob.
+PUBLISHED = ".aisim-published"
+PAIR = {"benchmark.json": "rank.json", "collector-provenance.json": "provenance.json"}
+GENERATIONS = itertools.count()
 
 
 def invalid_timing(walls, outsides=()):
@@ -388,11 +410,16 @@ class Observer:
         self.publish(force=self.rank == 0)
 
     def write_artifact(self, leader, power, settings):
-        # Write the rank file first, then the provenance that records the hash of
-        # its exact bytes, so the provenance never names a file not yet written.
-        rank_sha256 = write_json(self.directory / "benchmark.json", artifact(self.context, settings, leader, power))
+        """Stage the rank file and its provenance together, then switch both in at once."""
+        root = self.directory / PUBLISHED
+        root.mkdir(exist_ok=True)
+        name = f"{os.getpid()}-{next(GENERATIONS)}"
+        staged = root / name
+        staged.mkdir()
+        # The provenance records the hash of the exact rank-file bytes.
+        rank_sha256 = write_json(staged / PAIR["benchmark.json"], artifact(self.context, settings, leader, power))
         write_json(
-            self.directory / "collector-provenance.json",
+            staged / PAIR["collector-provenance.json"],
             {
                 "schema_name": "aic_fpm_collector_provenance",
                 "schema_version": 1,
@@ -409,6 +436,15 @@ class Observer:
                 "rank_artifacts": {"benchmark.json": rank_sha256},
             },
         )
+        # The commit point: one rename switches both files to the new generation.
+        link(root / "current", name)
+        # Created once. The rank file appears last, so the collector never finds
+        # a rank file without its provenance.
+        for public in ("collector-provenance.json", "benchmark.json"):
+            link(self.directory / public, f"{PUBLISHED}/current/{PAIR[public]}")
+        for old in root.iterdir():
+            if old.name != name and not old.is_symlink() and old.is_dir():
+                shutil.rmtree(old, ignore_errors=True)
 
 
 def qualify(phase, leader, peer):
