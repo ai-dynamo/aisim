@@ -1980,7 +1980,7 @@ class BenchmarkRun:
         self._require_cached(call, 0)
         kept = []
         for part in call.ranks:
-            extends, decodes = self._run_sequence(part, unit)
+            extends, decodes = self._run_sequence(part, unit, 0)
             if len(extends) != 1:
                 raise _Failure(
                     f"{REASON_DECODE_CONTEXT}: {self._where(part.rank)}the run has {len(extends)} extend "
@@ -2181,7 +2181,7 @@ class BenchmarkRun:
         )
         self._require_cached(call, expected_cached)
         expected_extend = grid.expected_extend_tokens(grid.DECODE, 0, context, page)
-        sequences = [self._run_sequence(part, expected_extend) for part in call.ranks]
+        sequences = [self._run_sequence(part, expected_extend, expected_cached) for part in call.ranks]
 
         middle = artifact.DECODE_KEPT_STEP_INDICES[len(artifact.DECODE_KEPT_STEP_INDICES) // 2]
         expected = artifact.scheduled_requests(record)
@@ -2218,12 +2218,15 @@ class BenchmarkRun:
         self._require_same_step([[*extends, *decodes] for extends, decodes in sequences])
         return samples
 
-    def _run_sequence(self, part: _RankCall, expected_extend: int) -> tuple[list[dict], list[dict]]:
+    def _run_sequence(
+        self, part: _RankCall, expected_extend: int, expected_cached: int
+    ) -> tuple[list[dict], list[dict]]:
         """The extend batches and the six decode batches of one rank of a seven-token call, after a check.
 
         The batches must be one or more extend batches and then exactly six decode batches, next to each
         other in the log of the rank's leader. The extend batches hold only requests of the rank, each
-        request in exactly one of them and each computing ``expected_extend`` tokens. Every decode batch
+        request in exactly one of them, each computing ``expected_extend`` tokens over a prefix of
+        ``expected_cached`` tokens; another prefix is a cache miss (``_CacheMiss``). Every decode batch
         holds exactly the requests of the rank. A call above the chunk budget takes several extend batches,
         and SGLang prefers prefill to decode (srt/managers/scheduler.py ``Scheduler.get_next_batch_to_run``),
         so no decode batch runs before the last of them.
@@ -2284,11 +2287,19 @@ class BenchmarkRun:
                     f"{REASON_DECODE_CONTEXT}: {where}extend batch seq {line['seq']} holds a foreign request"
                 )
             seen.update(line["rids"])
-            _prefix_lens, extend_lens, extend_tokens = self._extend_counts(part.log, line)
+            prefix_lens, extend_lens, extend_tokens = self._extend_counts(part.log, line)
             if any(tokens != expected_extend for tokens in extend_lens) or sum(extend_lens) != extend_tokens:
                 raise _Failure(
                     f"{REASON_DECODE_CONTEXT}: {where}extend batch seq {line['seq']} computes {extend_lens} "
                     f"tokens ({extend_tokens} in all), expected {expected_extend} for each request"
+                )
+            # The responses reported the planned cached count (``_require_cached``). The line of the batch
+            # must say the same of every request, or the context of the point is not the recorded one.
+            uneven = [count for count in prefix_lens if count != expected_cached]
+            if uneven:
+                raise _CacheMiss(
+                    f"{where}a request of extend batch seq {line['seq']} has {uneven[0]} cached tokens, the "
+                    f"point plans {expected_cached} for each"
                 )
         split = [rid for rid in part.rids if seen[rid] != 1]
         if split:

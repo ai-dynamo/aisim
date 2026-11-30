@@ -801,11 +801,13 @@ def _is_result_file(output_path: str, path: str) -> bool:
     The number of attention-DP ranks is known only once SGLang has resolved its arguments, so every name of
     the form of a rank file counts, whatever its rank.
     """
-    absolute = os.path.abspath(path)
-    if absolute in {os.path.abspath(own) for own in _result_paths(output_path)}:
+    if any(_same_file(path, own) for own in _result_paths(output_path)):
         return True
-    beside = os.path.dirname(absolute) == os.path.dirname(os.path.abspath(output_path))
-    return beside and _is_rank_file_name(os.path.basename(absolute), *_rank_file_frame(output_path))
+    # The two directories are compared as the places they are, not as they are spelt: under a link to the
+    # results directory the name of a rank file is that rank file. The name is the writer's, so the file of
+    # a rank need not exist yet.
+    beside = _same_file(os.path.dirname(path) or os.curdir, os.path.dirname(output_path) or os.curdir)
+    return beside and _is_rank_file_name(os.path.basename(path), *_rank_file_frame(output_path))
 
 
 def _same_file(first: str, second: str) -> bool:

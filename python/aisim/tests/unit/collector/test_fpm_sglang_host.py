@@ -828,11 +828,15 @@ def test_the_sglang_provenance_program_records_the_installed_sglang(tmp_path, mo
         "runtime": {"backend": "sglang", "backend_version": "0.5.23"},
     }
 
-    # A pod with another release than the plan names writes the file and then fails the attempt.
+    # A pod with another release than the plan names writes the file and then fails the attempt. The file of
+    # the attempt above is removed first, so that the one found afterwards is the rejected attempt's own.
+    (tmp_path / "collector-provenance.json").unlink()
     drifted = runner._attempt_provenance_command(**identity, runtime_backend_version="0.5.22")
     monkeypatch.setattr(sys, "argv", ["-c", *drifted[3:]])
     with pytest.raises(RuntimeError, match="observed runtime changed: actual='0.5.23', expected='0.5.22'"):
         exec(drifted[2], {})
+    rejected = json.loads((tmp_path / "collector-provenance.json").read_text())
+    assert rejected["runtime"] == {"backend": "sglang", "backend_version": "0.5.23"}
 
     # The vLLM program fails in such a pod before it writes anything, which is why the backend is passed.
     (tmp_path / "collector-provenance.json").unlink()

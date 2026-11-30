@@ -328,4 +328,7 @@ checks the limits records, the batch splits of check_2 and check_9, the cached c
 the step figures of the decode deviation note, the run conditions and ranges given in this file, the constants
 of `phase0_spike.py` behind the numbers that this file marks "(driver)", and the sha256 of every file that `provenance.json` lists. After a
 change to any file of this folder, its sha256 in `provenance.json` must be brought up to date, or the first
-group fails.
+group fails. `provenance.json` holds the hash of each of the two probe scripts twice: under `sha256` and as
+`scripts.<name>.committed_sha256`, beside `committed_bytes`. After a change to a script both must be brought up
+to date, or the last group fails as well. `saved_sha256` is the hash of the file as it ran and stays as it is.
+`provenance.json` does not list itself.

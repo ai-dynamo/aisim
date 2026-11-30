@@ -5045,6 +5045,19 @@ def test_a_dump_path_that_is_the_file_of_another_rank_is_refused(tmp_path, monke
     assert options.rejection == f"--dump-config-to {name!r} is one of the result files of the run"
 
 
+def test_a_dump_path_under_a_link_to_the_results_directory_is_refused(tmp_path):
+    # The dump is written first and the rank file then replaces it, whatever the directory is called.
+    results = tmp_path / "results"
+    results.mkdir()
+    (tmp_path / "alias").symlink_to(results)
+    flags = ["--benchmark-output-path", f"{results}/benchmark.json", "--dump-config-to"]
+
+    for name in ("benchmark.json", "benchmark_dp1.json", "benchmark_merged.json"):
+        dump = f"{tmp_path}/alias/{name}"
+        assert _options([*flags, dump]).rejection == f"--dump-config-to {dump!r} is one of the result files of the run"
+    assert _options([*flags, f"{tmp_path}/alias/dump.json"]).rejection is None
+
+
 def test_a_dump_path_that_is_the_points_file_is_refused(tmp_path):
     points_file = tmp_path / "benchmark-points.json"
     points_file.write_bytes(b'{"schema_version": 1, "prefill": [], "decode": []}')

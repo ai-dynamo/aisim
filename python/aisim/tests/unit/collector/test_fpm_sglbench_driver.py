@@ -1390,6 +1390,27 @@ def test_requests_of_the_kept_batch_that_trade_tokens_restage_the_point(tmp_path
     )
 
 
+def test_a_cached_count_in_the_line_of_a_decode_run_that_differs_from_the_plan_restages_the_point(tmp_path):
+    # The responses report the planned cached count and every request computes the planned tokens, while the
+    # recorder line of the run's extend batch gives one request another prefix. The context of the point is
+    # then not the recorded one: it is staged again, and fails as a cache miss the second time.
+    victim = _victim(_plan_only(tmp_path, "decode"))
+    once = _start(tmp_path / "once", "decode", faults={(victim.benchmark_id, "run", 0): "wrong_prefix_lens"})
+    assert _assert_accepted(once)["producer"]["restaged_points"] == [victim.benchmark_id]
+
+    faults = {(victim.benchmark_id, "run", attempt): "wrong_prefix_lens" for attempt in (0, 1)}
+    twice = _start(tmp_path / "twice", "decode", faults=faults)
+    last = twice.calls_of(victim.benchmark_id, "run")[-1]
+    extend = [line for line in twice.rank_lines(0) if line["mode"] == "EXTEND" and set(line["rids"]) & set(last.rids)]
+    planned = grid.expected_cached_tokens("decode", victim.cached_tokens, 1)
+    _assert_point_failed(
+        twice,
+        victim,
+        f"real_seed_cache_validation_failed: a request of extend batch seq {extend[0]['seq']} has "
+        f"{planned + 1} cached tokens, the point plans {planned} for each",
+    )
+
+
 def test_a_kept_batch_that_missed_the_cache_is_restaged_and_not_blamed_on_its_token_count(tmp_path):
     # The recorder line of the kept batch says that nothing was cached and every prompt was computed whole,
     # while the responses report the planned counts. Two counters then differ from the plan. The cached tokens

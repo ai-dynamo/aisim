@@ -1284,6 +1284,19 @@ def _empty_the_run(payload: dict) -> None:
     payload["timing"]["measured_iteration_seconds"] = 0.0
 
 
+def _negative_first_sample(payload: dict) -> None:
+    # Every copy of the first point's time, and the sum that holds it, so that all of them still agree. The
+    # row and the group hold the same fpm object, so the row follows its group entry.
+    group = payload["iteration_groups"][0]
+    for entry in group["rank_results"]:
+        entry["fpms"][0]["wall_time"] = -0.01
+    group["wall_time"] = -0.01
+    measured = 0.0
+    for each in payload["iteration_groups"]:
+        measured += each["wall_time"]
+    payload["timing"]["measured_iteration_seconds"] = measured
+
+
 def _first_group_entry(payload: dict) -> dict:
     return payload["iteration_groups"][0]["rank_results"][0]
 
@@ -1334,6 +1347,11 @@ COMPLETE_ARTIFACT_EDITS = {
         r"timing\.measured_iteration_seconds",
     ),
     "timing-removed": (lambda payload: payload.pop("timing"), r"timing\.measured_iteration_seconds"),
+    # The sums agree for any float; the time itself must be one a step can take.
+    "sample-negative-everywhere": (
+        _negative_first_sample,
+        r"iteration_groups\[0\]\.rank_results\[0\] has the fpm wall_time -0\.01",
+    ),
     # A run that took less time than its samples: the validator's timing rule.
     "elapsed-zero": (
         lambda payload: payload["timing"].update(benchmark_elapsed_seconds=0.0),

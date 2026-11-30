@@ -1079,6 +1079,13 @@ def _check_complete_payload(payload: dict[str, Any]) -> None:
                 raise ValueError(
                     f"{label}: iteration_groups[{index}].rank_results[{entry_rank}] has no float fpm wall_time"
                 )
+            # The rule of ``_require_wall_time``. The sums below agree for any float, also a negative one, and
+            # only a decode fpm has steps that are checked further down.
+            if not math.isfinite(fpms[0]["wall_time"]) or fpms[0]["wall_time"] <= 0:
+                raise ValueError(
+                    f"{label}: iteration_groups[{index}].rank_results[{entry_rank}] has the fpm wall_time "
+                    f"{fpms[0]['wall_time']!r}, which is not finite and above zero"
+                )
             wall_times.append(fpms[0]["wall_time"])
         # The validator compares the two fpm objects whole, not only their times.
         if row["fpms"][0] != entries[rank]["fpms"][0]:
