@@ -3740,7 +3740,7 @@ def _fake_part_name(monkeypatch, cached: object) -> str:
     return f"{cached}.{os.getpid()}.{FAKE_PART_TOKEN}.part"
 
 
-def test_a_url_is_downloaded_once_into_the_cache_directory(tmp_path, monkeypatch):
+def test_a_url_is_downloaded_once_into_the_cache_directory(tmp_path, monkeypatch, capsys):
     data = json.dumps(_fake_dataset_records(12)).encode()
     cache = tmp_path / "cache" / "deeper"
     seen = {}
@@ -3754,6 +3754,11 @@ def test_a_url_is_downloaded_once_into_the_cache_directory(tmp_path, monkeypatch
     assert cached.read_bytes() == data
     # One call with the address and the socket timeout, and nothing else.
     assert fake.calls == [((FAKE_DATASET_URL,), {"timeout": 60})]
+    # The whole address was fetched. What is printed and recorded leaves its query string out: a signed
+    # address has its token there, and the record goes into every rank file.
+    shown = FAKE_DATASET_URL.split("?")[0]
+    assert shown != FAKE_DATASET_URL and first["url"] == shown
+    assert _stderr_lines(capsys) == [f"[sglbench] downloading the dataset {shown} to {cached}"]
     # The bytes went into a part file named after this process and a random part, and were renamed into place.
     assert seen["during"] == [part]
     assert sorted(os.listdir(cache)) == [FAKE_DATASET_NAME]
@@ -4003,7 +4008,7 @@ def test_a_text_run_takes_a_downloaded_dataset_and_then_the_cached_file(tmp_path
         "sha256": _sha256(data),
         "collection_pool": "conversation_sha256_even",
         "conversations": len(_fake_kept_texts(records)),
-        "url": FAKE_DATASET_URL,
+        "url": FAKE_DATASET_URL.split("?")[0],  # without the query string
         "downloaded": True,
     }
     assert _assert_accepted(first)["producer"]["content"]["dataset"] == record

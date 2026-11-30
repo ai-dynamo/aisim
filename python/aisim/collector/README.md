@@ -882,7 +882,7 @@ is compared too.
 
 | Variable | Meaning | When unset |
 |---|---|---|
-| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), or the path of a file in the pod. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
+| `DYN_BENCH_KV_WARMUP_DATASET` | A URL (`http://` or `https://`), or the path of a file in the pod. A URL is fetched whole, and is printed and recorded in the result files without its query string. | The file `ShareGPT_V3_unfiltered_cleaned_split.json` of the Hugging Face dataset `anon8231489123/ShareGPT_Vicuna_unfiltered`, the default of Dynamo's vLLM self-benchmark. |
 | `DYN_BENCH_KV_WARMUP_CACHE_DIR` | The folder where a URL's file is looked for under its own name, and where it is downloaded when it is not there. | `fpm_datasets` beside the folder `HF_HOME` names, or `/tmp/fpm_datasets` when `HF_HOME` is unset too. |
 | `DYN_BENCH_KV_WARMUP_SHA256` | The SHA-256 the file must have, whether it was downloaded, found in the cache folder or given as a path. | The pinned hash of the default file when the dataset is the default URL. For any other dataset nothing is compared. |
 

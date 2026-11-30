@@ -1886,6 +1886,16 @@ def _download(url: str, target: str) -> None:
             raise OSError(f"the transfer ended after {written} of the {announced.strip()} bytes the server announced")
 
 
+def _shown_url(url: str) -> str:
+    """``url`` as the launcher prints and records it: without its query string.
+
+    A signed address carries its token there, and the record of the dataset goes into every rank file. The
+    name of the cached file leaves the query string out in the same way (``_dataset_file``). The download
+    itself uses the whole address.
+    """
+    return url.split("?")[0]
+
+
 def _dataset_file(environ: Mapping[str, str]) -> str:
     """The file the dataset of a text run is read from: the local file, or the place of its URL in the cache.
 
@@ -1905,6 +1915,8 @@ def _dataset_file(environ: Mapping[str, str]) -> str:
 
 def _resolve_dataset(environ: Mapping[str, str]) -> dict:
     """Find the dataset file of a text run and hash it: ``{"path", "sha256", "url", "downloaded"}``.
+
+    ``url`` is None for a local file, and otherwise the address without its query string (``_shown_url``).
 
     ``environ`` holds the three dataset variables and HF_HOME; the comment at ``ENV_KVWARM_DATASET`` says what
     each means. The steps are those of Dynamo's ``_kvwarm_resolve_dataset``:
@@ -1937,9 +1949,9 @@ def _resolve_dataset(environ: Mapping[str, str]) -> dict:
         wanted = given or (DEFAULT_DATASET_SHA256 if spec == DEFAULT_DATASET_URL else None)
         if os.path.exists(cached):
             digest = _require_sha256(cached, wanted, "the cached dataset file")
-            return {"path": cached, "sha256": digest, "url": spec, "downloaded": False}
+            return {"path": cached, "sha256": digest, "url": _shown_url(spec), "downloaded": False}
         part = f"{cached}.{os.getpid()}.{secrets.token_hex(8)}.part"
-        _say(f"downloading the dataset {spec} to {cached}")
+        _say(f"downloading the dataset {_shown_url(spec)} to {cached}")
         try:
             _download(spec, part)
             digest = _require_sha256(part, wanted, "the downloaded dataset file")
@@ -1950,7 +1962,7 @@ def _resolve_dataset(environ: Mapping[str, str]) -> dict:
             except FileNotFoundError:
                 pass
             raise
-        return {"path": cached, "sha256": digest, "url": spec, "downloaded": True}
+        return {"path": cached, "sha256": digest, "url": _shown_url(spec), "downloaded": True}
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise _unavailable(_described(error)) from error
 
