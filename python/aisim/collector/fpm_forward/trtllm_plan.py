@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 from .config import FPMCollectionOptions
@@ -27,6 +28,15 @@ POINTS = {
     "prefill": {"batch_size": 4, "total_prefill_tokens": 8192, "total_kv_read_tokens": 0},
     "decode": {"batch_size": 4, "total_prefill_tokens": 0, "total_kv_read_tokens": 32768},
 }
+# FPMCollectionOptions fields whose --fpm-* flag has a different name.
+_FLAGS = {
+    "vllm_max_model_len": "max_model_len",
+    "slurm_container_mounts": "slurm_container_mount",
+    "benchmark_points_json": "benchmark_points_file",
+    "benchmark_points_sha256": "benchmark_points_file",
+}
+# Argument destinations that build_plan validates through FPMCollectionOptions.
+OPTION_DESTS = frozenset(f"fpm_{_FLAGS.get(field.name, field.name)}" for field in fields(FPMCollectionOptions))
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +92,31 @@ def build_plan(
     if (model, system) != (MODEL, SYSTEM) or not options.measure_power or options.benchmark_points_json is None:
         raise ValueError("TRT-LLM FPM requires Qwen/Qwen3-32B-FP8, h200_sxm, power, and explicit points")
     data = json.loads(options.benchmark_points_json)
-    if any(data[phase] != [point] for phase, point in POINTS.items()):
+    # The shared point freeze accepts a decode point without its zero prefill tokens.
+    if any(
+        [{"total_prefill_tokens": 0, **entry} for entry in data[phase]] != [point] for phase, point in POINTS.items()
+    ):
         raise ValueError("TRT-LLM FPM requires one pinned prefill point and one pinned decode point")
     if options.max_gpus != 2:
         raise ValueError("TRT-LLM FPM requires --fpm-max-gpus 2")
-    if options.worker_type not in (None, "aggregated") or options.decoder_replay:
-        raise ValueError("TRT-LLM FPM supports only the two non-speculative serving points")
+    if options.worker_type not in (None, "aggregated"):
+        raise ValueError("TRT-LLM FPM supports only --fpm-worker-type aggregated")
+    # The pilot pins topology, quantization, execution and scheduler limits. Any
+    # other FPM option would be ignored, so reject it instead.
+    pinned = replace(
+        FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2)),
+        benchmark_points_json=options.benchmark_points_json,
+        benchmark_points_sha256=options.benchmark_points_sha256,
+        worker_type=options.worker_type,
+    )
+    overrides = sorted(
+        f"--fpm-{_FLAGS.get(field.name, field.name).replace('_', '-')}"
+        for field in fields(FPMCollectionOptions)
+        if getattr(options, field.name) != getattr(pinned, field.name)
+    )
+    if overrides:
+        raise ValueError(f"TRT-LLM FPM pins these options; remove {', '.join(overrides)}")
+    data = {**data, "decode": [POINTS["decode"]]}
     options = replace(options, warmup_iterations=1)
     launch_identity = {
         "aic_revision": aic_revision,

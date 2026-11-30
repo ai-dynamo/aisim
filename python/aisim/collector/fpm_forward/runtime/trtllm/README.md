@@ -98,15 +98,16 @@ rank. They retain the completed payload and retry without reopening NVML or
 resampling the window. A rank becomes eligible to publish only after its
 record is installed. Cleanup and the separate `published.json` diagnostic
 cannot undo a committed generation. Diagnostic writes also have at most three attempts.
-The integrated launch and publication
-qualification are tracked separately in AISIM-2520 PR 3.
+The collector pilot below runs the integrated launch and qualifies the
+published power.
 
 ## Run the collector pilot
 
 From a one-node Slurm job with two assigned H200 SXM GPUs, use the
 collector environment with the built AISim Rust extension, PyArrow and pynvml.
 The stock OpenEngine bindings and Dynamo sidecar interpreter must be available
-on the node. Use the following point file:
+on the node. Use the following point file. The decode point may omit its zero
+`total_prefill_tokens`:
 
 ```json
 {
@@ -127,9 +128,34 @@ python -m collector.fpm_forward --backend trtllm --gpu h200_sxm \
 ```
 
 Add `--plan-only` to print the fixed two-point plan without a Slurm allocation.
+The pilot pins TP2/DP1, FP8 block weights, a BF16 KV cache and eager
+execution. Any other FPM option, such as `--fpm-tp-sizes` or
+`--fpm-cudagraph-mode`, and any other collector argument the pilot does not
+use is an input error that names the option. `--fpm-worker-type` may only be
+`aggregated`.
+
 Each phase serves identical seeded traffic with the observer off and on.
+After the serving drive returns, the collector records `drive_finished_s` and
+sends SIGTERM to the engine so the observer's shutdown hook can publish. It
+waits up to 60 seconds for `published.json` or engine exit before tearing down
+the frontend and sidecar.
+
+Before publishing a measured power value, the collector checks the leader's
+NVML read brackets against both rank records. The opening read must start
+after both ranks complete the anchor iteration and end before either rank
+schedules the first window iteration. The closing read must start after both
+ranks complete the final window iteration and end before the next recorded
+TP2 completion, or before `drive_finished_s` for a terminal window. Rank 0
+cannot schedule its next iteration until its own read returns, so these checks
+cannot detect an NVML stall on rank 0. The two read brackets together must
+therefore cover at most 1% of the energy window. A failed check reports
+`ambiguous_energy_boundaries`.
+
 The collector requires the same two GPU UUIDs across both phases, stores the
-observed decode coordinate, records the number of other jobs on the node at startup, and publishes a schema-8 pair through the shared
-finalizer. `acceptance.json` reports the serving-frame rate and mean power
-deltas. `profile-query.json` contains the native FPM query for both points.
+observed decode coordinate, records the number of other jobs on the node at
+startup, and publishes a schema-8 pair through the shared finalizer.
+`acceptance.json` reports the serving-frame rate and mean power deltas, the
+clock evidence, including `nvml_read_s`, and the reason when a point has no
+power. That reason comes from the observer's artifact or from the collector's
+own checks. `profile-query.json` contains the native FPM query for both points.
 The command exits unsuccessfully when either point lacks qualified power.
