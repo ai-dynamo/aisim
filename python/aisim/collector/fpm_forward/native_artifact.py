@@ -18,7 +18,7 @@ import statistics
 import sys
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, islice
@@ -1322,13 +1322,15 @@ def _glm_project_prefill_groups(
 
 
 def _glm_continuing_prefill_variances_fit(
-    steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int]
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    initial: Counter[int],
+    measured: Callable[[int], tuple[Counter[int], set[tuple[int, ...]] | None]],
 ) -> bool:
     waiting = initial.copy()
     # Keep only earlier forwards that every request waiting at an offset is known to have taken.
     earlier: dict[int, set[int]] = {}
     ranges: dict[int, tuple[float, float]] = {}
-    for index, (chunks, _, variance) in enumerate(steps):
+    for index, (chunks, choices, variance) in enumerate(steps):
         parents = [earlier.get(start, set()) for start, _ in chunks]
         same = {i for i in set.intersection(*parents) if len(steps[i][0]) == len(chunks)}
         if same:
@@ -1341,6 +1343,21 @@ def _glm_continuing_prefill_variances_fit(
                 ranges[i] = low, high
         else:
             ranges[index] = variance, variance
+
+        # A partial continuation can share a forward with unrelated requests. The slots known to have
+        # taken a particular earlier forward must fit inside one of its measured prompt multisets.
+        for origin in set.union(*parents) - same:
+            _, previous = measured(origin)
+            _, current = measured(index)
+            if previous is None or current is None:
+                continue
+            shared = [group for group, sources in zip(choices, parents, strict=True) if origin in sources]
+            other = [group for group, sources in zip(choices, parents, strict=True) if origin not in sources]
+            selected = _glm_project_prefill_groups(current, shared, other)
+            if selected is None or len(selected) * len(previous) > math.comb(MAX_BATCH, 2):
+                continue
+            if not any(Counter(part) <= whole for whole in map(Counter, previous) for part in selected):
+                return False
 
         waiting.subtract(start for start, _ in chunks)
         for (start, n), origins in zip(chunks, parents, strict=True):
@@ -1470,7 +1487,7 @@ def _glm_prefill_partitions_fit(
                 del active[i]
         for i, slot in starts.get(offset, ()):
             active.setdefault(i, set()).add(slot)
-    return _glm_continuing_prefill_variances_fit(steps, initial)
+    return _glm_continuing_prefill_variances_fit(steps, initial, measured)
 
 
 def _glm_decode_slots_after(
@@ -1584,6 +1601,28 @@ def _glm_balanced_decode_reads_fit(reads: list[tuple[int, dict | None, int, int]
     return True
 
 
+def _glm_completed_prompts(
+    chunks: list[list[list[int]]], lengths_by_chunk: list[list[set[int]]], population: Counter[int]
+) -> list[Counter[int]]:
+    """Upper bound on completed prompts of each length after each preparation forward."""
+    waiting = population.copy()
+    limits = [population.copy()]
+    for step in reversed(chunks):
+        # A completed prompt stays at its terminal offset. Later departures need requests that
+        # have not finished, and the arrivals in that same forward cannot supply those departures.
+        waiting.subtract(start + n for start, n in step)
+        limits.append(limits[-1] & waiting)
+        waiting.update(start for start, _ in step)
+    limits.reverse()
+
+    limits[0] = Counter()
+    for i, (step, choices) in enumerate(zip(chunks, lengths_by_chunk, strict=True)):
+        ends = (start + n for start, n in step)
+        arrivals = Counter(end for end, possible in zip(ends, choices, strict=True) if end in possible)
+        limits[i + 1] &= limits[i] + arrivals
+    return limits
+
+
 def _glm_decode_steps_fit(
     stage: dict,
     counts: list[int],
@@ -1591,9 +1630,13 @@ def _glm_decode_steps_fit(
     lengths_by_chunk: list[list[set[int]]],
     completed_prompts: list[int],
     offset: int,
+    *,
+    completed: list[Counter[int]] | None = None,
 ) -> bool:
     """Bound the first and second decodes available at each actual dispatch in this alignment."""
     population = Counter(prompts)
+    if completed is None:
+        completed = _glm_completed_prompts(stage["prefill_chunks"], lengths_by_chunk, population)
     consumed = 0
     prepared = 0
     available: Counter[tuple[int, int]] = Counter()
@@ -1602,15 +1645,13 @@ def _glm_decode_steps_fit(
     balanced_mixed = prompts[-1] - prompts[0] <= 1 and sum(m["num_decode_requests"] for m in pure.values()) < 2 * len(
         prompts
     )
-    ready: Counter[int] = Counter()
     balanced_reads = []
     for output, tokens in enumerate(counts):
         observed = pure.get(output)
-        step, choices = (
-            ([], []) if observed is not None else (stage["prefill_chunks"][prepared], lengths_by_chunk[prepared])
-        )
+        step = [] if observed is not None else stage["prefill_chunks"][prepared]
+        ready = completed[prepared]
         count = tokens - sum(n for _, n in step)
-        if count + consumed > 2 * completed_prompts[prepared]:
+        if count + consumed > 2 * min(ready.total(), completed_prompts[prepared]):
             return False
         consumed += count
         if count:
@@ -1621,14 +1662,10 @@ def _glm_decode_steps_fit(
             if following is None:
                 return False
             available = following
-        for (start, n), destinations in zip(step, choices, strict=True):
-            end = start + n
-            if end in destinations:
-                available[end, 0] = min(population[end], available[end, 0] + 1)
-                if balanced_mixed:
-                    ready[end] = min(population[end], ready[end] + 1)
         if observed is None:
             prepared += 1
+            for end, n in (completed[prepared] - ready).items():
+                available[end, 0] += n
     return _glm_decode_successors_fit(reads, population) and (
         not balanced_mixed or _glm_balanced_decode_reads_fit(balanced_reads, prompts[0])
     )
@@ -1746,15 +1783,8 @@ def _validate_glm_rejected_outputs(
             raise ValueError(f"GLM rejected decode contexts lack their later scheduler steps: {path}")
     receipts = stage["dispatches"]
     last_full = max((i for i, (tokens, _, _) in enumerate(events) if tokens == len(prompts)), default=-1)
-    completed_prompts = [0]
-    if decode:
-        # A decode request needs a prompt endpoint in an earlier preparation output. The chunks omit request IDs;
-        # cap each endpoint by the number of prompts of that length, including when a prompt spans several chunks.
-        pending = Counter(prompts)
-        for step, destinations in zip(stage["prefill_chunks"], lengths_by_chunk, strict=True):
-            ends = (start + size for start, size in step)
-            pending -= Counter(end for end, possible in zip(ends, destinations, strict=True) if end in possible)
-            completed_prompts.append(len(prompts) - pending.total())
+    completed = _glm_completed_prompts(stage["prefill_chunks"], lengths_by_chunk, population) if decode else []
+    completed_prompts = [ready.total() for ready in completed]
 
     def matches(event: int, output: int) -> bool:
         if event >= len(events):
@@ -1826,7 +1856,9 @@ def _validate_glm_rejected_outputs(
         starts = {
             offset
             for offset in starts
-            if _glm_decode_steps_fit(stage, counts, prompts, lengths_by_chunk, completed_prompts, offset or 0)
+            if _glm_decode_steps_fit(
+                stage, counts, prompts, lengths_by_chunk, completed_prompts, offset or 0, completed=completed
+            )
         }
         if not starts:
             raise ValueError(

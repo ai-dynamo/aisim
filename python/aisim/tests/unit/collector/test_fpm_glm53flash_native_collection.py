@@ -1307,6 +1307,9 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
         ("exclusive-continuation", (4096, 9216), "variance"),
         ("exclusive-continuation", (4096, 4096), None),
         ("exclusive-continuation", (4096 * (1 - 8e-10), 4096 * (1 + 8e-10)), None),
+        ("partial-continuation", 192, None),
+        ("partial-continuation", 320, None),
+        ("partial-continuation", 128, "variance"),
         ("three-of-six", 32 / 3, None),
         ("three-of-six", (32 / 3) * (1 - 2e-10), None),
         ("three-of-six", 1, "variance"),
@@ -1324,6 +1327,8 @@ def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, popu
     fresh = [4, 8, 12, 16, 20, 24] if population == "three-of-six" else [160, 192, 224, 256]
     if population == "exclusive-continuation":
         fresh = [128, 160, 192, 320]
+    if population == "partial-continuation":
+        fresh = [128, 160, 192, 320, 1024]
     if population in ("split-components", "unsaturated-components"):
         fresh = [256, 320, 512, 704] if population == "split-components" else [256, 320, 384, 512, 704]
     point = {
@@ -1371,6 +1376,18 @@ def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, popu
             dropped["prefill_chunks"] = [pair, [[2208, 32]] * 2, [[2176, 64]] * 2, [[2240, n - 64] for n in fresh]]
             dropped["rejection_reason"] = "recorded 4 native FPMs, expected 1"
             variances = [*variance, 256, statistics.pvariance(fresh)]
+        if population == "partial-continuation":
+            # The 192- and 320-token prompts took the second forward. One continues with the 1024-token prompt.
+            dropped["prefill_chunks"] = [
+                [[2176, 400]],
+                pair,
+                [[2208, 32], [2576, 80]],
+                [[2208, 32]],
+                [[2176, 64]] * 2,
+                [[2240, n - 64] for n in fresh[:-1]] + [[2656, 544]],
+            ]
+            dropped["rejection_reason"] = "recorded 6 native FPMs, expected 1"
+            variances = [0, 4096, statistics.pvariance([variance, 1024]), 0, 256, statistics.pvariance(fresh)]
         if population == "three-of-six":
             # Each of the first two dispatches can contain any three of the six requests.
             triple = [[2176, 4]] * 3
@@ -1823,6 +1840,29 @@ def test_discarded_decode_waits_when_a_chunk_must_continue(tmp_path, continues):
     _check_altered_repetition(
         tmp_path, cell, payload, artifact, prepare, "forwards or chunks contradict" if continues else None
     )
+
+
+@pytest.mark.parametrize("pure", [False, True])
+@pytest.mark.parametrize("early_reads", [1, 2])
+def test_discarded_decode_reserves_one_of_two_arrivals_for_its_next_chunk(tmp_path, pure, early_reads):
+    cell = glm_cell("decode")
+    point = {**DECODE_POINTS[1], "batch_size": 4, "total_kv_read_tokens": 22}
+    payload = glm_native_payload("decode", points=[point])
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def prepare(record):
+        # Two requests reach 4, but one must continue to 5 before another arrival can replace it.
+        chunks = [[[0, 4], [0, 4]], [[4, 1]], [[0, 4], [0, 5]]]
+        counts = [8, early_reads, 1, 9] if pure else [8, 1 + early_reads, 9]
+        visible = {1: (4 * early_reads, 0)} if pure else {}
+        later = [(4, 5), (5, 5), (5, 6), (6,)] if early_reads == 1 else [(5, 5), (5, 5), (6, 6)]
+        for step in later:
+            visible[len(counts)] = (sum(step), statistics.pvariance(step))
+            counts.append(len(step))
+        _discard_decode_steps(record, chunks, counts, visible, f"recorded {len(visible)} native FPMs, expected 2")
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, "decode" if early_reads == 2 else None)
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
