@@ -51,6 +51,7 @@ class _PlannerVersion(IntEnum):
     BEFORE_STATE_STARTUP_BOUND = auto()
     BEFORE_WINDOW_STARTUP_BOUND = auto()
     BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
+    BEFORE_COLD_REASON = auto()
     BEFORE_CONVOLUTION_GEOMETRY_CHECK = auto()
     CURRENT = auto()
 
@@ -158,7 +159,7 @@ def _probe_observed_resources(request: SupportRequest) -> dict[str, Any] | None:
 
 def _configs(
     request: SupportRequest, root: Path, *, grouped_cold: bool = False, restore_unchecked_convolution: bool = False
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, int]]]:
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, int]], str | None]:
     historical_warm = False
     preset = request.parallelism()
     workload = request.workload
@@ -190,6 +191,7 @@ def _configs(
     }
     if request.collection.gpu_memory_utilization is not None:
         worker["kv_cache"] = {"capacity": {"memory_fraction": request.collection.gpu_memory_utilization}}
+    reason = None
     if request.fpm_profile is not None:
         engine["fpm_profile"] = request.fpm_profile.model_dump(mode="json")
         worker["timing"]["estimator_config"] = {"fpm_interpolation": {"method": "direct"}}
@@ -198,30 +200,21 @@ def _configs(
         if resources.cache_layout == "grouped":
             # Replay reuses prefixes only when the deployment passes the grouped prefix-caching requirements that the
             # prediction checks. Replay takes the grouped rules from the label, so the vLLM version of the evidence
-            # must also be the label. Otherwise the plan keeps the cold replay.
-            try:
-                grouped_prefix_caching_requirements(
-                    deployment,
-                    backend_version=deployment.backend_version,
-                    architecture=request.fpm_profile.architecture,
-                    prefix_match_unit=None,
-                    max_batched_tokens=worker["scheduler"]["max_batched_tokens"],
-                    pd_rank=request.worker_type in {"prefill", "decode"},
-                )
-                prefix_caching = (
-                    not grouped_cold and _evidence_version(request, deployment) == deployment.backend_version
-                )
-            except GroupedPrefixGeometryError:
-                # The immediately preceding planner wrote the warm flag for this
-                # geometry. Reconstruct it only when verifying that saved manifest.
-                historical_warm = (
-                    restore_unchecked_convolution
-                    and _evidence_version(request, deployment) == deployment.backend_version
-                )
-                prefix_caching = False
-            except ValueError:
-                prefix_caching = False
-            worker.setdefault("kv_cache", {})["prefix_caching"] = prefix_caching
+            # must also be the label. Otherwise the plan keeps the cold replay and records why.
+            if not grouped_cold:
+                try:
+                    reason = _grouped_cold_reason(
+                        request,
+                        deployment,
+                        worker["scheduler"]["max_batched_tokens"],
+                        raise_geometry_error=restore_unchecked_convolution,
+                    )
+                except GroupedPrefixGeometryError:
+                    # Reconstruct the warm pilot written before the native convolution check.
+                    historical_warm = True
+            worker.setdefault("kv_cache", {})["prefix_caching"] = (
+                not grouped_cold and reason is None and not historical_warm
+            )
         else:
             # Replay of a linear profile with runtime probe evidence uses the measured block size.
             observed = _probe_observed_resources(request)
@@ -248,6 +241,7 @@ def _configs(
             },
             {},
             [preset],
+            reason,
         )
     prediction = {
         **common,
@@ -269,7 +263,7 @@ def _configs(
     if historical_warm:
         # The two validated pilot documents share this worker's cache settings.
         worker["kv_cache"]["prefix_caching"] = True
-    return prediction, {"pilot": recommendation}, [preset]
+    return prediction, {"pilot": recommendation}, [preset], reason
 
 
 def _evidence_version(request: SupportRequest, deployment) -> str:
@@ -284,11 +278,46 @@ def _evidence_version(request: SupportRequest, deployment) -> str:
     return recorded or request.identity.runtime_framework_version or deployment.backend_version
 
 
-def prefix_caching_note(request: SupportRequest) -> str | None:
-    """A note for a grouped profile whose runtime memory records prefix caching on, from evidence that replay cannot
-    follow: a vLLM version without rules, or a version with rules other than the label.
+def _grouped_cold_reason(
+    request: SupportRequest, deployment, max_batched_tokens: int, *, raise_geometry_error: bool = False
+) -> str | None:
+    """Why the plan of a grouped profile runs without prefix caching; None when it runs with it."""
+    memory = deployment.resources.runtime_memory
+    if memory is not None and memory.enable_prefix_caching is True:
+        version = _evidence_version(request, deployment)
+        if version not in GROUPED_PREFIX_CACHING_VERSIONS:
+            return (
+                f"Grouped prefix caching is not modeled for vLLM {version}, so the plan of this profile runs without "
+                "prefix caching, although its runtime memory records prefix caching on."
+            )
+        if version != deployment.backend_version:
+            return (
+                f"The evidence of this profile comes from vLLM {version}, but its label is "
+                f"{deployment.backend_version}, and replay takes the grouped prefix-caching rules from the label, so "
+                "the plan of this profile runs without prefix caching, although its runtime memory records prefix "
+                "caching on."
+            )
+    try:
+        grouped_prefix_caching_requirements(
+            deployment,
+            backend_version=deployment.backend_version,
+            architecture=request.fpm_profile.architecture,
+            prefix_match_unit=None,
+            max_batched_tokens=max_batched_tokens,
+            pd_rank=request.worker_type in {"prefill", "decode"},
+        )
+    except ValueError as exc:
+        if raise_geometry_error and isinstance(exc, GroupedPrefixGeometryError):
+            raise
+        return f"The plan of this profile runs without prefix caching: {exc}"
+    return None
 
-    The plan files do not hold it, so plans saved before it keep their bytes.
+
+def prefix_caching_note(request: SupportRequest) -> str | None:
+    """The reason of a cold plan, for a grouped profile whose runtime memory records prefix caching on.
+
+    The plan records the same text as fpm.prefix_caching_reason. A profile whose probe ran without prefix caching gets
+    no note, although its plan records the reason. check_plan still accepts a cold plan that was saved without it.
     """
     if request.fpm_profile is None or request.identity.framework_version is None:
         return None
@@ -296,19 +325,7 @@ def prefix_caching_note(request: SupportRequest) -> str | None:
     memory = deployment.resources.runtime_memory
     if deployment.resources.cache_layout != "grouped" or memory is None or memory.enable_prefix_caching is not True:
         return None
-    version = _evidence_version(request, deployment)
-    if version not in GROUPED_PREFIX_CACHING_VERSIONS:
-        return (
-            f"Grouped prefix caching is not modeled for vLLM {version}, so the plan of this profile runs without "
-            "prefix caching, although its runtime memory records prefix caching on."
-        )
-    if version != deployment.backend_version:
-        return (
-            f"The evidence of this profile comes from vLLM {version}, but its label is {deployment.backend_version}, "
-            "and replay takes the grouped prefix-caching rules from the label, so the plan of this profile runs "
-            "without prefix caching, although its runtime memory records prefix caching on."
-        )
-    return None
+    return _grouped_cold_reason(request, deployment, request.scheduler_limits()["max_batched_tokens"])
 
 
 def _commands(
@@ -385,6 +402,7 @@ def _plan_documents(
     root: Path,
     *,
     planner: _PlannerVersion = _PlannerVersion.CURRENT,
+    recorded_reason: str | None = None,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
     package_spec = find_spec("aisim_core")
     if package_spec is None:
@@ -400,13 +418,15 @@ def _plan_documents(
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
     grouped_cold = planner <= _PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
-    if (
-        not grouped_cold
-        and planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
-        and request.fpm_profile is not None
-    ):
-        grouped_cold = any(group.kind == "convolution" for group in request.profile_deployment().resources.cache_groups)
-    prediction, recommendations, presets = _configs(
+    if not grouped_cold and planner < _PlannerVersion.CURRENT and request.fpm_profile is not None:
+        deployment = request.profile_deployment()
+        # These were the releases supported by the original grouped planner.
+        release = _evidence_version(request, deployment)
+        grouped_cold = release not in ("0.31.0", "0.32.0", "0.33.0") or (
+            planner <= _PlannerVersion.BEFORE_CONVOLUTION_PREFIX_CACHING
+            and any(group.kind == "convolution" for group in deployment.resources.cache_groups)
+        )
+    prediction, recommendations, presets, reason = _configs(
         request,
         root,
         grouped_cold=grouped_cold,
@@ -491,6 +511,17 @@ def _plan_documents(
             "systems_root": str(root / "systems"),
         },
     }
+    if reason is not None and (planner == _PlannerVersion.CURRENT or recorded_reason is not None):
+        # check_plan passes the reason text of a saved plan, which this rendering keeps only when it records a reason.
+        plan["fpm"]["prefix_caching_reason"] = reason if recorded_reason is None else recorded_reason
+    elif (
+        grouped_cold
+        and recorded_reason is not None
+        and request.fpm_profile is not None
+        and request.profile_deployment().resources.cache_layout == "grouped"
+    ):
+        # A grouped plan that was saved cold with its reason, for a profile that this planner plans with prefix caching.
+        plan["fpm"]["prefix_caching_reason"] = recorded_reason
     if "prefill_cudagraph_policy" in request.collection.model_fields_set:
         plan["fpm"]["launch"] = (
             f"{'AISimulate' if legacy_cli else 'AISim'} launches and manages benchmark workers "
@@ -799,7 +830,17 @@ def _check_paths(root: Path) -> None:
 
 
 def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = False) -> None:
-    """Verify saved identity before collecting or reusing any local output."""
+    """Verify saved identity before collecting or reusing any local output.
+
+    A saved support-plan.json must equal one of four renderings of the saved request, and each generated file must hold
+    the bytes of that rendering, or may be absent with allow_missing: the plan of this planner, the same plan under the
+    older command and product name, and each of the two with the grouped replay cold, as an earlier planner wrote it.
+    The text of fpm.prefix_caching_reason, the reason of a cold plan, is not compared: a rendering that holds the key
+    takes the string of the saved plan, so only the presence of the key is compared, and a value that is not a string
+    is refused. A cold rendering of a grouped profile keeps the string of the saved plan also when this planner
+    computes no reason, so a plan that was saved cold with its reason verifies when this planner plans its profile
+    with prefix caching on.
+    """
 
     _check_paths(root)
     if allow_missing and not (root / "support-plan.json").exists():
@@ -823,8 +864,14 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
         raise ValueError(f"saved request in {root} was modified or cannot be read") from exc
     if request_id(saved) != prior["request_id"] or validation_id(saved) != prior.get("validation_id"):
         raise ValueError(f"saved request identity in {root} was modified or differs from the requested plan")
+    # The recorded reason explains why a plan is cold, and the decision is compared; so its text is not compared, and a
+    # later change of a requirement message does not refuse a saved plan. Any value but a string stays compared.
+    saved_fpm = prior.get("fpm")
+    recorded_reason = saved_fpm.get("prefix_caching_reason") if isinstance(saved_fpm, dict) else None
+    if not isinstance(recorded_reason, str):
+        recorded_reason = None
     try:
-        expected, documents = _plan_documents(saved, root)
+        expected, documents = _plan_documents(saved, root, recorded_reason=recorded_reason)
         refusal, completed = None, True
     except _PoolRefusal as exc:
         expected, refusal, completed = None, exc, False
@@ -841,7 +888,7 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
         # Only combinations that one planner could have produced are valid.
         for planner in reversed(tuple(_PlannerVersion)[:-1]):
             try:
-                expected, documents = _plan_documents(saved, root, planner=planner)
+                expected, documents = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
             except _PoolRefusal:
                 continue
             completed = True
