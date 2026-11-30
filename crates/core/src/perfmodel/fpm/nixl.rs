@@ -69,6 +69,14 @@ fn positive(value: &Value) -> Option<u64> {
     value.as_u64().filter(|&n| n > 0)
 }
 
+fn mamba_element_bytes(dtype: &Value) -> Option<u64> {
+    match dtype.as_str()? {
+        "torch.float32" => Some(4),
+        "torch.float16" | "torch.bfloat16" => Some(2),
+        _ => None,
+    }
+}
+
 fn canonical_cache_dtype(dtype: &str) -> Option<String> {
     match dtype {
         "fp8_e4m3" | "fp8_e4m3fn" => Some("fp8".into()),

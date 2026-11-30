@@ -43,11 +43,7 @@ pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Option<V
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {
-    let item: u64 = match dtype.as_str()? {
-        "torch.float32" => 4,
-        "torch.float16" | "torch.bfloat16" => 2,
-        _ => return None,
-    };
+    let item = super::mamba_element_bytes(dtype)?;
     shape
         .as_array()?
         .iter()

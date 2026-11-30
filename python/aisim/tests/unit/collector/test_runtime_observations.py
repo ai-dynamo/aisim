@@ -6766,7 +6766,6 @@ def test_stock_cache_plans_match_each_worker_before_compaction(tmp_path, change)
     campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
     path, label, _, _ = campaign
     resources = _import(campaign)["resources"]
-    provenance = json.loads(resources["runtime_memory"]["provenance"])
     compact = _merge_resources([resources], {}, source_references=True)
     _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
 
@@ -6809,6 +6808,16 @@ def test_stock_cache_plans_match_each_worker_before_compaction(tmp_path, change)
         diagnostic = "lacks complete layer spec evidence"
     elif change == "tp3_role":
         diagnostic = "cache geometry across phases/ranks"
+    worker_refused = change.startswith("member_") or change in ("storage_id", "worker_order")
+    _check_rejected_stock_capture(campaign, resources, diagnostic, worker_refused=worker_refused)
+
+
+def _check_rejected_stock_capture(campaign, resources, diagnostic, *, worker_refused=True):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path = campaign[0]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
     with pytest.raises(ValueError, match=diagnostic):
         _import(campaign)
     provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -6817,10 +6826,10 @@ def test_stock_cache_plans_match_each_worker_before_compaction(tmp_path, change)
         artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
     records = [a["evidence"] for a in provenance["artifacts"]]
     worker = next(r for r in records if r["kind"] == "worker" and r["tp_rank"] == 3)
-    if change.startswith("member_"):
+    if worker_refused:
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _runtime.nixl_worker_observations(json.dumps([worker]))
-    elif change in ("tp3_role", "tp3_order"):
+    else:
         assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
     with pytest.raises(ValueError, match="kv_cache_bytes"):
         _runtime.nixl_worker_observations(json.dumps(records))
@@ -6829,6 +6838,89 @@ def test_stock_cache_plans_match_each_worker_before_compaction(tmp_path, change)
         _runtime.GroupedPdObservation("prefill", (saved, None, "auto"))
     with pytest.raises(ValueError, match="kv_cache_bytes"):
         _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize(
+    ("change", "diagnostic"),
+    [
+        ("uniform_page", "cache group page contradicts"),
+        ("mamba_page", "Mamba layers of one cache group disagree on their page"),
+        ("mamba_width", "layer views do not match the recorded state tensors"),
+        ("mamba_shape", "layer views do not match the recorded state tensors"),
+        ("mamba_order", "layer views do not match the recorded state tensors"),
+        ("indexer_dtype", "tensor element size contradicts cache dtype"),
+        ("sparse_dtype", "cache group dtype contradicts requested KV precision"),
+        ("sparse_view", "tensor element size contradicts cache dtype"),
+        ("missing_class", "lacks complete layer class evidence"),
+        ("convolution_class", "cache kind contradicts actual layer classes"),
+    ],
+)
+def test_stock_worker_layer_specs_match_the_bound_tensors(tmp_path, change, diagnostic):
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        index = 0 if change.startswith("mamba") else 4
+        group = cache["groups"][index]
+        names = group["layer_names"]
+        role = "INDEXER" if change == "indexer_dtype" else "SPARSE"
+        name = names[-1] if index == 0 else next(n for n in names[1:] if group["layer_specs"][n]["cache_role"] == role)
+        spec = group["layer_specs"][name]
+        views = cache["layer_tensors"][name]
+        if change in ("mamba_page", "uniform_page"):
+            delta = -4096 if change == "mamba_page" else 1
+            group["spec_page_size_bytes"] += delta
+            record["raw_cache_config"]["groups"][index]["page_size_bytes"] += delta
+            if change == "mamba_page":
+                spec["page_size_bytes"] += delta
+        elif change in ("indexer_dtype", "sparse_dtype"):
+            spec["dtype"] = "torch.float32"
+            group["dtype"] = None
+        elif change == "sparse_view":
+            # Keep the tensor's byte span: it now binds two-byte elements to a one-byte FP8 layer.
+            view = views[0]
+            view["shape"][-1] //= 2
+            view["stride_bytes"][-1] = view["element_size_bytes"] = 2
+        elif change == "mamba_width":
+            views[0]["element_size_bytes"] = 1
+        elif change == "mamba_shape":
+            views[0]["shape"][-1] -= 1
+        elif change == "mamba_order":
+            views.reverse()
+        elif change == "missing_class":
+            del group["layer_classes"][name]
+        else:
+            group["layer_classes"][name] = "vllm.models.inkling.nvidia.sconv_swa_attn.InklingConvState"
+
+    _mutate(path, edit, configuration=label, derive=False)
+    _check_rejected_stock_capture(campaign, resources, diagnostic)
+
+
+def test_stock_indexer_binds_its_own_dtype_in_a_mixed_group(tmp_path):
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        group = record["cache"]["groups"][4]
+        name = next(n for n in group["layer_names"][1:] if group["layer_specs"][n]["cache_role"] == "INDEXER")
+        group["layer_specs"][name]["dtype"] = "torch.float32"
+        group["dtype"] = None
+        for view in record["cache"]["layer_tensors"][name]:
+            view["shape"][-1] //= 4
+            view["stride_bytes"][-1] = view["element_size_bytes"] = 4
+
+    _mutate(path, edit, configuration=label, derive=False)
+    resources = _import(campaign)["resources"]
+    compact = _merge_resources([resources], {}, source_references=True)
+    assert json.loads(compact["runtime_memory"]["provenance"])["observation_provenance"] == "source_references_v2"
 
 
 def test_stock_worker_groups_agree_across_dp_pools_while_allocation_order_can_differ():

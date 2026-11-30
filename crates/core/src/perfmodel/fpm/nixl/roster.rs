@@ -639,10 +639,88 @@ fn check_layer_strided_blocks(
     Some(())
 }
 
+// Torch 2.14 dtype.itemsize for the MLA indexer's recorded spec, including packed elements.
+// The indexer binds its own dtype independently of the worker's requested KV precision.
+fn indexer_element_bytes(dtype: &str) -> Option<u64> {
+    Some(match dtype.strip_prefix("torch.")? {
+        "int1" | "int2" | "int3" | "int4" | "int5" | "int6" | "int7" | "int8" | "uint1"
+        | "uint2" | "uint3" | "uint4" | "uint5" | "uint6" | "uint7" | "uint8" | "bits1x8"
+        | "bits2x4" | "bits4x2" | "bits8" | "bool" | "float4_e2m1fn_x2" | "float8_e4m3fn"
+        | "float8_e4m3fnuz" | "float8_e5m2" | "float8_e5m2fnuz" | "float8_e8m0fnu" | "qint8"
+        | "quint2x4" | "quint4x2" | "quint8" => 1,
+        "bfloat16" | "bits16" | "float16" | "int16" | "uint16" => 2,
+        "bcomplex32" | "complex32" | "float32" | "int32" | "qint32" | "uint32" => 4,
+        "complex64" | "float64" | "int64" | "uint64" => 8,
+        "complex128" => 16,
+        _ => return None,
+    })
+}
+
+fn stock_attention_views(spec: &Value, views: &[Value], precision: Option<&str>) -> Option<()> {
+    let dtype = spec["dtype"].as_str()?;
+    let width = if spec["spec_type"] == "vllm.v1.kv_cache_interface.MLAAttentionSpec"
+        && spec["cache_role"] == "INDEXER"
+    {
+        Some(indexer_element_bytes(dtype)?)
+    } else {
+        // The stock observer preserves the storage dtype; uint8 can store a resolved FP8 cache.
+        let precision = precision?;
+        let normalize = |value| match value {
+            "torch.bfloat16" => "bfloat16",
+            "torch.float16" | "float16" => "half",
+            "fp8_e4m3" | "fp8_e4m3fn" => "fp8",
+            other => other,
+        };
+        let precision = normalize(precision);
+        if normalize(dtype) != precision && !(dtype == "torch.uint8" && precision == "fp8") {
+            return None;
+        }
+        match precision {
+            "bfloat16" | "half" => Some(2),
+            "fp8" => Some(1),
+            _ => None,
+        }
+    };
+    width
+        .is_none_or(|bytes| views.iter().all(|v| v["element_size_bytes"] == bytes))
+        .then_some(())
+}
+
+// Mamba binds the state tuple in the spec's order, contiguously from the layer's offset.
+// Padding belongs to the page after the last state.
+fn stock_mamba_views(state: &Value, views: &[Value], start: u64) -> Option<()> {
+    let shapes = state["shapes"].as_array()?;
+    let dtypes = state["dtypes"].as_array()?;
+    if shapes.len() != views.len() || dtypes.len() != views.len() {
+        return None;
+    }
+    let mut offset = start;
+    for ((view, shape), dtype) in views.iter().zip(shapes).zip(dtypes) {
+        let mut size = super::mamba_element_bytes(dtype)?;
+        let shape = shape.as_array()?;
+        let strides = view["stride_bytes"].as_array()?.get(1..)?;
+        if view["storage_offset_bytes"] != offset
+            || view["element_size_bytes"] != size
+            || view["shape"].as_array()?.get(1..)? != shape
+            || strides.len() != shape.len()
+        {
+            return None;
+        }
+        for (dimension, stride) in shape.iter().zip(strides).rev() {
+            if *stride != size {
+                return None;
+            }
+            size = size.checked_mul(super::positive(dimension)?)?;
+        }
+        offset = offset.checked_add(size)?;
+    }
+    (state["real_page_size_bytes"] == offset - start).then_some(())
+}
+
 fn check_tensor_blocks(
     record: &Value,
     groups: &[Value],
-    cache_element_bytes: Option<u64>,
+    cache_dtype: Option<&str>,
 ) -> Result<(), AicError> {
     let worker = &record["cache"];
     let count = super::positive(&worker["num_blocks"]).ok_or_else(capacity_conflict)?;
@@ -673,9 +751,18 @@ fn check_tensor_blocks(
         return Err(capacity_conflict());
     }
     if !hybrid && layer_strided {
+        let cache_element_bytes = match cache_dtype
+            .and_then(super::canonical_cache_dtype)
+            .as_deref()
+        {
+            Some("bfloat16" | "float16") => Some(2),
+            Some("fp8") => Some(1),
+            _ => None,
+        };
         check_layer_strided_blocks(record, groups, &storages, count, cache_element_bytes)
             .ok_or_else(capacity_conflict)?;
     }
+    let stock_layers = hybrid && stock_raw_writer(record) && stock_cache_normalizer(record);
     let kernels = worker["model_runner"]["kernel_block_sizes"].as_array();
     if hybrid && kernels.is_none_or(|rows| rows.len() != groups.len()) {
         return Err(capacity_conflict());
@@ -763,6 +850,15 @@ fn check_tensor_blocks(
             let mut mapping = None;
             let mut intervals = Vec::new();
             let spec = &group["layer_specs"][name];
+            if stock_layers {
+                if spec["spec_type"] == "vllm.v1.kv_cache_interface.MambaSpec" {
+                    stock_mamba_views(&group["state"], views, start)
+                        .ok_or_else(capacity_conflict)?;
+                } else if group["kind"] == "attention" {
+                    stock_attention_views(spec, views, cache_dtype)
+                        .ok_or_else(capacity_conflict)?;
+                }
+            }
             let page = if hybrid {
                 let page =
                     super::positive(&spec["page_size_bytes"]).ok_or_else(capacity_conflict)?;
@@ -918,7 +1014,7 @@ fn stock_raw_writer(record: &Value) -> bool {
         )
 }
 
-fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value) -> bool {
+fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value, worker: bool) -> bool {
     // The hybrid importer accepts a recorded fractional token state as a string.
     if spec["tokens_per_state"].is_null() || super::positive(&spec["page_size_bytes"]).is_none() {
         return false;
@@ -939,10 +1035,10 @@ fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value) -> bool {
         Some("CircularBufferSpec" | "MambaSpec") => ("state", false),
         _ => return false,
     };
-    if group["spec_type"] != super::UNIFORM_SPEC {
+    if !worker && group["spec_type"] != super::UNIFORM_SPEC {
         return true;
     }
-    // Uniform members share a kind, window and state. Inkling's convolution uses a four-token window.
+    // Every worker member shares the group's kind, window and state. Mamba pages also agree.
     let mamba = "vllm.v1.kv_cache_interface.MambaSpec";
     (group["kind"] == kind
         || kind == "attention" && group["kind"] == "convolution" && group["sliding_window"] == 4)
@@ -952,9 +1048,10 @@ fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value) -> bool {
             group["sliding_window"].is_null()
         })
         && (spec["spec_type"] == mamba) == (first["spec_type"] == mamba)
+        && (spec["spec_type"] != mamba || spec["page_size_bytes"] == first["page_size_bytes"])
 }
 
-fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
+fn stock_group_spec_matches(raw: &Value, group: &Value, worker: bool) -> bool {
     let (Some(names), Some(specs)) = (
         group["layer_names"].as_array(),
         group["layer_specs"].as_object(),
@@ -972,14 +1069,38 @@ fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
         })
         || !specs
             .values()
-            .all(|spec| valid_stock_layer_spec(spec, group, first))
+            .all(|spec| valid_stock_layer_spec(spec, group, first, worker))
     {
         return false;
     }
-    // The UniformType wrapper has its own aggregate page and independently typed members.
+    if worker {
+        let Some(classes) = group["layer_classes"].as_object() else {
+            return false;
+        };
+        let convolution = "vllm.models.inkling.nvidia.sconv_swa_attn.InklingConvState";
+        if classes.len() != specs.len()
+            || !specs.keys().all(|name| {
+                classes
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|class| {
+                        !class.is_empty()
+                            && (class == convolution) == (group["kind"] == "convolution")
+                    })
+            })
+        {
+            return false;
+        }
+    }
+    // The UniformType page is the sum of its independently typed members' pages.
     // For a concrete group, cache_groups records the same spec for every named layer.
     if group["spec_type"] == super::UNIFORM_SPEC {
-        return true;
+        return specs
+            .values()
+            .try_fold(0_u64, |sum, spec| {
+                sum.checked_add(spec["page_size_bytes"].as_u64()?)
+            })
+            .is_some_and(|sum| group["spec_page_size_bytes"] == sum);
     }
     if !specs.values().all(|spec| spec == first)
         || first["spec_type"] != raw["spec_type"]
@@ -1068,7 +1189,7 @@ fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(),
                 || stock_specs
                     && (super::positive(&original["block_size"]).is_none()
                         || super::positive(&original["page_size_bytes"]).is_none()
-                        || !stock_group_spec_matches(original, group))
+                        || !stock_group_spec_matches(original, group, record["kind"] == "worker"))
             {
                 return Err(capacity_conflict());
             }
@@ -1397,12 +1518,7 @@ fn check_indexed_worker(record: &Value) -> Result<(), AicError> {
         Some("auto") => config["model_config"]["dtype"].as_str(),
         dtype => dtype,
     };
-    let element_bytes = match dtype.and_then(super::canonical_cache_dtype).as_deref() {
-        Some("bfloat16" | "float16") => Some(2),
-        Some("fp8") => Some(1),
-        _ => None,
-    };
-    check_tensor_blocks(record, groups, element_bytes)
+    check_tensor_blocks(record, groups, dtype)
 }
 
 // When a historical writer omits one rank, measured ranks still bound the minimum.
