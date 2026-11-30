@@ -1451,12 +1451,13 @@ def _layout_strides(order, shape):
     return strides
 
 
-def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, heads=2, content=8):
+def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, heads=2, content=8, block=16):
     """Rewrite a record into the vLLM 0.32 single-buffer plan; every group aliases from byte 0."""
     cache = record["cache"]
     count = cache["num_blocks"]
     template = {key: value for key, value in cache["groups"][0].items() if key not in ("layer_names", "layer_classes")}
-    page = heads * 16 * content
+    template["block_size_tokens"] = block
+    page = heads * block * content
     cache["groups"] = [{**template, "layer_names": list(names), "spec_page_size_bytes": page} for names in groups]
     if record["kind"] == "scheduler":
         cache["group_pool_ids"] = ["pool"] * len(groups)
@@ -1464,7 +1465,7 @@ def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, head
     size = max(len(names) for names in groups) * count * page
     cache.update(allocated_cache_bytes=size, available_cache_bytes=size + 256)
     cache["storages"][0]["size_bytes"] = size
-    ratio = 16 // kernel
+    ratio = block // kernel
     cache["tensor_allocations"], cache["layer_tensors"] = [], {}
     for group, names in zip(cache["groups"], groups, strict=True):
         group["layer_classes"] = dict.fromkeys(names, "vllm.model_executor.layers.attention.Attention")
@@ -1518,6 +1519,26 @@ def _strided_fixture(root, version="0.32.0", *, runtime_sources=None, **layout):
         ("LBHNC", 8, 8, "GPUModelRunner", "declared_padding", False),
         ("LBHNC", 16, None, "GPUModelRunner", "two_rows", True),
         ("LBHNC", 16, None, "GPUModelRunner", "two_kernel_sizes", False),
+        ("BLHNC", 16, 32, "V2", None, False),
+        ("BLHNC", 16, 16, "V2", None, False),
+        ("BLHNC", 32, 32, "V2", None, True),
+        ("LBHNC", 16, 16, "V2", None, True),
+        ("LBHNC", 16, 16, "V2", "padded", False),
+        ("LBHNC", 32, 32, "V2", "padded", True),
+        ("BLHNC", 16, 32, "V2", "vllm/v1/worker/gpu/model_runner.py", True),
+        ("BLHNC", 16, 32, "V2", "vllm/v1/worker/gpu/attn_utils.py", True),
+        ("BLHNC", 16, 32, "V2", "missing_helper", True),
+        ("BLHNC", 16, 32, "V2", "unobserved_allocator", True),
+        ("BLHNC", 16, 32, "V2", "stock_hisparse_binding", False),
+        ("BLHNC", 16, 32, "V2", "custom_hisparse_binding", True),
+        ("BLHNC", 32, 32, "V2", "enabled_stock_hisparse", False),
+        ("LBHNC", 16, 16, "V2", "enabled_stock_hisparse", False),
+        ("BLHNC", 32, 32, "V2", "disabled_stock_hisparse", True),
+        ("BLHNC", 32, 32, "V2", "stock_hisparse_binding", True),
+        ("LBHNC", 16, 16, "V2", "unrecorded_hisparse_binding", True),
+        ("LBHNC", 16, 16, "V2", "enabled_hisparse_missing_helper", True),
+        ("LBHNC", 16, 16, "V2", "enabled_hisparse_other_version", True),
+        ("LBHNC", 16, 16, "V2", "custom_hisparse_binding", True),
     ],
 )
 def test_stock_vllm_032_split_blocks_before_import_and_compaction(
@@ -1532,16 +1553,61 @@ def test_stock_vllm_032_split_blocks_before_import_and_compaction(
         "vllm/v1/worker/gpu_model_runner.py": "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
         "vllm/v1/kv_cache_interface.py": "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
     }
+    runner_class = f"vllm.v1.worker.gpu_model_runner.{runner}"
+    if runner == "V2":
+        runner_class = "vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+        del sources["vllm/v1/worker/gpu_model_runner.py"]
+        sources["vllm/v1/worker/gpu/model_runner.py"] = (
+            "5240fe8d62d403e466a4aa07a28fb7af5c0f1e9b9c3bb08c4003185bde461f87"
+        )
+        sources["vllm/v1/worker/gpu/attn_utils.py"] = "4ff080ab9c815037b53daceae4bd4654b5e9077b02e534bfb86b40f2a0edbe82"
+        if change in ("missing_helper", "enabled_hisparse_missing_helper"):
+            del sources["vllm/v1/worker/gpu/attn_utils.py"]
+        if change in (
+            "stock_hisparse_binding",
+            "enabled_stock_hisparse",
+            "enabled_hisparse_missing_helper",
+            "enabled_hisparse_other_version",
+            "disabled_stock_hisparse",
+            "custom_hisparse_binding",
+        ):
+            sources["vllm/v1/hisparse/binding.py"] = (
+                "56cbcbaa9e4b7c92b00efd93c8e828aaaf8b0ac2936fad52fa653c277507bada"
+                if change != "custom_hisparse_binding"
+                else "a" * 64
+            )
     if change in sources:
         sources[change] = "a" * 64
-    path, launch = _strided_fixture(tmp_path, layout=layout, kernel=kernel, runtime_sources=sources)
+    path, launch = _strided_fixture(
+        tmp_path,
+        layout=layout,
+        kernel=kernel,
+        block=32 if runner == "V2" else 16,
+        version="0.32.1" if change == "enabled_hisparse_other_version" else "0.32.0",
+        heads=1 if runner == "V2" else 2,
+        runtime_sources=sources,
+    )
+    if runner == "V2" and change not in ("unobserved_allocator", "stock_hisparse_binding"):
+        enabled = change in (
+            "enabled_stock_hisparse",
+            "custom_hisparse_binding",
+            "unrecorded_hisparse_binding",
+            "enabled_hisparse_missing_helper",
+            "enabled_hisparse_other_version",
+        )
+        _mutate(
+            path,
+            lambda r: r["resolved_config"]
+            .setdefault("attention_config", {})
+            .update(hisparse_config={} if enabled else None),
+        )
     original = validate_observations(path, launch)["tp2"]
     assert original["status"] == "complete", original["diagnostics"]
     resources = original["resources"]
 
     def identify(record):
         if record["kind"] == "worker":
-            record["cache"]["model_runner"] = {"class": f"vllm.v1.worker.gpu_model_runner.{runner}"}
+            record["cache"]["model_runner"] = {"class": runner_class}
             if recorded_kernel is not None:
                 record["cache"]["model_runner"]["kernel_block_sizes"] = [recorded_kernel]
             if change == "padded":
@@ -1581,7 +1647,10 @@ def test_stock_vllm_032_split_blocks_before_import_and_compaction(
         bind()
         _merge_resources([resources], {}, source_references=True)
     else:
-        assert "kernel block" in " ".join(imported["diagnostics"])
+        diagnostic = (
+            "requires a host-resident cache allocation" if change == "enabled_stock_hisparse" else "kernel block"
+        )
+        assert diagnostic in " ".join(imported["diagnostics"])
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             bind()
         with pytest.raises(ValueError, match="kv_cache_bytes"):
@@ -1815,22 +1884,25 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
 
 
 @pytest.mark.parametrize(
-    "plan",
+    "version,plan",
     [
-        "reordered",
-        "duplicate",
-        "omitted",
-        "empty",
-        "scalar_only",
-        "scalar_extra",
-        "scalar_changed",
-        "mixed",
-        "mixed_reversed",
-        "mixed_duplicate",
-        "mixed_duplicate_reversed",
+        ("0.33.0", "reordered"),
+        ("0.33.0", "duplicate"),
+        ("0.33.0", "omitted"),
+        ("0.33.0", "empty"),
+        ("0.33.0", "scalar_only"),
+        ("0.33.0", "scalar_extra"),
+        ("0.33.0", "scalar_changed"),
+        ("0.33.0", "mixed"),
+        ("0.33.0", "mixed_reversed"),
+        ("0.33.0", "mixed_duplicate"),
+        ("0.33.0", "mixed_duplicate_reversed"),
+        ("0.32.0", "scalar_only"),
+        ("0.32.0", "scalar_extra"),
+        ("0.32.0", "scalar_changed"),
     ],
 )
-def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, plan):
+def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, version, plan):
     import sys
     from types import SimpleNamespace
 
@@ -1840,7 +1912,10 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
 
-    path, launch = observation_fixture(tmp_path, layout="glm_tp4" if plan.startswith("mixed") else "mamba_hybrid")
+    if version == "0.32.0":
+        path, launch = _strided_fixture(tmp_path, layout="LBHNC", groups=_TWO_GROUPS, block=32, kernel=16, heads=1)
+    else:
+        path, launch = observation_fixture(tmp_path, layout="glm_tp4" if plan.startswith("mixed") else "mamba_hybrid")
     original = validate_observations(path, launch)["tp2"]
     assert original["status"] == "complete", original["diagnostics"]
 
@@ -1874,7 +1949,7 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
         elif plan == "scalar_extra":
             raw.append(raw[0])
         elif plan == "scalar_changed":
-            raw[0]["block_stride"] += 1
+            raw[0]["block_stride"] *= 2
         elif plan == "duplicate":
             raw[1] = raw[0]
         elif plan == "omitted":
@@ -1901,6 +1976,63 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
             _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize("split_buffer", [False, True])
+def test_v033_layer_strided_cache_uses_one_backing_buffer_before_compaction(tmp_path, split_buffer):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = observation_fixture(tmp_path, layout="mamba_hybrid")
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        (storage,) = cache["storages"]
+        half = storage["size_bytes"] // 2
+        if split_buffer:
+            cache["storages"] = [
+                {**storage, "storage_id": f"s{i}", "size_bytes": half, "pointer": storage["pointer"] + i * half}
+                for i in range(2)
+            ]
+        rows = []
+        for allocation in cache["tensor_allocations"]:
+            for i, name in enumerate(allocation["layers"]):
+                row = {**allocation, "layers": [name]}
+                if split_buffer:
+                    row.update(storage_id=f"s{i}", size=half)
+                    for view in cache["layer_tensors"][name]:
+                        view["storage_id"] = row["storage_id"]
+                        view["storage_offset_bytes"] -= i * half
+                else:
+                    row["offset"] += i * row["layer_stride"]
+                rows.append(row)
+        cache["tensor_allocations"] = rows
+        record.setdefault("raw_cache_config", {})["tensor_allocations"] = [
+            {field: row[field] for field in ("size", "offset", "block_stride")} for row in rows
+        ]
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    resources = original["resources"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(original["provenance"])
+    if split_buffer:
+        assert imported["status"] == "incomplete"
+        assert "require one backing storage" in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+    else:
+        assert imported["status"] == "complete", imported["diagnostics"]
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
 
 
 @pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])

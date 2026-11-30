@@ -77,9 +77,8 @@ _SEMANTICS = {
 # common KVCacheTensor.size, binding each layer the 4D [B, H, N, C] view from
 # v1/kv_cache_interface.py:create_kv_cache_views (L377-L441).
 _LAYER_STRIDED_VERSIONS = frozenset({"0.32.0"})
-# v0.32.0 GPUModelRunner initializes its kernel sizes in worker/utils.py and creates views in kv_cache_interface.py.
+# Both v0.32.0 GPU runners select kernel sizes in worker/utils.py and create views in kv_cache_interface.py.
 _V032_GPU_ALLOCATOR_SOURCES = {
-    "vllm/v1/worker/gpu_model_runner.py": "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
     "vllm/v1/worker/utils.py": "85b23497017e5db07ea8f3fa56807c44dd7dd269f1977031bd86acdadfb0b5ec",
     "vllm/v1/kv_cache_interface.py": "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
 }
@@ -924,13 +923,6 @@ def _physical_views(
         _layer_strided_views(allocations, tensors, storages, layer_groups, count, precision, kernels)
         return groups, accounting
     if runtime_version in _LAYER_STRIDED_VERSIONS:
-        runner = cache.get("model_runner") or {}
-        sources = record["runtime"].get("source_files", {}) if record else {}
-        stock_allocator = (
-            isinstance(runner, dict)
-            and runner.get("class") == "vllm.v1.worker.gpu_model_runner.GPUModelRunner"
-            and all(sources.get(path) == digest for path, digest in _V032_GPU_ALLOCATOR_SOURCES.items())
-        )
         covered, used_storage = _layer_strided_allocations(
             allocations,
             storages,
@@ -938,7 +930,7 @@ def _physical_views(
             layer_groups,
             count=count,
             precision=precision,
-            stock_record=record if stock_allocator else None,
+            stock_record=record if _check_v032_gpu_allocator(record, cache.get("model_runner")) else None,
         )
     else:
         covered, used_storage = _shared_slot_allocations(
@@ -1124,9 +1116,10 @@ def _validate_raw_allocations(worker: dict[str, Any]) -> None:
     if (
         not complete_plan
         and not any("layer_specs" in group for group in cache["groups"])
+        and not any("layers" in row for row in cache["tensor_allocations"])
         and not any("layers" in row for row in rows)
     ):
-        # Older raw writers did not record allocation layer lists.
+        # Older shared-slot writers omit layer lists from both plans.
         return
     unmatched = {tuple(row["layers"]): row for row in cache["tensor_allocations"] if "layers" in row}
     fields = ("offset", "layer_stride", "block_stride", "size")
@@ -1185,6 +1178,42 @@ def _anonymous_allocations_match(raw: list[dict], bound: list[dict]) -> bool:
             owners[free] = left
             free, assignments[left] = assignments.get(left), free
     return True
+
+
+def _check_v032_gpu_allocator(record: dict | None, runner: Any) -> bool:
+    if not record or not isinstance(runner, dict):
+        return False
+    sources = record["runtime"].get("source_files")
+    if not isinstance(sources, dict) or any(
+        sources.get(path) != digest for path, digest in _V032_GPU_ALLOCATOR_SOURCES.items()
+    ):
+        return False
+    if runner.get("class") == "vllm.v1.worker.gpu_model_runner.GPUModelRunner":
+        return (
+            sources.get("vllm/v1/worker/gpu_model_runner.py")
+            == "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81"
+        )
+    if (
+        record["runtime"].get("version") != "0.32.0"
+        or runner.get("class") != "vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+        or sources.get("vllm/v1/worker/gpu/model_runner.py")
+        != "5240fe8d62d403e466a4aa07a28fb7af5c0f1e9b9c3bb08c4003185bde461f87"
+        or sources.get("vllm/v1/worker/gpu/attn_utils.py")
+        != "4ff080ab9c815037b53daceae4bd4654b5e9077b02e534bfb86b40f2a0edbe82"
+    ):
+        return False
+    # gpu/attn_utils.py:init_kv_cache selects HiSparse for any non-null config.
+    # Its stock binding uses the common GPU allocator and requires an additional host tensor.
+    stock_hisparse = (
+        sources.get("vllm/v1/hisparse/binding.py") == "56cbcbaa9e4b7c92b00efd93c8e828aaaf8b0ac2936fad52fa653c277507bada"
+    )
+    attention = record.get("resolved_config", {}).get("attention_config")
+    if isinstance(attention, dict) and "hisparse_config" in attention:
+        if attention["hisparse_config"] is None:
+            return True
+        if stock_hisparse:
+            raise ValueError("stock vLLM 0.32 HiSparse requires a host-resident cache allocation")
+    return stock_hisparse
 
 
 def _layer_strided_allocations(

@@ -509,18 +509,13 @@ fn check_layer_strided_blocks(
 ) -> Option<()> {
     let worker = &record["cache"];
     let runner = &worker["model_runner"];
-    let sources = &record["runtime"]["source_files"];
     let v032 = record["runtime"]["version"]
         .as_str()
         .is_some_and(|version| version.starts_with("0.32."));
     if v032 && storages.len() != 1 {
         return None;
     }
-    let stock_allocator = v032
-        && runner["class"] == "vllm.v1.worker.gpu_model_runner.GPUModelRunner"
-        && V032_GPU_ALLOCATOR_SOURCES
-            .iter()
-            .all(|&(path, digest)| sources[path] == digest);
+    let stock_allocator = v032 && check_v032_gpu_allocator(record, runner)?;
     let mut group_kernels = BTreeMap::new();
     let mut layer_groups = BTreeMap::new();
     for (index, group) in groups.iter().enumerate() {
@@ -671,11 +666,13 @@ fn check_tensor_blocks(
     let rows = worker["tensor_allocations"]
         .as_array()
         .ok_or_else(capacity_conflict)?;
-    if !hybrid
-        && rows
-            .iter()
-            .any(|row| row.get("layers").is_some() || row.get("layer_stride").is_some())
-    {
+    let layer_strided = rows
+        .iter()
+        .any(|row| row.get("layers").is_some() || row.get("layer_stride").is_some());
+    if layer_strided && record["runtime"]["version"] == "0.33.0" && storages.len() != 1 {
+        return Err(capacity_conflict());
+    }
+    if !hybrid && layer_strided {
         check_layer_strided_blocks(record, groups, &storages, count, cache_element_bytes)
             .ok_or_else(capacity_conflict)?;
     }
@@ -924,15 +921,15 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
     }
     if let Some(raw_allocations) = raw.get("tensor_allocations") {
         let rows = raw_allocations.as_array().ok_or_else(capacity_conflict)?;
-        // Older shared-slot writers omitted layer lists. In hybrid plans a custom observer
-        // can still project just the scalar fields of the bound allocations.
+        let bound = cache["tensor_allocations"]
+            .as_array()
+            .ok_or_else(capacity_conflict)?;
+        // A layer-strided writer can project only the scalar fields of its bound allocations.
+        // Older shared-slot writers omit layer lists from both plans.
         if complete_plan
             || groups.iter().any(|g| g.get("layer_specs").is_some())
-            || rows.iter().any(|a| a.get("layers").is_some())
+            || bound.iter().chain(rows).any(|a| a.get("layers").is_some())
         {
-            let bound = cache["tensor_allocations"]
-                .as_array()
-                .ok_or_else(capacity_conflict)?;
             let fields = ["offset", "layer_stride", "block_stride", "size"];
             let compatible = |raw: &Value, bound: &Value| {
                 raw.is_object()
@@ -972,12 +969,8 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
 
 pub(super) const INDEXED_SCHEMA: &str = "aisimulate-runtime-observation/v1";
 
-// Files implementing the v0.32.0 GPUModelRunner's installed allocator and its view constructor.
-const V032_GPU_ALLOCATOR_SOURCES: [(&str, &str); 3] = [
-    (
-        "vllm/v1/worker/gpu_model_runner.py",
-        "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
-    ),
+// Both v0.32.0 GPU runners use the common kernel selector and view constructor.
+const V032_GPU_ALLOCATOR_SOURCES: [(&str, &str); 2] = [
     (
         "vllm/v1/worker/utils.py",
         "85b23497017e5db07ea8f3fa56807c44dd7dd269f1977031bd86acdadfb0b5ec",
@@ -987,6 +980,40 @@ const V032_GPU_ALLOCATOR_SOURCES: [(&str, &str); 3] = [
         "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
     ),
 ];
+
+fn check_v032_gpu_allocator(record: &Value, runner: &Value) -> Option<bool> {
+    let sources = &record["runtime"]["source_files"];
+    if V032_GPU_ALLOCATOR_SOURCES
+        .iter()
+        .any(|&(path, digest)| sources[path] != digest)
+    {
+        return Some(false);
+    }
+    if runner["class"] == "vllm.v1.worker.gpu_model_runner.GPUModelRunner" {
+        return Some(
+            sources["vllm/v1/worker/gpu_model_runner.py"]
+                == "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
+        );
+    }
+    if record["runtime"]["version"] != "0.32.0"
+        || runner["class"] != "vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+        || sources["vllm/v1/worker/gpu/model_runner.py"]
+            != "5240fe8d62d403e466a4aa07a28fb7af5c0f1e9b9c3bb08c4003185bde461f87"
+        || sources["vllm/v1/worker/gpu/attn_utils.py"]
+            != "4ff080ab9c815037b53daceae4bd4654b5e9077b02e534bfb86b40f2a0edbe82"
+    {
+        return Some(false);
+    }
+    // gpu/attn_utils.py:init_kv_cache selects HiSparse for any non-null config.
+    // Its stock binding uses the common GPU allocator and requires an additional host tensor.
+    let stock_hisparse = sources["vllm/v1/hisparse/binding.py"]
+        == "56cbcbaa9e4b7c92b00efd93c8e828aaaf8b0ac2936fad52fa653c277507bada";
+    match record.pointer("/resolved_config/attention_config/hisparse_config") {
+        Some(Value::Null) => Some(true),
+        Some(_) if stock_hisparse => None,
+        _ => Some(stock_hisparse),
+    }
+}
 
 const HYBRID_RAW_WRITER_IMPORTS: [(&str, &str); 3] = [
     (
