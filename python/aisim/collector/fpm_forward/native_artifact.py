@@ -3534,6 +3534,13 @@ def _without_sidecar_names(evidence: dict[str, Any]) -> dict[str, Any]:
 
 TRTLLM_RUNTIME_VERSION = "1.3.0rc29"
 TRTLLM_TIMING_BOUNDARY = "trtllm_pyexecutor_completion_interval"
+# Native rank-artifact schemas admitted per backend. Dynamo's vLLM producer
+# writes schema 2 (latency) or 3 (power); the pinned TRT-LLM observer writes
+# schema 3 only. Any other backend has no native producer this reader trusts.
+_NATIVE_SCHEMAS_BY_BACKEND = {
+    "vllm": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+    "trtllm": frozenset({FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+}
 _TRTLLM_SETTINGS = {
     "enable_iter_perf_stats": True,
     "disable_overlap_scheduler": True,
@@ -3551,8 +3558,6 @@ def _validate_trtllm_producer(cell: FPMCell, payload: dict[str, Any], path: Path
     topology = cell.topology
     if (topology.tp, topology.dp, topology.pp, topology.cp, topology.total_gpus) != (2, 1, 1, 1, 2):
         raise ValueError(f"TRT-LLM FPM requires TP2/DP1 on two GPUs: {path}")
-    if payload.get("schema_version") != FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION:
-        raise ValueError(f"TRT-LLM FPM requires a schema-3 rank artifact: {path}")
     if payload.get("timing_boundary") != TRTLLM_TIMING_BOUNDARY:
         raise ValueError(f"TRT-LLM FPM timing boundary mismatch: {path}")
     if not _is_hex(bundle_sha256, 64) or payload.get("producer") != {
@@ -4331,6 +4336,9 @@ def validate_native_collection(
     KV-cache label of the cell (``_validate_sglang_kv_cache_dtype``).
     """
 
+    admitted_schemas = _NATIVE_SCHEMAS_BY_BACKEND.get(expected_backend)
+    if admitted_schemas is None:
+        raise ValueError(f"no native FPM producer is admitted for backend {expected_backend!r}")
     rank_payloads = _rank_artifacts(raw_root)
     if not rank_payloads:
         raise ValueError(f"integrated runtime emitted no benchmark results for {cell.cell_id}")
@@ -4375,6 +4383,10 @@ def validate_native_collection(
             or payload.get("artifact_type") != "rank"
         ):
             raise ValueError(f"result is not a PR11509 native rank artifact: {path}")
+        if version not in admitted_schemas:
+            raise ValueError(
+                f"native schema-{version} artifacts are not admitted for backend {expected_backend!r}: {path}"
+            )
         if schema_version is None:
             schema_version = version
         elif version != schema_version:
