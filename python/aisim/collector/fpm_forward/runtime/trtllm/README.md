@@ -19,11 +19,17 @@ directory first on `PYTHONPATH` for the engine and its MPI workers and set:
 
 The context contains `attempt_id`, `collector_attempt_id`, `configuration`,
 `cell_id`, `phase`, `plan_sha256`, `run_id`, `grid_digest`, `bundle_sha256`
-and `container_sha256`. `container_sha256` is the serving image digest, 64
-lowercase hexadecimal digits with an optional `sha256:` prefix. The observer
-raises at the first batch when it is missing or malformed, and writes it to
-`collector-provenance.json` as `runtime.container_sha256`, next to
-`runtime.backend_version`. The collector loads the bundle's `manifest.json`
+and `container_sha256`. `container_sha256` is the plan's serving image pin,
+exactly 64 lowercase hexadecimal digits with no prefix. The observer raises at
+the first batch when it, `run_id` or `grid_digest` is missing or malformed.
+
+When it publishes, the observer writes `benchmark.json` first and then
+`collector-provenance.json`, which records `run_id`, `grid_digest`,
+`runtime.image_digest` (`sha256:<container_sha256>`) next to
+`runtime.backend_version`, and `rank_artifacts`, mapping `benchmark.json` to
+the SHA-256 of the exact bytes written. The collector rejects a rank file
+whose hash, run or grid differs from that record, or an image digest other
+than the plan's pin. The collector loads the bundle's `manifest.json`
 (schema `aisim-trtllm-fpm-observer/v1`) with `load_instrumentation`, which
 accepts only this pinned manifest. The bundle hash is the SHA-256 of canonical JSON with sorted
 keys and compact separators for `{"manifest": manifest, "files": files}`,
