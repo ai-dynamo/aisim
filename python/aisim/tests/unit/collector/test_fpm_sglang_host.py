@@ -17,6 +17,7 @@ import importlib.metadata
 import json
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -173,6 +174,34 @@ def test_the_cli_plans_an_sglang_collection(tmp_path, monkeypatch, capsys):
         "0.5.23",
         "0.5.23",
     )
+    assert [
+        (cell["workload_kind"], cell["parallel_strategy"], cell["topology"]["tp"]) for cell in printed["cells"]
+    ] == [
+        ("prefill", "single", 1),
+        ("prefill", "tp", 2),
+        ("decode", "single", 1),
+        ("decode", "tp", 2),
+    ]
+    assert saved_plan_identity(printed).backend == "sglang"
+
+
+def test_the_compatibility_route_plans_an_sglang_collection(tmp_path):
+    # README, "SGLang cells": --backend sglang collects from SGLang "on either route". The test above runs the
+    # dedicated entry point; this one runs ``collect.py --ops fpm_forward`` as a user does, in a child.
+    versions = ("--fpm-backend-version", "0.5.23", "--fpm-runtime-backend-version", "0.5.23")
+    arguments = _cli_argv(tmp_path, "--fpm-prefill-cudagraph-policy", "runtime", *versions)
+    command = [sys.executable, str(RUNTIME.parents[1] / "collect.py"), "--ops", "fpm_forward", *arguments]
+
+    child = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False)
+
+    assert child.returncode == 0, child.stderr
+    printed = json.loads(child.stdout)
+    assert (printed["backend"], printed["backend_version"], printed["runtime_backend_version"]) == (
+        "sglang",
+        "0.5.23",
+        "0.5.23",
+    )
+    assert printed["point_generation"]["owner"] == "collector.fpm_forward.runtime.sglbench_launcher"
     assert [
         (cell["workload_kind"], cell["parallel_strategy"], cell["topology"]["tp"]) for cell in printed["cells"]
     ] == [
