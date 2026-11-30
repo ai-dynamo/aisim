@@ -213,6 +213,38 @@ def test_the_compatibility_route_plans_an_sglang_collection(tmp_path):
     assert saved_plan_identity(printed).backend == "sglang"
 
 
+class _ValidatorWasCalled(ValueError):
+    """Raised by the stand-in validator below once it has noted its arguments."""
+
+
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
+def test_readiness_and_holdout_validation_are_given_the_backend_and_expert_flag_of_the_plan(
+    tmp_path, monkeypatch, backend
+):
+    # Both callers validate the cells of the plan they are handed. Without the two arguments the validator
+    # takes the plan for a vLLM one and rejects the provenance of an SGLang cell as an invalid runtime identity.
+    from collector.fpm_forward import native_artifact
+
+    from aisim.support.collection_readiness import _cell_report
+    from aisim.support.validation_workflow import _holdout_evidence
+
+    seen = []
+
+    def validate(_cell, _raw, **arguments):
+        seen.append((arguments["expected_backend"], arguments["expected_moe"]))
+        raise _ValidatorWasCalled
+
+    monkeypatch.setattr(native_artifact, "validate_native_collection", validate)
+    cell = SimpleNamespace(cell_id="cell-1", to_dict=lambda: {"cell_id": "cell-1"})
+    plan = SimpleNamespace(backend=backend, sha256="0" * 64, cells=[cell], capability=SimpleNamespace(is_moe=True))
+
+    _cell_report(plan, cell, tmp_path, {"attempt_id": "attempt-1"})
+    with pytest.raises(_ValidatorWasCalled):
+        _holdout_evidence(plan, tmp_path, {"cells": [{"cell_id": "cell-1", "source_attempt_id": "attempt-1"}]})
+
+    assert seen == [(backend, True), (backend, True)]
+
+
 def test_a_backend_other_than_vllm_and_sglang_is_still_refused(tmp_path):
     with pytest.raises(ValueError, match="supports only backend=vllm and backend=sglang, got 'trtllm'"):
         build_collection_plan(**_plan_inputs(tmp_path, backend="trtllm"))
