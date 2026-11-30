@@ -1748,6 +1748,7 @@ def test_grouped_pd_prediction_with_prefix_caching_on_both_ranks(grouped_case, t
     rows = report["per_request"]
     # The prefill rank computes 519 tokens and keeps the state at 512, so the identical second request reuses 512.
     assert [row["reused_input_tokens"] for row in rows] == [0, 512]
+    assert [row["decode_reused_input_tokens"] for row in rows] == [0, 512]
     # The first transfer moves 9 full-attention blocks, 9 window blocks and 1 state block, 64 bytes each: 1,216
     # bytes. The 512-token window skips 519 - 512 + 1 = 8 of the 519 tokens, less than a block, so all 9 window
     # blocks lie inside it. The decode rank keeps the 8 full blocks that the first load cached, so the second moves
@@ -1783,6 +1784,7 @@ def test_grouped_pd_prediction_with_prefix_caching_on_the_prefill_rank_only(grou
     # The prefill rank reuses 512 tokens as with prefix caching on both ranks. The cold decode rank keeps no blocks,
     # so both transfers move the full 1,216 bytes.
     assert [row["reused_input_tokens"] for row in rows] == [0, 512]
+    assert [row["decode_reused_input_tokens"] for row in rows] == [0, 0]
     delays = [row["destination_activated_ms"] - row["destination_reserved_ms"] for row in rows]
     assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(1216e-6, abs=1e-9)]
 

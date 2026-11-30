@@ -2112,7 +2112,8 @@ fn grouped_hybrid_destination_recomputes_the_last_prompt_token() {
             (1, 1)
         );
         assert_eq!(pass.output_signals[0].uuid, id);
-        // The admission reports no reused tokens, as a linear handoff does.
+        // The transferred prompt arrived at a cold destination.
+        assert_eq!(pass.output_signals[0].cached_tokens, Some(0));
         assert_eq!(
             pass.admissions
                 .iter()
@@ -2212,6 +2213,27 @@ fn grouped_hybrid_destination_preempted_after_activation_recomputes_its_prompt()
     assert_eq!(drain_pd(&mut core, &mut trace, &mut step, 6), 2);
     assert_eq!(grouped_pool(&core).used_bytes(), 0);
     assert!(core.is_drained());
+}
+
+#[test]
+fn grouped_handoff_readmission_reports_a_fresh_cache_hit() {
+    let mut core = one_token_load_core("0.33.0", 16, 16, 1);
+    let handoff = HandoffId::new(Uuid::from_u128(2));
+    assert_eq!(
+        reserve_grouped(&mut core, handoff, pd_request(1, 33, 3)),
+        Some(2)
+    );
+    activate(&mut core, handoff);
+    let mut now = 0.0;
+    let first = async_step(&mut core, &mut now);
+    assert_eq!(first.admissions[0].reused_input_tokens, 0);
+    assert_eq!(first.output_signals[0].cached_tokens, Some(0));
+    assert!(core.policy_preempt(now).is_some());
+    // The first admission loaded 32 remote tokens. On readmission those
+    // blocks are now in the local cache. The first-output count is sent once.
+    let resumed = async_step(&mut core, &mut now);
+    assert_eq!(resumed.admissions[0].reused_input_tokens, 32);
+    assert_eq!(resumed.output_signals[0].cached_tokens, None);
 }
 
 #[test]
@@ -3462,6 +3484,23 @@ fn grouped_destination_retries_when_a_pass_evicts_a_key() {
             Some(2),
             "{version}"
         );
+        activate(&mut core, head);
+        let mut now = 3.0;
+        let id = Uuid::from_u128(1916);
+        let admitted = (0..16).find_map(|_| {
+            let pass = async_step(&mut core, &mut now);
+            let admission = pass
+                .admissions
+                .iter()
+                .find(|admission| admission.uuid == id)?;
+            let output = pass
+                .output_signals
+                .iter()
+                .find(|output| output.uuid == id)?;
+            Some((admission.reused_input_tokens, output.cached_tokens))
+        });
+        // The failed attempt matched zero. The successful retry matched 48.
+        assert_eq!(admitted, Some((48, Some(48))), "{version}");
     }
 }
 
@@ -4090,26 +4129,33 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
         while !core.is_drained() {
             async_step(&mut core, &mut now);
         }
-        let mut tokens = prefix[..36].to_vec();
-        tokens.push(9);
-        let handoff_id = HandoffId::new(Uuid::from_u128(3001));
-        let request = DirectRequest {
-            tokens,
-            ..pd_request(3000, 37, 2)
-        };
-        // 36 transferred tokens in 3 blocks, the first two local.
-        assert_eq!(
-            reserve_grouped(&mut core, handoff_id, request),
-            Some(1),
-            "{version}"
-        );
-        assert_eq!(core.kv_manager.grouped_copy_source_count(), 0, "{version}");
-        activate(&mut core, handoff_id);
-        assert_eq!(block_pool(&core).active_blocks(), 4, "{version}");
-        block_pool(&core).reset_peak_active_blocks();
-        let pass = async_step(&mut core, &mut now);
-        assert_eq!(pass.output_signals.len(), 1, "{version}");
-        assert_eq!(block_pool(&core).peak_active_blocks(), 5, "{version}");
+        for (prompt, reused) in [(37, 36), (41, 32)] {
+            let mut tokens = prefix[..36].to_vec();
+            tokens.resize(prompt, prompt as u32);
+            let handoff_id = HandoffId::new(Uuid::from_u128(prompt as u128));
+            let request = DirectRequest {
+                tokens,
+                ..pd_request(3000, prompt, 2)
+            };
+            // Both reservations hold two local blocks. A complete hit keeps the
+            // 36-token local prefix. A transfer past it reloads the partial tail.
+            assert_eq!(reserve_grouped(&mut core, handoff_id, request), Some(1));
+            assert_eq!(core.kv_manager.grouped_copy_source_count(), 0, "{version}");
+            activate(&mut core, handoff_id);
+            assert_eq!(block_pool(&core).active_blocks(), 4, "{version}");
+            block_pool(&core).reset_peak_active_blocks();
+            let pass = async_step(&mut core, &mut now);
+            assert_eq!(pass.admissions[0].reused_input_tokens, reused, "{version}");
+            assert_eq!(pass.output_signals.len(), 1, "{version}");
+            assert_eq!(
+                pass.output_signals[0].cached_tokens,
+                Some(reused),
+                "{version}"
+            );
+            assert_eq!(block_pool(&core).peak_active_blocks(), 5, "{version}");
+            let next = async_step(&mut core, &mut now);
+            assert_eq!(next.output_signals[0].cached_tokens, None, "{version}");
+        }
     }
 }
 
@@ -4281,6 +4327,8 @@ fn grouped_decode_one_token_load_takes_the_copy_of_its_state_in_its_first_pass()
             block_pool(&core).reset_peak_active_blocks();
             let first = async_step(&mut core, &mut now);
             assert_eq!(first.output_signals.len(), 1, "{label}");
+            assert_eq!(first.admissions[0].reused_input_tokens, 0, "{label}");
+            assert_eq!(first.output_signals[0].cached_tokens, Some(0), "{label}");
             assert_eq!(core.kv_manager.grouped_inflight_need(), 0, "{label}");
             // The copy is in use in the pass that takes it
             // and no longer after it.

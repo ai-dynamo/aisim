@@ -2806,6 +2806,39 @@ fn grouped_destination_missing_mode_moves_the_missing_blocks_and_the_state() {
     }
 }
 
+#[rstest::rstest]
+fn grouped_decode_only_cache_reports_the_destination_hit(#[values(false, true)] capture: bool) {
+    let mut config = grouped_glm_disagg_config("0.33.0", false);
+    config.decode_args.enable_prefix_caching = true;
+    config.decode_args.prefix_match_unit = Some(2176);
+    let requests = VecDeque::from([
+        request(1, 5_000, 2, 0.0),
+        request(2, 5_000, 2, 1_000.0),
+        request(3, 2_177, 2, 2_000.0),
+    ]);
+    let (collector, _) =
+        DisaggRuntime::from_requests(&config, None, None, requests, ReplayMode::Trace)
+            .unwrap()
+            .with_per_request_records(capture)
+            .run()
+            .unwrap();
+    let report = collector.finish();
+    // The repeat keeps two full blocks. The shorter prompt hits all 2,176
+    // transferable tokens. All three prefill admissions computed cold.
+    assert_eq!(report.request_counts.completed_requests, 3);
+    if capture {
+        assert_eq!(report.per_request.len(), 3);
+        for (record, decode) in report.per_request.iter().zip([0, 4_352, 2_176]) {
+            assert_eq!(record.reused_input_tokens, 0);
+            assert_eq!(record.first_admission_reused_input_tokens, 0);
+            assert_eq!(record.decode_reused_input_tokens, Some(decode));
+            assert_eq!(record.admission_history[1].reused_input_tokens, decode);
+        }
+    }
+    assert_eq!(report.prefix_cache_reused_ratio, 0.0);
+    assert_eq!(report.first_admission_prefix_cache_reused_ratio, 0.0);
+}
+
 #[test]
 fn grouped_destination_missing_charges_state_with_no_full_attention_units() {
     let mut config = grouped_glm_disagg_config("0.33.0", false);

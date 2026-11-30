@@ -957,6 +957,10 @@ impl ReservedVllmDecode {
         let Self { mut request, kv } = self;
         let prompt_len = request.sequence.num_input_tokens();
         let owner = request.sequence.lease.owner();
+        if let Some(rules) = kv_manager.grouped_transfer() {
+            request.cached_prefix_tokens =
+                Some(kv.grouped_local_prefix_tokens(rules.transfer_tokens(prompt_len)));
+        }
         kv_manager.activate_native_destination(
             owner,
             &request.sequence.sequence,
@@ -4951,19 +4955,25 @@ impl VllmCore {
                 self.state.requests.get_mut(&uuid).unwrap_or_else(|| {
                     panic!("schedule_request: {uuid} removed mid-pass (admission)")
                 });
-            request
-                .cached_prefix_tokens
-                .get_or_insert(cached_prefix_tokens);
+            // A grouped handoff already recorded its local hit at reservation.
+            // Readmission after preemption reports the fresh cache lookup.
+            let reused_input_tokens = if request.num_preemptions == 0 {
+                *request
+                    .cached_prefix_tokens
+                    .get_or_insert(cached_prefix_tokens)
+            } else {
+                cached_prefix_tokens
+            };
             let attribution = request.host_offload.as_deref_mut().and_then(|host| {
                 self.native_host_offload.as_ref()?.on_admitted(
                     host,
-                    cached_prefix_tokens,
+                    reused_input_tokens,
                     self.args.block_size,
                 )
             });
             Some(AdmissionEvent {
                 uuid,
-                reused_input_tokens: cached_prefix_tokens,
+                reused_input_tokens,
                 cache_tier_attribution: attribution.map(|(g1, host)| CacheTierAttribution {
                     g1_reused_input_tokens: g1,
                     host_reused_input_tokens: host,

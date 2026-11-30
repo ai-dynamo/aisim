@@ -217,6 +217,7 @@ in `requests.jsonl`:
 | --- | --- |
 | `first_admission_reused_input_tokens` | Prompt tokens reused from all tiers when the request was first admitted; later readmissions do not change it. |
 | `reused_input_tokens` | Largest reuse across the request's prefill admissions, or across all admissions without a prefill stage. |
+| `decode_reused_input_tokens` | Largest reuse across decode admissions. A grouped vLLM handoff counts the prefix already on the decode worker when its reservation succeeds. A partial match counts whole scheduler blocks, and a complete match includes its sub-block tail. Tokens fetched from the prefill worker contribute zero. |
 | `first_admission_g1_reused_input_tokens` | Prompt tokens served from G1 when the request was first admitted. |
 | `first_admission_host_reused_input_tokens` | Prompt tokens restored from G2, including G3 restores and KVCR pulls. |
 | `admission_history` | Every admission of the request, including after preemption, with the pool it reused from. |

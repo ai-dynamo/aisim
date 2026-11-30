@@ -624,6 +624,18 @@ impl DestinationReservation {
             .is_some_and(|load| load.full_local_hit)
     }
 
+    /// A complete local match includes its sub-block tail. A longer remote
+    /// load replaces that tail, leaving only the block-aligned local prefix.
+    pub(crate) fn grouped_local_prefix_tokens(&self, loaded_tokens: usize) -> usize {
+        if self.full_local_hit() {
+            return loaded_tokens;
+        }
+        self.grouped
+            .as_ref()
+            .and_then(|load| load.hit.as_ref())
+            .map_or(0, |hit| hit.tokens)
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.grouped {
             Some(grouped) => grouped.lease.blocks(),
