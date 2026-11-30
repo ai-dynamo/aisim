@@ -1270,7 +1270,7 @@
      ) -> Result<InsertStepResult<V>, TreeCoreRuntimeError> {
          // Insert walks are single-flight; a live walk means re-entrancy.
          if self.ongoing_insert_walk_state.is_some() {
-@@ -1918,16 +2005,43 @@
+@@ -1918,16 +2005,44 @@
                  required_len: value_len,
              });
          }
@@ -1304,6 +1304,7 @@
 +            && self.try_component_by_type_(SWA).is_some()
 +            && aligned_key_len > prefix_len
 +            && params.swa_evicted_seqlen < aligned_key_len
++            && self.insert_needs_swa_rebuild_(prefix_node_idx, prefix_len, aligned_key_len, params)
 +        {
 +            return Err(TreeCoreRuntimeError::InsertRequiresController);
 +        }
@@ -1320,7 +1321,7 @@
              return Ok(InsertStepResult {
                  actions: Vec::new(),
                  result: Some(InsertResult {
-@@ -1942,23 +2056,52 @@
+@@ -1942,23 +2057,52 @@
          let mut prefix_actions = Vec::new();
          self.visit_retained_prefix_(prefix_node_idx, params, &mut prefix_actions);
          if aligned_key_len == prefix_len {
@@ -1389,7 +1390,7 @@
              });
          }
          // The walk owns only [prefix_len, aligned_key_len); the ragged tail and
-@@ -1966,6 +2109,7 @@
+@@ -1966,6 +2110,7 @@
          self.ongoing_insert_walk_state = Some(InsertWalkState {
              phase: InsertPhase::Walk,
              node_id: prefix_node_idx,
@@ -1397,7 +1398,7 @@
              key: K::from(params.key.as_ref()[prefix_len..aligned_key_len].to_vec()),
              key_offset: prefix_len,
              aligned_key_len,
-@@ -1983,17 +2127,20 @@
+@@ -1983,17 +2128,20 @@
              total_prefix_length: prefix_len,
              is_new_leaf: false,
              target_node_id: None,
@@ -1418,7 +1419,7 @@
              return Ok(InsertStepResult {
                  actions: prefix_actions,
                  result: None,
-@@ -2008,7 +2155,8 @@
+@@ -2008,7 +2156,8 @@
      /// bumps its hit count, which is where write-through backups originate. A
      /// non-chunked continuation replays that root first so LRU, LFU/SLRU, and
      /// write-through behavior match a root insert. Chunked inserts never bump hit
@@ -1428,29 +1429,82 @@
      fn visit_retained_prefix_(
          &mut self,
          anchor: NodeIdx_,
-@@ -2056,7 +2204,7 @@
+@@ -2049,17 +2198,16 @@
+         }
+     }
+
+-    /// Check the matched chain before insert can restore, repoint, split, or
+-    /// free any incoming pages. A mixed rotation would invalidate the cyclic
+-    /// page-owner mapping used by logical-page KV sharding.
+-    fn rotation_conflict_(
++    /// Read-only preflight for single-shot SWA inserts. Mirror the overlap,
++    /// unevict, and new-leaf hooks without touching recency or splitting edges.
++    /// Full-only and resumable inserts never pay for this extra path walk.
++    fn insert_needs_swa_rebuild_(
          &self,
++        mut node_id: NodeIdx_,
++        mut matched: usize,
++        aligned_key_len: usize,
          params: &InsertParams<'_, K, V>,
-         aligned_key_len: usize,
+-        aligned_key_len: usize,
 -        rotation_base: i64,
+-    ) -> Option<(usize, NodeIdx_)> {
+-        let mut node_id = self.arena.root();
+-        let mut matched = 0;
++    ) -> bool {
+         while matched < aligned_key_len {
+             let Some(child_id) = self.arena.child_on_page_in_namespace(
+                 node_id,
+@@ -2073,14 +2221,62 @@
+                 .key
+                 .match_len(matched, &child.key, self.page_size)
+                 .min(aligned_key_len - matched);
++            matched += prefix_len;
++            if !child.has_device_value(SWA)
++                && params.swa_evicted_seqlen < matched
++                && (child.evicted() || params.prev_prefix_len < matched)
++            {
++                return true;
++            }
++            node_id = child_id;
++            if prefix_len < child.key.atom_len() {
++                break;
++            }
++        }
++        // Any unmatched tail creates a new leaf; its in-window rows rebuild.
++        matched < aligned_key_len
++    }
++
++    /// Check the matched chain before insert can restore, repoint, split, or
++    /// free any incoming pages. A mixed rotation would invalidate the cyclic
++    /// page-owner mapping used by logical-page KV sharding.
++    fn rotation_conflict_(
++        &self,
++        params: &InsertParams<'_, K, V>,
++        aligned_key_len: usize,
 +        rotation_base: Option<i64>,
-     ) -> Option<(usize, NodeIdx_)> {
-         let mut node_id = self.arena.root();
-         let mut matched = 0;
-@@ -2069,18 +2217,26 @@
-                 break;
-             };
-             let child = self.arena.node(child_id);
++    ) -> Option<(usize, NodeIdx_)> {
++        let mut node_id = self.arena.root();
++        let mut matched = 0;
++        while matched < aligned_key_len {
++            let Some(child_id) = self.arena.child_on_page_in_namespace(
++                node_id,
++                params.namespace,
++                params.key.page_at(matched, self.page_size),
++            ) else {
++                break;
++            };
++            let child = self.arena.node(child_id);
 +            // Inserts establish a single rotation per root path, and host grafts
 +            // are unsharded. An unsharded root child therefore needs no second
 +            // full-key traversal in the usual Full-only simulator.
 +            if rotation_base.is_none() && child.rotation_base.is_none() {
 +                return None;
 +            }
-             let prefix_len = params
-                 .key
-                 .match_len(matched, &child.key, self.page_size)
-                 .min(aligned_key_len - matched);
++            let prefix_len = params
++                .key
++                .match_len(matched, &child.key, self.page_size)
++                .min(aligned_key_len - matched);
              node_id = child_id;
              matched += prefix_len;
 +            if child.rotation_base != rotation_base {
@@ -1466,7 +1520,7 @@
      }
 
      /// Continue the suspended insert after its step actions were executed.
-@@ -2090,9 +2246,67 @@
+@@ -2090,9 +2286,67 @@
      }
 
      /// Fallible variant of [`Self::resume_insert`].
@@ -1536,7 +1590,7 @@
          }
          Ok(self.advance_insert_())
      }
-@@ -2104,10 +2318,35 @@
+@@ -2104,10 +2358,35 @@
 
      /// Finish the insert (idempotent); returns still-pending actions to drain.
      pub fn end_insert(&mut self) -> Vec<CacheAction<V>> {
@@ -1576,7 +1630,7 @@
      }
 
      /// Run the in-flight insert to its next barrier or to completion.
-@@ -2135,6 +2374,7 @@
+@@ -2135,6 +2414,7 @@
              if !new_actions.is_empty() && !new_actions.iter().all(Self::is_deferrable_action_) {
                  let flushed = std::mem::take(&mut state.pending_actions);
                  self.ongoing_insert_walk_state = Some(state);
@@ -1584,7 +1638,7 @@
                  return InsertStepResult {
                      actions: flushed,
                      result: None,
-@@ -2172,10 +2412,18 @@
+@@ -2172,10 +2452,18 @@
              return;
          };
          let mut node_id = child_id;
@@ -1603,7 +1657,7 @@
              let (split_node_id, action) = self.split_node_(node_id, prefix_len);
              node_id = split_node_id;
              if let Some(action) = action {
-@@ -2185,6 +2433,7 @@
+@@ -2185,6 +2473,7 @@
          {
              let node = self.arena.node_mut(node_id);
              node.priority = node.priority.max(state.priority);
@@ -1611,7 +1665,7 @@
          }
 
          let params = InsertParams {
-@@ -2326,6 +2575,7 @@
+@@ -2326,6 +2615,7 @@
              state.node_id
          };
          state.target_node_id = Some(target_node_id);
@@ -1619,7 +1673,7 @@
 
          // Finalize: let each component attach its data to the target node.
          // e.g. Mamba attaches mamba_value to the leaf node
-@@ -2336,7 +2586,7 @@
+@@ -2336,7 +2626,7 @@
              .as_mut()
              .expect("insert result exists during commit");
          result.prefix_len = state.total_prefix_length;
@@ -1628,7 +1682,7 @@
          let params = InsertParams {
              rotation_base: state.rotation_base,
              key: &state.key,
-@@ -2387,6 +2637,10 @@
+@@ -2387,6 +2677,10 @@
              return self.inc_hit_count_and_check_(target_node_id, state.chunked);
          }
 
@@ -1639,7 +1693,7 @@
          let node = self.arena.node(target_node_id);
          self.enable_hicache
              && node.backuped()
-@@ -2449,7 +2703,7 @@
+@@ -2449,7 +2743,7 @@
              Some(child.creation_counter),
              child_namespace.as_ref(),
          );
@@ -1648,7 +1702,7 @@
              (child_namespace.clone(), key_tail.child_key(page_size)),
              child_id,
          );
-@@ -2614,6 +2868,9 @@
+@@ -2614,6 +2908,9 @@
 
          self.update_evictable_leaf_sets_(new_node_id);
          self.update_evictable_leaf_sets_(parent_id);
@@ -1658,7 +1712,7 @@
          self.record_store_event_(new_node_id, StorageMedium::Gpu, session_id);
          new_node_id
      }
-@@ -2637,6 +2894,9 @@
+@@ -2637,6 +2934,9 @@
              self.inc_evictable_size(FULL, tokens);
          }
          self.update_evictable_leaf_sets_(node_id);
@@ -1668,7 +1722,7 @@
          self.update_full_coexisting_host_tracking_(node_id);
          if let Some(parent_id) = self.arena.node(node_id).try_parent() {
              self.update_evictable_leaf_sets_(parent_id);
-@@ -2846,6 +3106,7 @@
+@@ -2846,6 +3146,7 @@
              || self.arena.device_lock_ref(node_idx, component_type) > 0
              || (component_type == MAMBA && node.is_load_back_pending())
              || !self.device_lru_list(component_type).in_list(Some(node_idx))
@@ -1676,7 +1730,7 @@
          {
              return result;
          }
-@@ -2944,13 +3205,15 @@
+@@ -2944,13 +3245,15 @@
          let mut result = EvictionStepResult::default();
          {
              let node = self.arena.node(node_id);
@@ -1699,7 +1753,7 @@
              if node.is_host_locked() {
                  return Ok((false, result));
              }
-@@ -2963,13 +3226,18 @@
+@@ -2963,13 +3266,18 @@
              .values()
              .copied()
              .collect();
@@ -1718,7 +1772,7 @@
          }
          for &desc_id in descendants.iter().rev() {
              {
-@@ -2991,12 +3259,17 @@
+@@ -2991,12 +3299,17 @@
              );
              self.remove_leaf_from_parent_(desc_id);
          }
@@ -1736,7 +1790,34 @@
          Ok((true, result))
      }
 
-@@ -3178,7 +3451,7 @@
+@@ -3034,6 +3347,8 @@
+         device_frees: &mut HashMap<ComponentType, Vec<V>>,
+         host_frees: &mut HashMap<ComponentType, Vec<V>>,
+     ) {
++        let parent = self.arena.node(node_id).parent();
++        let parent_was_evictable = self.evictable_device_leaves.contains(parent);
+         self.release_all_component_layers_(
+             node_id,
+             StorageMedium::Gpu,
+@@ -3041,9 +3356,16 @@
+             device_frees,
+             host_frees,
+         );
+-        let parent = self.arena.node(node_id).parent();
+         self.remove_leaf_from_parent_(node_id);
+         self.update_evictable_leaf_sets_(parent);
++        if !parent_was_evictable
++            && self.evictable_device_leaves.contains(parent)
++            && self.component_state(FULL).evict_device_cursor != Some(parent)
++        {
++            // A failed backup can drop a leaf outside the active Full walk.
++            // A selected victim already saved this parent for incremental use.
++            self.full_evict_device_heap_dirty = true;
++        }
+         self.iteratively_delete_tombstone_leaf_(parent, tracker, device_frees, host_frees);
+     }
+
+@@ -3178,7 +3500,7 @@
      ) -> Result<EvictionStepResult<V>, TreeCoreRuntimeError> {
          let node_id = self.arena.resolve(node_id)?;
          let mut result = EvictionStepResult::default();
@@ -1745,7 +1826,7 @@
          if self.arena.node(node_id).is_load_back_pending() {
              return Ok(result);
          }
-@@ -3191,6 +3464,12 @@
+@@ -3191,6 +3513,12 @@
                      backuped: node.backuped(),
                  });
              }
@@ -1758,7 +1839,7 @@
          }
          self.demote_(
              node_id,
-@@ -3213,6 +3492,8 @@
+@@ -3213,6 +3541,8 @@
              let node = self.arena.node(node_id);
              assert!(!node.evicted() && node.backuped());
          }
@@ -1767,7 +1848,7 @@
          self.evict_component_and_detach_lru_(
              node_id,
              BASE_COMPONENT_TYPE,
-@@ -3238,8 +3519,15 @@
+@@ -3238,8 +3568,15 @@
              EvictLayer::Host,
              /* skip_existing = */ true,
          );
@@ -1784,7 +1865,7 @@
      }
 
      /// Cascade eviction from trigger to lower-or-equal priority components.
-@@ -3298,6 +3586,28 @@
+@@ -3298,6 +3635,28 @@
          }
 
          self.update_evictable_leaf_sets_(node_id);
@@ -1813,7 +1894,7 @@
      }
 
      /// Decide whether one component participates in a cascade eviction.
-@@ -3496,6 +3806,12 @@
+@@ -3496,6 +3855,12 @@
          if node.is_device_locked() {
              return false;
          }
@@ -1826,7 +1907,7 @@
          if node.is_load_back_pending() {
              return false;
          }
-@@ -3546,6 +3862,9 @@
+@@ -3546,6 +3911,9 @@
 
      /// Whether the storage tier (L3) is wired; storage attaches after tree construction.
      pub fn set_enable_storage(&mut self, value: bool) {
@@ -1836,7 +1917,7 @@
          self.enable_storage = value;
      }
 
-@@ -3560,6 +3879,9 @@
+@@ -3560,6 +3928,9 @@
                      component_type: MAMBA,
                  },
              );
@@ -1846,7 +1927,7 @@
          }
          self.enable_external_cache_linker = value;
          Ok(())
-@@ -3834,6 +4156,80 @@
+@@ -3834,6 +4205,80 @@
          if !anchor.is_root() && anchor.namespace.as_ref() != namespace {
              return Err(TreeCoreRuntimeError::InsertHostNamespaceMismatch { node_id: anchor.id });
          }
@@ -1927,7 +2008,7 @@
          self.touch_node_(node_id);
          if total_len == 0 {
              return Ok(InsertResult {
-@@ -3846,6 +4242,7 @@
+@@ -3846,6 +4291,7 @@
                  mamba_exist: true,
                  swa_branch_inserted: false,
                  adopted_ranges: None,
@@ -1935,7 +2016,7 @@
                  cache_actions: Vec::new(),
              });
          }
-@@ -3887,6 +4284,7 @@
+@@ -3887,6 +4333,7 @@
              mamba_exist: false,
              swa_branch_inserted: false,
              adopted_ranges: None,
@@ -1943,7 +2024,7 @@
              cache_actions,
          };
          if matched_length == total_len {
-@@ -4072,7 +4470,21 @@
+@@ -4072,7 +4519,21 @@
              )
      }
 
@@ -1965,7 +2046,7 @@
      pub fn build_load_back_spec(
          &self,
          node_id: NodeId,
-@@ -4086,6 +4498,7 @@
+@@ -4086,6 +4547,7 @@
      > {
          let anchor_id = node_id;
          let node_id = self.arena.resolve(node_id)?;
@@ -1973,7 +2054,7 @@
          // Component hooks take primitives, not Req: extract its fields here.
          let mamba_pool_idx = req.and_then(|r| r.mamba_pool_idx.as_ref());
          let mut kv_transfers = self
-@@ -4147,6 +4560,8 @@
+@@ -4147,6 +4609,8 @@
                  name: PoolName::Kv,
                  host_indices: Some(V::empty()),
                  nodes_to_load: Some(Vec::new()),
@@ -1982,7 +2063,7 @@
                  ..Default::default()
              };
              return Ok((empty_kv, HashMap::new()));
-@@ -4389,9 +4804,26 @@
+@@ -4389,9 +4853,26 @@
          cache_actions: &mut Vec<CacheAction<V>>,
          mut insert_result: Option<&mut InsertResult<V>>,
          pool_storage_result: Option<&PoolTransferResult>,
@@ -2010,7 +2091,7 @@
          if let Some(insert_result) = insert_result.as_deref() {
              if let Some(last_device_node_id) = insert_result.last_device_node_id {
                  self.arena.resolve(last_device_node_id)?;
-@@ -4415,15 +4847,97 @@
+@@ -4415,15 +4896,97 @@
          Ok(())
      }
 
@@ -2109,7 +2190,7 @@
          let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
          if !host_indices.is_empty() {
              let kv_xfer = PoolTransfer {
-@@ -4469,9 +4983,10 @@
+@@ -4469,9 +5032,10 @@
          device_indices: V,
          mut kv_xfer: PoolTransfer<V>,
          comp_xfers: HashMap<ComponentType, Vec<PoolTransfer<V>>>,
@@ -2121,7 +2202,7 @@
          let loaded_node_indices = kv_xfer
              .nodes_to_load
              .iter()
-@@ -4479,6 +4994,150 @@
+@@ -4479,6 +5043,150 @@
              .map(|&loaded_id| self.arena.resolve(loaded_id))
              .collect::<Result<Vec<_>, _>>()?;
          self.validate_pool_transfer_handles(comp_xfers.values().flatten())?;
@@ -2272,7 +2353,7 @@
          let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
          kv_xfer.device_indices = Some(device_indices);
          let nodes_to_load = kv_xfer.nodes_to_load.clone();
-@@ -4547,6 +5206,9 @@
+@@ -4547,6 +5255,9 @@
                  self.arena.node_mut(idx).load_back_pending_id = None;
                  // The pin blocked leaf-set membership; re-evaluate it.
                  self.update_evictable_leaf_sets_(idx);
@@ -2282,7 +2363,7 @@
              }
              self.update_full_coexisting_host_tracking_(idx);
              node_id = self.arena.node(idx).try_parent();
-@@ -4709,8 +5371,12 @@
+@@ -4709,8 +5420,12 @@
              if node.write_through_pending_id == Some(ack_id) {
                  node.write_through_pending_id = None;
                  self.update_full_coexisting_host_tracking_(node_idx);
@@ -2297,7 +2378,7 @@
          }
          Ok(())
      }
-@@ -4830,6 +5496,11 @@
+@@ -4830,6 +5545,11 @@
              if pos + prefix_len <= window_start {
                  continue;
              }
@@ -2309,7 +2390,7 @@
              if self.arena.has_device_value(child_id, SWA) {
                  return Err(format!(
                      "attach_swa_window over live SWA at [{}, {})",
-@@ -5026,7 +5697,8 @@
+@@ -5026,7 +5746,8 @@
          }
          // Parent ↔ child bidirectional consistency
          for &node_id in &all_nodes {
@@ -2319,7 +2400,7 @@
                  let child = self.arena.node(child_id);
                  let child_parent = child.try_parent();
                  if child_parent != Some(node_id) {
-@@ -5601,14 +6273,7 @@
+@@ -5601,14 +6322,7 @@
      /// Whether the node is currently eligible as a Full device leaf.
      pub fn inspect_is_device_leaf(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
          let node_id = self.arena.resolve(node_id)?;
@@ -2335,7 +2416,7 @@
      }
 
      /// Materialize every live tree node handle.
-@@ -5833,6 +6498,12 @@
+@@ -5833,6 +6547,12 @@
          let last_device_node_idx = self.arena.resolve(result.last_device_node_id)?;
          self.arena.resolve(result.last_host_node_id)?;
          let best_match_node_idx = self.arena.resolve(result.best_match_node_id)?;
@@ -2348,7 +2429,7 @@
          Ok(self
              .component_by_type_(component_type)
              .finalize_match_result_in_tree_core(
-@@ -5843,6 +6514,7 @@
+@@ -5843,6 +6563,7 @@
                  params,
                  value_chunks,
                  best_value_len,

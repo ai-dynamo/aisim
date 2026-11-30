@@ -64,8 +64,9 @@ following local corrections to this pinned revision:
   through both backup entrypoints and before adopting any staged component.
 - Reselect an SWA eviction cursor moved by the bounded match/insert window
   refresh, including retained ancestors, without a second path walk.
-- Refresh a Full eviction heap when direct demotion exposes a parent outside
-  its saved cursor. Normal select-then-demote retains incremental insertion.
+- Refresh a Full eviction heap when direct demotion or failed-backup deletion
+  exposes a parent outside its saved cursor. Normal select-then-demote/drop
+  retains incremental insertion.
 - Backfill parent-chain hashes when enabling the external-cache linker.
 - Reject unsharded host imports onto rotated anchors or root paths before
   access updates, edge splits, or host-row adoption.
@@ -78,6 +79,10 @@ following local corrections to this pinned revision:
   unsafe single-shot calls before mutation; Full-only inserts, entirely
   tombstoned SWA inputs, and empty continuations retain their single-shot path.
   Resumable suffix entrypoints retain the prefix without requiring its KV rows.
+  Single-shot duplicates with resident SWA rows also remain valid: a read-only
+  preflight follows only the inserted path to detect rebuilds, including after
+  compressed overlaps. It uses O(inserted key atoms + path depth) time and
+  constant extra memory; Full-only and resumable inserts skip this preflight.
 - Bind SWA backup targets to the anchor's ordered backup window before adopting
   any Full or auxiliary rows. Compare window handles without copying pool rows.
 - Reject empty SWA load-back batches before committing any component, preserving

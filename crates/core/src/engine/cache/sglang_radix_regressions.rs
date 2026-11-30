@@ -4916,6 +4916,190 @@ fn repair_swa_match_refreshes_the_saved_victim_including_window_ancestors() {
 }
 
 #[test]
+fn repair_swa_single_shot_duplicate_checks_resident_rows_before_requiring_controller() {
+    for chunked in [false, true] {
+        for suffix in [false, true] {
+            for resident_swa in [false, true] {
+                let mut tree = Core::new(
+                    CacheInitParams {
+                        enable_kv_cache_events: true,
+                        swa_sliding_window_size: Some(2),
+                        ..Default::default()
+                    },
+                    vec![FULL, SWA],
+                );
+                let anchor = suffix.then(|| insert(&mut tree, vec![5], &[1]));
+                let key = if suffix { vec![5, 10] } else { vec![10] };
+                let rows: &[u32] = if suffix { &[1, 2] } else { &[2] };
+                let leaf = insert(&mut tree, key.clone(), rows);
+                if resident_swa {
+                    tree.attach_swa_window(
+                        &key,
+                        Default::default(),
+                        0,
+                        key.len(),
+                        &PageValue::from_vec(vec![12; key.len()]),
+                    )
+                    .unwrap();
+                }
+                tree.take_events();
+                let before = (
+                    tree.total_size(),
+                    tree.inspect_get_node_access_counter(leaf).unwrap(),
+                    tree.inspect_get_all_node_ids(),
+                );
+                let mut p = params(&key, &[3]);
+                p.chunked = chunked;
+                p.swa_evicted_seqlen = 0;
+                p.prev_prefix_len = usize::from(suffix);
+                let result = if let Some(anchor) = anchor {
+                    tree.try_insert_suffix_from_node(anchor, 1, &p)
+                } else {
+                    tree.try_insert(&p)
+                };
+                if resident_swa {
+                    let result = result.unwrap();
+                    assert_eq!(result.last_device_node_id, Some(leaf));
+                    assert_eq!(result.prefix_len, key.len());
+                    assert_eq!(result.cache_actions.len(), 1);
+                    assert!(
+                        matches!(&result.cache_actions[0], CacheAction::FreeDeviceKV(chunks)
+                        if chunks.len() == 1 && chunks[0].as_slice() == [3])
+                    );
+                    let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+                    assert_eq!(node.device_value(FULL).as_slice(), &[2]);
+                    assert_eq!(node.device_value(SWA).as_slice(), &[12]);
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(TreeCoreRuntimeError::InsertRequiresController)
+                    ));
+                    assert_eq!(
+                        before,
+                        (
+                            tree.total_size(),
+                            tree.inspect_get_node_access_counter(leaf).unwrap(),
+                            tree.inspect_get_all_node_ids(),
+                        )
+                    );
+                    assert!(!tree.has_ongoing_insert());
+                }
+                assert!(tree.take_events().is_empty());
+                tree.try_sanity_check(&[], &[]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn repair_swa_single_shot_preflight_distinguishes_compressed_overlap_from_new_tail() {
+    for key in [vec![10, 20], vec![10, 20, 50], vec![10, 20, 30, 40, 50]] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                enable_kv_cache_events: true,
+                swa_sliding_window_size: Some(4),
+                ..Default::default()
+            },
+            vec![FULL, SWA],
+        );
+        let cached = vec![10, 20, 30, 40];
+        let leaf = insert(&mut tree, cached.clone(), &[1, 2, 3, 4]);
+        tree.attach_swa_window(
+            &cached,
+            Default::default(),
+            0,
+            4,
+            &PageValue::from_vec(vec![11, 12, 13, 14]),
+        )
+        .unwrap();
+        tree.take_events();
+        let nodes = tree.inspect_get_all_node_ids();
+        let tick = tree.inspect_get_node_access_counter(leaf).unwrap();
+        let mut p = params(&key, &[5, 6, 7, 8, 9][..key.len()]);
+        p.swa_evicted_seqlen = 0;
+        p.chunked = true;
+        let result = tree.try_insert(&p);
+        if key.len() == 2 {
+            let result = result.unwrap();
+            assert_eq!(result.prefix_len, 2);
+            assert_eq!(result.cache_actions.len(), 1);
+            assert!(
+                matches!(&result.cache_actions[0], CacheAction::FreeDeviceKV(chunks)
+                if chunks[0].as_slice() == [5, 6])
+            );
+            let suffix = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+            assert_eq!(suffix.key.as_slice(), &[30, 40]);
+            assert_eq!(suffix.device_value(FULL).as_slice(), &[3, 4]);
+            assert_eq!(suffix.device_value(SWA).as_slice(), &[13, 14]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(TreeCoreRuntimeError::InsertRequiresController)
+            ));
+            assert_eq!(tree.inspect_get_all_node_ids(), nodes);
+            assert_eq!(tree.inspect_get_node_access_counter(leaf).unwrap(), tick);
+            let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+            assert_eq!(node.key.as_slice(), cached.as_slice());
+            assert_eq!(node.device_value(FULL).as_slice(), &[1, 2, 3, 4]);
+            assert_eq!(node.device_value(SWA).as_slice(), &[11, 12, 13, 14]);
+            assert!(!tree.has_ongoing_insert());
+        }
+        assert!(tree.take_events().is_empty());
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_failed_backup_drop_refreshes_full_walk_but_selected_drop_stays_incremental() {
+    for select_first in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                enable_hicache: true,
+                is_write_back: true,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        let a = insert(&mut tree, vec![10], &[1]);
+        let b = insert(&mut tree, vec![10, 20], &[1, 2]);
+        let a_idx = tree.arena.resolve(a).unwrap();
+        tree.evict_device_start(FULL, 2);
+        assert!(!tree.inspect_is_device_evictable_leaf(a));
+        assert!(!tree.full_evict_device_heap_dirty);
+        if select_first {
+            assert_eq!(
+                tree.evict_device_next_node(FULL, &HashMap::new()).0,
+                Some(b)
+            );
+            assert_eq!(tree.component_state(FULL).evict_device_cursor, Some(a_idx));
+        } else {
+            assert_eq!(tree.component_state(FULL).evict_device_cursor, None);
+        }
+        // The backup may be independent of this walk's victim selection.
+        assert!(tree.evict_device_leaf(b, true).unwrap().0.is_some());
+        let (dropped, step) = tree.drop_subtree_no_host(b).unwrap();
+        assert!(dropped);
+        assert!(tree.arena.resolve(b).is_err());
+        assert_eq!(step.device_frees[&FULL][0].as_slice(), &[2]);
+        assert_eq!(step.unbacked_tokens, 1);
+        assert!(tree.inspect_is_device_evictable_leaf(a));
+        assert_eq!(tree.full_evict_device_heap_dirty, !select_first);
+        assert_eq!(tree.evict_device_next_node(FULL, &step.tracker).0, Some(a));
+        assert!(!tree.full_evict_device_heap_dirty);
+        assert!(tree.evict_device_leaf(a, true).unwrap().0.is_some());
+        let (dropped, last) = tree.drop_subtree_no_host(a).unwrap();
+        assert!(dropped);
+        assert_eq!(last.device_frees[&FULL][0].as_slice(), &[1]);
+        let tracker = HashMap::from([(FULL, step.tracker[&FULL] + last.tracker[&FULL])]);
+        assert_eq!(tracker[&FULL], 2);
+        assert_eq!(tree.evict_device_next_node(FULL, &tracker).0, None);
+        tree.evict_device_end(FULL);
+        assert_eq!(tree.total_size(), (0, 0));
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
 fn repair_direct_demote_refreshes_full_walk_but_selected_demote_stays_incremental() {
     for select_first in [false, true] {
         let mut tree = Core::new(

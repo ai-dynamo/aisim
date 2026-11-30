@@ -2035,6 +2035,7 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             && self.try_component_by_type_(SWA).is_some()
             && aligned_key_len > prefix_len
             && params.swa_evicted_seqlen < aligned_key_len
+            && self.insert_needs_swa_rebuild_(prefix_node_idx, prefix_len, aligned_key_len, params)
         {
             return Err(TreeCoreRuntimeError::InsertRequiresController);
         }
@@ -2195,6 +2196,45 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             let backup = self.build_backup_kv_action_(self.arena.node(node_id), false);
             actions.push(CacheAction::BackupKV(backup));
         }
+    }
+
+    /// Read-only preflight for single-shot SWA inserts. Mirror the overlap,
+    /// unevict, and new-leaf hooks without touching recency or splitting edges.
+    /// Full-only and resumable inserts never pay for this extra path walk.
+    fn insert_needs_swa_rebuild_(
+        &self,
+        mut node_id: NodeIdx_,
+        mut matched: usize,
+        aligned_key_len: usize,
+        params: &InsertParams<'_, K, V>,
+    ) -> bool {
+        while matched < aligned_key_len {
+            let Some(child_id) = self.arena.child_on_page_in_namespace(
+                node_id,
+                params.namespace,
+                params.key.page_at(matched, self.page_size),
+            ) else {
+                break;
+            };
+            let child = self.arena.node(child_id);
+            let prefix_len = params
+                .key
+                .match_len(matched, &child.key, self.page_size)
+                .min(aligned_key_len - matched);
+            matched += prefix_len;
+            if !child.has_device_value(SWA)
+                && params.swa_evicted_seqlen < matched
+                && (child.evicted() || params.prev_prefix_len < matched)
+            {
+                return true;
+            }
+            node_id = child_id;
+            if prefix_len < child.key.atom_len() {
+                break;
+            }
+        }
+        // Any unmatched tail creates a new leaf; its in-window rows rebuild.
+        matched < aligned_key_len
     }
 
     /// Check the matched chain before insert can restore, repoint, split, or
@@ -3307,6 +3347,8 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         device_frees: &mut HashMap<ComponentType, Vec<V>>,
         host_frees: &mut HashMap<ComponentType, Vec<V>>,
     ) {
+        let parent = self.arena.node(node_id).parent();
+        let parent_was_evictable = self.evictable_device_leaves.contains(parent);
         self.release_all_component_layers_(
             node_id,
             StorageMedium::Gpu,
@@ -3314,9 +3356,16 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             device_frees,
             host_frees,
         );
-        let parent = self.arena.node(node_id).parent();
         self.remove_leaf_from_parent_(node_id);
         self.update_evictable_leaf_sets_(parent);
+        if !parent_was_evictable
+            && self.evictable_device_leaves.contains(parent)
+            && self.component_state(FULL).evict_device_cursor != Some(parent)
+        {
+            // A failed backup can drop a leaf outside the active Full walk.
+            // A selected victim already saved this parent for incremental use.
+            self.full_evict_device_heap_dirty = true;
+        }
         self.iteratively_delete_tombstone_leaf_(parent, tracker, device_frees, host_frees);
     }
 
