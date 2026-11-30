@@ -95,6 +95,13 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
     expected = pytest.approx(620 / 2.1) if shutdown and baseline_power is not None and not shifted_reads else None
     if shifted_reads:
         assert all(entry["power_unavailable_reason"] == "ambiguous_energy_boundaries" for entry in summary.values())
+    elif not shutdown:
+        # The observer's own reason reaches acceptance.json when the collector reports no power.
+        assert all(entry["power_unavailable_reason"] == "window_below_minimum" for entry in summary.values())
+    elif baseline_power is None:
+        assert all(entry["power_unavailable_reason"] == "matched_power_unavailable" for entry in summary.values())
+    else:
+        assert all(entry["power_unavailable_reason"] is None for entry in summary.values())
     assert all(row["power_w"] == expected for row in rows)
     assert all(entry["serving_rate_change_pct"] == 0 for entry in summary.values())
     # Use the compiled profile query on the same schema-8 file just published.

@@ -435,13 +435,14 @@ def publish_campaign(plan, arms, systems_root):
         matched_uuids = gpus
         measured = aggregate_cell(plan, cell, observed, expected_attempt_id=attempt)
         _validate_coordinates(cell, measured)
-        reason, details = (None, None)
+        raw = observed / "raw" / "node-0"
+        # Keep the observer's reason when the collector already reports no power.
+        benchmark = json.loads((raw / "benchmark.json").read_text())
+        reason, details = benchmark["results"][0]["fpms"][0]["power"]["unavailable_reason"], None
         off_power, on_power = off["mean_w_per_gpu"], on["mean_w_per_gpu"]
         paired_power = off_power is not None and on_power is not None
         if measured[0]["power_w"] is not None:
-            reason, details = _validate_clock(
-                observed / "raw" / "node-0", gpus, drive_finished_s=on.get("drive_finished_s")
-            )
+            reason, details = _validate_clock(raw, gpus, drive_finished_s=on.get("drive_finished_s"))
             if not paired_power and reason is None:
                 reason = "matched_power_unavailable"
             if reason:
