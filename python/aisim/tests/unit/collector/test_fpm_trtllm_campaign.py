@@ -5,7 +5,6 @@ import json
 from dataclasses import replace
 
 import pytest
-
 from collector.fpm_forward.cli import _parser
 from collector.fpm_forward.config import FPMCollectionOptions
 from collector.fpm_forward.runtime_instrumentation import canonical_json, freeze_instrumentation, load_instrumentation
@@ -67,7 +66,7 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
             ctx = _cell_context(plan, cell, cell.cell_id, "1")
             patch.setattr(simulated, "context", lambda _: ctx)
             simulated.run(
-                raw, patch, phase=cell.workload_kind, read_cost=0.025, count=16 if shutdown else 6, shutdown=shutdown
+                raw, patch, phase=cell.workload_kind, read_cost=0.005, count=16 if shutdown else 6, shutdown=shutdown
             )
             arms.append((cell, cell.cell_id, out, receipt | {"mean_w_per_gpu": baseline_power}, receipt))
             if shutdown:
@@ -81,11 +80,11 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
                 reason, clock = _validate_clock(raw, {"GPU-0", "GPU-1"}, arm_finished_s=receipt["arm_finished_s"])
                 if shifted_reads:
                     assert reason == "ambiguous_energy_boundaries"
-                    assert clock["boundary_displacement_s"] == pytest.approx(30.025)
+                    assert clock["boundary_displacement_s"] == pytest.approx(30.005)
                 else:
                     assert reason is None
-                    assert clock["boundary_displacement_s"] == pytest.approx(0.025)
-                    assert clock["common_energy_window_s"] == pytest.approx(2.075)
+                    assert clock["boundary_displacement_s"] == pytest.approx(0.005)
+                    assert clock["common_energy_window_s"] == pytest.approx(2.095)
             else:
                 assert not any(raw.glob("trtllm-*/published.json"))
 
@@ -101,6 +100,75 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
     # Use the compiled profile query on the same schema-8 file just published.
     query = query_published_profile(plan, parquet, rows)
     assert all(point["power_w"] == expected for point in query.values())
+
+
+def _rank(rank, anchor, completions, outside=0.0, **extra):
+    steps = [{"completed_s": stamp, "outside_s": outside} for stamp in completions]
+    return {"rank": rank, "anchor": {"completed_s": anchor}, "steps": steps, **extra}
+
+
+def _clock_files(tmp_path, *, leader=None, peer=None, start=(1.0, 1.001), end=(3.21, 3.211)):
+    """Write two rank records for a 10-step 0.22 s window with a 1 ms NVML read at each end."""
+    scope = tmp_path / "trtllm-scope"
+    scope.mkdir()
+    energy = {"GPU-0": 1, "GPU-1": 2}
+    reads = [{"before_s": before, "after_s": after, "energy_mj": energy} for before, after in (start, end)]
+    records = (
+        _rank(0, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.002)
+        | {"energy_start": reads[0], "energy_end": reads[1]}
+        | (leader or {}),
+        _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.002) | (peer or {}),
+    )
+    for index, record in enumerate(records):
+        (scope / f"rank-{index}.json").write_text(json.dumps(record))
+    return tmp_path
+
+
+def test_direct_rank_records_pass_the_clock_check(tmp_path):
+    reason, details = _validate_clock(_clock_files(tmp_path), {"GPU-0", "GPU-1"}, arm_finished_s=10.0)
+    assert reason is None
+    assert details["nvml_read_s"] == pytest.approx(0.002)
+    assert details["common_energy_window_s"] == pytest.approx(2.209)
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        # Rank 1 completes its anchor 0.5 s after the opening read returns.
+        _rank(1, 1.5, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.002),
+        # Rank 1 completes the final window step 0.8 s after the closing read returns.
+        _rank(1, 1.0, [*(1.0 + 0.22 * i for i in range(1, 10)), 4.0, 4.1], outside=0.002),
+        # Rank 1 schedules the first window step before the opening read returns.
+        _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 12)], outside=0.0005),
+    ],
+    ids=["late_anchor", "late_closing", "early_schedule"],
+)
+def test_peer_boundary_violations_are_ambiguous(tmp_path, peer):
+    reason, details = _validate_clock(_clock_files(tmp_path, peer=peer), {"GPU-0", "GPU-1"}, arm_finished_s=10.0)
+    assert reason == "ambiguous_energy_boundaries"
+    assert details is not None
+
+
+def test_rank_records_must_be_ranks_zero_and_one(tmp_path):
+    root = _clock_files(tmp_path, peer={"rank": 0})
+    assert _validate_clock(root, {"GPU-0", "GPU-1"}, arm_finished_s=10.0) == ("rank_boundary_mismatch", None)
+
+
+def test_rank_zero_nvml_stall_is_bounded(tmp_path):
+    # A 1 s opening read still precedes rank 0's next schedule, so only its duration exposes the stall.
+    leader = _rank(0, 1.0, [2.0 + 0.22 * i for i in range(1, 11)], outside=1.002)
+    peer = _rank(1, 1.0, [2.0 + 0.22 * i for i in range(1, 12)], outside=1.002)
+    root = _clock_files(tmp_path, leader=leader, peer=peer, start=(1.0, 2.0), end=(4.21, 4.211))
+    reason, details = _validate_clock(root, {"GPU-0", "GPU-1"}, arm_finished_s=10.0)
+    assert reason == "ambiguous_energy_boundaries"
+    assert details["nvml_read_s"] == pytest.approx(1.001)
+
+
+def test_terminal_window_is_bounded_by_the_drive(tmp_path):
+    peer = _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=0.002)
+    root = _clock_files(tmp_path, peer=peer)
+    assert _validate_clock(root, {"GPU-0", "GPU-1"}, arm_finished_s=10.0)[0] is None
+    assert _validate_clock(root, {"GPU-0", "GPU-1"}, arm_finished_s=3.2)[0] == "ambiguous_energy_boundaries"
 
 
 def test_shared_node_allocation_is_allowed(monkeypatch):

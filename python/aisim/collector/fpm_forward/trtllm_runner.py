@@ -30,6 +30,9 @@ from .runner import _sigterm_as_interrupt
 from .runtime_instrumentation import freeze_instrumentation, load_instrumentation
 from .trtllm_plan import BUNDLED_MANIFEST, DECODE_KV_TOLERANCE, IMAGE, IMAGE_SHA256, MODEL_REVISION, POINTS, build_plan
 
+# The two NVML read brackets together may cover at most 1% of the energy window.
+MAX_NVML_READ_FRACTION = 0.01
+
 
 def _save(path, payload):
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
@@ -366,21 +369,25 @@ def _validate_clock(raw, gpus, *, arm_finished_s=None):
     if len(rank_paths) != 2:
         return "rank_boundary_mismatch", None
     leader, peer = (json.loads(path.read_text()) for path in rank_paths)
+    if (leader.get("rank"), peer.get("rank")) != (0, 1):
+        return "rank_boundary_mismatch", None
     start, end = leader["energy_start"], leader["energy_end"]
     if not start or not end or set(start["energy_mj"]) != gpus or set(end["energy_mj"]) != gpus:
         return "gpu_mapping_unavailable", None
     repeats = len(leader["steps"])
     if not repeats or len(peer["steps"]) < repeats or not leader["anchor"] or not peer["anchor"]:
         return "rank_boundary_mismatch", None
-    # The two ranks share the node's monotonic clock. Review how far the
-    # complete NVML read brackets extend from the matched completions.
+    # The two ranks share the node's monotonic clock. Rank 0 reads NVML for
+    # both GPUs, so each read must follow both ranks' boundary completions.
     opening = (leader["anchor"]["completed_s"], peer["anchor"]["completed_s"])
     closing = (leader["steps"][-1]["completed_s"], peer["steps"][repeats - 1]["completed_s"])
-    # Rank 0 reads NVML synchronously after completing the boundary pass.
-    # The opening read ends before rank 0 schedules the first repeat.
-    next_schedule = opening[0] + leader["steps"][0]["outside_s"]
+    # The opening read must end before either rank schedules the first repeat.
+    next_schedule = min(
+        opening[0] + leader["steps"][0]["outside_s"],
+        opening[1] + peer["steps"][0]["outside_s"],
+    )
     # The next TP completion, when recorded, requires rank 0 to have resumed.
-    # For a terminal window use the end of the same arm after engine teardown.
+    # For a terminal window use the end of the serving drive.
     next_completion = peer["steps"][repeats]["completed_s"] if len(peer["steps"]) > repeats else arm_finished_s
     brackets = (start["before_s"], start["after_s"], end["before_s"], end["after_s"])
     if next_completion is None or not all(
@@ -392,17 +399,22 @@ def _validate_clock(raw, gpus, *, arm_finished_s=None):
         for stamps, read in ((opening, start), (closing, end))
     )
     duration = end["before_s"] - start["after_s"]
+    # Rank 0 schedules its next pass only after its own read returns, so the
+    # ordering checks cannot expose an NVML stall on rank 0. Bound it directly.
+    nvml_read = (start["after_s"] - start["before_s"]) + (end["after_s"] - end["before_s"])
     details = {
         "boundary_displacement_s": displacement,
         "common_energy_window_s": duration,
+        "nvml_read_s": nvml_read,
         "opening_rank_times_s": opening,
         "closing_rank_times_s": closing,
     }
     # Rev 6.1 records counter-read displacement for the publication review.
     if (
         duration < 2
-        or not opening[0] <= start["before_s"] <= start["after_s"] <= next_schedule
-        or not closing[0] <= end["before_s"] <= end["after_s"] <= next_completion
+        or nvml_read > MAX_NVML_READ_FRACTION * duration
+        or not max(opening) <= start["before_s"] <= start["after_s"] <= next_schedule
+        or not max(closing) <= end["before_s"] <= end["after_s"] <= next_completion
     ):
         return "ambiguous_energy_boundaries", details
     return None, details
