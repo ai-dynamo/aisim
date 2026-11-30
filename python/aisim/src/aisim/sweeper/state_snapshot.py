@@ -485,10 +485,10 @@ def _reject_window_state_snapshot(snapshot: SnapshotRole, *, tp: int) -> None:
     """
     from aisim_core.sdk.memory import estimate_state_cache
 
-    from ..compiler import _is_gemma4
+    from ..state_size import is_gemma4
 
     identity = snapshot.identity
-    if identity["backend"] != "vllm" or not _is_gemma4(str(identity["model"])):
+    if identity["backend"] != "vllm" or not is_gemma4(str(identity["model"])):
         return
     saved = int(identity["kv_block_size"])
     # Replay runs pipeline 1 only, so the pinned tensor width fixes the block.

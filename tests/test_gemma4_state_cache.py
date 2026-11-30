@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim import capacity, compiler
+from aisim import capacity, compiler, state_size
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig
 from aisim.config.engine import KvCachePredictionConfig
@@ -170,14 +170,13 @@ def test_an_unresolvable_model_is_not_sized_as_gemma4(monkeypatch):
         raise utils.HuggingFaceDownloadError("no config")
 
     monkeypatch.setattr(utils, "_load_model_config_from_model_path", unavailable)
-    compiler._is_gemma4.cache_clear()
-    engine = SimpleNamespace(backend="vllm", model="not-a/real-model")
-    assert compiler._vllm_sliding_window_model(engine) is False
-    compiler._is_gemma4.cache_clear()
+    state_size.is_gemma4.cache_clear()
+    assert state_size.window_state_applies("not-a/real-model", "vllm", None) is False
+    state_size.is_gemma4.cache_clear()
 
 
 def test_a_local_model_directory_without_config_is_not_sized_as_gemma4(tmp_path):
-    assert compiler._is_gemma4(str(tmp_path)) is False
+    assert state_size.is_gemma4(str(tmp_path)) is False
 
 
 _ENGINE = SimpleNamespace(speculation=None, nextn=0)
@@ -260,6 +259,90 @@ def test_analytical_state_pool_keeps_the_uniform_byte_budget():
     )
     block_bytes = args["block_size"] * args["kv_cache_bytes_per_token"]
     assert args["num_gpu_blocks"] == diagnostics["total_kv_size_bytes"] // block_bytes
+
+
+def _fitted_gemma4_snapshot(root, *, max_kv_tokens):
+    """A planner-style regression for an unknown TP4 deployment that records its KV capacity."""
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    model = RustForwardPassPerfModel.best_available(
+        ForwardPassPerfModelConfig(
+            model=GEMMA4,
+            system="unknown",
+            backend="vllm",
+            backend_version="unknown",
+            worker_type="aggregated",
+            tp="unknown",
+            pp="unknown",
+            attention_dp="unknown",
+            moe_tp_size=4,
+            moe_ep_size=1,
+            kv_block_size=64,
+            estimation_mode="fpm_regression",
+            deployment_limits={
+                "num_gpus": 4,
+                "max_num_batched_tokens": 8192,
+                "max_num_seqs": 256,
+                "max_kv_tokens": max_kv_tokens,
+                "context_length": "unknown",
+            },
+        )
+    )
+    names = ("num_prefill_requests", "sum_prefill_tokens", "num_decode_requests", "sum_decode_kv_tokens")
+    iterations = []
+    for index in range(48):
+        prefills, decodes = 1 + index % 4, 1 + index % 8
+        tokens, kv = 128 * prefills * (1 + index % 3), decodes * (128 + 37 * (index % 11))
+        for shape in ((prefills, tokens, 0, 0), (0, 0, decodes, kv), (1, 32 * (1 + index % 6), decodes, kv)):
+            # Synthetic wall times, linear in each scheduled quantity.
+            wall_ms = 2.0 + 0.01 * shape[1] + 0.3 * shape[2] + 0.001 * shape[3]
+            iterations.append(
+                [{"version": 1, "wall_time": wall_ms / 1000.0, "scheduled_requests": dict(zip(names, shape))}]
+            )
+    model.tune_with_fpms(iterations)
+    path = root / "gemma4-snapshot"
+    model.save_state_snapshot(path, include_perf_db=False)
+    return path
+
+
+def test_a_fitted_snapshot_sizes_the_window_pool_from_its_recorded_kv_capacity(tmp_path):
+    # An unknown deployment has no analytical budget; its recorded capacity is the only fact.
+    timing = {
+        "estimation_mode": "fpm_regression",
+        "fallback_policy": "deny",
+        "estimator_config": {"state_snapshot": {"path": str(_fitted_gemma4_snapshot(tmp_path, max_kv_tokens=64000))}},
+    }
+    spec, args = _args(_payload(tensor=4, timing=timing, capacity={"type": "default"}))
+    # TP4 keeps vLLM's 64-token block, so the recorded tokens divide into whole pool blocks.
+    assert args["block_size"] == 64
+    assert args["num_gpu_blocks"] == 64000 // 64
+    assert args["num_gpu_blocks_is_explicit"] is False
+    assert args["state_cache"]["bytes_per_request"] == 85 * 64 * 10240
+    assert EngineReplayRunnerFactory().create(0).run(spec).metrics["completed_requests"] == 1
+
+
+def test_sliding_window_state_null_keeps_the_uniform_pool():
+    _, args = _args(_payload(tensor=2, sliding_window_state=None))
+    assert "state_cache" not in args
+    assert args["num_gpu_blocks"] == 400
+
+
+def test_sliding_window_state_null_allows_what_the_window_state_rejects():
+    with pytest.raises(ValueError, match="set kv_cache.sliding_window_state: null"):
+        _args(_payload(tensor=2, bytes_per_token=64))
+    _, args = _args(_payload(tensor=2, bytes_per_token=64, sliding_window_state=None))
+    assert "state_cache" not in args
+
+
+def test_an_authored_state_cache_wins_over_sliding_window_state():
+    _, args = _args(_payload(tensor=2, sliding_window_state=None, state_cache={}))
+    assert args["state_cache"]["bytes_per_request"] == 85 * 1310720
+
+
+def test_sliding_window_state_null_survives_export_and_reload():
+    config = CorePredictionConfig.model_validate(_payload(tensor=2, sliding_window_state=None))
+    reloaded = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    assert reloaded.engine.workers.aggregated.kv_cache.sliding_window_state is None
 
 
 def test_fp8_kv_checkpoint_sizes_the_state_in_fp8():
@@ -497,6 +580,14 @@ def test_disaggregated_roles_take_the_window_state_together(prefill_runtime_memo
     roles = (spec.backend_deployment.prefill_engine_args, spec.backend_deployment.decode_engine_args)
     # Decode resumes from the transferred state, so a prefill pool AISim cannot size keeps both roles uniform.
     assert ["state_cache" in args for args in roles] == [prefill_runtime_memory] * 2
+
+
+def test_sliding_window_state_null_on_one_role_keeps_both_roles_uniform():
+    payload = _pd_payload(_pd_profile(True))
+    payload["engine"]["workers"]["decode"]["kv_cache"]["sliding_window_state"] = None
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(payload)).backend_deployment
+    assert "state_cache" not in deployment.prefill_engine_args
+    assert "state_cache" not in deployment.decode_engine_args
 
 
 @pytest.mark.parametrize("prefill_runtime_memory", [True, False])

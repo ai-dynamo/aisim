@@ -624,9 +624,9 @@ def test_gemma4_candidate_rejects_speculation_like_predict():
 
 
 def test_non_gemma4_vllm_candidate_keeps_the_uniform_pool(monkeypatch):
-    from aisim import compiler
+    from aisim import state_size
 
-    monkeypatch.setattr(compiler, "_is_gemma4", lambda model: False)
+    monkeypatch.setattr(state_size, "is_gemma4", lambda model: False)
     engine = _agg_deployment(selection=_agg_selection(backend="vllm")).agg_engine_args
     assert "state_cache" not in engine
 

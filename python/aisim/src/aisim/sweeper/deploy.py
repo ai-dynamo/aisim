@@ -268,37 +268,29 @@ def gemma4_window_geometry(
 ) -> dict[str, Any] | None:
     """Gemma 4's window-state sizing for a candidate role, or ``None`` when it keeps the uniform pool.
 
-    The forward-pass estimator takes its ``kv_block_size`` from here too, so the
-    timing identity and the engine pool agree, as they do in the compiler.
+    The activation and precision rules are the compiler's (``state_size``); this adapts sample keys.
+    The forward-pass estimator takes its ``kv_block_size`` from here too, so the timing identity
+    and the engine pool agree, as they do in the compiler.
     """
     from aisim_core.sdk.memory import estimate_state_cache
 
-    from ..compiler import _is_gemma4
+    from ..state_size import state_kv_quant_mode, window_state_applies
 
     model = model or str(sample["model_name"])
     fpm_profile = fpm_profile if fpm_profile is not None else sample.get("fpm_profile")
-    if sample["backend"] != "vllm" or not _is_gemma4(model):
+    # Decode resumes from the transferred state, so both P/D roles take the window state or neither does.
+    roles = [role, *([peer] if (peer := {"prefill": "decode", "decode": "prefill"}.get(role)) else [])]
+    deployments: list[Any] = []
+
+    def select() -> list[Any]:
+        deployments.extend(
+            _profile_deployment(sample, name, backend_version, model=model, fpm_profile=fpm_profile) for name in roles
+        )
+        return deployments
+
+    if not window_state_applies(model, str(sample["backend"]), select if fpm_profile is not None else None):
         return None
-    runtime = None
-    kv_quant_mode = sample.get("kvcache_quant_mode") or None
-    if fpm_profile is not None:
-
-        def recorded_pool(name: str):
-            deployment = _profile_deployment(sample, name, backend_version, model=model, fpm_profile=fpm_profile)
-            resources = deployment.resources
-            # A grouped profile models the window groups itself; one without runtime memory has no pool to divide.
-            if resources is None or resources.cache_layout == "grouped" or resources.runtime_memory is None:
-                return deployment, None
-            return deployment, resources.runtime_memory
-
-        deployment, runtime = recorded_pool(role)
-        # Decode resumes from the transferred state, so both P/D roles take the window state or neither does.
-        peer = {"prefill": "decode", "decode": "prefill"}.get(role)
-        if runtime is None or (peer is not None and recorded_pool(peer)[1] is None):
-            return None
-        # The window is sized at the precision the profile was measured at; an override must match it.
-        deployment.validate_overrides(kvcache_quant_mode=kv_quant_mode)
-        kv_quant_mode = deployment.kv_cache_dtype
+    deployment = deployments[0] if deployments else None
     prefix = _role_prefix(role)
     state = estimate_state_cache(
         model,
@@ -306,16 +298,16 @@ def gemma4_window_geometry(
         tp_size=int(sample[f"{prefix}tp"]),
         pp_size=int(sample[f"{prefix}pp"]),
         block_size=int(block_size),
-        kvcache_quant_mode=kv_quant_mode,
+        kvcache_quant_mode=state_kv_quant_mode(sample.get("kvcache_quant_mode") or None, deployment),
     )
-    return {**state, "runtime_memory": runtime}
+    return {**state, "runtime_memory": deployment.resources.runtime_memory if deployment is not None else None}
 
 
 def _gemma4_window_state(
     sample: dict[str, Any], role: str, payload: dict[str, Any], *, backend_version: str
 ) -> dict[str, Any] | None:
     """Resolve Gemma 4's window state into ``payload``, as ``compiler._resolve_state_cache`` does."""
-    from ..compiler import reject_gemma4_window_conflicts
+    from ..state_size import reject_gemma4_window_conflicts
 
     state = gemma4_window_geometry(sample, role, int(payload["block_size"]), backend_version=backend_version)
     if state is None:
@@ -327,6 +319,7 @@ def _gemma4_window_state(
         host_connector=host_offload.get("connector", "offloading_v0_24") if host_offload is not None else None,
         speculative=sample.get("speculation") is not None or bool(sample.get("aic_nextn")),
         explicit_bytes_per_token=sample.get(f"{role}_kv_bytes_per_token", "auto") not in (None, "auto"),
+        switchable=False,
     )
     payload.update(
         block_size=state["block_size"],
@@ -339,32 +332,29 @@ def _gemma4_window_state(
 def _size_window_state_pool(
     payload: dict[str, Any], sample: dict[str, Any], role: str, state: dict[str, Any], memory_fraction: float
 ) -> None:
-    from ..state_size import analytical_memory_blocks
+    """Size the window-state pool as the compiler does.
+
+    The profile's recorded pool comes first, then ``state_size.unprofiled_state_pool_blocks``.
+    """
+    from ..config.engine import check_recorded_state_pool
+    from ..state_size import unprofiled_state_pool_blocks
 
     if sample.get(f"{role}_num_gpu_blocks") is not None:
         return
     block_bytes = int(state["block_size"]) * int(state["kv_bytes_per_token"])
     runtime = state["runtime_memory"]
     if runtime is not None:
-        # The checks predict's recorded_state_pool makes: the pool was recorded at one memory
-        # fraction and context limit, by a deployment without context parallelism.
         prefix = _role_prefix(role)
-        if (sample.get(f"{prefix}cp") or 1) != 1 or (sample.get(f"{prefix}dcp") or 1) != 1:
-            raise ValueError("a recorded state pool requires parallelism prefill_context=1 and decode_context=1")
-        if float(memory_fraction) != runtime.gpu_memory_utilization:
-            raise ValueError(
-                "kv_cache.capacity.memory_fraction must match the FPM profile's recorded "
-                f"runtime_memory.gpu_memory_utilization ({runtime.gpu_memory_utilization})"
-            )
-        context = sample.get(f"{role}_context_length") or sample.get("context_length")
-        if context is not None and int(context) > runtime.max_model_len:
-            raise ValueError(
-                "context_length exceeds the FPM profile's recorded runtime_memory.max_model_len "
-                f"({runtime.max_model_len})"
-            )
+        check_recorded_state_pool(
+            runtime,
+            context_parallel=(sample.get(f"{prefix}cp") or 1) != 1 or (sample.get(f"{prefix}dcp") or 1) != 1,
+            cuda_graph_reserved_bytes=0,
+            memory_fraction=float(memory_fraction),
+            context_length=sample.get(f"{role}_context_length") or sample.get("context_length"),
+        )
         payload["num_gpu_blocks"] = runtime.kv_cache_bytes // block_bytes
     else:
-        payload["num_gpu_blocks"] = analytical_memory_blocks(
+        payload["num_gpu_blocks"] = unprofiled_state_pool_blocks(
             payload,
             backend="vllm",
             memory_fraction=float(memory_fraction),

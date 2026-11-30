@@ -47,6 +47,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `block_size` | vLLM `64`, SGLang `1`, TensorRT-LLM `32` | Searchable; fixed by default | Tokens per block. vLLM and TensorRT-LLM require at least 2. |
 | `prefix_caching` | `true` | fixed | Keep completed prompt blocks for reuse by later requests. A grouped FPM cache can turn it on only under the conditions of [grouped caches](#other-cache-modes). |
 | `swa_prefix_tails` | `auto` | fixed | SGLang only. Sequence tails per attention-DP rank that keep their DeepSeek-V4 sliding-window KV; `null` turns it off. `auto` uses four per running request for a DeepSeek-V4 checkpoint and is off for other models. See [DeepSeek-V4 SWA prefix reuse](#deepseek-v4-swa-prefix-reuse). |
+| `sliding_window_state` | `auto` | Rejected | vLLM Gemma 4 only. `auto` models the sliding-window layers as one fixed state per request when `state_cache` is unset; `null` keeps the uniform pool. `recommend` always resolves it as `auto`. An authored `state_cache` wins. See [Gemma 4 on vLLM](#gemma-4-on-vllm). |
 | `decode_radix_cache` | `false` | fixed | SGLang `decode` only. Enables the decode worker's radix cache (`--disaggregation-decode-enable-radix-cache`); requires `prefix_caching: true` and no speculative decoding. See [SGLang decode radix cache](#sglang-decode-radix-cache). |
 | `bytes_per_token` | `auto` | fixed | KV bytes per token on one TP shard. `auto` derives it from the model, KV precision and this role's parallelism. For a worker with `host_offload` or `hicache`, and without an FPM profile and without `state_cache`, it reads the model's `config.json` and fails for a config that the [naive estimate](../../perf-model/memory.md#kv-cache-capacity-reservation) refuses. |
 | `capacity.type` | `default` | fixed | `default` sizes G1 from GPU memory; `fixed` uses `blocks` or `bytes`. |
@@ -58,7 +59,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off); automatic for Gemma 4 on vLLM | Rejected | Recurrent-state block; see [state cache](#state-cache). Gemma 4 vLLM workers, including `recommend` candidates, get a sliding-window state when it is unset; see [Gemma 4 on vLLM](#gemma-4-on-vllm). |
+| `state_cache` | Unset (off); automatic for Gemma 4 on vLLM | Rejected | Recurrent-state block; see [state cache](#state-cache). Unless `sliding_window_state` is `null`, Gemma 4 vLLM workers, including `recommend` candidates, get a sliding-window state when it is unset; see [Gemma 4 on vLLM](#gemma-4-on-vllm). |
 | `prefix_match_unit` | Unset | Rejected | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
@@ -951,7 +952,14 @@ DeepSeek V4 falls back to one recurrent-style checkpoint per request.
 <a id="gemma-4-on-vllm"></a>
 
 Gemma 4 on vLLM gets a sliding-window state automatically; leave `state_cache`
-unset. vLLM keeps only the last `sliding_window` tokens (1,024) of the sliding
+unset and `sliding_window_state` at `auto`. Set `sliding_window_state: null` to
+model the uniform pool instead; in disaggregated mode, `null` on either role
+keeps both roles uniform. The compiler and `recommend` resolve the state from
+the same rules, as `swa_prefix_tails` resolves DeepSeek-V4's SWA reuse. Rust
+replay consumes only the resolved geometry, so a native engine configuration
+gets the window state only when it sets `state_cache`, `block_size`,
+`kv_cache_bytes_per_token` and `num_gpu_blocks` explicitly; without them it uses
+the uniform pool. vLLM keeps only the last `sliding_window` tokens (1,024) of the sliding
 layers. It unifies every layer's page size by growing the block of the smaller
 pages, then splits the layers into equal groups: for Gemma-4-26B-A4B, one global
 group and five sliding groups of five layers each. Token KV then covers the
@@ -982,7 +990,8 @@ both do.
 The full window is charged even to a request shorter than it, so below about
 1,024 tokens replay reserves more than vLLM, which holds only `cdiv(L, 64)`
 blocks per sliding group. Each feature below would resume a prefix hit without
-its window snapshot, so a Gemma 4 vLLM worker rejects it:
+its window snapshot, so a Gemma 4 vLLM worker rejects it unless
+`sliding_window_state` is `null`:
 
 - `g3_offload`: replay models G3 only behind vLLM 0.24's connector, which
   stores no window state.
@@ -1019,7 +1028,15 @@ there.
 Without an `engine.fpm_profile`, Gemma 4's automatic state cache with default
 capacity takes the analytical KV budget that other workers use (memory fraction minus weights,
 activations and overheads), in whole blocks of the resolved geometry:
-`budget // (block_size * bytes_per_token)`.
+`budget // (block_size * bytes_per_token)`. A role timed by a fitted state
+snapshot that records `deployment_limits.max_kv_tokens` takes
+`max_kv_tokens // block_size` blocks of the resolved geometry instead, the same
+count `recommend` pins for that snapshot. An unknown deployment has no
+analytical budget, so its recorded capacity is the only one available. This
+assumes `max_kv_tokens` counts tokens of the deployment's shared block pool
+(`num_gpu_blocks * block_size`). No Gemma 4 snapshot recorded from a vLLM
+deployment has confirmed it; a producer that records another count, such as
+tokens per layer group, would need a different conversion.
 
 ### State pool from recorded runtime memory
 
