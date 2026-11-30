@@ -24,8 +24,15 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDEN
 
 from .capabilities import GENERIC_RUNTIME_TEMPLATE_ID
 from .measurement_evidence import extract_measurement_evidence
-from .native_artifact import NativeCollection, _rank_artifacts, select_native_measurements, validate_native_collection
+from .native_artifact import (
+    TRTLLM_RUNTIME_VERSION,
+    NativeCollection,
+    _rank_artifacts,
+    select_native_measurements,
+    validate_native_collection,
+)
 from .planner import FPMCell, FPMCollectionPlan, backend_identity_columns
+from .runtime_instrumentation import bind_backend_instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -232,17 +239,23 @@ def aggregate_cell(
     if not expected_attempt_id:
         raise ValueError(f"cannot aggregate {cell.cell_id} without an expected Collector attempt identity")
     _validate_backend_markers(cell, cell_dir)
+    attempt_pins: dict[str, str | None] = {}
+    if plan.backend == "trtllm":
+        # The observer bundle must be the plan's TRT-LLM bundle, not just a bundle with a matching digest.
+        attempt_pins = {
+            "expected_bundle_sha256": bind_backend_instrumentation(
+                plan.runtime_instrumentation, "trtllm", TRTLLM_RUNTIME_VERSION
+            ),
+            "expected_container_sha256": plan.container_sha256,
+            "expected_grid_digest": plan.options.benchmark_points_sha256,
+        }
     collection = validate_native_collection(
         cell,
         cell_dir / "raw",
         expected_backend=plan.backend,
-        expected_bundle_sha256=(
-            getattr(getattr(plan, "runtime_instrumentation", None), "sha256", None)
-            if plan.backend == "trtllm"
-            else None
-        ),
         expected_plan_sha256=plan.sha256,
         expected_attempt_id=expected_attempt_id,
+        **attempt_pins,
     )
     if collection.execution_mode == "native_graph_policy":
         # Raises on a malformed or contradictory record. A gap that the reader reports, such as prompt hashes that
