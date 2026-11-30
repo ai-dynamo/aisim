@@ -23,13 +23,18 @@ and `container_sha256`. `container_sha256` is the plan's serving image pin,
 exactly 64 lowercase hexadecimal digits with no prefix. The observer raises at
 the first batch when it, `run_id` or `grid_digest` is missing or malformed.
 
-When it publishes, the observer writes `benchmark.json` first and then
-`collector-provenance.json`, which records `run_id`, `grid_digest`,
+`collector-provenance.json` records `run_id`, `grid_digest`,
 `runtime.image_digest` (`sha256:<container_sha256>`) next to
 `runtime.backend_version`, and `rank_artifacts`, mapping `benchmark.json` to
-the SHA-256 of the exact bytes written. The collector rejects a rank file
-whose hash, run or grid differs from that record, or an image digest other
-than the plan's pin. The collector loads the bundle's `manifest.json`
+the SHA-256 of its exact bytes. The collector rejects a rank file whose hash,
+run or grid differs from that record, or an image digest other than the
+plan's pin. Each publication, the latency checkpoint included, stages both
+files in a new directory under `.aisim-published/`, then renames the
+`.aisim-published/current` symlink to it. `benchmark.json` and
+`collector-provenance.json` are fixed relative symlinks through `current`, so
+an interrupted publication leaves the previous valid pair readable. Copy the
+output directory with symlinks resolved or preserved, not dropped. The
+collector loads the bundle's `manifest.json`
 (schema `aisim-trtllm-fpm-observer/v1`) with `load_instrumentation`, which
 accepts only this pinned manifest. The bundle hash is the SHA-256 of canonical JSON with sorted
 keys and compact separators for `{"manifest": manifest, "files": files}`,

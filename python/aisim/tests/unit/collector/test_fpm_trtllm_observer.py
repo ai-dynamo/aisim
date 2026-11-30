@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -431,6 +434,55 @@ def test_publication_happens_once(tmp_path, monkeypatch):
         executor._aisim_trtllm_observer.publish(force=True)
         assert executor._aisim_trtllm_observer.published
     assert not (tmp_path / "benchmark.json").exists()
+
+
+class Interrupted(BaseException):
+    pass
+
+
+class OsProxy:
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
+@pytest.mark.parametrize("fault", range(6))
+def test_interrupted_publication_keeps_a_valid_pair(tmp_path, monkeypatch, fault):
+    """Kill the final publication at each filesystem step; a valid pair always remains."""
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, executors = cell_dir / "raw" / "pod-0", []
+    checkpoint = run(pod, monkeypatch, count=12, shutdown=False, executors=executors)
+    assert checkpoint["power"] == observer.unavailable("window_below_minimum")
+    leader = executors[0]._aisim_trtllm_observer
+    steps = []
+
+    def step(name, function):
+        def call(*args, **kwargs):
+            steps.append((name, Path(args[-1]).name))
+            if len(steps) == fault + 1:
+                raise Interrupted(name)
+            return function(*args, **kwargs)
+
+        return call
+
+    proxy = OsProxy()
+    proxy.replace, proxy.symlink = step("replace", os.replace), step("symlink", os.symlink)
+    monkeypatch.setattr(observer, "os", proxy)
+    monkeypatch.setattr(observer.shutil, "rmtree", step("rmtree", shutil.rmtree))
+    final = observer.unavailable("rank_boundary_mismatch")
+    try:
+        leader.write_artifact({"sample": asdict(leader.sample), "steps": []}, final, leader.settings)
+    except Interrupted:
+        pass
+    # Renaming the current link is the commit point; a fault past the last step never fires.
+    commit = steps.index(("replace", "current")) if ("replace", "current") in steps else len(steps)
+    committed = fault > commit or len(steps) <= fault
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+    power = json.loads((pod / "benchmark.json").read_text())["results"][0]["fpms"][0]["power"]
+    assert power == (final if committed else checkpoint["power"])
+    if fault == 5:
+        # Write rank file, write provenance, stage and rename the link, then clean up.
+        assert [name for name, _ in steps] == ["replace", "replace", "symlink", "replace", "rmtree"]
 
 
 @pytest.mark.parametrize(("window", "iterations"), [(None, 10), (2.5, 12)])
