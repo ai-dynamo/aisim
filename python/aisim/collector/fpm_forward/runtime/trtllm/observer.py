@@ -9,12 +9,15 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import time
 from dataclasses import asdict, dataclass
 
 VERSION = "1.3.0rc29"
 BOUNDARY = "trtllm_pyexecutor_completion_interval"
+# The serving image digest, recorded in provenance with the wheel version.
+CONTAINER_SHA256 = re.compile(r"(sha256:)?[0-9a-f]{64}")
 # At shutdown the leader waits this long for the peer's record before it
 # publishes without it.
 PEER_WAIT_S = 30.0
@@ -185,6 +188,9 @@ class Observer:
             or self.window_s < 2
         ):
             raise ValueError("invalid TRT-LLM FPM phase, rank or window")
+        container = context.get("container_sha256")
+        if not isinstance(container, str) or not CONTAINER_SHA256.fullmatch(container):
+            raise ValueError(f"TRT-LLM FPM context requires the image digest container_sha256, got {container!r}")
         self.directory.mkdir(parents=True, exist_ok=True)
         self.scope = self.directory / f"trtllm-{hashlib.sha256(canonical(context).encode()).hexdigest()}"
         self.scope.mkdir(exist_ok=True)
@@ -383,7 +389,11 @@ class Observer:
                 "cell_id": self.context["cell_id"],
                 "plan_sha256": self.context["plan_sha256"],
                 "attempt_id": self.context["collector_attempt_id"],
-                "runtime": {"backend": "trtllm", "backend_version": VERSION},
+                "runtime": {
+                    "backend": "trtllm",
+                    "backend_version": VERSION,
+                    "container_sha256": self.context["container_sha256"],
+                },
             },
         )
         write_json(self.directory / "benchmark.json", artifact(self.context, settings, leader, power))
