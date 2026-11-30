@@ -98,6 +98,7 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for FullComponent {
         let (new_parent, child) = tree_core.arena.node_pair_mut(new_parent_id, child_id);
         let split_len = new_parent.key.atom_len() as i64;
         new_parent.copy_device_lock_ref(FULL, child);
+        new_parent.copy_host_lock_ref(FULL, child);
         if child.has_device_value(FULL) {
             Node::redistribute_child_device_value(new_parent, child, FULL, split_len);
         }
@@ -324,6 +325,7 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for FullComponent {
                 result.skipped_lock_components.insert(FULL);
                 return result;
             }
+            result.full_host_lock_len = node.key.atom_len();
             node.inc_host_lock_ref(FULL);
             tree_core.update_evictable_leaf_sets_(node_id);
             return result;
@@ -376,20 +378,35 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for FullComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K, V>,
         node_id: NodeIdx_,
-        _params: &DecLockRefParams,
+        params: &DecLockRefParams,
         lock_host: bool,
     ) {
         if lock_host {
-            let node = tree_core.arena.node_mut(node_id);
-            if node.host_lock_ref(FULL) == 0 {
-                return;
+            // A split keeps the anchor on the suffix. Release only the edge
+            // span acquired by this receipt, never pre-existing ancestors or
+            // a prefix acquired by another receipt after the split.
+            let mut remaining = params.full_host_lock_len;
+            let mut cur = node_id;
+            loop {
+                let node = tree_core.arena.node_mut(cur);
+                assert!(
+                    node.host_lock_ref(FULL) > 0,
+                    "Full host receipt is not held"
+                );
+                remaining = remaining
+                    .checked_sub(node.key.atom_len())
+                    .expect("Full host receipt no longer matches its acquired span");
+                let parent = node.try_parent();
+                node.dec_host_lock_ref(FULL);
+                if tree_core.is_write_back && node.host_lock_ref(FULL) == 0 {
+                    tree_core.full_evict_device_heap_dirty = true;
+                }
+                tree_core.update_evictable_leaf_sets_(cur);
+                if remaining == 0 {
+                    break;
+                }
+                cur = parent.expect("Full host receipt extends above the root");
             }
-            // Mirror of `acquire`. write_back uses a pure counter.
-            if !node.has_host_value(FULL) && !tree_core.is_write_back {
-                return;
-            }
-            node.dec_host_lock_ref(FULL);
-            tree_core.update_evictable_leaf_sets_(node_id);
             return;
         }
 

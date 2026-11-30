@@ -649,21 +649,21 @@ fn scoped_review_mamba_load_back_binds_tree_transfer_to_its_anchor() {
         tree.take_events();
         let sizes = (tree.evictable_size(), tree.protected_size());
         assert!(matches!(
-            tree.commit_load_back(b, PageValue::empty(), full, auxiliary),
+            tree.commit_load_back(b, 1, PageValue::empty(), full, auxiliary),
             Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
         ));
         for id in [a, b] {
             let node = tree.arena.node(tree.arena.resolve(id).unwrap());
             assert!(!node.has_device_value(MAMBA));
-            assert_eq!(node.load_back_pending_id, None);
+            assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
         }
         assert_eq!((tree.evictable_size(), tree.protected_size()), sizes);
         assert!(tree.take_events().is_empty());
         let (full, mut auxiliary) = tree.build_load_back_spec(b, Some(&request)).unwrap();
         auxiliary.get_mut(&MAMBA).unwrap()[0].device_indices = Some(PageValue::from_vec(vec![501]));
-        tree.commit_load_back(b, PageValue::empty(), full, auxiliary)
+        tree.commit_load_back(b, 1, PageValue::empty(), full, auxiliary)
             .unwrap();
-        tree.finish_load_back(b).unwrap();
+        tree.finish_load_back(b, 1).unwrap();
         assert_eq!(
             tree.arena
                 .node(tree.arena.resolve(b).unwrap())
@@ -941,9 +941,9 @@ fn scoped_review_suspended_insert_recovers_demoted_prefix_without_duplicate_free
                 assert_eq!(tree.inspect_get_all_node_ids().len(), 2);
             }
             let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-            tree.commit_load_back(leaf, PageValue::from_vec(vec![8, 9]), full, auxiliary)
+            tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![8, 9]), full, auxiliary)
                 .unwrap();
-            tree.finish_load_back(leaf).unwrap();
+            tree.finish_load_back(leaf, 1).unwrap();
         }
         let resumed = tree.try_resume_insert().unwrap();
         assert!(resumed.result.is_some());
@@ -984,9 +984,9 @@ fn scoped_review_load_back_rejects_reclaimed_and_replaced_host_rows() {
     tree.demote(leaf).unwrap();
     let (stale, stale_aux) = tree.build_load_back_spec(leaf, None).unwrap();
     let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), full, auxiliary)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, auxiliary)
         .unwrap();
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 1).unwrap();
     let reclaim = tree.drive_host_eviction(FULL, 2);
     assert_eq!(reclaim.host_frees[&FULL][0].as_slice(), &[101, 102]);
     assert!(reclaim.device_frees.is_empty());
@@ -997,19 +997,19 @@ fn scoped_review_load_back_rejects_reclaimed_and_replaced_host_rows() {
     tree.demote(leaf).unwrap();
     tree.take_events();
     assert!(matches!(
-        tree.commit_load_back(leaf, PageValue::from_vec(vec![5, 6]), stale, stale_aux),
+        tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![5, 6]), stale, stale_aux),
         Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
     ));
     let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
     assert!(!node.has_device_value(FULL));
     assert_eq!(node.host_value(FULL).as_slice(), &[201, 202]);
-    assert_eq!(node.load_back_pending_id, None);
+    assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
     assert_eq!(tree.full_evictable_size(), 0);
     assert!(tree.take_events().is_empty());
     let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![5, 6]), full, auxiliary)
+    tree.commit_load_back(leaf, 2, PageValue::from_vec(vec![5, 6]), full, auxiliary)
         .unwrap();
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 2).unwrap();
     tree.try_sanity_check(&[], &[]).unwrap();
 }
 
@@ -1085,7 +1085,7 @@ fn mamba_load_back_rechecks_an_independently_filled_destination() {
             tree.protected_size(),
         );
         let lru = tree.inspect_get_component_device_lru_node_ids(MAMBA);
-        let result = tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, auxiliary);
+        let result = tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, auxiliary);
         if filled {
             assert!(matches!(
                 result,
@@ -1102,7 +1102,7 @@ fn mamba_load_back_rechecks_an_independently_filled_destination() {
             assert_eq!(tree.inspect_get_component_device_lru_node_ids(MAMBA), lru);
         } else {
             assert!(result.unwrap().is_empty());
-            tree.finish_load_back(leaf).unwrap();
+            tree.finish_load_back(leaf, 1).unwrap();
         }
         let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
         assert_eq!(
@@ -1110,7 +1110,7 @@ fn mamba_load_back_rechecks_an_independently_filled_destination() {
             if filled { &[401] } else { &[302] }
         );
         assert_eq!(node.device_value(FULL).as_slice(), &[1, 2]);
-        assert_eq!(node.load_back_pending_id, None);
+        assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
         assert!(tree.take_events().is_empty());
         tree.try_sanity_check(&[], &[]).unwrap();
     }
@@ -1202,6 +1202,7 @@ fn swa_load_back_rechecks_device_rows_skipped_by_the_plan() {
                 let lru = tree.inspect_get_component_device_lru_node_ids(SWA);
                 let result = tree.commit_load_back(
                     child,
+                    1,
                     PageValue::from_vec(if restore_full { vec![3] } else { vec![] }),
                     full,
                     auxiliary,
@@ -1223,7 +1224,7 @@ fn swa_load_back_rechecks_device_rows_skipped_by_the_plan() {
                     assert!(tree.take_events().is_empty());
                     for id in [parent, child] {
                         let node = tree.arena.node(tree.arena.resolve(id).unwrap());
-                        assert_eq!(node.load_back_pending_id, None);
+                        assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
                         assert_eq!(node.has_device_value(FULL), id == parent || !restore_full);
                         if let Some(value) = node.try_device_value(FULL) {
                             assert_eq!(value.as_slice(), if id == parent { &[1] } else { &[2] });
@@ -1262,6 +1263,7 @@ fn swa_load_back_rechecks_device_rows_skipped_by_the_plan() {
                         }));
                     tree.commit_load_back(
                         child,
+                        1,
                         PageValue::from_vec(if restore_full { vec![3] } else { vec![] }),
                         full,
                         auxiliary,
@@ -1270,7 +1272,7 @@ fn swa_load_back_rechecks_device_rows_skipped_by_the_plan() {
                 } else {
                     result.unwrap();
                 }
-                tree.finish_load_back(child).unwrap();
+                tree.finish_load_back(child, 1).unwrap();
                 let matched = tree.match_prefix(&MatchPrefixParams {
                     key: &key,
                     namespace: Default::default(),
@@ -1286,7 +1288,7 @@ fn swa_load_back_rechecks_device_rows_skipped_by_the_plan() {
                 ] {
                     let node = tree.arena.node(tree.arena.resolve(id).unwrap());
                     assert_eq!(node.device_value(SWA).as_slice(), &[value]);
-                    assert_eq!(node.load_back_pending_id, None);
+                    assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
                 }
                 tree.try_sanity_check(&[], &[]).unwrap();
             }
@@ -1338,7 +1340,7 @@ fn swa_load_back_rejects_split_rows_before_any_component_commits() {
         );
         let lru = tree.inspect_get_component_device_lru_node_ids(SWA);
         assert!(matches!(
-            tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, auxiliary),
+            tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, auxiliary),
             Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
         ));
         assert_eq!(
@@ -1354,7 +1356,7 @@ fn swa_load_back_rejects_split_rows_before_any_component_commits() {
         for id in [prefix, leaf] {
             let node = tree.arena.node(tree.arena.resolve(id).unwrap());
             assert!(!node.has_device_value(SWA));
-            assert_eq!(node.load_back_pending_id, None);
+            assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
         }
         tree.try_sanity_check(&[], &[]).unwrap();
         let (full, mut auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
@@ -1365,7 +1367,7 @@ fn swa_load_back_rejects_split_rows_before_any_component_commits() {
         auxiliary.get_mut(&SWA).unwrap()[0].device_indices =
             Some(PageValue::from_vec(vec![301, 302]));
         let actions = tree
-            .commit_load_back(leaf, PageValue::from_vec(vec![]), full, auxiliary)
+            .commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, auxiliary)
             .unwrap();
         assert_eq!(actions.len(), 1);
         let CacheAction::RebuildFullToSwaMapping {
@@ -1381,7 +1383,7 @@ fn swa_load_back_rejects_split_rows_before_any_component_commits() {
             let node = tree.arena.node(tree.arena.resolve(id).unwrap());
             assert_eq!(node.device_value(SWA).as_slice(), &[value]);
         }
-        tree.finish_load_back(leaf).unwrap();
+        tree.finish_load_back(leaf, 1).unwrap();
         assert!(tree.take_events().is_empty());
         tree.try_sanity_check(&[], &[]).unwrap();
     }
@@ -1417,6 +1419,7 @@ fn foreign_pin_load_back_deferral_commits_as_a_noop() {
     auxiliary.get_mut(&MAMBA).unwrap()[0].device_indices = Some(PageValue::from_vec(vec![302]));
     tree.commit_load_back(
         child,
+        1,
         PageValue::from_vec(vec![5, 6, 7, 8]),
         full,
         auxiliary,
@@ -1432,7 +1435,7 @@ fn foreign_pin_load_back_deferral_commits_as_a_noop() {
         tree.protected_size(),
     );
     assert!(
-        tree.commit_load_back(parent, PageValue::from_vec(vec![]), full, auxiliary)
+        tree.commit_load_back(parent, 1, PageValue::from_vec(vec![]), full, auxiliary)
             .unwrap()
             .is_empty()
     );
@@ -1445,15 +1448,18 @@ fn foreign_pin_load_back_deferral_commits_as_a_noop() {
         sizes
     );
     let node = tree.arena.node(tree.arena.resolve(parent).unwrap());
-    assert_eq!(node.load_back_pending_id, Some(child));
+    assert_eq!(
+        node.load_back_pending_id.map(|id| id.anchor_id),
+        Some(child)
+    );
     assert!(!node.has_device_value(MAMBA));
     assert!(tree.take_events().is_empty());
-    tree.finish_load_back(child).unwrap();
+    tree.finish_load_back(child, 1).unwrap();
     let (full, mut auxiliary) = tree.build_load_back_spec(parent, None).unwrap();
     auxiliary.get_mut(&MAMBA).unwrap()[0].device_indices = Some(PageValue::from_vec(vec![303]));
-    tree.commit_load_back(parent, PageValue::from_vec(vec![]), full, auxiliary)
+    tree.commit_load_back(parent, 2, PageValue::from_vec(vec![]), full, auxiliary)
         .unwrap();
-    tree.finish_load_back(parent).unwrap();
+    tree.finish_load_back(parent, 2).unwrap();
     tree.try_sanity_check(&[], &[]).unwrap();
 }
 
@@ -1517,7 +1523,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
     }
     let (full, mut auxiliary) = tree.build_load_back_spec(b, None).unwrap();
     auxiliary.get_mut(&SWA).unwrap()[0].device_indices = Some(PageValue::from_vec(vec![302, 303]));
-    tree.commit_load_back(b, PageValue::from_vec(vec![5, 6, 7]), full, auxiliary)
+    tree.commit_load_back(b, 1, PageValue::from_vec(vec![5, 6, 7]), full, auxiliary)
         .unwrap();
     tree.take_events();
     let nodes = tree.inspect_get_all_node_ids();
@@ -1531,7 +1537,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
     assert_eq!(full.node_row_counts.as_deref(), Some(&[][..]));
     assert!(auxiliary.is_empty());
     assert!(
-        tree.commit_load_back(c, PageValue::from_vec(vec![]), full, auxiliary)
+        tree.commit_load_back(c, 1, PageValue::from_vec(vec![]), full, auxiliary)
             .unwrap()
             .is_empty()
     );
@@ -1547,7 +1553,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
     for id in [a, b, c] {
         let node = tree.arena.node(tree.arena.resolve(id).unwrap());
         assert_eq!(
-            node.load_back_pending_id,
+            node.load_back_pending_id.map(|id| id.anchor_id),
             if id == c { None } else { Some(b) }
         );
         assert_eq!(node.has_device_value(FULL), id != c);
@@ -1558,6 +1564,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
     assert!(matches!(
         tree.commit_load_back(
             c,
+            1,
             PageValue::from_vec(vec![]),
             PoolTransfer {
                 host_indices: Some(PageValue::from_vec(vec![])),
@@ -1569,7 +1576,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
         ),
         Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
     ));
-    tree.finish_load_back(b).unwrap();
+    tree.finish_load_back(b, 1).unwrap();
     let (full, mut auxiliary) = tree.build_load_back_spec(c, None).unwrap();
     assert_eq!(full.node_row_counts.as_deref(), Some(&[1][..]));
     assert_eq!(
@@ -1578,7 +1585,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
     );
     auxiliary.get_mut(&SWA).unwrap()[0].device_indices = Some(PageValue::from_vec(vec![301, 304]));
     let actions = tree
-        .commit_load_back(c, PageValue::from_vec(vec![8]), full, auxiliary)
+        .commit_load_back(c, 2, PageValue::from_vec(vec![8]), full, auxiliary)
         .unwrap();
     let [
         CacheAction::RebuildFullToSwaMapping {
@@ -1591,7 +1598,7 @@ fn foreign_pin_load_back_deferral_with_host_only_anchor_commits_as_a_noop() {
     };
     assert_eq!(PageValue::concat(full_indices).as_slice(), &[5, 8]);
     assert_eq!(PageValue::concat(swa_indices).as_slice(), &[301, 304]);
-    tree.finish_load_back(c).unwrap();
+    tree.finish_load_back(c, 2).unwrap();
     tree.try_sanity_check(&[], &[]).unwrap();
 }
 
@@ -1685,7 +1692,7 @@ fn auxiliary_load_back_rejects_replaced_host_rows_before_any_commit() {
                 );
                 let lru = tree.inspect_get_component_device_lru_node_ids(component);
                 let result =
-                    tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, auxiliary);
+                    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, auxiliary);
                 if replaced {
                     assert!(matches!(
                         result,
@@ -1713,17 +1720,17 @@ fn auxiliary_load_back_rejects_replaced_host_rows_before_any_commit() {
                             &[401][..]
                         }
                     );
-                    assert_eq!(node.load_back_pending_id, None);
+                    assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
                     assert!(tree.take_events().is_empty());
                     let (full, mut auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
                     auxiliary.get_mut(&component).unwrap()[0].device_indices =
                         Some(PageValue::from_vec((301..301 + rows).collect()));
-                    tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, auxiliary)
+                    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, auxiliary)
                         .unwrap();
                 } else {
                     result.unwrap();
                 }
-                tree.finish_load_back(leaf).unwrap();
+                tree.finish_load_back(leaf, 1).unwrap();
                 let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
                 assert_eq!(
                     node.device_value(component).as_slice(),
@@ -1734,7 +1741,7 @@ fn auxiliary_load_back_rejects_replaced_host_rows_before_any_commit() {
                     }
                 );
                 assert_eq!(node.device_value(FULL).as_slice(), &[1, 2]);
-                assert_eq!(node.load_back_pending_id, None);
+                assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
                 assert!(tree.take_events().is_empty());
                 tree.try_sanity_check(&[], &[]).unwrap();
             }
@@ -2488,12 +2495,13 @@ fn full_host_hits_equal_load_back_rows_with_a_host_only_mamba_checkpoint() {
         let full_values = if full_host_only { vec![3, 4] } else { vec![] };
         tree.commit_load_back(
             leaf,
+            1,
             PageValue::from_vec(full_values),
             full_transfer,
             auxiliary,
         )
         .unwrap();
-        tree.finish_load_back(leaf).unwrap();
+        tree.finish_load_back(leaf, 1).unwrap();
         let loaded = tree.match_prefix(&MatchPrefixParams {
             key: &key,
             namespace: Default::default(),
@@ -2636,9 +2644,9 @@ fn ring_layout_host_match_builds_a_full_only_load_back() {
         .unwrap();
     assert_eq!(full.host_indices.as_ref().unwrap().as_slice(), &[101, 102]);
     assert!(!auxiliary.contains_key(&SWA));
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), full, auxiliary)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, auxiliary)
         .unwrap();
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 1).unwrap();
     let matched = tree.match_prefix(&MatchPrefixParams {
         key: &key,
         namespace: Default::default(),
@@ -2965,19 +2973,19 @@ fn load_back_rejects_a_split_plan_before_adopting_any_rows() {
         })
         .best_match_node_id;
     assert!(matches!(
-        tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), plan, aux),
+        tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), plan, aux),
         Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
     ));
     for id in [prefix, leaf] {
         let node = tree.arena.node(tree.arena.resolve(id).unwrap());
         assert!(!node.has_device_value(FULL));
-        assert_eq!(node.load_back_pending_id, None);
+        assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
     }
     // Rebuild after the split: all transferred rows must reach the right fragment.
     let (plan, aux) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), plan, aux)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), plan, aux)
         .unwrap();
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 1).unwrap();
     assert_eq!(
         tree.arena
             .node(tree.arena.resolve(prefix).unwrap())
@@ -3012,7 +3020,7 @@ fn load_back_rejects_incomplete_and_excess_device_allocations() {
         tree.demote(leaf).unwrap();
         let (plan, aux) = tree.build_load_back_spec(leaf, None).unwrap();
         assert!(
-            tree.commit_load_back(leaf, PageValue::from_vec(vec![3; rows]), plan, aux)
+            tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3; rows]), plan, aux)
                 .is_err()
         );
         assert!(tree.is_full_device_evicted(leaf).unwrap());
@@ -3045,12 +3053,13 @@ fn scoped_review_load_back_refreshes_every_restored_parent_before_eviction() {
         assert_eq!(full.node_row_counts.as_deref(), Some(&[2, 2][..]));
         tree.commit_load_back(
             leaf,
+            1,
             PageValue::from_vec(vec![31, 32, 41, 42]),
             full,
             auxiliary,
         )
         .unwrap();
-        tree.finish_load_back(leaf).unwrap();
+        tree.finish_load_back(leaf, 1).unwrap();
         assert_eq!(
             tree.full_device_eviction_candidates()
                 .map(|candidate| candidate.node_id)
@@ -3176,11 +3185,11 @@ fn scoped_review_load_back_ack_refreshes_the_active_full_walk() {
     complete_backup(&mut tree, leaf);
     tree.demote(leaf).unwrap();
     let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), full, auxiliary)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, auxiliary)
         .unwrap();
     tree.evict_device_start(FULL, 1);
     assert_eq!(tree.evict_device_next_node(FULL, &HashMap::new()).0, None);
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 1).unwrap();
     assert_eq!(
         tree.evict_device_next_node(FULL, &HashMap::new()).0,
         Some(leaf)
@@ -3397,24 +3406,42 @@ fn scoped_review_load_back_rejects_overlapping_same_anchor_operations() {
     let (empty, empty_aux) = tree.build_load_back_spec(leaf, None).unwrap();
     tree.demote(leaf).unwrap();
     let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), full, auxiliary)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, auxiliary)
         .unwrap();
     let idx = tree.arena.resolve(leaf).unwrap();
-    assert_eq!(tree.arena.node(idx).load_back_pending_id, Some(leaf));
+    assert_eq!(
+        tree.arena
+            .node(idx)
+            .load_back_pending_id
+            .map(|id| id.anchor_id),
+        Some(leaf)
+    );
     assert!(matches!(tree.build_load_back_spec(leaf, None),
         Err(TreeCoreRuntimeError::LoadBackAlreadyPending { node_id }) if node_id == leaf));
     assert!(matches!(
-        tree.commit_load_back(leaf, PageValue::from_vec(vec![]), empty, empty_aux),
+        tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), empty, empty_aux),
         Err(TreeCoreRuntimeError::LoadBackAlreadyPending { node_id }) if node_id == leaf
     ));
-    assert_eq!(tree.arena.node(idx).load_back_pending_id, Some(leaf));
+    assert_eq!(
+        tree.arena
+            .node(idx)
+            .load_back_pending_id
+            .map(|id| id.anchor_id),
+        Some(leaf)
+    );
     assert!(tree.drive_host_eviction(FULL, 2).host_frees.is_empty());
-    tree.finish_load_back(leaf).unwrap();
-    assert_eq!(tree.arena.node(idx).load_back_pending_id, None);
+    tree.finish_load_back(leaf, 1).unwrap();
+    assert_eq!(
+        tree.arena
+            .node(idx)
+            .load_back_pending_id
+            .map(|id| id.anchor_id),
+        None
+    );
     let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, auxiliary)
+    tree.commit_load_back(leaf, 2, PageValue::from_vec(vec![]), full, auxiliary)
         .unwrap();
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 2).unwrap();
     tree.try_sanity_check(&[], &[]).unwrap();
 }
 
@@ -3435,7 +3462,7 @@ fn scoped_review_write_through_restore_refreshes_an_active_eviction_walk() {
         if restore_during_walk {
             tree.evict_device_start(FULL, 2);
         }
-        tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), full, auxiliary)
+        tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, auxiliary)
             .unwrap();
         if !restore_during_walk {
             tree.evict_device_start(FULL, 2);
@@ -3451,7 +3478,7 @@ fn scoped_review_write_through_restore_refreshes_an_active_eviction_walk() {
                 .is_none()
         );
         tree.evict_device_end(FULL);
-        tree.finish_load_back(leaf).unwrap();
+        tree.finish_load_back(leaf, 1).unwrap();
         tree.try_sanity_check(&[], &[]).unwrap();
     }
 }
@@ -3470,11 +3497,11 @@ fn scoped_review_device_leaf_inspection_observes_load_back_pins() {
     complete_backup(&mut tree, leaf);
     tree.demote(leaf).unwrap();
     let (full, auxiliary) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![3, 4]), full, auxiliary)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, auxiliary)
         .unwrap();
     assert!(!tree.inspect_is_device_evictable_leaf(leaf));
     assert!(!tree.inspect_is_device_leaf(leaf).unwrap());
-    tree.finish_load_back(leaf).unwrap();
+    tree.finish_load_back(leaf, 1).unwrap();
     assert!(tree.inspect_is_device_evictable_leaf(leaf));
     assert!(tree.inspect_is_device_leaf(leaf).unwrap());
     tree.try_sanity_check(&[], &[]).unwrap();
@@ -3629,6 +3656,7 @@ fn repair_transfer_entrypoints_reject_invalid_dispatch_before_adoption() {
         assert!(matches!(
             tree.commit_load_back(
                 leaf,
+                1,
                 PageValue::from_vec(vec![2]),
                 tree.build_load_back_spec(leaf, None).unwrap().0,
                 [(extra, vec![])].into_iter().collect()
@@ -3639,7 +3667,8 @@ fn repair_transfer_entrypoints_reject_invalid_dispatch_before_adoption() {
         assert_eq!(
             tree.arena
                 .node(tree.arena.resolve(leaf).unwrap())
-                .load_back_pending_id,
+                .load_back_pending_id
+                .map(|id| id.anchor_id),
             None
         );
         assert!(tree.take_events().is_empty());
@@ -3658,9 +3687,9 @@ fn repair_transfer_entrypoints_reject_invalid_dispatch_before_adoption() {
         ));
         assert!(tree.arena.node(tree.arena.resolve(leaf).unwrap()).evicted());
         assert!(tree.take_events().is_empty());
-        tree.commit_load_back(leaf, PageValue::from_vec(vec![2]), full, aux)
+        tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![2]), full, aux)
             .unwrap();
-        tree.finish_load_back(leaf).unwrap();
+        tree.finish_load_back(leaf, 1).unwrap();
         assert_eq!(
             tree.get_component_device_value(leaf, FULL)
                 .unwrap()
@@ -3717,6 +3746,7 @@ fn repair_swa_load_back_rejects_an_unrelated_anchor(#[values(false, true)] ring:
     assert!(matches!(
         tree.commit_load_back(
             leaves[1],
+            1,
             PageValue::from_vec(vec![]),
             tree.build_load_back_spec(leaves[1], None).unwrap().0,
             a
@@ -3741,7 +3771,7 @@ fn repair_swa_load_back_rejects_an_unrelated_anchor(#[values(false, true)] ring:
         .unwrap()
         .append(extra.get_mut(&SWA).unwrap());
     assert!(matches!(
-        tree.commit_load_back(leaves[1], PageValue::from_vec(vec![]), mixed_full, mixed),
+        tree.commit_load_back(leaves[1], 1, PageValue::from_vec(vec![]), mixed_full, mixed),
         Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
     ));
     if ring {
@@ -3755,6 +3785,7 @@ fn repair_swa_load_back_rejects_an_unrelated_anchor(#[values(false, true)] ring:
         assert!(matches!(
             tree.commit_load_back(
                 c,
+                1,
                 PageValue::from_vec(vec![]),
                 tree.build_load_back_spec(c, None).unwrap().0,
                 {
@@ -3772,10 +3803,10 @@ fn repair_swa_load_back_rejects_an_unrelated_anchor(#[values(false, true)] ring:
                 .is_none()
         );
         assert!(tree.get_component_device_value(c, SWA).unwrap().is_none());
-        tree.commit_load_back(c, PageValue::from_vec(vec![]), c_full, c_aux)
+        tree.commit_load_back(c, 1, PageValue::from_vec(vec![]), c_full, c_aux)
             .unwrap();
     }
-    tree.commit_load_back(leaves[1], PageValue::from_vec(vec![]), full, b)
+    tree.commit_load_back(leaves[1], 1, PageValue::from_vec(vec![]), full, b)
         .unwrap();
     assert_eq!(
         tree.get_component_device_value(leaves[1], SWA)
@@ -4677,13 +4708,21 @@ fn repair_empty_swa_load_back_batch_is_rejected_before_mutation() {
             nodes_to_load: Some(vec![]),
             ..Default::default()
         }],
+        vec![PoolTransfer {
+            name: PoolName::Swa,
+            nodes_to_load: Some(vec![]),
+            node_row_counts: Some(vec![]),
+            host_indices: Some(PageValue::from_vec(vec![])),
+            device_indices: Some(PageValue::from_vec(vec![])),
+            ..Default::default()
+        }],
     ] {
         let (full, mut aux) = tree.build_load_back_spec(leaf, None).unwrap();
         assert!(aux.is_empty());
         aux.insert(SWA, malformed);
         let before = tree.total_size();
         assert!(matches!(
-            tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, aux),
+            tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, aux),
             Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
         ));
         assert_eq!(tree.total_size(), before);
@@ -4691,10 +4730,10 @@ fn repair_empty_swa_load_back_batch_is_rejected_before_mutation() {
         let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
         assert_eq!(node.device_value(FULL).as_slice(), &[1]);
         assert_eq!(node.device_value(SWA).as_slice(), &[11]);
-        assert_eq!(node.load_back_pending_id, None);
+        assert_eq!(node.load_back_pending_id.map(|id| id.anchor_id), None);
     }
     let (full, aux) = tree.build_load_back_spec(leaf, None).unwrap();
-    tree.commit_load_back(leaf, PageValue::from_vec(vec![]), full, aux)
+    tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![]), full, aux)
         .unwrap();
     tree.try_sanity_check(&[], &[]).unwrap();
 }
@@ -5025,7 +5064,7 @@ fn repair_swa_single_shot_preflight_distinguishes_compressed_overlap_from_new_ta
             assert_eq!(result.cache_actions.len(), 1);
             assert!(
                 matches!(&result.cache_actions[0], CacheAction::FreeDeviceKV(chunks)
-                if chunks[0].as_slice() == [5, 6])
+                if PageValue::concat(chunks).as_slice() == [5, 6])
             );
             let suffix = tree.arena.node(tree.arena.resolve(leaf).unwrap());
             assert_eq!(suffix.key.as_slice(), &[30, 40]);
@@ -5353,5 +5392,284 @@ fn repair_host_graft_overlap_hashes_are_checked_before_any_path_mutation() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn repair_review_full_host_receipts_preserve_their_span_across_splits() {
+    for split in [false, true] {
+        for len in [2, 3] {
+            let mut tree = Core::new(
+                CacheInitParams {
+                    enable_hicache: true,
+                    is_write_back: true,
+                    ..Default::default()
+                },
+                vec![FULL],
+            );
+            let key = vec![10, 20, 30][..len].to_vec();
+            let rows = vec![101, 102, 103][..len].to_vec();
+            let leaf = insert(&mut tree, key.clone(), &[1, 2, 3][..len]);
+            tree.commit_backup(leaf, PageValue::from_vec(rows.clone()), HashMap::new())
+                .unwrap();
+            let pending = tree.mark_write_through_pending(vec![leaf], leaf).unwrap();
+            tree.finish_write_through(pending, leaf).unwrap();
+            let first = tree.inc_host_lock_ref(leaf).unwrap();
+            let second = tree.inc_host_lock_ref(leaf).unwrap();
+            if split {
+                // Split twice for len=3; the original receipt must follow both
+                // new fragments, while a later suffix receipt holds only one.
+                for end in (1..len).rev() {
+                    tree.match_prefix(&MatchPrefixParams {
+                        key: &key[..end].to_vec(),
+                        namespace: Default::default(),
+                    });
+                }
+            }
+            let suffix = tree.inc_host_lock_ref(leaf).unwrap();
+            assert!(tree.drive_host_eviction(FULL, len).host_frees.is_empty());
+            tree.dec_host_lock_ref(leaf, &first.to_dec_params())
+                .unwrap();
+            assert!(tree.drive_host_eviction(FULL, len).host_frees.is_empty());
+            tree.dec_host_lock_ref(leaf, &second.to_dec_params())
+                .unwrap();
+            let step = tree.drive_host_eviction(FULL, len);
+            if split {
+                let freed = PageValue::concat(&step.host_frees[&FULL]);
+                // Duplicate reclaim follows the split fragments' creation
+                // order, which is deepest prefix first for this split order.
+                let expected: Vec<_> = rows[..len - 1].iter().rev().copied().collect();
+                assert_eq!(freed.as_slice(), expected.as_slice());
+                let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+                assert_eq!(node.host_value(FULL).as_slice(), &rows[len - 1..]);
+                assert_eq!(node.host_lock_ref(FULL), 1);
+            } else {
+                assert!(step.host_frees.is_empty());
+            }
+            tree.dec_host_lock_ref(leaf, &suffix.to_dec_params())
+                .unwrap();
+            let step = tree.drive_host_eviction(FULL, len);
+            assert_eq!(
+                PageValue::concat(&step.host_frees[&FULL]).as_slice(),
+                if split { &rows[len - 1..] } else { &rows[..] }
+            );
+            tree.try_sanity_check(&[], &[]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn repair_review_swa_prefetch_returns_a_window_longer_than_the_full_graft() {
+    for write_back in [false, true] {
+        for staged in [2, 4] {
+            let mut tree = Core::new(
+                CacheInitParams {
+                    enable_hicache: true,
+                    has_swa_host_pool: true,
+                    is_write_back: write_back,
+                    swa_sliding_window_size: Some(4),
+                    ..Default::default()
+                },
+                vec![FULL, SWA],
+            );
+            let root = tree.root_node_handle(None);
+            let mut graft = tree
+                .insert_host(
+                    root,
+                    None,
+                    vec![10, 20],
+                    PageValue::from_vec(vec![101, 102]),
+                    vec!["a".repeat(64), "b".repeat(64)],
+                )
+                .unwrap();
+            let leaf = graft.inserted_host_node.unwrap();
+            assert_eq!(graft.total_len, 2);
+            let rows = vec![201, 202, 203, 204][..staged].to_vec();
+            let mut actions = Vec::new();
+            tree.commit_hicache_transfers(
+                root,
+                CacheTransferPhase::Prefetch,
+                HashMap::from([(
+                    SWA,
+                    vec![PoolTransfer {
+                        name: PoolName::Swa,
+                        host_indices: Some(PageValue::from_vec(rows.clone())),
+                        ..Default::default()
+                    }],
+                )]),
+                &mut actions,
+                Some(&mut graft),
+                Some(&PoolTransferResult {
+                    kv_hit_pages: 2,
+                    extra_pool_hit_pages: HashMap::from([(PoolName::Swa, staged)]),
+                }),
+            )
+            .unwrap();
+            let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+            assert_eq!(node.host_value(FULL).as_slice(), &[101, 102]);
+            if staged == 2 {
+                assert_eq!(node.host_value(SWA).as_slice(), rows.as_slice());
+                assert!(actions.is_empty());
+            } else {
+                assert!(!node.has_host_value(SWA));
+                let [
+                    CacheAction::FreeComponentHostSlot {
+                        component_type,
+                        host_indices,
+                    },
+                ] = actions.as_slice()
+                else {
+                    panic!("expected the complete unused SWA allocation back");
+                };
+                assert_eq!(*component_type, SWA);
+                assert_eq!(PageValue::concat(host_indices).as_slice(), rows.as_slice());
+            }
+            tree.try_sanity_check(&[], &[]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn repair_review_full_walk_retries_after_a_host_only_descendant_unlocks() {
+    let mut tree = Core::new(
+        CacheInitParams {
+            enable_hicache: true,
+            is_write_back: true,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    let a = insert(&mut tree, vec![10], &[1]);
+    let b = tree
+        .insert_host(
+            a,
+            None,
+            vec![20],
+            PageValue::from_vec(vec![102]),
+            vec!["b".repeat(64)],
+        )
+        .unwrap()
+        .inserted_host_node
+        .unwrap();
+    let first = tree.inc_host_lock_ref(b).unwrap();
+    let second = tree.inc_host_lock_ref(b).unwrap();
+    tree.evict_device_start(FULL, 1);
+    assert_eq!(
+        tree.evict_device_next_node(FULL, &HashMap::new()).0,
+        Some(a)
+    );
+    assert!(!tree.drop_subtree_no_host(a).unwrap().0);
+    assert_eq!(tree.evict_device_next_node(FULL, &HashMap::new()).0, None);
+    tree.dec_host_lock_ref(b, &first.to_dec_params()).unwrap();
+    assert_eq!(tree.evict_device_next_node(FULL, &HashMap::new()).0, None);
+    assert!(!tree.drop_subtree_no_host(a).unwrap().0);
+    tree.dec_host_lock_ref(b, &second.to_dec_params()).unwrap();
+    assert_eq!(
+        tree.evict_device_next_node(FULL, &HashMap::new()).0,
+        Some(a)
+    );
+    let (dropped, step) = tree.drop_subtree_no_host(a).unwrap();
+    assert!(dropped);
+    assert_eq!(
+        PageValue::concat(&step.device_frees[&FULL]).as_slice(),
+        &[1]
+    );
+    assert_eq!(
+        PageValue::concat(&step.host_frees[&FULL]).as_slice(),
+        &[102]
+    );
+    tree.evict_device_end(FULL);
+    tree.try_sanity_check(&[], &[]).unwrap();
+}
+
+#[test]
+fn repair_review_mru_walk_refreshes_a_suffix_tick_changed_by_swa_attachment() {
+    for split in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                eviction_policy: "mru".into(),
+                swa_sliding_window_size: Some(2),
+                ..Default::default()
+            },
+            vec![FULL, SWA],
+        );
+        let key = vec![10, 20];
+        let a = insert(&mut tree, key.clone(), &[1, 2]);
+        let b = insert(&mut tree, vec![30], &[3]);
+        tree.evict_device_start(FULL, 1);
+        if split {
+            tree.attach_swa_window(
+                &key,
+                Default::default(),
+                0,
+                1,
+                &PageValue::from_vec(vec![11]),
+            )
+            .unwrap();
+            assert!(
+                tree.inspect_get_node_access_counter(a).unwrap()
+                    > tree.inspect_get_node_access_counter(b).unwrap()
+            );
+        }
+        assert_eq!(
+            tree.evict_device_next_node(FULL, &HashMap::new()).0,
+            Some(if split { a } else { b })
+        );
+        tree.evict_device_end(FULL);
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
+fn repair_review_late_load_back_ack_cannot_release_a_new_restore() {
+    for split in [false, true] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                enable_hicache: true,
+                is_write_back: true,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        let leaf = insert(&mut tree, vec![10, 20], &[1, 2]);
+        complete_backup(&mut tree, leaf);
+        tree.demote(leaf).unwrap();
+        let (full, aux) = tree.build_load_back_spec(leaf, None).unwrap();
+        assert!(matches!(
+            tree.commit_load_back(leaf, 0, PageValue::from_vec(vec![3, 4]), full, aux),
+            Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
+        ));
+        let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+        assert!(!node.has_device_value(FULL));
+        assert!(!node.is_load_back_pending());
+        assert_eq!(node.host_value(FULL).as_slice(), &[101, 102]);
+        let (full, aux) = tree.build_load_back_spec(leaf, None).unwrap();
+        tree.commit_load_back(leaf, 1, PageValue::from_vec(vec![3, 4]), full, aux)
+            .unwrap();
+        tree.finish_load_back(leaf, 1).unwrap();
+        tree.demote(leaf).unwrap();
+        let (full, aux) = tree.build_load_back_spec(leaf, None).unwrap();
+        tree.commit_load_back(leaf, 2, PageValue::from_vec(vec![5, 6]), full, aux)
+            .unwrap();
+        if split {
+            tree.match_prefix(&MatchPrefixParams {
+                key: &vec![10],
+                namespace: Default::default(),
+            });
+        }
+        // A delayed duplicate of the first restore's acknowledgment must not
+        // clear the second restore's pins, including a newly split prefix.
+        tree.finish_load_back(leaf, 1).unwrap();
+        let mut node = tree.arena.resolve(leaf).unwrap();
+        while !tree.arena.node(node).is_root() {
+            assert!(tree.arena.node(node).is_load_back_pending());
+            node = tree.arena.node(node).parent();
+        }
+        assert!(tree.drive_host_eviction(FULL, 2).host_frees.is_empty());
+        assert!(tree.demote(leaf).unwrap().device_frees.is_empty());
+        tree.finish_load_back(leaf, 2).unwrap();
+        tree.finish_load_back(leaf, 2).unwrap();
+        assert!(!tree.demote(leaf).unwrap().device_frees.is_empty());
+        tree.try_sanity_check(&[], &[]).unwrap();
     }
 }

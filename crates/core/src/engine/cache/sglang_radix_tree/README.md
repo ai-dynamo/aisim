@@ -231,6 +231,26 @@ following local corrections to this pinned revision:
 - Borrow child edge keys during removal and copy visible page slices directly
   into compact shared storage during adoption and splitting, avoiding temporary
   vectors for both split halves.
+- Preserve Full host receipts over every fragment of their original edge after
+  splits. Record the acquired edge length and release only that span, including
+  when another holder acquired just the suffix after a split. Acquisition stays
+  O(1); release visits only the fragments created within the acquired span.
+- Reconsider deferred write-back Full victims after the last host receipt on a
+  host-only descendant clears. Invalidate the Full heap when a split changes an
+  eligible suffix's access tick, including buried MRU candidates. These are
+  constant-time invalidations; the next selection rebuilds the candidate heap
+  once, while ordinary select/demote/drop keeps its incremental path.
+- Return an SWA prefetch allocation in full if it exceeds the accepted Full
+  graft, before subtracting its length. Preserve adoption for fitting windows.
+  Reject supplied SWA load-back descriptors with zero destinations, including
+  descriptors with all four empty destination/count/source/allocation fields.
+- Bind Full load-back source pins to the anchor and a nonzero controller
+  operation ID. Pass a fresh ID to `commit_load_back` for each restore on an
+  anchor and echo it to `finish_load_back`; late or duplicate acknowledgments
+  cannot clear another operation's pins, including after a split. The nonzero
+  ID keeps the optional pin in the original `Option<NodeId>` memory footprint.
+- Compare all freed duplicate rows in the compressed-overlap regression so an
+  additional free of retained rows fails the assertion.
 
 These are local deviations from upstream, covered by the AISimulate-authored
 `../sglang_radix_regressions.rs` and adapter tests. The pinned eviction policies,

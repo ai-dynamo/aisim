@@ -315,7 +315,12 @@ impl SwaComponent {
         let insert_result = insert_result.expect("target implies an insert result");
 
         // The buffer covers token range [loaded_start, total_len).
-        let loaded_start = insert_result.total_len - window_require_pages * page_size;
+        let Some(loaded_start) = insert_result.total_len.checked_sub(host_indices.len()) else {
+            // A cross-pool hit may leave SWA staging longer than the accepted
+            // Full graft. None of this window can be adopted consistently.
+            self.release_swa_host_(host_indices.shallow_clone(), cache_actions);
+            return;
+        };
 
         // Walk leaf -> anchor; pos is the right edge of cur in tokens.
         let mut pos = insert_result.total_len;
@@ -961,7 +966,11 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
         };
         // The driver consumes one tree transfer. A ring-only restore must not
         // smuggle in another anchor's SWA rows through its window exemption.
-        if transfers.len() > 1 {
+        if transfers.len() > 1
+            || transfers
+                .first()
+                .is_some_and(|transfer| transfer.nodes_to_load.as_ref().is_none_or(Vec::is_empty))
+        {
             return Err(invalid());
         }
         if self.swa_req_ring && !node.has_device_value(SWA) && !node.has_host_value(SWA) {

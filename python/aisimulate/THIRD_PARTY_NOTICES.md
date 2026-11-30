@@ -159,6 +159,9 @@ allocation corrections recorded in the patch. The bundled README maps each
 original path and documents every local correction; upstream native test
 assertions are retained, with rejected-rotation, SWA-attachment, and locked
 suffix-eviction state assertions strengthened.
+Local corrections also preserve split host-receipt spans, bind load-back pins
+to controller operation IDs, validate SWA transfer bounds and destinations, and
+refresh Full eviction after split-priority changes and descendant host unlocks.
 The bundled source is part of the existing
 `aisimulate-core` crate and the `aisimulate` wheel, not an additional artifact.
 

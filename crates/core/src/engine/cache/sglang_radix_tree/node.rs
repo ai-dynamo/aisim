@@ -203,7 +203,7 @@ pub struct Node<K: ChildKeyType, V: RadixValue> {
     pub write_through_pending_id: Option<usize>,
     /// Load-back anchor currently reading this node's Full host slots.
     /// Auxiliary transfers are protected by their component locks.
-    pub load_back_pending_id: Option<NodeId>,
+    pub load_back_pending_id: Option<LoadBackId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
     /// Tick stamped at construction.
@@ -658,6 +658,13 @@ impl<K: ChildKeyType, V: RadixValue> Node<K, V> {
 /// Minted monotonically and never recycled, so a freed node's id can never
 /// alias a later allocation (the arena's id map is the ABA guard).
 pub type NodeId = usize;
+
+/// Identity of the controller operation currently reading Full host rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadBackId {
+    pub anchor_id: NodeId,
+    pub operation_id: std::num::NonZeroU64,
+}
 
 /// Internal arena slot index; recycled by the freelist and never crosses the FFI.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

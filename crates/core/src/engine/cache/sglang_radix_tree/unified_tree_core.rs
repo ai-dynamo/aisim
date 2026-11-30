@@ -26,7 +26,8 @@ use crate::engine::cache::sglang_radix_tree::node::{
     ChildKeyType, HashDigest, KeyNamespace, KeyNamespaceRef,
 };
 use crate::engine::cache::sglang_radix_tree::node::{
-    NUM_VALUE_SLOTS, NodeAccessError, NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx,
+    LoadBackId, NUM_VALUE_SLOTS, NodeAccessError, NodeId, NodeIdx_, TreeCoreRuntimeError,
+    ValueSlotIdx,
 };
 use crate::engine::cache::sglang_radix_tree::unified_lru_list::UnifiedLRUList;
 use crate::engine::cache::sglang_radix_tree::unified_lru_list::{
@@ -57,6 +58,8 @@ pub struct IncLockRefResult {
     /// A recorded None means the segment reaches the root; absence means no receipt.
     pub component_lock_uuids: HashMap<u8, Option<i64>>,
     pub component_host_lock_uuids: HashMap<u8, Option<i64>>,
+    /// Full host span acquired on the original edge, including later split fragments.
+    pub full_host_lock_len: usize,
 }
 
 impl IncLockRefResult {
@@ -75,6 +78,7 @@ impl IncLockRefResult {
             skipped_lock_components: self.skipped_lock_components,
             component_lock_uuids: self.component_lock_uuids.clone(),
             component_host_lock_uuids: self.component_host_lock_uuids.clone(),
+            full_host_lock_len: self.full_host_lock_len,
         }
     }
 }
@@ -89,6 +93,8 @@ pub struct DecLockRefParams {
     pub skipped_lock_components: ComponentSet,
     pub component_lock_uuids: HashMap<u8, Option<i64>>,
     pub component_host_lock_uuids: HashMap<u8, Option<i64>>,
+    /// Full host span acquired on the original edge, including later split fragments.
+    pub full_host_lock_len: usize,
 }
 
 impl DecLockRefParams {
@@ -1357,19 +1363,19 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         let node_idx = self.arena.resolve(node_id)?;
         self.assert_receipt_anchor_(node_idx, params);
         let was_evictable = self.evictable_device_leaves.contains(node_idx);
-        let was_deletion_blocked = self.is_write_back
-            && !self.arena.node(node_idx).backuped()
-            && self.arena.node(node_idx).is_host_locked();
+        let was_host_locked = self.arena.node(node_idx).is_host_locked();
         self.release_components_(node_idx, params, /* lock_host = */ true, false);
         self.update_evictable_leaf_sets_(node_idx);
-        if self.evictable_device_leaves.contains(node_idx)
-            && (!was_evictable
-                || (was_deletion_blocked && !self.arena.node(node_idx).is_host_locked()))
+        if (self.evictable_device_leaves.contains(node_idx) && !was_evictable)
+            || (self.is_write_back
+                && was_host_locked
+                && !self.arena.node(node_idx).is_host_locked())
         {
             // The final auxiliary receipt can expose an unbacked Full leaf
             // after an active eviction walk built its heap. Write-back leaves
-            // can already be eligible for backup, but a failed drop consumed
-            // their heap entry while the host receipt still blocked deletion.
+            // can already be eligible for backup, but a failed subtree drop
+            // consumed their heap entry while a receipt on this node or a
+            // host-only descendant still blocked deletion.
             self.full_evict_device_heap_dirty = true;
         }
         Ok(DecLockRefResult::default())
@@ -2823,6 +2829,11 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         );
         let tick = self.arena.get_and_bump_access_counter();
         self.arena.node_mut(child_id).last_access_counter = tick;
+        if self.evictable_device_leaves.contains(child_id) {
+            // MRU can improve a buried candidate; checking only the heap's top
+            // key cannot observe the suffix's new split tick.
+            self.full_evict_device_heap_dirty = true;
+        }
 
         self.update_evictable_leaf_sets_(new_node_id);
         self.update_evictable_leaf_sets_(child_id);
@@ -4519,14 +4530,18 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             )
     }
 
-    /// Acknowledgments are keyed by anchor, so it may own only one pending
-    /// Full load-back. Rejected operations must not be acknowledged.
+    /// An anchor may own only one pending Full load-back. The controller must
+    /// assign a unique nonzero operation id to every restore and echo it in
+    /// the acknowledgment. Rejected operations must not be acknowledged.
     fn validate_load_back_not_pending_(
         &self,
         node_id: NodeIdx_,
     ) -> Result<(), TreeCoreRuntimeError> {
         let node = self.arena.node(node_id);
-        if node.load_back_pending_id == Some(node.id) {
+        if node
+            .load_back_pending_id
+            .is_some_and(|id| id.anchor_id == node.id)
+        {
             return Err(TreeCoreRuntimeError::LoadBackAlreadyPending { node_id: node.id });
         }
         Ok(())
@@ -4602,7 +4617,7 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 .arena
                 .node(pinned_idx)
                 .load_back_pending_id
-                .is_some_and(|id| id != anchor_id);
+                .is_some_and(|id| id.anchor_id != anchor_id);
         }
         if any_foreign_pin {
             let empty_kv = PoolTransfer {
@@ -5025,10 +5040,13 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
     }
 
     /// Commit a successful H->D load-back onto the node; the SWA full->swa mapping
-    /// rebuild is deferred to the orchestration layer.
+    /// rebuild is deferred to the orchestration layer. `operation_id` must be
+    /// nonzero and never reused for another restore on this anchor; acknowledge
+    /// only this successful operation with `finish_load_back`.
     pub fn commit_load_back(
         &mut self,
         node_id: NodeId,
+        operation_id: u64,
         device_indices: V,
         mut kv_xfer: PoolTransfer<V>,
         comp_xfers: HashMap<ComponentType, Vec<PoolTransfer<V>>>,
@@ -5046,6 +5064,10 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         // Validate the entire plan before pinning nodes or adopting any rows.
         // A live handle can still name a shorter suffix after a node split.
         let invalid = || TreeCoreRuntimeError::InvalidLoadBackSpec { node_id: anchor_id };
+        let load_back_id = LoadBackId {
+            anchor_id,
+            operation_id: std::num::NonZeroU64::new(operation_id).ok_or_else(invalid)?,
+        };
         if comp_xfers
             .keys()
             .any(|ct| *ct == FULL || self.components_by_type[ct.idx()].is_none())
@@ -5199,11 +5221,13 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             {
                 let pinned = self.arena.node_mut(pinned_idx);
                 assert!(
-                    pinned.load_back_pending_id.is_none_or(|id| id == anchor_id),
+                    pinned
+                        .load_back_pending_id
+                        .is_none_or(|id| id == load_back_id),
                     "node {pinned_id} pinned by load-back {:?}, new anchor {anchor_id}",
                     pinned.load_back_pending_id
                 );
-                pinned.load_back_pending_id = Some(anchor_id);
+                pinned.load_back_pending_id = Some(load_back_id);
                 self.update_evictable_leaf_sets_(pinned_idx);
             }
         }
@@ -5241,14 +5265,21 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
     /// Write-back clears matching Full KV source pins. Write-through has no
     /// pins, but both policies refresh Full host/device duplicate tracking once
     /// the device copies are visible.
-    pub fn finish_load_back(&mut self, anchor_node_id: NodeId) -> Result<(), NodeAccessError> {
+    /// Late or duplicate acknowledgments never release a newer operation's pins.
+    pub fn finish_load_back(
+        &mut self,
+        anchor_node_id: NodeId,
+        operation_id: u64,
+    ) -> Result<(), NodeAccessError> {
         let mut node_id = Some(self.arena.resolve(anchor_node_id)?);
         while let Some(idx) = node_id {
             if self.arena.node(idx).is_root() {
                 break;
             }
             if self.is_write_back {
-                if self.arena.node(idx).load_back_pending_id != Some(anchor_node_id) {
+                if !self.arena.node(idx).load_back_pending_id.is_some_and(|id| {
+                    id.anchor_id == anchor_node_id && id.operation_id.get() == operation_id
+                }) {
                     node_id = self.arena.node(idx).try_parent();
                     continue;
                 }
@@ -6105,12 +6136,17 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             }
         }
         // Reject load-back pins that would survive their operation.
-        let ongoing_load_ids: HashSet<NodeId> =
-            ongoing_load_back.iter().map(|&(_, id)| id).collect();
+        let ongoing_load_ids: HashSet<(u64, NodeId)> = ongoing_load_back
+            .iter()
+            .map(|&(op, id)| (op as u64, id))
+            .collect();
         for &node_id in &all_nodes {
             let pending = self.arena.node(node_id).load_back_pending_id;
-            if let Some(anchor) = pending
-                && !ongoing_load_ids.contains(&anchor)
+            if let Some(LoadBackId {
+                anchor_id: anchor,
+                operation_id,
+            }) = pending
+                && !ongoing_load_ids.contains(&(operation_id.get(), anchor))
             {
                 errors.push(format!(
                     "[Ongoing] node {node_id} load_back_pending_id={anchor} \
