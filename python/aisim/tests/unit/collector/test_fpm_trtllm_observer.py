@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from collector.fpm_forward.database import aggregate_cell
 from collector.fpm_forward.native_artifact import _decode_latency_gate, validate_native_collection
 from collector.fpm_forward.runtime.trtllm import observer, sitecustomize
 from collector.fpm_forward.runtime_instrumentation import load_instrumentation
@@ -179,28 +180,89 @@ def run(
     return json.loads((tmp_path / "benchmark.json").read_text())["results"][0]["fpms"][0]
 
 
-@pytest.mark.parametrize("bad_rank", [None, 0, 1])
-def test_rank_gate_and_collector_contract(tmp_path, monkeypatch, bad_rank):
-    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
-    result = run(cell_dir / "raw" / "pod-0", monkeypatch, bad_rank=bad_rank)
-    collection = validate_native_collection(
+def collect(plan, cell, cell_dir):
+    """Validate the observer's output with the collector's TRT-LLM attempt pins."""
+    return validate_native_collection(
         cell,
         cell_dir / "raw",
         expected_backend="trtllm",
         expected_bundle_sha256="a" * 64,
+        expected_container_sha256=plan.container_sha256,
+        expected_grid_digest=plan.options.benchmark_points_sha256,
         expected_plan_sha256=plan.sha256,
         expected_attempt_id="attempt",
     )
-    (point,) = collection.points
+
+
+@pytest.mark.parametrize("bad_rank", [None, 0, 1])
+def test_rank_gate_and_collector_contract(tmp_path, monkeypatch, bad_rank):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod = cell_dir / "raw" / "pod-0"
+    result = run(pod, monkeypatch, bad_rank=bad_rank)
+    (point,) = collect(plan, cell, cell_dir).points
     assert point.rank_wall_times[0][1] == pytest.approx(0.21)
-    provenance = json.loads((cell_dir / "raw" / "pod-0" / "collector-provenance.json").read_text())
-    assert provenance["runtime"] == {"backend": "trtllm", "backend_version": "1.3.0rc29", "container_sha256": "c" * 64}
+    provenance = json.loads((pod / "collector-provenance.json").read_text())
+    benchmark = (pod / "benchmark.json").read_bytes()
+    assert provenance == {
+        "schema_name": "aic_fpm_collector_provenance",
+        "schema_version": 1,
+        "cell_id": "fpm-power-decode",
+        "plan_sha256": "plan-sha",
+        "attempt_id": "attempt",
+        "run_id": "run",
+        "grid_digest": "grid",
+        "runtime": {"backend": "trtllm", "backend_version": "1.3.0rc29", "image_digest": "sha256:" + "c" * 64},
+        "rank_artifacts": {"benchmark.json": hashlib.sha256(benchmark).hexdigest()},
+    }
+    assert (json.loads(benchmark)["run_id"], json.loads(benchmark)["grid_digest"]) == ("run", "grid")
     if bad_rank is None:
         assert result["power"]["window_iterations"] == 10
         assert point.power_w == pytest.approx(620 / 2.1)
     else:
         assert result["power"] == observer.unavailable("latency_drift")
         assert point.power_w is None
+
+
+def test_observer_artifact_aggregates_under_the_plan_pins(tmp_path, monkeypatch):
+    # The observer's context carries the plan's own bundle, so aggregation binds
+    # it through bind_backend_instrumentation, the container pin and the grid.
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    extra = {"bundle_sha256": plan.runtime_instrumentation.sha256, "plan_sha256": plan.sha256}
+    run(cell_dir / "raw" / "pod-0", monkeypatch, extra=extra)
+    (row,) = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    assert row["power_w"] == pytest.approx(620 / 2.1)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    [
+        (
+            lambda pod: (pod / "benchmark.json").write_bytes((pod / "benchmark.json").read_bytes() + b" "),
+            "not the file",
+        ),
+        (lambda pod: (pod / "benchmark.json").rename(pod / "benchmark.json.old"), "no benchmark results"),
+    ],
+)
+def test_collector_rejects_a_rank_file_its_provenance_did_not_record(tmp_path, monkeypatch, tamper, message):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    run(cell_dir / "raw" / "pod-0", monkeypatch)
+    tamper(cell_dir / "raw" / "pod-0")
+    with pytest.raises(ValueError, match=message):
+        collect(plan, cell, cell_dir)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"grid_digest": "old-grid"}, "does not record this attempt's run and grid"),
+        ({"container_sha256": "d" * 64}, "image digest differs from the plan's container pin"),
+    ],
+)
+def test_collector_rejects_an_observer_from_another_attempt(tmp_path, monkeypatch, extra, message):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    run(cell_dir / "raw" / "pod-0", monkeypatch, extra=extra)
+    with pytest.raises(ValueError, match=message):
+        collect(plan, cell, cell_dir)
 
 
 def test_prefill_observer_reports_zero_cached_kv(tmp_path, monkeypatch):
@@ -403,16 +465,20 @@ def test_invalid_power_window_raises_at_the_first_batch(tmp_path, monkeypatch, w
         first_batch(tmp_path, monkeypatch, extra={"power_window_s": window})
 
 
-@pytest.mark.parametrize("digest", [None, "", "c" * 63, "C" * 64, "sha512:" + "c" * 64, 7])
-def test_missing_or_invalid_container_digest_raises_at_the_first_batch(tmp_path, monkeypatch, digest):
+@pytest.mark.parametrize(
+    "digest", [None, "", "c" * 63, "c" * 65, "C" * 64, "sha256:" + "c" * 64, "sha512:" + "c" * 64, 7]
+)
+def test_container_digest_must_be_bare_lowercase_hex(tmp_path, monkeypatch, digest):
     # None removes the field from the context.
     with pytest.raises(ValueError, match="container_sha256"):
         first_batch(tmp_path, monkeypatch, extra={"container_sha256": digest})
 
 
-@pytest.mark.parametrize("digest", ["c" * 64, "sha256:" + "c" * 64])
-def test_container_digest_accepts_sha256_forms(tmp_path, monkeypatch, digest):
-    assert first_batch(tmp_path, monkeypatch, extra={"container_sha256": digest}) == ("batch", None)
+@pytest.mark.parametrize("key", ["run_id", "grid_digest"])
+@pytest.mark.parametrize("value", [None, "", 7])
+def test_attempt_identity_is_required_at_the_first_batch(tmp_path, monkeypatch, key, value):
+    with pytest.raises(ValueError, match=key):
+        first_batch(tmp_path, monkeypatch, extra={key: value})
 
 
 @pytest.mark.parametrize("tolerance", [0, 128])
@@ -431,15 +497,7 @@ def test_off_target_decode_coordinate_is_recorded(tmp_path, monkeypatch):
     # The first contiguous decode step reads 32,768 KV tokens, 32 below the target.
     extra = {"decode_total_kv_read_tokens": 32800, "decode_kv_tolerance": 128}
     run(cell_dir / "raw" / "pod-0", monkeypatch, extra=extra)
-    collection = validate_native_collection(
-        cell,
-        cell_dir / "raw",
-        expected_backend="trtllm",
-        expected_bundle_sha256="a" * 64,
-        expected_plan_sha256=plan.sha256,
-        expected_attempt_id="attempt",
-    )
-    (point,) = collection.points
+    (point,) = collect(plan, cell, cell_dir).points
     assert point.point["total_kv_read_tokens"] == 32768
     assert point.power_w == pytest.approx(620 / 2.1)
 
