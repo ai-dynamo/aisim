@@ -165,8 +165,8 @@ impl GroupedTransferRules {
     /// 0 (V31 `vllm/config/vllm.py:668-670`, V32 `:655-657`) and its term
     /// does not count. Fails when a group fails `FpmCacheGroup::validate`,
     /// when a group lacks `prefix_cacheable` or `transfer_bytes_per_block`,
-    /// when a ring has more than one block, or when two full-attention groups
-    /// differ in block, because the timing has one unit.
+    /// when a state group uses more than one steady-state block, or when two
+    /// full-attention groups differ in block, because the timing has one unit.
     pub(crate) fn new(groups: &[FpmCacheGroup]) -> anyhow::Result<Self> {
         // A zero block would divide by zero in `full_blocks` and `fixed_bytes`.
         for group in groups {
@@ -186,8 +186,8 @@ impl GroupedTransferRules {
             let kind = match (group.kind, group.sliding_window) {
                 (FpmCacheKind::State, _) => {
                     ensure!(
-                        group.prefix_cacheable == Some(true) || group.blocks_per_request == Some(1),
-                        "grouped FPM cache P/D requires blocks_per_request=1 for a ring state group"
+                        group.blocks_per_request == Some(1),
+                        "grouped FPM cache P/D requires blocks_per_request=1 for every state group"
                     );
                     TransferKind::State
                 }
@@ -621,12 +621,13 @@ mod tests {
                 group(FpmCacheKind::State, 16, 50, None, false),
             ];
             if mamba {
-                groups[0].blocks_per_request = Some(2);
+                groups[0].prefill_checkpoint_blocks = Some(1);
+                groups[0].prefill_checkpoint_alignment = Some(16);
             }
             rules(&groups)
         };
         let mamba = states(true);
-        // A Mamba group moves its running block, and a ring moves its single block.
+        // A Mamba group moves only its running block. A ring moves its single block.
         assert_eq!(mamba.fixed_bytes(1_000), 100);
         assert_eq!(mamba.backoff_tokens(), 1);
         assert_eq!(mamba.transfer_tokens(2), 1);

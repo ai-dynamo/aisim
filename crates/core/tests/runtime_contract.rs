@@ -191,6 +191,8 @@ fn grouped_cache_replay_emits_physical_bytes_without_scalar_block_capacity() {
         .unwrap()
         .run()
         .unwrap();
+    // Older saved cold grouped ranks can carry a release with no prefix or transfer rules.
+    spec.engine["rank"]["vllm_version"] = "0.30.0".into();
     let report = Replayer::new(spec, ReplayEngineFactory::new())
         .unwrap()
         .with_telemetry_observer(
@@ -1442,6 +1444,11 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                                 .into()
                     }
                     "backend" => config["backend"] = "sglang".into(),
+                    "absent_backend" => {
+                        config.as_object_mut().unwrap().remove("backend");
+                    }
+                    "numeric_backend" => config["backend"] = 123.into(),
+                    "null_backend" => config["backend"] = Value::Null,
                     "worker_type" => config["worker_type"] = "prefill".into(),
                     "dcp" | "tp" | "attention_dp" | "cp_size" => config[case] = 2.into(),
                     "profile_dcp" | "single_dcp" => config["dcp"] = 1.into(),
@@ -1464,7 +1471,13 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
     };
 
     for provider in ["ais", "aic"] {
-        for case in ["control", "unknown", "sparse", "single_dcp"] {
+        for case in [
+            "control",
+            "unknown",
+            "sparse",
+            "single_dcp",
+            "absent_backend",
+        ] {
             assert_eq!(
                 run(provider, case)
                     .unwrap()
@@ -1472,6 +1485,16 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                     .completed_requests,
                 1,
                 "{provider}/{case}"
+            );
+        }
+        for case in ["numeric_backend", "null_backend"] {
+            let error = run(provider, case).unwrap_err();
+            assert!(matches!(error, ReplayError::InvalidSpec(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid grouped timing identity"),
+                "{error}"
             );
         }
         for case in [

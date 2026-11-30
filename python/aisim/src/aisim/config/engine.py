@@ -1670,8 +1670,6 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
         engine.backend_version = backend_version
     if not any(deployment.backend_version == backend_version for deployment in profile.deployments):
         raise ValueError("engine.backend_version does not match any FPM profile deployment")
-    if isinstance(engine.context_length, int) and engine.context_length > profile.context_length:
-        raise ValueError("engine.context_length exceeds the FPM profile context_length")
     # A prefill or decode worker is a P/D rank only in a disaggregated prediction with both workers, where the P/D rule
     # below runs. Any other set of roles fails the role check, and its text must come before a P/D text.
     pd_pair = "disaggregated" in modes and None not in (engine.workers.prefill, engine.workers.decode)
@@ -1680,6 +1678,9 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
         worker = getattr(engine.workers, role)
         if worker is None or is_afd_worker(worker):
             continue
+        context = worker.context_length or engine.context_length
+        if isinstance(context, int) and context > profile.context_length:
+            raise ValueError(f"{role} context_length exceeds the FPM profile context_length")
         if worker.timing.type != "default":
             raise ValueError("engine.fpm_profile requires default timing for every worker")
         if isinstance(worker, WorkerPredictionConfig):
@@ -2000,10 +2001,8 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
         for group in groups
     ):
         raise ValueError(GROUPED_PD_REPLAY_WINDOW_TEXT)
-    if any(
-        group.kind == "state" and group.prefix_cacheable is False and group.blocks_per_request != 1 for group in groups
-    ):
-        raise ValueError("grouped FPM cache P/D requires blocks_per_request=1 for a ring state group")
+    if any(group.kind == "state" and group.blocks_per_request != 1 for group in groups):
+        raise ValueError("grouped FPM cache P/D requires blocks_per_request=1 for every state group")
     full_blocks = {
         group.block_size_tokens for group in groups if group.kind == "attention" and group.sliding_window is None
     }

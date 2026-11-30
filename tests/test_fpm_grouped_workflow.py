@@ -241,10 +241,10 @@ _STATE_GROUP = {
 }
 
 
-def _with_state_group(profile):
+def _with_state_group(profile, *, blocks_per_request=2):
     profile = deepcopy(profile)
     for deployment in profile["deployments"]:
-        deployment["resources"]["cache_groups"].append(dict(_STATE_GROUP))
+        deployment["resources"]["cache_groups"].append({**_STATE_GROUP, "blocks_per_request": blocks_per_request})
     return profile
 
 
@@ -1087,6 +1087,50 @@ def test_grouped_kv_load_sizes_each_pd_role_with_its_own_context_length(grouped_
     assert set(result.role_request_cache_bytes) == {"prefill", "decode"}
 
 
+@pytest.mark.parametrize(
+    "shared,prefill,decode,valid",
+    [(4096, 1024, 2048, True), (4096, None, 2048, False), (4096, 1024, None, False), (1024, 2049, 1024, False)],
+)
+def test_grouped_pd_checks_each_active_context_against_the_profile(grouped_case, shared, prefill, decode, valid):
+    profile, root = grouped_case
+    profile = _with_transfer_markers(profile)
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = shared
+    raw["traffic"]["source"]["input_tokens"] = 256
+    contexts = {"prefill": prefill, "decode": decode}
+    for role, value in contexts.items():
+        if value is not None:
+            raw["engine"]["workers"][role]["context_length"] = value
+
+    def candidates():
+        return parallel_configs_for(
+            profile["model"],
+            "h200_sxm",
+            backend="vllm",
+            backend_version="0.31.0",
+            deployment_mode="disagg",
+            prefill_enable_prefix_caching=False,
+            gpu_budget=4,
+            max_num_tokens=128,
+            max_batch_size=4,
+            fpm_profile=profile,
+            systems_paths=[str(root)],
+            max_seq_len=shared,
+            role_max_seq_len=contexts,
+        )
+
+    if valid:
+        deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment
+        assert deployment.prefill_engine_args["max_model_len"] == prefill
+        assert deployment.decode_engine_args["max_model_len"] == decode
+        assert candidates()
+    else:
+        with pytest.raises(ValueError, match="FPM profile context_length"):
+            CorePredictionConfig.model_validate(raw)
+        with pytest.raises(ValueError, match="FPM profile context_length"):
+            candidates()
+
+
 def test_grouped_state_group_adds_fixed_bytes_per_request(grouped_case):
     profile, root = grouped_case
     profile = _with_state_group(profile)
@@ -1180,7 +1224,8 @@ def test_grouped_unsupported_execution_modes_fail_before_replay(grouped_case, ch
         ("transfer_bytes", _PD_TRANSFER),
         ("non_cacheable_window", _PD_REPLAY_WINDOW),
         ("ring_state", None),
-        ("multi_block_ring", "requires blocks_per_request=1 for a ring state group"),
+        ("multi_block_ring", "requires blocks_per_request=1 for every state group"),
+        ("multi_block_state", "requires blocks_per_request=1 for every state group"),
         ("kv_dtype", "matching kv_cache_dtype"),
         ("known_backend", "matching attention_backend when both backends are known"),
         ("auto_backend", None),
@@ -1205,17 +1250,15 @@ def test_grouped_pd_requires_equal_tp_identical_groups_and_markers(grouped_case,
         # window group that takes part in prefix caching passes in the other cases.
         for deployment in profile["deployments"]:
             deployment["resources"]["cache_groups"][1]["prefix_cacheable"] = False
-    elif case in {"ring_state", "multi_block_ring"}:
-        # A ring described as a state group of one block that does not take part in prefix caching.
+    elif case in {"ring_state", "multi_block_ring", "multi_block_state"}:
         for deployment in profile["deployments"]:
-            ring = {
+            state = {
                 **_STATE_GROUP,
-                "name": "ring",
-                "blocks_per_request": 2 if case == "multi_block_ring" else 1,
-                "prefix_cacheable": False,
+                "blocks_per_request": 1 if case == "ring_state" else 2,
+                "prefix_cacheable": case == "multi_block_state",
             }
             deployment["resources"]["cache_groups"].append(
-                {**ring, "transfer_bytes_per_block": ring["page_size_bytes"]}
+                {**state, "transfer_bytes_per_block": state["page_size_bytes"]}
             )
     elif case in {"kv_dtype", "known_backend", "auto_backend", "matching_backend"}:
         prefill = {**profile["deployments"][0], "worker_type": "prefill", "attention_backend": "flashinfer"}
@@ -1699,7 +1742,7 @@ def test_grouped_prediction_whose_roles_do_not_fit_its_mode_keeps_the_role_error
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_pd_prediction_replays_one_p_one_d(grouped_case, tmp_path, version):
     profile, root = grouped_case
-    profile = _with_transfer_markers(_with_state_group(profile), version=version)
+    profile = _with_transfer_markers(_with_state_group(profile, blocks_per_request=1), version=version)
     _write_timings(root, profile, version=version)
     raw = _pd_prediction(profile, root, bandwidth=1.0)
     deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw)).backend_deployment
@@ -2061,6 +2104,10 @@ def test_grouped_profile_without_a_valid_pair_skips_disagg(grouped_case):
     with pytest.warns(UserWarning, match=f"^smart-sweep: deployment_mode='disagg' skipped — {reason}$"):
         branches = enumerate_branches(config, max_seq_len=2048)
     assert [branch.deployment_mode for branch in branches] == ["agg"]
+    raw["deployment_mode"] = ["disagg"]
+    only_disagg = SmartSearchConfig(search_space=raw, workload=config.workload)
+    with pytest.raises(ValueError, match=reason):
+        enumerate_branches(only_disagg, max_seq_len=2048)
 
 
 def test_grouped_pd_recommendation_enumerates_equal_tp_pairs(grouped_case):
@@ -4696,7 +4743,7 @@ def test_cold_grouped_search_names_the_pd_role(grouped_case, role):
     from aisim.sweeper.config import SearchSpace
 
     profile, root = grouped_case
-    profile = _with_transfer_markers(_with_state_group(profile))
+    profile = _with_transfer_markers(_with_state_group(profile, blocks_per_request=1))
     field = f"{role}_enable_prefix_caching"
     with pytest.raises(
         ValidationError,

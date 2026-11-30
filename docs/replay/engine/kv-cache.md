@@ -1279,9 +1279,8 @@ sub-block matching without an explicit full-state scratch count.
   hold the profile's `runtime_framework_version` either: a replay spec or a
   native rank that you write by hand states `vllm_version` itself, and native
   replay does not check it against the version that the profile records.
-  An aggregated rank with cache groups and prefix caching off follows no
-  rule that depends on the vLLM version, so it can leave `vllm_version` out.
-  A value that it states must be `0.31.0`, `0.32.0` or `0.33.0`.
+  An aggregated rank with cache groups and prefix caching off ignores
+  `vllm_version`. A saved rank can omit it or keep its recorded value.
   A native rank does not hold the runtime memory either, so native replay
   does not check the probe evidence there, that `prefix_match_unit` equals
   `hash_block_size_tokens`, or the multiples of 4 of GLM-5.3-Flash.
@@ -1602,9 +1601,11 @@ sub-block matching without an explicit full-state scratch count.
   on or off, also with `attention_data` above 1. See
   [vLLM prefill schedule interval](workers.md#vllm-prefill-schedule-interval).
   Every group must declare `prefix_cacheable` and
-  `transfer_bytes_per_block`. When the runtime memory records
-  `runtime_framework_version`, that version equals the `backend_version`, as
-  for prefix caching.
+  `transfer_bytes_per_block`. A rank with prefix caching off compares the
+  release part of its observed `runtime_framework_version` with the deployment's
+  `backend_version`. For example, `0.32.0+cu130` matches `0.32.0`. A rank
+  with prefix caching on requires an exact match. If both ranks have an
+  observed version, the two observed strings must also match, including their build suffixes.
   Set `transfer_bytes_per_block` only from evidence that identifies the
   bytes of that group for that vLLM version, as
   [memory accounting](../../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
@@ -1617,14 +1618,15 @@ sub-block matching without an explicit full-state scratch count.
   on or off. Replay does not model its transfer: vLLM 0.32.0 and 0.33.0 also
   stop the prefill one token short for it, and vLLM 0.31.0 computes its window
   again after the load. A ring must be a `state` group with
-  `blocks_per_request: 1` and `prefix_cacheable: false`. For a native pair,
+  `prefix_cacheable: false`. Every P/D state group has `blocks_per_request: 1`.
+  A prefix-cacheable state group can also reserve a prefill checkpoint under its release's rules. For a native pair,
   replay checks that the prefill and decode
   roles have identical `kv_cache_groups` and the same `vllm_version`, and
   it runs the gate of each rank. Native replay checks equal `tensor_parallel_size`
   and `prefill_context_parallel_size=1` on both roles. It compares the model
   ID, KV cache dtype and attention backend when both timing models identify them. Each rank's `vllm_version` must match its known
-  timing `backend_version`, including the observed runtime version when the
-  selected FPM deployment records it. P/D
+  timing `backend_version`. The same cold and warm checks apply when the selected
+  FPM deployment records an observed runtime version. P/D
   moves whole blocks of full-attention groups, the last blocks of window groups
   and one block of each state group.
   Grouped prefill and decode workers require a nonempty original prompt,

@@ -1424,9 +1424,7 @@ pub struct EngineConfig {
     /// vLLM release whose grouped-cache rules this rank follows. A rank with
     /// `kv_cache_groups` and `enable_prefix_caching`, and a grouped prefill or
     /// decode rank, must set it to `0.31.0`, `0.32.0` or `0.33.0`. A grouped
-    /// aggregated rank with prefix caching off has no rule that depends on
-    /// the release, so it can leave the field out. A value that it states must
-    /// be one of the three.
+    /// aggregated rank with prefix caching off ignores this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vllm_version: Option<String>,
     /// Optional framework-native host-offload simulation.
@@ -2293,15 +2291,6 @@ impl EngineConfig {
             if self.enable_prefix_caching {
                 self.validate_grouped_prefix_caching()?;
             }
-            // The two gates above refuse another version with their own
-            // texts, so this text is for an aggregated rank with prefix
-            // caching off, which has no rule that depends on the release.
-            ensure!(
-                self.vllm_version
-                    .as_deref()
-                    .is_none_or(|version| VllmRuleVersion::parse(version).is_some()),
-                "vllm_version must be 0.31.0, 0.32.0 or 0.33.0; a rank with kv_cache_groups, worker_type=aggregated and enable_prefix_caching=false can leave it out"
-            );
         }
         if let Some(g3) = &self.g3_offload {
             g3.validate()?;
@@ -3584,33 +3573,17 @@ mod tests {
     }
 
     #[test]
-    fn grouped_aggregated_rank_without_prefix_caching_refuses_an_unsupported_version() {
-        // No rule of such a rank follows the version, so the rank can leave
-        // it out. A version that it states is still one of the three.
-        let unsupported = "vllm_version must be 0.31.0, 0.32.0 or 0.33.0; a rank with kv_cache_groups, worker_type=aggregated and enable_prefix_caching=false can leave it out";
+    fn grouped_aggregated_rank_without_prefix_caching_ignores_the_version() {
         let wire = |version: Option<&str>| {
             let mut wire = glm_prefix_wire(version, None);
             wire["enable_prefix_caching"] = false.into();
             wire.as_object_mut().unwrap().remove("prefix_match_unit");
             wire
         };
-        // Only the three exact strings are supported, so a short form, a `v`
-        // prefix, a patch release and a value with a space before or after it
-        // are refused too.
-        for version in [
-            "0.30.0", "0.99.0", "", "0.33", "v0.33.0", "0.33.1", " 0.33.0", "0.33.0 ",
-        ] {
-            assert_eq!(
-                validation_error(wire(Some(version))),
-                unsupported,
-                "{version:?}"
-            );
-        }
-        for version in [Some("0.31.0"), Some("0.32.0"), Some("0.33.0"), None] {
+        for version in [None, Some("0.30.0"), Some("0.33.0")] {
             validates(wire(version));
         }
-        // The gate of a prefill or decode rank and the gate of prefix caching
-        // run first and keep their own texts.
+        // Transfer and prefix caching each require a supported version.
         for role in ["prefill", "decode"] {
             let mut wire = glm_pd_wire(role);
             wire["vllm_version"] = "0.30.0".into();
@@ -3835,7 +3808,7 @@ mod tests {
         let byte_geometry = "kv_cache_groups cannot use linear cache or KV transfer byte geometry";
         let replay_window = "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off";
         type Refusal = (fn(&mut serde_json::Value), &'static str);
-        let refusals: [Refusal; 16] = [
+        let refusals: [Refusal; 17] = [
             (
                 |wire| {
                     wire.as_object_mut().unwrap().remove("vllm_version");
@@ -3878,10 +3851,14 @@ mod tests {
                 },
                 declare,
             ),
-            // A ring owns and transfers one block per request, with caching off or on.
+            // Each state group owns and transfers one steady-state block per request.
+            (
+                |wire| wire["kv_cache_groups"][2]["blocks_per_request"] = 2.into(),
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
             (
                 |wire| wire["kv_cache_groups"][1]["blocks_per_request"] = 2.into(),
-                "grouped FPM cache P/D requires blocks_per_request=1 for a ring state group",
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
             ),
             (
                 |wire| {
@@ -3890,7 +3867,7 @@ mod tests {
                     wire["prefix_match_unit"] = 2176.into();
                     wire["max_model_len"] = 131_072.into();
                 },
-                "grouped FPM cache P/D requires blocks_per_request=1 for a ring state group",
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
             ),
             // The handoff timing counts in one full-attention block.
             (

@@ -185,8 +185,6 @@ def parallel_configs_for(
         if profile.model != model_name:
             raise ValueError("FPM profile model identity does not match the requested model")
         seq_len = max_seq_len if max_seq_len is not None else profile.context_length
-        if seq_len > profile.context_length:
-            raise ValueError("max_seq_len exceeds FPM profile context_length")
         configs = _profile_parallel_configs(
             profile,
             prefix_caching=(prefill_enable_prefix_caching, decode_enable_prefix_caching),
@@ -260,6 +258,8 @@ def parallel_configs_for(
         resolved = seq_len if configured_role_seq_len is None else configured_role_seq_len
         if resolved is None:
             raise ValueError(f"max_seq_len is required: {model_name} config exposes no max context length")
+        if profile is not None and resolved > profile.context_length:
+            raise ValueError(f"{role} max_seq_len exceeds FPM profile context_length")
         return resolved
 
     def feasible_for(role: str, shapes):

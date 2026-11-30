@@ -1172,6 +1172,7 @@ def enumerate_branches(
             f"no deployment_mode has a viable parallel config (skipped {skipped}); check "
             f"backends / model / hardware / gpu_budget={ss.gpu_budget}"
             + (f"; {runner_incompatibility_details}" if runner_incompatibility_details else "")
+            + "".join(f"\n{message}" for message in skip_warnings)
         )
     for message in skip_warnings:
         warnings.warn(message, stacklevel=2)

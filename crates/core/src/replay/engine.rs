@@ -185,7 +185,7 @@ impl ReplayRoleConfig {
         let model = timing_alias(config, "model", "model_path")?.and_then(Value::as_str);
         let mut selector = serde_json::json!({
             "model": model.unwrap_or_default(), "system": config["system"].as_str().unwrap_or_default(),
-            "backend": config["backend"].as_str().unwrap_or("vllm"), "worker_type": role,
+            "backend": config.get("backend").cloned().unwrap_or_else(|| "vllm".into()), "worker_type": role,
             "backend_version": config["backend_version"], "tp": self.tensor_parallel_size,
             "attention_dp": self.dp_size, "cp_size": config["cp_size"], "dcp": config["dcp"],
             "moe_tp_size": config["moe_tp_size"], "moe_ep_size": config["moe_ep_size"]
