@@ -483,6 +483,160 @@ def test_serve_launcher_rejects_other_runtimes(tmp_path, monkeypatch, names, ver
         _serve(tmp_path, monkeypatch, devices, version)
 
 
+_QWEN3_8B_FP8_CONFIG = {
+    "architectures": ["Qwen3ForCausalLM"],
+    "model_type": "qwen3",
+    "hidden_size": 4096,
+    "num_hidden_layers": 36,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "torch_dtype": "bfloat16",
+    "quantization_config": {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+    },
+}
+
+
+def _launch(tmp_path, monkeypatch, capsys, snapshot):
+    """Run the full CLI up to the first arm; return the CLI error or "launched"."""
+    from collector.fpm_forward import cli, trtllm_runner
+
+    class Launched(Exception):
+        pass
+
+    def launched(*args, **kwargs):
+        raise Launched
+
+    monkeypatch.setattr(trtllm_runner, "_require_allocation", lambda: {"job_id": "646"})
+    monkeypatch.setattr(trtllm_runner, "_run_arm", launched)
+    bindings = tmp_path / "bindings"
+    bindings.mkdir()
+    (tmp_path / "python").write_text("")
+    argv = [arg for arg in _plan_args(tmp_path) if arg != "--plan-only"]
+    argv += [
+        "--fpm-trtllm-model-snapshot",
+        str(snapshot),
+        "--fpm-trtllm-bindings",
+        str(bindings),
+        "--fpm-trtllm-sidecar-python",
+        str(tmp_path / "python"),
+        "--fpm-artifact-root",
+        str(tmp_path / "artifacts"),
+        "--fpm-database-root",
+        str(tmp_path / "database"),
+    ]
+    try:
+        cli.main(argv)
+    except Launched:
+        return "launched"
+    except SystemExit:
+        return capsys.readouterr().err
+    raise AssertionError("the pilot neither launched nor failed")
+
+
+def test_preflight_rejects_another_fp8_qwen3_checkpoint(tmp_path, monkeypatch, capsys):
+    from collector.fpm_forward.trtllm_plan import MODEL_REVISION
+
+    # A Qwen3-8B-FP8 checkpoint staged under the pinned 32B revision name.
+    snapshot = tmp_path / f"Qwen3-32B-FP8@{MODEL_REVISION}"
+    snapshot.mkdir()
+    (snapshot / "config.json").write_text(json.dumps(_QWEN3_8B_FP8_CONFIG))
+    (snapshot / "model.safetensors").write_bytes(b"\0" * 64)
+    error = _launch(tmp_path, monkeypatch, capsys, snapshot)
+    assert error != "launched"
+    assert "config.json" in error
+
+
+def _tiny_checkpoint(tmp_path):
+    """Stage a two-file checkpoint and a manifest for it under the pinned identity."""
+    import hashlib
+
+    from collector.fpm_forward.trtllm_plan import MODEL_REVISION
+
+    snapshot = tmp_path / f"Qwen3-32B-FP8@{MODEL_REVISION}"
+    snapshot.mkdir()
+    contents = {"config.json": b'{"model_type": "qwen3"}', "model-00001-of-00001.safetensors": b"weights" * 100}
+    for name, data in contents.items():
+        (snapshot / name).write_bytes(data)
+    manifest = {
+        "schema_version": 1,
+        "model": MODEL,
+        "revision": MODEL_REVISION,
+        "documentation": ["README.md"],
+        "files": {
+            name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in contents.items()
+        },
+    }
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return snapshot, path
+
+
+def test_verified_checkpoint_reaches_the_launch(tmp_path, monkeypatch, capsys):
+    from collector.fpm_forward import trtllm_runner
+
+    snapshot, manifest = _tiny_checkpoint(tmp_path)
+    # Documentation and hidden download metadata are not part of the checkpoint.
+    (snapshot / "README.md").write_text("notes")
+    (snapshot / ".cache").mkdir()
+    receipt = trtllm_runner.verify_snapshot(snapshot, manifest)
+    assert receipt["model_files_verified"] == 2
+    monkeypatch.setattr(trtllm_runner, "MODEL_MANIFEST", manifest)
+    assert _launch(tmp_path, monkeypatch, capsys, snapshot) == "launched"
+    allocation = json.loads((tmp_path / "artifacts" / "allocation.json").read_text())
+    assert allocation["model_files_verified"] == 2
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (lambda s: (s / "model-00001-of-00001.safetensors").write_bytes(b"WEIGHTS" * 100), "wrong sha256"),
+        (lambda s: (s / "config.json").write_bytes(b'{"model_type": "qwen3", "x": 1}'), "wrong size"),
+        (lambda s: (s / "model-00001-of-00001.safetensors").unlink(), "missing"),
+        (lambda s: (s / "model-extra.safetensors").write_bytes(b""), "unexpected"),
+        (lambda s: (s / "hf_quant_config.json").write_text("{}"), "unexpected"),
+    ],
+    ids=["weight_hash", "config_size", "missing_weight", "extra_weight", "extra_config"],
+)
+def test_staged_checkpoint_must_match_the_manifest(tmp_path, change, problem):
+    from collector.fpm_forward.trtllm_runner import verify_snapshot
+
+    snapshot, manifest = _tiny_checkpoint(tmp_path)
+    change(snapshot)
+    with pytest.raises(ValueError, match=f"is not {MODEL}@.*{problem}"):
+        verify_snapshot(snapshot, manifest)
+
+
+def test_checkpoint_manifest_must_name_the_pinned_revision(tmp_path):
+    from collector.fpm_forward.trtllm_runner import verify_snapshot
+
+    snapshot, manifest = _tiny_checkpoint(tmp_path)
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "revision": "0" * 40}))
+    with pytest.raises(ValueError, match="manifest does not describe"):
+        verify_snapshot(snapshot, manifest)
+
+
+def test_checked_in_manifest_pins_the_32b_checkpoint():
+    import re
+
+    from collector.fpm_forward.trtllm_plan import MODEL_REVISION
+    from collector.fpm_forward.trtllm_runner import MODEL_MANIFEST
+
+    manifest = json.loads(MODEL_MANIFEST.read_text())
+    assert (manifest["model"], manifest["revision"]) == (MODEL, MODEL_REVISION)
+    assert MODEL_REVISION in manifest["source"]["tree_url"]
+    files = manifest["files"]
+    shards = [name for name in files if name.endswith(".safetensors")]
+    assert shards == [f"model-{index:05d}-of-00007.safetensors" for index in range(1, 8)]
+    # Qwen3-32B in FP8 is about 34 GB; Qwen3-8B-FP8 is under 10 GB.
+    assert 34_000_000_000 < sum(files[name]["size"] for name in shards) < 35_000_000_000
+    assert {"config.json", "model.safetensors.index.json", "tokenizer.json"} <= set(files)
+    assert all(re.fullmatch("[0-9a-f]{64}", entry["sha256"]) for entry in files.values())
+
+
 def test_shared_node_allocation_is_allowed(monkeypatch):
     from types import SimpleNamespace
 

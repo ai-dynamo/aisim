@@ -134,6 +134,17 @@ execution. Any other FPM option, such as `--fpm-tp-sizes` or
 use is an input error that names the option. `--fpm-worker-type` may only be
 `aggregated`.
 
+Before it launches anything, the collector checks the staged snapshot against
+`trtllm_model_manifest.json`. That file holds the size and SHA-256 of every
+file in Qwen3-32B-FP8 at revision `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`,
+taken from the Hugging Face tree API for that revision. Each file must be
+present with the listed size and hash. The snapshot may also contain the
+repository's README, license and `.gitattributes`, and hidden directories of
+download metadata. Any other file is an input error. All files, including
+the seven weight shards (about 34 GB), are hashed in full and in parallel, so
+storage read speed sets the time. `allocation.json` records the time as
+`model_hash_seconds`.
+
 Each phase serves identical seeded traffic with the observer off and on.
 After the serving drive returns, the collector records `drive_finished_s` and
 sends SIGTERM to the engine so the observer's shutdown hook can publish. It
