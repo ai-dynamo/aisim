@@ -128,11 +128,13 @@ python -m collector.fpm_forward --backend trtllm --gpu h200_sxm \
 ```
 
 Add `--plan-only` to print the fixed two-point plan without a Slurm allocation.
-The pilot pins TP2/DP1, FP8 block weights, a BF16 KV cache and eager
-execution. Any other FPM option, such as `--fpm-tp-sizes` or
-`--fpm-cudagraph-mode`, and any other collector argument the pilot does not
-use is an input error that names the option. `--fpm-worker-type` may only be
-`aggregated`.
+The pilot pins TP2/DP1, FP8 block weights, a BF16 KV cache, eager execution,
+one warmup iteration and its own Slurm launch. The only arguments it accepts
+are the ones in the command above, plus `--plan-only`, `--fpm-measure-power`,
+`--fpm-worker-type aggregated` and the rc29 `--fpm-backend-version` and
+`--fpm-runtime-backend-version`. Supplying any other argument is an input error
+that names it, even when the value matches a default, such as
+`--fpm-executor kubernetes` or `--fpm-gpu-counts 1 2`.
 
 Before it launches anything, the collector checks the staged snapshot against
 `trtllm_model_manifest.json`. That file holds the size and SHA-256 of every

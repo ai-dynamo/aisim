@@ -96,7 +96,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .trtllm_runner import run_cli
 
         try:
-            return run_cli(args, parser)
+            return run_cli(args, parser, sys.argv[1:] if argv is None else list(argv))
         except _INPUT_ERRORS as error:
             parser.error(str(error))
     try:

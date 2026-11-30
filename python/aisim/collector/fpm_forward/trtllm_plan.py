@@ -35,8 +35,6 @@ _FLAGS = {
     "benchmark_points_json": "benchmark_points_file",
     "benchmark_points_sha256": "benchmark_points_file",
 }
-# Argument destinations that build_plan validates through FPMCollectionOptions.
-OPTION_DESTS = frozenset(f"fpm_{_FLAGS.get(field.name, field.name)}" for field in fields(FPMCollectionOptions))
 
 
 @dataclass(frozen=True, slots=True)
