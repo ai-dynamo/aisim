@@ -10,8 +10,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use super::timing::{IterationMs, RankWork, TimingModel};
 use crate::memo::{Memo, OnThread};
 use crate::{
-    EstimationMode, ForwardPassPerfModel, ForwardPassRegressionWorkloadKind, ForwardPassWorkerType,
-    UNKNOWN_SIZE,
+    EstimationMode, ForwardPassPerfModel, ForwardPassRegressionWorkloadKind,
+    ForwardPassStoreReadiness, ForwardPassWorkerType, UNKNOWN_SIZE,
 };
 
 /// One rank's canonical query: `[num_prefill_requests, sum_prefill_tokens,
@@ -406,23 +406,42 @@ pub(crate) fn require_fitted_execution(
     Ok(())
 }
 
-/// Require the workload stores a regression or learned estimator needs to
-/// price every iteration replay schedules for a `worker_type` role with
-/// `attention_dp` ranks: pure prefill for a prefill worker, pure decode for a
-/// decode worker, and both for an aggregated worker. An aggregated rank also
-/// computes prefill and decode together when its backend's scheduler does
-/// (see [`schedules_locally_mixed`]), and its ranks compute different kinds of
-/// work when attention DP is known to be above one. Unknown attention DP adds
-/// no store here; the role checks again with its engine's width.
-pub(crate) fn require_iteration_stores(
+/// The workload stores a regression or learned estimator needs to price every
+/// iteration replay schedules for a `worker_type` role with `attention_dp`
+/// ranks that `model` has not made ready, in readiness-report order. Empty
+/// exactly when [`FittedIterationTiming::from_model`] and
+/// [`FittedIterationTiming::require_replay_role`] accept the role's stores, so
+/// an embedder can keep its own pricing instead of failing.
+///
+/// A prefill worker needs pure prefill, a decode worker pure decode, and an
+/// aggregated worker both. An aggregated rank also computes prefill and decode
+/// together when its backend's scheduler does (see
+/// [`schedules_locally_mixed`]), and its ranks compute different kinds of work
+/// when attention DP is known to be above one. Unknown attention DP adds no
+/// store here; the role checks again with its engine's width.
+///
+/// `worker_type` must be the model's own role: its readiness report lists only
+/// that role's stores, so another role's stores could not be checked.
+pub fn missing_iteration_stores(
     model: &ForwardPassPerfModel,
     worker_type: ForwardPassWorkerType,
     attention_dp: u32,
-) -> Result<()> {
+) -> Result<Vec<ForwardPassStoreReadiness>> {
     use ForwardPassRegressionWorkloadKind::*;
     let provenance = model
         .provenance()
         .context("canonical estimator omitted construction provenance")?;
+    ensure!(
+        provenance.config.worker_type == worker_type,
+        "the {} estimator was built for a {} worker; it cannot price a {} worker's iterations",
+        wire_name(provenance.selected_estimation_mode),
+        wire_name(provenance.config.worker_type),
+        wire_name(worker_type)
+    );
+    ensure!(
+        attention_dp != 0,
+        "attention_dp must be positive or unknown"
+    );
     let mut required = match worker_type {
         ForwardPassWorkerType::Prefill => vec![PurePrefill],
         ForwardPassWorkerType::Decode => vec![PureDecode],
@@ -436,16 +455,31 @@ pub(crate) fn require_iteration_stores(
             required.push(CrossRankAggregated);
         }
     }
-    let report = model.readiness_report();
-    let missing = report
+    Ok(model
+        .readiness_report()
         .stores
-        .iter()
+        .into_iter()
         .filter(|store| required.contains(&store.workload_kind) && !store.ready)
+        .collect())
+}
+
+/// Require the stores [`missing_iteration_stores`] lists for a `worker_type`
+/// role with `attention_dp` ranks.
+pub(crate) fn require_iteration_stores(
+    model: &ForwardPassPerfModel,
+    worker_type: ForwardPassWorkerType,
+    attention_dp: u32,
+) -> Result<()> {
+    let missing = missing_iteration_stores(model, worker_type, attention_dp)?
+        .into_iter()
         .map(|store| match store.not_ready_reason {
             Some(reason) => format!("{} ({})", wire_name(store.workload_kind), wire_name(reason)),
             None => wire_name(store.workload_kind),
         })
         .collect::<Vec<_>>();
+    let provenance = model
+        .provenance()
+        .context("canonical estimator omitted construction provenance")?;
     ensure!(
         missing.is_empty(),
         "the {} estimator cannot price every iteration of a {} worker: workload store(s) {} not ready; \
