@@ -87,6 +87,8 @@ def run(
     shutdown=True,
     extra=None,
     stamps=None,
+    order="leader_first",
+    executors=None,
 ):
     # stamps maps (rank, iteration, hook) to an absolute clock value for that hook.
     stamps = stamps or {}
@@ -119,9 +121,18 @@ def run(
     class Executor(FakeExecutor):
         pass
 
+    pending = []
+
+    def sleep(seconds):
+        current[0] += seconds
+        while pending:
+            assert pending.pop(0).shutdown() == "shutdown complete"
+
     real_observer = observer.Observer
     monkeypatch.setattr(
-        observer, "Observer", lambda *args: real_observer(*args, clock=lambda: current[0], energy=energy)
+        observer,
+        "Observer",
+        lambda *args: real_observer(*args, clock=lambda: current[0], energy=energy, sleep=sleep),
     )
     monkeypatch.setattr(observer, "time", SimpleNamespace(monotonic=lambda: current[0]))
     monkeypatch.setattr(observer, "device_uuid", lambda executor: f"GPU-{executor.global_rank}")
@@ -134,7 +145,7 @@ def run(
         return ("anchor" if leader.anchor else "sample" if leader.sample else "none", len(leader.steps))
 
     for i in range(count):
-        for executor in ranks:
+        for executor in ranks if order == "leader_first" else ranks[::-1]:
             executor.iter_counter = i
             # Rank-local jitter leaves ordering and shape intact while failing the 10% gate.
             jitter = max(0, i - 8) * 0.025 if executor.global_rank == bad_rank else 0.0
@@ -153,10 +164,16 @@ def run(
             current[0] = stamps.get((executor.global_rank, i, "complete"), current[0] + 0.02)
             assert executor._handle_responses() == ["response"]
     if shutdown:
-        for executor in reversed(ranks):
+        # Ranks shut down concurrently: a rank still pending runs its shutdown
+        # while an earlier one sleeps waiting for it.
+        pending.extend({True: ranks, "reversed": ranks[::-1], "leader_only": ranks[:1]}[shutdown])
+        while pending:
+            executor = pending.pop(0)
             assert executor.shutdown() == "shutdown complete"
             if not omit_peer:
                 assert executor.hooks == ["schedule", "snapshot", "complete"] * count + ["shutdown"]
+    if executors is not None:
+        executors.extend(ranks)
     return json.loads((tmp_path / "benchmark.json").read_text())["results"][0]["fpms"][0]
 
 
@@ -309,12 +326,45 @@ def test_incomplete_window_keeps_latency(tmp_path, monkeypatch, options, reason)
     assert result["power"] == observer.unavailable(reason)
 
 
-def test_valid_window_publishes_power_without_shutdown(tmp_path, monkeypatch):
-    # The leader publishes once the peer's record exists, with no shutdown callback.
-    result = run(tmp_path, monkeypatch, shutdown=False)
+@pytest.mark.parametrize("count", [13, 16])
+def test_valid_window_publishes_power_without_shutdown(tmp_path, monkeypatch, count):
+    # The window closes on iteration 12. With 13 passes that is the last one, so
+    # the peer, finishing second, publishes with no shutdown callback.
+    result = run(tmp_path, monkeypatch, count=count, shutdown=False)
     assert result["wall_time"] == pytest.approx(0.21)
     assert result["power"]["status"] == "measured"
     assert result["power"]["window_iterations"] == 10
+
+
+@pytest.mark.parametrize("shutdown", [True, "reversed"])
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_shutdown_in_either_rank_order_publishes_power(tmp_path, monkeypatch, shutdown, order):
+    # Peer first, the peer misses rank-0.json on the closing pass and writes its
+    # record only in its own shutdown, possibly after the leader's has started.
+    result = run(tmp_path, monkeypatch, count=13, order=order, shutdown=shutdown)
+    assert result["power"]["status"] == "measured"
+    assert result["power"]["window_iterations"] == 10
+    (published,) = tmp_path.glob("trtllm-*/published.json")
+    assert json.loads(published.read_text())["power"] == result["power"]
+
+
+def test_leader_publishes_without_a_peer_after_the_deadline(tmp_path, monkeypatch):
+    result = run(tmp_path, monkeypatch, count=13, order="peer_first", shutdown="leader_only")
+    assert result["wall_time"] == pytest.approx(0.21)
+    assert result["power"] == observer.unavailable("rank_boundary_mismatch")
+
+
+def test_publication_happens_once(tmp_path, monkeypatch):
+    executors = []
+    assert run(tmp_path, monkeypatch, count=13, shutdown=False, executors=executors)["power"]["status"] == "measured"
+    (published,) = tmp_path.glob("trtllm-*/published.json")
+    assert json.loads(published.read_text())["publisher_rank"] == 1
+    (tmp_path / "benchmark.json").unlink()
+    for executor in executors:
+        executor._aisim_trtllm_observer.published = False
+        executor._aisim_trtllm_observer.publish(force=True)
+        assert executor._aisim_trtllm_observer.published
+    assert not (tmp_path / "benchmark.json").exists()
 
 
 @pytest.mark.parametrize(("window", "iterations"), [(None, 10), (2.5, 12)])

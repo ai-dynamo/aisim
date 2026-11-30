@@ -15,6 +15,10 @@ from dataclasses import asdict, dataclass
 
 VERSION = "1.3.0rc29"
 BOUNDARY = "trtllm_pyexecutor_completion_interval"
+# At shutdown the leader waits this long for the peer's record before it
+# publishes without it.
+PEER_WAIT_S = 30.0
+PEER_POLL_S = 0.05
 SCHEDULED_KEYS = (
     "num_prefill_requests",
     "sum_prefill_tokens",
@@ -156,9 +160,11 @@ class Step:
 
 
 class Observer:
-    def __init__(self, context, directory, rank, uuid, settings, *, clock=time.monotonic, energy=nvml_reader):
+    def __init__(
+        self, context, directory, rank, uuid, settings, *, clock=time.monotonic, energy=nvml_reader, sleep=time.sleep
+    ):
         self.context, self.directory, self.rank, self.clock = context, directory, rank, clock
-        self.energy = energy
+        self.energy, self.sleep = energy, sleep
         self.settings = settings
         for name, expected in SETTINGS.items():
             actual = settings[name]
@@ -242,7 +248,7 @@ class Observer:
                     self.prepare_energy()
                     # Persist latency before attempting a power window, even if shutdown never runs.
                     checkpoint = unavailable(self.reason or "window_below_minimum")
-                    self.write_artifact({"sample": asdict(step), "steps": []}, checkpoint)
+                    self.write_artifact({"sample": asdict(step), "steps": []}, checkpoint, self.settings)
                     if self.reason:
                         self.finish(self.reason)
             return
@@ -327,21 +333,48 @@ class Observer:
         self.publish()
 
     def publish(self, *, force=False):
-        if self.rank != 0 or not self.finished or self.published:
+        """Publish once both rank records exist, from whichever rank finishes second.
+
+        The leader also publishes without the peer when its own record carries a
+        reason, or when ``force`` is set at shutdown. Rank records are final once
+        written, and an exclusive lock file lets exactly one rank publish.
+        """
+        if not self.finished or self.published:
             return
         lead_path, peer_path = (self.scope / f"rank-{rank}.json" for rank in (0, 1))
-        if not lead_path.exists() or (not peer_path.exists() and not force):
+        if not lead_path.exists():
             return
         leader = json.loads(lead_path.read_text())
-        peer = json.loads(peer_path.read_text()) if peer_path.exists() else None
         if leader["sample"] is None:
+            # No latency sample, so there is nothing to publish now or later.
+            self.published = True
             return
+        if not peer_path.exists() and not leader["reason"] and not (force and self.rank == 0):
+            return
+        try:
+            os.close(os.open(self.scope / "publish.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            self.published = True
+            return
+        peer = json.loads(peer_path.read_text()) if peer_path.exists() else None
         power = qualify(self.phase, leader, peer)
-        self.write_artifact(leader, power)
-        write_json(self.scope / "published.json", {"power": power})
+        settings = json.loads((self.scope / "device-0.json").read_text())["serving_config"]
+        self.write_artifact(leader, power, settings)
+        write_json(self.scope / "published.json", {"power": power, "publisher_rank": self.rank})
         self.published = True
 
-    def write_artifact(self, leader, power):
+    def shutdown(self):
+        self.finish("window_below_minimum")
+        if self.rank == 0:
+            # The peer may still be writing its record in its own shutdown.
+            deadline = self.clock() + PEER_WAIT_S
+            self.publish()
+            while not self.published and self.clock() < deadline:
+                self.sleep(PEER_POLL_S)
+                self.publish()
+        self.publish(force=self.rank == 0)
+
+    def write_artifact(self, leader, power, settings):
         write_json(
             self.directory / "collector-provenance.json",
             {
@@ -353,7 +386,7 @@ class Observer:
                 "runtime": {"backend": "trtllm", "backend_version": VERSION},
             },
         )
-        write_json(self.directory / "benchmark.json", artifact(self.context, self.settings, leader, power))
+        write_json(self.directory / "benchmark.json", artifact(self.context, settings, leader, power))
 
 
 def qualify(phase, leader, peer):
@@ -501,8 +534,7 @@ def install_hooks(executor_class, context, directory):
     def shutdown_hook(self, *args, **kwargs):
         result = shutdown(self, *args, **kwargs)
         if observer := getattr(self, "_aisim_trtllm_observer", None):
-            observer.finish("window_below_minimum")
-            observer.publish(force=observer.rank == 0)
+            observer.shutdown()
         return result
 
     executor_class._prepare_and_schedule_batch = schedule_hook
