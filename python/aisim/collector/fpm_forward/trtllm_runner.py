@@ -458,10 +458,39 @@ def _validate_coordinates(cell, rows):
         raise ValueError(f"{cell.cell_id} reported a point outside the frozen serving workload")
 
 
+def _check_handshake(scope, leader, peer):
+    """Cross-check the observer's boundary files against both rank records.
+
+    Rank 1 records each boundary completion in ``boundary-<it>-rank1.json`` and
+    holds until rank 0 writes ``boundary-<it>-read.json``. Rank 0 announces the
+    closing iteration in ``closing.json``. Return a reason, or None when both
+    boundaries were read after both ranks completed them.
+    """
+
+    def load(name):
+        try:
+            return json.loads((scope / name).read_text())
+        except (OSError, ValueError):
+            return None
+
+    anchor, closing = leader["anchor"]["iteration"], leader["steps"][-1]["iteration"]
+    if (peer["anchor"]["iteration"], peer["steps"][-1]["iteration"]) != (anchor, closing):
+        return "rank_boundary_mismatch"
+    if load("closing.json") != {"iteration": closing}:
+        return "rank_boundary_mismatch"
+    for iteration, completion in ((anchor, peer["anchor"]), (closing, peer["steps"][-1])):
+        status = (load(f"boundary-{iteration}-read.json") or {}).get("status")
+        if status == "abandoned":
+            return "rank_boundary_timeout"
+        if status != "read" or load(f"boundary-{iteration}-rank1.json") != {"completed_s": completion["completed_s"]}:
+            return "rank_boundary_mismatch"
+    return None
+
+
 def _validate_clock(raw, gpus, *, drive_finished_s=None):
     """Verify the energy counter brackets and the two completion boundaries."""
     rank_paths = sorted(raw.glob("trtllm-*/rank-*.json"))
-    if len(rank_paths) != 2:
+    if len(rank_paths) != 2 or rank_paths[0].parent != rank_paths[1].parent:
         return "rank_boundary_mismatch", None
     leader, peer = (json.loads(path.read_text()) for path in rank_paths)
     if (leader.get("rank"), peer.get("rank")) != (0, 1):
@@ -470,20 +499,24 @@ def _validate_clock(raw, gpus, *, drive_finished_s=None):
     if not start or not end or set(start["energy_mj"]) != gpus or set(end["energy_mj"]) != gpus:
         return "gpu_mapping_unavailable", None
     repeats = len(leader["steps"])
-    if not repeats or len(peer["steps"]) < repeats or not leader["anchor"] or not peer["anchor"]:
+    # Rank 1 finishes at the announced closing boundary, so both ranks record
+    # the same window steps.
+    if not repeats or len(peer["steps"]) != repeats or not leader["anchor"] or not peer["anchor"]:
         return "rank_boundary_mismatch", None
+    if reason := _check_handshake(rank_paths[0].parent, leader, peer):
+        return reason, None
     # The two ranks share the node's monotonic clock. Rank 0 reads NVML for
     # both GPUs, so each read must follow both ranks' boundary completions.
     opening = (leader["anchor"]["completed_s"], peer["anchor"]["completed_s"])
-    closing = (leader["steps"][-1]["completed_s"], peer["steps"][repeats - 1]["completed_s"])
+    closing = (leader["steps"][-1]["completed_s"], peer["steps"][-1]["completed_s"])
     # The opening read must end before either rank schedules the first repeat.
     next_schedule = min(
         opening[0] + leader["steps"][0]["outside_s"],
         opening[1] + peer["steps"][0]["outside_s"],
     )
-    # The next TP completion, when recorded, requires rank 0 to have resumed.
-    # For a terminal window use the end of the serving drive.
-    next_completion = peer["steps"][repeats]["completed_s"] if len(peer["steps"]) > repeats else drive_finished_s
+    # Neither rank records a step after the closing boundary, so the closing
+    # read must end before the serving drive does.
+    next_completion = drive_finished_s
     brackets = (start["before_s"], start["after_s"], end["before_s"], end["after_s"])
     if next_completion is None or not all(
         math.isfinite(stamp) for stamp in (*opening, *closing, *brackets, next_schedule, next_completion)
@@ -650,7 +683,7 @@ def run_cli(args, parser, argv):
         args.model_path,
         args.gpu,
         FPMCollectionOptions.from_args(args),
-        load_instrumentation(BUNDLED_MANIFEST, TRTLLM_RUNTIME_VERSION),
+        load_instrumentation(BUNDLED_MANIFEST, TRTLLM_RUNTIME_VERSION, framework="trtllm"),
         _git_revision(),
         IMAGE_SHA256,
     )
