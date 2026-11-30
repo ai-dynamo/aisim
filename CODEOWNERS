@@ -126,6 +126,7 @@
 /tests/test_agentx_accuracy.py                         @ai-dynamo/aisim-infra-codeowners
 /tests/test_bundled_configs.py                         @ai-dynamo/aisim-infra-codeowners
 /tests/test_fpm_dataset_pin.py                         @ai-dynamo/aisim-infra-codeowners
+/tests/test_pages_api_retry.py                         @ai-dynamo/aisim-infra-codeowners
 /tests/test_ci_qualification.py                        @ai-dynamo/aisim-infra-codeowners
 /tests/test_e2e_accuracy_ui.mjs                        @ai-dynamo/aisim-infra-codeowners
 /tests/test_full_ci_fail_fast.py                       @ai-dynamo/aisim-infra-codeowners
@@ -239,6 +240,7 @@
 /python/aisim/eslint.config.js                         @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_agentx_accuracy.py                         @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_fpm_dataset_pin.py                         @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
+/tests/test_pages_api_retry.py                         @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_stack_discovery.py                         @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-benchmark                        @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/src/aisim/replay/                        @ai-dynamo/aisim-replay-codeowners @ai-dynamo/access-aisim-maintain
