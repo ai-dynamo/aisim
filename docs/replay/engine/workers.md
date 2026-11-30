@@ -422,18 +422,19 @@ which requests can be preempted:
   a consumer that mirrors that recorder skips.
 - vLLM frees the blocks that a running request no longer needs, such as a
   previous state block or the blocks below a sliding window, on the processed
-  token count, which leaves out the tokens of the pass in flight. A block that
-  a request stops needing in pass k is therefore freed when pass k+2 is
-  formed, if the request runs in it, and not when pass k+1 is formed. See
+  token count, which leaves out the tokens of the pass in flight. A block
+  skipped on that basis in pass k is freed when pass k+2 is formed if the
+  request runs in it. See
   [KV cache](kv-cache.md#other-cache-modes). Replay does this on an aggregated
   worker with a grouped cache, except, with prefix caching on, in the
   layouts that the known differences in
   [KV cache](kv-cache.md#other-cache-modes) name: there it
   frees such a block when pass k+1 is formed, one pass earlier than vLLM. A
-  prefill or decode worker with a grouped cache frees such a block when pass
-  k+2 is formed, as vLLM does, in every layout. A
-  [state cache](kv-cache.md#state-cache) frees a previous state copy when pass
-  k+1 is formed on every worker.
+  prefill or decode worker with a grouped cache retires blocks by processed
+  token count when pass k+2 is formed. For a hit inside a state block on an
+  async grouped decode worker, replay releases the copy source at the end of
+  the scheduling pass that takes the copy. A [state cache](kv-cache.md#state-cache)
+  frees a previous state copy when pass k+1 is formed on every worker.
 - With a CPU tier (`kv_cache.host_offload`), vLLM does not free the blocks of a
   request that the pass in flight runs until that pass ends, so it does not
   preempt that request. A running request that needs its blocks waits for the

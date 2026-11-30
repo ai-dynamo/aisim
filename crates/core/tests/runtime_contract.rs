@@ -2045,13 +2045,15 @@ fn full_window_handoffs_reserve_the_first_decode_forward() {
     spec.engine["decode"]["rank"]["kv_cache_capacity_bytes"] = 64.into();
     let report = run_within_60_s(spec);
     assert_eq!(report.request_counts.completed_requests, 0);
-    assert!(
-        report
-            .per_request
-            .iter()
-            .all(|record| record.destination_reserved_ms.is_none()
-                && record.terminal_status == aisim_core::replay::ReplayTerminalStatus::Failed)
-    );
+    for id in ["q0", "q1", "q2", "q3"] {
+        let request = record(&report, id);
+        assert!(request.destination_reserved_ms.is_none(), "{id}");
+        assert_eq!(
+            request.terminal_status,
+            aisim_core::replay::ReplayTerminalStatus::Failed,
+            "{id}"
+        );
+    }
 }
 
 #[test]

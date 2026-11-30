@@ -118,6 +118,8 @@ struct SelfPreemption {
     point: (u64, GroupedPoolState, usize),
     /// The sequence length and the computed tokens at the preemption.
     progress: (usize, usize),
+    /// Usable prefix tokens at the most recent readmission.
+    admitted_cached_tokens: usize,
     /// Whether the self-preemption before it had the same point and progress.
     repeated: bool,
 }
@@ -3356,13 +3358,15 @@ impl VllmCore {
                         && let Some(request) = self.state.requests.get_mut(&uuid)
                     {
                         let progress = (request.sequence.len(), computed_tokens);
-                        let repeated = request
-                            .self_preemption
-                            .as_deref()
+                        let last = request.self_preemption.as_deref();
+                        let repeated = last
                             .is_some_and(|last| last.point == point && last.progress == progress);
+                        let admitted_cached_tokens =
+                            last.map_or(0, |last| last.admitted_cached_tokens);
                         request.self_preemption = Some(Box::new(SelfPreemption {
                             point,
                             progress,
+                            admitted_cached_tokens,
                             repeated,
                         }));
                     }
@@ -3758,23 +3762,13 @@ impl VllmCore {
             // It alone has transfer rules.
             let records_self_preemption = self.kv_manager.grouped_transfer().is_some();
             let prefill_cost = match decision {
-                AdmissionDecision::Admit { .. }
-                    if records_self_preemption && self.defers_readmission(uuid, now_ms) =>
+                AdmissionDecision::Admit { prefill_cost }
+                    if records_self_preemption
+                        && self.defers_readmission(uuid, now_ms, prefill_cost.cached_tokens) =>
                 {
                     break;
                 }
-                AdmissionDecision::Admit { prefill_cost } => {
-                    if records_self_preemption
-                        && let Some(last) = self
-                            .state
-                            .requests
-                            .get_mut(&uuid)
-                            .and_then(|request| request.self_preemption.as_deref_mut())
-                    {
-                        last.repeated = false;
-                    }
-                    prefill_cost
-                }
+                AdmissionDecision::Admit { prefill_cost } => prefill_cost,
                 AdmissionDecision::Wait => {
                     // vLLM starts a load whose blocks fit and steps past the
                     // request. Replay holds a window restore back until the
@@ -4300,7 +4294,9 @@ impl VllmCore {
     /// self-preemption can repeat at one time without end. A request that
     /// preempted itself twice at this time, with the same sequence length and
     /// computed tokens, the same pool state and the same number of running
-    /// requests, waits until the time, the pool state or that number changes.
+    /// requests, waits until one of these changes or it can resume from a
+    /// longer prefix. A state published during a pass becomes usable in the
+    /// next pass, including when its physical block was already cached.
     /// vLLM repeats the turn until a transfer finishes. On a prefill worker
     /// the end of a transfer frees the blocks of its source (V31
     /// `sched:3155-3158`, V32 `sched:3232-3235`). By default vLLM schedules
@@ -4309,13 +4305,15 @@ impl VllmCore {
     /// `sched:1275-1282`). In byte mode vLLM and replay both keep a
     /// preempted request waiting until its whole sequence fits, so the
     /// repeated turn is a block-mode case.
-    fn defers_readmission(&self, uuid: Uuid, now_ms: f64) -> bool {
+    fn defers_readmission(&self, uuid: Uuid, now_ms: f64, cached_tokens: usize) -> bool {
         self.state
             .requests
             .get(&uuid)
             .and_then(|request| request.self_preemption.as_deref())
             .is_some_and(|last| {
-                last.repeated && Some(last.point) == self.self_preemption_point(now_ms)
+                last.repeated
+                    && cached_tokens <= last.admitted_cached_tokens
+                    && Some(last.point) == self.self_preemption_point(now_ms)
             })
     }
 
@@ -4693,11 +4691,16 @@ impl VllmCore {
             // decode rank an allocation that does not fit behind the pass in
             // flight stops, and the next pass tries it on the computed count
             // (see `in_flight_requests`), so this check counts from it.
-            let window_start = if self.kv_manager.grouped_transfer().is_some() {
-                effective_computed_before
-            } else {
-                self.kv_manager
-                    .processed_tokens(&request.sequence.lease, effective_computed_before)
+            let window_start = match self.kv_manager.grouped_transfer() {
+                // A loaded block lease already has nulls below its transfer
+                // window. Recomputing the last token does not allocate them.
+                Some(rules) if request.recompute_tokens > 0 && pool.block_pool().is_some() => {
+                    effective_computed_before.max(rules.transfer_tokens(prompt_len))
+                }
+                Some(_) => effective_computed_before,
+                None => self
+                    .kv_manager
+                    .processed_tokens(&request.sequence.lease, effective_computed_before),
             };
             if let Some(blocks) = pool.block_pool() {
                 let required = pool
@@ -4957,6 +4960,10 @@ impl VllmCore {
                 });
             // A grouped handoff already recorded its local hit at reservation.
             // Readmission after preemption reports the fresh cache lookup.
+            if let Some(last) = request.self_preemption.as_deref_mut() {
+                last.admitted_cached_tokens = cached_prefix_tokens;
+                last.repeated = false;
+            }
             let reused_input_tokens = if request.num_preemptions == 0 {
                 *request
                     .cached_prefix_tokens
@@ -5967,6 +5974,67 @@ mod state_cache_tests {
 
     fn step(core: &mut VllmCore) -> EnginePassResult {
         core.try_execute_hidden_pass(0.0).unwrap()
+    }
+
+    #[test]
+    fn grouped_self_preemption_waits_for_a_useful_state_reveal_at_the_same_time() {
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
+            for same_prefix in [false, true] {
+                let mut args = super::super::grouped_tests::fine_grained_core(version).args;
+                args.worker_type = WorkerType::Decode;
+                args.kv_cache_capacity_bytes = Some(16 * 8);
+                for group in &mut args.kv_cache_groups {
+                    group.transfer_bytes_per_block = Some(group.page_size_bytes);
+                }
+                let mut core = VllmCore::new(args);
+                let producer = submit(&mut core, 93_020, 13, 1);
+                assert_eq!(step(&mut core).admissions.len(), 1);
+                core.drop_request_at(producer, None, None);
+                let first = if same_prefix { 0 } else { 1_000 };
+                let id = core.receive(DirectRequest {
+                    uuid: Some(Uuid::from_u128(93_021)),
+                    tokens: (first..first + 33).collect(),
+                    max_output_tokens: 1,
+                    ..Default::default()
+                });
+                for _ in 0..2 {
+                    core.state.transition_to_running(id);
+                    core.state.preempt_uuid(id).unwrap();
+                }
+                let point = core.self_preemption_point(0.0).unwrap();
+                let request = core.state.requests.get_mut(&id).unwrap();
+                let hidden = core
+                    .kv_manager
+                    .get_native_prefill_cost(&request.sequence.sequence, &request.sequence.lease);
+                assert_eq!(hidden.cached_tokens, 0);
+                // Record two prior attempts with the same pool, progress and cold admission.
+                request.self_preemption = Some(Box::new(SelfPreemption {
+                    point,
+                    progress: (33, 16),
+                    repeated: true,
+                    admitted_cached_tokens: 0,
+                }));
+                assert!(core.defers_readmission(id, 0.0, hidden.cached_tokens));
+                core.kv_manager.begin_step();
+                assert_eq!(core.self_preemption_point(0.0), Some(point));
+                let request = &core.state.requests[&id];
+                let revealed = core
+                    .kv_manager
+                    .get_native_prefill_cost(&request.sequence.sequence, &request.sequence.lease);
+                assert_eq!(revealed.cached_tokens, if same_prefix { 12 } else { 0 });
+                let pass = step(&mut core);
+                assert_eq!(pass.admissions.len(), usize::from(same_prefix));
+                if same_prefix {
+                    assert_eq!(
+                        (
+                            pass.admissions[0].uuid,
+                            pass.admissions[0].reused_input_tokens
+                        ),
+                        (id, 12)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

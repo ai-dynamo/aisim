@@ -2261,7 +2261,9 @@ impl VllmKvManager {
                 };
                 let free = pool.capacity_blocks() - pool.active_blocks();
                 let state_copy = coordinator.destination_state_copy_blocks(lease, prompt, transfer);
-                if coordinator.destination_admission_blocks(pool, &hit, computed, prompt) > free
+                // Both admission checks and the physical load use the transferred position.
+                // vLLM backs off one token for logits only after the load completes.
+                if coordinator.destination_admission_blocks(pool, &hit, transfer, prompt) > free
                     || (coordinator.destination_load_blocks(pool, &hit, transfer, prompt) as u64)
                         .saturating_add(self.grouped_inflight_need)
                         .saturating_add(local_prefill_need)
@@ -2280,7 +2282,7 @@ impl VllmKvManager {
                     prompt,
                     transfer,
                     transfer,
-                    computed,
+                    transfer,
                     None,
                 ) {
                     // Undo the pin, so that the hit blocks return to the
@@ -2411,33 +2413,25 @@ impl VllmKvManager {
         }
     }
 
-    /// The bytes that a grouped destination of `prompt_tokens` needs, with no
-    /// local hit, for the first forward after its load: from the transferred
-    /// tokens to the whole prompt, without an admission cap. So a window
-    /// group needs the blocks inside the window of the first token that the
-    /// decode rank computes, and a full-attention group every block of the
-    /// prompt. The whole pool must hold that forward, so a destination whose
-    /// count is above the whole pool can never run. vLLM's test of the whole
-    /// prompt with the loaded tokens computed, which the default
-    /// `scheduler_reserve_full_isl` turns on (V32 `vllm/config/scheduler.py:190`,
-    /// V31 `:191`, v0.33 `:190`; V32 `vllm/v1/core/kv_cache_manager.py:522-539`,
-    /// V31 `:519-536`, v0.33 `:531-548`), is the one that
-    /// `reserve_grouped_destination` makes, with its local hit and the
-    /// admission cap of a window group. `None` without a grouped cache.
+    /// The cold destination footprint without the per-request admission cap.
+    /// Block mode loads the window at the transferred position and pads skipped
+    /// pages with null blocks (v0.32 `single:292-313`). Byte mode accounts for
+    /// the first forward at the post-load computed position. The reservation
+    /// also checks the capped whole-prompt count with its local hit
+    /// (v0.31 `mgr:519-536`, v0.32 `mgr:522-539`, v0.33 `mgr:531-548`).
     pub(crate) fn grouped_destination_required_bytes(&self, prompt_tokens: usize) -> Option<u64> {
         let grouped = self.grouped.as_ref()?;
         let rules = self
             .grouped_transfer
             .as_ref()
             .expect("a grouped destination needs the transfer rules of a decode rank");
-        let computed = rules.computed_after_load(prompt_tokens);
         // A prompt that the pool cannot project never fits.
         Some(match grouped.block_pool() {
             Some(pool) => grouped
-                .projected_blocks(computed, prompt_tokens)
+                .projected_blocks(rules.transfer_tokens(prompt_tokens), prompt_tokens)
                 .map_or(u64::MAX, |blocks| pool.bytes(blocks)),
             None => grouped
-                .required_bytes(computed, prompt_tokens)
+                .required_bytes(rules.computed_after_load(prompt_tokens), prompt_tokens)
                 .unwrap_or(u64::MAX),
         })
     }

@@ -2787,6 +2787,46 @@ fn grouped_destination_with_a_window_group_in_block_mode_holds_only_the_window_b
 }
 
 #[test]
+fn grouped_full_window_load_holds_the_pages_pulled_before_recomputing_the_last_token() {
+    let mut window = group("window", 16, 100, Some(128));
+    window.prefix_cacheable = Some(true);
+    window.transfer_bytes_per_block = Some(100);
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for (prompt, pages) in [(142, 9), (143, 8), (144, 8), (159, 8)] {
+            let id = Uuid::from_u128(1641);
+            let handoff = HandoffId::new(Uuid::from_u128(1642));
+            let mut args = prefix_core(vec![window.clone()], 2_000, 256, 16, version).args;
+            args.worker_type = WorkerType::Prefill;
+            let mut source = VllmCore::new(args.clone());
+            let timing = hold_grouped_source(&mut source, handoff, id.as_u128(), prompt);
+            assert_eq!(timing.state_bytes, pages * 100, "{version} {prompt}");
+
+            args.worker_type = WorkerType::Decode;
+            for capacity in [2_000, pages * 100] {
+                args.kv_cache_capacity_bytes = Some(capacity as u64);
+                let mut core = VllmCore::new(args.clone());
+                assert_eq!(
+                    reserve_grouped(&mut core, handoff, pd_request(id.as_u128(), prompt, 1)),
+                    Some(0),
+                    "{version} {prompt} {capacity}"
+                );
+                assert_eq!(
+                    block_pool(&core).active_blocks(),
+                    pages,
+                    "{version} {prompt}"
+                );
+                activate(&mut core, handoff);
+                assert_eq!(core.state.requests[&id].num_computed_tokens, prompt - 1);
+                let mut trace = TraceCollector::default();
+                let mut step = 0;
+                assert_eq!(step_pd(&mut core, &mut trace, &mut step), 1);
+                assert!(core.is_drained());
+            }
+        }
+    }
+}
+
+#[test]
 fn grouped_destination_rejects_a_prompt_that_cannot_fit() {
     // 4,999 transferred tokens need three attention blocks and five fixed
     // blocks, and the pool holds four.
@@ -3984,6 +4024,56 @@ fn grouped_destination_in_byte_mode_waits_for_its_whole_prompt_with_no_load_in_f
     activate(&mut core, second);
     drain_pd(&mut core, &mut trace, &mut step, 3);
     assert!(core.is_drained());
+}
+
+#[test]
+fn grouped_byte_load_compares_the_current_payload_with_earlier_reservations() {
+    let mut groups = vec![
+        group("full", 4, 100, None),
+        group("window", 4, 100, Some(2)),
+    ];
+    for group in &mut groups {
+        group.prefix_cacheable = Some(true);
+        group.transfer_bytes_per_block = Some(100);
+    }
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for (pages, second_fits) in [(6, false), (7, true), (8, true)] {
+            let mut args = pd_core(groups.clone(), pages * 100, 32, WorkerType::Decode, None).args;
+            args.vllm_version = Some(version.into());
+            let mut core = VllmCore::new(args);
+            let first = HandoffId::new(Uuid::from_u128(1714));
+            let second = HandoffId::new(Uuid::from_u128(1716));
+            assert_eq!(
+                reserve_grouped(&mut core, first, pd_request(1713, 5, 1)),
+                Some(2)
+            );
+            // Each load takes two full-attention pages and one window page.
+            // Its first pass may still need the preceding window page.
+            assert_eq!(grouped_pool(&core).used_bytes(), 300);
+            assert_eq!(core.kv_manager.grouped_inflight_need(), 100);
+            let next = reserve_grouped(&mut core, second, pd_request(1715, 5, 1));
+            assert_eq!(next, second_fits.then_some(2), "{version} {pages}");
+            assert_eq!(
+                grouped_pool(&core).used_bytes(),
+                if second_fits { 600 } else { 300 }
+            );
+            assert_eq!(
+                core.kv_manager.grouped_inflight_need(),
+                if second_fits { 200 } else { 100 }
+            );
+            if second_fits {
+                activate(&mut core, first);
+                activate(&mut core, second);
+                let mut trace = TraceCollector::default();
+                let mut step = 0;
+                assert_eq!(
+                    drain_pd(&mut core, &mut trace, &mut step, pages as usize),
+                    2
+                );
+                assert!(core.is_drained());
+            }
+        }
+    }
 }
 
 #[test]
@@ -5839,7 +5929,7 @@ fn grouped_prefix_without_chunked_prefill_budgets_the_uncached_tokens() {
 /// Full-attention and state groups of 16-token blocks, a 4-token hash unit
 /// and a pool of five blocks: the blocks of one 34-token request, as vLLM's
 /// startup check counts them (3 + 2).
-fn fine_grained_core(version: &str) -> VllmCore {
+pub(super) fn fine_grained_core(version: &str) -> VllmCore {
     let mut full = group("full", 16, 8, None);
     full.prefix_cacheable = Some(true);
     let mut state = state("state", 8, 1);

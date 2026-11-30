@@ -2245,8 +2245,8 @@ fn groups_of_one_spec_hit_jointly_and_set_the_junction_together() {
 fn groups_of_one_spec_hit_inside_a_block_only_jointly() {
     // With fine-grained hits, single:794-828 probes the hash boundaries of the
     // first partial block for every group of the spec at once. Group a holds
-    // two full blocks, group b one full block and the partial entry at 96.
-    // No boundary inside the second block is cached in both, so vLLM hits 64.
+    // two full blocks and a partial key at 96. Group b holds one full block
+    // and a different partial key at 80. Only token 64 is common to both.
     let groups = two_full_groups_and_a_state();
     for version in [
         VllmRuleVersion::V0_31_0,
@@ -2259,8 +2259,11 @@ fn groups_of_one_spec_hit_inside_a_block_only_jointly() {
         let mut kv = kv_pool(&groups, 16);
         let pool = kv.block_pool_mut().unwrap();
         seed_many(pool, 0, 16, &[64, 128]);
-        seed_many(pool, 1, 16, &[64, 96]);
-        seed_many(pool, 2, 16, &[64, 96]);
+        seed_many(pool, 1, 16, &[64]);
+        seed_inside(pool, &[0], 16, 64, 96);
+        seed_inside(pool, &[1], 16, 64, 80);
+        seed_many(pool, 2, 16, &[64]);
+        seed_inside(pool, &[2], 16, 64, 96);
         let hit = coordinator.find_longest_hit(pool, &lease(200, 16), 200);
         assert_eq!((hit.tokens, hit.junction_tokens), (64, 0), "{version:?}");
         assert_eq!(
@@ -2275,6 +2278,18 @@ fn groups_of_one_spec_hit_inside_a_block_only_jointly() {
             hit.per_group[2],
             GroupHitBlocks::State(Some(key(2, 16, 64)))
         );
+        seed_inside(pool, &[1], 16, 64, 96);
+        let hit = coordinator.find_longest_hit(pool, &lease(200, 16), 200);
+        assert_eq!(hit.tokens, 96, "{version:?}");
+        for g in [0, 1] {
+            assert_eq!(
+                hit.per_group[g],
+                GroupHitBlocks::Attention(vec![
+                    Some(key(g as u16, 16, 64)),
+                    Some(key(g as u16, 16, 96))
+                ])
+            );
+        }
     }
 }
 

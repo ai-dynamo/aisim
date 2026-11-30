@@ -73,10 +73,11 @@ block included. When the prefill stops one token short, the transferred prompt
 leaves out the last prompt token, as the [request flow](#handoff) shows.
 `fixed_bytes` holds one block of each state group and the window blocks of
 each group with a `sliding_window`. Such a group moves only the blocks of the
-transferred prompt inside the window of the next token. A held load's
-reservation follows the window admission cap. Its first forward can need
-an additional window page, including an earlier page when a full transfer
-recomputes the last prompt token. With `T` transferred
+transferred prompt inside the window of the next token. Block mode pads
+skipped pages with null blocks at the transferred position. A full load keeps
+that padding when the first decode pass recomputes the last prompt token.
+Byte mode budgets that pass at the recompute position, which can include one
+earlier window page. With `T` transferred
 tokens, the connector moves
 `cdiv(T, block) - floor(max(0, T - window + 1) / block)` blocks. `block` is the
 group's own `block_size_tokens`. The bytes of one block come from the profile's
@@ -151,8 +152,12 @@ The 0.31.0 conversion checks the remote LBHNC layout alone. A memory probe
 without a connector leaves the serving permute option open.
 Search skips pairs with incompatible workers. Contradictory observations within
 a selected worker's profile raise a configuration error.
-Grouped prefill and decode workers require a nonempty original prompt. A one-token
-prompt is valid even when the decode worker receives zero remote tokens. See vLLM v0.31.0
+Grouped prefill and decode workers require a nonempty original prompt. For a
+cold one-token prompt, the connector transfers the one-token payload even with
+Mamba state. Decode credits zero computed tokens and recomputes that prompt
+token, following the full-prompt rule in vLLM v0.32.0
+[`scheduler.py:3163-3173`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py#L3163-L3173).
+For the prompt-length check, see vLLM v0.31.0
 [`input_processor.py:516-517`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/engine/input_processor.py#L516-L517),
 vLLM v0.32.0
 [`input_processor.py:565-566`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/input_processor.py#L565-L566)
