@@ -208,9 +208,13 @@ this producer. The cell selects these rules, not the artifact:
   prompt offsets, consecutive request IDs, start and completion times, and
   the chunks that prepared the prefixes. A point with zero seed tokens skips
   preparation.
-  Discarded prefill forwards report the population variance of the complete
-  prompt lengths of their scheduled prefill requests. When every request ran,
-  the collector verifies that variance against the recorded prompts.
+  Scheduled prefill variance uses the requests' complete prompt lengths.
+  Scheduled decode variance uses their KV context lengths at that step.
+  The collector checks discarded forwards against those lengths, including
+  the possible pairs in a partial batch. Larger anonymous subsets can leave
+  multiple assignments consistent with the recorded totals. Queue snapshots
+  are optional. Every reported variance must be finite and nonnegative,
+  and an empty or one-request population has zero variance.
   Each repetition has its own index and an increasing attempt number. Prefill
   records one forward. Decode records two forwards for the full batch, with
   one fewer KV token per request in the first. The reader verifies each

@@ -1221,6 +1221,10 @@ def test_glm_seed_matches_the_injected_requests_of_its_slots(tmp_path, phase, fa
         (False, -3, "variance"),
         (True, 256, None),
         (True, 1024, None),
+        (True, 2304, None),
+        (True, 0, "variance"),
+        (True, 1, "variance"),
+        (True, 257, "variance"),
         (True, 2305, "variance"),
         (True, float("inf"), "variance"),
         (True, float("nan"), "variance"),
@@ -1296,37 +1300,155 @@ def test_glm_cold_prefill_identifies_the_prompt_of_each_measurement(tmp_path, re
     _check_altered_repetition(tmp_path, cell, payload, artifact, repeat_measurement, "cold prefill" if reused else None)
 
 
+def _insert_discarded_decode(record, overlap=False):
+    repetitions = record["repetitions"]
+    for fpm in repetitions[0]["fpms"]:
+        fpm["benchmark_sample"]["forward_index"] -= 3  # Make room before the next accepted warmup.
+    previous = repetitions[0]["fpms"][-1]["benchmark_sample"]
+    rejected = copy.deepcopy(repetitions[1])
+    for repetition in repetitions[1:]:
+        repetition["attempt"] += 1
+    rejected.pop("role")
+    rejected.pop("repetition")
+    rejected["rejection_reason"] = "missing actual graph dispatch receipt"
+    rejected["dispatches"][-1] = None
+    rejected["fpms"][-1]["benchmark_sample"]["cudagraph"] = {"status": "unavailable"}
+    start = previous["timing"]["end_monotonic"]
+    for step, fpm in enumerate(rejected["fpms"]):
+        sample = fpm["benchmark_sample"]
+        sample["forward_index"] = previous["forward_index"] + 2 - int(overlap) + step
+        sample["timing"].update(start_monotonic=start, end_monotonic=start + fpm["wall_time"])
+        start += fpm["wall_time"]
+    record["rejected_repetitions"] = [rejected]
+    return rejected
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_discarded_decode_reserves_its_preparation_forward_after_the_previous_attempt(tmp_path, overlap):
     cell = glm_cell("decode")
     payload = glm_native_payload("decode", points=[DECODE_POINTS[0]])
     _glm_producer_shape(tmp_path)("decode", payload)
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
-
-    def insert_rejection(record):
-        repetitions = record["repetitions"]
-        for fpm in repetitions[0]["fpms"]:
-            fpm["benchmark_sample"]["forward_index"] -= 3  # Make room before the next accepted warmup.
-        previous = repetitions[0]["fpms"][-1]["benchmark_sample"]
-        rejected = copy.deepcopy(repetitions[1])
-        for repetition in repetitions[1:]:
-            repetition["attempt"] += 1
-        rejected.pop("role")
-        rejected.pop("repetition")
-        rejected["rejection_reason"] = "missing actual graph dispatch receipt"
-        rejected["dispatches"][-1] = None
-        rejected["fpms"][-1]["benchmark_sample"]["cudagraph"] = {"status": "unavailable"}
-        start = previous["timing"]["end_monotonic"]
-        for step, fpm in enumerate(rejected["fpms"]):
-            sample = fpm["benchmark_sample"]
-            sample["forward_index"] = previous["forward_index"] + 2 - int(overlap) + step
-            sample["timing"].update(start_monotonic=start, end_monotonic=start + fpm["wall_time"])
-            start += fpm["wall_time"]
-        record["rejected_repetitions"] = [rejected]
-
     _check_altered_repetition(
-        tmp_path, cell, payload, artifact, insert_rejection, "discarded forward" if overlap else None
+        tmp_path,
+        cell,
+        payload,
+        artifact,
+        lambda r: _insert_discarded_decode(r, overlap),
+        "discarded forward" if overlap else None,
     )
+
+
+@pytest.mark.parametrize("step", [0, 1])
+@pytest.mark.parametrize(
+    ("context", "variance", "error"),
+    [
+        (8192, 0, None),
+        (8192, 1, "variance"),
+        (8192, -1, "variance"),
+        (8192, "omit", "variance"),
+        (8193, 0.25, None),
+        (8193, 0, "variance"),
+        (8193, 7, "variance"),
+    ],
+)
+def test_glm_discarded_decode_variance_matches_the_context_step(tmp_path, step, context, variance, error):
+    cell = glm_cell("decode")
+    payload = glm_native_payload("decode", points=[{**DECODE_POINTS[1], "total_kv_read_tokens": context}])
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def alter(record):
+        scheduled = _insert_discarded_decode(record)["fpms"][step]["scheduled_requests"]
+        if variance == "omit":
+            del scheduled["var_decode_kv_tokens"]
+        else:
+            scheduled["var_decode_kv_tokens"] = variance
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, alter, error)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    ("location", "population", "field", "count", "value", "error"),
+    [
+        ("warmup", "scheduled", "inactive", 0, 0, None),
+        ("warmup", "scheduled", "inactive", 0, 1, "variance"),
+        ("warmup", "scheduled", "inactive", 0, "omit", "variance"),
+        ("warmup", "scheduled", "inactive", 0, None, "variance"),
+        ("retained", "scheduled", "inactive", 0, -1, "variance"),
+        ("warmup", "queued", "prefill", 0, 0, None),
+        ("warmup", "queued", "prefill", 0, 2, "variance"),
+        ("warmup", "queued", "decode", 1, 1, "variance"),
+        ("warmup", "queued", "decode", 1, 0, None),
+        ("warmup", "queued", "prefill", 2, 1, None),
+        ("warmup", "queued", "decode", 2, -1, "variance"),
+        ("warmup", "queued", "prefill", 2, float("nan"), "variance"),
+        ("warmup", "queued", "decode", 2, float("inf"), "variance"),
+        ("warmup", "queued", "prefill", 2, "1", "variance"),
+        ("warmup", "queued", "decode", 2, False, "variance"),
+        ("warmup", "queued", "prefill", 2, "omit", None),
+        ("warmup", "no-queue", "decode", 0, "omit", None),
+        ("retained", "queued", "prefill", 1, 3, "variance"),
+        ("retained-copy", "queued", "decode", 2, 1, None),
+        ("retained-copy", "queued", "decode", 2, 4, "retained var_decode_kv_tokens"),
+    ],
+)
+def test_glm_validates_recorded_population_variances(tmp_path, phase, location, population, field, count, value, error):
+    cell = glm_cell(phase)
+    payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
+    _glm_producer_shape(tmp_path)(phase, payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def alter(record):
+        fpm = (
+            payload["results"][0]["fpms"][0] if location.startswith("retained") else record["repetitions"][0]["fpms"][0]
+        )
+        if population == "no-queue":
+            fpm.pop("queued_requests", None)
+            return
+        if population == "scheduled":
+            metrics = fpm["scheduled_requests"]
+            key = "var_decode_kv_tokens" if phase == "prefill" else "var_prefill_length"
+        else:
+            key = "var_prefill_length" if field == "prefill" else "var_decode_kv_tokens"
+            metrics = fpm["queued_requests"] = {
+                "num_prefill_requests": 0,
+                "sum_prefill_tokens": 0,
+                "var_prefill_length": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0,
+            }
+            metrics[f"num_{field}_requests"] = count
+            metrics["sum_prefill_tokens" if field == "prefill" else "sum_decode_kv_tokens"] = 64 * count
+        if value == "omit":
+            del metrics[key]
+        else:
+            metrics[key] = value
+        if location == "retained-copy":
+            measured = {**metrics, key: 1}
+            record["repetitions"][-1]["fpms"][-1]["queued_requests"] = measured
+            fpm["benchmark_measurement"]["raw_fpms"][-1]["queued_requests"] = measured
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, alter, error)
+
+
+def test_glm_decode_variance_accounts_for_each_possible_advanced_context():
+    possible = native_artifact._glm_variance_possible
+    # With three equal prompts, a total one token above their sum identifies one advanced request.
+    assert possible([4095] * 4, 3, 2 / 9, total=3 * 4095 + 1, advance=True)
+    assert not possible([4095] * 4, 3, 0, total=3 * 4095 + 1, advance=True)
+    # Advancing either one of these two distinct prompts leaves the same sum and two possible variances.
+    for variance in (0, 1):
+        assert possible([4095, 4096, 8192], 2, variance, total=8192, advance=True)
+        assert not possible([4095, 4096, 8192], 2, variance, total=8192)
+    assert not possible([4095, 4096, 8192], 2, 0.25, total=8192, advance=True)
+    # Three of six distinct slots may have advanced. Their original lengths must have a realizable sum.
+    prompts = [4, 8, 20, 32, 48, 64]
+    variance = statistics.pvariance([5, 9, 21, 32, 48, 64])
+    assert possible(prompts, 6, variance, total=179, advance=True)
+    assert not possible(prompts, 6, variance + 1 / 3, total=179, advance=True)
 
 
 @pytest.mark.parametrize(

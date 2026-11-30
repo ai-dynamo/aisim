@@ -15,6 +15,7 @@ import re
 import secrets
 import stat
 import statistics
+import sys
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Mapping
@@ -964,22 +965,113 @@ def _validate_glm_chunks(
 
 def _glm_decode_context_possible(prompts: list[int], count: int, total: int, *, first_step: bool = False) -> bool:
     """Each of these distinct requests reads its prompt length or that length plus one."""
-    advance = 0 if first_step else count
-    if not sum(prompts[:count]) <= total <= sum(prompts[-count:]) + advance:
+    return _glm_subset_sum_possible(prompts, count, total if first_step else total - count, total)
+
+
+def _glm_subset_sum_possible(prompts: list[int], count: int, low: int, high: int) -> bool:
+    if high < sum(prompts[:count]) or low > sum(prompts[-count:]):
         return False
     if count == len(prompts) or prompts[-1] - prompts[0] <= 1:
         return True
     if count == 1:
-        return any(prompt <= total <= prompt + advance for prompt in prompts)
+        return any(low <= prompt <= high for prompt in prompts)
     # Match subset sums on two halves of the producer's at-most-32-request batch.
     middle = len(prompts) // 2
     for left_count in range(max(0, count - (len(prompts) - middle)), min(count, middle) + 1):
         right = sorted(map(sum, combinations(prompts[middle:], count - left_count)))
         for left in combinations(prompts[:middle], left_count):
-            remainder = total - sum(left)
-            position = bisect_left(right, remainder - advance)
-            if position < len(right) and right[position] <= remainder:
+            subtotal = sum(left)
+            position = bisect_left(right, low - subtotal)
+            if position < len(right) and right[position] <= high - subtotal:
                 return True
+    return False
+
+
+def _glm_observed_variances(fpm: dict, path: Path) -> None:
+    """The scheduled metrics are native evidence. Older records can omit queue observations."""
+    for name in ("scheduled_requests", "queued_requests"):
+        if name == "queued_requests" and name not in fpm:
+            continue
+        metrics = fpm.get(name)
+        if not isinstance(metrics, dict):
+            raise ValueError(f"invalid GLM {name} observations: {path}")
+        for count_key, field in (
+            ("num_prefill_requests", "var_prefill_length"),
+            ("num_decode_requests", "var_decode_kv_tokens"),
+        ):
+            if name == "queued_requests" and field not in metrics:
+                continue
+            count, value = metrics.get(count_key), metrics.get(field)
+            if (
+                type(value) not in (int, float)
+                or not 0 <= value <= sys.float_info.max
+                or (count_key in metrics and (type(count) is not int or count < 0 or (count <= 1 and value != 0)))
+            ):
+                raise ValueError(f"GLM {name}.{field} contradicts its request count or population variance: {path}")
+
+
+def _glm_variance_possible(
+    prompts: list[int], count: int, variance: float, *, total: int | None = None, advance: bool = False
+) -> bool:
+    """Prefill measures full prompts. Each decode request reads its prompt or one additional token."""
+    span = prompts[-1] - prompts[0] + int(advance)
+    upper_bound = span**2 / 4
+    if total is not None:
+        upper_bound = (count * (prompts[-1] + int(advance)) - total) * (total - count * prompts[0]) / count**2
+    if variance > upper_bound * (1 + 1e-9):
+        return False
+    if variance == 0:
+        if total is None:
+            return max(Counter(prompts).values()) >= count
+        value, remainder = divmod(total, count)
+        return remainder == 0 and prompts.count(value) + (prompts.count(value - 1) if advance else 0) >= count
+    if count == 1:
+        return False
+    distinct = len(set(prompts))
+    if min(count, len(prompts) - count) <= 2:
+        groups = combinations(prompts, count)
+    elif distinct <= 2:
+        low, high = prompts[0], prompts[-1]
+        least = max(0, count - prompts.count(low))
+        most = min(count, prompts.count(high)) if low != high else 0
+        groups = ((low,) * (count - n) + (high,) * n for n in range(least, most + 1))
+    else:
+        # The archive omits request IDs for chunks. Avoid enumerating large anonymous subsets.
+        return True
+    for group in groups:
+        original = sum(group)
+        observed_total = original if total is None else total
+        advanced = observed_total - original
+        if not 0 <= advanced <= (count if advance else 0):
+            continue
+        # Advancing a request of length p adds 2*p + 1 to the sum of squares.
+        base = count * (sum(p * p for p in group) + advanced) - observed_total**2
+        lower, upper = sum(group[:advanced]), sum(group[count - advanced :])
+        if lower == upper:
+            shifts = (lower,)
+        elif len(set(group)) == 2:
+            shifts = range(lower, upper + 1, group[-1] - group[0])
+        elif min(advanced, count - advanced) <= 2:
+            shifts = map(sum, combinations(group, advanced))
+        elif count == len(prompts):
+            # For a known full batch the reported variance determines the sum of the advanced prompts.
+            target = (variance * count**2 - base) / (2 * count)
+            margin = variance * 1e-9 * count
+            nearby = range(max(lower, math.floor(target - margin) - 1), min(upper, math.ceil(target + margin) + 1) + 1)
+            sums = [s for s in nearby if math.isclose(variance, (base + 2 * count * s) / count**2, rel_tol=1e-9)]
+            if sums and _glm_subset_sum_possible(prompts, advanced, sums[0], sums[-1]):
+                return True
+            continue
+        else:
+            # Which requests advanced is also anonymous. Their smallest and largest sums bound the variance.
+            low_var, high_var = ((base + 2 * count * s) / count**2 for s in (lower, upper))
+            if low_var <= variance <= high_var or any(
+                math.isclose(variance, v, rel_tol=1e-9) for v in (low_var, high_var)
+            ):
+                return True
+            continue
+        if any(math.isclose(variance, (base + 2 * count * shift) / count**2, rel_tol=1e-9) for shift in shifts):
+            return True
     return False
 
 
@@ -1003,6 +1095,7 @@ def _validate_glm_rejected_outputs(
         )
     if not isinstance(stage.get("fpms"), list):
         raise ValueError(f"invalid GLM rejected forwards: {path}")
+    all_advanced = False
     for fpm in stage["fpms"]:
         scheduled = fpm.get("scheduled_requests") if isinstance(fpm, dict) else None
         if not isinstance(scheduled, dict):
@@ -1017,15 +1110,24 @@ def _validate_glm_rejected_outputs(
             or (fresh == 0) != decode
         ):
             raise ValueError(f"GLM rejected forward contradicts its recorded phase or scheduled requests: {path}")
+        _glm_observed_variances(fpm, path)
         remaining -= decodes
         if decode:
-            variance = scheduled.get("var_decode_kv_tokens", 0)
-            if remaining < 0 or (decodes == 1 and (type(variance) not in (int, float) or variance != 0)):
-                raise ValueError(f"GLM rejected forward contradicts its request count or variance: {path}")
+            if remaining < 0:
+                raise ValueError(f"GLM rejected forward contradicts its request count: {path}")
             # Each request gets two pure or mixed decode steps, reading p or p+1 cached tokens.
             context = scheduled.get("sum_decode_kv_tokens")
-            if type(context) is not int or not _glm_decode_context_possible(prompts, decodes, context):
+            if type(context) is not int:
                 raise ValueError(f"GLM rejected decode context contradicts the recorded prompts: {path}")
+            base_total = context - decodes if all_advanced else context
+            if not _glm_decode_context_possible(prompts, decodes, base_total, first_step=all_advanced):
+                raise ValueError(f"GLM rejected decode context contradicts the recorded prompts: {path}")
+            if not _glm_variance_possible(
+                prompts, decodes, scheduled["var_decode_kv_tokens"], total=base_total, advance=not all_advanced
+            ):
+                raise ValueError(f"GLM rejected decode variance contradicts its recorded prompts and context: {path}")
+            # After a full-batch decode, every request that can still run is on its second decode step.
+            all_advanced = all_advanced or decodes == len(prompts)
             if prompts[0] == prompts[-1]:
                 advanced = context - decodes * prompts[0]
                 available_contexts[prompts[0]] -= decodes - advanced
@@ -1037,19 +1139,8 @@ def _validate_glm_rejected_outputs(
                 available_contexts.subtract(p + offset for p in prompts)
             if any(value < 0 for value in available_contexts.values()):
                 raise ValueError(f"GLM rejected decode contexts contradict the remaining request steps: {path}")
-        else:
-            # Dynamo measures complete prompt lengths. An anonymous subset's variance is bounded by its range.
-            observed = scheduled.get("var_prefill_length")
-            upper = (prompts[-1] - prompts[0]) ** 2 / 4
-            if (
-                type(observed) not in (int, float)
-                or not 0 <= observed <= upper * (1 + 1e-9)
-                or (prefills == 1 and observed != 0)
-                or (
-                    prefills == len(prompts) and not math.isclose(observed, statistics.pvariance(prompts), rel_tol=1e-9)
-                )
-            ):
-                raise ValueError(f"GLM rejected prefill variance contradicts the recorded prompt lengths: {path}")
+        elif not _glm_variance_possible(prompts, prefills, scheduled["var_prefill_length"]):
+            raise ValueError(f"GLM rejected prefill variance contradicts the recorded prompt lengths: {path}")
         tokens = fresh + decodes
         sample = fpm.get("benchmark_sample")
         graph = sample.get("cudagraph") if isinstance(sample, dict) else None
@@ -1065,6 +1156,7 @@ def _validate_glm_rejected_outputs(
         forward = sample.get("forward_index") if isinstance(sample, dict) else None
         events.append((tokens, graph, forward))
     receipts = stage["dispatches"]
+    last_full = max((i for i, (tokens, _, _) in enumerate(events) if tokens == len(prompts)), default=-1)
 
     def matches(event: int, output: int) -> bool:
         if event >= len(events):
@@ -1072,15 +1164,17 @@ def _validate_glm_rejected_outputs(
         tokens, graph, _ = events[event]
         if counts[output] != tokens:
             return False
-        # Before the first pure decode, every positive output was a prefill chunk.
-        # If those chunks spent every scheduled token, each request still reads its initial prompt.
-        if (
-            decode
-            and event == 0
-            and all(count == low for count, (low, _) in zip(counts[:output], chunks, strict=False))
+        # A later full-batch decode needs every request still alive. Earlier decodes can only be first steps.
+        # At the first pure forward, earlier chunks that spent every token also leave every request unadvanced.
+        if decode and (
+            event < last_full
+            or (event == 0 and all(count == low for count, (low, _) in zip(counts[:output], chunks, strict=False)))
         ):
-            context = stage["fpms"][0]["scheduled_requests"]["sum_decode_kv_tokens"]
-            if not _glm_decode_context_possible(prompts, tokens, context, first_step=True):
+            scheduled = stage["fpms"][event]["scheduled_requests"]
+            context = scheduled["sum_decode_kv_tokens"]
+            if not _glm_decode_context_possible(
+                prompts, tokens, context, first_step=True
+            ) or not _glm_variance_possible(prompts, tokens, scheduled["var_decode_kv_tokens"], total=context):
                 return False
         if graph is None:
             return True
@@ -1363,19 +1457,17 @@ def _validate_glm_repetitions(
                 or any(not _same(fpm["scheduled_requests"].get(key), value) for key, value in expected.items())
             ):
                 raise ValueError(f"{error}: missing or invalid forward for {role} {index}: {path}")
-            scheduled_requests = fpm["scheduled_requests"]
-            observed = scheduled_requests.get(variance_field)
-            if (
-                type(observed) not in (int, float)
-                or not math.isfinite(observed)
-                or observed < 0
-                or not math.isclose(observed, variance, rel_tol=1e-9, abs_tol=1e-9)
-            ):
+            _glm_observed_variances(fpm, path)
+            observed = fpm["scheduled_requests"][variance_field]
+            if not math.isclose(observed, variance, rel_tol=1e-9):
                 raise ValueError(f"{error}: {variance_field} contradicts the recorded per-request lengths: {path}")
             if index == len(repetitions) - 1 and step == len(steps) - 1:
-                retained_workload = retained[0]["scheduled_requests"]
-                if not _same(retained_workload.get(variance_field), observed):
-                    raise ValueError(f"{error}: retained {variance_field} differs from the final measurement: {path}")
+                _glm_observed_variances(retained[0], path)
+                for group in ("scheduled_requests", "queued_requests"):
+                    saved, last = retained[0].get(group, {}), fpm.get(group, {})
+                    for field in ("var_prefill_length", "var_decode_kv_tokens"):
+                        if field in saved and field in last and not _same(saved[field], last[field]):
+                            raise ValueError(f"{error}: retained {field} differs from the final measurement: {path}")
             sample = fpm.get("benchmark_sample")
             forward = sample.get("forward_index") if isinstance(sample, dict) else None
             if type(forward) is not int or forward <= previous_forward or not _same(sample.get("sample_index"), step):
