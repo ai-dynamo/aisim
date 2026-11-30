@@ -167,9 +167,13 @@ iteration and end before either rank schedules the first window iteration.
 The closing read must start after both ranks complete the closing iteration and
 end before `drive_finished_s`, because neither rank records a later step. Rank
 0 cannot schedule its next iteration until its own read returns, so these
-checks cannot detect an NVML stall on rank 0. The two read brackets together
-must therefore cover at most 1% of the energy window. A failed check reports
-`ambiguous_energy_boundaries`.
+checks cannot detect an NVML stall on rank 0. Rank 0 also waits for rank 1's
+closing completion before the closing read, and that wait is idle time inside
+the window. The two read brackets plus that closing wait must therefore cover
+at most 1% of the energy window. The opening wait ends before the window
+starts and is not counted. `acceptance.json` records `nvml_read_s`,
+`closing_wait_s` and `idle_budget_used`, the fraction of that 1% used. A
+failed check reports `ambiguous_energy_boundaries`.
 
 The observer publishes `benchmark.json` and `collector-provenance.json` in the
 pod directory as relative symlinks through `.aisim-published/current`. The

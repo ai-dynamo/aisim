@@ -115,6 +115,9 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
                 assert clock["boundary_displacement_s"] == pytest.approx(0.005)
                 assert clock["common_energy_window_s"] == pytest.approx(2.305)
                 assert clock["nvml_read_s"] == pytest.approx(0.01)
+                # Both ranks reach the closing completion together, so only the reads use the budget.
+                assert clock["closing_wait_s"] == 0
+                assert clock["idle_budget_used"] == pytest.approx(0.01 / 0.02305)
 
     parquet, rows, summary = publish_campaign(plan, arms, tmp_path / "systems")
     assert parquet.is_file()
@@ -194,7 +197,36 @@ def test_direct_rank_records_pass_the_clock_check(tmp_path):
     reason, details = _validate_clock(_clock_files(tmp_path), {"GPU-0", "GPU-1"}, drive_finished_s=10.0)
     assert reason is None
     assert details["nvml_read_s"] == pytest.approx(0.002)
+    assert details["closing_wait_s"] == pytest.approx(0.01)
     assert details["common_energy_window_s"] == pytest.approx(2.209)
+    assert details["idle_budget_used"] == pytest.approx(0.012 / 0.02209)
+
+
+def _window(outside=0.01):
+    """Both ranks anchored at 1.0 with 10 steps of 0.22 s; the last completes at 3.2."""
+    return {
+        "leader": _rank(0, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=outside),
+        "peer": _rank(1, 1.0, [1.0 + 0.22 * i for i in range(1, 11)], outside=outside),
+    }
+
+
+def test_closing_wait_shares_the_read_budget(tmp_path):
+    # 8 ms of reads and a 15 ms closing wait each fit in the 22 ms budget, but not together.
+    root = _clock_files(tmp_path, **_window(), start=(1.0, 1.004), end=(3.215, 3.219))
+    reason, details = _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0)
+    budget = 0.01 * details["common_energy_window_s"]
+    assert details["nvml_read_s"] == pytest.approx(0.008) and details["nvml_read_s"] < budget
+    assert details["closing_wait_s"] == pytest.approx(0.015) and details["closing_wait_s"] < budget
+    assert details["idle_budget_used"] > 1
+    assert reason == "ambiguous_energy_boundaries"
+
+
+def test_long_closing_wait_is_ambiguous(tmp_path):
+    root = _clock_files(tmp_path, **_window(), start=(1.0, 1.001), end=(3.3, 3.301))
+    reason, details = _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0)
+    assert details["nvml_read_s"] == pytest.approx(0.002)
+    assert details["closing_wait_s"] == pytest.approx(0.1)
+    assert reason == "ambiguous_energy_boundaries"
 
 
 @pytest.mark.parametrize(

@@ -77,7 +77,8 @@ def _supplied(parser, args, argv):
     return {dest for dest, value in vars(parsed).items() if value is not unset}
 
 
-# The two NVML read brackets together may cover at most 1% of the energy window.
+# The two NVML read brackets plus rank 0's closing wait for rank 1 may cover
+# at most 1% of the energy window.
 MAX_NVML_READ_FRACTION = 0.01
 
 
@@ -530,17 +531,24 @@ def _validate_clock(raw, gpus, *, drive_finished_s=None):
     # Rank 0 schedules its next pass only after its own read returns, so the
     # ordering checks cannot expose an NVML stall on rank 0. Bound it directly.
     nvml_read = (start["after_s"] - start["before_s"]) + (end["after_s"] - end["before_s"])
+    # Rank 0 waits for rank 1's closing completion before the closing read, so
+    # that wait is idle time inside the window. It shares the read budget. The
+    # opening wait ends before the window starts and is not charged.
+    closing_wait = max(0.0, end["before_s"] - max(closing))
+    budget = MAX_NVML_READ_FRACTION * duration
     details = {
         "boundary_displacement_s": displacement,
+        "closing_wait_s": closing_wait,
         "common_energy_window_s": duration,
         "nvml_read_s": nvml_read,
+        "idle_budget_used": (nvml_read + closing_wait) / budget if budget > 0 else None,
         "opening_rank_times_s": opening,
         "closing_rank_times_s": closing,
     }
     # Rev 6.1 records counter-read displacement for the publication review.
     if (
         duration < 2
-        or nvml_read > MAX_NVML_READ_FRACTION * duration
+        or nvml_read + closing_wait > budget
         or not max(opening) <= start["before_s"] <= start["after_s"] <= next_schedule
         or not max(closing) <= end["before_s"] <= end["after_s"] <= next_completion
     ):
