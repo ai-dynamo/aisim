@@ -13,9 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from aisim.fpm_contract import FPM_POWER_WINDOW_REL_TOL
-from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 from collector.fpm_forward.config import FPMCollectionOptions, add_fpm_arguments, reject_fpm_arguments_without_fpm
 from collector.fpm_forward.database import (
     POWER_WINDOW_MEASUREMENT_POLICY,
@@ -25,10 +22,17 @@ from collector.fpm_forward.database import (
     validate_formal_database_commit,
     write_formal_database,
 )
-from collector.fpm_forward.native_artifact import select_native_measurements, validate_native_collection
+from collector.fpm_forward.native_artifact import (
+    COLLECTOR_PROVENANCE_FILENAME,
+    select_native_measurements,
+    validate_native_collection,
+)
 from collector.fpm_forward.planner import BackendPolicy, FPMCell
 from collector.fpm_forward.runtime_memory import saved_plan_identity
 from collector.fpm_forward.types import ParallelTopology
+
+from aisim.fpm_contract import FPM_POWER_WINDOW_REL_TOL
+from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
 from .test_fpm_profile_collection import _argv, _plan, _profile, no_models_or_timing_data  # noqa: F401
 
@@ -646,7 +650,7 @@ def test_trtllm_power_fixture_publishes_schema_eight(tmp_path):
 @pytest.mark.parametrize(
     ("field", "replacement", "message"),
     [
-        ("schema_version", 2, "schema-3"),
+        ("schema_version", 2, "schema-2 artifacts are not admitted for backend 'trtllm'"),
         ("timing_boundary", "different_boundary", "timing boundary"),
         ("producer", {"trtllm_package_version": "1.3.0rc29", "bundle_sha256": "b" * 64}, "frozen runtime bundle"),
         ("serving_config", {"enable_iter_perf_stats": True}, "pinned serving settings"),
@@ -657,6 +661,21 @@ def test_trtllm_power_fixture_rejects_wrong_producer_evidence(tmp_path, field, r
     _edit_ranks(cell_dir, lambda payload: payload.update({field: replacement}))
     with pytest.raises(ValueError, match=message):
         aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+
+
+def test_sglang_schema_two_is_not_admitted_for_publication(tmp_path):
+    # A direct collector caller cannot route a backend without a trusted native producer into schema 7.
+    plan, cell, cell_dir = _write_cell(tmp_path, phase="prefill", dp=2, schema_version=2)
+    plan.backend = "sglang"
+    for provenance in (cell_dir / "raw").glob(f"*/{COLLECTOR_PROVENANCE_FILENAME}"):
+        record = json.loads(provenance.read_text())
+        record["runtime"] = {"backend": "sglang", "backend_version": "0.5.9"}
+        provenance.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'sglang'"):
+        aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'sglang'"):
+        validate_native_collection(cell, cell_dir / "raw", expected_backend="sglang", expected_attempt_id="attempt")
+    assert not (tmp_path / "systems").exists()
 
 
 def test_local_power_must_match_the_synchronized_group_copy(tmp_path):
