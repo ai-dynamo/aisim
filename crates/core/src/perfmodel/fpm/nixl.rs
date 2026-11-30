@@ -13,6 +13,7 @@ mod heads;
 mod layout;
 mod registry;
 mod roster;
+mod transfer_widths;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -749,6 +750,8 @@ pub(crate) struct NixlIdentity {
     pub(crate) disable_hma: Option<String>,
     pub(crate) measured_mamba: bool,
     pub(crate) recorded_groups: Option<Vec<Value>>,
+    // Each complete raw observation may establish the connector's per-group byte counts.
+    pub(crate) raw_transfer_widths: Vec<Vec<u64>>,
     pub(crate) complete_pp1_groups: bool,
     pub(crate) rank_page_size: Option<u64>,
     pub(crate) recorded_memory: Value,
@@ -785,6 +788,7 @@ impl NixlIdentity {
             cache_groups.and_then(Value::as_array),
             &identity.recorded_groups,
         ) {
+            identity.check_transfer_widths(selected)?;
             // Checkpoint markers were recorded by the original grouped importer. A fresh
             // projection must preserve even a measured zero in the groups it will save.
             for (group, observed) in selected.iter().zip(measured) {
@@ -1143,6 +1147,12 @@ impl NixlIdentity {
                 roster::check_measured_workers(artifacts.iter().map(|a| &a["evidence"]))?;
             }
             let mut phase_groups: BTreeMap<Option<&str>, Self> = BTreeMap::new();
+            if identified
+                && let Some(widths) =
+                    transfer_widths::observed(artifacts.iter().map(|a| &a["evidence"]))
+            {
+                self.raw_transfer_widths.push(widths);
+            }
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
                 if rank["kind"].as_str() == Some("worker") {
@@ -1410,7 +1420,28 @@ impl NixlIdentity {
         Ok(())
     }
 
+    fn check_transfer_widths(&self, groups: &[Value]) -> Result<(), AicError> {
+        const FIELD: &str = "transfer_bytes_per_block";
+        // Before the transfer writer existed, saved profiles omitted every width even for
+        // measurable DS records. Once a profile declares bytes, it must match the whole vector.
+        if groups.iter().any(|g| !g[FIELD].is_null())
+            && self.raw_transfer_widths.iter().any(|widths| {
+                groups.len() != widths.len()
+                    || groups
+                        .iter()
+                        .zip(widths)
+                        .any(|(g, &n)| g[FIELD].as_u64() != Some(n))
+            })
+        {
+            return Err(conflict(FIELD));
+        }
+        Ok(())
+    }
+
     pub(crate) fn selected_groups(&mut self, groups: &Value) -> Result<(), AicError> {
+        if let Some(groups) = groups.as_array() {
+            self.check_transfer_widths(groups)?;
+        }
         if let Some(page) = self.rank_page_size
             && groups
                 .as_array()

@@ -94,7 +94,11 @@ _VIEW_FIELDS = ("shape", "stride_bytes", "element_size_bytes", "block_axis", "ke
 _HYBRID_RAW_WRITER_IMPORTS = {
     "instrumentation.vllm_033": "059f68d424a47f87b22d91bfbbd7d20119acb49f5040d9ef047781a785074fc9",
     "instrumentation.hooks": "2323ea740d3c3c214bef01d52ed63908d16230f7d6d0876c9d59944d0e9f5d27",
-    "instrumentation.observer": "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
+}
+# Both the archived observer and its successor write the complete v0.33 allocation plan.
+_HYBRID_RAW_OBSERVERS = {
+    "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
+    "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
 }
 
 
@@ -1163,6 +1167,7 @@ def _validate_raw_cache(worker: dict[str, Any]) -> None:
         and binding.get("status") == "verified"
         and binding["classes"]["worker_class"] == "instrumentation.vllm_033.ObservedWorker"
         and all(imports.get(module, {}).get("sha256") == sha for module, sha in _HYBRID_RAW_WRITER_IMPORTS.items())
+        and imports.get("instrumentation.observer", {}).get("sha256") in _HYBRID_RAW_OBSERVERS
     )
     raw_config = worker.get("raw_cache_config", {})
     for group in raw_config.get("groups", []):
@@ -2185,7 +2190,6 @@ def _configuration(
                 release,
                 worker,
             )
-            _validate_raw_cache(worker)
             transfer_outcomes.append(_transfer_outcome(worker["cache"], release))
 
             geometry = [
@@ -2228,6 +2232,10 @@ def _configuration(
             # The evidence checks of a vLLM 0.33.0 phase run after the checks above, so a refusal of one of those
             # keeps its text.
             runtime_evidence.validate_phase(phase, workers, schedulers, bundle.manifest["runtime"]["source_files"])
+        # An indexed hybrid capture first reconciles each raw record with its own process and peers.
+        # Then check GPU placement and the complete allocation plan where its writer is known.
+        for _, worker in sorted(workers.items()):
+            _validate_raw_cache(worker)
     # The import of one phase writes the transfer bytes only for a phase with prefix caching. Another record gets no
     # value, and the result gives the reason in its own key, outside the provenance and the profile.
     transfer_bytes = _merged_transfer_bytes(transfer_outcomes)

@@ -1008,6 +1008,8 @@ registers for the layers of a model with Mamba layers and a ring, the group ID
 of a shared region, the SSM and scratch marks, and the regions that one block
 of each cache group reads. The runtime probe import computes the
 `transfer_bytes_per_block` of each cache group from them.
+`crates/core/src/perfmodel/fpm/nixl/transfer_widths.rs` adapts the same region rules
+to verify these byte counts against the worker records before compacting or replaying a profile.
 `python/aisim/tests/unit/collector/test_runtime_observations.py` holds the
 tests of this rule.
 
@@ -1019,7 +1021,7 @@ tests of this rule.
 Copyright contributors to the vLLM project. Licensed under Apache-2.0:
 https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE
 
-This is a modified Python adaptation, restricted to storage of whole block
+These are modified Python and Rust adaptations, restricted to storage of whole block
 rows, MLA attention layers, Mamba groups of two or more layers and a ring. No
 upstream method body is copied. The identified upstream revision has no root
 NOTICE file. The repository's Apache-2.0 LICENSE supplies the license text, and

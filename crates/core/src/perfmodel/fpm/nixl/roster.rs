@@ -942,7 +942,14 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
         && binding["classes"]["worker_class"] == "instrumentation.vllm_033.ObservedWorker"
         && HYBRID_RAW_WRITER_IMPORTS
             .iter()
-            .all(|&(module, sha)| binding["imports"][module]["sha256"] == sha);
+            .all(|&(module, sha)| binding["imports"][module]["sha256"] == sha)
+        && matches!(
+            binding["imports"]["instrumentation.observer"]["sha256"].as_str(),
+            Some(
+                "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839"
+                    | "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116"
+            )
+        );
     if complete_plan && raw.get("tensor_allocations").is_none() {
         return Err(capacity_conflict());
     }
@@ -1048,7 +1055,7 @@ fn check_v032_gpu_allocator(record: &Value, runner: &Value) -> Option<bool> {
     }
 }
 
-const HYBRID_RAW_WRITER_IMPORTS: [(&str, &str); 3] = [
+const HYBRID_RAW_WRITER_IMPORTS: [(&str, &str); 2] = [
     (
         "instrumentation.vllm_033",
         "059f68d424a47f87b22d91bfbbd7d20119acb49f5040d9ef047781a785074fc9",
@@ -1056,10 +1063,6 @@ const HYBRID_RAW_WRITER_IMPORTS: [(&str, &str); 3] = [
     (
         "instrumentation.hooks",
         "2323ea740d3c3c214bef01d52ed63908d16230f7d6d0876c9d59944d0e9f5d27",
-    ),
-    (
-        "instrumentation.observer",
-        "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
     ),
 ];
 

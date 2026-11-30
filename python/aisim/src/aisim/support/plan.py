@@ -52,7 +52,7 @@ class _PlannerVersion(IntEnum):
     BEFORE_WINDOW_STARTUP_BOUND = auto()
     BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
     BEFORE_COLD_REASON = auto()
-    BEFORE_CONVOLUTION_GEOMETRY_CHECK = auto()
+    BEFORE_NATIVE_GEOMETRY_CHECK = auto()
     CURRENT = auto()
 
 
@@ -158,7 +158,7 @@ def _probe_observed_resources(request: SupportRequest) -> dict[str, Any] | None:
 
 
 def _configs(
-    request: SupportRequest, root: Path, *, grouped_cold: bool = False, restore_unchecked_convolution: bool = False
+    request: SupportRequest, root: Path, *, grouped_cold: bool = False, restore_unchecked_geometry: bool = False
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[dict[str, int]], str | None]:
     historical_warm = False
     preset = request.parallelism()
@@ -207,10 +207,10 @@ def _configs(
                         request,
                         deployment,
                         worker["scheduler"]["max_batched_tokens"],
-                        raise_geometry_error=restore_unchecked_convolution,
+                        raise_geometry_error=restore_unchecked_geometry,
                     )
                 except GroupedPrefixGeometryError:
-                    # Reconstruct the warm pilot written before the native convolution check.
+                    # These planners did not apply the native geometry check to convolution or P/D workers.
                     historical_warm = True
             worker.setdefault("kv_cache", {})["prefix_caching"] = (
                 not grouped_cold and reason is None and not historical_warm
@@ -430,7 +430,7 @@ def _plan_documents(
         request,
         root,
         grouped_cold=grouped_cold,
-        restore_unchecked_convolution=planner == _PlannerVersion.BEFORE_CONVOLUTION_GEOMETRY_CHECK,
+        restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
     )
     commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
     runtime_prerequisite = (

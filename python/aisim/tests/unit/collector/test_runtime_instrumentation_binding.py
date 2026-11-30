@@ -402,7 +402,17 @@ def test_custom_v033_worker_may_package_the_stock_observer_without_using_its_raw
 
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
+    # The indexed v0.33 schema requires its raw copy even when the worker is custom.
+    # A saved observation from that worker can retain just its bound GPU views.
     worker = next(a["evidence"] for a in result["provenance"]["artifacts"] if a["evidence"]["kind"] == "worker")
+    for item in result["provenance"]["artifacts"]:
+        if item["evidence"]["kind"] == "worker":
+            del item["evidence"]["raw_cache_config"]
+    captures._mutate(path, lambda r: r.pop("raw_cache_config") if r["kind"] == "worker" else None, derive=False)
+    assert validate_observations(path, launches)["tp2"]["diagnostics"] == [
+        captures._raw_refusal("prefill", "worker", 0, "missing")
+    ]
     assert "raw_cache_config" not in worker
     assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
+    result["resources"]["runtime_memory"]["provenance"] = json.dumps(result["provenance"])
     _merge_resources([result["resources"]], {}, source_references=True)

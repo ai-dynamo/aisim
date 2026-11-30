@@ -2119,20 +2119,29 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
             raw.clear()
         record.setdefault("raw_cache_config", {})["tensor_allocations"] = raw
 
-    _mutate(path, edit)
+    _mutate(path, edit, derive=False)
     imported = validate_observations(path, launch)["tp2"]
     resources = original["resources"]
     for artifact in original["provenance"]["artifacts"]:
         edit(artifact["evidence"])
+        assert artifact["evidence"] == json.loads((path.parent / artifact["path"]).read_text())
     memory = resources["runtime_memory"]
     memory["provenance"] = json.dumps(original["provenance"])
-    if plan in ("reordered", "scalar_only", "mixed", "mixed_reversed", "device_resident", "scalar_device_resident"):
+    valid = plan in ("reordered", "scalar_only", "mixed", "mixed_reversed", "device_resident", "scalar_device_resident")
+    if version == "0.33.0":
+        # The indexed hybrid writer preserves the exact ordered raw copy. Older or custom
+        # standalone observations can retain a projection of the same bound allocations.
+        kind = "scheduler" if plan == "bound_host_resident" else "worker"
+        assert imported["diagnostics"] == [_raw_refusal("decode", kind, 0, "tensor_allocations")]
+    elif valid:
         assert imported["status"] == "complete", imported["diagnostics"]
-        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
-        _merge_resources([resources], {}, source_references=True)
     else:
         assert imported["status"] == "incomplete"
         assert "cache allocation" in " ".join(imported["diagnostics"])
+    if valid:
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
+    else:
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
         with pytest.raises(ValueError, match="kv_cache_bytes"):
@@ -4823,19 +4832,20 @@ def test_v033_raw_cache_config_refuses_each_malformed_value(tmp_path, layout, ki
 @pytest.mark.parametrize("kind", ["worker", "scheduler"])
 @pytest.mark.parametrize("value", [1, True])
 def test_v033_raw_tensor_allocation_number_one_is_no_boolean(tmp_path, kind, value):
-    # Group 3 of glm_tp4 lies one byte further in every worker, so its allocation offset is 1.
+    # Move the adjacent byte-typed indexer and latent allocations together, preserving their
+    # disjoint pages in every worker. The indexer then has integer offset 1.
     path, launches = observation_fixture(tmp_path, layout="glm_tp4")
 
     def move(record):
         if record["kind"] == "worker":
             cache = record["cache"]
-            (allocation,) = [
-                item for item in cache["tensor_allocations"] if item["layers"] == cache["groups"][3]["layer_names"]
-            ]
-            allocation["offset"] += 1
-            for name in allocation["layers"]:
-                for view in cache["layer_tensors"][name]:
-                    view["storage_offset_bytes"] += 1
+            for allocation in cache["tensor_allocations"]:
+                if allocation["layers"][0] in cache["groups"][4]["layer_names"]:
+                    allocation["offset"] += 1
+                    for name in allocation["layers"]:
+                        for view in cache["layer_tensors"][name]:
+                            assert view["element_size_bytes"] == 1
+                            view["storage_offset_bytes"] += 1
 
     _mutate(path, move)
 
@@ -5973,7 +5983,8 @@ def test_live_v033_observer_requires_its_complete_raw_allocation_plan(tmp_path, 
     source.write_text(json.dumps(worker))
     reference["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
     path.write_text(json.dumps(index))
-    with pytest.raises(ValueError, match="raw cache allocation"):
+    detail = "missing" if field == "raw_cache_config" else "tensor_allocations"
+    with pytest.raises(ValueError, match=f"prefill worker of DP rank 0 and TP rank 0: {_RAW}{detail}"):
         _import(campaign)
     with pytest.raises(ValueError, match="kv_cache_bytes"):
         _runtime.nixl_worker_observations(json.dumps([worker]), None)
@@ -6332,6 +6343,8 @@ def test_archived_sd_glm_probe_imports_memory_without_nixl_transfer_bytes(tmp_pa
 
 @pytest.mark.parametrize("fault", ["sd", "missing-source", "patched-source", "wrong-shape", "wrong-size"])
 def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_path, fault):
+    from aisim import _runtime
+
     path, launches = observation_fixture(tmp_path, layout="glm_tp4")
 
     def edit(record):
@@ -6356,6 +6369,13 @@ def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
     assert all("transfer_bytes_per_block" not in group for group in result["resources"]["cache_groups"])
+    # An unavailable split on one enabled rank leaves the entire observation without a
+    # measured width. A standalone profile can still declare its own sizes.
+    resources = result["resources"]
+    declared = [{**group, "transfer_bytes_per_block": 0} for group in resources["cache_groups"]]
+    _runtime.GroupedPdObservation(
+        "prefill", (resources["runtime_memory"]["provenance"], None, "auto"), groups=json.dumps(declared)
+    )
     assert ("source" if fault.endswith("source") else "DS convolution") in result["transfer_bytes_reason"]
 
 
@@ -6644,6 +6664,68 @@ def _shift_group(index, *, tp=None):
                         view["storage_offset_bytes"] += 4096
 
     return edit
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_selected_transfer_widths_match_the_measured_regions_before_compaction(tmp_path, phase):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    _mutate(path, _shift_group(3))
+    imported = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+    )
+    resources = imported["resources"]
+    groups = resources["cache_groups"]
+    field = "transfer_bytes_per_block"
+    measured = [g[field] for g in groups]
+    assert measured == [18_452_480] * 4 + [30_889_344, 1_204_352]
+    evidence = (resources["runtime_memory"]["provenance"], None, "auto")
+
+    for values in [measured, [None] * len(groups), LIVE_TRANSFER_BYTES, [*measured[:-1], None], [*measured[:-1], 0]]:
+        selected = [{k: v for k, v in group.items() if k != field} for group in groups]
+        for group, nbytes in zip(selected, values, strict=True):
+            if nbytes is not None:
+                group[field] = nbytes
+        cell = {**resources, "cache_groups": selected}
+        if values == measured or all(n is None for n in values):
+            # Profiles saved before the optional transfer writer had no widths.
+            _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(selected))
+            _merge_resources([cell], {}, source_references=True)
+        else:
+            with pytest.raises(ValueError, match=field):
+                _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(selected))
+            with pytest.raises(ValueError, match=field):
+                _merge_resources([cell], {}, source_references=True)
+
+
+@pytest.mark.parametrize("observer", ["archived", "packaged"])
+def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
+    from aisim import _runtime
+
+    fixture = FIXTURES / "glm53flash_vllm_0330_probe"
+    worker = json.loads(next(fixture.rglob("runtime-observation-worker-dp0-tp0-pp0.json")).read_text())
+    root = (
+        next(fixture.rglob("instrumentation/manifest.json")).parent
+        if observer == "archived"
+        else Path(runtime_observations.__file__).parent / "runtime"
+    )
+    binding = worker["instrumentation_binding"]
+    for module in ("instrumentation.vllm_033", "instrumentation.hooks", "instrumentation.observer"):
+        relative = module.replace(".", "/") + ".py"
+        digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        binding["files"][relative] = binding["imports"][module]["sha256"] = digest
+    runtime_observations._validate_raw_cache(worker)
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+    for field in ("offset", "tensor_allocations"):
+        changed = copy.deepcopy(worker)
+        raw = changed["raw_cache_config"]
+        del (raw if field == "tensor_allocations" else raw["tensor_allocations"][0])[field]
+        with pytest.raises(ValueError, match="raw cache allocation"):
+            runtime_observations._validate_raw_cache(changed)
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.nixl_worker_observations(json.dumps([changed]))
 
 
 @pytest.mark.parametrize(

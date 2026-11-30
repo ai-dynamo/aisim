@@ -5079,6 +5079,49 @@ def test_saved_pilots_cannot_be_changed_to_warm_for_historically_cold_geometry(g
 
 
 @reads_saved_config
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("checkpoint_blocks", [None, 0])
+def test_saved_single_role_warm_plan_keeps_its_original_cache_bound(
+    grouped_case, tmp_path, capsys, role, checkpoint_blocks
+):
+    from aisim.support.plan import check_plan
+
+    version = "0.32.0"
+    profile = _with_prefix_evidence(_with_state_group(grouped_case[0]), version=version)
+    for deployment in profile["deployments"]:
+        deployment["worker_type"] = role
+        if checkpoint_blocks is None:
+            for group in deployment["resources"]["cache_groups"]:
+                group.pop("prefill_checkpoint_blocks", None)
+    _onboarding_plan(profile, tmp_path, capsys, version, worker_type=role)
+    root = tmp_path / "collection"
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    manifest = root / "support-plan.json"
+    worker = root / "worker.yaml"
+    plan = json.loads(manifest.read_bytes())
+    fragment = yaml.safe_load(worker.read_bytes())
+    cache = fragment["engine"]["workers"][role]["kv_cache"]
+    assert cache["prefix_caching"] is (checkpoint_blocks is not None)
+    assert plan["resources"]["request_peak_cache_bytes"] == 1_984
+    check_plan(request, root)
+
+    # The earlier writer counted 16 full, 11 window and one state block of 64 bytes.
+    # Both state profiles passed its prefix checks, including the one without the checkpoint field.
+    cache["prefix_caching"] = True
+    worker.write_text(yaml.safe_dump(fragment, sort_keys=False))
+    plan["generated_files_sha256"]["worker.yaml"] = hashlib.sha256(worker.read_bytes()).hexdigest()
+    plan["fpm"].pop("prefix_caching_reason", None)
+    plan["resources"]["request_peak_cache_bytes"] = 1_792
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    check_plan(request, root)
+
+    plan["resources"]["request_peak_cache_bytes"] += 1
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    with pytest.raises(ValueError, match="support-plan.json was modified"):
+        check_plan(request, root)
+
+
+@reads_saved_config
 def test_saved_warm_convolution_pilots_verify_with_their_original_geometry(grouped_case, tmp_path, capsys, monkeypatch):
     from aisim import _runtime
     from aisim.support import plan as plan_module
