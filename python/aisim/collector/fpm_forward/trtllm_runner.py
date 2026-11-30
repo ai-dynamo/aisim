@@ -33,11 +33,15 @@ from .trtllm_plan import (
     DECODE_KV_TOLERANCE,
     IMAGE,
     IMAGE_SHA256,
+    MODEL,
     MODEL_REVISION,
     OPTION_DESTS,
     POINTS,
     build_plan,
 )
+
+# Sizes and SHA-256 of every file in the pinned checkpoint, from Hugging Face.
+MODEL_MANIFEST = Path(__file__).with_name("trtllm_model_manifest.json")
 
 # Arguments run_cli reads itself, besides the FPMCollectionOptions flags.
 _CLI_DESTS = frozenset(
@@ -62,6 +66,52 @@ MAX_NVML_READ_FRACTION = 0.01
 
 def _save(path, payload):
     path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(16 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_snapshot(snapshot, manifest_path=None):
+    """Check every staged checkpoint file against the pinned revision's sizes and SHA-256."""
+    manifest_bytes = Path(manifest_path or MODEL_MANIFEST).read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if (manifest.get("model"), manifest.get("revision")) != (MODEL, MODEL_REVISION):
+        raise ValueError(f"the checkpoint manifest does not describe {MODEL}@{MODEL_REVISION}")
+    expected = manifest["files"]
+    allowed = set(expected) | set(manifest["documentation"])
+    problems = {
+        # Hidden directories hold download metadata that the engine never reads.
+        "unexpected": sorted(
+            entry.name
+            for entry in snapshot.iterdir()
+            if entry.name not in allowed and not (entry.name.startswith(".") and entry.is_dir())
+        ),
+        "missing": sorted(name for name in expected if not (snapshot / name).is_file()),
+    }
+    problems["wrong size"] = sorted(
+        name
+        for name, entry in expected.items()
+        if name not in problems["missing"] and (snapshot / name).stat().st_size != entry["size"]
+    )
+    started = time.monotonic()
+    if not any(problems.values()):
+        # Hash all files in full; hashlib releases the GIL, so storage bounds the time.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            digests = dict(zip(expected, pool.map(lambda name: _sha256(snapshot / name), expected), strict=True))
+        problems["wrong sha256"] = sorted(name for name, entry in expected.items() if digests[name] != entry["sha256"])
+    found = "; ".join(f"{kind}: {', '.join(names)}" for kind, names in problems.items() if names)
+    if found:
+        raise ValueError(f"the staged checkpoint is not {MODEL}@{MODEL_REVISION} ({found})")
+    return {
+        "model_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "model_files_verified": len(expected),
+        "model_hash_seconds": time.monotonic() - started,
+    }
 
 
 def _port(port=0):
@@ -603,21 +653,12 @@ def run_cli(args, parser):
         parser.error(f"TRT-LLM FPM requires the local Qwen3-32B-FP8 snapshot at {MODEL_REVISION}")
     if not bindings.is_dir() or not sidecar_python.is_file():
         parser.error("TRT-LLM runtime bindings or sidecar Python are missing")
-    model_bytes = (snapshot / "config.json").read_bytes()
-    model_config = json.loads(model_bytes)
-    quantization = model_config.get("quantization_config", {})
-    if (
-        model_config.get("model_type") != "qwen3"
-        or model_config.get("torch_dtype") != "bfloat16"
-        or quantization.get("quant_method") != "fp8"
-        or quantization.get("weight_block_size") != [128, 128]
-    ):
-        parser.error("the snapshot does not describe the pinned FP8 Qwen3 checkpoint")
+    model_receipt = verify_snapshot(snapshot)
     root = Path(args.fpm_artifact_root).absolute()
     root.mkdir(parents=True, exist_ok=False)
     bundle = freeze_instrumentation(plan.runtime_instrumentation, root / "bundle")
     _save(root / "plan.json", plan.to_dict())
-    _save(root / "allocation.json", allocation | {"model_config_sha256": hashlib.sha256(model_bytes).hexdigest()})
+    _save(root / "allocation.json", allocation | model_receipt)
     database_root = Path(args.fpm_database_root).absolute()
     database_root.mkdir(parents=True, exist_ok=False)
     arms = []
