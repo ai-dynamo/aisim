@@ -715,8 +715,14 @@ This does not qualify grouped-cache P/D handoff or full multimodal execution.
 Independent prefill/decode plans must be composed separately where Replay
 supports their memory/transfer semantics. For grouped caches, Replay supports
 P/D for a profile of vLLM 0.31.0, 0.32.0 or 0.33.0 whose groups all state
-`prefix_cacheable` and measured `transfer_bytes_per_block`. See
-[grouped caches](../../replay/engine/kv-cache.md#other-cache-modes).
+`prefix_cacheable` and `transfer_bytes_per_block`. Use evidence for each group
+on the selected vLLM version. For GLM-5.3-Flash on vLLM 0.31.0 and 0.32.0,
+NIXL counters measured total transfer bytes per request across four TP ranks.
+The increase in mean bytes per rank for each additional full-attention block
+gives that group's value. The connector's region layout and cache geometry
+split the remaining bytes among the ring and state groups. See the
+[GLM transfer evidence](../../../benchmarks/evidence/nixl-pd-transfer-bytes-20261115/README.md)
+and [grouped caches](../../replay/engine/kv-cache.md#other-cache-modes).
 
 The generated synthetic examples preserve the same accepted profile, data root,
 worker width and strict direct-FPM selection:

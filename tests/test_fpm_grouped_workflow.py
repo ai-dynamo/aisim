@@ -3433,7 +3433,38 @@ def test_grouped_plan_with_a_prefix_cacheable_convolution_group_keeps_prefix_cac
         worker = yaml.safe_load((plan / name).read_text())["engine"]["workers"]["aggregated"]
         assert worker["kv_cache"]["prefix_caching"] is True
     assert json.loads((output / "validation.json").read_text())["status"] == "covered"
-    assert json.loads((output / "prediction/prediction.json").read_text())["completed_requests"] == 2
+    cold = json.loads((output / "prediction/prediction.json").read_text())
+    assert cold["completed_requests"] == 2
+    assert cold["prefix_cache_reused_ratio"] == 0
+
+    # Two identical 520-token prompts at concurrency one can reuse the checkpoint at 512 tokens.
+    warm = tmp_path / "warm"
+    assert (
+        cli.main(
+            [
+                "predict",
+                "-c",
+                str(plan / "predict/pilot.yaml"),
+                "--set",
+                "traffic.source.input_tokens=520",
+                "--set",
+                "traffic.source.cached_prefix_tokens=520",
+                "--set",
+                "traffic.stop.requests=2",
+                "--output-dir",
+                str(warm),
+                "--detail",
+                "memory",
+                "--capture-per-request",
+            ]
+        )
+        == 0
+    )
+    report = json.loads((warm / "prediction.json").read_text())
+    assert report["completed_requests"] == 2
+    memory = report["details"]["sections"]["memory"]["roles"]["aggregated"]
+    assert _CONVOLUTION_GROUP in memory["cache_groups"]
+    assert [row["reused_input_tokens"] for row in report["per_request"]] == [0, 512]
 
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
