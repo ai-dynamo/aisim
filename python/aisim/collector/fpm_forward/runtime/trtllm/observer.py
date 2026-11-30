@@ -44,12 +44,17 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def invalid_timing(walls, outsides=()):
+    """True unless every wall time is finite and positive and every out-of-span time is finite."""
+    return any(type(wall) not in (float, int) or not math.isfinite(wall) or wall <= 0 for wall in walls) or any(
+        type(outside) not in (float, int) or not math.isfinite(outside) for outside in outsides
+    )
+
+
 def latency_gate(walls, repeats):
     # Same contract as the collector's _decode_latency_gate. This module also runs
     # in the serving image, where the collector and its dependencies are absent.
-    if len(walls) != repeats or any(
-        type(wall) not in (float, int) or not math.isfinite(wall) or wall <= 0 for wall in walls
-    ):
+    if len(walls) != repeats or invalid_timing(walls):
         return "latency_evidence_invalid"
     if repeats < 10:
         return "latency_evidence_insufficient"
@@ -241,6 +246,11 @@ class Observer:
                     if self.reason:
                         self.finish(self.reason)
             return
+        if invalid_timing([step.wall_s], [step.outside_s]):
+            # Every window step on every rank needs a finite positive time; a
+            # non-finite one would also make the rank record invalid JSON.
+            self.finish("latency_evidence_invalid")
+            return
         if self.anchor is None:
             self.anchor = step
             if self.rank == 0:
@@ -349,6 +359,8 @@ class Observer:
 def qualify(phase, leader, peer):
     if leader["reason"]:
         return unavailable(leader["reason"])
+    if peer and peer["reason"] == "latency_evidence_invalid":
+        return unavailable(peer["reason"])
     steps = leader["steps"]
     anchor = leader["anchor"]
     if not anchor or not steps or not leader["energy_start"] or not leader["energy_end"]:
@@ -370,10 +382,14 @@ def qualify(phase, leader, peer):
         for a, b in zip(steps, peer_steps, strict=True)
     ):
         return unavailable("rank_boundary_mismatch")
-    if phase == "decode":
-        for rank_steps in (steps, peer_steps):
-            if reason := latency_gate([step["wall_s"] for step in rank_steps], repeats):
-                return unavailable(reason)
+    for rank_steps in (steps, peer_steps):
+        walls = [step["wall_s"] for step in rank_steps]
+        # Both phases need finite positive times on every rank; decode also
+        # applies the stability gate to each rank separately.
+        if invalid_timing(walls, [step["outside_s"] for step in rank_steps]):
+            return unavailable("latency_evidence_invalid")
+        if phase == "decode" and (reason := latency_gate(walls, repeats)):
+            return unavailable(reason)
     start, end = leader["energy_start"], leader["energy_end"]
     duration = end["before_s"] - start["before_s"]
     if end["before_s"] - start["after_s"] < 2:
