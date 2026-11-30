@@ -1381,6 +1381,37 @@ fn grouped_pd_accepts_equal_tensor_parallel_sizes() {
 }
 
 #[test]
+fn runtime_memory_model_dtype_is_optional_and_nonblank() {
+    use aisim_core::perfmodel::FpmRuntimeMemoryConfig;
+    use serde_json::{Value, json};
+
+    let mut wire = json!({
+        "kv_cache_bytes": 600,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 2048,
+        "provenance": "Synthetic worker initialization observation"
+    });
+    let read =
+        |value: &Value| serde_json::from_value::<FpmRuntimeMemoryConfig>(value.clone()).unwrap();
+    let legacy = read(&wire);
+    legacy.validate().unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
+
+    wire["model_dtype"] = "torch.bfloat16".into();
+    let observed = read(&wire);
+    observed.validate().unwrap();
+    assert_eq!(serde_json::to_value(observed).unwrap(), wire);
+
+    for blank in ["", " "] {
+        wire["model_dtype"] = blank.into();
+        assert_eq!(
+            read(&wire).validate().unwrap_err().to_string(),
+            "invalid engine config: model_dtype must be nonempty"
+        );
+    }
+}
+
+#[test]
 fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
     use aisim_core::{BackendKind, ForwardPassPerfModelConfig, ForwardPassWorkerType};
     use serde_json::{Value, json};

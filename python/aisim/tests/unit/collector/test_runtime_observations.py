@@ -1499,6 +1499,8 @@ def _strided_fixture(root, version="0.32.0", **layout):
 @pytest.mark.parametrize("layout", sorted(_LAYOUTS))
 @pytest.mark.parametrize("groups", [_ONE_GROUP, _TWO_GROUPS], ids=["one-group", "aliased-groups"])
 def test_vllm_032_layer_strided_plan_imports_every_layout(tmp_path, layout, groups):
+    from aisim import _runtime
+
     path, launch = _strided_fixture(tmp_path, layout=layout, groups=groups)
     result = validate_observations(path, launch)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
@@ -1508,6 +1510,7 @@ def test_vllm_032_layer_strided_plan_imports_every_layout(tmp_path, layout, grou
     assert resources.runtime_memory.kv_cache_bytes == 93 * 2 * 256
     assert [group.num_layers for group in resources.cache_groups] == [2] * len(groups)
     assert {group.page_size_bytes for group in resources.cache_groups} == {512}
+    _runtime.GroupedPdObservation("decode", (resources.runtime_memory.provenance, None, "auto"))
 
 
 @pytest.mark.parametrize("field", ["cache", "raw_cache_config"])
@@ -1586,14 +1589,24 @@ def test_nixl_archive_checks_selected_groups_in_both_phases(tmp_path):
 
 @pytest.mark.parametrize(
     "change",
-    ["scheduler_raw_blocks", "worker_tp", "scheduler_dp", "allocation_offset", "second_layer_offset"],
+    [
+        "scheduler_raw_blocks",
+        "worker_tp",
+        "scheduler_dp",
+        "allocation_offset",
+        "second_layer_offset",
+        "overlap",
+        "host",
+        "shared_slot",
+        "element_width",
+    ],
 )
 def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, change):
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
 
     # Two layers of one non-dense allocation use different byte offsets.
-    path, launch = _strided_fixture(tmp_path, layout="LHBNC")
+    path, launch = _strided_fixture(tmp_path, layout="BLHNC" if change in ("overlap", "host") else "LHBNC")
     result = validate_observations(path, launch)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
     resources = result["resources"]
@@ -1601,6 +1614,11 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
     _merge_resources([resources], {}, source_references=True)
 
     def edit(record):
+        if change == "element_width" and record["kind"] == "worker":
+            # Both ends must reject a one-byte view of the resolved bfloat16 cache.
+            for view in record["cache"]["layer_tensors"].values():
+                view["element_size_bytes"] = 1
+            return
         if record["phase"] != "decode" or record["dp_rank"] != 0:
             return
         cache = record["cache"]
@@ -1617,6 +1635,21 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
             elif change == "second_layer_offset":
                 # Keep the view inside the backing storage while moving it outside its layer.
                 cache["layer_tensors"]["layer1"]["storage_offset_bytes"] -= 2
+            elif change == "overlap":
+                # Each 512-byte block has two 256-byte layers. Move the second into the first.
+                allocation = cache["tensor_allocations"][0]
+                cache["tensor_allocations"] = [
+                    {**allocation, "layers": ["layer0"]},
+                    {**allocation, "layers": ["layer1"], "offset": 128},
+                ]
+                cache["layer_tensors"]["layer1"]["storage_offset_bytes"] = 128
+            elif change == "host":
+                cache["tensor_allocations"][0]["host_resident"] = True
+            elif change == "shared_slot":
+                allocation = cache["tensor_allocations"][0]
+                allocation["shared_by"] = allocation.pop("layers")
+                del allocation["layer_stride"]
+                cache["layer_tensors"]["layer1"]["storage_offset_bytes"] = 0
 
     if change != "scheduler_raw_blocks":
         _mutate(path, edit)
@@ -1632,6 +1665,49 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         _merge_resources([resources], {}, source_references=True)
 
 
+@pytest.mark.parametrize("plan", ["reordered", "duplicate", "omitted", "empty"])
+def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, plan):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = observation_fixture(tmp_path, layout="mamba_hybrid")
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker" or record["phase"] != "decode" or record["tp_rank"] != 0:
+            return
+        fields = ("layers", "offset", "size", "block_stride", "layer_stride")
+        raw = [{key: row[key] for key in fields} for row in reversed(record["cache"]["tensor_allocations"])]
+        assert len(raw) > 1
+        if plan == "duplicate":
+            raw[1] = raw[0]
+        elif plan == "omitted":
+            raw.pop()
+        elif plan == "empty":
+            raw.clear()
+        record.setdefault("raw_cache_config", {})["tensor_allocations"] = raw
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    resources = original["resources"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(original["provenance"])
+    if plan == "reordered":
+        assert imported["status"] == "complete", imported["diagnostics"]
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
+    else:
+        assert imported["status"] == "incomplete"
+        assert "raw cache allocation" in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+
+
 @pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
 def test_vllm_032_kernel_block_subdivision_keeps_manager_block_stride(tmp_path, layout):
     path, launch = _strided_fixture(tmp_path, layout=layout, kernel=8)
@@ -1642,6 +1718,8 @@ def test_vllm_032_kernel_block_subdivision_keeps_manager_block_stride(tmp_path, 
 
 @pytest.mark.parametrize("layout", ["LBHNC", "LBNHC", "LHBNC"])
 def test_vllm_032_layer_outer_aliases_allow_a_smaller_last_group(tmp_path, layout):
+    from aisim import _runtime
+
     groups = (*_TWO_GROUPS, ("layer4",))
     path, launch = _strided_fixture(tmp_path, layout=layout, groups=groups)
 
@@ -1650,6 +1728,7 @@ def test_vllm_032_layer_outer_aliases_allow_a_smaller_last_group(tmp_path, layou
     assert result["status"] == "complete", result["diagnostics"]
     resources = FpmResourceProfile.model_validate(result["resources"])
     assert [group.num_layers for group in resources.cache_groups] == [2, 2, 1]
+    _runtime.GroupedPdObservation("decode", (resources.runtime_memory.provenance, None, "auto"))
     # The smaller alias uses only part of the two-layer backing pool; it does
     # not add storage or change which block owns any shared byte.
     assert resources.runtime_memory.kv_cache_bytes == 93 * 2 * 256
@@ -1724,7 +1803,11 @@ def test_vllm_032_layer_strided_plan_rejects_unproven_placement(tmp_path, layout
 
 
 def test_vllm_032_aliased_groups_must_agree_on_block_ownership(tmp_path):
+    from aisim import _runtime
+
     path, launch = _strided_fixture(tmp_path, groups=_TWO_GROUPS)
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
 
     def block_outer_second_group(record):
         # Group 1 reuses the same bytes in BLNHC order, so one byte would
@@ -1743,6 +1826,10 @@ def test_vllm_032_aliased_groups_must_agree_on_block_ownership(tmp_path):
     result = validate_observations(path, launch)["tp2"]
     assert result["status"] == "incomplete"
     assert "pool block ownership" in " ".join(result["diagnostics"])
+    worker = next(a["evidence"] for a in original["provenance"]["artifacts"] if a["evidence"]["kind"] == "worker")
+    block_outer_second_group(worker)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
 
 
 def test_vllm_032_allocations_at_different_offsets_cannot_overlap(tmp_path):
@@ -3794,6 +3881,34 @@ def _import(campaign):
     """Import the one phase that the live record holds."""
     path, label, launch, attempt_id = campaign
     return runtime_observations.validate_observation_phase(path, label, launch, phase="prefill", attempt_id=attempt_id)
+
+
+@pytest.mark.parametrize(
+    "field", ["raw_cache_config", "tensor_allocations", "size", "offset", "layer_stride", "block_stride"]
+)
+def test_live_v033_observer_requires_its_complete_raw_allocation_plan(tmp_path, field):
+    from aisim import _runtime
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    index = json.loads(path.read_text())
+    artifacts = index["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
+    reference = next(a for a in artifacts if Path(a["path"]).name == "runtime-observation-worker-dp0-tp0-pp0.json")
+    source = path.parent / reference["path"]
+    worker = json.loads(source.read_text())
+    if field == "raw_cache_config":
+        del worker[field]
+    elif field == "tensor_allocations":
+        del worker["raw_cache_config"][field]
+    else:
+        del worker["raw_cache_config"]["tensor_allocations"][0][field]
+    source.write_text(json.dumps(worker))
+    reference["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    path.write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="raw cache allocation"):
+        _import(campaign)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
 
 
 def test_import_accepts_the_live_glm53flash_record_of_vllm_0330(tmp_path):

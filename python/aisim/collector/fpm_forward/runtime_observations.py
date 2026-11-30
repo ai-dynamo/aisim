@@ -77,6 +77,12 @@ _SEMANTICS = {
 # v1/kv_cache_interface.py:create_kv_cache_views (L377-L441).
 _LAYER_STRIDED_VERSIONS = frozenset({"0.32.0"})
 _VIEW_FIELDS = ("shape", "stride_bytes", "element_size_bytes", "block_axis", "kernel_block_size_tokens")
+# The released worker inherits its lifecycle hook, which calls the observer that records the raw KVCacheTensor plan.
+_HYBRID_RAW_WRITER_IMPORTS = {
+    "instrumentation.vllm_033": "059f68d424a47f87b22d91bfbbd7d20119acb49f5040d9ef047781a785074fc9",
+    "instrumentation.hooks": "2323ea740d3c3c214bef01d52ed63908d16230f7d6d0876c9d59944d0e9f5d27",
+    "instrumentation.observer": "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
+}
 
 
 def _same(actual: Any, expected: Any, label: str) -> None:
@@ -1072,6 +1078,48 @@ def _shared_slot_allocations(
     return covered, used_storage
 
 
+def _validate_raw_allocations(worker: dict[str, Any]) -> None:
+    """Match named entries in the raw v0.33 plan one-to-one with its bound allocation views."""
+    binding = worker.get("instrumentation_binding", {})
+    imports = binding.get("imports", {})
+    complete_plan = (
+        worker["runtime"]["version"] == HYBRID_EVIDENCE_VERSION
+        and binding.get("status") == "verified"
+        and binding["classes"]["worker_class"] == "instrumentation.vllm_033.ObservedWorker"
+        and all(imports.get(module, {}).get("sha256") == sha for module, sha in _HYBRID_RAW_WRITER_IMPORTS.items())
+    )
+    raw_config = worker.get("raw_cache_config", {})
+    if "tensor_allocations" not in raw_config:
+        if complete_plan:
+            raise ValueError("raw cache allocation plan is missing")
+        return
+    rows = raw_config["tensor_allocations"]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("raw cache allocation plan must be a list of allocations")
+    cache = worker["cache"]
+    if (
+        not complete_plan
+        and not any("layer_specs" in group for group in cache["groups"])
+        and not any("layers" in row for row in rows)
+    ):
+        # Older raw writers did not record allocation layer lists.
+        return
+    unmatched = {tuple(row["layers"]): row for row in cache["tensor_allocations"] if "layers" in row}
+    for raw in rows:
+        names = raw.get("layers")
+        if not isinstance(names, list) or any(not isinstance(name, str) for name in names) or "shared_by" in raw:
+            raise ValueError("raw cache allocation lacks a valid layer list")
+        bound = unmatched.pop(tuple(names), None)
+        if bound is None or any(
+            type(raw.get(field)) is not int or raw[field] != bound.get(field)
+            for field in ("offset", "layer_stride", "block_stride", "size")
+            if complete_plan or field in raw
+        ):
+            raise ValueError("raw cache allocation contradicts the bound tensor allocation")
+    if unmatched:
+        raise ValueError("raw cache allocation plan omits a bound tensor allocation")
+
+
 def _layer_strided_allocations(
     allocations: list[dict[str, Any]],
     storages: dict[str, dict[str, Any]],
@@ -1602,21 +1650,7 @@ def _configuration(
                 runtime_memory._resolved_cache_dtype(worker["resolved_config"]),
                 release,
             )
-            # v0.33 retains the source allocation plan separately from the bound tensor views.
-            bound = {
-                tuple(a["layers"]): a
-                for a in worker["cache"].get("tensor_allocations", [])
-                if isinstance(a.get("layers"), list)
-            }
-            for raw in worker.get("raw_cache_config", {}).get("tensor_allocations", []):
-                if isinstance(raw.get("layers"), list):
-                    allocation = bound.get(tuple(raw["layers"]))
-                    if allocation is None or any(
-                        raw[field] != allocation.get(field)
-                        for field in ("offset", "layer_stride", "block_stride", "size")
-                        if field in raw
-                    ):
-                        raise ValueError("raw cache allocation contradicts the bound tensor allocation")
+            _validate_raw_allocations(worker)
 
             geometry = [
                 {key: value for key, value in group.items() if key != "pool_id"} for group in worker["cache"]["groups"]

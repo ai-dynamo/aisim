@@ -1440,6 +1440,17 @@ def test_runtime_memory_records_the_vllm_version_of_its_evidence(runtime_profile
         load_fpm_profile(_with_evidence(runtime_profile, runtime_framework_version=33))
 
 
+def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
+    assert "model_dtype" not in _saved_runtime_memory(runtime_profile)
+    observed = _with_evidence(runtime_profile, model_dtype="torch.bfloat16")
+    assert _saved_runtime_memory(observed)["model_dtype"] == "torch.bfloat16"
+
+    for blank in ("", " "):
+        with pytest.raises(ValidationError) as error:
+            load_fpm_profile(_with_evidence(runtime_profile, model_dtype=blank))
+        assert [item["loc"][-1] for item in error.value.errors()] == ["model_dtype"]
+
+
 @pytest.mark.parametrize(
     "evidence",
     [

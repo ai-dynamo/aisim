@@ -392,38 +392,214 @@ fn check_scheduler_groups(groups: &[Value], scheduler: &Value) -> Result<(), Aic
     Ok(())
 }
 
+fn tensor_dimensions(view: &Value) -> Option<Vec<(u64, u64)>> {
+    let shape = view["shape"].as_array()?;
+    let strides = view["stride_bytes"].as_array()?;
+    if shape.is_empty() || shape.len() != strides.len() {
+        return None;
+    }
+    shape
+        .iter()
+        .zip(strides)
+        .map(|(n, stride)| Some((super::positive(n)?, stride.as_u64()?)))
+        .collect()
+}
+
+/// Bounding span of a strided tensor whose elements occupy disjoint, aligned byte intervals.
+fn checked_tensor_span(dimensions: &mut [(u64, u64)], item: u64) -> Option<u128> {
+    dimensions.sort_unstable_by_key(|&(_, stride)| stride);
+    let mut span = u128::from(item);
+    for &(count, stride) in dimensions.iter() {
+        if !stride.is_multiple_of(item) || count > 1 && u128::from(stride) < span {
+            return None;
+        }
+        span = span.checked_add(u128::from(count - 1) * u128::from(stride))?;
+    }
+    Some(span)
+}
+
 /// Byte interval occupied by a v0.33 layer view in one physical pool block.
 fn layer_view_interval(view: &Value, ratio: u64, storage_size: u64) -> Option<(u128, u128)> {
     let item = super::positive(&view["element_size_bytes"])?;
     let start = u128::from(view["storage_offset_bytes"].as_u64()?);
-    let shape = view["shape"].as_array()?;
-    let strides = view["stride_bytes"].as_array()?;
-    if shape.len() != strides.len() {
-        return None;
-    }
-    let mut dimensions = shape
-        .iter()
-        .zip(strides)
-        .map(|(n, stride)| Some((super::positive(n)?, stride.as_u64()?)))
-        .collect::<Option<Vec<_>>>()?;
+    let mut dimensions = tensor_dimensions(view)?;
     // The block axis is zero for the v0.33 layer-list format. Its in-page
     // extent covers only the kernel blocks of one pool block.
     let blocks = dimensions.first()?.0;
     dimensions[0].0 = ratio;
     let end = start.checked_add(super::layout::view_span(&dimensions, item)?)?;
     dimensions[0].0 = blocks;
-    dimensions.sort_unstable_by_key(|&(_, stride)| stride);
-    let mut span = u128::from(item);
-    for (count, stride) in dimensions {
-        if !stride.is_multiple_of(item) || count > 1 && u128::from(stride) < span {
-            return None;
-        }
-        span = span.checked_add(u128::from(count - 1) * u128::from(stride))?;
-    }
+    let span = checked_tensor_span(&mut dimensions, item)?;
     (start.checked_add(span)? <= u128::from(storage_size)).then_some((start, end))
 }
 
-fn check_tensor_blocks(worker: &Value, groups: &[Value]) -> Result<(), AicError> {
+/// Pool-block ownership for a v0.32 tensor. Layers or heads can enclose the block axis.
+struct BlockOwnership {
+    step: u64,
+    planes: Vec<(u64, u64)>,
+    periodic: bool,
+}
+
+impl BlockOwnership {
+    fn from_view(
+        dimensions: &[(u64, u64)],
+        axis: usize,
+        ratio: u64,
+        count: u64,
+        item: u64,
+    ) -> Option<Self> {
+        let kernel_stride = dimensions.get(axis)?.1;
+        let step = kernel_stride.checked_mul(ratio)?;
+        if step == 0 {
+            return None;
+        }
+        let mut within = u128::from(item) + u128::from(ratio - 1) * u128::from(kernel_stride);
+        let mut outer: Vec<_> = dimensions
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(n, _))| i != axis && n > 1)
+            .map(|(_, &(n, stride))| (stride, n))
+            .collect();
+        outer.sort_unstable();
+        let mut planes: Vec<(u64, u64)> = Vec::new();
+        for (stride, n) in outer {
+            if stride < step {
+                within = within.checked_add(u128::from(n - 1) * u128::from(stride))?;
+            } else if let Some((start, size)) = planes.last_mut()
+                && start.checked_mul(*size) == Some(stride)
+            {
+                *size = size.checked_mul(n)?;
+            } else {
+                planes.push((stride, n));
+            }
+        }
+        if within > u128::from(step) {
+            return None;
+        }
+        let mut span = within.checked_add(u128::from(count - 1) * u128::from(step))?;
+        let period = u128::from(count) * u128::from(step);
+        let mut periodic = true;
+        for &(stride, n) in &planes {
+            if u128::from(stride) < span {
+                return None;
+            }
+            span = span.checked_add(u128::from(n - 1) * u128::from(stride))?;
+            periodic &= u128::from(stride).is_multiple_of(period);
+        }
+        Some(Self {
+            step,
+            planes,
+            periodic,
+        })
+    }
+
+    fn agrees(&self, other: &Self) -> bool {
+        self.step == other.step && (self.planes == other.planes || self.periodic && other.periodic)
+    }
+}
+
+/// vLLM v0.32.0 kv_cache_utils.py:get_kv_cache_config_from_groups overlays groups at the
+/// same offset. A single allocation covers one group's layers in any KVCacheLayout order.
+fn check_layer_strided_blocks(
+    worker: &Value,
+    groups: &[Value],
+    storages: &BTreeMap<&str, u64>,
+    count: u64,
+    cache_element_bytes: Option<u64>,
+) -> Option<()> {
+    let mut layer_groups = BTreeMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        for name in group["layer_names"].as_array()? {
+            layer_groups.insert(name.as_str()?, (index, group));
+        }
+    }
+    let mut aliases: BTreeMap<_, (BlockOwnership, BTreeSet<usize>, u128)> = BTreeMap::new();
+    for row in worker["tensor_allocations"].as_array()? {
+        if row["host_resident"] != false || row.get("shared_by").is_some() {
+            return None;
+        }
+        let storage = row["storage_id"].as_str()?;
+        let offset = row["offset"].as_u64()?;
+        let layer_stride = super::positive(&row["layer_stride"])?;
+        let names = row["layers"].as_array()?;
+        let first_name = names.first()?.as_str()?;
+        let (group_id, group) = *layer_groups.get(first_name)?;
+        let first = &worker["layer_tensors"][first_name];
+        for name in &names[1..] {
+            let name = name.as_str()?;
+            let other = &worker["layer_tensors"][name];
+            if layer_groups.get(name)?.0 != group_id
+                || [
+                    "shape",
+                    "stride_bytes",
+                    "element_size_bytes",
+                    "block_axis",
+                    "kernel_block_size_tokens",
+                ]
+                .iter()
+                .any(|&field| first[field] != other[field])
+            {
+                return None;
+            }
+        }
+        // Analyze the whole [layer, ..view] tensor, including holes between head planes.
+        let mut dimensions = tensor_dimensions(first)?;
+        let axis = usize::try_from(first["block_axis"].as_u64()?).ok()?;
+        if axis >= dimensions.len() {
+            return None;
+        }
+        let item = super::positive(&first["element_size_bytes"])?;
+        if cache_element_bytes.is_some_and(|expected| item != expected) {
+            return None;
+        }
+        if let Some(page) = super::positive(&group["spec_page_size_bytes"]) {
+            let logical = dimensions
+                .iter()
+                .try_fold(u128::from(item), |bytes, &(n, _)| {
+                    bytes.checked_mul(u128::from(n))
+                })?;
+            if logical > u128::from(count) * u128::from(page) {
+                return None;
+            }
+        }
+        let kernel = super::positive(&first["kernel_block_size_tokens"])?;
+        let block = super::positive(&group["block_size_tokens"])?;
+        if !block.is_multiple_of(kernel) {
+            return None;
+        }
+        dimensions.push((names.len() as u64, layer_stride));
+        let ownership = BlockOwnership::from_view(&dimensions, axis, block / kernel, count, item)?;
+        let end = u128::from(offset).checked_add(checked_tensor_span(&mut dimensions, item)?)?;
+        if end > u128::from(*storages.get(storage)?) {
+            return None;
+        }
+        if let Some((owner, group_ids, upper)) = aliases.get_mut(&(storage, offset)) {
+            if !group_ids.insert(group_id) || !owner.agrees(&ownership) {
+                return None;
+            }
+            *upper = (*upper).max(end);
+        } else {
+            aliases.insert(
+                (storage, offset),
+                (ownership, BTreeSet::from([group_id]), end),
+            );
+        }
+    }
+    let mut previous = None;
+    for ((id, offset), (_, _, end)) in aliases {
+        if previous.is_some_and(|(storage, upper)| storage == id && u128::from(offset) < upper) {
+            return None;
+        }
+        previous = Some((id, end));
+    }
+    Some(())
+}
+
+fn check_tensor_blocks(
+    worker: &Value,
+    groups: &[Value],
+    cache_element_bytes: Option<u64>,
+) -> Result<(), AicError> {
     let count = super::positive(&worker["num_blocks"]).ok_or_else(capacity_conflict)?;
     let tensors = worker["layer_tensors"]
         .as_object()
@@ -442,16 +618,24 @@ fn check_tensor_blocks(worker: &Value, groups: &[Value]) -> Result<(), AicError>
         }
     }
     let hybrid = groups.iter().any(|g| g.get("layer_specs").is_some());
+    let rows = worker["tensor_allocations"]
+        .as_array()
+        .ok_or_else(capacity_conflict)?;
+    if !hybrid
+        && rows
+            .iter()
+            .any(|row| row.get("layers").is_some() || row.get("layer_stride").is_some())
+    {
+        check_layer_strided_blocks(worker, groups, &storages, count, cache_element_bytes)
+            .ok_or_else(capacity_conflict)?;
+    }
     let kernels = worker["model_runner"]["kernel_block_sizes"].as_array();
     if hybrid && kernels.is_none_or(|rows| rows.len() != groups.len()) {
         return Err(capacity_conflict());
     }
     let mut used_storage = BTreeSet::new();
     let mut allocations = BTreeMap::new();
-    for allocation in worker["tensor_allocations"]
-        .as_array()
-        .ok_or_else(capacity_conflict)?
-    {
+    for allocation in rows {
         let id = allocation["storage_id"]
             .as_str()
             .ok_or_else(capacity_conflict)?;
@@ -676,24 +860,52 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
             }
         }
     }
-    // The v0.33 observer reads the raw allocation plan separately from the bound tensor views.
-    if let Some(raw_allocations) = raw["tensor_allocations"].as_array() {
-        if groups.iter().any(|g| g.get("layer_specs").is_some())
-            && raw_allocations.iter().any(|a| a.get("shared_by").is_some())
+    // The stock worker inherits its lifecycle hook, which calls the audited observer.
+    // A custom worker may stage or import that observer without using it to write the plan.
+    let binding = &record["instrumentation_binding"];
+    let complete_plan = record["runtime"]["version"] == "0.33.0"
+        && binding["status"] == "verified"
+        && binding["classes"]["worker_class"] == "instrumentation.vllm_033.ObservedWorker"
+        && HYBRID_RAW_WRITER_IMPORTS
+            .iter()
+            .all(|&(module, sha)| binding["imports"][module]["sha256"] == sha);
+    if complete_plan && raw.get("tensor_allocations").is_none() {
+        return Err(capacity_conflict());
+    }
+    if let Some(raw_allocations) = raw.get("tensor_allocations") {
+        let rows = raw_allocations.as_array().ok_or_else(capacity_conflict)?;
+        // Older raw writers omitted layer lists. The hybrid writer records every one.
+        if complete_plan
+            || groups.iter().any(|g| g.get("layer_specs").is_some())
+            || rows.iter().any(|a| a.get("layers").is_some())
         {
-            return Err(capacity_conflict());
-        }
-        for allocation in raw_allocations.iter().filter(|a| a["layers"].is_array()) {
-            let bound = cache["tensor_allocations"]
+            let mut unmatched: Vec<_> = cache["tensor_allocations"]
                 .as_array()
-                .into_iter()
-                .flatten()
-                .find(|a| a["layers"] == allocation["layers"])
-                .ok_or_else(capacity_conflict)?;
-            for field in ["offset", "layer_stride", "block_stride", "size"] {
-                if allocation.get(field).is_some_and(|v| v != &bound[field]) {
+                .ok_or_else(capacity_conflict)?
+                .iter()
+                .collect();
+            for allocation in rows {
+                let layers = allocation["layers"]
+                    .as_array()
+                    .ok_or_else(capacity_conflict)?;
+                let index = unmatched
+                    .iter()
+                    .position(|a| a["layers"].as_array() == Some(layers))
+                    .ok_or_else(capacity_conflict)?;
+                let bound = unmatched.swap_remove(index);
+                if allocation.get("shared_by").is_some()
+                    || ["offset", "layer_stride", "block_stride", "size"]
+                        .iter()
+                        .any(|&field| match allocation.get(field) {
+                            Some(value) => value != &bound[field],
+                            None => complete_plan,
+                        })
+                {
                     return Err(capacity_conflict());
                 }
+            }
+            if !unmatched.is_empty() {
+                return Err(capacity_conflict());
             }
         }
     }
@@ -709,6 +921,21 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
 }
 
 pub(super) const INDEXED_SCHEMA: &str = "aisimulate-runtime-observation/v1";
+
+const HYBRID_RAW_WRITER_IMPORTS: [(&str, &str); 3] = [
+    (
+        "instrumentation.vllm_033",
+        "059f68d424a47f87b22d91bfbbd7d20119acb49f5040d9ef047781a785074fc9",
+    ),
+    (
+        "instrumentation.hooks",
+        "2323ea740d3c3c214bef01d52ed63908d16230f7d6d0876c9d59944d0e9f5d27",
+    ),
+    (
+        "instrumentation.observer",
+        "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
+    ),
+];
 
 pub(super) fn has_measured_worker_pool(record: &Value) -> bool {
     let cache = &record["cache"];
@@ -742,8 +969,28 @@ fn check_indexed_worker(record: &Value) -> Result<(), AicError> {
     }
     let worker = &record["cache"];
     let groups = worker["groups"].as_array().ok_or_else(capacity_conflict)?;
+    // The 0.32 writer always emits a layer-strided GPU plan, even for a single layer.
+    if record["runtime"]["version"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("0.32."))
+        && worker["tensor_allocations"]
+            .as_array()
+            .is_none_or(|rows| rows.iter().any(|row| !row["layers"].is_array()))
+    {
+        return Err(capacity_conflict());
+    }
     check_raw_geometry(record, groups)?;
-    check_tensor_blocks(worker, groups)
+    let config = &record["resolved_config"];
+    let dtype = match config["cache_config"]["cache_dtype"].as_str() {
+        Some("auto") => config["model_config"]["dtype"].as_str(),
+        dtype => dtype,
+    };
+    let element_bytes = match dtype.and_then(super::canonical_cache_dtype).as_deref() {
+        Some("bfloat16" | "float16") => Some(2),
+        Some("fp8") => Some(1),
+        _ => None,
+    };
+    check_tensor_blocks(worker, groups, element_bytes)
 }
 
 // When a historical writer omits one rank, measured ranks still bound the minimum.
@@ -2274,7 +2521,7 @@ mod tests {
         let measured = [
             json!({"block_size_tokens":8,"layer_names":["a"],"layer_specs":{"a":{"tokens_per_state":2,"page_size_bytes":96}}}),
         ];
-        check_tensor_blocks(&worker, &measured).unwrap();
+        check_tensor_blocks(&worker, &measured, None).unwrap();
         let mut shared = worker.clone();
         shared["tensor_allocations"] =
             json!([{"shared_by":["a"],"storage_id":"s","size":9600,"block_stride":0,"offset":0}]);
@@ -2283,6 +2530,7 @@ mod tests {
         check_tensor_blocks(
             &shared,
             &[json!({"block_size_tokens":8,"layer_names":["a"]})],
+            None,
         )
         .unwrap();
         for (path, value) in [
@@ -2294,7 +2542,10 @@ mod tests {
         ] {
             let mut bad = worker.clone();
             *bad.pointer_mut(path).unwrap() = value;
-            assert!(check_tensor_blocks(&bad, &measured).is_err(), "{path}");
+            assert!(
+                check_tensor_blocks(&bad, &measured, None).is_err(),
+                "{path}"
+            );
         }
         let record = json!({"cache":{"num_blocks":100,"available_cache_bytes":9600},
             "hardware":{"total_memory_bytes":9600},"raw_cache_config":{"num_blocks":100,"groups":[{"block_size":8}]}});
@@ -2311,7 +2562,7 @@ mod tests {
         scheduler["groups"][0]["block_size_tokens"] = json!(16);
         assert!(check_scheduler_groups(&groups, &scheduler).is_err());
         worker["num_blocks"] = json!(200);
-        assert!(check_tensor_blocks(&worker, &measured).is_err());
+        assert!(check_tensor_blocks(&worker, &measured, None).is_err());
         assert!(
             measured_rank_capacity(
                 &json!({"available_cache_bytes":3201}),
@@ -2340,7 +2591,7 @@ mod tests {
         for (second, valid) in [(92, true), (94, false), (2, false)] {
             worker["layer_tensors"]["s"] = json!([view(0), view(second)]);
             assert_eq!(
-                check_tensor_blocks(&worker, &groups).is_ok(),
+                check_tensor_blocks(&worker, &groups, None).is_ok(),
                 valid,
                 "offset {second}"
             );
@@ -2352,7 +2603,7 @@ mod tests {
         for tensor in packed["layer_tensors"]["s"].as_array_mut().unwrap() {
             tensor["stride_bytes"][0] = json!(92);
         }
-        assert!(check_tensor_blocks(&packed, &groups).is_err());
+        assert!(check_tensor_blocks(&packed, &groups, None).is_err());
         let mut record = json!({"cache":worker,"raw_cache_config":{"tensor_allocations":[{
             "size":9600,"layers":["s"],"offset":0,"block_stride":96,"layer_stride":96}]}});
         check_raw_geometry(&record, &groups).unwrap();
@@ -2393,7 +2644,7 @@ mod tests {
             worker["tensor_allocations"][0]["layer_stride"] = json!(second);
             worker["layer_tensors"]["b"] = view(second);
             assert_eq!(
-                check_tensor_blocks(&worker, &groups).is_ok(),
+                check_tensor_blocks(&worker, &groups, None).is_ok(),
                 valid,
                 "offset {second}"
             );
@@ -2409,19 +2660,19 @@ mod tests {
             worker["layer_tensors"]["b"] = view(second);
             worker["tensor_allocations"][0]["layer_stride"] = json!(second);
             assert_eq!(
-                check_tensor_blocks(&worker, &separate_groups).is_ok(),
+                check_tensor_blocks(&worker, &separate_groups, None).is_ok(),
                 valid
             );
         }
         // At the final block no successor exists. A disjoint adjacent page is valid.
         worker["layer_tensors"]["b"] = view(99 * 192 + 96);
         worker["tensor_allocations"][0]["layer_stride"] = json!(99 * 192 + 96);
-        check_tensor_blocks(&worker, &separate_groups).unwrap();
+        check_tensor_blocks(&worker, &separate_groups, None).unwrap();
         let allocation = worker["tensor_allocations"][0].as_object_mut().unwrap();
         allocation.remove("layers");
         allocation.remove("layer_stride");
         allocation.insert("shared_by".into(), json!(["a", "b"]));
-        assert!(check_tensor_blocks(&worker, &separate_groups).is_err());
+        assert!(check_tensor_blocks(&worker, &separate_groups, None).is_err());
     }
 
     #[test]

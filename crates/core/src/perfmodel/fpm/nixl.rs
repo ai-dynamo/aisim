@@ -68,6 +68,13 @@ fn positive(value: &Value) -> Option<u64> {
     value.as_u64().filter(|&n| n > 0)
 }
 
+fn canonical_cache_dtype(dtype: &str) -> Option<String> {
+    match dtype {
+        "fp8_e4m3" | "fp8_e4m3fn" => Some("fp8".into()),
+        _ => FpmRuntimeMemoryConfig::normalize_model_dtype(dtype),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum TransferMode {
@@ -2091,11 +2098,9 @@ impl NixlIdentity {
             } else {
                 Some(raw)
             };
-            let canonical = |s: &str| match s {
-                "fp8_e4m3" | "fp8_e4m3fn" => "fp8".to_owned(),
-                _ => FpmRuntimeMemoryConfig::normalize_model_dtype(s).unwrap_or_default(),
-            };
-            if physical.is_some_and(|value| canonical(value) != canonical(label)) {
+            if physical
+                .is_some_and(|value| canonical_cache_dtype(value) != canonical_cache_dtype(label))
+            {
                 return Err(conflict("kv_cache_dtype"));
             }
         }
