@@ -36,12 +36,12 @@ use crate::engine::common::utils::{
 use crate::engine::config::LoadCopyStart;
 use crate::engine::host_offload::{G2Binding, HostTierHandle, TransferId};
 use crate::engine::kv_manager::AllocationRequirement;
+use crate::engine::kv_manager::StateAlignRules;
 use crate::engine::kv_manager::{
     AdmissionLimits, G1Manager, GroupedKvPool, GroupedPrefixRules, GroupedTransferRules,
     PrefixHashMemo, VllmRuleVersion,
 };
 use crate::engine::kv_manager::{DestinationReservation, G1Acquire, NativeAllocation};
-use crate::engine::kv_manager::{mamba_prefill_checkpoint, state_boundaries};
 use crate::engine::scheduler::queue_metrics::{QueueStats, QueuedLength};
 use crate::engine::scheduler::vllm::host_offload::{
     CompletedLoad, HostLookup, HostLookupHit, HostTransferProgress, LoadTiming, StartLoad,
@@ -212,7 +212,11 @@ const _: () = assert!(std::mem::size_of::<ScheduledWork>() == 7 * std::mem::size
 /// One ready request's speculative burst inputs for a pass.
 struct SpeculativeBurst {
     uuid: Uuid,
+    /// Most tokens the round can accept: one plus its valid drafts.
     limit: usize,
+    /// Query tokens the forward computes for the request: `limit`, or more
+    /// when native MTP pads a waiting request with invalid draft positions.
+    width: usize,
     remaining: usize,
     records_acceptance: bool,
     /// Sequence length priced as decode work; `None` when the first token
@@ -860,7 +864,8 @@ struct ForwardWork {
 struct DecodeBatch {
     /// Context length of each request priced as decode work.
     lengths: Vec<usize>,
-    /// Tokens each of those requests verifies: one plus its scheduled drafts.
+    /// Query tokens each of those requests computes: one plus its scheduled
+    /// drafts, including native MTP's padded positions.
     widths: Vec<usize>,
 }
 
@@ -3897,7 +3902,16 @@ impl VllmCore {
                 requests: scheduled
                     .values()
                     .filter(|work| work.prompt_tokens > 0)
-                    .map(|work| (work.prompt_tokens, work.prefix_tokens, work.prompt_len))
+                    // Native MTP computes its whole query, padding included,
+                    // as the batch totals and compute_fpm count it.
+                    .map(|work| {
+                        let tokens = if work.native_mtp {
+                            work.total_tokens
+                        } else {
+                            work.prompt_tokens
+                        };
+                        (tokens, work.prefix_tokens, work.prompt_len)
+                    })
                     .collect(),
             }),
             decode: (forward.decode_count > 0).then(|| DecodeWork {
@@ -4238,9 +4252,7 @@ impl VllmCore {
         let Some(unit) = self.args.prefix_match_unit else {
             return (desired, None);
         };
-        let alignment = self.args.block_size;
-        let prefill_end = prompt.max(known.saturating_sub(1));
-        if !self.args.enable_prefix_caching || start >= prefill_end {
+        if !self.args.enable_prefix_caching {
             return (desired, None);
         }
         let native_mtp = self
@@ -4252,60 +4264,15 @@ impl VllmCore {
             .args
             .state_cache
             .is_some_and(|state| state.prefill_checkpoint);
-        let mut end = start + desired;
-        // vLLM decides on the unclipped chunk end.
-        let exports_checkpoint = prefill_checkpoint
-            && mamba_prefill_checkpoint(
+        StateAlignRules::state_cache(self.args.block_size, unit, prefill_checkpoint, native_mtp)
+            .split(
                 start,
-                end,
-                prefill_end,
-                prefill_end,
-                unit,
-                alignment,
-                native_mtp,
+                prompt,
+                known,
+                desired,
+                junction,
+                self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
             )
-            .is_some();
-        if end < prefill_end {
-            let aligned = end / alignment * alignment;
-            // A block larger than the whole step budget must make progress
-            // using private state, then stop at the next reachable boundary.
-            if aligned > start
-                || alignment <= self.args.max_num_batched_tokens.unwrap_or(usize::MAX)
-            {
-                end = aligned;
-            }
-        }
-        // Match the state cache's replay boundary, including prompts that end on a full block.
-        let (last_full, resend_full, tail) = state_boundaries(prompt, alignment, unit, native_mtp);
-        let next = start.checked_add(alignment - start % alignment);
-        let stops = [
-            next.filter(|_| !start.is_multiple_of(alignment)),
-            Some(resend_full),
-            Some(last_full),
-            (last_full < tail && tail < prompt).then_some(tail),
-        ];
-        // A sub-block junction's state is not separately cacheable.
-        let junction = junction
-            .filter(|&junction| start < junction && junction < end)
-            .map(|junction| start + (junction - start) / alignment * alignment);
-        for stop in stops
-            .into_iter()
-            .filter(|_| !exports_checkpoint)
-            .chain([junction])
-            .flatten()
-        {
-            if start < stop && stop < end {
-                end = stop;
-            }
-        }
-        // The pass reserves the checkpoint of the chunk it schedules, keyed on
-        // its end; a junction stop short of the prompt leaves none.
-        let checkpoint = prefill_checkpoint
-            .then(|| {
-                mamba_prefill_checkpoint(start, end, prefill_end, end, unit, alignment, native_mtp)
-            })
-            .flatten();
-        (end.saturating_sub(start), checkpoint)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4420,9 +4387,8 @@ impl VllmCore {
         let junction = request.sequence.lease.junction();
         let (desired_tokens, prefill_checkpoint) = mtp.map_or_else(
             || match self.kv_manager.grouped_prefix_rules() {
-                // The grouped rule table owns the split of its vLLM version. A
-                // grouped rank has no state cache, so no prefill checkpoint of
-                // the state cache.
+                // Grouped allocation plans each state's checkpoint together
+                // with the other groups sharing its rank-local pool.
                 Some(rules) => (
                     rules.align_split(
                         effective_computed_before,
@@ -5004,6 +4970,10 @@ impl VllmCore {
             bursts.push(SpeculativeBurst {
                 uuid,
                 limit,
+                width: match work {
+                    Some(work) if native => work.total_tokens,
+                    _ => limit,
+                },
                 remaining,
                 // Record only surviving decode work, after reservation succeeds.
                 // FPM demand can still contain requests preempted before then.
@@ -5093,10 +5063,17 @@ impl VllmCore {
         };
 
         let mut decode = DecodeBatch::default();
-        // A burst's limit is the round's verification width.
+        // A burst's physical query is the round's verification width; native
+        // MTP padding computes positions the round cannot accept.
         for burst in &bursts {
-            if let Some(length) = burst.decode_length {
-                decode.push(length, burst.limit, bursts.len());
+            // A native MTP query that also computes prompt tokens (a
+            // re-admission after preemption) is one prefill request, as
+            // compute_fpm reports it; its prefill work prices the whole query.
+            let readmitted = scheduled
+                .get(&burst.uuid)
+                .is_some_and(|work| work.native_mtp && work.prompt_tokens > 0);
+            if let Some(length) = burst.decode_length.filter(|_| !readmitted) {
+                decode.push(length, burst.width, bursts.len());
             }
         }
 
