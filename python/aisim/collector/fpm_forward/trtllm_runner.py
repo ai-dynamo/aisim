@@ -78,8 +78,9 @@ def _supplied(parser, args, argv):
 
 
 # The two NVML read brackets plus rank 0's closing wait for rank 1 may cover
-# at most 1% of the energy window.
-MAX_NVML_READ_FRACTION = 0.01
+# at most 2% of the energy window. This is the accepted measurement-overhead
+# tolerance for the pilot, not a bound on total power-measurement error.
+MAX_NVML_READ_FRACTION = 0.02
 
 
 def _save(path, payload):
