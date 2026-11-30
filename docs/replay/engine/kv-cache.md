@@ -1437,6 +1437,8 @@ static aggregated or prefill/decode workers of any count and `attention_data`,
 with either G2 scope. A role may omit G2. Each role uses canonical MTP, within
 the [combined scope](#supported) above, MTP on a [hybrid G2](#hybrid-g2), or no
 speculation. G3 is not supported.
+An aggregated SGLang worker supports [HiCache](#sglang-hicache) under that
+option's own limits.
 When the replay composition captures engine
 KV events, each worker publishes its G2 residency as native `HostPinned` events,
 so a KV-aware placement policy can follow a G2-resident prefix to its owner, or
