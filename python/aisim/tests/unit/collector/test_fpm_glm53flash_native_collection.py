@@ -1368,6 +1368,45 @@ def test_glm_discarded_decode_variance_matches_the_context_step(tmp_path, step, 
     _check_altered_repetition(tmp_path, cell, payload, artifact, alter, error)
 
 
+@pytest.mark.parametrize("completed_prompts", [0, 1, 2])
+def test_discarded_decode_requires_completed_prompts_at_its_output(tmp_path, completed_prompts):
+    cell = glm_cell("decode")
+    # Two four-token prompts, followed by two all-batch decode steps.
+    payload = glm_native_payload("decode", points=[{**DECODE_POINTS[1], "total_kv_read_tokens": 10}])
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def reorder_preparation(record):
+        rejected = _insert_discarded_decode(record)
+        assert rejected["scheduled_token_counts"] == [8, 2, 2]
+        assert rejected["prefill_chunks"] == [[[0, 4], [0, 4]]]
+        if completed_prompts == 0:
+            # Keep the final missing graph receipt and its valid rejection reason in both histories.
+            for field in ("scheduled_token_counts", "dispatches"):
+                rejected[field][:2] = reversed(rejected[field][:2])
+            rejected["fpms"][0]["benchmark_sample"]["forward_index"] -= 1
+        elif completed_prompts == 1:
+            # One completed prompt cannot supply a two-request decode, even though preparation has begun.
+            receipt = {**rejected["dispatches"][0], "num_unpadded_tokens": 4, "num_padded_tokens": 4}
+            rejected["dispatches"][0] = receipt
+            rejected["dispatches"].insert(2, receipt.copy())
+            rejected["scheduled_token_counts"] = [4, 2, 4, 2]
+            rejected["prefill_chunks"] = [[[0, 4]], [[0, 4]]]
+            # Reserve another output for the extra preparation dispatch before the next accepted repetition.
+            for fpm in record["repetitions"][0]["fpms"] + rejected["fpms"]:
+                fpm["benchmark_sample"]["forward_index"] -= 1
+            rejected["fpms"][1]["benchmark_sample"]["forward_index"] += 1
+
+    _check_altered_repetition(
+        tmp_path,
+        cell,
+        payload,
+        artifact,
+        reorder_preparation,
+        "forwards or chunks contradict" if completed_prompts < 2 else None,
+    )
+
+
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize(
     ("location", "population", "field", "count", "value", "error"),

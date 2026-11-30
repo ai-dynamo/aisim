@@ -1157,12 +1157,22 @@ def _validate_glm_rejected_outputs(
         events.append((tokens, graph, forward))
     receipts = stage["dispatches"]
     last_full = max((i for i, (tokens, _, _) in enumerate(events) if tokens == len(prompts)), default=-1)
+    completed_prompts = [0]
+    if decode:
+        # A decode request needs a prompt endpoint in an earlier preparation output. The chunks omit request IDs;
+        # cap each endpoint by the number of prompts of that length, including when a prompt spans several chunks.
+        pending = Counter(prompts)
+        for step in stage["prefill_chunks"]:
+            pending -= Counter(start + size for start, size in step)
+            completed_prompts.append(len(prompts) - pending.total())
 
     def matches(event: int, output: int) -> bool:
         if event >= len(events):
             return False
         tokens, graph, _ = events[event]
         if counts[output] != tokens:
+            return False
+        if decode and tokens > completed_prompts[output - event]:
             return False
         # A later full-batch decode needs every request still alive. Earlier decodes can only be first steps.
         # At the first pure forward, earlier chunks that spent every token also leave every request unadvanced.
