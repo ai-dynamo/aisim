@@ -90,8 +90,10 @@ included, before the scheduler loads.
   The collector matches chunks to these lengths and counts, including mixed
   prefill/decode steps in a discarded attempt. A missing graph receipt leaves
   its runtime mode and padding unknown. Each cold prefill slot uses its own
-  token rotation and cache salt for each attempt. Every positive preparation
-  output consumes a forward index, including in discarded decode attempts.
+  token rotation and cache salt for each attempt. Each decode slot reuses its
+  fixed token rotation across attempts, including slots with no seed. Every
+  positive preparation output consumes a forward index, including in
+  discarded decode attempts.
 - Each point runs 5 warmups and 10 measurements. The table stores the median
   of measurements 2 to 10, which is Dynamo's `adjacent_upper_median` estimate.
   Measurement 1 is a valid measured repetition that this estimate leaves out.
@@ -210,11 +212,24 @@ this producer. The cell selects these rules, not the artifact:
   preparation.
   Scheduled prefill variance uses the requests' complete prompt lengths.
   Scheduled decode variance uses their KV context lengths at that step.
-  The collector checks discarded forwards against those lengths, including
-  the possible pairs in a partial batch. Larger anonymous subsets can leave
-  multiple assignments consistent with the recorded totals. Queue snapshots
-  are optional. Every reported variance must be finite and nonnegative,
-  and an empty or one-request population has zero variance.
+  For discarded prefill forwards, terminal chunks and their earlier
+  continuations constrain which full prompts contributed to each variance.
+  At any offset the chunks covering that token need distinct requests.
+  The reader uses each whole forward's variance to constrain the lengths of
+  those requests, including when other chunks in the forward cover different
+  offsets. It checks small combinations of possible length multisets. When
+  that search exceeds 496 alternatives (the number of pairs in a 32-request
+  batch), it enforces required multiplicities and variance bounds. Larger
+  anonymous histories that satisfy these bounds can remain ambiguous.
+  The variance must also be compatible with integer token lengths and their
+  common spacing, within the producer's floating-point tolerance.
+  A request can decode after its prompt completes and advances by one token
+  between its two decode steps. When all decode reads appear in pure forwards,
+  their combined context sum and sum of squares must account for both reads
+  of every prompt. For larger anonymous subsets the eligible lengths bound
+  the variance even when multiple assignments remain possible.
+  Queue snapshots are optional. Every reported variance must be finite and
+  nonnegative, and an empty or one-request population has zero variance.
   Each repetition has its own index and an increasing attempt number. Prefill
   records one forward. Decode records two forwards for the full batch, with
   one fewer KV token per request in the first. The reader verifies each

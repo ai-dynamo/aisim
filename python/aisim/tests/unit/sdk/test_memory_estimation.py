@@ -1499,6 +1499,32 @@ def test_gpt_oss_scheduler_pool_covers_in_flight_prefill(tmp_path, batch, chunk)
     assert memory.estimate_num_gpu_blocks(*args, **options, scheduler_block_size=16, tolerance_fraction=0.5) == 63
 
 
+@pytest.mark.parametrize(
+    ("checkpoint", "tp1_bytes", "tp4_bytes"),
+    [
+        ("google/gemma-4-26B-A4B", 225_280, 61_440),
+        ("nvidia/Gemma-4-26B-A4B-NVFP4", 225_280, 61_440),
+        ("nvidia/Gemma-4-31B-IT-NVFP4", 901_120, 225_280),
+    ],
+)
+@pytest.mark.parametrize(("backend", "version"), [("vllm", "0.32.0"), ("sglang", "0.5.23")])
+def test_packaged_gemma4_kv_bytes_per_token_per_rank(checkpoint, tp1_bytes, tp4_bytes, backend, version):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.config_builders import build_model_config
+    from aisim_core.sdk.models import get_model
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config(checkpoint)
+    for tp_size, expected in ((1, tp1_bytes), (4, tp4_bytes)):
+        parallelism = dict(tp_size=tp_size, pp_size=1, moe_tp_size=tp_size)
+        options = dict(**parallelism, backend=backend, backend_version=version, system="gb300")
+        assert estimate_kv_bytes_per_token(checkpoint, **options) == expected
+        assert NaiveKVCacheEstimator.from_hf_config(document, **options).kv_bytes_per_token() == expected
+        # The scalar rate uses BF16. The NVIDIA checkpoints also advertise FP8 KV for native workers.
+        config = build_model_config(**parallelism, attention_dp_size=1, moe_ep_size=1, kvcache_quant_mode="bfloat16")
+        assert get_model(checkpoint, config, backend, version).get_kvcache_bytes_per_sequence(1) == expected
+
+
 @pytest.mark.parametrize("wrapped", [True, False], ids=["registered-wrapper", "flat-text-export"])
 @pytest.mark.parametrize(("mode", "width", "retained"), [("bfloat16", 2, 102_297), ("fp8", 1, 207_155)])
 def test_gemma4_cache_rates_follow_each_attention_group(tmp_path, wrapped, mode, width, retained):
@@ -5347,13 +5373,25 @@ def test_sglang_pool_heads_and_vllm_float_cache_use_the_serving_config(tmp_path)
         estimate_kv_bytes_per_token(model, **width)
 
 
-@pytest.mark.parametrize(("checkpoint", "tp"), [("Qwen/Qwen3-30B-A3B-FP8", 8), ("XiaomiMiMo/MiMo-V2-Flash", 32)])
-def test_native_vllm_fp8_expert_shards_follow_the_release_and_gpu(checkpoint, tp):
+@pytest.mark.parametrize(
+    ("checkpoint", "tp", "can_refine"),
+    [
+        ("Qwen/Qwen3-30B-A3B-FP8", 8, True),  # 96-wide shard, 32-wide common tile
+        ("Qwen/Qwen3-30B-A3B-FP8", 16, False),  # 48-wide shard, 16-wide common tile
+        ("XiaomiMiMo/MiMo-V2-Flash", 32, True),  # 64-wide shard and common tile
+    ],
+)
+def test_native_vllm_fp8_expert_shards_follow_the_release_and_gpu(checkpoint, tp, can_refine):
     from aisim_core.sdk.config_builders import build_model_config
     from aisim_core.sdk.models import get_model
 
-    # The shipped checkpoints have 96-wide and 64-wide expert shards at these TP sizes.
-    for version, sm, supported in (("0.28.0", 90, False), ("0.33.0", 90, True), ("0.33.0", 80, False)):
+    for version, sm, supported in (
+        ("0.28.0", 90, False),
+        ("0.29.0rc1", 88, False),
+        ("0.29.0rc1", 89, can_refine),
+        ("0.33.0", 90, can_refine),
+        ("0.33.0", 80, False),
+    ):
         db = SimpleNamespace(backend="vllm", version=version, system_spec={"gpu": {"sm_version": sm}})
         config = build_model_config(tp_size=tp, pp_size=1, attention_dp_size=1, moe_tp_size=tp, moe_ep_size=1)
         if supported:
