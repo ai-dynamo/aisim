@@ -54,9 +54,10 @@ Exit codes
     exits 2 for the launcher's own flags. From step 3 on every failure leaves a failed rank artifact at the
     output path and one line ``[sglbench] FAILED: <reason>`` on stderr, unless the artifact cannot be written:
     an output path that names no file, or a directory that cannot be made or written to. The write error is
-    then printed after the reason. A points file or a local dataset file that is one of the result files of
-    the run is refused with 64 as well, before anything is deleted or written, so that the file stays as it
-    was; one that is the ``--dump-config-to`` file is rejected like any bad flag. When standard error
+    then printed after the reason. A points file or a dataset file (a local one, or the cached file of a
+    URL) that is one of the result files of the run is refused with 64 as well, before anything is deleted
+    or written, so that the file stays as it was; one that is the ``--dump-config-to`` file is rejected
+    like any bad flag. When standard error
     cannot be written to, as with a reader that has gone, the launcher's own lines are lost and the artifact
     is the same (``_say``). The exit code is the same too,
     unless the last flush of the Python process fails for another reason, which makes it 120: argparse's own
@@ -719,8 +720,8 @@ class _Options:
     rejection: str | None
     # Set when the output path names no file. No artifact can be written then.
     output_problem: str | None
-    # Set when the points file or the local dataset file is one of the result files of the run. Nothing is
-    # deleted or written then.
+    # Set when the points file or the dataset file (a local one, or the cached file of a URL) is one of the
+    # result files of the run. Nothing is deleted or written then.
     input_problem: str | None = None
 
 
@@ -978,19 +979,20 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
         if dump_config_to and _same_file(points_file, dump_config_to):
             # The dump is written after the points file was read, and would replace it.
             problems.append(f"--dump-config-to {dump_config_to!r} is the points file of the run")
-    # The local dataset file of a text run is an input like the points file. A URL is fetched into the cache
-    # directory and is not looked at here.
-    dataset_file = dataset_environ.get(ENV_KVWARM_DATASET)
-    if dataset_file is not None and dataset_file.startswith(("http://", "https://")):
-        dataset_file = None
-    if dataset_file is not None and dump_config_to and _same_file(dataset_file, dump_config_to):
+    # The dataset file of a text run is an input like the points file: the local file, or the place of the
+    # URL in the cache directory, where an earlier run may have left it.
+    dataset_file = _dataset_file(dataset_environ)
+    dataset_name = ENV_KVWARM_DATASET
+    if dataset_environ.get(ENV_KVWARM_DATASET) != dataset_file:
+        dataset_name = "the cached dataset file"
+    if dump_config_to and _same_file(dataset_file, dump_config_to):
         # The dump is written before the dataset is read, and would replace it.
         problems.append(f"--dump-config-to {dump_config_to!r} is the dataset file of the run")
     # The launcher deletes the result files of an earlier run at its start and writes its own at its end, a
     # failed one for a refused launch too. An input file under one of those names, or a link to one, would
     # be lost, so such a launch is refused before anything is deleted or written.
     input_problem = None
-    inputs = [("--benchmark-points-file", points_file), (ENV_KVWARM_DATASET, dataset_file)]
+    inputs = [("--benchmark-points-file", points_file), (dataset_name, dataset_file)]
     inputs = [(name, path) for name, path in inputs if path is not None]
     if inputs and output_problem is None:
         try:
@@ -1882,6 +1884,23 @@ def _download(url: str, target: str) -> None:
             raise OSError(f"the transfer ended after {written} of the {announced.strip()} bytes the server announced")
 
 
+def _dataset_file(environ: Mapping[str, str]) -> str:
+    """The file the dataset of a text run is read from: the local file, or the place of its URL in the cache.
+
+    The rule of ``_resolve_dataset`` for the place, and nothing else of it: no directory is made, nothing is
+    looked for and nothing is fetched. The cache directory is absolute; a local path is as it was given.
+    """
+    spec = environ.get(ENV_KVWARM_DATASET) or DEFAULT_DATASET_URL
+    if not spec.startswith(("http://", "https://")):
+        return spec
+    cache_root = environ.get(ENV_KVWARM_CACHE_DIR)
+    if not cache_root:
+        hf_home = environ.get(ENV_HF_HOME)
+        cache_root = os.path.join(hf_home, os.pardir, "fpm_datasets") if hf_home else DEFAULT_DATASET_CACHE_DIR
+    name = os.path.basename(spec.split("?")[0]) or "kvwarm_dataset.json"
+    return os.path.join(os.path.abspath(cache_root), name)
+
+
 def _resolve_dataset(environ: Mapping[str, str]) -> dict:
     """Find the dataset file of a text run and hash it: ``{"path", "sha256", "url", "downloaded"}``.
 
@@ -1911,13 +1930,8 @@ def _resolve_dataset(environ: Mapping[str, str]) -> dict:
                 raise _unavailable(f"the dataset path {spec} is not an existing file")
             digest = _require_sha256(spec, given, "the dataset file")
             return {"path": spec, "sha256": digest, "url": None, "downloaded": False}
-        cache_root = environ.get(ENV_KVWARM_CACHE_DIR)
-        if not cache_root:
-            hf_home = environ.get(ENV_HF_HOME)
-            cache_root = os.path.join(hf_home, os.pardir, "fpm_datasets") if hf_home else DEFAULT_DATASET_CACHE_DIR
-        cache_root = os.path.abspath(cache_root)
-        os.makedirs(cache_root, exist_ok=True)
-        cached = os.path.join(cache_root, os.path.basename(spec.split("?")[0]) or "kvwarm_dataset.json")
+        cached = _dataset_file(environ)
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
         wanted = given or (DEFAULT_DATASET_SHA256 if spec == DEFAULT_DATASET_URL else None)
         if os.path.exists(cached):
             digest = _require_sha256(cached, wanted, "the cached dataset file")

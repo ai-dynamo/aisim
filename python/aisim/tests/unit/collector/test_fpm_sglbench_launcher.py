@@ -2530,8 +2530,8 @@ def test_exit_code_64_and_nothing_deleted_when_the_points_file_is_a_result_file(
     ]
 
 
-@pytest.mark.parametrize("named", ["the output path", "a link to the file of another rank"])
-def test_exit_code_64_and_nothing_deleted_when_the_local_dataset_is_a_result_file(tmp_path, monkeypatch, capsys, named):
+@pytest.mark.parametrize("named", ["the output path", "a link to the file of another rank", "the cached file of a URL"])
+def test_exit_code_64_and_nothing_deleted_when_the_dataset_file_is_a_result_file(tmp_path, monkeypatch, capsys, named):
     # The dataset of a text run is read after the old result files were deleted: under one of their names
     # it would be gone before it was opened, and the failed artifact would then be written in its place.
     world = _FakeWorld()
@@ -2540,14 +2540,24 @@ def test_exit_code_64_and_nothing_deleted_when_the_local_dataset_is_a_result_fil
     results.mkdir()
     output = results / "benchmark.json"
     text = b'[{"conversations": []}]'
+    said = "DYN_BENCH_KV_WARMUP_DATASET"
     if named == "the output path":
         dataset = output
-    else:
+    elif named == "a link to the file of another rank":
         dataset = tmp_path / "dataset.json"
         dataset.symlink_to(results / "benchmark_dp1.json")
+    else:
+        # A URL is kept in the cache directory under the last part of its path. An earlier run left it there,
+        # and the cache directory is the results directory.
+        dataset = results / "benchmark_merged.json"
+        said = "the cached dataset file"
+        monkeypatch.setenv(launcher.ENV_KVWARM_CACHE_DIR, str(results))
     dataset.write_bytes(text)
     before = sorted(path.name for path in results.iterdir())
-    monkeypatch.setenv(launcher.ENV_KVWARM_DATASET, str(dataset))
+    value = (
+        "https://example.invalid/data/benchmark_merged.json?x=1" if said != "DYN_BENCH_KV_WARMUP_DATASET" else dataset
+    )
+    monkeypatch.setenv(launcher.ENV_KVWARM_DATASET, str(value))
 
     code = launcher.main(["--benchmark-mode", "decode", "--benchmark-output-path", str(output)])
 
@@ -2556,7 +2566,7 @@ def test_exit_code_64_and_nothing_deleted_when_the_local_dataset_is_a_result_fil
     assert dataset.read_bytes() == text
     assert sorted(path.name for path in results.iterdir()) == before
     assert _stderr_lines(capsys) == [
-        f"[sglbench] FAILED: rejected: DYN_BENCH_KV_WARMUP_DATASET '{dataset}' is one of the result files of the run",
+        f"[sglbench] FAILED: rejected: {said} '{dataset}' is one of the result files of the run",
         "[sglbench] no result file was written or deleted: one of them is an input file of the run",
     ]
 
@@ -5082,6 +5092,15 @@ def test_a_dump_path_that_is_the_local_dataset_file_is_refused(tmp_path):
         rejection = _options(["--dump-config-to", dump], env).rejection
         assert rejection == f"--dump-config-to {dump!r} is the dataset file of the run"
     assert _options(["--dump-config-to", f"{tmp_path}/resolved-config.json"], env).rejection is None
+
+    # The cached file of a URL, here under the directory beside HF_HOME, whether or not it is there yet.
+    env = {launcher.ENV_KVWARM_DATASET: "https://example.invalid/data.json", launcher.ENV_HF_HOME: f"{tmp_path}/hf"}
+    dump = f"{tmp_path}/fpm_datasets/data.json"
+    assert (
+        _options(["--dump-config-to", dump], env).rejection
+        == f"--dump-config-to {dump!r} is the dataset file of the run"
+    )
+    assert _options(["--dump-config-to", f"{tmp_path}/fpm_datasets/other.json"], env).rejection is None
 
 
 # ---------------------------------------------------------------------------------------------------------------
