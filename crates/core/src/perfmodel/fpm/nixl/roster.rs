@@ -924,13 +924,26 @@ fn stock_group_spec_matches(raw: &Value, group: &Value) -> bool {
     if group["spec_type"] == super::UNIFORM_SPEC {
         return true;
     }
-    let Some(first) = group["layer_names"][0]
-        .as_str()
-        .and_then(|name| group["layer_specs"].get(name))
-    else {
+    let (Some(names), Some(specs)) = (
+        group["layer_names"].as_array(),
+        group["layer_specs"].as_object(),
+    ) else {
         return false;
     };
-    if raw.get("tokens_per_state").is_none()
+    let Some(first) = specs.values().next() else {
+        return false;
+    };
+    // cache_groups uses the same concrete spec for every named layer.
+    let mut seen = BTreeSet::new();
+    if names.len() != specs.len()
+        || !names.iter().all(|name| {
+            name.as_str()
+                .is_some_and(|n| seen.insert(n) && specs.get(n) == Some(first))
+        })
+        || first["spec_type"] != raw["spec_type"]
+        || first["page_size_bytes"] != raw["page_size_bytes"]
+        || first["dtype"] != group["dtype"]
+        || raw.get("tokens_per_state").is_none()
         || raw["tokens_per_state"] != first["tokens_per_state"]
         || raw["cache_role"] != first["cache_role"]
     {
@@ -985,13 +998,14 @@ fn check_raw_groups(record: &Value, groups: &[Value], stock: bool) -> Result<(),
     {
         return Err(capacity_conflict());
     }
-    // cache_groups in the archived GPU and two released helpers reads block and page directly
-    // from the spec that _raw_cache observes. A custom helper may normalize a different spec.
+    // These stock cache_groups helpers read the spec that _raw_cache observes. A custom
+    // helper may normalize a different spec even when it imports the same raw writer.
     let stock_specs = stock
         && matches!(
             record["instrumentation_binding"]["imports"]["fpm_memory_observer"]["sha256"].as_str(),
             Some(
-                "91c0fcc7aa1a9682e4efc6593d999a3006f547a88d7c0c155f64f3f6c893dfac"
+                "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
+                    | "91c0fcc7aa1a9682e4efc6593d999a3006f547a88d7c0c155f64f3f6c893dfac"
                     | "1f7acf72410b8b95a2f590f398c43f05458b1e602ed8dd127b4c0882e75bdb88"
                     | "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b"
             )

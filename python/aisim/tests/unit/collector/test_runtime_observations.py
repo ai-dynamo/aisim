@@ -6705,7 +6705,7 @@ def _stock_probe_record(observer, kind):
     record = json.loads(next(fixture.rglob(f"runtime-observation-{kind}-dp0*.json")).read_text())
     root = (
         next(fixture.rglob("instrumentation/manifest.json")).parent
-        if observer == "archived"
+        if observer != "packaged"
         else Path(runtime_observations.__file__).parent / "runtime"
     )
     binding = record["instrumentation_binding"]
@@ -6717,6 +6717,9 @@ def _stock_probe_record(observer, kind):
     ):
         relative = module.replace(".", "/") + ".py"
         digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        if observer == "minimax" and module == "fpm_memory_observer":
+            # The MiniMax M2.7 GB300 capture used c4eb77f47, with the same cache_groups as the GLM archive.
+            digest = "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
         binding["files"][relative] = binding["imports"][module]["sha256"] = digest
     return record
 
@@ -6738,7 +6741,7 @@ def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
             _runtime.nixl_worker_observations(json.dumps([changed]))
 
 
-@pytest.mark.parametrize("observer", ["archived", "packaged"])
+@pytest.mark.parametrize("observer", ["archived", "minimax", "packaged"])
 @pytest.mark.parametrize("kind", ["worker", "scheduler"])
 def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observer, kind):
     from aisim import _runtime
@@ -6777,14 +6780,27 @@ def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observe
             _runtime.nixl_worker_observations(json.dumps([record]))
 
 
-@pytest.mark.parametrize("kind", ["worker", "scheduler"])
-def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, kind):
+@pytest.mark.parametrize(
+    "kind,field",
+    [
+        ("worker", "groups"),
+        ("scheduler", "num_prefill_checkpoint_blocks"),
+        ("scheduler", "tokens_per_state"),
+        ("scheduler", "dtype"),
+    ],
+)
+def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, kind, field):
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
 
     campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
     path, label, _, _ = campaign
     resources = _import(campaign)["resources"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    worker = next(a["evidence"] for a in provenance["artifacts"] if a["evidence"]["kind"] == "worker")
+    mla = worker["cache"]["groups"][4]
+    assert mla["spec_type"] == _V033_SPEC + "UniformTypeKVCacheSpecs"
+    assert {s["cache_role"] for s in mla["layer_specs"].values()} == {"INDEXER", "SPARSE"}
     compact = _merge_resources([resources], {}, source_references=True)
     _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
 
@@ -6792,19 +6808,28 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
         if record["kind"] != kind:
             return
         raw = record["raw_cache_config"]
-        if kind == "worker":
+        if field == "groups":
             del raw["groups"]
-        else:
+        elif field == "num_prefill_checkpoint_blocks":
             raw["groups"][0]["num_prefill_checkpoint_blocks"] = 0
+        else:
+            # The scheduler broadcasts its first concrete MLA spec to every layer in this group.
+            group = record["cache"]["groups"][4]
+            assert group["spec_type"] == _V033_SPEC + "MLAAttentionSpec"
+            group["layer_specs"][group["layer_names"][1]][field] = 2 if field == "tokens_per_state" else "torch.float16"
 
     _mutate(path, edit, configuration=label, derive=False)
-    with pytest.raises(ValueError, match=_RAW):
+    with pytest.raises(
+        ValueError, match="cache group geometry disagrees" if field in ("tokens_per_state", "dtype") else _RAW
+    ):
         _import(campaign)
-    provenance = json.loads(resources["runtime_memory"]["provenance"])
     provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     for artifact in provenance["artifacts"]:
         data = (path.parent / artifact["path"]).read_bytes()
         artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+        if artifact["evidence"]["kind"] == kind:
+            with pytest.raises(ValueError, match="kv_cache_bytes"):
+                _runtime.nixl_worker_observations(json.dumps([artifact["evidence"]]))
     saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
     with pytest.raises(ValueError, match="kv_cache_bytes"):
         _runtime.GroupedPdObservation("prefill", (saved, None, "auto"))
