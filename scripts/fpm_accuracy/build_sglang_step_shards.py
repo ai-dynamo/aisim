@@ -55,27 +55,43 @@ def client_windows(log):
 def run_identity(run):
     text = (run / "point.sh").read_text() if (run / "point.sh").is_file() else ""
     values = dict(re.findall(r"^([A-Z_]+)=(\S+)$", text, flags=re.MULTILINE))
-    identity = {key.lower(): values.get(key) for key in ("POINT_ID", "SKU", "TP", "EP", "GPUS", "CONC")}
-    if identity["conc"] is None:
-        raise ValueError(f"{run}/point.sh does not define CONC")
-    return identity
+    return {key.lower(): values.get(key) for key in ("POINT_ID", "SKU", "TP", "EP", "GPUS", "CONC")}
+
+
+def tiers(run, identity):
+    """``{(seed, conc): windows}`` of the finished client logs of a run.
+
+    Tier directories are ``c<conc>-s<seed>``. A directory ``s<seed>`` (an earlier layout, one tier per seed) takes its
+    concurrency from ``point.sh``.
+    """
+    found = {}
+    for log in sorted(run.glob("c*-s*/benchmark.log")):
+        match = re.fullmatch(r"c(\d+)-s(\d+)", log.parent.name)
+        windows = client_windows(log) if match else None
+        if windows is not None:
+            found[(int(match.group(2)), int(match.group(1)))] = windows
+    for log in sorted(run.glob("s[0-9]*/benchmark.log")):
+        if identity["conc"] is None:
+            raise ValueError(f"{run}/point.sh does not define CONC")
+        windows = client_windows(log)
+        if windows is not None:
+            found[(int(log.parent.name[1:]), int(identity["conc"]))] = windows
+    return found
+
+
+def shard_path(out, seed, conc, name):
+    return out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
 
 
 def build(run, out):
     run, out = Path(run), Path(out)
     identity = run_identity(run)
-    seeds = {}
-    for log in sorted(run.glob("s*/benchmark.log")):
-        windows = client_windows(log)
-        seed = int(log.parent.name[1:])
-        if windows is not None:
-            seeds[seed] = windows
-    if not seeds:
+    found = tiers(run, identity)
+    if not found:
         raise ValueError(f"No finished AgentX profiling window in {run}")
-    conc = int(identity["conc"])
     spans = sorted(
-        (start, end, seed, name)
-        for seed, (warm, start_, end_) in seeds.items()
+        (start, end, seed, conc, name)
+        for (seed, conc), (warm, start_, end_) in found.items()
         for name, start, end in (("warmup", warm, start_), ("profiling", start_, end_))
     )
     starts = [span[0] for span in spans]
@@ -93,18 +109,19 @@ def build(run, out):
             if index < 0 or t > spans[index][1]:
                 outside += 1  # server start, drain between tiers
                 continue
-            _, _, seed, name = spans[index]
-            if (seed, name) not in handles:
-                path = out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
+            _, _, seed, conc, name = spans[index]
+            key = (seed, conc, name)
+            if key not in handles:
+                path = shard_path(out, seed, conc, name)
                 if path.exists():
                     raise FileExistsError(f"{path} exists; write each run to its own --out directory")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                handles[(seed, name)] = stack.enter_context(gzip.open(path, "wt"))
-            handles[(seed, name)].write(line)
-            counts[(seed, name)] = counts.get((seed, name), 0) + 1
-    for start, end, seed, name in spans:
-        path = out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
-        if (seed, name) in counts:
+                handles[key] = stack.enter_context(gzip.open(path, "wt"))
+            handles[key].write(line)
+            counts[key] = counts.get(key, 0) + 1
+    for start, end, seed, conc, name in spans:
+        path = shard_path(out, seed, conc, name)
+        if (seed, conc, name) in counts:
             entries.append(
                 {
                     "path": path.relative_to(out).as_posix(),
@@ -113,7 +130,7 @@ def build(run, out):
                     "window": name,
                     "start_unix_s": start,
                     "end_unix_s": end,
-                    "records": counts[(seed, name)],
+                    "records": counts[(seed, conc, name)],
                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 }
             )

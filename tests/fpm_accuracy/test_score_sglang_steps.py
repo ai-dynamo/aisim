@@ -480,6 +480,31 @@ def test_builder_splits_windows_and_counts_what_it_does_not_keep(tmp_path):
         builder.build(run, tmp_path / "out")
 
 
+def test_builder_splits_several_tiers_of_one_server_by_concurrency_and_seed(tmp_path):
+    run = tmp_path / "run"
+    logs = {
+        "c8-s7": CLIENT_LOG,  # windows 0 / 1200 / 3000
+        "c1-s7": (
+            "11:00:00.000 INFO Credit phase start: warmup\n11:05:00.000 INFO Credit phase start: profiling\n"
+            "11:30:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns=4000000000000, "
+            "requests_end_ns=5000000000000)\n"
+        ),  # windows 3700 / 4000 / 5000
+    }
+    for name, text in logs.items():
+        (run / name).mkdir(parents=True)
+        (run / name / "benchmark.log").write_text(text)
+    (run / "point.sh").write_text("POINT_ID=447794\nSKU=h200\nTP=2\nEP=2\nGPUS=2\nCONC=8\n")
+    with (run / "fpm.jsonl").open("w") as stream:
+        for index, t in enumerate([10.0, 1500.0, 3800.0, 4500.0, 4600.0, 6000.0]):
+            record = fpm(decode=1, decode_kv=2)
+            stream.write(json.dumps({"sequence": index, "received_unix_s": t, "fpm": record}) + "\n")
+    summary = builder.build(run, tmp_path / "out")
+    shards = {(x["concurrency"], x["seed"], x["window"]): x["records"] for x in summary["shards"]}
+    assert shards == {(8, 7, "warmup"): 1, (8, 7, "profiling"): 1, (1, 7, "warmup"): 1, (1, 7, "profiling"): 2}
+    assert summary["busy_records_outside_windows"] == 1
+    assert (tmp_path / "out" / "step-capture" / "seed7" / "c1" / "profiling.jsonl.gz").is_file()
+
+
 def test_builder_rejects_unusable_runs_with_clear_errors(tmp_path):
     (tmp_path / "s7").mkdir()
     (tmp_path / "s7" / "benchmark.log").write_text("10:00:00.000 INFO Credit phase start: warmup\n")
