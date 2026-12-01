@@ -7234,9 +7234,9 @@ def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
 
-    index, launches = observation_fixture(tmp_path, layout="glm_tp4")
-    resources = validate_observations(index, launches)["tp2"]["resources"]
-    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    index, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
 
     def edit(record):
         if record["kind"] == "worker":
@@ -7248,23 +7248,15 @@ def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(
             # The 512-byte rows can occupy the whole page or only its unpadded prefix.
             record["cache"]["layer_tensors"][layer][0]["shape"][1] = states
 
-    _mutate(index, edit)
-    result = validate_observations(index, launches)["tp2"]
-    assert result["status"] == ("complete" if accepted else "incomplete"), result["diagnostics"]
-    provenance["observations_index"]["sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
-    for artifact in provenance["artifacts"]:
-        data = (index.parent / artifact["path"]).read_bytes()
-        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
-    saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
-    if accepted:
-        _runtime.GroupedPdObservation("decode", (saved, None, "auto"))
-        compact = _merge_resources([resources], {}, source_references=True)
-        _runtime.GroupedPdObservation("decode", (compact["runtime_memory"]["provenance"], None, "auto"))
-    else:
-        with pytest.raises(ValueError, match="kv_cache_bytes"):
-            _runtime.GroupedPdObservation("decode", (saved, None, "auto"))
-        with pytest.raises(ValueError, match="kv_cache_bytes"):
-            _merge_resources([resources], {}, source_references=True)
+    _mutate(index, edit, configuration=label, derive=False)
+    if not accepted:
+        _check_rejected_stock_capture(campaign, resources, "sparse MLA kernel states|complete layer spec evidence")
+        return
+
+    resources = _import(campaign)["resources"]
+    _runtime.GroupedPdObservation("prefill", (resources["runtime_memory"]["provenance"], None, "auto"))
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
 
 
 def test_token_state_rejects_scientific_notation_before_numeric_conversion(monkeypatch):
