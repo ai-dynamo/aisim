@@ -203,6 +203,7 @@ def _merge_resources(
     include_coverage: bool = True,
     include_class_groups: bool = True,
     include_selected_names: bool = True,
+    include_class_bounds: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -295,6 +296,7 @@ def _merge_resources(
                     include_coverage=include_coverage,
                     include_class_groups=include_class_groups,
                     include_selected_names=include_selected_names,
+                    include_class_bounds=include_class_bounds,
                 )
             evidence["artifacts"] = [
                 {
@@ -348,7 +350,7 @@ def _finalized_resources(
     profile that has runtime-probe evidence stays linear, so the merged groups are returned in the linear layout.
     Every other profile, such as a config-derived one, gets the merged grouped measurements, as before.
     """
-    from .runtime import _old_worker_projection, as_saved_resources, runtime_probe_manifest
+    from .runtime import _has_selected_class_bounds, _old_worker_projection, as_saved_resources, runtime_probe_manifest
 
     probe = runtime_probe_manifest(source)
     if probe is not None:
@@ -373,6 +375,7 @@ def _finalized_resources(
         or not all(_old_worker_projection(rows, ("backend_class_groups",)) for rows in saved_workers),
         include_selected_names=not saved_workers
         or not all(_old_worker_projection(rows, ("backend_selected_names",)) for rows in saved_workers),
+        include_class_bounds=not saved_workers or any(_has_selected_class_bounds(rows) for rows in saved_workers),
     )
     if source.profile_deployment().resources.cache_layout != "linear" or probe is None:
         return merged, merged

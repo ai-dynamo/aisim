@@ -953,12 +953,17 @@ impl Worker {
                 {
                     return Err(conflict("attention_backend"));
                 }
+                let minimum_present = p
+                    .minimum_observed_classes()
+                    .saturating_sub(names.len() - missing.len());
+                minimum = minimum.max(names.len().saturating_add(minimum_present));
                 if missing.len() == names.len() {
                     maximum = maximum.min(p.selected.maximum_unobserved);
                 } else if !missing.is_empty() {
                     let extra = p.selected.maximum_unobserved - missing.len();
-                    let limit = limits.entry(missing).or_insert(extra);
-                    *limit = (*limit).min(extra);
+                    let limit = limits.entry(missing).or_insert((extra, minimum_present));
+                    limit.0 = limit.0.min(extra);
+                    limit.1 = limit.1.max(minimum_present);
                 }
             } else if observation.backend_name_source == Some(BackendNameSource::Declared)
                 && let Some(n) = observation.backend_class_count
@@ -977,7 +982,9 @@ impl Worker {
                 upper_bound: (maximum != usize::MAX).then_some(maximum),
             };
             self.backend_class_count = Some(classes);
-            limits.retain(|_, extra| *extra < maximum - names.len());
+            limits.retain(|_, &mut (maximum_missing, minimum_present)| {
+                maximum_missing < maximum - names.len() || minimum_present > 0
+            });
             if !limits.is_empty() {
                 self.declared_class_wires = classes
                     .possible_wires(names, &limits, &mut 65_536)
@@ -1062,12 +1069,21 @@ impl Worker {
         }
         let names = self.recorded_backend_sets.first()?;
         // Old compacts retained the class count but erased the number of layers per group.
-        let selected = self
+        let mut selected = self
             .backend_selected_names
             .unwrap_or(backend_names::SelectedNames {
                 minimum_observed: 0,
                 maximum_unobserved: usize::MAX,
+                class_bounds: None,
             });
+        if let (Some(bound), Some(groups)) = (selected.class_bounds, self.backend_class_groups) {
+            selected.maximum_unobserved = bound.maximum_unobserved;
+            selected.minimum_observed = selected.minimum_observed.max(
+                names
+                    .len()
+                    .saturating_sub(groups.groups - bound.minimum_observed),
+            );
+        }
         let classes = self
             .backend_class_groups
             .map(|g| (g.minimum, g.maximum))
@@ -1927,6 +1943,12 @@ impl NixlIdentity {
                 if let Some(selected) = worker.backend_selected_names
                     && worker.backend_class_groups.is_none_or(|g| {
                         selected.maximum_unobserved > g.maximum
+                            || selected.class_bounds.is_some_and(|c| {
+                                c.minimum_observed > g.minimum
+                                    || c.maximum_unobserved > selected.maximum_unobserved
+                                    || c.maximum_unobserved
+                                        > g.maximum.saturating_sub(c.minimum_observed)
+                            })
                             || selected.minimum_observed > g.maximum
                             || selected.maximum_unobserved == 0 && selected.minimum_observed == 0
                             || worker

@@ -3252,6 +3252,51 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
                 possible_alias = cell(phase, [("FLASH_ATTN", sizes)], "BLHNC", classes=classes)
                 assert fits(phase, [possible_alias], peer_phase, compound)
 
+        # The GPU runner can split one class tuple by query head count or KV spec.
+        # A multi-dot path might represent two tuples, but cannot hide either
+        # independent singleton's selected name.
+        for groups in (1, 2, 3, 4):
+            sizes = [2] * groups + [1, 1]
+            for hidden_path, singletons, possible in (
+                ("ext.Hidden", ["ext.Left", "ext.Right"], False),
+                ("ext.inner.Hidden", ["ext.Left", "ext.Right"], False),
+                ("ext.inner.Hidden", ["ext.Left", "ext.Left"], True),
+                ("ext.Hidden", ["ext.Left", None], True),
+                ("ext.Hidden", ["ext.Hidden", "ext.Right"], True),
+                (None, ["ext.Left", "ext.Right"], True),
+            ):
+                classes = [hidden_path] * groups + singletons
+                physical = cell(phase, [("FLASH_ATTN", sizes)], "BLHNC", classes=classes)
+                assert fits(phase, [physical], peer_phase, compound) == (possible or version != "0.31.0")
+                assert fits(phase, [physical], peer_phase, split)
+                if compact and groups == 2 and hidden_path == "ext.Hidden" and not possible:
+                    # An older projection lost which GPU groups shared a class path.
+                    saved = json.loads(physical["runtime_memory"]["provenance"])
+                    del saved["worker_observations"][0]["backend_selected_names"]["class_bounds"]
+                    old = {"runtime_memory": {"provenance": json.dumps(saved)}}
+                    assert fits(phase, [old], peer_phase, compound)
+
+        # Both declarations together fix the wire. Any three selected classes
+        # must split it at both commas, in sorted order, including omitted names.
+        for first, second, hidden, singletons, allowed in (
+            ("B", "A", 2, ["ext.Z"], False),
+            ("A", "B", 2, ["ext.Z"], True),
+            ("B", "A", 1, ["ext.Z"], True),
+            ("A", "B", 2, ["ext.Z", "ext.OtherZ"], False),
+            ("A", "B", 2, ["ext.Z", "ext.Z"], True),
+        ):
+            part = f"{first},{second}"
+            declarations = [(f"{part},Z", []), ([part, "Z"], [])]
+            peers = observe(peer_phase, [cell(peer_phase, declarations, "BLHNC")], 2)
+            # Two distinct tuples may share this one joined module and qualified name.
+            sizes = [2] * hidden + [1] * len(singletons)
+            classes = ["ext.inner.Hidden"] * hidden + singletons
+            if singletons == ["ext.Z"]:
+                classes[:hidden] = [f"ext.Multi{i}" for i in range(hidden)]
+            worker = observe(phase, [cell(phase, [("Z", sizes)], "BLHNC", classes=classes)])
+            result = worker.requirement(peers) if phase == "prefill" else peers.requirement(worker)
+            assert (result is None) == (allowed or version != "0.31.0")
+
         # Two singletons select A. Only the multi-layer class can supply the declared A,A.
         physical = cell(phase, [("A", [2, 1, 1])], "BLHNC")
         selected = cell(phase, [(["A", "A,A"], [])], "BLHNC")

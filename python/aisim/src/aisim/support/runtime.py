@@ -413,6 +413,15 @@ def _old_worker_projection(rows: list[dict[str, Any]], fields: tuple[str, ...] =
     )
 
 
+def _has_selected_class_bounds(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and isinstance(bounds := row.get("backend_selected_names"), dict)
+        and "class_bounds" in bounds
+        for row in rows
+    )
+
+
 def _worker_observations(
     evidence: dict[str, Any],
     architecture: str | None = None,
@@ -424,6 +433,7 @@ def _worker_observations(
     include_coverage: bool = True,
     include_class_groups: bool = True,
     include_selected_names: bool = True,
+    include_class_bounds: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -464,6 +474,10 @@ def _worker_observations(
     if not include_selected_names:
         for worker in workers:
             worker.pop("backend_selected_names", None)
+    elif not include_class_bounds:
+        for worker in workers:
+            if selected := worker.get("backend_selected_names"):
+                selected.pop("class_bounds", None)
     return workers
 
 
@@ -519,6 +533,7 @@ def _observed_transfer_settings(
     include_coverage: bool = True,
     include_class_groups: bool = True,
     include_selected_names: bool = True,
+    include_class_bounds: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -547,6 +562,7 @@ def _observed_transfer_settings(
             include_coverage=include_coverage,
             include_class_groups=include_class_groups,
             include_selected_names=include_selected_names,
+            include_class_bounds=include_class_bounds,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -804,6 +820,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
             include_class_groups=not _old_worker_projection(workers, ("backend_class_groups",)),
             include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
+            include_class_bounds=_has_selected_class_bounds(workers),
         )
         if "worker_observations" in saved and "worker_observations" in fresh:
             for sample in (saved, fresh):

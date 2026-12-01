@@ -3179,6 +3179,7 @@ mod tests {
             backend_selected_names: count.map(|_| super::super::backend_names::SelectedNames {
                 minimum_observed: names.len(),
                 maximum_unobserved: 0,
+                class_bounds: None,
             }),
             backend_class_count: count.map(|count| super::super::backend_names::ClassCount {
                 count,

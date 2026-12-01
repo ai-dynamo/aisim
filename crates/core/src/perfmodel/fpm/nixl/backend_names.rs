@@ -34,12 +34,12 @@ impl ClassCount {
         self.upper_bound == Some(self.count)
     }
 
-    /// Enumerate only bounded class allocations. Each limit counts extra classes
-    /// whose declared names were absent from the same physical observation.
+    /// For each observed inventory, constrain the extra classes selecting
+    /// absent names (maximum) and present names (minimum).
     pub fn possible_wires(
         self,
         names: &[String],
-        limits: &BTreeMap<Vec<usize>, usize>,
+        limits: &BTreeMap<Vec<usize>, (usize, usize)>,
         budget: &mut usize,
     ) -> Option<Vec<String>> {
         let maximum = self.upper_bound?;
@@ -56,13 +56,16 @@ impl ClassCount {
             let mut assignments = vec![0; extra];
             loop {
                 remaining = remaining.checked_sub(1 + limits.len().saturating_mul(extra))?;
-                if limits.iter().all(|(ids, &limit)| {
-                    assignments
-                        .iter()
-                        .filter(|id| ids.binary_search(id).is_ok())
-                        .count()
-                        <= limit
-                }) {
+                if limits
+                    .iter()
+                    .all(|(ids, &(maximum_missing, minimum_present))| {
+                        let missing = assignments
+                            .iter()
+                            .filter(|id| ids.binary_search(id).is_ok())
+                            .count();
+                        missing <= maximum_missing && extra - missing >= minimum_present
+                    })
+                {
                     let mut ids = assignments.iter().peekable();
                     let mut wire = String::new();
                     for (i, name) in names.iter().enumerate() {
@@ -109,6 +112,16 @@ pub(super) struct ClassGroups {
 pub(super) struct SelectedNames {
     pub minimum_observed: usize,
     pub maximum_unobserved: usize,
+    // Older snapshots retain only the two name bounds above. Preserve their
+    // projection when rechecking a source-bound worker digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_bounds: Option<SelectedClasses>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct SelectedClasses {
+    pub minimum_observed: usize,
+    pub maximum_unobserved: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -119,6 +132,18 @@ pub(super) struct PhysicalSelection<'a> {
 }
 
 impl PhysicalSelection<'_> {
+    pub fn minimum_observed_classes(&self) -> usize {
+        self.selected
+            .class_bounds
+            .map_or(0, |c| c.minimum_observed)
+            .max(
+                self.classes
+                    .0
+                    .saturating_sub(self.selected.maximum_unobserved),
+            )
+            .max(self.selected.minimum_observed)
+    }
+
     fn requires_observed_name(&self) -> bool {
         self.selected.minimum_observed > 0 || self.classes.0 > self.selected.maximum_unobserved
     }
@@ -140,6 +165,46 @@ impl PhysicalSelection<'_> {
         } else {
             self.classes
         }
+    }
+
+    /// Match a concrete registration against sorted, nonempty literal names.
+    fn matches_wire(self, wire: &str, distinct: bool, budget: &mut usize) -> Option<bool> {
+        let (minimum, maximum) = self.name_count(distinct);
+        let mut pending = vec![(wire, "", 0usize, 0usize, 0usize)];
+        while let Some((remaining, previous, count, seen, missing)) = pending.pop() {
+            for end in remaining
+                .match_indices(',')
+                .map(|(i, _)| i)
+                .chain(std::iter::once(remaining.len()))
+            {
+                *budget = budget.checked_sub(end + 1)?;
+                let name = &remaining[..end];
+                if name.is_empty() || name < previous || distinct && name == previous {
+                    continue;
+                }
+                let known = self
+                    .names
+                    .binary_search_by(|n| n.as_str().cmp(name))
+                    .is_ok();
+                let missing = missing + usize::from(!known);
+                let count = count + 1;
+                if missing > self.selected.maximum_unobserved || count > maximum {
+                    continue;
+                }
+                let seen = seen + usize::from(known && previous != name);
+                if end == remaining.len() {
+                    if count >= minimum
+                        && seen >= self.selected.minimum_observed
+                        && (distinct || count - missing >= self.minimum_observed_classes())
+                    {
+                        return Some(true);
+                    }
+                } else if count < maximum {
+                    pending.push((&remaining[end + 1..], name, count, seen, missing));
+                }
+            }
+        }
+        Some(false)
     }
 
     /// With at most two classes, the part beside a retained end is one literal
@@ -224,11 +289,10 @@ impl ClassGroups {
         }
         let groups = top.as_array().or_else(|| nested.as_array())?;
         let mut layers = BTreeMap::new();
-        let mut classes = BTreeMap::<_, usize>::new();
+        let mut classes = BTreeMap::<_, (usize, usize)>::new();
         let mut unidentified = 0;
         let mut multilayer = 0;
         let mut unidentified_multilayer = 0;
-        let mut multilayer_classes = BTreeSet::new();
         for group in groups {
             let id = group["kv_cache_group_id"].as_u64()?;
             let group_layers = group["layer_names"].as_array()?;
@@ -242,18 +306,15 @@ impl ClassGroups {
                 }
             }
             let class = group["backend_class"].as_str().filter(|s| s.contains('.'));
-            if group_layers.len() > 1 {
-                multilayer += 1;
-                if let Some(class) = class {
-                    multilayer_classes.insert(class);
-                } else {
-                    unidentified_multilayer += 1;
-                }
-            }
+            let multi = usize::from(group_layers.len() > 1);
+            multilayer += multi;
             if let Some(class) = class {
-                *classes.entry(class).or_default() += 1;
+                let (groups, multi_groups) = classes.entry(class).or_default();
+                *groups += 1;
+                *multi_groups += multi;
             } else {
                 unidentified += 1;
+                unidentified_multilayer += multi;
             }
         }
         for path in ["/cache/groups", "/raw_cache_config/groups"] {
@@ -280,22 +341,35 @@ impl ClassGroups {
         // GPU groups follow the allocated cache order. NIXL walks local static layers.
         // A multi-layer group can therefore report a different same-tuple class object.
         // An independently keyed single-layer class still selects an observed name.
-        let stable_class = classes
-            .keys()
-            .filter(|path| !multilayer_classes.contains(**path))
-            .count()
-            > unidentified_multilayer;
-        let upper = unidentified
-            + classes
-                .into_iter()
-                .map(|(path, groups)| groups.min(path.bytes().filter(|&c| c == b'.').count()))
-                .sum::<usize>();
+        let mut stable = 0usize;
+        let mut upper = unidentified;
+        let mut unobserved = unidentified_multilayer;
+        for (path, (count, multi)) in classes {
+            let splits = path.bytes().filter(|&c| c == b'.').count();
+            upper += count.min(splits);
+            // KV specs and query head counts can split one class tuple across GPU groups.
+            unobserved += multi.min(splits);
+            stable += usize::from(multi == 0);
+        }
+        // An unidentified multilayer group can overwrite one singleton-only tuple.
+        stable = stable
+            .saturating_sub(unidentified_multilayer)
+            .max(usize::from(multilayer == 0));
         (names.len() <= groups.len() && minimum <= upper).then(|| {
             let minimum_observed = names
                 .len()
                 .saturating_sub(groups.len() - minimum)
                 .saturating_sub(multilayer)
-                .max(usize::from(stable_class || multilayer == 0));
+                .max(usize::from(stable > 0));
+            let maximum_unobserved = multilayer.min(upper - minimum_observed);
+            let unobserved = unobserved.min(upper - stable);
+            let class_bounds = (unobserved < maximum_unobserved
+                || stable > minimum_observed.max(minimum.saturating_sub(maximum_unobserved))
+                || names.len().saturating_sub(groups.len() - stable) > minimum_observed)
+                .then_some(SelectedClasses {
+                    minimum_observed: stable,
+                    maximum_unobserved: unobserved,
+                });
             (
                 Self {
                     groups: groups.len(),
@@ -304,7 +378,8 @@ impl ClassGroups {
                 },
                 SelectedNames {
                     minimum_observed,
-                    maximum_unobserved: multilayer.min(upper - minimum_observed),
+                    maximum_unobserved,
+                    class_bounds,
                 },
             )
         })
@@ -520,10 +595,7 @@ impl Key<'_> {
         let required_classes = if distinct_names {
             selected.minimum_observed
         } else {
-            classes
-                .0
-                .saturating_sub(selected.maximum_unobserved)
-                .max(selected.minimum_observed)
+            physical.minimum_observed_classes()
         };
         if self.exact && self.minimum_names.is_none() && physical.requires_observed_name() {
             if required_classes > selected.minimum_observed
@@ -566,40 +638,9 @@ impl Key<'_> {
                     }
                     wire.push_str(name);
                 }
-                let mut pending = vec![(wire.as_str(), "", 0usize, 0usize, 0usize)];
-                let mut budget = 65_536usize;
-                while let Some((remaining, previous, used, seen, unknown)) = pending.pop() {
-                    for end in remaining
-                        .match_indices(',')
-                        .map(|(i, _)| i)
-                        .chain(std::iter::once(remaining.len()))
-                    {
-                        let Some(left) = budget.checked_sub(end + 1) else {
-                            return true;
-                        };
-                        budget = left;
-                        let name = &remaining[..end];
-                        if name.is_empty() || name < previous || distinct_names && name == previous
-                        {
-                            continue;
-                        }
-                        let known = observed.binary_search_by(|n| n.as_str().cmp(name)).is_ok();
-                        let unseen = unknown + usize::from(!known);
-                        let used = used + 1;
-                        if unseen > selected.maximum_unobserved || used > classes.1 {
-                            continue;
-                        }
-                        let seen = seen + usize::from(known && previous != name);
-                        if end == remaining.len() {
-                            if used >= classes.0 && seen >= selected.minimum_observed {
-                                return true;
-                            }
-                        } else if used < classes.1 {
-                            pending.push((&remaining[end + 1..], name, used, seen, unseen));
-                        }
-                    }
-                }
-                return false;
+                return physical
+                    .matches_wire(&wire, distinct_names, &mut 65_536)
+                    .unwrap_or(true);
             }
         }
         let fold = |s: &str| {
@@ -910,6 +951,7 @@ impl PhysicalSelection<'_> {
         positions.iter().any(|p| {
             p.count >= self.name_count(distinct).0
                 && p.seen >= self.selected.minimum_observed
+                && (distinct || p.count - p.other_count >= self.minimum_observed_classes())
                 && match p.part {
                     NameMatch::Known(i, bytes) => bytes == self.names[i].len(),
                     NameMatch::Other { right: None, .. } => self.other_can_end(p.part, distinct),
@@ -1092,9 +1134,10 @@ pub(super) fn common_packed_wire(
         let mut partial: Vec<_> = physical
             .iter()
             .copied()
-            .filter(PhysicalSelection::requires_observed_name)
+            .filter(|p| p.requires_observed_name() || !keys.is_empty() && p.classes.1 != usize::MAX)
             .collect();
-        partial.sort_unstable_by_key(|p| p.selected.maximum_unobserved);
+        partial
+            .sort_unstable_by_key(|p| (!p.requires_observed_end(), p.selected.maximum_unobserved));
         let declared: Vec<_> = keys
             .iter()
             .filter(|k| k.exact && k.minimum_names.is_none())
@@ -1218,6 +1261,24 @@ fn shared_class_wire(
     distinct: bool,
     mut budget: usize,
 ) -> Option<bool> {
+    let possible = match_class_wire(keys, physical, distinct, &mut budget, false)?;
+    // Consecutive omitted names may compare differently with each other even when
+    // they have the same recorded neighbors. Check their actual literals on
+    // every common declared wire reachable within the remaining budget.
+    if possible && !keys.is_empty() && physical.iter().any(|p| p.selected.maximum_unobserved > 1) {
+        match_class_wire(keys, physical, distinct, &mut budget, true)
+    } else {
+        Some(possible)
+    }
+}
+
+fn match_class_wire(
+    keys: &[&Key],
+    physical: &[PhysicalSelection],
+    distinct: bool,
+    budget: &mut usize,
+    compare_omitted: bool,
+) -> Option<bool> {
     let mut alphabet = BTreeSet::from([',', char::MIN]);
     for name in keys
         .iter()
@@ -1227,7 +1288,7 @@ fn shared_class_wire(
         // The declared-only caller already counted its input before comparing
         // class counts and discarding optional keys.
         if !physical.is_empty() {
-            budget = budget.checked_sub(name.len() + 1)?;
+            *budget = budget.checked_sub(name.len() + 1)?;
         }
         if keys.is_empty() {
             // Comparisons distinguish literal characters and the intervals between
@@ -1258,16 +1319,17 @@ fn shared_class_wire(
     // Each declared position is (name, next component, classes consumed).
     let starts = physical
         .iter()
-        .map(|p| p.start_names(distinct, &mut budget))
+        .map(|p| p.start_names(distinct, budget))
         .collect::<Option<Vec<_>>>()?;
     let mut pending = vec![(
         vec![vec![(0usize, 0usize, 1usize)]; keys.len()],
         starts,
         false,
+        compare_omitted.then(String::new),
     )];
     let mut visited = BTreeSet::new();
-    while let Some((declared, selected, started)) = pending.pop() {
-        if !visited.insert((declared.clone(), selected.clone(), started)) {
+    while let Some((declared, selected, started, wire)) = pending.pop() {
+        if !visited.insert((declared.clone(), selected.clone(), started, wire.clone())) {
             continue;
         }
         if declared
@@ -1279,13 +1341,27 @@ fn shared_class_wire(
                 .zip(&selected)
                 .all(|(p, states)| p.accepts_names(states, distinct))
         {
-            return Some(true);
+            let mut fits = true;
+            if let Some(wire) = &wire {
+                for p in physical
+                    .iter()
+                    .filter(|p| p.selected.maximum_unobserved > 1)
+                {
+                    if !p.matches_wire(wire, distinct, budget)? {
+                        fits = false;
+                        break;
+                    }
+                }
+            }
+            if fits {
+                return Some(true);
+            }
         }
         let mut common = BTreeMap::<_, Vec<Vec<_>>>::new();
         for (w, (states, (names, bounds))) in declared.iter().zip(&inventories).enumerate() {
             let mut next = BTreeMap::<_, Vec<_>>::new();
             for &(i, part, used) in states {
-                budget = budget.checked_sub(1)?;
+                *budget = budget.checked_sub(1)?;
                 let Some(name) = names.get(i) else { continue };
                 let positions = next.entry(name[part]).or_default();
                 if part + 1 < name.len() {
@@ -1343,7 +1419,7 @@ fn shared_class_wire(
                     .into_iter()
                     .chain(part.chars())
                 {
-                    positions = p.advance_names(&positions, ch, distinct, &mut budget)?;
+                    positions = p.advance_names(&positions, ch, distinct, budget)?;
                     if positions.is_empty() {
                         break;
                     }
@@ -1354,7 +1430,18 @@ fn shared_class_wire(
                 next_selected.push(positions);
             }
             if next_selected.len() == physical.len() {
-                pending.push((next_declared, next_selected, true));
+                let next_wire = if let Some(wire) = &wire {
+                    *budget = budget.checked_sub(wire.len() + part.len() + 1)?;
+                    let mut next = wire.clone();
+                    if started {
+                        next.push(',');
+                    }
+                    next.push_str(part);
+                    Some(next)
+                } else {
+                    None
+                };
+                pending.push((next_declared, next_selected, true, next_wire));
             }
         }
     }
