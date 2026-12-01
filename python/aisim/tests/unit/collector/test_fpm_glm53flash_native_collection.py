@@ -1310,6 +1310,8 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
         ("partial-continuation", 192, None),
         ("partial-continuation", 320, None),
         ("partial-continuation", 128, "variance"),
+        ("two-origins", 144, None),
+        ("two-origins", 2916, "variance"),
         ("three-of-six", 32 / 3, None),
         ("three-of-six", (32 / 3) * (1 - 2e-10), None),
         ("three-of-six", 1, "variance"),
@@ -1329,6 +1331,8 @@ def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, popu
         fresh = [128, 160, 192, 320]
     if population == "partial-continuation":
         fresh = [128, 160, 192, 320, 1024]
+    if population == "two-origins":
+        fresh = [128, 128, 148, 172, 236]
     if population in ("split-components", "unsaturated-components"):
         fresh = [256, 320, 512, 704] if population == "split-components" else [256, 320, 384, 512, 704]
     point = {
@@ -1388,6 +1392,19 @@ def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, popu
             ]
             dropped["rejection_reason"] = "recorded 6 native FPMs, expected 1"
             variances = [0, 4096, statistics.pvariance([variance, 1024]), 0, 256, statistics.pvariance(fresh)]
+        if population == "two-origins":
+            # The two origins each contain a 128-token prompt and one of 148 or 172. Neither can supply 236.
+            dropped["prefill_chunks"] = [
+                [[2176, 16]] * 2,
+                [[2176, 24]] * 2,
+                [[2192, 16], [2200, 8]],
+                [[2192, 16]],
+                [[2200, 8]],
+                [[2176, 32]],
+                [[2208, n - 32] for n in fresh],
+            ]
+            dropped["rejection_reason"] = "recorded 7 native FPMs, expected 1"
+            variances = [100, 484, variance, 0, 0, 0, statistics.pvariance(fresh)]
         if population == "three-of-six":
             # Each of the first two dispatches can contain any three of the six requests.
             triple = [[2176, 4]] * 3
@@ -1425,6 +1442,17 @@ def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, popu
         record["rejected_repetitions"] = [dropped]
 
     _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, error)
+
+
+def test_discarded_prefill_matches_pairs_from_both_origins_in_one_forward():
+    # Each origin can supply a pair of fours or eights. Three fours cannot supply both pairs.
+    choices = [{4, 8}] * 4
+    parents = [{0}, {0}, {1}, {1}]
+    earlier = {(4, 4, 12), (8, 8, 16)}
+    previous = {0: earlier, 1: earlier}
+    fits = native_artifact._glm_prefill_origins_fit
+    assert fits({(4, 4, 8, 8)}, choices, parents, previous)
+    assert not fits({(4, 4, 4, 8)}, choices, parents, previous)
 
 
 def test_discarded_prefill_counts_distinct_length_multisets():
@@ -1667,6 +1695,22 @@ def test_discarded_decode_requires_completed_prompts_at_its_output(tmp_path, com
     )
 
 
+def _set_glm_decode_contexts(record, payload, contexts, measured_variance):
+    prompts = [n - 1 for n in contexts]
+    record["rows"] = {"context": contexts, "prompt": prompts, "measured_decode_step": 2}
+    block = payload["serving_config"]["hash_block_size"]
+    record["seed"] = _glm_seed_record(record["benchmark_id"], [(p - 1) // block * block for p in prompts])
+    for stage in record["repetitions"]:
+        for spec, prompt in zip(stage["prompt_specs"], prompts, strict=True):
+            spec[0][1] = prompt
+        stage["prefill_chunks"] = [[[0, p] for p in prompts]]
+        stage["fpms"][0]["scheduled_requests"]["var_decode_kv_tokens"] = statistics.pvariance(prompts)
+        stage["fpms"][-1]["scheduled_requests"]["var_decode_kv_tokens"] = measured_variance
+    retained = payload["results"][0]["fpms"][0]
+    for fpm in [retained, *retained["benchmark_measurement"]["raw_fpms"]]:
+        fpm["scheduled_requests"]["var_decode_kv_tokens"] = measured_variance
+
+
 def _discard_decode_steps(record, chunks, counts, observations, reason):
     dropped = copy.deepcopy(record["repetitions"][0])
     dropped.pop("repetition")
@@ -1789,6 +1833,31 @@ def test_discarded_decode_accounts_for_the_first_mixed_read(tmp_path, reads, val
         )
 
     _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if valid else "decode")
+
+
+@pytest.mark.parametrize("second_read_after_mixed", [False, True])
+def test_discarded_decode_shares_earlier_mixed_reads_between_distinct_prompts(tmp_path, second_read_after_mixed):
+    prompts = [4, 8, 12]
+    contexts = [n + 1 for n in prompts]
+    cell = glm_cell("decode")
+    point = {**DECODE_POINTS[1], "batch_size": len(prompts), "total_kv_read_tokens": sum(contexts)}
+    payload = glm_native_payload("decode", points=[point])
+    payload["input_provenance"]["decode_contexts_sha256"] = hashlib.sha256(
+        json.dumps([[len(prompts), sum(contexts), contexts]]).encode()
+    ).hexdigest()
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def prepare(record):
+        _set_glm_decode_contexts(record, payload, contexts, statistics.pvariance(contexts))
+        # The hidden read of either 4 or 8 advances only one request. The next mixed output can advance the other.
+        chunks = [[[0, 4], [0, 8]], [[0, 4]], [[4, 8]]]
+        middle = [9, 1] if second_read_after_mixed else [1, 9]
+        second = 4 if second_read_after_mixed else 3
+        pure = {2: (5, 0), second: (9, 0), 5: (12, 0), 6: (13, 0)}
+        _discard_decode_steps(record, chunks, [12, 5, 1, *middle, 1, 1], pure, "recorded 4 native FPMs, expected 2")
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if second_read_after_mixed else "decode")
 
 
 @pytest.mark.parametrize("terminal", [4, 6])
@@ -2030,19 +2099,7 @@ def test_glm_variable_decode_contexts_match_the_observed_variance(
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
 
     def vary(record):
-        record["rows"] = {"context": contexts, "prompt": [n - 1 for n in contexts], "measured_decode_step": 2}
-        block = payload["serving_config"]["hash_block_size"]
-        record["seed"] = _glm_seed_record(record["benchmark_id"], [(n - 2) // block * block for n in contexts])
-        for stage in record["repetitions"]:
-            for slot, spec in enumerate(stage["prompt_specs"]):
-                spec[0][1] = contexts[slot] - 1
-            stage["prefill_chunks"] = [[[0, n - 1] for n in contexts]]
-            stage["fpms"][0]["scheduled_requests"]["var_decode_kv_tokens"] = (4096 - small) ** 2
-            stage["fpms"][-1]["scheduled_requests"]["var_decode_kv_tokens"] = measured_variance
-        retained = payload["results"][0]["fpms"][0]
-        retained["scheduled_requests"]["var_decode_kv_tokens"] = measured_variance
-        for fpm in retained["benchmark_measurement"]["raw_fpms"]:
-            fpm["scheduled_requests"]["var_decode_kv_tokens"] = measured_variance
+        _set_glm_decode_contexts(record, payload, contexts, measured_variance)
 
     _check_altered_repetition(tmp_path, cell, payload, artifact, vary, error)
 

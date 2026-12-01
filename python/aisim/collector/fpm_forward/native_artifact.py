@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import combinations, islice
+from itertools import combinations, islice, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -1344,20 +1344,13 @@ def _glm_continuing_prefill_variances_fit(
         else:
             ranges[index] = variance, variance
 
-        # A partial continuation can share a forward with unrelated requests. The slots known to have
-        # taken a particular earlier forward must fit inside one of its measured prompt multisets.
-        for origin in set.union(*parents) - same:
-            _, previous = measured(origin)
+        origins = set.union(*parents) - same
+        if origins:
             _, current = measured(index)
-            if previous is None or current is None:
-                continue
-            shared = [group for group, sources in zip(choices, parents, strict=True) if origin in sources]
-            other = [group for group, sources in zip(choices, parents, strict=True) if origin not in sources]
-            selected = _glm_project_prefill_groups(current, shared, other)
-            if selected is None or len(selected) * len(previous) > math.comb(MAX_BATCH, 2):
-                continue
-            if not any(Counter(part) <= whole for whole in map(Counter, previous) for part in selected):
-                return False
+            if current is not None:
+                previous = {i: groups for i in origins if (groups := measured(i)[1]) is not None}
+                if not _glm_prefill_origins_fit(current, choices, parents, previous):
+                    return False
 
         waiting.subtract(start for start, _ in chunks)
         for (start, n), origins in zip(chunks, parents, strict=True):
@@ -1366,6 +1359,58 @@ def _glm_continuing_prefill_variances_fit(
             earlier[end] = earlier.get(end, set()) & lineage if waiting[end] else lineage
             waiting[end] += 1
     return True
+
+
+def _glm_prefill_origins_fit(
+    current: set[tuple[int, ...]],
+    choices: list[set[int]],
+    parents: list[set[int]],
+    previous: dict[int, set[tuple[int, ...]]],
+) -> bool:
+    """Each continuing chunk keeps one prompt length across all the earlier forwards it must have taken."""
+    limit = math.comb(MAX_BATCH, 2)
+    constraints = []
+    eligible = choices.copy()
+    for origin, groups in previous.items():
+        slots = [i for i, sources in enumerate(parents) if origin in sources]
+        shared = [choices[i] for i in slots]
+        other = [group for group, sources in zip(choices, parents, strict=True) if origin not in sources]
+        selected = _glm_project_prefill_groups(current, shared, other)
+        prior = list(map(Counter, groups))
+        if (
+            selected is not None
+            and len(selected) * len(prior) <= limit
+            and not any(Counter(part) <= whole for whole in prior for part in selected)
+        ):
+            return False
+        constraints.append((slots, prior))
+        allowed = {p for group in groups for p in group}
+        for i in slots:
+            eligible[i] = eligible[i] & allowed
+    if len(constraints) < 2:
+        return True
+
+    # A length that occurs once in the current multiset can serve only one of its chunks.
+    examined = 0
+    for group in current:
+        if _glm_matched_slots(eligible, group) != len(eligible):
+            continue
+        if all(len(slots) == 1 for slots, _ in constraints):
+            return True
+        lengths = Counter(group)
+        for assignment in product(*(choice & lengths.keys() for choice in eligible)):
+            examined += 1
+            if examined > limit:
+                return True  # Larger anonymous assignments remain ambiguous.
+            if Counter(assignment) != lengths:
+                continue
+            for slots, prior in constraints:
+                shared_lengths = Counter(assignment[i] for i in slots)
+                if not any(shared_lengths <= earlier for earlier in prior):
+                    break
+            else:
+                return True
+    return False
 
 
 def _glm_prefill_partitions_fit(
@@ -1623,6 +1668,38 @@ def _glm_completed_prompts(
     return limits
 
 
+def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter[int]]], prompts: list[int]) -> bool:
+    """Keep first and second reads on the same request across small unbalanced mixed dispatches."""
+    slots: dict[int, list[int]] = {}
+    for i, prompt in enumerate(prompts):
+        slots.setdefault(prompt, []).append(i)
+    states = {(0,) * len(prompts)}
+    for count, observed, ready in reads:
+        prepared = [i for p, group in slots.items() for i in group[: ready[p]]]
+        following = set()
+        examined = 0
+        for ages in states:
+            eligible = [i for i in prepared if ages[i] < 2]
+            for active in combinations(eligible, count):
+                examined += 1
+                if examined > math.comb(MAX_BATCH, 2):
+                    return True  # The forward and reverse bounds still apply to larger histories.
+                if observed is not None:
+                    contexts = [prompts[i] + ages[i] for i in active]
+                    if sum(contexts) != observed["sum_decode_kv_tokens"] or not math.isclose(
+                        _glm_population_variance(contexts), observed["var_decode_kv_tokens"], rel_tol=1e-9
+                    ):
+                        continue
+                after = list(ages)
+                for i in active:
+                    after[i] += 1
+                following.add(tuple(after))
+        if not following:
+            return False
+        states = following
+    return True
+
+
 def _glm_decode_steps_fit(
     stage: dict,
     counts: list[int],
@@ -1642,10 +1719,6 @@ def _glm_decode_steps_fit(
     available: Counter[tuple[int, int]] = Counter()
     reads = []
     pure = {f["benchmark_sample"]["forward_index"] - offset: f["scheduled_requests"] for f in stage["fpms"]}
-    balanced_mixed = prompts[-1] - prompts[0] <= 1 and sum(m["num_decode_requests"] for m in pure.values()) < 2 * len(
-        prompts
-    )
-    balanced_reads = []
     for output, tokens in enumerate(counts):
         observed = pure.get(output)
         step = [] if observed is not None else stage["prefill_chunks"][prepared]
@@ -1655,9 +1728,7 @@ def _glm_decode_steps_fit(
             return False
         consumed += count
         if count:
-            if balanced_mixed:
-                balanced_reads.append((count, observed, ready[prompts[0]], ready[prompts[0] + 1]))
-            reads.append((count, observed))
+            reads.append((count, observed, ready))
             following = _glm_decode_slots_after(available, population, count, observed, first_age=0)
             if following is None:
                 return False
@@ -1666,9 +1737,14 @@ def _glm_decode_steps_fit(
             prepared += 1
             for end, n in (completed[prepared] - ready).items():
                 available[end, 0] += n
-    return _glm_decode_successors_fit(reads, population) and (
-        not balanced_mixed or _glm_balanced_decode_reads_fit(balanced_reads, prompts[0])
-    )
+    if not _glm_decode_successors_fit([(count, observed) for count, observed, _ in reads], population):
+        return False
+    if all(observed is not None for _, observed, _ in reads):
+        return True
+    if prompts[-1] - prompts[0] <= 1:
+        low = prompts[0]
+        return _glm_balanced_decode_reads_fit([(n, obs, ready[low], ready[low + 1]) for n, obs, ready in reads], low)
+    return _glm_unbalanced_decode_reads_fit(reads, prompts)
 
 
 def _validate_glm_rejected_outputs(
@@ -2844,13 +2920,14 @@ def validate_native_collection(
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
     )
-    producer_digests = (
-        _producer_receipt(cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id)
-        if _glm_contract(cell)
-        else None
-    )
-    memory = deployment.resources.runtime_memory if deployment is not None else None
-    expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
+    producer_digests = None
+    expected_hash_block = None
+    if _glm_contract(cell):
+        producer_digests = _producer_receipt(
+            cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id
+        )
+        memory = deployment.resources.runtime_memory if deployment is not None else None
+        expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None
