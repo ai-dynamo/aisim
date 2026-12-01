@@ -290,8 +290,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   data pin the scorer recorded (`runtime.dataset_revisions`, `op-latency`) read, `systems_paths` that name more
   than one operation-data revision (the estimator reads the first usable root), and a timing configuration whose
   system or tensor and expert parallel sizes differ from the published cell's identity, or leave a size that the
-  identity declares omitted or ambiguous (`tp` defaults to 1; an omitted `moe_ep_size` is inferred from
-  `moe_tp_size`, and is only known on one GPU when neither is set). The model is not compared: a local checkpoint is
+  identity declares omitted or ambiguous (`tp` defaults to 1; the estimator requires `moe_tp_size` and
+  `moe_ep_size` together and infers neither, so the expert size is known when both are set, or on one GPU when
+  neither is). The model is not compared: a local checkpoint is
   pinned by the `config.json` digest the scorer recorded. Every shard the result read must belong to its seeds and
   window, and every case ID must carry its row's seed. `--system-spec` must be the spec of the cell's system (its
   `data_dir` names it; the same file at another path passes). The record's `op_data_revision_check` assumption says

@@ -133,21 +133,20 @@ def _size(value):
 def effective_parallelism(timing_config):
     """``(tp, ep)`` the estimator is built with, or None for a size that the configuration leaves ambiguous.
 
-    ``tp`` defaults to 1 when omitted, so an omitted value is not the published one. An omitted ``moe_ep_size`` is
-    inferred from ``moe_tp_size`` (``tp * attention_dp * cp_size == moe_tp_size * moe_ep_size``); with neither set it
-    is only known on a single GPU. The ``tp_size`` and ``attention_dp_size`` spellings are aliases.
+    ``tp`` defaults to 1 when omitted, so an omitted value is not the published one. The estimator requires
+    ``moe_tp_size`` and ``moe_ep_size`` together and does not infer one from the other, so the expert size is known
+    when both are set, and, with neither set, only on a single GPU (``tp * attention_dp * cp_size == 1``). The
+    ``tp_size`` and ``attention_dp_size`` spellings are aliases.
     """
     tp = _size(timing_config.get("tp", timing_config.get("tp_size")))
-    ep = _size(timing_config.get("moe_ep_size"))
-    if ep is None and tp is not None:
+    moe_tp, moe_ep = _size(timing_config.get("moe_tp_size")), _size(timing_config.get("moe_ep_size"))
+    if moe_tp is not None and moe_ep is not None:
+        return tp, moe_ep
+    if moe_tp is None and moe_ep is None and tp is not None:
         dp = max(_size(timing_config.get(key)) or 1 for key in ("attention_dp", "attention_dp_size"))
-        width = tp * dp * (_size(timing_config.get("cp_size")) or 1)
-        moe_tp = _size(timing_config.get("moe_tp_size"))
-        if moe_tp:
-            ep = width // moe_tp if width % moe_tp == 0 else None
-        elif width == 1:
-            ep = 1
-    return tp, ep
+        if tp * dp * (_size(timing_config.get("cp_size")) or 1) == 1:
+            return tp, 1
+    return tp, None
 
 
 def check_identity(timing_config, identity):

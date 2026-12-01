@@ -311,18 +311,15 @@ def test_the_timing_configuration_must_describe_the_published_cell(tmp_path):
         return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": {**config, **timing}}}
 
     writer.build_record(ROWS, result(), MANIFEST, **kwargs)
-    writer.build_record(
-        ROWS, result(drop=("tp", "moe_ep_size"), tp_size=2, moe_tp_size=1), MANIFEST, **kwargs
-    )  # alias, inferred
-    writer.build_record(ROWS, result(moe_ep_size=None, moe_tp_size=1), MANIFEST, **kwargs)  # ep inferred: 2 // 1
-    for wrong in ({"system": "b200_sxm"}, {"tp": 4}, {"moe_ep_size": 4}, {"moe_ep_size": None, "moe_tp_size": 2}):
+    writer.build_record(ROWS, result(drop=("tp",), tp_size=2), MANIFEST, **kwargs)  # the tp_size alias
+    for wrong in ({"system": "b200_sxm"}, {"tp": 4}, {"moe_tp_size": 2, "moe_ep_size": 1}):
         with pytest.raises(ValueError, match="does not describe the published cell"):
             writer.build_record(ROWS, result(**wrong), MANIFEST, **kwargs)
-    # a size that is omitted or ambiguous is refused: the estimator would apply its default (tp 1)
-    for omitted in (("tp",), ("moe_ep_size", "moe_tp_size")):
-        extra = {"moe_tp_size": None} if "moe_tp_size" in omitted else {}
+    # a size that is omitted or ambiguous is refused: the estimator would apply its default (tp 1), requires the two
+    # MoE sizes together and infers neither
+    for omitted in (("tp",), ("moe_ep_size", "moe_tp_size"), ("moe_ep_size",), ("moe_tp_size",)):
         with pytest.raises(ValueError, match="omits or leaves it ambiguous"):
-            writer.build_record(ROWS, result(drop=omitted, **extra), MANIFEST, **kwargs)
+            writer.build_record(ROWS, result(drop=omitted), MANIFEST, **kwargs)
     single = {**MANIFEST, "identity": {**MANIFEST["identity"], "parallelism": {"aggregated": {"tp": 1, "ep": 1}}}}
     unsized = result(drop=("moe_ep_size", "moe_tp_size"), tp=1)
     writer.build_record(ROWS, unsized, single, **kwargs)  # on one GPU an unset expert size is 1
@@ -371,7 +368,7 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
             fpm = {"wall_time": 0.011, "scheduled_requests": {**scheduled, "device_time_s_by_category": categories}}
             stream.write(json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": fpm}) + "\n")
     timing = tmp_path / "timing.json"
-    timing.write_text(json.dumps({"nextn": 3, "system": "h200_sxm", "tp": 2, "moe_ep_size": 2}))
+    timing.write_text(json.dumps({"nextn": 3, "system": "h200_sxm", "tp": 2, "moe_tp_size": 1, "moe_ep_size": 2}))
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Estimator())
     pairs, out = tmp_path / "pairs.jsonl.gz", tmp_path / "result.json"
     command = ["score", "--shards", str(tmp_path), "--timing-config", str(timing), "--cell", "cell"]
@@ -469,3 +466,24 @@ def test_the_pairs_are_parsed_from_the_bytes_that_are_hashed(tmp_path):
         stream.write(json.dumps({"case_id": "\u0410:x"}) + "\n")  # a Cyrillic capital A
     data = path.read_bytes()
     assert writer.parse_pairs(data) == writer.read_pairs(path) == [{"case_id": "\u0410:x"}]
+
+
+def test_the_expert_size_follows_what_the_real_estimator_accepts():
+    """``effective_parallelism`` must not accept a layout that the native estimator refuses to build."""
+    scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
+    pytest.importorskip("aisim_core.sdk.rust_engine_step")
+    base = {
+        "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+        "system": "h200_sxm",
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "worker_type": "aggregated",
+        "tp": 2,
+    }
+    for sizes in ({"moe_tp_size": 1}, {"moe_ep_size": 2}):  # one MoE size without the other
+        assert writer.effective_parallelism({**base, **sizes}) == (2, None)
+        with pytest.raises(ValueError, match="must be configured together"):
+            scorer.build_estimator({**base, **sizes})
+    assert writer.effective_parallelism({**base, "moe_tp_size": 1, "moe_ep_size": 2}) == (2, 2)
+    assert writer.effective_parallelism({**base, "tp": 1}) == (1, 1)  # neither set: known on one GPU only
+    assert writer.effective_parallelism(base) == (2, None)
