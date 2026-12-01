@@ -222,7 +222,7 @@ def verify(_args):
             if predictions.keys() != cases.keys():
                 raise ValueError(f"prediction cases differ for {suite} {revision}")
         cli = runs.get(suite)
-        if cli is not None and cli.keys() != cases.keys():
+        if suite != "short" and (not isinstance(cli, dict) or cli.keys() != cases.keys()):
             raise ValueError(f"CLI cases differ for {suite}")
         for name, payload in cases.items():
             row = comparisons[suite][name]
@@ -230,13 +230,13 @@ def verify(_args):
                 raise ValueError(f"input digest differs for {name}")
             if row["output_sha256"].keys() != sources:
                 raise ValueError(f"comparison sources differ for {suite} {name}")
-            if cli is not None and cli[name].keys() != sources:
+            if suite != "short" and cli[name].keys() != sources:
                 raise ValueError(f"CLI sources differ for {suite} {name}")
             for revision, predictions in results[suite].items():
                 expected = [digest(predictions[name])] * matrix["repeats"]
                 if row["output_sha256"][revision] != expected:
                     raise ValueError(f"output digest differs for {suite} {revision} {name}")
-                if cli is not None and cli[name][revision]["output_sha256"] != expected:
+                if suite != "short" and cli[name][revision]["output_sha256"] != expected:
                     raise ValueError(f"CLI output digests differ for {suite} {revision} {name}")
             first = matrix["comparisons"].get("different_from_base", matrix["comparisons"]["different_from_archived"])
             accumulated = dict(results[suite][first][name])
