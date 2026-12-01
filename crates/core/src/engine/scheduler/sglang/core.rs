@@ -1121,16 +1121,32 @@ impl SglangCore {
     ) -> MockerMetrics {
         let preactivation_destinations =
             self.pending_destinations.len() + self.destination_holds.len();
-        MockerMetrics::from_parts(
-            self.dp_rank,
-            self.active_kv_blocks(),
-            self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
-            self.running.len() as u64,
-            (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations) as u64,
-            0,
-            sglang_cache_hit_tokens,
-            sglang_cache_total_tokens,
-        )
+        MockerMetrics {
+            sglang_token_usage: self.token_usage(),
+            ..MockerMetrics::from_parts(
+                self.dp_rank,
+                self.active_kv_blocks(),
+                self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
+                self.running.len() as u64,
+                (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations)
+                    as u64,
+                0,
+                sglang_cache_hit_tokens,
+                sglang_cache_total_tokens,
+            )
+        }
+    }
+
+    /// Full-pool usage as SGLang's pool-stats observer computes it: evictable
+    /// radix-cache tokens count as free, in tokens rather than pages.
+    fn token_usage(&self) -> f64 {
+        let cache = self.kv_manager.cache();
+        let total = cache.total_tokens();
+        if total == 0 {
+            return 0.0;
+        }
+        let free = cache.available_tokens() + cache.evictable_size;
+        total.saturating_sub(free) as f64 / total as f64
     }
 
     #[cfg(test)]

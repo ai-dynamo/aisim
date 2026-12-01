@@ -195,6 +195,9 @@ pub struct MockerMetrics {
     pub vllm_preemptions_total: u64,
     pub sglang_cache_hit_tokens: u64,
     pub sglang_cache_total_tokens: u64,
+    /// SGLang full-pool token usage. Unlike `gpu_cache_usage_perc`, evictable
+    /// radix-cache tokens count as free. Other backends report zero.
+    pub sglang_token_usage: f64,
 }
 
 impl MockerMetrics {
@@ -262,6 +265,7 @@ impl MockerMetrics {
             vllm_preemptions_total,
             sglang_cache_hit_tokens,
             sglang_cache_total_tokens,
+            sglang_token_usage: 0.0,
         }
     }
 }
@@ -618,6 +622,7 @@ mod tests {
         assert_eq!(legacy.inactive_decode_blocks, 0);
         assert_eq!(legacy.gpu_cache_usage_perc, 0.4);
         assert_eq!(legacy.physical_gpu_cache_usage_perc, 0.4);
+        assert_eq!(legacy.sglang_token_usage, 0.0);
 
         let with_inactive = MockerMetrics::from_parts_with_inactive(0, 4, 3, 10, 1, 2, 3, 5, 8);
         assert_eq!(with_inactive.gpu_cache_usage_perc, 0.4);

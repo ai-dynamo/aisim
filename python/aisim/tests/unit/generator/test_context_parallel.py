@@ -440,6 +440,59 @@ def test_sglang_moe_fold_does_not_count_attention_dp_twice(rule):
     assert unfolded["gpus_per_worker"] == 4
 
 
+@pytest.mark.parametrize("rule", [None, "benchmark"])
+def test_trtllm_moe_fold_does_not_count_attention_dp_twice(rule):
+    from aisim.generator.rendering.rule_engine import apply_rule_plugins
+
+    # TRT-LLM attention DP: tp=1 x dp=2 with moe_tp=1 x moe_ep=2. The fold sets
+    # --tp to moe_tp x moe_ep (2) and enable_attention_dp runs the two attention
+    # ranks inside that --tp, so the worker is 2 GPUs, not 2 x 2.
+    moe = apply_rule_plugins(
+        _sglang_rule_params(is_moe=True, rule=rule, data_parallel_size=2, moe_expert_parallel_size=2),
+        "trtllm",
+    )["params"]["agg"]
+    assert moe["tensor_parallel_size"] == 2
+    assert moe["enable_attention_dp"] is True
+    assert moe["gpus_per_worker"] == 2
+
+    # DeepSeek-style DEP: attention dp=8, experts moe_ep=8 -> 8 GPUs; with pp=2 -> 16.
+    dep = apply_rule_plugins(
+        _sglang_rule_params(
+            is_moe=True,
+            rule=rule,
+            data_parallel_size=8,
+            pipeline_parallel_size=2,
+            moe_expert_parallel_size=8,
+        ),
+        "trtllm",
+    )["params"]["agg"]
+    assert dep["tensor_parallel_size"] == 8
+    assert dep["gpus_per_worker"] == 16
+
+    # Dense models keep the plain tp x pp x dp product.
+    dense = apply_rule_plugins(
+        _sglang_rule_params(is_moe=False, rule=rule, tensor_parallel_size=2, data_parallel_size=2),
+        "trtllm",
+    )["params"]["agg"]
+    assert dense["tensor_parallel_size"] == 2
+    assert dense["enable_attention_dp"] is False
+    assert dense["gpus_per_worker"] == 4
+
+    # MoE without moe_tp/moe_ep configured (no fold) behaves like dense.
+    unfolded = apply_rule_plugins(
+        _sglang_rule_params(
+            is_moe=True,
+            rule=rule,
+            tensor_parallel_size=2,
+            data_parallel_size=2,
+            moe_tensor_parallel_size=None,
+            moe_expert_parallel_size=None,
+        ),
+        "trtllm",
+    )["params"]["agg"]
+    assert unfolded["gpus_per_worker"] == 4
+
+
 # --------------------------------------------------------------------------- #
 # SDK result bridge path
 # --------------------------------------------------------------------------- #
