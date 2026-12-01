@@ -105,6 +105,13 @@ def predict(config_path, output):
         and "cpu_overhead_host_cpu" in inspect.signature(compiler.prediction_to_replay_spec).parameters
         else {}
     )
+    if host_cpu is not None and not overhead:
+        # An older wheel would drop the CPU model and replay without any host cost, silently.
+        return {
+            "outcome": "unsupported",
+            "reason": "host_cost_lookup_unavailable",
+            "prediction_backend_version": version,
+        }
     spec = compiler.prediction_to_replay_spec(parsed, **overhead)
     factory = api.EngineReplayRunnerFactory()
     try:
@@ -116,7 +123,22 @@ def predict(config_path, output):
             "prediction_backend_version": version,
         }
     (output / "resolved-config.json").write_text(json.dumps(parsed.model_dump(mode="json"), allow_nan=False))
-    (output / "compiled-replay.json").write_text(json.dumps(asdict(spec), allow_nan=False))
+    compiled = asdict(spec)
+    (output / "compiled-replay.json").write_text(json.dumps(compiled, allow_nan=False))
+    host_cost = None
+    if host_cpu is not None:
+        # The lookup fills only what the config leaves unset, and returns the deployment unchanged when nothing was
+        # measured for this exact (backend, version, endpoint, system, CPU model, tokenizer). Without a tokenization
+        # stage in the replay (the config's or the lookup's) the point would score with no host cost at all.
+        stage = compiled["backend_deployment"].get("tokenization")
+        if stage is None:
+            return {"outcome": "unsupported", "reason": "host_cost_unavailable", "prediction_backend_version": version}
+        host_cost = {
+            "serving_host_cpu": host_cpu,
+            "from_lookup": engine.get("tokenization") is None,
+            "tokenization": stage,
+            "extra_cpu_overhead": compiled["backend_deployment"].get("extra_cpu_overhead"),
+        }
     context_path = output / "feature-context.json"
     context = json.loads(context_path.read_text()) if context_path.exists() else None
     architecture, dspark_architectures = None, None
@@ -162,6 +184,7 @@ def predict(config_path, output):
         "prediction_backend_version": version,
         "wall_seconds": time.monotonic() - started,
         "op_data": op_data,
+        **({} if host_cost is None else {"host_cost": host_cost}),
     }
 
 

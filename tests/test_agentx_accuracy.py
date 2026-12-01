@@ -336,6 +336,97 @@ def test_measured_cpu_overhead_needs_the_stated_serving_host_cpu(tmp_path, monke
     assert (endpoint, cpu) == ((None, None) if host_cpu is None else ("chat", host_cpu))
 
 
+def stubbed_host_cost_predict(tmp_path, monkeypatch, *, compiled, engine=None, lookup_parameter=True):
+    """Run ``predict`` with a host CPU stated, on a stub wheel whose compiler returns ``compiled`` as the deployment."""
+    config = {
+        "engine": {"backend": "vllm", "hardware": "b300_sxm", **(engine or {})},
+        "serving_host_cpu": "Intel(R) Xeon(R) Platinum 8559C",
+        "prediction_database_version": "0.31.0",
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    data = tmp_path / "systems/data/b300_sxm/attention/vllm/0.31.0/context_attention_perf.parquet"
+    data.parent.mkdir(parents=True)
+    data.write_bytes(b"fixture data")
+
+    def with_lookup(value, cpu_overhead_endpoint=None, cpu_overhead_host_cpu=None):
+        return {"backend_deployment": compiled}
+
+    def without_lookup(value):
+        return {"backend_deployment": compiled}
+
+    native = {"telemetry": {"requests": []}}
+    runner = SimpleNamespace(run=lambda spec, output_requirements: SimpleNamespace(metadata={"native_report": native}))
+    runner.close = lambda: None
+    modules = {
+        "aisim": SimpleNamespace(
+            ReplayOutputRequirements=lambda **kwargs: kwargs,
+            CorePredictionConfig=SimpleNamespace(
+                model_validate=lambda value: SimpleNamespace(model_dump=lambda **_: value)
+            ),
+            EngineReplayRunnerFactory=lambda: SimpleNamespace(
+                capabilities=lambda: SimpleNamespace(require_compatible=lambda _: None), create=lambda worker_id: runner
+            ),
+        ),
+        "aisim_core": SimpleNamespace(),
+        "aisim.compiler": SimpleNamespace(
+            prediction_to_replay_spec=with_lookup if lookup_parameter else without_lookup
+        ),
+        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim.replay.dashboard": SimpleNamespace(build_replay_dashboard_data=lambda *a, **k: {}),
+        "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
+    }
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", modules.__getitem__)
+    monkeypatch.setattr(agentx_predict, "asdict", lambda value: value)
+    return agentx_predict.predict(path, tmp_path)
+
+
+TOKENIZATION = {"workers": 6, "base_ms": 0.0, "per_input_token_ms": 0.0014}
+EXTRA = {"base_ms": 6.2, "per_input_token_ms": 0.0002}
+
+
+def test_a_stated_host_cpu_with_a_measured_deployment_records_the_host_cost_the_replay_used(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path, monkeypatch, compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": EXTRA}
+    )
+    assert result["outcome"] == "completed"
+    assert result["host_cost"] == {
+        "serving_host_cpu": "Intel(R) Xeon(R) Platinum 8559C",
+        "from_lookup": True,
+        "tokenization": TOKENIZATION,
+        "extra_cpu_overhead": EXTRA,
+    }
+
+
+def test_a_stated_host_cpu_the_lookup_cannot_match_is_unsupported_not_scored_without_host_cost(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path, monkeypatch, compiled={"tokenization": None, "extra_cpu_overhead": None}
+    )
+    assert result["outcome"] == "unsupported" and result["reason"] == "host_cost_unavailable"
+    assert "host_cost" not in result
+
+
+def test_a_stated_host_cpu_is_not_silently_dropped_by_a_wheel_without_the_lookup(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path,
+        monkeypatch,
+        compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": None},
+        lookup_parameter=False,
+    )
+    assert result["outcome"] == "unsupported" and result["reason"] == "host_cost_lookup_unavailable"
+
+
+def test_a_caller_set_tokenization_wins_over_the_lookup_and_is_reported_as_such(tmp_path, monkeypatch):
+    result = stubbed_host_cost_predict(
+        tmp_path,
+        monkeypatch,
+        compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": None},
+        engine={"tokenization": {"workers": 6, "base_ms": 0.0, "per_input_token_us": 1.4}},
+    )
+    assert result["outcome"] == "completed" and result["host_cost"]["from_lookup"] is False
+
+
 @pytest.mark.parametrize("missing", ["utils", "common", "lookup"])
 def test_optional_wheel_feature_capabilities_report_unsupported(tmp_path, monkeypatch, missing):
     parsed = SimpleNamespace(engine=SimpleNamespace(model="test/model"), model_dump=lambda **_: {})

@@ -743,7 +743,7 @@ def test_the_real_manifest_satisfies_the_contract_and_maps_to_a_config():
     assert engine["kvcache_quant_mode"] == "bfloat16" and "kv_cache_dtype" not in cache.not_modeled(real)
 
 
-def fake_replay(tmp_path, monkeypatch, *, outcome="completed", status="completed", returncode=0):
+def fake_replay(tmp_path, monkeypatch, *, outcome="completed", status="completed", returncode=0, extra=None):
     """Replace the isolated predict process with one that writes the files the real one writes.
 
     Its request IDs are the replay's native format, written out literally, not derived from the silicon rows.
@@ -757,7 +757,7 @@ def fake_replay(tmp_path, monkeypatch, *, outcome="completed", status="completed
     def run(command, **kwargs):
         directory = Path(command[-1])
         if outcome is not None:
-            (directory / "outcome.json").write_text(json.dumps({"outcome": outcome, "reason": None}))
+            (directory / "outcome.json").write_text(json.dumps({"outcome": outcome, "reason": None, **(extra or {})}))
         if outcome == "completed":
             rows = [
                 {
@@ -804,6 +804,21 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
     assert stored["benchmark_id"] == "900001" and stored["pairs"]
     written = json.loads((tmp_path / "out" / "input-config.json").read_text())
     assert written["engine"]["nextn"] == 3
+
+
+def test_run_point_records_the_serving_host_cpu_and_the_host_cost_the_prediction_used(tmp_path, monkeypatch):
+    root = fetched(tmp_path / "fetched")
+    used = {"serving_host_cpu": "Neoverse-V2", "from_lookup": True, "tokenization": {"workers": 6}}
+    fake_replay(tmp_path, monkeypatch, extra={"host_cost": used})
+    result = cache.run_point(
+        root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5, serving_host_cpu=" Neoverse-V2 "
+    )
+    assert result["serving_host_cpu"] == "Neoverse-V2" and result["host_cost"] == used
+    written = json.loads((tmp_path / "out" / "input-config.json").read_text())
+    assert written["serving_host_cpu"] == "Neoverse-V2"
+    fake_replay(tmp_path, monkeypatch)
+    plain = cache.run_point(root, "900001", tmp_path / "plain", database_version="0.5.23", timeout=5)
+    assert plain["serving_host_cpu"] is None and plain["host_cost"] is None
 
 
 @pytest.mark.parametrize(

@@ -273,7 +273,11 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   a field the mapping sets. `--serving-host-cpu MODEL` instead names the serving host's CPU model
   as the host-cost entries spell it (for example `Neoverse-V2` on GB300), so the prediction
   process looks the queued tokenizer and unqueued request-path costs up in the pinned host-cost
-  dataset.
+  dataset, filling only what `--engine-set` leaves unset. A point whose deployment has no
+  measured entry for that CPU model is reported `unsupported` (`host_cost_unavailable`), and so
+  is a wheel without the lookup (`host_cost_lookup_unavailable`), instead of scoring it with no
+  host cost. The result's `host_cost` holds the tokenization and extra CPU overhead the replay
+  used and whether they came from the lookup.
 - `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
   IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
   their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,

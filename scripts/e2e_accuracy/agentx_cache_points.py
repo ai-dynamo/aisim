@@ -528,6 +528,7 @@ def replay_config(
     """
     if serving_host_cpu is not None and (not isinstance(serving_host_cpu, str) or not serving_host_cpu.strip()):
         raise ValueError("serving_host_cpu must be a non-empty CPU model string")
+    serving_host_cpu = None if serving_host_cpu is None else serving_host_cpu.strip()
     workload = point["workload"]
     identity, server = workload["point"], workload["server"]
     args = server["effective"]["server_args"]
@@ -832,7 +833,9 @@ def run_point(
         "prediction_database_version": database_version,
         "replay_corpus": replay_corpus,
         "engine_overrides": engine_overrides or {},
-        "serving_host_cpu": serving_host_cpu,
+        "serving_host_cpu": config.get("serving_host_cpu"),
+        # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
+        "host_cost": outcome.get("host_cost"),
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},
         "not_modeled": not_modeled(point["workload"]),
         "runtime_caveat": point["workload"].get("runtime_caveat"),
