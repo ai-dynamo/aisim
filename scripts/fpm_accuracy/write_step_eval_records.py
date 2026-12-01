@@ -1,0 +1,263 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Write one ``aisim-eval/v1`` step record per capture configuration from ``score_sglang_steps`` per-step rows.
+
+The record layout follows the AISimLab producer conventions: predictor identity (P1), the cell identity of the
+published step-capture configuration (P2), a per-case Parquet of predictions (C1), the step ``inputs_json`` keys (C3)
+and ``prediction_unsupported:`` / ``prediction_error:`` exclusion reasons (C6). Only forward-pass rows enter the truth
+table, one case per forward pass of one worker; the whole-iteration wall time stays in the scorer result. Cases whose
+measurement is unusable (``invalid``, ``dropped``) are counted in the ``truth_drops`` assumption, not scored as zero.
+The record is self-contained as AISimLab reads it: its truth artifacts are the truth table beside it, and the captured
+steps are named by the published configuration's ID and the dataset revision, not copied.
+
+Usage::
+
+    python -m scripts.fpm_accuracy.write_step_eval_records --pairs pairs.jsonl.gz --result result.json \\
+        --manifest aisim-manifest.json --dataset-revision <aisim-data commit> --code-version <aisim commit> \\
+        --op-revision <aisim-data op-data commit> --system-spec h200_sxm.yaml --evaluator-revision <commit> --root <dir>
+"""
+
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import json
+import math
+import time
+from collections import Counter
+from pathlib import Path
+
+import pyarrow as pa
+
+from aisim_core.data import Artifact, Identity
+from aisim_core.data.eval import (
+    Assumption,
+    EvalRecord,
+    Exclusion,
+    PredictionIdentity,
+    Producer,
+    SimulationCost,
+    TruthIdentity,
+    compute_results,
+    write_record,
+    write_truth_table,
+)
+from aisim_core.data.parquet import write_parquet
+from aisim_core.data.systems import spec_file_sha256
+
+CODE_PATH = "op_model_step"
+PER_CASE_SCHEMA = "aisim-eval-cases/v1"
+PER_CASE_COLUMNS = ("case_id", "predicted", "predicted_cached_tokens", "predicted_queue_ms", "predicted_accept_len")
+
+
+def _digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def op_data_pin(repository, revision):
+    """The ``op`` data pin: SHA-256 of the canonical operation-data identity (repository and full commit)."""
+    if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+        raise ValueError(f"operation-data revision must be a full 40-hex commit, got {revision!r}")
+    return _digest({"repository": repository, "revision": revision})
+
+
+def step_inputs(row):
+    """The C3 ``inputs_json`` keys of one forward-pass row."""
+    return {
+        "phase": row["phase"],
+        "batch_size": row["batch_size"],
+        "num_tokens": row["num_tokens"],
+        "context_len": row["context_len"],
+        "lanes": row["lanes"],
+        "num_draft_tokens": row.get("verify_width") or None,
+        "accept_len": row.get("accept_length"),
+    }
+
+
+def exclusion_reason(row):
+    reason = row.get("reason") or "no prediction"
+    if reason.startswith(("prediction_unsupported:", "prediction_error:")):
+        return reason
+    return "prediction_error:" + reason[:120]
+
+
+def build_cases(rows):
+    """``(truth rows, per-case rows, exclusions, drops)`` from the forward-level step rows of one cell."""
+    truth, per_case, exclusions, drops = [], [], [], Counter()
+    for row in rows:
+        if row["level"] != "forward":
+            continue
+        if row["status"] in ("invalid", "dropped"):
+            drops[row["status"]] += 1
+            continue
+        measured = row["measured_ms"]
+        if not (measured is not None and math.isfinite(measured) and measured > 0):
+            drops["invalid"] += 1
+            continue
+        truth.append((row["case_id"], step_inputs(row), measured))
+        predicted = row["predicted_ms"] if row["status"] == "scored" else None
+        per_case.append((row["case_id"], predicted))
+        if predicted is None:
+            exclusions.append(Exclusion(case_id=row["case_id"], reason=exclusion_reason(row)))
+    return truth, per_case, exclusions, dict(drops)
+
+
+def per_case_table(per_case, path):
+    """The C1 findings artifact and its bytes."""
+    table = pa.table(
+        {
+            "case_id": pa.array([c for c, _ in per_case], pa.string()),
+            "predicted": pa.array([p for _, p in per_case], pa.float64()),
+            "predicted_cached_tokens": pa.array([None] * len(per_case), pa.int64()),
+            "predicted_queue_ms": pa.array([None] * len(per_case), pa.float64()),
+            "predicted_accept_len": pa.array([None] * len(per_case), pa.float64()),
+        }
+    )
+    written = write_parquet(table, path, PER_CASE_SCHEMA)
+    data = written.read_bytes()
+    return data, len(per_case)
+
+
+def build_record(
+    rows,
+    result,
+    manifest,
+    *,
+    dataset_revision,
+    code_version,
+    op_revision,
+    spec_sha256,
+    evaluator_revision,
+    work,
+    created_at=None,
+    producer_name="q38-step",
+    op_repository="ai-dynamo/aisim-data",
+):
+    """``(EvalRecord, sidecars)`` for one capture configuration; ``work`` is a scratch directory for Parquet files."""
+    work = Path(work)
+    truth, per_case, exclusions, drops = build_cases(rows)
+    if not truth:
+        raise ValueError("no scoreable forward-pass cases in the scorer rows")
+    truth_artifact = write_truth_table(work / "truth.parquet", truth)
+    per_case_bytes, n_rows = per_case_table(per_case, work / "per-case.parquet")
+    per_case_sha = hashlib.sha256(per_case_bytes).hexdigest()
+    per_case_artifact = Artifact(
+        artifact_id="per-case",
+        path=f"cases/{per_case_sha}.parquet",
+        role="per-case",
+        format="parquet",
+        schema=PER_CASE_SCHEMA,
+        sha256=per_case_sha,
+        bytes=len(per_case_bytes),
+        rows=n_rows,
+    )
+    truth_bytes = (work / "truth.parquet").read_bytes()
+    truth_artifact = truth_artifact.model_copy(update={"path": f"truth/{truth_artifact.sha256}.parquet"})
+    identity = Identity.model_validate(manifest["identity"])
+    gates = result.get("gates_percent") or {}
+    accept = [r["accept_length"] for r in rows if r["level"] == "forward" and r.get("accept_length") is not None]
+    cases = [(c, t, p) for (c, _, t), (_, p) in zip(truth, per_case, strict=True)]
+    scored = compute_results(cases, exclusions)
+    assumptions = [
+        Assumption(name="seed", value=sorted(result["seeds"]), status="verified", kind="truth"),
+        Assumption(name="window", value=result["window"], status="verified", kind="truth"),
+        Assumption(name="truth_drops", value=drops, status="verified", kind="truth"),
+        Assumption(name="phase_gates_percent", value=gates, status="verified", kind="calibration"),
+        Assumption(
+            name="timing_config_sha256",
+            value=_digest(result["inputs"]["timing_config"]),
+            status="verified",
+            kind="calibration",
+        ),
+        Assumption(
+            name="linear_attention_backends",
+            value={
+                "prefill": result["inputs"]["timing_config"].get("linear_attention_prefill_backend"),
+                "decode": result["inputs"]["timing_config"].get("linear_attention_decode_backend"),
+            },
+            status="verified",
+            kind="calibration",
+        ),
+        Assumption(
+            name="draft_decode_qsa_pricing",
+            value="priced from target QSA rows, tagged estimated by the op model",
+            status="estimated",
+            kind="calibration",
+        ),
+    ]
+    if accept:
+        assumptions.append(
+            Assumption(
+                name="measured_accept_len_mean", value=sum(accept) / len(accept), status="verified", kind="truth"
+            )
+        )
+    record = EvalRecord(
+        schema_version="aisim-eval/v1",
+        prediction=PredictionIdentity.build(
+            CODE_PATH, {"op": op_data_pin(op_repository, op_revision)}, spec_sha256, code_version
+        ),
+        truth=TruthIdentity(
+            layer="fpm",
+            snapshot_id=dataset_revision,
+            configuration_ids=[manifest["configuration_id"]],
+            identity=identity,
+            artifacts=[truth_artifact],
+            truth_table_artifact_id="truth-table",
+        ),
+        results=scored,
+        assumptions=assumptions,
+        simulation_cost=SimulationCost(wall_seconds=None, gpu_seconds=0.0),
+        producer=Producer(kind="agent", name=producer_name, skill="aisim-eval", evaluator_revision=evaluator_revision),
+        tier="submitted",
+        created_at=created_at or dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        findings=[per_case_artifact],
+    )
+    return record, {truth_artifact.path: truth_bytes, per_case_artifact.path: per_case_bytes}
+
+
+def read_pairs(path):
+    with gzip.open(path, "rt") as stream:
+        return [json.loads(line) for line in stream]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--pairs", required=True, type=Path, help="score_sglang_steps --pairs-out of one cell")
+    parser.add_argument("--result", required=True, type=Path, help="score_sglang_steps result of the same cell")
+    parser.add_argument(
+        "--manifest", required=True, type=Path, help="aisim-manifest.json of the published configuration"
+    )
+    parser.add_argument("--dataset-revision", required=True, help="aisim-data commit that holds the configuration")
+    parser.add_argument("--code-version", required=True, help="full aisim commit SHA the prediction ran at")
+    parser.add_argument("--op-revision", required=True, help="aisim-data commit of the operation data")
+    parser.add_argument("--system-spec", required=True, type=Path, help="system spec YAML of the cell's hardware")
+    parser.add_argument("--evaluator-revision", required=True, help="commit of the scorer that produced the rows")
+    parser.add_argument("--root", required=True, type=Path, help="dataset root; the record goes under eval/")
+    parser.add_argument("--work", type=Path, help="scratch directory for the Parquet files")
+    args = parser.parse_args(argv)
+    started = time.monotonic()
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as scratch:
+        record, sidecars = build_record(
+            read_pairs(args.pairs),
+            json.loads(args.result.read_text()),
+            json.loads(args.manifest.read_text()),
+            dataset_revision=args.dataset_revision,
+            code_version=args.code_version,
+            op_revision=args.op_revision,
+            spec_sha256=spec_file_sha256(args.system_spec),
+            evaluator_revision=args.evaluator_revision,
+            work=args.work or scratch,
+        )
+        path = write_record(args.root, record, sidecars=sidecars)
+    print(
+        f"{path} ({time.monotonic() - started:.1f} s): {record.results.n_scored}/{record.results.n_total} cases scored"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

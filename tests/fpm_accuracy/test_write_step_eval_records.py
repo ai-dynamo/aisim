@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Step eval records: C1 per-case Parquet, C3 inputs, C6 exclusions and the written record."""
+
+import gzip
+import json
+
+import pyarrow.parquet as pq
+import pytest
+
+import scripts.fpm_accuracy.write_step_eval_records as writer
+from aisim_core.data.eval import load_record
+
+SHA = "ab" * 20
+
+
+def row(index, phase, measured, predicted, status="scored", reason=None, level="forward", accept=None):
+    return {
+        "case_id": f"cell:s7:c8:i{index}:{phase}",
+        "index": index,
+        "level": level,
+        "phase": phase,
+        "kind": "decode" if phase in ("verify", "draft", "draft_extend") else phase,
+        "batch_size": 4,
+        "num_tokens": 16,
+        "context_len": 4000,
+        "lanes": 8,
+        "verify_width": 4,
+        "accept_length": accept,
+        "measured_ms": measured,
+        "predicted_ms": predicted,
+        "status": status,
+        "reason": reason,
+    }
+
+
+ROWS = [
+    row(0, "verify", 7.0, 7.5, accept=2.3),
+    row(0, "draft", 2.0, 1.9, accept=2.3),
+    row(0, "draft_extend", 0.5, None, status="unavailable", reason="prediction_unsupported:mtp_phase_breakdown"),
+    row(1, "prefill", 50.0, None, status="unavailable", reason="ValueError: no silicon data"),
+    row(1, "draft_extend", None, None, status="invalid", reason="no eagle_draft_extend device time"),
+    row(2, "prefill", 40.0, 44.0, status="scored"),
+    row(3, "prefill", 41.0, None, status="dropped", reason="shifted"),
+    row(9, "decode", 10.0, 10.0, level="iteration"),
+]
+
+MANIFEST = {
+    "schema_version": "aisim-artifact-manifest/v1",
+    "category": "fpm",
+    "purpose": "execution-profile",
+    "configuration_id": "cfg-" + "1" * 64,
+    "identity": {
+        "hardware": "h200_sxm",
+        "framework": "sglang",
+        "framework_version": "0.5.23",
+        "operation_family": None,
+        "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+        "effective_settings": {"speculative_algorithm": "NEXTN", "speculative_num_steps": 3},
+        "unresolved_identity": None,
+        "parallelism": {"aggregated": {"tp": 2, "ep": 2}},
+        "deployment": "aggregated",
+        "offload_mode": "off",
+    },
+    "artifacts": [
+        {
+            "artifact_id": "step-capture/seed7/c8/profiling.jsonl.gz",
+            "path": "data/fpm/m/step-capture/seed7/c8/profiling.jsonl.gz",
+            "role": "step-capture",
+            "format": "jsonl.gz",
+            "schema": "aisim_core.fpm_hooks.record",
+            "sha256": "2" * 64,
+            "bytes": 10,
+            "rows": 3,
+        }
+    ],
+}
+RESULT = {
+    "seeds": [7],
+    "window": "profiling",
+    "gates_percent": {"prefill": 10.0},
+    "inputs": {"timing_config": {"linear_attention_prefill_backend": "flashinfer", "nextn": 3}},
+}
+
+
+def test_cases_keep_c3_inputs_and_report_every_exclusion_and_drop():
+    truth, per_case, exclusions, drops = writer.build_cases(ROWS)
+    assert [t[0].split(":")[-1] for t in truth] == ["verify", "draft", "draft_extend", "prefill", "prefill"]
+    assert truth[0][1] == {
+        "phase": "verify",
+        "batch_size": 4,
+        "num_tokens": 16,
+        "context_len": 4000,
+        "lanes": 8,
+        "num_draft_tokens": 4,
+        "accept_len": 2.3,
+    }
+    assert [p for _, p in per_case] == [7.5, 1.9, None, None, 44.0]
+    assert {e.case_id.split(":")[-2:][0]: e.reason for e in exclusions} == {
+        "i0": "prediction_unsupported:mtp_phase_breakdown",
+        "i1": "prediction_error:ValueError: no silicon data",
+    }
+    assert drops == {"invalid": 1, "dropped": 1}  # the iteration row is not a forward pass
+
+
+def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_table(tmp_path):
+    record, sidecars = writer.build_record(
+        ROWS,
+        RESULT,
+        MANIFEST,
+        dataset_revision=SHA,
+        code_version=SHA,
+        op_revision=SHA,
+        spec_sha256="3" * 64,
+        evaluator_revision=SHA,
+        work=tmp_path / "work",
+        created_at="2026-12-01T00:00:00Z",
+    )
+    assert record.prediction.code_path == "op_model_step" and record.prediction.code_version == SHA
+    assert record.prediction.data_pins == {"op": writer.op_data_pin("ai-dynamo/aisim-data", SHA)}
+    assert (record.results.n_total, record.results.n_scored) == (5, 3)
+    assert [e.reason for e in record.results.exclusions][0].startswith("prediction_")
+    assumptions = {a.name: a for a in record.assumptions}
+    assert assumptions["truth_drops"].value == {"invalid": 1, "dropped": 1}
+    assert assumptions["draft_decode_qsa_pricing"].status == "estimated"
+    root = tmp_path / "eval-root"
+    path = writer.write_record(root, record, sidecars=sidecars)
+    loaded = load_record(path)
+    assert loaded == record
+    assert (
+        path.parent.relative_to(root).parts[0] == "eval" and path.parent.name == "ep2-tp2"
+    )  # the dimensions are sorted by name
+    per_case = path.parent / record.findings[0].path
+    table = pq.read_table(per_case)
+    assert table.column_names == list(writer.PER_CASE_COLUMNS)
+    truth_path = path.parent / next(a for a in record.truth.artifacts if a.role == "truth-table").path
+    assert set(table.column("case_id").to_pylist()) == set(pq.read_table(truth_path).column("case_id").to_pylist())
+
+
+def test_the_op_data_pin_needs_a_full_commit():
+    with pytest.raises(ValueError, match="40-hex"):
+        writer.op_data_pin("ai-dynamo/aisim-data", "364147cc")
+    assert writer.op_data_pin("r", SHA) != writer.op_data_pin("r", "cd" * 20)
+
+
+def test_pairs_round_trip(tmp_path):
+    path = tmp_path / "pairs.jsonl.gz"
+    with gzip.open(path, "wt") as stream:
+        for item in ROWS:
+            stream.write(json.dumps(item) + "\n")
+    assert writer.read_pairs(path) == ROWS
