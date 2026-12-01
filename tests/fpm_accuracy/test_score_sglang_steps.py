@@ -939,3 +939,16 @@ def test_the_builder_lists_every_window_and_refuses_an_empty_profiling_window(tm
         {"seed": 7, "concurrency": 8, "window": "profiling", "records": 1},
     ]
     assert [s["window"] for s in summary["shards"]] == ["profiling"]
+
+
+def test_the_builder_refuses_a_tier_directory_without_a_client_log(tmp_path):
+    for layout, missing in (("modern", "c16-s7"), ("legacy", "s9")):
+        run = tmp_path / layout
+        (run / "c8-s7").mkdir(parents=True)
+        (run / "c8-s7" / "benchmark.log").write_text(CLIENT_LOG)
+        (run / missing).mkdir()  # the tier started but logged nothing
+        (run / "tiers-extra").mkdir()  # not a tier directory
+        (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+        (run / "fpm.jsonl").write_text("")
+        with pytest.raises(ValueError, match=f"Tier directory .*{missing} has no benchmark.log"):
+            builder.build(run, tmp_path / f"out-{layout}")

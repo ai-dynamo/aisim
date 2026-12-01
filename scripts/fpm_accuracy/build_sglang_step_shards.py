@@ -11,9 +11,9 @@ with a non-positive ``wall_time`` is kept so the scorer reports it as invalid. E
 receive time. A shard is never overwritten: write each run to its own ``--out``.
 
 ``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256, and
-every window of every tier with its record count (``windows``, a warm-up window may hold none). A tier whose client
-log has no finished profiling window, two directories for one seed and concurrency, and a profiling window without a
-busy record are errors, so a manifest never hides a missing tier.
+every window of every tier with its record count (``windows``, a warm-up window may hold none). A tier directory
+without a client log, a tier whose log has no finished profiling window, two directories for one seed and concurrency,
+and a profiling window without a busy record are errors, so a manifest never hides a missing tier.
 """
 
 import argparse
@@ -66,29 +66,29 @@ def tiers(run, identity):
     """``{(seed, conc): windows}`` of the client logs of a run; every tier directory must hold a finished log.
 
     Tier directories are ``c<conc>-s<seed>``. A directory ``s<seed>`` (an earlier layout, one tier per seed) takes its
-    concurrency from ``point.sh``. A log without a finished profiling window (a crashed or still running tier) and two
-    directories for one seed and concurrency (``c08-s7`` and ``c8-s7``) are errors: the shards and manifest would
-    otherwise look complete while one tier is missing.
+    concurrency from ``point.sh``. Directories are found first, so a tier without a ``benchmark.log``, a log without a
+    finished profiling window (a crashed or still running tier) and two directories for one seed and concurrency
+    (``c08-s7`` and ``c8-s7``) are errors: the shards and manifest would otherwise look complete while one tier is
+    missing.
     """
     found = {}
-    for log in sorted(run.glob("c*-s*/benchmark.log")):
-        match = re.fullmatch(r"c(\d+)-s(\d+)", log.parent.name)
-        if match is None:
+    for directory in sorted(path for path in run.iterdir() if path.is_dir()):
+        tier = re.fullmatch(r"c(\d+)-s(\d+)", directory.name)
+        legacy = re.fullmatch(r"s(\d+)", directory.name)
+        if tier is None and legacy is None:
             continue
+        log = directory / "benchmark.log"
+        if not log.is_file():
+            raise ValueError(f"Tier directory {directory} has no benchmark.log")
+        if tier is not None:
+            key = (int(tier.group(2)), int(tier.group(1)))
+        else:
+            if identity["conc"] is None:
+                raise ValueError(f"{run}/point.sh does not define CONC")
+            key = (int(legacy.group(1)), int(identity["conc"]))
         windows = client_windows(log)
         if windows is None:
             raise ValueError(f"No finished AgentX profiling window in {log}")
-        key = (int(match.group(2)), int(match.group(1)))
-        if key in found:
-            raise ValueError(f"{run} has two tier directories for seed {key[0]} at concurrency {key[1]}")
-        found[key] = windows
-    for log in sorted(run.glob("s[0-9]*/benchmark.log")):
-        if identity["conc"] is None:
-            raise ValueError(f"{run}/point.sh does not define CONC")
-        windows = client_windows(log)
-        if windows is None:
-            raise ValueError(f"No finished AgentX profiling window in {log}")
-        key = (int(log.parent.name[1:]), int(identity["conc"]))
         if key in found:
             raise ValueError(f"{run} has two tier directories for seed {key[0]} at concurrency {key[1]}")
         found[key] = windows

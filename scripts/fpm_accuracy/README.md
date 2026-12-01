@@ -219,7 +219,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - Shards are `step-capture/seed<S>/c<C>/{warmup,profiling}.jsonl.gz`. The builder takes each window from the
   AgentX client log of the tier and lists every shard with its SHA-256, and every window of every tier with its
   record count (`windows`; a warm-up window may hold none), in `step-capture/manifest-<run>.json`. The builder
-  fails on a tier directory without a finished profiling window, on two directories for one seed and concurrency,
+  fails on a tier directory without a client log, a tier without a finished profiling window, on two directories for one seed and concurrency,
   and on a profiling window with no busy record, so the manifest never hides a missing tier. The scorer rejects a
   shard whose hash differs from its manifest.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
