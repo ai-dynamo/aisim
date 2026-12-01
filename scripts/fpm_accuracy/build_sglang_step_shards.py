@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Split SGLang step-capture runs into ``step-capture/seed<S>/c<C>/{warmup,profiling}.jsonl.gz`` shards.
+
+A capture run directory holds the FPM recording (``fpm.jsonl``), ``tiers.jsonl`` and, per load tier, the AgentX
+client log ``s<seed>/benchmark.log``. The client's profiling window is its ``PhaseRecordsStats`` start and end; the
+warm-up window starts when its ``Credit phase start: warmup`` line was logged, measured as a wall-clock offset from
+the profiling start. Records outside both windows (server start, drain between tiers) are not written. Idle
+heartbeats (``wall_time`` 0) are dropped and counted. Each record keeps the recorder's receive time.
+
+``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256.
+"""
+
+import argparse
+import bisect
+import contextlib
+import datetime as dt
+import gzip
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+HMS = re.compile(r"^(\d\d):(\d\d):(\d\d\.\d+)")
+SCHEMA = "aisim.sglang-step-shards/v1"
+
+
+def _clock_seconds(line):
+    hours, minutes, seconds = HMS.match(line).groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def client_windows(log):
+    """``(warmup_start, profiling_start, profiling_end)`` in unix seconds from one AgentX client log, or None."""
+    lines = Path(log).read_text(errors="replace").splitlines()
+    stats = [line for line in lines if "PhaseRecordsStats(" in line and "phase_name='profiling'" in line]
+    warm = [line for line in lines if "Credit phase start: warmup" in line]
+    prof = [line for line in lines if "Credit phase start: profiling" in line]
+    if not (stats and warm and prof):
+        return None
+    start = int(re.search(r"start_ns=(\d+)", stats[-1]).group(1)) / 1e9
+    end = int(re.search(r"requests_end_ns=(\d+)", stats[-1]).group(1)) / 1e9
+    offset = _clock_seconds(prof[-1]) - _clock_seconds(warm[-1])
+    if offset < 0:
+        offset += 86400  # the two log lines straddle midnight
+    return start - offset, start, end
+
+
+def run_identity(run):
+    text = (run / "point.sh").read_text() if (run / "point.sh").is_file() else ""
+    values = dict(re.findall(r"^([A-Z_]+)=(\S+)$", text, flags=re.MULTILINE))
+    return {key.lower(): values.get(key) for key in ("POINT_ID", "SKU", "TP", "EP", "GPUS", "CONC")}
+
+
+def build(run, out):
+    run, out = Path(run), Path(out)
+    identity = run_identity(run)
+    seeds = {}
+    for log in sorted(run.glob("s*/benchmark.log")):
+        windows = client_windows(log)
+        seed = int(log.parent.name[1:])
+        if windows is not None:
+            seeds[seed] = windows
+    if not seeds:
+        raise ValueError(f"No finished AgentX profiling window in {run}")
+    conc = int(identity["conc"])
+    spans = sorted(
+        (start, end, seed, name)
+        for seed, (warm, start_, end_) in seeds.items()
+        for name, start, end in (("warmup", warm, start_), ("profiling", start_, end_))
+    )
+    starts = [span[0] for span in spans]
+    handles, counts, idle = {}, {}, 0
+    entries = []
+    with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open() as recording:
+        for line in recording:
+            record = json.loads(line)
+            if record["fpm"].get("wall_time", 0) <= 0:
+                idle += 1
+                continue
+            t = record["received_unix_s"]
+            index = bisect.bisect_right(starts, t) - 1
+            if index < 0 or t > spans[index][1]:
+                continue
+            _, _, seed, name = spans[index]
+            if (seed, name) not in handles:
+                path = out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                handles[(seed, name)] = stack.enter_context(gzip.open(path, "wt"))
+            handles[(seed, name)].write(line)
+            counts[(seed, name)] = counts.get((seed, name), 0) + 1
+    for start, end, seed, name in spans:
+        path = out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
+        if (seed, name) in counts:
+            entries.append(
+                {
+                    "path": path.relative_to(out).as_posix(),
+                    "seed": seed,
+                    "concurrency": conc,
+                    "window": name,
+                    "start_unix_s": start,
+                    "end_unix_s": end,
+                    "records": counts[(seed, name)],
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+    return {"run": run.name, **identity, "idle_records_dropped": idle, "shards": entries}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path, help="one capture run directory")
+    parser.add_argument("--out", required=True, type=Path, help="directory that will hold step-capture/")
+    parser.add_argument("--manifest", type=Path, help="default: <out>/step-capture/manifest-<run>.json")
+    args = parser.parse_args(argv)
+    summary = build(args.run, args.out)
+    manifest = args.manifest or args.out / "step-capture" / f"manifest-{args.run.name}.json"
+    manifest.write_text(
+        json.dumps({"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}, indent=1)
+    )
+    for item in summary["shards"]:
+        print(f"seed{item['seed']} c{item['concurrency']} {item['window']:9} {item['records']:7d} records")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

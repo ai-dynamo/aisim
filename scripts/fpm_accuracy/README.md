@@ -202,6 +202,35 @@ summary/detail v2 assets. Missing metadata in historical evaluations remains
 Unknown. Request metrics are separate Parquet evidence; only compact chart JSON
 is served publicly. No source request IDs or prompt text enter chart assets.
 
+## SGLang serving-step scoring
+
+`score_sglang_steps.py` scores a performance model against forward-pass steps recorded from a live SGLang server,
+for any model the evaluated wheel can price. Capture a run with the `aisim_core.fpm_hooks` launcher and recorder
+(per-request lengths, accept lengths and per-category device time on the FPM the scheduler emits), then split it:
+
+```bash
+python -m scripts.fpm_accuracy.build_sglang_step_shards RUN_DIR --out SHARD_ROOT
+python -m scripts.fpm_accuracy.score_sglang_steps score --shards SHARD_ROOT --timing-config timing.json \
+    --cell h200-tp2-ep2-c8 --gate prefill=10 --gate decode=5 --out result.json --pairs-out pairs.jsonl.gz
+python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result b.json --label h200 --out h200.json
+```
+
+- Shards are `step-capture/seed<S>/c<C>/{warmup,profiling}.jsonl.gz`. The builder takes each window from the
+  AgentX client log of the tier and lists every shard with its SHA-256 in `step-capture/manifest-<run>.json`;
+  the scorer rejects a shard whose hash differs from its manifest.
+- `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
+  version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
+- Scoring defaults to the held-out seed 7 profiling window; seed 42 is for diagnosis. Prefill, decode (a speculative
+  round is one recorded iteration) and mixed steps are scored separately, with MAPE, standard error `std / sqrt(n)`,
+  signed bias, median and p90, and bins by batch size and prefill tokens. Idle heartbeats are not steps.
+- Decode counters are packed by the verification width `nextn + 1` and prefill KV is the cached prefix, the
+  operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. The first `num_prefill_requests`
+  entries of the per-request lists are the prefill requests of a mixed step.
+- Unavailable predictions, non-positive measurements and steps whose device time landed on an adjacent record
+  (SGLang 0.5.20) are counted next to the MAPE, never scored as zero. `--gate` reports `pass`, `fail` or
+  `pending evidence` (fewer than `--min-steps` scored steps); without a gate the result is `measured, no threshold`.
+- `merge` pools cell results exactly from their sums, a micro average over steps with its denominators.
+
 ## Scenario comparison
 
 `run_fpm_accuracy.py --scenarios` evaluates the five data populations exposed by

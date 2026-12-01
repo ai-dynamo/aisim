@@ -1,0 +1,382 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Score an AISim performance model against forward-pass steps recorded from a live SGLang server.
+
+The measured side is the SGLang native forward-pass metrics (FPM) stream that the ``aisim_core.fpm_hooks``
+recorder saves while the server runs a real workload (``build_sglang_step_shards.py`` splits those runs into
+``step-capture/seed<S>/c<C>/{warmup,profiling}.jsonl.gz`` shards). Every record is one scheduler iteration with its
+scheduled work and its device-timer ``wall_time``. The predicted side prices that same scheduled work through
+``RustForwardPassPerfModel.estimate_forward_pass_time_ms``, so the score covers the model, its operation data and the
+query convention, never the simulator's own schedule.
+
+Nothing is model specific: the model, system, backend and speculation come from the ``--timing-config`` JSON (the
+``ForwardPassPerfModelConfig`` fields a replay compiles), so the same file can drive the replay and this score.
+
+Per step, ``APE = 100 * |pred - measured| / measured``. MAPE is the arithmetic mean over predicted steps, with the
+standard error ``std / sqrt(n)``. Idle heartbeats are not steps. Unavailable predictions (the estimator refused, or
+returned a non-positive time), invalid measurements (``wall_time <= 0``) and dropped shifted steps are counted
+next to the MAPE and never turned into zeros. Phases are scored separately: ``prefill``, ``decode`` (including a
+speculative decode round, which SGLang records as one iteration of draft, verify and draft-extend) and ``mixed``.
+Scoring defaults to the held-out seed; the calibration seed is for diagnosis only.
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
+
+from scripts.e2e_accuracy.agentx_learned import op_level_query, unattributed
+from scripts.e2e_accuracy.agentx_metrics import percentile, step_accumulator, step_summary
+from scripts.release.package_identity import runtime_module
+
+SCHEMA = "aisim.sglang-step-accuracy/v1"
+PHASES = ("prefill", "decode", "mixed")
+HELD_OUT_SEED = 7
+CALIBRATION_SEED = 42
+SHARD_PATH = re.compile(r"step-capture/seed(\d+)/c(\d+)/(warmup|profiling)\.jsonl\.gz$")
+# Bins for the optional breakdown: decode by scheduled requests, prefill and mixed by fresh prefill tokens.
+DECODE_BINS = (1, 2, 4, 8, 16, 32, 64)
+PREFILL_BINS = (256, 1024, 4096, 8192, 16384)
+
+
+def classify(fpm):
+    """``prefill``, ``decode`` or ``mixed`` for a busy iteration; ``None`` for an idle heartbeat."""
+    s = fpm["scheduled_requests"]
+    prefill, decode = s["num_prefill_requests"] > 0, s["num_decode_requests"] > 0
+    if prefill and decode:
+        return "mixed"
+    return "prefill" if prefill else "decode" if decode else None
+
+
+def query(fpm, width):
+    """The operation-level query convention for one recorded step; see ``agentx_learned.op_level_query``.
+
+    Mixed steps pack the decode requests by the verification width like pure decode, and read the prefill KV
+    as the cached prefix of the prefill requests. SGLang schedules prefill requests ahead of the running decode
+    requests (``ScheduleBatch.mix_with_running``), so the first ``num_prefill_requests`` list entries are prefill.
+    """
+    if classify(fpm) != "mixed":
+        return op_level_query(fpm, width)
+    source = fpm["scheduled_requests"]
+    s = {key: value for key, value in source.items() if not isinstance(value, list)}
+    s["num_decode_requests"] *= width
+    s["sum_decode_kv_tokens"] *= width
+    past = source.get("past_kv_lengths")
+    if isinstance(past, list):
+        s["sum_prefill_kv_tokens"] = sum(past[: source["num_prefill_requests"]])
+    return {**fpm, "scheduled_requests": s}
+
+
+def build_estimator(timing_config):
+    """One estimator from the evaluated wheel; a reviewed collection pin may be absent from the query slots."""
+    engine_step = runtime_module("aisim_core.sdk.rust_engine_step")
+    previous = os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS")
+    os.environ["AIC_ALLOW_UNLISTED_VERSIONS"] = "1"
+    try:
+        return engine_step.RustForwardPassPerfModel.best_available(timing_config)
+    finally:
+        if previous is None:
+            del os.environ["AIC_ALLOW_UNLISTED_VERSIONS"]
+        else:
+            os.environ["AIC_ALLOW_UNLISTED_VERSIONS"] = previous
+
+
+def sha256_file(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def read_shard(path):
+    """FPM dictionaries of one shard in record order, exactly as the recorder published them."""
+    records = []
+    with gzip.open(path, "rt") as stream:
+        for line in stream:
+            raw = json.loads(line)
+            fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
+            if isinstance(fpm, dict) and "scheduled_requests" in fpm:
+                records.append(fpm)
+    return records
+
+
+def shards(root, seeds, window, *, verify=True):
+    """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
+
+    ``root`` is the directory holding ``step-capture/``. When ``step-capture/manifest.json`` (written by
+    ``build_sglang_step_shards.py``) or an ``aisim-manifest.json`` envelope lists a shard, its ``sha256`` must match.
+    """
+    root = Path(root)
+    expected = {}
+    manifests = sorted(root.glob("step-capture/manifest*.json")) + sorted(root.glob("aisim-manifest.json"))
+    for manifest_path in manifests:
+        manifest = json.loads(manifest_path.read_text())
+        for item in manifest.get("shards") or manifest.get("artifacts") or []:
+            expected[item.get("path") or item.get("artifact_id")] = item["sha256"]
+    found = []
+    for path in sorted(root.glob("step-capture/seed*/c*/*.jsonl.gz")):
+        relative = path.relative_to(root).as_posix()
+        match = SHARD_PATH.search(relative)
+        if not match or int(match.group(1)) not in seeds or match.group(3) != window:
+            continue
+        if verify and relative in expected and sha256_file(path) != expected[relative]:
+            raise ValueError(f"Step shard checksum mismatch: {relative}")
+        found.append((int(match.group(1)), int(match.group(2)), path))
+    if not found:
+        raise ValueError(f"No {window} shards for seeds {sorted(seeds)} under {root / 'step-capture'}")
+    return found
+
+
+def spec_fields(fpm):
+    s = fpm["scheduled_requests"]
+    accepted = s.get("spec_accept_lengths", fpm.get("spec_accept_lengths"))
+    return {
+        "accept_length": (sum(accepted) / len(accepted)) if accepted else None,
+        "verify_width": s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens")),
+        "categories": s.get("device_time_s_by_category", fpm.get("device_time_s_by_category")),
+    }
+
+
+def score_window(estimator, records, width, *, drop_shifted):
+    """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``."""
+    flags = unattributed(records) if drop_shifted else [False] * len(records)
+    rows = []
+    for index, (fpm, shifted) in enumerate(zip(records, flags, strict=True)):
+        phase = classify(fpm)
+        if phase is None:
+            continue
+        s = fpm["scheduled_requests"]
+        measured = fpm["wall_time"] * 1e3
+        row = {
+            "index": index,
+            "phase": phase,
+            "prefill_requests": s["num_prefill_requests"],
+            "prefill_tokens": s["sum_prefill_tokens"],
+            "prefill_kv_tokens": s["sum_prefill_kv_tokens"],
+            "decode_requests": s["num_decode_requests"],
+            "decode_kv_tokens": s["sum_decode_kv_tokens"],
+            "measured_ms": measured,
+            "predicted_ms": None,
+            **spec_fields(fpm),
+        }
+        if shifted:
+            rows.append({**row, "status": "dropped", "reason": "device time attributed to an adjacent record"})
+        elif not (math.isfinite(measured) and measured > 0):
+            rows.append({**row, "status": "invalid", "reason": "wall_time is not positive"})
+        else:
+            try:
+                predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width)])
+            except (ValueError, RuntimeError) as error:
+                rows.append({**row, "status": "unavailable", "reason": f"{type(error).__name__}: {error}"[:200]})
+                continue
+            if predicted is None or not (math.isfinite(predicted) and predicted > 0):
+                rows.append({**row, "status": "unavailable", "reason": f"estimate {predicted!r} is not positive"})
+            else:
+                rows.append({**row, "status": "scored", "predicted_ms": predicted})
+    return rows
+
+
+def _bin(value, edges):
+    for edge in edges:
+        if value <= edge:
+            return f"<={edge}"
+    return f">{edges[-1]}"
+
+
+def bin_label(row):
+    if row["phase"] == "decode":
+        return "decode_requests " + _bin(row["decode_requests"], DECODE_BINS)
+    return "prefill_tokens " + _bin(row["prefill_tokens"], PREFILL_BINS)
+
+
+def summarize(rows):
+    """Counts, MAPE with standard error, bias and tails for one group of step rows."""
+    by_status = defaultdict(int)
+    for row in rows:
+        by_status[row["status"]] += 1
+    scored = [r for r in rows if r["status"] == "scored"]
+    ape = [abs(r["predicted_ms"] / r["measured_ms"] - 1) * 100 for r in scored]
+    signed = [(r["predicted_ms"] / r["measured_ms"] - 1) * 100 for r in scored]
+    out = {
+        "eligible": len(rows),
+        "scored": len(scored),
+        "unavailable": by_status["unavailable"],
+        "invalid": by_status["invalid"],
+        "dropped": by_status["dropped"],
+        "accumulator": {**step_accumulator(ape), "sum_signed": math.fsum(signed)},
+        "mape": None,
+        "se": None,
+        "signed_bias": None,
+        "median_ape": None,
+        "p90_ape": None,
+        "total_error": None,
+        "measured_p50_ms": None,
+        "mean_accept_length": None,
+    }
+    if ape:
+        ordered = sorted(ape)
+        out.update(
+            mape=sum(ape) / len(ape),
+            signed_bias=sum(signed) / len(signed),
+            median_ape=percentile(ordered, 50),
+            p90_ape=percentile(ordered, 90),
+            total_error=(sum(r["predicted_ms"] for r in scored) / sum(r["measured_ms"] for r in scored) - 1) * 100,
+            measured_p50_ms=percentile(sorted(r["measured_ms"] for r in scored), 50),
+        )
+        summary = step_summary(out["accumulator"])
+        out["se"] = summary["se"] if summary else None
+    accepted = [r["accept_length"] for r in rows if r.get("accept_length") is not None]
+    if accepted:
+        out["mean_accept_length"] = sum(accepted) / len(accepted)
+    return out
+
+
+def pool(summaries):
+    """Exact pooled MAPE and standard error from per-group accumulators (a micro average over steps)."""
+    total = {"n": 0, "sum_ape": 0.0, "sum_sq_ape": 0.0, "sum_signed": 0.0}
+    counts = defaultdict(int)
+    for item in summaries:
+        for key in total:
+            total[key] += item["accumulator"][key]
+        for key in ("eligible", "scored", "unavailable", "invalid", "dropped"):
+            counts[key] += item[key]
+    result = {**counts, "accumulator": total, "mape": None, "se": None, "signed_bias": None}
+    if total["n"]:
+        result["mape"] = total["sum_ape"] / total["n"]
+        result["signed_bias"] = total["sum_signed"] / total["n"]
+        summary = step_summary(total)
+        result["se"] = summary["se"] if summary else None
+    return result
+
+
+def verdict(summary, threshold, min_steps):
+    """``pass`` or ``fail`` against ``threshold`` percent; ``pending evidence`` below ``min_steps`` scored steps."""
+    if threshold is None:
+        return "measured, no threshold"
+    if summary["mape"] is None or summary["scored"] < min_steps:
+        return "pending evidence"
+    return "pass" if summary["mape"] <= threshold else "fail"
+
+
+def parse_gates(values):
+    gates = {}
+    for item in values or []:
+        phase, _, number = item.partition("=")
+        if phase not in PHASES or not number:
+            raise ValueError(f"--gate expects <{'|'.join(PHASES)}>=<percent>, got {item!r}")
+        gates[phase] = float(number)
+    return gates
+
+
+def score(args):
+    timing_config = json.loads(Path(args.timing_config).read_text())
+    estimator = build_estimator(timing_config)
+    width = int(timing_config.get("nextn") or 0) + 1
+    gates = parse_gates(args.gate)
+    seeds = set(args.seeds)
+    groups = defaultdict(list)  # (seed, conc, phase) -> rows
+    pairs = []
+    manifest_hashes = {}
+    for seed, conc, path in shards(args.shards, seeds, args.window):
+        records = read_shard(path)
+        drop = {"on": True, "off": False}.get(
+            args.drop_shifted, any(r["scheduled_requests"].get("device_time_s_by_category") for r in records)
+        )
+        manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
+        for row in score_window(estimator, records, width, drop_shifted=drop):
+            row.update(seed=seed, conc=conc)
+            groups[(seed, conc, row["phase"])].append(row)
+            pairs.append(row)
+    cells = []
+    for (seed, conc, phase), rows in sorted(groups.items()):
+        cells.append({"seed": seed, "conc": conc, "phase": phase, **summarize(rows)})
+    by_phase = {}
+    for phase in PHASES:
+        selected = [c for c in cells if c["phase"] == phase]
+        if selected:
+            by_phase[phase] = pool(selected)
+            by_phase[phase]["verdict"] = verdict(by_phase[phase], gates.get(phase), args.min_steps)
+    bins = defaultdict(list)
+    for row in pairs:
+        bins[(row["phase"], bin_label(row))].append(row)
+    result = {
+        "schema": SCHEMA,
+        "label": args.cell,
+        "seeds": sorted(seeds),
+        "held_out_seed": HELD_OUT_SEED,
+        "window": args.window,
+        "inputs": {"shards": manifest_hashes, "timing_config": timing_config},
+        "runtime": {
+            "estimator": type(estimator).__name__,
+            "dataset_revisions": getattr(estimator, "dataset_revisions", None),
+        },
+        "gates_percent": gates,
+        "min_steps": args.min_steps,
+        "phases": by_phase,
+        "cells": cells,
+        "bins": [{"phase": p, "bin": b, **summarize(r)} for (p, b), r in sorted(bins.items())],
+    }
+    Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
+    if args.pairs_out:
+        with gzip.open(args.pairs_out, "wt") as stream:
+            for row in pairs:
+                stream.write(json.dumps(row, default=str, allow_nan=False) + "\n")
+    return result
+
+
+def merge(args):
+    """Pool several per-cell results into one label, for example every cell of one SKU."""
+    results = [json.loads(Path(p).read_text()) for p in args.result]
+    gates = parse_gates(args.gate)
+    pooled = {}
+    for phase in PHASES:
+        selected = [r["phases"][phase] for r in results if phase in r["phases"]]
+        if selected:
+            pooled[phase] = pool(selected)
+            pooled[phase]["verdict"] = verdict(pooled[phase], gates.get(phase), args.min_steps)
+            pooled[phase]["cells"] = [r["label"] for r in results if phase in r["phases"]]
+    out = {"schema": SCHEMA, "label": args.label, "pooled_from": [r["label"] for r in results], "phases": pooled}
+    Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
+    return out
+
+
+def _fmt(item):
+    if item["mape"] is None:
+        return "n/a"
+    se = "" if item["se"] is None else f" ± {item['se']:.2f}"
+    return f"{item['mape']:.2f}{se} % (n={item['scored']}/{item['eligible']})"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    one = sub.add_parser("score", help="score one capture directory against one timing configuration")
+    one.add_argument("--shards", required=True, type=Path, help="directory holding step-capture/seed*/c*/*.jsonl.gz")
+    one.add_argument("--timing-config", required=True, type=Path)
+    one.add_argument("--cell", required=True, help="label of this deployment cell, for example h200-tp2-ep2-c8")
+    one.add_argument("--seeds", type=int, nargs="+", default=[HELD_OUT_SEED], help="seeds to score (default: held out)")
+    one.add_argument("--window", choices=("profiling", "warmup"), default="profiling")
+    one.add_argument("--drop-shifted", choices=("auto", "on", "off"), default="auto")
+    one.add_argument("--gate", action="append", help="phase=percent, for example decode=5; repeatable")
+    one.add_argument("--min-steps", type=int, default=30, help="scored steps needed for a pass or fail")
+    one.add_argument("--out", required=True, type=Path)
+    one.add_argument("--pairs-out", type=Path, help="gzip JSONL with every step row")
+    pooled = sub.add_parser("merge", help="pool per-cell results into one label")
+    pooled.add_argument("--result", action="append", required=True, type=Path)
+    pooled.add_argument("--label", required=True)
+    pooled.add_argument("--gate", action="append")
+    pooled.add_argument("--min-steps", type=int, default=30)
+    pooled.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args(argv)
+    result = score(args) if args.command == "score" else merge(args)
+    for phase, item in result["phases"].items():
+        bias = item["signed_bias"] or 0
+        print(f"{result['label']:28} {phase:8} MAPE {_fmt(item):34} bias {bias:+.2f} %  {item['verdict']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
