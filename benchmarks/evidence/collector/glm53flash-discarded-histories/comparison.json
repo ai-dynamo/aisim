@@ -2,6 +2,7 @@
   "base_commit": "b7bd9b9849589a302c4945b20847b3ea4b186d2a",
   "reviewed_commit": "096914a8f13c1c6c2030c693557b9e6c6a73e3a9",
   "producer_commit": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
+  "source_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
   "source_validator_sha256": "df000713233802a6633003fdf860ff567d0af44c11287bfbc5c19bf3cf055f80",
   "release_wheel_sha256": "a84fe2747217da7ee7bcd269ecd61688a06cacb5765811b70b57270dcbba1fe1",
   "scenarios": {
@@ -304,6 +305,7 @@
       ]
     }
   ],
+  "base_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
   "base_validator_sha256": "32534db3168cb9253ba60084dd032139a62ffca8d70e73c5e00f898f4bb3c3b7",
   "outcomes": {
     "reject-704f71b1085e": {

@@ -4,6 +4,7 @@
 """Replay the discarded GLM prefill controls and, when available, the archived rank inputs."""
 
 import argparse
+import base64
 import hashlib
 import itertools
 import json
@@ -12,9 +13,11 @@ import statistics
 import sys
 from copy import deepcopy
 from dataclasses import fields
+from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 
 def digest(data):
@@ -226,15 +229,84 @@ def replay_archives(archive_root, references, database, native):
     return results
 
 
+def run_provenance(package, database, validator, *, installed, wheel_file):
+    modules = {"collector/fpm_forward/database.py": database, "collector/fpm_forward/native_artifact.py": validator}
+    if installed:
+        from aisim import _runtime
+
+        modules["aisim/" + Path(_runtime.__file__).name] = _runtime
+        records = {str(entry): entry for entry in distribution("aisim").files or ()}
+    for member, module in modules.items():
+        path = Path(module.__file__).resolve()
+        if installed:
+            entry = records.get(member)
+            if entry is None or entry.hash is None or entry.locate().resolve() != path:
+                raise ValueError(f"loaded {member} does not belong to the installed aisim distribution")
+            with path.open("rb") as stream:
+                recorded = hashlib.file_digest(stream, entry.hash.mode).digest()
+            if base64.urlsafe_b64encode(recorded).decode().rstrip("=") != entry.hash.value:
+                raise ValueError(f"loaded {member} differs from the installed distribution RECORD")
+        elif path != (package / member).resolve():
+            raise ValueError(f"loaded {member} does not belong to the selected source checkout")
+    report = {
+        "mode": "installed" if installed else "source",
+        "validator_sha256": digest(Path(validator.__file__).read_bytes()),
+        "database_sha256": digest(Path(database.__file__).read_bytes()),
+    }
+    if wheel_file is not None:
+        with wheel_file.open("rb") as stream, ZipFile(stream) as wheel:
+            names = set(wheel.namelist())
+            packages = {
+                name.split("/")[0] for name in records if name.count("/") == 1 and name.endswith("/__init__.py")
+            }
+            payload = {
+                name
+                for name, entry in records.items()
+                if name.split("/")[0] in packages and "__pycache__" not in entry.parts and entry.hash
+            }
+            metadata = {
+                name
+                for name in records
+                if name.endswith((".dist-info/METADATA", ".dist-info/WHEEL", ".dist-info/RECORD"))
+            }
+            if len(metadata) != 3 or not (payload | metadata) <= names:
+                raise ValueError("the wheel lacks files recorded for the installed AISim packages or their metadata")
+            for member in wheel.infolist():
+                if member.is_dir() or member.filename.endswith(".dist-info/RECORD"):
+                    continue  # Installers regenerate RECORD, including entries for their generated files.
+                entry = records.get(member.filename)
+                if entry is None:
+                    raise ValueError(f"wheel member is absent from the installed distribution: {member.filename}")
+                with wheel.open(member) as archived, entry.locate().open("rb") as active:
+                    if (
+                        hashlib.file_digest(archived, "sha256").digest()
+                        != hashlib.file_digest(active, "sha256").digest()
+                    ):
+                        raise ValueError(f"wheel member differs from the installed distribution: {member.filename}")
+            stream.seek(0)
+            report["wheel_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return report
+
+
+def check_provenance(manifest, label, run, *, assemble=False):
+    mode = "installed" if label == "wheel" else "source"
+    if run.get("mode") != mode:
+        raise ValueError(f"{label} comparison requires {mode} mode")
+    revision = "base" if label == "base" else "source"
+    for module in ("validator", "database"):
+        if run.get(f"{module}_sha256") != manifest[f"{revision}_{module}_sha256"]:
+            raise ValueError(f"{label} {module} differs from the recorded implementation")
+    if assemble and label == "wheel" and run.get("wheel_sha256") != manifest["release_wheel_sha256"]:
+        raise ValueError("the recorded release wheel SHA-256 requires a matching --wheel-file in the installed run")
+
+
 def assemble(manifest, files, output):
     """Regenerate recorded outcomes from independent base, source and installed-wheel runs."""
     runs = {
         label: json.loads(path.read_bytes()) for label, path in zip(("base", "source", "wheel"), files, strict=True)
     }
-    assert (
-        runs["source"]["validator_sha256"] == runs["wheel"]["validator_sha256"] == manifest["source_validator_sha256"]
-    )
-    assert runs["base"]["validator_sha256"] == manifest["base_validator_sha256"]
+    for label, run in runs.items():
+        check_provenance(manifest, label, run, assemble=True)
     outcomes = {}
 
     def reference(value):
@@ -290,6 +362,7 @@ def main():
     parser.add_argument(
         "--installed", action="store_true", help="use the collector installed in this Python environment"
     )
+    parser.add_argument("--wheel-file", type=Path, help="verify the supplied wheel against its installed files")
     parser.add_argument("--archives", type=Path, help="optional root of the six original collection bundles")
     parser.add_argument(
         "--compare", choices=("base", "source", "wheel"), help="compare against a recorded run in comparison.json"
@@ -303,6 +376,8 @@ def main():
         help="assemble three full run outputs into a reference comparison",
     )
     args = parser.parse_args()
+    if args.wheel_file and (not args.installed or args.assemble):
+        parser.error("--wheel-file requires an installed replay")
     inputs = json.loads(Path(__file__).with_name("comparison.json").read_bytes())
     if args.assemble:
         if not args.output:
@@ -315,11 +390,9 @@ def main():
     # Import the implementation before making the checkout's test helpers visible to an installed wheel.
     from collector.fpm_forward import database, native_artifact
 
-    native_path = Path(native_artifact.__file__).resolve()
-    if args.installed:
-        assert native_path != (package / "collector/fpm_forward/native_artifact.py").resolve()
-    else:
-        assert native_path == (package / "collector/fpm_forward/native_artifact.py").resolve()
+    result = run_provenance(package, database, native_artifact, installed=args.installed, wheel_file=args.wheel_file)
+    if args.compare:
+        check_provenance(inputs, args.compare, result)
     sys.path.insert(0, str(package))
     from tests.unit.collector import test_fpm_glm53flash_native_collection as fixtures
 
@@ -327,7 +400,7 @@ def main():
         Path(fixtures.__file__).resolve()
         == (package / "tests/unit/collector/test_fpm_glm53flash_native_collection.py").resolve()
     )
-    result = {"validator_sha256": digest(native_path.read_bytes()), "cases": {}}
+    result["cases"] = {}
     for scene_id, scene in inputs["scenarios"].items():
         with TemporaryDirectory() as temp:
             root = Path(temp)

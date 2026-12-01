@@ -29,7 +29,9 @@ python "$runner" --checkout . --compare source --output source.json
 python "$runner" --checkout "$base_checkout" --compare base --output base.json
 ```
 
-The source run checks the collector loaded from the specified checkout, and the installed run checks the wheel implementation. The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Omit `--compare` when collecting results for another revision. The output records the loaded validator’s SHA-256.
+The source run loads the validator and database writer from the selected checkout. The installed run verifies that both modules and the native extension belong to the installed AISim distribution and match its `RECORD` hashes. Each comparison checks the run mode and both Python module hashes before exercising the controls. Independent builds on other platforms can run the functional comparison with the same collector code. Omit `--compare` when collecting results for another revision.
+
+The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Each result file records its source or installed mode and the validator and database SHA-256 values.
 
 ## Archived measurements
 
@@ -43,9 +45,12 @@ All six full collection bundles reached the same producer-manifest check on the 
 
 The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The importer expects the original collection layout, including each plan and pod provenance file. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
 
-With archive results in all three output files, regenerate the recorded comparison. The manifest contains the full base and source commit IDs, the source validator digest and the release wheel digest. The latter identifies the tested macOS wheel.
+To regenerate the recorded comparison, supply the six archived bundles to each run. For the installed run, also set `release_wheel` to the original macOS wheel file. The runner checks the wheel members against the installed files and records the compressed archive’s SHA-256. The assembler checks the two source reports, the installed report and its wheel digest.
 
 ```sh
+python "$runner" --checkout "$base_checkout" --compare base --archives "$archive_root" --output base.json
+python "$runner" --checkout . --compare source --archives "$archive_root" --output source.json
+"$wheel_python" "$runner" --checkout . --installed --compare wheel --archives "$archive_root" --wheel-file "$release_wheel" --output wheel.json
 python "$runner" --assemble base.json source.json wheel.json --output regenerated.json
 cmp regenerated.json "$(dirname "$runner")/comparison.json"
 ```
