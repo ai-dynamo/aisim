@@ -3257,10 +3257,29 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
             peer = cell(peer_phase, [(direct, [])], "BLHNC")
             assert fits(phase, [partial], peer_phase, peer) == allowed
 
+        # A physical name can span repeated or successive direct names. The
+        # entire name on its other side must still sort into that position.
+        for known, direct, allowed in (
+            ("M,Z", ["M", "Z,A"], False),
+            ("M,Z", ["M", "Z,ZZ"], True),
+            ("Z,A,Z", "Z,A", False),
+            ("A,Z,A", "A,Z", version == "0.31.0"),
+            ("A,Z,A", "Z,A", False),
+            ("Z,A,Z", "A,Z", version == "0.31.0"),
+        ):
+            partial = cell(phase, [([known, "Q"], [2, 1])], "BLHNC")
+            peer = cell(peer_phase, [(direct, [])], "BLHNC")
+            assert fits(phase, [partial], peer_phase, peer) == allowed
+
         # These workers each record one end of a sorted two-class registration.
-        for first, longer, allowed in (("Z", "Z,A", False), ("A", "A,Z", True)):
+        for first, longer, last, allowed in (
+            ("Z", "Z,A", "M", False),
+            ("A", "A,Z", "M", True),
+            ("B", "B,A", "B,B", False),
+            ("B", "B,Z", "B,B", True),
+        ):
             a = observe(phase, [cell(phase, [(first, [2, 1]), (longer, [2, 1])], "BLHNC")], 2)
-            b = observe(peer_phase, [cell(peer_phase, [("M", [2, 1])], "BLHNC")])
+            b = observe(peer_phase, [cell(peer_phase, [(last, [2, 1])], "BLHNC")])
             assert ((a.requirement(b) if phase == "prefill" else b.requirement(a)) is None) == allowed
 
     # Each singleton class supplies one end. No shared packed wire has three distinct ends.

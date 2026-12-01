@@ -2878,7 +2878,12 @@ pub(super) fn handoff_backends_fit(
     let no_packed_wire: BTreeSet<_> = by_rank
         .into_iter()
         .filter_map(|(rank, (keys, physical))| {
-            (!super::backend_names::common_packed_wire(&keys, &physical)).then_some(rank)
+            (!super::backend_names::common_packed_wire(
+                &keys,
+                &physical,
+                rule == super::BackendNameRule::DistinctNames,
+            ))
+            .then_some(rank)
         })
         .collect();
     // Pairwise overlap does not guarantee one hash for three or more DP peers.

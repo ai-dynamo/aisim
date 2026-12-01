@@ -123,6 +123,12 @@ impl PhysicalSelection<'_> {
         self.selected.minimum_observed > 0 && self.selected.maximum_unobserved <= 1
     }
 
+    fn has_bounded_pair(&self) -> bool {
+        self.classes.1 <= 2
+            && self.selected.minimum_observed == 1
+            && self.selected.maximum_unobserved == 1
+    }
+
     /// With at most two classes, the part beside a retained end is one literal
     /// name. Its lexical order must agree with the ends fixed by the other workers.
     fn permits_sorted_ends(&self, first: &str, last: &str, budget: &mut usize) -> Option<bool> {
@@ -500,6 +506,13 @@ impl Key<'_> {
         }
         if self.exact
             && self.minimum_names.is_none()
+            && physical.has_bounded_pair()
+            && let Some(fits) = shared_class_wire(&[self], &[physical], distinct_names, 65_536)
+        {
+            return fits;
+        }
+        if self.exact
+            && self.minimum_names.is_none()
             && let (Some(first), Some(last)) = (self.names.first(), self.names.last())
             && physical.permits_sorted_ends(first, last, &mut 65_536) == Some(false)
         {
@@ -729,6 +742,87 @@ impl Key<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NameMatch {
+    First,
+    RightEqual,
+    Greater,
+    LeftEqual,
+    Less,
+    Last,
+}
+
+// The index and byte offset refer to the same observed literal through a match.
+type NamePosition = (usize, usize, NameMatch);
+
+impl PhysicalSelection<'_> {
+    fn start_names(self) -> Vec<NamePosition> {
+        let mut positions = Vec::new();
+        for i in 0..self.names.len() {
+            positions.push((i, 0, NameMatch::First));
+            if self.classes.1 >= 2 {
+                positions.push((i, 0, NameMatch::LeftEqual));
+            }
+        }
+        positions
+    }
+
+    fn accepts_names(self, positions: &[NamePosition], distinct: bool) -> bool {
+        positions.iter().any(|&(i, n, state)| {
+            let complete = n == self.names[i].len();
+            match state {
+                NameMatch::First => complete && (distinct || self.classes.0 <= 1),
+                NameMatch::RightEqual => complete && !distinct,
+                NameMatch::Last => complete,
+                NameMatch::Greater => true,
+                _ => false,
+            }
+        })
+    }
+
+    fn advance_names(
+        self,
+        positions: &[NamePosition],
+        ch: char,
+        distinct: bool,
+    ) -> Vec<NamePosition> {
+        use NameMatch::*;
+        let mut next = Vec::new();
+        for &(i, n, state) in positions {
+            let expected = self.names[i][n..].chars().next();
+            match state {
+                First | Last if expected == Some(ch) => next.push((i, n + ch.len_utf8(), state)),
+                First if expected.is_none() && ch == ',' && self.classes.1 >= 2 => {
+                    next.push((i, 0, RightEqual));
+                }
+                RightEqual | LeftEqual => {
+                    if state == LeftEqual && ch == ',' && n > 0 && (expected.is_some() || !distinct)
+                    {
+                        next.push((i, 0, Last));
+                    }
+                    if expected == Some(ch) {
+                        next.push((i, n + ch.len_utf8(), state));
+                    } else if state == RightEqual && expected.is_none_or(|c| ch > c) {
+                        next.push((i, 0, Greater));
+                    } else if state == LeftEqual && expected.is_some_and(|c| ch < c) {
+                        next.push((i, 0, Less));
+                    }
+                }
+                Greater | Less => {
+                    next.push((i, 0, state));
+                    if state == Less && ch == ',' {
+                        next.push((i, 0, Last));
+                    }
+                }
+                _ => {}
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        next
+    }
+}
+
 fn extend_end<'a>(end: &'a str, name: &'a str, first: bool) -> Option<&'a str> {
     let (short, long) = if end.len() < name.len() {
         (end, name)
@@ -806,7 +900,26 @@ fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSel
 pub(super) fn common_packed_wire(
     keys: &BTreeSet<Key>,
     physical: &BTreeSet<PhysicalSelection>,
+    distinct_names: bool,
 ) -> bool {
+    if !physical.is_empty() {
+        let partial: Vec<_> = physical
+            .iter()
+            .copied()
+            .filter(PhysicalSelection::has_bounded_pair)
+            .collect();
+        let declared: Vec<_> = keys
+            .iter()
+            .filter(|k| k.exact && k.minimum_names.is_none())
+            .collect();
+        if !partial.is_empty()
+            && partial.len() + declared.len() > 1
+            && let Some(fits) = shared_class_wire(&declared, &partial, distinct_names, 65_536)
+            && (!fits || partial.len() == physical.len() && declared.len() == keys.len())
+        {
+            return fits;
+        }
+    }
     if !common_observed_ends(keys, physical) {
         return false;
     }
@@ -897,43 +1010,83 @@ pub(super) fn common_packed_wire(
     if keys.len() < 2 {
         return true;
     }
+    shared_class_wire(&keys, &[], false, budget).unwrap_or(true)
+}
+
+/// A two-class capture retaining s permits s, s + "," + x for x >= s,
+/// or x + "," + s for x <= s. The release decides whether equal names
+/// collapse. Intersect these choices with the sorted declared class names.
+fn shared_class_wire(
+    keys: &[&Key],
+    physical: &[PhysicalSelection],
+    distinct: bool,
+    mut budget: usize,
+) -> Option<bool> {
+    let mut alphabet = BTreeSet::from([',', char::MIN]);
+    for name in keys
+        .iter()
+        .flat_map(|k| k.names)
+        .chain(physical.iter().flat_map(|p| p.names))
+    {
+        // The declared-only caller already counted its input before comparing
+        // class counts and discarding optional keys.
+        if !physical.is_empty() {
+            budget = budget.checked_sub(name.len() + 1)?;
+        }
+        if keys.is_empty() {
+            // Comparisons distinguish literal characters and the intervals between
+            // them. With no direct names, one scalar per interval suffices.
+            for ch in name.chars().chain(std::iter::once(',')) {
+                alphabet.insert(ch);
+                alphabet.extend((ch..=char::MAX).nth(1));
+            }
+        }
+    }
+    let alphabet: Vec<_> = alphabet.into_iter().map(|ch| ch.to_string()).collect();
     let inventories: Vec<_> = keys
         .iter()
         .map(|key| {
-            let names = key
+            let names: Vec<_> = key
                 .names
                 .iter()
                 .map(|n| n.split(',').collect::<Vec<_>>())
-                .collect::<Vec<_>>();
-            (names, key.classes.unwrap())
+                .collect();
+            let bounds = key.classes.unwrap_or(ClassCount {
+                count: names.len(),
+                upper_bound: Some(names.len()),
+                complete: true,
+            });
+            (names, bounds)
         })
         .collect();
-    // Each position records the name, its next component, and the number of
-    // classes consumed including this name. Equal positions share all suffixes.
-    let mut pending = vec![vec![vec![(0usize, 0usize, 1usize)]; keys.len()]];
+    // Each declared position is (name, next component, classes consumed).
+    let starts = physical.iter().map(|p| p.start_names()).collect::<Vec<_>>();
+    let mut pending = vec![(
+        vec![vec![(0usize, 0usize, 1usize)]; keys.len()],
+        starts,
+        false,
+    )];
     let mut visited = BTreeSet::new();
-    while let Some(workers) = pending.pop() {
-        // Different common prefixes can leave every worker at the same positions.
-        // Those prefixes have exactly the same possible continuations.
-        if !visited.insert(workers.clone()) {
+    while let Some((declared, selected, started)) = pending.pop() {
+        if !visited.insert((declared.clone(), selected.clone(), started)) {
             continue;
         }
-        if workers
+        if declared
             .iter()
             .zip(&inventories)
             .all(|(states, (names, _))| states.iter().any(|&(name, _, _)| name == names.len()))
+            && physical
+                .iter()
+                .zip(&selected)
+                .all(|(p, states)| p.accepts_names(states, distinct))
         {
-            return true;
+            return Some(true);
         }
         let mut common = BTreeMap::<_, Vec<Vec<_>>>::new();
-        for (w, (states, (names, bounds))) in workers.iter().zip(&inventories).enumerate() {
+        for (w, (states, (names, bounds))) in declared.iter().zip(&inventories).enumerate() {
             let mut next = BTreeMap::<_, Vec<_>>::new();
             for &(i, part, used) in states {
-                let Some(left) = budget.checked_sub(1) else {
-                    // Large ambiguous archives keep their possible common wire.
-                    return true;
-                };
-                budget = left;
+                budget = budget.checked_sub(1)?;
                 let Some(name) = names.get(i) else { continue };
                 let positions = next.entry(name[part]).or_default();
                 if part + 1 < name.len() {
@@ -948,7 +1101,7 @@ pub(super) fn common_packed_wire(
                     };
                     if bounds
                         .upper_bound
-                        .is_none_or(|max| max - used > names.len() - i - 1)
+                        .is_none_or(|max| max.saturating_sub(used) > names.len() - i - 1)
                     {
                         positions.push((i, 0, next_count));
                     }
@@ -977,9 +1130,37 @@ pub(super) fn common_packed_wire(
                 break;
             }
         }
-        pending.extend(common.into_values());
+        if keys.is_empty() {
+            common.extend(alphabet.iter().map(|ch| (ch.as_str(), Vec::new())));
+        }
+        for (part, next_declared) in common {
+            let mut next_selected = Vec::with_capacity(physical.len());
+            for (p, positions) in physical.iter().zip(&selected) {
+                let mut positions = positions.clone();
+                // Direct declarations emit complete comma-separated components.
+                // The unconstrained alphabet emits one character at a time.
+                for ch in (started && !keys.is_empty())
+                    .then_some(',')
+                    .into_iter()
+                    .chain(part.chars())
+                {
+                    budget = budget.checked_sub(positions.len())?;
+                    positions = p.advance_names(&positions, ch, distinct);
+                    if positions.is_empty() {
+                        break;
+                    }
+                }
+                if positions.is_empty() {
+                    break;
+                }
+                next_selected.push(positions);
+            }
+            if next_selected.len() == physical.len() {
+                pending.push((next_declared, next_selected, true));
+            }
+        }
     }
-    false
+    Some(false)
 }
 
 fn historical_wires_overlap(left: &Key, right: &Key) -> Option<bool> {
@@ -1345,10 +1526,15 @@ mod tests {
         assert!(
             keys[0].overlaps(&keys[1]) && keys[0].overlaps(&keys[2]) && keys[1].overlaps(&keys[2])
         );
-        assert!(!common_packed_wire(&BTreeSet::from(keys), &BTreeSet::new()));
+        assert!(!common_packed_wire(
+            &BTreeSet::from(keys),
+            &BTreeSet::new(),
+            true
+        ));
         assert!(common_packed_wire(
             &BTreeSet::from([keys[0], keys[1]]),
-            &BTreeSet::new()
+            &BTreeSet::new(),
+            true
         ));
     }
 
