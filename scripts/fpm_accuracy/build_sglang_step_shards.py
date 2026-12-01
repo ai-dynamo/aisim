@@ -8,7 +8,10 @@ warm-up window starts when its ``Credit phase start: warmup`` line was logged, m
 the profiling start. Records outside both windows (server start, drain between tiers) are not written. Idle
 heartbeats (no scheduled work) are dropped and counted, as are busy records outside both windows; a busy record
 with a non-positive ``wall_time`` is kept so the scorer reports it as invalid. Each record keeps the recorder's
-receive time. A shard is never overwritten: write each run to its own ``--out``.
+receive time. Shards are gzip files with no time or name in their header, so a rebuild is byte-identical. They and
+the manifest are staged outside ``step-capture/seed*`` and installed (the manifest last) only after every window has
+passed; if an installation fails the files this attempt installed are removed again, and an existing shard or manifest
+is never overwritten: write each run to its own ``--out``.
 
 ``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256, and
 every window of every tier with its record count (``windows``, a warm-up window may hold none). A tier directory
@@ -22,6 +25,7 @@ import contextlib
 import datetime as dt
 import gzip
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -103,7 +107,42 @@ def shard_path(out, seed, conc, name):
     return out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
 
 
-def build(run, out):
+def _open_shard(stack, path):
+    """A UTF-8 text writer for a gzip shard with no time or name in its header, so a rebuild is byte-identical."""
+    raw = stack.enter_context(path.open("wb"))
+    compressed = stack.enter_context(gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0))
+    return stack.enter_context(io.TextIOWrapper(compressed, encoding="utf-8"))
+
+
+def _install(source, target):
+    """Make ``source`` appear at ``target`` without ever replacing a file that is already there.
+
+    A hard link fails when the target exists. A file system without hard links gets an exclusive copy (``"xb"`` never
+    opens an existing file), so another builder's output is not overwritten either.
+    """
+    exists = f"{target} exists; write each run to its own --out directory"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(source, target)
+        return
+    except FileExistsError:
+        raise FileExistsError(exists) from None
+    except OSError:
+        pass
+    try:
+        destination = target.open("xb")
+    except FileExistsError:
+        raise FileExistsError(exists) from None
+    with destination, source.open("rb") as stream:
+        try:
+            shutil.copyfileobj(stream, destination)
+        except BaseException:
+            destination.close()
+            target.unlink(missing_ok=True)  # this attempt created it
+            raise
+
+
+def build(run, out, manifest_path=None):
     run, out = Path(run), Path(out)
     identity = run_identity(run)
     found = tiers(run, identity)
@@ -122,11 +161,12 @@ def build(run, out):
             )
     starts = [span[0] for span in spans]
     handles, counts, idle, outside = {}, {}, 0, 0
-    # Shards are written outside the discoverable tree and moved in only once every window has passed validation, so a
-    # rejected capture leaves nothing a scorer could find (or a retry could trip over).
+    # Shards and the manifest are written outside the discoverable tree and installed only once every window has passed
+    # validation (the manifest last); if an installation fails, the files this attempt installed are removed again.
     root = out / "step-capture"
     root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+    installed = []
     try:
         with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open(encoding="utf-8") as recording:
             for line in recording:
@@ -150,7 +190,7 @@ def build(run, out):
                         raise FileExistsError(f"{final} exists; write each run to its own --out directory")
                     path = staging / final.relative_to(root)
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    handles[key] = stack.enter_context(gzip.open(path, "wt", encoding="utf-8"))
+                    handles[key] = _open_shard(stack, path)
                 handles[key].write(line)
                 counts[key] = counts.get(key, 0) + 1
         windows, entries = [], []
@@ -176,44 +216,42 @@ def build(run, out):
                         "sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
                     }
                 )
-        for entry in entries:
-            final = out / entry["path"]
-            if final.exists():
-                raise FileExistsError(f"{final} exists; write each run to its own --out directory")
-            final.parent.mkdir(parents=True, exist_ok=True)
-            staged = staging / final.relative_to(root)
-            try:
-                os.link(staged, final)  # fails if another builder created the shard meanwhile: never overwrites
-            except FileExistsError:
-                raise FileExistsError(f"{final} exists; write each run to its own --out directory") from None
-            except OSError:  # a file system without hard links
-                if final.exists():
-                    raise FileExistsError(f"{final} exists; write each run to its own --out directory") from None
-                os.rename(staged, final)
+        summary = {
+            "run": run.name,
+            **identity,
+            "idle_records_dropped": idle,
+            "busy_records_outside_windows": outside,
+            "windows": windows,
+            "shards": entries,
+        }
+        installs = [(staging / (out / entry["path"]).relative_to(root), out / entry["path"]) for entry in entries]
+        if manifest_path is not None:
+            document = {"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}
+            staged_manifest = staging / "manifest.json"
+            staged_manifest.write_text(json.dumps(document, indent=1), encoding="utf-8")
+            installs.append((staged_manifest, Path(manifest_path)))
+        for source, target in installs:
+            _install(source, target)
+            installed.append(target)
+    except BaseException:
+        for target in installed:
+            target.unlink(missing_ok=True)
+        raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    return {
-        "run": run.name,
-        **identity,
-        "idle_records_dropped": idle,
-        "busy_records_outside_windows": outside,
-        "windows": windows,
-        "shards": entries,
-    }
+    return summary
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="one capture run directory")
     parser.add_argument("--out", required=True, type=Path, help="directory that will hold step-capture/")
-    parser.add_argument("--manifest", type=Path, help="default: <out>/step-capture/manifest-<run>.json")
-    args = parser.parse_args(argv)
-    summary = build(args.run, args.out)
-    manifest = args.manifest or args.out / "step-capture" / f"manifest-{args.run.name}.json"
-    manifest.write_text(
-        json.dumps({"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}, indent=1),
-        encoding="utf-8",
+    parser.add_argument(
+        "--manifest", type=Path, help="default: <out>/step-capture/manifest-<run>.json (never overwritten)"
     )
+    args = parser.parse_args(argv)
+    manifest = args.manifest or args.out / "step-capture" / f"manifest-{args.run.name}.json"
+    summary = build(args.run, args.out, manifest)
     for item in summary["shards"]:
         print(f"seed{item['seed']} c{item['concurrency']} {item['window']:9} {item['records']:7d} records")
     return 0

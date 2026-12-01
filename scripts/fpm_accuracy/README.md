@@ -221,12 +221,16 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   record count (`windows`; a warm-up window may hold none), in `step-capture/manifest-<run>.json`. The builder
   fails on a tier directory without a client log, a tier without a finished profiling window, on two directories for one seed and concurrency,
   on a busy record without a finite receive time, and on a profiling window with no busy record, so the manifest never hides a
-  missing tier. Shards are staged
-  outside `step-capture/seed*` and moved in only after every window has passed, so a rejected capture leaves no
-  scoreable shard and the output path can be reused. Text is read and written as UTF-8. The scorer rejects a shard
-  whose hash differs from its manifest, a manifest that lists no step shard (each manifest is checked on its own),
-  several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose `version` is not 1;
-  each shard is read once, so the rows are the bytes that were hashed.
+  missing tier. Shards and
+  the manifest are staged outside `step-capture/seed*` and installed (the manifest last) only after every window has
+  passed; a hard link never replaces an existing file (a file system without hard links gets an exclusive copy), and
+  if an installation fails the files this attempt installed are removed, so a failed build leaves nothing a scorer
+  could find and the output path can be reused. Shards have no time or name in their gzip header, so a rebuild is
+  byte-identical. Text is read and written as UTF-8. The scorer rejects a shard whose hash differs from its manifest
+  (checked on the bytes it prices, not only on a first read), a manifest that lists no step shard (each manifest is
+  checked on its own), several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose
+  `version` is not 1; each shard is read once, so the rows are the bytes that were hashed. The hash and missing-file
+  checks apply to the selected seeds and window.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
 - Scoring defaults to the held-out seed 7 profiling window; seed 42 is for diagnosis. Prefill, decode (a speculative
@@ -277,7 +281,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `pending evidence` when there are too few steps; without a gate the result is `measured, no threshold`.
 - A `--gate` on a phase the configuration does not produce is refused: `prefill`, `verify`, `draft` and
   `draft_extend` when it speculates, `prefill`, `decode` and `mixed` when it does not. A gated phase with no steps is
-  `pending evidence`, not absent. A gate must be a finite percent. A missing, null, non-finite or non-numeric `wall_time` or device time is an
+  `pending evidence`, not absent. A gate must be a finite percent. A recorded `spec_num_draft_tokens` that is not a finite number makes the step
+  `invalid`, with no NaN in the pairs file. A missing, null, non-finite or non-numeric `wall_time` or device time is an
   `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
   null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
   when the estimator was built (`inputs.model_config_sha256`, null for a hub id) and the resolved shifted-step mode of
@@ -299,8 +304,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   window, and every case ID must carry its row's seed. `--system-spec` must be the spec of the cell's system (its
   `data_dir` names it; the same file at another path passes). The record's `op_data_revision_check` assumption says
   which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`. The pairs
-  file is read once for the rows and its digest. Only an `op_level` result is written (a `fpm_learned`, `fpm_interpolation` or `auto` result depends
-  on data that the record's identity does not pin), `nextn` must equal the published `speculative_num_steps` (it
+  file is read once for the rows and its digest. Only an `op_level` result with `fallback_policy` `deny` is written (the runtime does not report which estimator
+  it selected, and a `fpm_learned`, `fpm_interpolation` or `auto` result depends
+  on data that the record's identity does not pin), the speculative depth (`nextn` or the MTP depth) must equal the published `speculative_num_steps` (it
   decides how a prefill is timed), and `systems_paths` must not mix a revision-named root with unversioned ones. When neither a revision-bearing path nor a data pin is
   recorded the `op` pin is asserted by the producer. `--manifest` is the `aisim-manifest.json` that publishing the
   configuration writes (`artifacts`, `identity`, `configuration_id`; its shard hashes equal the builder's), not the
@@ -311,7 +317,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   manifest lists.
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored
-  the same shard under two labels, and inputs with different `--mtp-phase-ops` or shifted-step modes, or plain and
+  the same shard under two labels (compared by the digest of the decompressed rows as well as the file, so one capture
+  built twice counts once), and inputs with different `--mtp-phase-ops` or shifted-step modes, or plain and
   speculative cells (their prefill is timed by the iteration wall time and by the `extend` device timer; pooling those
   also needs `--allow-diagnostic`); a gated phase that no input has is `pending evidence`. The scorer refuses a
   shard that no manifest lists once any manifest exists, a manifest that lists no step shard, and a listed shard that

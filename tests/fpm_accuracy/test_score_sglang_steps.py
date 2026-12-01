@@ -5,6 +5,7 @@
 import gzip
 import json
 import math
+import time
 from pathlib import Path
 
 import pytest
@@ -997,13 +998,19 @@ def test_a_rejected_build_leaves_no_discoverable_shard_and_the_output_can_be_reu
 
 
 def test_shards_of_one_tier_under_two_spellings_are_refused(tmp_path):
-    write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
-    write_shard(tmp_path, "07", 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=11.0)])
+    # each alias gets its own fixture, so neither assertion can pass through the other
+    seed_alias, conc_alias = tmp_path / "seed", tmp_path / "conc"
+    write_shard(seed_alias, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    write_shard(seed_alias, "07", 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=11.0)])
     with pytest.raises(ValueError, match="same seed and concurrency"):
-        scorer.shards(tmp_path, {7}, "profiling")
-    write_shard(tmp_path, 7, "08", "profiling", [fpm(decode=1, decode_kv=3)])
+        scorer.shards(seed_alias, {7}, "profiling")
+    write_shard(conc_alias, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    write_shard(conc_alias, 7, "08", "profiling", [fpm(decode=1, decode_kv=3, wall_ms=11.0)])
     with pytest.raises(ValueError, match="same seed and concurrency"):
-        scorer.shards(tmp_path, {7}, "profiling")
+        scorer.shards(conc_alias, {7}, "profiling")
+    single = tmp_path / "single"
+    write_shard(single, "07", "08", "profiling", [fpm(decode=1, decode_kv=3)])
+    assert [(s, c) for s, c, _ in scorer.shards(single, {7}, "profiling")] == [(7, 8)]  # one spelling still scores
 
 
 def test_every_manifest_must_list_a_step_shard_on_its_own(tmp_path):
@@ -1023,7 +1030,7 @@ def test_every_manifest_must_list_a_step_shard_on_its_own(tmp_path):
 def test_a_shard_is_parsed_and_hashed_from_one_read_as_utf_8(tmp_path):
     record = fpm(decode=1, decode_kv=3, note="\u0410")  # a Cyrillic capital A in a record
     path = write_shard(tmp_path, 7, 8, "profiling", [record])
-    records, times, digest = scorer.parse_shard(path.read_bytes())
+    records, times, digest, content = scorer.parse_shard(path.read_bytes())
     assert (
         digest == scorer.sha256_file(path) and times == [100.0] and records[0]["scheduled_requests"]["note"] == "\u0410"
     )
@@ -1260,3 +1267,168 @@ def test_a_canonical_mtp_configuration_scores_the_speculative_phases(tmp_path, m
     spec = tmp_path / "canonical" / "result.json"
     with pytest.raises(ValueError, match="plain and speculative"):
         scorer.main(["merge", "--result", str(plain), "--result", str(spec), "--label", "m", "--out", str(merged)])
+
+
+def test_a_failed_publication_removes_what_it_installed_and_the_output_can_be_reused(tmp_path, monkeypatch):
+    times = [10.0, 1500.0, 3800.0, 4500.0]
+    run = tmp_path / "run"
+    for name, text in {
+        "c8-s7": CLIENT_LOG,
+        "c1-s7": (
+            "11:00:00.000 INFO Credit phase start: warmup\n11:05:00.000 INFO Credit phase start: profiling\n"
+            "11:30:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns=4000000000000, "
+            "requests_end_ns=5000000000000)\n"
+        ),
+    }.items():
+        (run / name).mkdir(parents=True)
+        (run / name / "benchmark.log").write_text(text)
+    (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+    with (run / "fpm.jsonl").open("w") as stream:
+        for index, t in enumerate(times):
+            stream.write(
+                json.dumps({"sequence": index, "received_unix_s": t, "fpm": fpm(decode=1, decode_kv=2)}) + "\n"
+            )
+
+    out = tmp_path / "out"
+    real_link, calls = builder.os.link, []
+
+    def second_fails(source, target):  # another builder installed the second shard first
+        calls.append(target)
+        if len(calls) == 2:
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            Path(target).write_bytes(b"theirs")
+        return real_link(source, target)
+
+    monkeypatch.setattr(builder.os, "link", second_fails)
+    manifest = out / "step-capture" / "manifest-run.json"
+    with pytest.raises(FileExistsError):
+        builder.build(run, out, manifest)
+    left = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+    assert len(calls) == 2 and left == [calls[1].relative_to(out).as_posix()]  # only the other builder's file remains
+    assert Path(calls[1]).read_bytes() == b"theirs"
+    assert not list((out / "step-capture").glob(".staging*"))
+    monkeypatch.setattr(builder.os, "link", real_link)
+
+    # a manifest that cannot be installed takes the shards of this attempt with it
+    fresh = tmp_path / "fresh"
+    (fresh / "step-capture").mkdir(parents=True)
+    (fresh / "step-capture" / "manifest-run.json").write_text("existing")
+    with pytest.raises(FileExistsError):
+        builder.build(run, fresh, fresh / "step-capture" / "manifest-run.json")
+    assert [p.name for p in fresh.rglob("*") if p.is_file()] == ["manifest-run.json"]
+    assert (fresh / "step-capture" / "manifest-run.json").read_text() == "existing"
+
+    # the control: an identical build into an output nobody touched succeeds, manifest included
+    control = tmp_path / "control"
+    summary = builder.build(run, control, control / "step-capture" / "manifest-run.json")
+    assert len(summary["shards"]) == 4 and (control / "step-capture" / "manifest-run.json").is_file()
+    assert json.loads((control / "step-capture" / "manifest-run.json").read_text())["shards"] == summary["shards"]
+    assert builder.main([str(run), "--out", str(tmp_path / "cli")]) == 0  # the command installs its manifest too
+    assert (tmp_path / "cli" / "step-capture" / "manifest-run.json").is_file()
+
+
+def test_a_rebuild_of_one_capture_is_byte_identical(tmp_path):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    first = builder.build(run, tmp_path / "a")
+    time.sleep(1.1)  # the gzip header would hold another time
+    second = builder.build(run, tmp_path / "b")
+    assert [s["sha256"] for s in first["shards"]] == [s["sha256"] for s in second["shards"]]
+    for entry in first["shards"]:
+        assert (tmp_path / "a" / entry["path"]).read_bytes() == (tmp_path / "b" / entry["path"]).read_bytes()
+
+
+def test_a_shard_replaced_after_the_manifest_check_is_refused_before_pricing(tmp_path, monkeypatch):
+    shard = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 40)
+    relative = "step-capture/seed7/c8/profiling.jsonl.gz"
+    listed = scorer.sha256_file(shard)
+    (tmp_path / "step-capture" / "manifest-run.json").write_text(
+        json.dumps({"shards": [{"path": relative, "sha256": listed}]})
+    )
+    config = tmp_path / "timing.json"
+    config.write_text(json.dumps({"nextn": 0}))
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+    command = [
+        "score",
+        "--shards",
+        str(tmp_path),
+        "--timing-config",
+        str(config),
+        "--cell",
+        "a",
+        "--out",
+        str(tmp_path / "r.json"),
+    ]
+    scorer.main(command)  # unchanged: scored
+    write_shard(
+        tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=99.0)] * 40
+    )  # replaced after the check
+    monkeypatch.setattr(scorer, "sha256_file", lambda path: listed)  # the first read still saw the listed bytes
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        scorer.main(command)
+
+
+def gzip_with_header_time(path, records, mtime):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=mtime) as stream:
+        for index, record in enumerate(records):
+            stream.write(
+                (json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": record}) + "\n").encode()
+            )
+
+
+def test_one_capture_built_twice_is_not_pooled_twice(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(40)]
+    results = []
+    for name, mtime in (("first", 1), ("second", 2)):  # the same rows under different gzip headers
+        gzip_with_header_time(tmp_path / name / "step-capture/seed7/c8/profiling.jsonl.gz", records, mtime)
+        timing = tmp_path / f"{name}.json"
+        timing.write_text(json.dumps({"nextn": 0}))
+        monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+        out = tmp_path / f"{name}-result.json"
+        scorer.main(
+            [
+                "score",
+                "--shards",
+                str(tmp_path / name),
+                "--timing-config",
+                str(timing),
+                "--cell",
+                name,
+                "--out",
+                str(out),
+            ]
+        )
+        results.append(out)
+    one, two = (json.loads(r.read_text())["inputs"] for r in results)
+    assert one["shards"] != two["shards"] and one["shard_content_sha256"] == two["shard_content_sha256"]
+    merged = tmp_path / "m.json"
+    with pytest.raises(ValueError, match="count it twice"):
+        scorer.main(
+            ["merge", "--result", str(results[0]), "--result", str(results[1]), "--label", "m", "--out", str(merged)]
+        )
+    other = tmp_path / "other"  # genuinely distinct rows pool
+    gzip_with_header_time(
+        other / "step-capture/seed7/c8/profiling.jsonl.gz", [fpm(decode=1, decode_kv=3, wall_ms=50.0)] * 40, 3
+    )
+    timing = tmp_path / "other.json"
+    timing.write_text(json.dumps({"nextn": 0}))
+    distinct = tmp_path / "other-result.json"
+    scorer.main(
+        ["score", "--shards", str(other), "--timing-config", str(timing), "--cell", "other", "--out", str(distinct)]
+    )
+    scorer.main(["merge", "--result", str(results[0]), "--result", str(distinct), "--label", "m", "--out", str(merged)])
+
+
+def test_a_malformed_recorded_width_is_an_invalid_step_and_the_pairs_are_still_written(tmp_path, monkeypatch):
+    bad = [
+        fpm(prefill=1, tokens=64, spec_num_draft_tokens=math.nan),
+        fpm(decode=1, decode_kv=3, spec_num_draft_tokens=math.inf),
+    ]
+    good = fpm(decode=1, decode_kv=3)  # a record without a width keeps scoring
+    pairs = tmp_path / "pairs.jsonl.gz"
+    out = score_cell(tmp_path, monkeypatch, "width", [*bad, good], {"nextn": 0}, "--pairs-out", str(pairs))
+    with gzip.open(pairs, "rt") as stream:
+        rows = [json.loads(line) for line in stream]
+    assert [r["status"] for r in rows] == ["invalid", "invalid", "scored"]
+    assert all("not a finite number" in r["reason"] for r in rows[:2]) and {r["verify_width"] for r in rows} == {None}
+    assert json.loads(out.read_text())["phases"]["decode"]["invalid"] == 1

@@ -324,6 +324,13 @@ def build_record(
     timing_config = result["inputs"]["timing_config"]
     op_pin, op_revision = op_latency_pin(op_latency_pin_bytes)
     mode = timing_config.get("estimation_mode")
+    if timing_config.get("fallback_policy") != "deny":
+        # estimation_mode is the request: with fallback allowed the estimator may be a whole-forward one, and the
+        # runtime does not report which was selected, so only a configuration that rules fallback out qualifies
+        raise ValueError(
+            f"A result with fallback_policy {timing_config.get('fallback_policy')!r} cannot become an op_model_step "
+            "record: the estimator that ran may not be the operation model; set fallback_policy to 'deny'"
+        )
     if mode != "op_level":
         # the identity below pins operation data and phase patterns, not the data of a whole-forward or learned FPM
         raise ValueError(

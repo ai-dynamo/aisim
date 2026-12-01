@@ -188,23 +188,25 @@ def sha256_file(path):
 
 
 def parse_shard(data):
-    """``(records, receive times, SHA-256)`` of the bytes of one shard, so what was parsed is what was hashed.
+    """``(records, receive times, SHA-256, content SHA-256)`` of the bytes of one shard, so what was parsed is what was
+    hashed. The content digest covers the decompressed lines: two builds of one capture differ in their compressed
+    bytes (the gzip header) but not in it.
 
     Records are the FPM dictionaries exactly as the recorder published them, in record order; the receive time (unix
     seconds) is the recorder's. A record that names a ``version`` other than the integer 1 (null included) is refused
     before anything is priced; one without the key is read as before.
     """
     records, times = [], []
-    with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as stream:
-        for line in stream:
-            raw = json.loads(line)
-            fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
-            if isinstance(fpm, dict) and "scheduled_requests" in fpm:
-                if "version" in fpm and (type(fpm["version"]) is not int or fpm["version"] != 1):
-                    raise ValueError(f"FPM record version {fpm['version']!r} is not supported (expected 1)")
-                records.append(fpm)
-                times.append(raw.get("received_unix_s"))
-    return records, times, hashlib.sha256(data).hexdigest()
+    content = gzip.decompress(data)
+    for line in io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"):
+        raw = json.loads(line)
+        fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
+        if isinstance(fpm, dict) and "scheduled_requests" in fpm:
+            if "version" in fpm and (type(fpm["version"]) is not int or fpm["version"] != 1):
+                raise ValueError(f"FPM record version {fpm['version']!r} is not supported (expected 1)")
+            records.append(fpm)
+            times.append(raw.get("received_unix_s"))
+    return records, times, hashlib.sha256(data).hexdigest(), hashlib.sha256(content).hexdigest()
 
 
 def read_shard(path):
@@ -242,8 +244,11 @@ def skip_reasons(times, intervals):
     ]
 
 
-def shards(root, seeds, window, *, verify=True):
+def shards(root, seeds, window, *, verify=True, digests=False):
     """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
+
+    With ``digests`` each item is ``(seed, cell, path, expected SHA-256 or None)``, so a caller that reads the bytes
+    again can compare what it read with what the manifest lists (None: no manifest, read unverified).
 
     ``root`` is the directory holding ``step-capture/``. When any ``step-capture/manifest*.json`` (written by
     ``build_sglang_step_shards.py``) or ``aisim-manifest.json`` envelope exists, it must list the shards, every shard
@@ -277,8 +282,8 @@ def shards(root, seeds, window, *, verify=True):
             raise ValueError(f"Step shard {relative} is not listed in any manifest")
         if verify and relative in expected and sha256_file(path) != expected[relative]:
             raise ValueError(f"Step shard checksum mismatch: {relative}")
-        found.append((int(match.group(1)), int(match.group(2)), path))
-    names = [(seed, conc) for seed, conc, _ in found]
+        found.append((int(match.group(1)), int(match.group(2)), path, expected.get(relative) if verify else None))
+    names = [(seed, conc) for seed, conc, *_ in found]
     if len(set(names)) != len(names):
         # seed7 and seed07 (or c8 and c08) are one tier, and their rows would share case IDs
         raise ValueError(f"Several {window} shards name the same seed and concurrency under {root / 'step-capture'}")
@@ -291,7 +296,7 @@ def shards(root, seeds, window, *, verify=True):
             raise ValueError(f"Manifest lists shards that are not on disk: {absent[:3]}")
     if not found:
         raise ValueError(f"No {window} shards for seeds {sorted(seeds)} under {root / 'step-capture'}")
-    return found
+    return found if digests else [item[:3] for item in found]
 
 
 def _finite(value):
@@ -311,7 +316,7 @@ def spec_fields(fpm):
     categories = categories_of(fpm)
     return {
         "accept_length": (sum(finite) / len(finite)) if finite and None not in finite else None,
-        "verify_width": s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens")),
+        "verify_width": _finite(s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens"))),
         "categories": {k: _finite(v) for k, v in categories.items()} if isinstance(categories, dict) else categories,
     }
 
@@ -363,6 +368,11 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
             outcome = ("dropped", "device time attributed to an adjacent record")
         elif measured is None or not (math.isfinite(measured) and measured > 0):
             outcome = ("invalid", "wall_time is missing or not positive")
+        elif (
+            row["verify_width"] is None and s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens")) is not None
+        ):
+            raw = s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens"))
+            outcome = ("invalid", f"recorded verify width {raw!r} is not a finite number")
         elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
             outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
         elif op_level and needs_prefix_lengths(fpm):
@@ -662,13 +672,17 @@ def score(args):
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
-    manifest_hashes, drop_modes = {}, {}
-    for seed, conc, path in shards(args.shards, seeds, args.window):
-        records, times, digest = parse_shard(path.read_bytes())  # one read: the rows are the bytes that were hashed
+    manifest_hashes, content_hashes, drop_modes = {}, {}, {}
+    for seed, conc, path, expected in shards(args.shards, seeds, args.window, digests=True):
+        relative = path.relative_to(args.shards).as_posix()
+        records, times, digest, content = parse_shard(path.read_bytes())  # one read: the rows are the bytes hashed
+        if expected is not None and digest != expected:
+            raise ValueError(f"Step shard checksum mismatch: {relative}")  # replaced since the manifest was checked
         skip = skip_reasons(times, intervals) if intervals else None
         drop = {"on": True, "off": False}.get(args.drop_shifted, any(categories_of(r) for r in records))
-        manifest_hashes[path.relative_to(args.shards).as_posix()] = digest
-        drop_modes[path.relative_to(args.shards).as_posix()] = drop
+        manifest_hashes[relative] = digest
+        content_hashes[relative] = content
+        drop_modes[relative] = drop
         rows = score_window(
             estimator, records, width, drop_shifted=drop, phase_ops=phase_ops, skip=skip, op_level=op_level
         )
@@ -703,6 +717,7 @@ def score(args):
         "window": args.window,
         "inputs": {
             "shards": manifest_hashes,
+            "shard_content_sha256": content_hashes,
             "timing_config": timing_config,
             "phase_ops": phase_ops,
             "exclude_intervals": intervals,
@@ -751,7 +766,8 @@ def merge(args):
     for r in results:
         if "inputs" not in r:
             raise ValueError(f"{r['label']}: merge takes per-cell score results, not an earlier merge")
-        for path, digest in r["inputs"]["shards"].items():
+        # the content digest (decompressed rows) sees one capture built twice; older results only have the file digest
+        for path, digest in (r["inputs"].get("shard_content_sha256") or r["inputs"]["shards"]).items():
             if owner.setdefault(digest, r["label"]) != r["label"]:
                 raise ValueError(
                     f"{path} was scored in both {owner[digest]} and {r['label']}; pooling would count it twice"

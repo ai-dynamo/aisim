@@ -96,6 +96,7 @@ RESULT = {
             "moe_tp_size": 1,
             "moe_ep_size": 2,
             "estimation_mode": "op_level",
+            "fallback_policy": "deny",
         },
         "phase_ops": {},
     },
@@ -378,6 +379,7 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
                 "moe_tp_size": 1,
                 "moe_ep_size": 2,
                 "estimation_mode": "op_level",
+                "fallback_policy": "deny",
             }
         )
     )
@@ -410,6 +412,17 @@ def test_only_an_op_level_result_becomes_an_operation_model_record(tmp_path):
                 ROWS, {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}, MANIFEST, **kwargs
             )
     writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)
+
+
+def test_a_result_that_allowed_a_fallback_estimator_is_not_an_operation_model_record(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    config = {k: v for k, v in RESULT["inputs"]["timing_config"].items() if k != "fallback_policy"}
+    for policy in ("allow", "warn", None):  # the runtime does not report the estimator it selected
+        timing = {**config, **({} if policy is None else {"fallback_policy": policy})}
+        with pytest.raises(ValueError, match="fallback_policy"):
+            writer.build_record(
+                ROWS, {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}, MANIFEST, **kwargs
+            )
 
 
 def test_systems_paths_that_name_several_revisions_are_refused(tmp_path):
