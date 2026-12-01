@@ -40,14 +40,22 @@ fn known(value: &str) -> bool {
 }
 
 fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError> {
-    let text = provenance
-        .unwrap_or_default()
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    match serde_json::from_str(text) {
+    let text = provenance.unwrap_or_default();
+    let json = text
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text);
+    match serde_json::from_str(json) {
         Ok(value) => Ok(Some(value)),
-        Err(error) if text.starts_with(['{', '[']) => Err(AicError::InvalidEngineConfig(format!(
-            "invalid structured runtime memory provenance: {error}"
-        ))),
+        Err(error)
+            if text
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .starts_with(['{', '[']) =>
+        {
+            Err(AicError::InvalidEngineConfig(format!(
+                "invalid structured runtime memory provenance: {error}"
+            )))
+        }
         Err(_) => Ok(None), // Archived provenance may be free text.
     }
 }
@@ -3245,6 +3253,8 @@ mod tests {
         for broken in [
             "  {\"schema_version\":\"aisimulate-onboarding-runtime-probe/v2\",",
             "[{",
+            "\u{00a0}{}",
+            "\u{feff}\u{feff}{}",
         ] {
             assert!(
                 read(broken)
