@@ -231,7 +231,7 @@ def build(run, out, manifest_path=None):
             _install(source, target)
             installed.append(target)
     except BaseException:
-        for target in installed:
+        for target in reversed(installed):  # the shards first, the manifest (the first installed) last
             target.unlink(missing_ok=True)
         raise
     finally:

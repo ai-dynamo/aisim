@@ -226,7 +226,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
   hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
   mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
-  are removed, so a failed build leaves nothing a scorer could find and the output path can be reused. A custom
+  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. A custom
   `--manifest` must be a `manifest*.json` directly under `<out>/step-capture`, where the scorer looks (elsewhere it
   would score the shards without checking a hash). A client log whose last warm-up and profiling markers come after its
   last `PhaseRecordsStats` (a retry that did not finish) has no finished window. Shards have no time or name in their
@@ -273,7 +273,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
   than the configuration's is `invalid`, not repriced, and so, for operation-level scoring, is a step with prefill requests and no usable
   `past_kv_lengths` (its cached prefix is unknown, or an entry the query sums is not a non-negative integer; a pure prefill needs exactly one entry per request, a mixed step
-  at least one per prefill request). Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
+  at least one per prefill request). Only `estimation_mode` `op_level` and `fpm_learned` are scored (`auto`, unset, `fpm_interpolation` and `fpm_regression`
+  may be selected or fallen back to by the runtime, which would read the packed query as counts). Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
   estimator that reads the packed query as counts, and it does not report which). A configuration with `estimation_mode` `fpm_learned` is asked
   with the capture as recorded (no prefix check applies to it), as `agentx_learned.score_steps` does. Configurations with attention DP above 1
   (`attention_dp` or `attention_dp_size`) are rejected.
@@ -296,9 +297,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   positive and finite is `unavailable`. A missing, null, non-finite, non-numeric or overflowing (`1e308` s is infinite in ms) `wall_time` or device time is an
   `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
   null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
-  when the estimator was built (`inputs.model_config_sha256`, null for a hub id), the digest of the system spec the estimator resolves (the first
-  explicit `systems_paths` root that holds `<system>.yaml`; `inputs.system_spec_sha256`, null when the roots are omitted or
-  `default`, which the SDK resolves from its environment or default dataset, or are supplied by a data pin) and the resolved shifted-step mode of
+  when the estimator was built (`inputs.model_config_sha256`, null for a hub id), the digest of the system spec the estimator resolves (`inputs.system_spec_sha256`: named only for explicit
+  `systems_paths` when every root that holds `<system>.yaml` holds the same file, since the root that built the estimator
+  is not reported; null when the roots differ, are omitted or `default` (the SDK resolves those from its environment or
+  default dataset), or a data pin replaced them) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result.
 - `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer

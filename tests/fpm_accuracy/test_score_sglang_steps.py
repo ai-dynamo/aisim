@@ -270,10 +270,10 @@ def test_a_decode_gate_is_refused_with_speculation_and_a_gated_phase_without_ste
     config = tmp_path / "timing.json"
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
     base = ["score", "--shards", str(tmp_path), "--timing-config", str(config), "--cell", "a"]
-    config.write_text(json.dumps({"nextn": 3, "fallback_policy": "deny"}))
+    config.write_text(json.dumps({"nextn": 3, "fallback_policy": "deny", "estimation_mode": "op_level"}))
     with pytest.raises(ValueError, match="decode gate"):
         scorer.main([*base, "--gate", "decode=5", "--out", str(tmp_path / "r.json")])
-    config.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
+    config.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"}))
     out = tmp_path / "r.json"
     scorer.main([*base, "--gate", "decode=5", "--gate", "mixed=10", "--out", str(out)])
     phases = json.loads(out.read_text())["phases"]
@@ -539,7 +539,9 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(tmp_path, mo
 def test_attention_data_parallel_configs_are_rejected_until_ranks_are_joined(tmp_path, monkeypatch):
     write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     config = tmp_path / "timing.json"
-    config.write_text(json.dumps({"nextn": 0, "attention_dp": 2, "fallback_policy": "deny"}))
+    config.write_text(
+        json.dumps({"nextn": 0, "attention_dp": 2, "fallback_policy": "deny", "estimation_mode": "op_level"})
+    )
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
     command = [
         "score",
@@ -795,7 +797,7 @@ def score_cell(tmp_path, monkeypatch, name, records, config, *extra, estimator=N
     root = tmp_path / name
     write_shard(root, 7, 8, "profiling", records)
     timing = root / "timing.json"
-    timing.write_text(json.dumps({"fallback_policy": "deny", **config}))
+    timing.write_text(json.dumps({"fallback_policy": "deny", "estimation_mode": "op_level", **config}))
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator or Ratio())
     out = root / "result.json"
     scorer.main(
@@ -1357,7 +1359,7 @@ def test_a_shard_replaced_after_the_manifest_check_is_refused_before_pricing(tmp
         json.dumps({"shards": [{"path": relative, "sha256": listed}]})
     )
     config = tmp_path / "timing.json"
-    config.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
+    config.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"}))
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
     command = [
         "score",
@@ -1394,7 +1396,7 @@ def test_one_capture_built_twice_is_not_pooled_twice(tmp_path, monkeypatch):
     for name, mtime in (("first", 1), ("second", 2)):  # the same rows under different gzip headers
         gzip_with_header_time(tmp_path / name / "step-capture/seed7/c8/profiling.jsonl.gz", records, mtime)
         timing = tmp_path / f"{name}.json"
-        timing.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
+        timing.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"}))
         monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
         out = tmp_path / f"{name}-result.json"
         scorer.main(
@@ -1423,7 +1425,7 @@ def test_one_capture_built_twice_is_not_pooled_twice(tmp_path, monkeypatch):
         other / "step-capture/seed7/c8/profiling.jsonl.gz", [fpm(decode=1, decode_kv=3, wall_ms=50.0)] * 40, 3
     )
     timing = tmp_path / "other.json"
-    timing.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
+    timing.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"}))
     distinct = tmp_path / "other-result.json"
     scorer.main(
         ["score", "--shards", str(other), "--timing-config", str(timing), "--cell", "other", "--out", str(distinct)]
@@ -1446,28 +1448,130 @@ def test_a_malformed_recorded_width_is_an_invalid_step_and_the_pairs_are_still_w
     assert json.loads(out.read_text())["phases"]["decode"]["invalid"] == 1
 
 
-def test_the_system_spec_digest_follows_the_sdks_lookup_order(tmp_path, monkeypatch):
+def test_the_system_spec_digest_is_named_only_when_every_root_agrees(tmp_path, monkeypatch):
     systems = pytest.importorskip("aisim_core.data.systems")
-    first, second = tmp_path / "first", tmp_path / "second"
+    first, second, same = tmp_path / "first", tmp_path / "second", tmp_path / "same"
     for root, text in (
         (first, "data_dir: data/h200_sxm\ngpu: {}\nnote: first\n"),
         (second, "data_dir: data/h200_sxm\ngpu: {}\nnote: second\n"),
+        (same, "data_dir: data/h200_sxm\ngpu: {}\nnote: first\n"),
     ):
         root.mkdir()
         (root / "h200_sxm.yaml").write_text(text)
     digest = systems.spec_file_sha256(first / "h200_sxm.yaml")
     assert digest != systems.spec_file_sha256(second / "h200_sxm.yaml")
-    config = {"system": "h200_sxm", "systems_paths": [str(first), str(second)]}
-    assert scorer.system_spec_sha256(config) == digest  # the first root that holds the spec
-    assert scorer.system_spec_sha256({**config, "systems_paths": [str(tmp_path / "none"), str(second)]}) != digest
+    assert digest == systems.spec_file_sha256(same / "h200_sxm.yaml")
+
+    def spec(*roots):
+        return scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": [str(r) for r in roots]})
+
+    assert spec(first) == digest and spec(first, same) == digest  # one spec, whichever root built the estimator
+    assert spec(first, second) is None and spec(second, first) is None  # the native constructor may skip a root
+    assert spec(tmp_path / "none", first) == digest and spec(tmp_path / "none") is None
     # roots the SDK resolves itself (omitted, the ``default`` token, an environment override) are not visible: None
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(second))
     assert scorer.system_spec_sha256({"system": "h200_sxm"}) is None
     assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": []}) is None
     assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": ["default", str(first)]}) is None
-    assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": [str(first)]}) == digest  # explicit wins
     assert scorer.system_spec_sha256({"system": "nope", "systems_paths": [str(first)]}) is None
     assert scorer.system_spec_sha256({"systems_paths": [str(first)]}) is None
+
+
+def test_a_data_pin_that_replaced_the_roots_leaves_no_spec_digest(tmp_path, monkeypatch):
+    pytest.importorskip("aisim_core.data.systems")
+    root = tmp_path / "roots"
+    root.mkdir()
+    (root / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\ngpu: {}\n")
+    config = {"nextn": 0, "system": "h200_sxm", "systems_paths": [str(root)]}
+
+    class Pinned(Ratio):
+        def __init__(self):
+            super().__init__()
+            self.dataset_revisions = {"op-latency": "ab" * 20}  # reported by the estimator that a data pin was used
+
+    pinned = score_cell(tmp_path, monkeypatch, "pinned", [fpm(decode=1, decode_kv=3)], config, estimator=Pinned())
+    plain = score_cell(tmp_path, monkeypatch, "plain", [fpm(decode=1, decode_kv=3)], config, estimator=Ratio())
+    assert json.loads(pinned.read_text())["inputs"]["system_spec_sha256"] is None
+    assert json.loads(plain.read_text())["inputs"]["system_spec_sha256"] is not None
+
+
+def test_only_an_explicit_op_level_or_learned_mode_is_scored(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3)] * 3
+    built = []
+
+    def attempt(name, config):
+        root = tmp_path / name
+        write_shard(root, 7, 8, "profiling", records)
+        timing = root / "timing.json"
+        timing.write_text(json.dumps(config))
+        monkeypatch.setattr(scorer, "build_estimator", lambda cfg: built.append(cfg) or Ratio())
+        scorer.main(
+            [
+                "score",
+                "--shards",
+                str(root),
+                "--timing-config",
+                str(timing),
+                "--cell",
+                name,
+                "--out",
+                str(root / "r.json"),
+            ]
+        )
+
+    for mode in ("auto", "fpm_interpolation", "fpm_regression", None):  # the runtime may select or fall back to these
+        config = {"nextn": 0, "fallback_policy": "deny", **({} if mode is None else {"estimation_mode": mode})}
+        with pytest.raises(ValueError, match="estimation_mode must be"):
+            attempt(f"mode-{mode}", config)
+    assert not built  # refused before an estimator is built
+    attempt("op", {"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"})
+    attempt("learned", {"nextn": 0, "fallback_policy": "allow", "estimation_mode": "fpm_learned"})
+
+
+def test_a_failed_publication_removes_the_shards_before_the_manifest(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    for name, text in {
+        "c8-s7": CLIENT_LOG,
+        "c1-s7": (
+            "11:00:00.000 INFO Credit phase start: warmup\n11:05:00.000 INFO Credit phase start: profiling\n"
+            "11:30:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns=4000000000000, "
+            "requests_end_ns=5000000000000)\n"
+        ),
+    }.items():
+        (run / name).mkdir(parents=True)
+        (run / name / "benchmark.log").write_text(text)
+    (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+    with (run / "fpm.jsonl").open("w") as stream:
+        for index, t in enumerate([10.0, 1500.0, 3800.0, 4500.0]):
+            stream.write(
+                json.dumps({"sequence": index, "received_unix_s": t, "fpm": fpm(decode=1, decode_kv=2)}) + "\n"
+            )
+    out = tmp_path / "out"
+    manifest = out / "step-capture" / "manifest-run.json"
+    real_link, linked, unlinked = builder.os.link, [], []
+
+    def third_fails(source, target):
+        linked.append(Path(target).name)
+        if len(linked) == 3:  # the manifest and the first shard are in; the second shard cannot be installed
+            raise FileExistsError("another builder")
+        return real_link(source, target)
+
+    real_unlink = Path.unlink
+
+    def recording(self, *args, **kwargs):
+        if "step-capture" in str(self) and ".staging" not in str(self):
+            unlinked.append(self.name)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(builder.os, "link", third_fails)
+    monkeypatch.setattr(Path, "unlink", recording)
+    with pytest.raises(FileExistsError):
+        builder.build(run, out, manifest)
+    assert unlinked[-1] == manifest.name and len(unlinked) == 2  # the shard first, the manifest last
+    assert not list(out.rglob("*.jsonl.gz")) and not manifest.exists()
+    monkeypatch.undo()
+    summary = builder.build(run, out, manifest)  # an identical build into the same output scores
+    assert len(summary["shards"]) == 4 and len(scorer.shards(out, {7}, "profiling")) == 2
 
 
 def test_the_result_records_the_system_spec_digest(tmp_path, monkeypatch):
@@ -1723,9 +1827,9 @@ def test_op_level_scoring_needs_a_configuration_that_denies_fallback(tmp_path, m
 
     for name, config in (("allow", {"fallback_policy": "allow"}), ("warn", {"fallback_policy": "warn"}), ("unset", {})):
         with pytest.raises(ValueError, match="fallback_policy 'deny'"):
-            score_unchecked(name, {"nextn": 0, **config})
+            score_unchecked(name, {"nextn": 0, "estimation_mode": "op_level", **config})
     assert not built  # refused before an estimator is built
-    score_unchecked("denied", {"nextn": 0, "fallback_policy": "deny"})
+    score_unchecked("denied", {"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"})
     # a learned estimator reads the capture as recorded, so there is no packed query to protect
     score_unchecked("learned", {"nextn": 0, "estimation_mode": "fpm_learned", "fallback_policy": "allow"})
 

@@ -176,20 +176,22 @@ def speculation_depth(timing_config):
 def system_spec_sha256(timing_config):
     """SHA-256 of the system spec the estimator resolves, or None when it cannot be named from the configuration.
 
-    With explicit ``systems_paths`` the spec is ``<root>/<system>.yaml`` of the first root that holds one (the SDK's
-    lookup order, roots expanded like the SDK does). Omitted roots, or the ``default`` token, are resolved by the SDK
-    from its environment (``AICONFIGURATOR_SYSTEMS_PATH``), its configured roots or the default dataset, which is not
-    visible here; so are roots that a data pin (``AISIM_DATASET``) supplies. All of those give None.
+    With explicit ``systems_paths`` the spec is ``<root>/<system>.yaml`` (roots expanded like the SDK does), named only
+    when every root that holds one holds the same file, because the root that built the estimator is not reported.
+    Omitted roots, or the ``default`` token, are resolved by the SDK from its environment
+    (``AICONFIGURATOR_SYSTEMS_PATH``), its configured roots or the default dataset, which is not visible here; roots
+    that a data pin supplies replace the requested ones (``score`` records None when the estimator reports a pin). All
+    of those give None.
     """
     systems = runtime_module("aisim_core.data.systems")
     system, roots = timing_config.get("system"), timing_config.get("systems_paths")
     if not system or not roots or any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
         return None
-    for root in roots:
-        path = Path(os.path.abspath(os.path.expanduser(root))) / f"{system}.yaml"
-        if path.is_file():
-            return systems.spec_file_sha256(path)
-    return None
+    paths = [Path(os.path.abspath(os.path.expanduser(root))) / f"{system}.yaml" for root in roots]
+    # The native constructor may skip a root whose data is not usable, so the root that built the estimator is not
+    # known: the digest is named only when every root that holds the spec holds the same one.
+    digests = {systems.spec_file_sha256(path) for path in paths if path.is_file()}
+    return digests.pop() if len(digests) == 1 else None
 
 
 def build_estimator(timing_config):
@@ -740,14 +742,21 @@ def score(args):
     spec_sha256 = system_spec_sha256(timing_config)  # the spec the estimator is about to read
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
+    mode = timing_config.get("estimation_mode")
+    if mode not in ("op_level", LEARNED):
+        # auto, unset, fpm_interpolation and fpm_regression may all be selected or fallen back to by the runtime, which
+        # reads a packed operation-level query as recorded counts: the query convention has to follow the estimator
+        raise ValueError(f"estimation_mode must be 'op_level' or {LEARNED!r} to be scored, got {mode!r}")
     # the learned FPM reads captures as recorded; operation-level timing reads replay's query convention
-    op_level = timing_config.get("estimation_mode") != LEARNED
+    op_level = mode != LEARNED
     if op_level and timing_config.get("fallback_policy") != "deny":
         # with fallback allowed the runtime may select another estimator, which would read the packed query as counts
         # and which it does not report, so the verdicts could describe the wrong model; refused before one is built
         raise ValueError("op-level scoring needs fallback_policy 'deny' in the timing configuration")
     width = speculation_depth(timing_config) + 1
     estimator = build_estimator(timing_config)
+    if getattr(estimator, "dataset_revisions", None):
+        spec_sha256 = None  # a data pin replaced the requested roots: the spec that was read is not the one named
     gates = parse_gates(args.gate)
     unproducible = sorted(set(gates) - set(forward_phases(width)))
     if unproducible:
