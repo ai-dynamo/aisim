@@ -166,6 +166,75 @@ def publish(root, fixtures, database, template, case, output):
     }
 
 
+def archive_provenance(path, plan, receipt):
+    cell_dir = path.parents[2]
+    context = json.loads((cell_dir / "runtime-probe-context.json").read_bytes())
+    manifest_bytes = (path.parents[4] / "run-manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
+    assert receipt["plan_sha256"] == manifest["plan_sha256"] == plan["sha256"]
+    assert context["bundle_sha256"] == plan["runtime_observation"]["bundle_sha256"]
+    assert receipt["cell_id"] == context["cell_id"] == cell_dir.name
+    assert receipt["attempt_id"] == context["collector_attempt_id"]
+    (attempt,) = (a for a in manifest["attempts"] if a["attempt_id"] == receipt["attempt_id"])
+    assert attempt["cell_id"] == cell_dir.name and attempt["workload_kind"] == context["phase"]
+
+    workers = {}
+    effective = set()
+    for observation in sorted(path.parent.glob("runtime-observation-worker-*.json")):
+        raw = observation.read_bytes()
+        worker = json.loads(raw)
+        assert all(worker[k] == context[k] for k in ("attempt_id", "bundle_sha256", "phase", "configuration", "launch"))
+        rank = tuple(worker[k] for k in ("dp_rank", "tp_rank", "pp_rank"))
+        assert rank not in workers
+        workers[rank] = digest(raw)
+        effective.add(
+            (
+                worker["identity"]["model_revision"],
+                worker["runtime"]["source_revision"],
+                tuple(worker["attention_backend"]),
+            )
+        )
+    assert set(workers) == {
+        tuple(r[k] for k in ("dp_rank", "tp_rank", "pp_rank")) for r in context["expected_ranks"]["workers"]
+    }
+    ((model_revision, vllm_revision, attention_backends),) = effective
+
+    commands = (path.parents[7] / "commands.json").read_bytes()
+    argv = json.loads(commands)["fpm_run_local"]
+    options = plan["options"]
+    image = Path(options["slurm_container_image"]).name
+    assert "--execute" in argv and argv[1:3] == ["onboard", "collect-fpm"]
+    assert Path(argv[0]).name in {"aisim", "aisimulate"} and Path(argv[argv.index("--image") + 1]).name == image
+    for flag, key in (
+        ("--executor", "executor"),
+        ("--cpu-bind", "slurm_cpu_bind"),
+        ("--cpus-per-task", "slurm_cpus_per_task"),
+    ):
+        assert argv[argv.index(flag) + 1] == str(options[key])
+    assert context["launch"]["precision"]["attention_backend"] == options["attention_backend"]
+    return {
+        "collection_revision": plan["aic_revision"],
+        "plan_sha256": plan["sha256"],
+        "run_manifest_sha256": digest(manifest_bytes),
+        "commands_sha256": digest(commands),
+        "launch": {
+            "command": " ".join([Path(argv[0]).name, *argv[1:3]]),
+            "executor": options["executor"],
+            "container_image": image,
+            "cpus_per_task": options["slurm_cpus_per_task"],
+            "cpu_bind": options["slurm_cpu_bind"],
+            "attention_backend": options["attention_backend"],
+        },
+        "model_revision": model_revision,
+        "vllm_revision": vllm_revision,
+        "observed_attention_backends": list(attention_backends),
+        "worker_sha256": {f"dp{dp}-tp{tp}-pp{pp}": sha for (dp, tp, pp), sha in sorted(workers.items())},
+        "cell_wall_seconds": attempt["cell_total_s"],
+        "collector_phase_seconds": attempt["collector_phase_seconds"],
+        "engine_phase_seconds": {k: v for k, v in attempt["engine_phase_seconds"].items() if k.endswith("_s")},
+    }
+
+
 def replay_archives(archive_root, references, database, native):
     from collector.fpm_forward.runtime_memory import saved_plan_identity
 
@@ -217,14 +286,19 @@ def replay_archives(archive_root, references, database, native):
             **{f.name: getattr(saved, f.name) for f in fields(saved)}, aic_revision=plan_input["aic_revision"]
         )
         cell = next(c for c in plan.cells if c.cell_id == cell_dir.name)
-        attempt = json.loads((path.parent / "collector-provenance.json").read_bytes())["attempt_id"]
+        receipt = json.loads((path.parent / "collector-provenance.json").read_bytes())
         try:
-            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=attempt)
+            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=receipt["attempt_id"])
         except ValueError as exc:
             publication = {"reject": str(exc).partition(f": {archive_root}")[0]}
         else:
             publication = {"rows": len(rows)}
-        results[identity] = {"sidecar_sha256": expected[identity], "points": points, "aggregate_cell": publication}
+        results[identity] = {
+            "sidecar_sha256": expected[identity],
+            "points": points,
+            "aggregate_cell": publication,
+            "provenance": archive_provenance(path, plan_input, receipt),
+        }
     assert expected.keys() == results.keys(), f"missing archive digests: {sorted(expected.keys() - results.keys())}"
     return results
 
@@ -330,6 +404,7 @@ def assemble(manifest, files, output):
         for label, run in runs.items():
             data = run["archives"][archive["rank_sha256"]]
             assert data["sidecar_sha256"] == archive["sidecar_sha256"]
+            assert data["provenance"] == archive["provenance"]
             archive["aggregate_cell"][label] = reference(data["aggregate_cell"])
             for point in data["points"]:
                 i = point["benchmark_id"]
@@ -416,6 +491,7 @@ def main():
         if args.compare:
             for ref in inputs["archives"]:
                 actual = result["archives"][ref["rank_sha256"]]
+                assert actual["provenance"] == ref["provenance"]
                 assert actual["aggregate_cell"] == inputs["outcomes"][ref["aggregate_cell"][args.compare]]
                 points = [(p["benchmark_id"], p["phase"], p["seconds"]) for p in actual["points"]]
                 assert points == [(p["benchmark_id"], p["phase"], p[args.compare + "_seconds"]) for p in ref["points"]]

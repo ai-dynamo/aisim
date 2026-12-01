@@ -20,13 +20,19 @@ The four-request oracle enumerates labelled assignments and checks each forward�
 
 ## Run the synthetic controls
 
-Use Python 3.12 with the project’s runtime and developer test dependencies. The checkout supplies the public producer-shaped test fixture. For the wheel run, use a separate environment containing the wheel built from the reviewed revision. Set `wheel_python` to the Python executable in that environment and `base_checkout` to a checkout of the recorded base revision. Run these commands from the repository root. [Development environment](../../../../DEVELOPMENT.md) · [GLM test fixture](../../../../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py).
+Run these commands from the reviewed repository root. Each source checkout needs its own compiled native extension. The two `uv sync` commands build it and install the test dependencies in that checkout’s virtual environment. Set `wheel_python` to the Python executable in a third environment containing the reviewed wheel and its test dependencies. [Development environment](../../../../DEVELOPMENT.md) · [GLM test fixture](../../../../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py).
 
 ```sh
+base_checkout="$(pwd)/../aisim-glm-base"
+git worktree add --detach "$base_checkout" b7bd9b9849589a302c4945b20847b3ea4b186d2a
+uv sync --locked --project python/aisim --python 3.12 --extra dev
+uv sync --locked --project "$base_checkout/python/aisim" --python 3.12 --extra dev
+source_python="$(pwd)/python/aisim/.venv/bin/python"
+base_python="$base_checkout/python/aisim/.venv/bin/python"
 runner=benchmarks/evidence/collector/glm53flash-discarded-histories/replay.py
-python "$runner" --checkout . --compare source --output source.json
+"$source_python" "$runner" --checkout . --compare source --output source.json
 "$wheel_python" "$runner" --checkout . --installed --compare wheel --output wheel.json
-python "$runner" --checkout "$base_checkout" --compare base --output base.json
+"$base_python" "$runner" --checkout "$base_checkout" --compare base --output base.json
 ```
 
 The source run loads the validator and database writer from the selected checkout. The installed run verifies that both modules and the native extension belong to the installed AISim distribution and match its `RECORD` hashes. Each comparison checks the run mode and both Python module hashes before exercising the controls. Independent builds on other platforms can run the functional comparison with the same collector code. Omit `--compare` when collecting results for another revision.
@@ -37,20 +43,22 @@ The script calls `aggregate_cell`, writes and seals each accepted table, and rea
 
 The file records both SHA-256 digests for every original rank and repetition sidecar. Each of its 15 rows lists the benchmark ID, phase and three measured values in seconds. The rank validator accepted all 15 records. Recomputing the upper median of the producer-selected raw samples reproduced every retained wall time. The comparisons used the original six rank files from vLLM 0.33.0. [Measured values and SHA-256 digests](comparison.json).
 
-The archived plans name GB300. The ranks report GLM-5.3-Flash, vLLM 0.33.0, Dynamo 1.7.0.dev20261109, FP8 weights and KV cache, BF16 model dtype, TP4, PP1, DP1 and prefill/decode CP1. Expert parallelism was disabled. The measured times cover the scheduler’s whole-forward wall interval on DP rank 0. The configured bounds were 8,192 scheduled tokens and 256 requests. The attention backend was unresolved in these rank files. Total job GPU-seconds and setup and teardown times are unknown.
+The archived plans name GB300. The ranks report GLM-5.3-Flash, vLLM 0.33.0, Dynamo 1.7.0.dev20261109, FP8 weights and KV cache, BF16 model dtype, TP4, PP1, DP1 and prefill/decode CP1. Expert parallelism was disabled. The measured times cover the scheduler’s whole-forward wall interval on DP rank 0. The configured bounds were 8,192 scheduled tokens and 256 requests. The launch requested automatic attention selection. All four TP workers in every capture reported `DEEPSEEK_V32_INDEXER`, `FLASHINFER_MLA_SPARSE`, `GDN_ATTN` and `KPOOL_TAIL`. Each rank entry links the original collection revision, plan, command record and four worker observations by digest or commit. The observations report model revision `04c4e9e95c5da8862dced7e5056455116f83a7e0` and vLLM build `4ba787ec9959e566d3b587a796dff07673324da5`. The Slurm command requested the `vllm-openai-v0.33.0-arm64-e3481489.sqsh` image, 16 CPUs per task and core binding.
+
+The comparison records per-cell elapsed seconds, collector phase times, and the engine’s measured inference seconds from each run manifest. Time spent in model launch, seeding, warmup and teardown was not measured separately. GPU allocation start and release times are unknown.
 
 Each run used synthetic tokens with seed 53 and prefix caching enabled. Each of the three prefill files contains single-request points with (new, cached) lengths of (64, 0), (64, 2,176) and (4,352, 2,176). The first two points use 64-token piecewise graph captures. The third uses eager execution. Each decode file contains full graph captures of sizes 1 and 2 with total KV reads of 4,096 and 8,192 tokens. Each point recorded five warmups and ten measurements. The upper median uses measurements 2 through 10. The six discarded attempts contribute zero timing samples.
 
 All six full collection bundles reached the same producer-manifest check on the base, source and wheel. Their recorded runtime manifest was `e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454`. Formal publication requires `8255d36806bfbcd757d0265eb507b2d8e3267a348acaafcba3be0226cfeebb10`.
 
-The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The importer expects the original collection layout, including each plan and pod provenance file. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
+The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The runner uses the original collection layout to verify each plan, command record, run manifest, cell probe context, collector receipt and four worker observations. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
 
 To regenerate the recorded comparison, supply the six archived bundles to each run. For the installed run, also set `release_wheel` to the original macOS wheel file. The runner checks the wheel members against the installed files and records the compressed archive’s SHA-256. The assembler checks the two source reports, the installed report and its wheel digest.
 
 ```sh
-python "$runner" --checkout "$base_checkout" --compare base --archives "$archive_root" --output base.json
-python "$runner" --checkout . --compare source --archives "$archive_root" --output source.json
+"$base_python" "$runner" --checkout "$base_checkout" --compare base --archives "$archive_root" --output base.json
+"$source_python" "$runner" --checkout . --compare source --archives "$archive_root" --output source.json
 "$wheel_python" "$runner" --checkout . --installed --compare wheel --archives "$archive_root" --wheel-file "$release_wheel" --output wheel.json
-python "$runner" --assemble base.json source.json wheel.json --output regenerated.json
+"$source_python" "$runner" --assemble base.json source.json wheel.json --output regenerated.json
 cmp regenerated.json "$(dirname "$runner")/comparison.json"
 ```
