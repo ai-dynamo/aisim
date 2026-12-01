@@ -131,6 +131,14 @@ requested count, `R - P - 1`, and `K - ceil(P / B) * B - B - 1`.
 This can shorten generation even when the configured context is larger than
 the prompt plus the requested outputs.
 
+vLLM refuses to start with a context limit its KV cache cannot hold. Replay
+accepts one, or none, and then treats the pool as the limit: a prompt longer
+than the pool is rejected at admission, and a request whose decode outgrows
+the pool is rejected once it has preempted itself and can never resume. With
+MTP the token a request samples next counts toward that, and so do the copies
+of a sliding-window state it resumes from. A `context_length` within the pool
+ends generation at the limit instead.
+
 ## Parallelism
 
 ### GPU count
@@ -259,6 +267,20 @@ decays it by one six-hundredth of the initial-to-floor distance. Retraction
 re-estimates it from the survivors. Fully idle workers reset it; queued or
 transfer-held work does not. A skipped decode waiting for an in-flight
 completion neither retracts requests nor decays the ratio.
+
+The output budget in these checks is the request's requested maximum, as
+SGLang reserves room for `max_new_tokens`. A request that carries exact output
+tokens and a larger maximum stops generating at the exact tokens, while
+admission, the running reservation, the retraction estimate and decode
+preallocation keep using the maximum. A Rust API request (`max_output_tokens`)
+and an inline `ReplaySpec.requests` entry (`output_tokens`) can carry such a
+pair. Trace files cannot: their loaders reject an exact-token count that
+differs from the output length.
+
+With HiCache, a retracted request that loads its prefix back from the host
+needs room for its remaining output budget only, and it recomputes the prefix
+when that load could never fit in the pool. This holds whether or not the
+maximum equals the exact token count.
 
 ### SGLang computed KV at completion
 
