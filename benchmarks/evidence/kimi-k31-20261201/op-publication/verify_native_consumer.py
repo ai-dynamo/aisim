@@ -3,7 +3,7 @@
 """Recheck native K31 exports against pinned dataset row hashes and the real consumer.
 
 Only small JSON/YAML metadata is downloaded. Parquet inputs are reconstructed
-from retained exports, checked against the pin's Arrow content hashes, and
+from archived Git exports, checked against the pin's Arrow content hashes, and
 explicitly distinguished from the published Parquet file bytes in the receipt.
 """
 
@@ -50,7 +50,7 @@ def main():
     pin = json.loads((repo / "python/aisim/src/aisim_core/data/op_latency_pin.json").read_text())
     candidate = json.loads((Path(__file__).parent / "candidate.json").read_text())
     require(pin["revision"] == candidate["revision"], "candidate is not the code's dataset pin")
-    source_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    source_revision = "c8c2f448c83e1bcf67b4d84a8f24493de0d6771f"
     downloaded = 0
     verified_metadata = {}
     source_files = {}
@@ -107,13 +107,16 @@ def main():
             if name == "collection_meta.yaml":
                 (leaf / name).write_bytes(download(artifact["path"], artifact))
                 continue
-            inputs = [source / name for source in sources]
-            for path in inputs:
+            inputs = []
+            for source in sources:
+                path = source / name
                 relative = str(path.relative_to(repo))
-                source_files[relative] = sha(path)
                 original = subprocess.check_output(["git", "show", f"{source_revision}:{relative}"], cwd=repo)
-                require(hashlib.sha256(original).hexdigest() == source_files[relative], f"modified export: {path}")
-            table = pa.concat_tables([pq.read_table(path) for path in inputs])
+                source_files[relative] = hashlib.sha256(original).hexdigest()
+                if path.exists():
+                    require(sha(path) == source_files[relative], f"modified export: {path}")
+                inputs.append(pq.read_table(pa.BufferReader(original)))
+            table = pa.concat_tables(inputs)
             provenance = next(
                 item for item in manifest["provenance"]["source_to_destination"] if item["artifact_id"] == name
             )

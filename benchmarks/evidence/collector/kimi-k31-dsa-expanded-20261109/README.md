@@ -6,6 +6,14 @@ SPDX-License-Identifier: Apache-2.0
 
 # Kimi K3.1 Pro DSA coverage across Hopper and Blackwell
 
+The six systems' context and generation tables are published in the
+[pinned Hugging Face dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/03b404cad4ff213c7474aaa78838c178cf1bbe4a/data/op-latency).
+The [collector export snapshot](https://github.com/ai-dynamo/aisim/tree/c8c2f448c83e1bcf67b4d84a8f24493de0d6771f/benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109)
+preserves the original Parquet paths and bytes used by the manifests.
+Offline regression tests use the B200 TP1/TP2 and GB300 TP1/2/4/8 fixtures in the expanded campaign.
+For a shallow checkout, fetch the export snapshot before running the publication verifier with
+`git fetch origin c8c2f448c83e1bcf67b4d84a8f24493de0d6771f`.
+
 This campaign extends the isolated native gated-DSA measurements in PR #745.
 The fixed matrix requests H100, H200, B200, GB200 and GB300 at TP1/2/4/8, plus
 B300 TP8. Each configuration has 13 context and 11 generation coordinates.
