@@ -2008,7 +2008,7 @@ def _stage_glm_smoke_artifact(tmp_path, monkeypatch, plan, payload):
     record = json.loads(provenance.read_bytes())
     record["runtime"]["backend_version"] = "0.33.0"
     provenance.write_text(json.dumps(record))
-    nc._glm_producer_shape(tmp_path)("prefill", payload)
+    nc._glm_producer_shape(tmp_path)(cell.workload_kind, payload)
     artifact = nc.write_glm_rank(pod, payload)
     assert _runtime_collection_summary(cell, cell_dir / "raw", plan=plan)["measured_point_count"] == 2
     checkpoint_path = tmp_path / "checkpoints/fpm_forward_smoke.json"
@@ -2018,24 +2018,34 @@ def _stage_glm_smoke_artifact(tmp_path, monkeypatch, plan, payload):
 
 
 @pytest.mark.parametrize("bad_hash", [False, True])
-def test_passed_glm_cell_with_oversized_warmup_can_start_a_new_attempt(tmp_path, monkeypatch, bad_hash):
+@pytest.mark.parametrize(
+    ("phase", "field"), [("prefill", "wall_time"), ("prefill", "end_monotonic"), ("decode", "end_monotonic")]
+)
+def test_passed_glm_cell_with_oversized_warmup_can_start_a_new_attempt(tmp_path, monkeypatch, phase, field, bad_hash):
     from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
     from . import test_fpm_glm53flash_native_collection as nc
     from .test_fpm_runtime_memory import _glm_plan
 
-    plan = _glm_plan(tmp_path, worker_type="prefill")
+    plan = _glm_plan(tmp_path, worker_type=phase)
     (cell,) = plan.cells
-    payload = nc.glm_native_payload("prefill", points=[nc.PREFILL_COLD, nc.PREFILL_CACHED])
+    points = [nc.PREFILL_COLD, nc.PREFILL_CACHED] if phase == "prefill" else nc.DECODE_POINTS
+    payload = nc.glm_native_payload(phase, points=points)
     payload["execution_identity"] = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
     artifact, passed = _stage_glm_smoke_artifact(tmp_path, monkeypatch, plan, payload)
     assert passed["smoke"]["status"] == "passed"
     record = json.loads(artifact.read_bytes())
-    nc._oversize_first_warmup_wall_time(record, artifact)
     if bad_hash:
         record["serving_config"].update(block_size=1088, hash_block_size=1088)
+        nc.write_glm_rank(artifact.parent, record)
+    nc._oversize_first_warmup_time(record, artifact, field)
     artifact.write_text(json.dumps(record))
-    _check_glm_smoke_retry(tmp_path, monkeypatch, plan, passed, "missing or invalid forward for warmup 0")
+    diagnostic = "missing or invalid forward for warmup 0"
+    if field == "end_monotonic":
+        diagnostic = "benchmark_sample contradicts its local timing interval"
+        if bad_hash:
+            diagnostic = f"expected 2176, found 1088: {artifact}. {diagnostic}"
+    _check_glm_smoke_retry(tmp_path, monkeypatch, plan, passed, diagnostic)
 
 
 def _glm_cell_to_recover(tmp_path: Path, *, status: str, attempt_id: str = "attempt-1", legacy_plan: bool = False):

@@ -522,19 +522,19 @@ def _forward_interval(timing: object, wall_time: float) -> tuple[float | None, f
     if not isinstance(timing, dict) or timing.get("basis") not in {"schedule_to_output", "inter_output"}:
         raise ValueError("benchmark_sample has invalid timing basis")
     start, end = timing.get("start_monotonic"), timing.get("end_monotonic")
-    if (
-        type(end) not in {int, float}
-        or not math.isfinite(end)
-        or (
-            start is not None
-            and (
-                type(start) not in {int, float}
-                or not math.isfinite(start)
-                or start > end
-                or not math.isclose(end - start, wall_time, rel_tol=1e-9, abs_tol=1e-9)
+    try:
+        valid = type(end) in {int, float} and math.isfinite(end)
+        if valid and start is not None:
+            valid = (
+                type(start) in {int, float}
+                and math.isfinite(start)
+                and start <= end
+                and math.isclose(end - start, wall_time, rel_tol=1e-9, abs_tol=1e-9)
             )
-        )
-    ):
+    except OverflowError:
+        # A JSON integer or the difference of two integer timestamps can exceed the range of a float.
+        valid = False
+    if not valid:
         raise ValueError("benchmark_sample contradicts its local timing interval")
     return start, end
 

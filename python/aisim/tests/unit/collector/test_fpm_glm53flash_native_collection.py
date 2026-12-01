@@ -770,11 +770,13 @@ def _rewrite_sidecar(payload: dict, sidecar: Path, lines: list[bytes]) -> None:
     manifest.update(sha256=hashlib.sha256(raw).hexdigest(), records=len(lines))
 
 
-def _oversize_first_warmup_wall_time(payload: dict, artifact: Path) -> None:
+def _oversize_first_warmup_time(payload: dict, artifact: Path, field: str) -> None:
     sidecar = artifact.with_suffix(".repetitions.jsonl")
     lines = sidecar.read_bytes().splitlines()
     first = json.loads(lines[0])
-    first["repetitions"][0]["fpms"][0]["wall_time"] = 10**400
+    forward = first["repetitions"][0]["fpms"][0]
+    target = forward if field == "wall_time" else forward["benchmark_sample"]["timing"]
+    target[field] = 10**400
     lines[0] = json.dumps(first).encode()
     _rewrite_sidecar(payload, sidecar, lines)
     payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(lines[0]).hexdigest()
@@ -787,7 +789,7 @@ def test_glm_oversized_warmup_wall_time_is_an_invalid_measurement(tmp_path, phas
     payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
     _glm_producer_shape(tmp_path)(phase, payload)
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
-    _oversize_first_warmup_wall_time(payload, artifact)
+    _oversize_first_warmup_time(payload, artifact, "wall_time")
     artifact.write_text(json.dumps(payload))
 
     with pytest.raises(native_artifact._InvalidGlmMeasurement) as error:
@@ -795,6 +797,23 @@ def test_glm_oversized_warmup_wall_time_is_an_invalid_measurement(tmp_path, phas
     assert "missing or invalid forward for warmup 0" in str(error.value)
     if bad_hash:
         assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(-(10**400), 1), (0, 10**400), (-(10**308), 10**308), (-1e308, 1e308)],
+    ids=["start", "end", "integer-duration", "float-duration"],
+)
+def test_forward_interval_rejects_unrepresentable_clocks_and_durations(start, end):
+    timing = {"basis": "schedule_to_output", "start_monotonic": start, "end_monotonic": end}
+    with pytest.raises(ValueError, match="benchmark_sample contradicts its local timing interval"):
+        native_artifact._forward_interval(timing, 0.0101)
+
+
+def test_forward_interval_preserves_the_difference_between_large_integer_clocks():
+    start = 10**300
+    timing = {"basis": "schedule_to_output", "start_monotonic": start, "end_monotonic": start + 1}
+    assert native_artifact._forward_interval(timing, 1) == (start, start + 1)
 
 
 @pytest.mark.parametrize(
