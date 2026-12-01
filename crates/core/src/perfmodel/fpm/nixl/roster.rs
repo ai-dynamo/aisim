@@ -2826,6 +2826,7 @@ pub(super) fn handoff_backends_fit(
     let workers = rosters.iter().flat_map(|r| r.iter());
     let mut first = BTreeSet::new();
     let mut packed = BTreeSet::new();
+    let mut complete = BTreeMap::<_, BTreeSet<_>>::new();
     for w in workers {
         let layouts = hash_layouts(w);
         if layouts & super::layout::LAYER_FIRST != 0 {
@@ -2836,8 +2837,23 @@ pub(super) fn handoff_backends_fit(
             }
         }
         if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
-            packed.extend(w.packed_keys(by_class));
+            let keys = w.packed_keys(by_class);
+            if layouts & super::layout::LAYER_FIRST == 0
+                && let [key] = keys.as_slice()
+                && key.exact
+                && key.classes.is_some_and(|classes| classes.complete)
+                && let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0))
+            {
+                complete.entry(rank).or_default().insert(*key);
+            }
+            packed.extend(keys);
         }
+    }
+    if !complete
+        .values()
+        .all(super::backend_names::common_class_wire)
+    {
+        return false;
     }
     // Pairwise overlap does not guarantee one hash for three or more DP peers.
     // Use every concrete wire of a bounded case or class inventory as a candidate.
@@ -3143,6 +3159,19 @@ mod tests {
             ));
         }
         assert!(!fits(&[a, b], &[c]));
+
+        // These complete class counts each admit thousands of assignments.
+        // The remote can match either prefix, but only one wire on the same TP rank.
+        let left = worker(0, &["A,B", "C", "D", "E", "F", "G", "H"], Some(14));
+        let other = worker(1, &["A,A,B", "C", "D", "E", "F", "G", "H"], Some(13));
+        let peer = [worker(
+            0,
+            &["A", "B", "C", "D", "E", "F", "G", "H"],
+            Some(15),
+        )];
+        assert!(fits(std::slice::from_ref(&left), &peer));
+        assert!(fits(std::slice::from_ref(&other), &peer));
+        assert!(!fits(&[left, other], &peer));
     }
 
     #[test]

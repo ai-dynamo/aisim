@@ -740,15 +740,6 @@ impl Worker {
                         == Some(false)),
             ..Self::with_backends(&rank["attention_backend"])
         };
-        if rank["runtime"]["version"]
-            .as_str()
-            .or(rank["backend_version"].as_str())
-            .map(FpmRuntimeMemoryConfig::modeled_release)
-            == Some("0.31.0")
-            && let Some(names) = worker.recorded_backend_sets.first()
-        {
-            worker.backend_class_count = backend_names::ClassCount::observed(rank, names);
-        }
         if worker.is_bare_backend_list() {
             // Fresh raw evidence identifies this as one worker, even without its coordinates.
             worker.unphased_backend_sets.insert(worker.backends.clone());
@@ -1194,6 +1185,7 @@ impl NixlIdentity {
             records.iter(),
             architecture,
             None,
+            None,
         )?))
     }
 
@@ -1201,6 +1193,7 @@ impl NixlIdentity {
         records: impl Iterator<Item = &'a Value> + Clone,
         architecture: Option<&str>,
         envelope: Option<&'a Value>,
+        observed_version: Option<&str>,
     ) -> Result<Vec<Worker>, AicError> {
         let source = envelope.filter(|entry| roster::identified_source(entry));
         let field = |row: &'a Value, key: &str| {
@@ -1295,11 +1288,27 @@ impl NixlIdentity {
                     *saved = saved.intersect(layout)?;
                 }
             }
-            workers.push((key, worker));
+            workers.push((key, engine, row, worker));
         }
         Ok(workers
             .into_iter()
-            .map(|(key, mut worker)| {
+            .map(|(key, engine, row, mut worker)| {
+                // The installed release can be recorded once for the source or the TP executor.
+                let installed = row["runtime"]["version"]
+                    .as_str()
+                    .filter(|s| known(s))
+                    .or_else(|| engine.and_then(|id| versions.get(&id)?.as_deref()))
+                    .or(observed_version);
+                // Selected runtime memory may supply the release after this projection.
+                // Retain complete class evidence until its version-specific rule is selected.
+                if installed
+                    .or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
+                    .is_none_or(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0")
+                    && let Some(names) = worker.recorded_backend_sets.first()
+                {
+                    worker.backend_class_count = backend_names::ClassCount::observed(row, names);
+                    worker.runtime_version = installed.map(str::to_owned);
+                }
                 if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
@@ -1621,6 +1630,7 @@ impl NixlIdentity {
                 {
                     return Err(roster::invalid());
                 }
+                worker.backend_class_count = worker.backend_class_count.filter(|n| n.complete);
                 worker.backends.sort_unstable();
                 worker.backends.dedup();
                 worker.unphased_backend_union =
@@ -1784,6 +1794,7 @@ impl NixlIdentity {
                     .filter(|r| matches!(r["kind"].as_str(), Some("worker" | "scheduler"))),
                 self.architecture.as_deref(),
                 Some(entry),
+                self.version.as_deref(),
             )?);
         }
         let count = self.workers.len() - start;
@@ -2946,16 +2957,7 @@ impl NixlIdentity {
             .or(decode.version.as_deref())
             .or(self.modeled_version.as_deref())
             .or(decode.modeled_version.as_deref())
-            .map(FpmRuntimeMemoryConfig::modeled_release)
-            .map_or_else(
-                || {
-                    self.workers
-                        .iter()
-                        .chain(&decode.workers)
-                        .any(|w| w.backend_class_count.is_some())
-                },
-                |v| v == "0.31.0",
-            );
+            .is_some_and(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0");
         let excludes_backend = |p: &Worker, d: &Worker| {
             if checked != Some(TransferMode::Push) {
                 return p.excludes_first(d, checked == Some(TransferMode::Pull));

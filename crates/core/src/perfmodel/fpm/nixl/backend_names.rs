@@ -16,7 +16,7 @@ pub(super) fn folded<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String>
 
 /// On 0.31 NIXL takes one name per distinct static attention class. The GPU
 /// runner uses the same layer getter unless FastPrefill substitutes a wrapper.
-/// Group ownership can prove a minimum even when the full static context was lost.
+/// Cacheless attention layers are absent from the GPU cache groups.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(super) struct ClassCount {
     pub count: usize,
@@ -32,6 +32,9 @@ impl ClassCount {
         {
             return None;
         }
+        let context = rank
+            .pointer("/resolved_config/compilation_config/static_forward_context")?
+            .as_object()?;
         let groups = rank["attention_groups"].as_array()?;
         let mut layers = BTreeMap::new();
         let mut classes = BTreeSet::new();
@@ -68,20 +71,13 @@ impl ClassCount {
                 }
             }
         }
-        // NIXL inspects all attention layers in static_forward_context, including
-        // layers outside the physical cache. A complete static inventory bounds
-        // the count above. Physical group membership alone only bounds it below.
-        let context = rank
-            .pointer("/resolved_config/compilation_config/static_forward_context")
-            .and_then(Value::as_object);
-        if context.is_some_and(|ctx| layers.keys().any(|name| !ctx.contains_key(*name))) {
-            return None;
-        }
-        let complete = context.is_some_and(|ctx| ctx.len() == layers.len());
-        (complete || classes.len() > names.len()).then_some(Self {
-            count: classes.len(),
-            complete,
-        })
+        // A cacheless layer can supply another class and an unrecorded name.
+        // Only a complete static inventory proves the hash's class multiplicity.
+        (context.len() == layers.len() && layers.keys().all(|name| context.contains_key(*name)))
+            .then_some(Self {
+                count: classes.len(),
+                complete: true,
+            })
     }
 }
 
@@ -291,6 +287,91 @@ impl Key<'_> {
         }
         possible_join(self, other)
     }
+}
+
+/// Complete 0.31 inventories can encode many sorted wires when several classes
+/// share a name. Advance all of them over the same comma-delimited components;
+/// each name must occur once and only the remaining classes can repeat it.
+pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
+    if keys.len() < 2 {
+        return true;
+    }
+    // Without embedded commas the wire uniquely determines its names and class count.
+    if keys
+        .iter()
+        .all(|key| key.names.iter().all(|n| !n.contains(',')))
+    {
+        return false;
+    }
+    let mut budget = 65_536usize;
+    let mut inventories = Vec::new();
+    for key in keys {
+        let mut names = Vec::new();
+        for name in key.names {
+            let Some(left) = budget.checked_sub(name.len() + 1) else {
+                return true;
+            };
+            budget = left;
+            names.push(name.split(',').collect::<Vec<_>>());
+        }
+        inventories.push((names, key.classes.unwrap().count));
+    }
+    // Each position records the name, its next component, and the number of
+    // classes consumed including this name. Equal positions share all suffixes.
+    let mut pending = vec![vec![vec![(0usize, 0usize, 1usize)]; keys.len()]];
+    while let Some(workers) = pending.pop() {
+        if workers
+            .iter()
+            .zip(&inventories)
+            .all(|(states, (names, _))| states.iter().any(|&(name, _, _)| name == names.len()))
+        {
+            return true;
+        }
+        let mut common = BTreeMap::<_, Vec<Vec<_>>>::new();
+        for (w, (states, (names, count))) in workers.iter().zip(&inventories).enumerate() {
+            let mut next = BTreeMap::<_, Vec<_>>::new();
+            for &(i, part, used) in states {
+                let Some(left) = budget.checked_sub(1) else {
+                    // Large ambiguous archives keep their possible common wire.
+                    return true;
+                };
+                budget = left;
+                let Some(name) = names.get(i) else { continue };
+                let positions = next.entry(name[part]).or_default();
+                if part + 1 < name.len() {
+                    positions.push((i, part + 1, used));
+                } else {
+                    if count - used > names.len() - i - 1 {
+                        positions.push((i, 0, used + 1));
+                    }
+                    if i + 1 < names.len() {
+                        positions.push((i + 1, 0, used + 1));
+                    } else if used == *count {
+                        positions.push((names.len(), 0, used));
+                    }
+                }
+            }
+            for positions in next.values_mut() {
+                positions.sort_unstable();
+                positions.dedup();
+            }
+            if w == 0 {
+                common.extend(next.into_iter().map(|(part, states)| (part, vec![states])));
+            } else {
+                common.retain(|part, workers| {
+                    next.remove(part).is_some_and(|states| {
+                        workers.push(states);
+                        true
+                    })
+                });
+            }
+            if common.is_empty() {
+                break;
+            }
+        }
+        pending.extend(common.into_values());
+    }
+    false
 }
 
 fn historical_wires_overlap(left: &Key, right: &Key) -> Option<bool> {

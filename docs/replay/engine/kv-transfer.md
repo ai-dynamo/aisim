@@ -117,8 +117,9 @@ checks the handshake on decode before sending the registration and on prefill
 before transferring those blocks. A request with zero remote tokens skips the
 registration. The worker hashes the first backend name for a layer-outer cache. For a block-outer Push cache,
 vLLM 0.31 takes one name per distinct attention class. Versions 0.32 and 0.33
-take each distinct name once. Replay uses recorded class ownership when available
-and accepts older observations when multiple class counts remain possible.
+take each distinct name once. Replay checks the 0.31 class count when the recorded
+static attention layers match the initialized cache groups and FastPrefill is disabled.
+Older captures can omit cacheless attention layers and leave the class count unknown.
 The worker sorts the case-sensitive names and joins them with unescaped commas.
 For example, `["A", "B,C"]` and `["A,B", "C"]` both
 produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different

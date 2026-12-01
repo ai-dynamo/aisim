@@ -3092,7 +3092,18 @@ def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
 def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
     from aisim import _runtime
 
-    def observe(phase, names, classes, *, fast=False, incomplete=False, static=False):
+    def observe(
+        phase,
+        names,
+        classes,
+        *,
+        fast=False,
+        incomplete=False,
+        static=True,
+        cacheless=False,
+        version_at="worker",
+        old_count=None,
+    ):
         worker = {
             "kind": "worker",
             "configuration": "tp1",
@@ -3124,26 +3135,53 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
             worker["resolved_config"]["compilation_config"] = {
                 "static_forward_context": {f"layer{i}": {} for i in range(len(classes))}
             }
+            if cacheless:
+                worker["resolved_config"]["compilation_config"]["static_forward_context"]["encoder"] = {}
         data = {"artifacts": [{"evidence": worker}]}
+        row = None
+        if version_at == "entry":
+            data["runtime"] = worker.pop("runtime")
+        elif version_at in ("memory", "unmeasured"):
+            del worker["runtime"]
+            if version_at == "memory":
+                row = ("bf16", version.split("+")[0], version, 1)
         if compact:
-            data = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(data)))}
-        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"))
+            rows = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            if old_count is not None:
+                rows[0]["backend_class_count"] = {"count": old_count, "complete": False}
+                rows = json.loads(
+                    _runtime.nixl_worker_observations(json.dumps({"artifacts": [], "worker_observations": rows}))
+                )
+                assert "backend_class_count" not in rows[0]
+            data = {"worker_observations": rows}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"), row)
 
-    prefill = observe("prefill", ["INDEXER", "indexer"], ["A", "B"])
+    prefill_args = ("prefill", ["INDEXER", "indexer"], ["A", "B"])
     distinct = ("decode", "INDEXER,indexer", ["C", "D"])
-    # 0.31 hashes the name of each distinct class. 0.32 and 0.33 deduplicate the names.
-    assert (prefill.requirement(observe(*distinct)) is not None) == version.startswith("0.31.")
-    assert prefill.requirement(observe("decode", "INDEXER,indexer", ["C", "C"])) is None
+    # 0.31 hashes one name per static class. Later releases deduplicate the names.
+    for version_at in ("worker", "entry", "memory", "unmeasured"):
+        prefill = observe(*prefill_args, version_at=version_at)
+        decode = observe(*distinct, version_at=version_at)
+        assert (prefill.requirement(decode) is not None) == (version_at != "unmeasured" and version.startswith("0.31."))
+        same = observe("decode", "INDEXER,indexer", ["C", "C"], version_at=version_at)
+        assert prefill.requirement(same) is None
+
+    # Hidden cacheless layers can yield an equal handshake for these exact physical groups.
+    older = observe(*prefill_args, static=False)
+    assert older.requirement(observe(*distinct, static=False)) is None
+    if compact and version.startswith("0.31."):
+        assert older.requirement(observe(*distinct, static=False, old_count=2)) is None
+    prefill = observe(*prefill_args)
     for unknown in [
         observe(*distinct, fast=True),
         observe(*distinct, incomplete=True),
+        observe(*distinct, cacheless=True),
         observe("decode", "INDEXER,indexer", []),
     ]:
         assert prefill.requirement(unknown) is None
 
-    # All three workers report X. Only a complete static inventory also bounds the class count above.
-    one = observe("prefill", "X", ["A"], static=True)
-    two = observe("decode", "X", ["C", "D"], static=True)
+    one = observe("prefill", "X", ["A"])
+    two = observe("decode", "X", ["C", "D"])
     assert (one.requirement(two) is not None) == version.startswith("0.31.")
     assert observe("prefill", "X", []).requirement(two) is None
 
