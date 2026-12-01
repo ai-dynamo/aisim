@@ -648,9 +648,9 @@ class SearchSpace(BaseModel):
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
     # SGLang Gated DeltaNet kernel lanes, fixed for every candidate; None keeps
-    # SGLang's default lane.
-    linear_attention_prefill_backend: Literal["triton", "flashinfer"] | None = None
-    linear_attention_decode_backend: Literal["triton", "flashinfer"] | None = None
+    # SGLang's default lane. They require an SGLang-only search.
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -940,6 +940,13 @@ class SearchSpace(BaseModel):
 
         return normalize_kernel_source(value, "moe_kernel_source")
 
+    @field_validator("linear_attention_prefill_backend", "linear_attention_decode_backend")
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
+
     @model_validator(mode="after")
     def _validate_estimator_controls(self):
         from aisim_core.sdk.common import resolve_transfer_policy
@@ -1067,6 +1074,15 @@ class SearchSpace(BaseModel):
     def _validate_engine_controls(self):
         if self.decode_radix_cache and "sglang" not in self.backend:
             raise ValueError("decode_radix_cache requires a search with backend=sglang")
+        # Every candidate builds its estimator with the lanes, and only SGLang
+        # accepts them: another searched backend would fail every candidate.
+        lanes = [
+            name
+            for name in ("linear_attention_prefill_backend", "linear_attention_decode_backend")
+            if getattr(self, name) is not None
+        ]
+        if lanes and set(self.backend) != {"sglang"}:
+            raise ValueError(f"{', '.join(lanes)} require a search with backend=sglang only, got {self.backend}")
         if self.decode_radix_cache and "disagg" in self.deployment_mode:
             if not self.decode_enable_prefix_caching:
                 raise ValueError("decode_radix_cache requires decode_enable_prefix_caching=true for SGLang decode")

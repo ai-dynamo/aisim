@@ -45,15 +45,16 @@ def normalize_kernel_source(value: str | None, field_name: str) -> str | None:
     return value
 
 
-# SGLang ``--linear-attn-{prefill,decode}-backend`` values AISim models. The
-# Rust core owns the lane semantics (``StateSpaceTable::gdn_lane``).
-LINEAR_ATTENTION_BACKENDS = ("triton", "flashinfer")
-
-
 def normalize_linear_attention_backend(value: str | None, field_name: str) -> str | None:
-    """Validate an optional SGLang linear-attention kernel lane selector."""
+    """Validate an optional SGLang ``--linear-attn-{prefill,decode}-backend`` lane selector.
+
+    The lane names and their semantics are owned by the Rust core
+    (``StateSpaceTable::gdn_lane``); every Python surface validates here.
+    """
     if value is None:
         return None
+    from aisim_core._native import LINEAR_ATTENTION_BACKENDS
+
     if value not in LINEAR_ATTENTION_BACKENDS:
         choices = ", ".join(repr(choice) for choice in LINEAR_ATTENTION_BACKENDS)
         raise ValueError(f"{field_name} must be one of {choices} or None, got {value!r}.")

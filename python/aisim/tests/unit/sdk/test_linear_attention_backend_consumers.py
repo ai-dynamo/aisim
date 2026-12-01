@@ -205,6 +205,31 @@ def test_best_available_rejects_unsupported_lanes_before_selection(controls, mes
         RustForwardPassPerfModel.best_available(_canonical(**controls))
 
 
+def test_lanes_change_the_estimate_and_the_default_matches_sglang_on_hopper():
+    """End to end through best_available: H200 (SM90, FP32 state, 128/128 heads)
+    defaults its GDN prefill to FlashInfer, so the default estimate equals the
+    explicit FlashInfer one and differs from the explicit Triton one."""
+    from aisim.sdk.perf_database import get_database
+
+    if get_database("h200_sxm", "sglang", "0.5.23", allow_unlisted_version=True) is None:
+        pytest.skip("h200_sxm/sglang/0.5.23 data missing")
+    prefill = {"version": 1, "scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 4096}}
+
+    def estimate(**lanes):
+        model = RustForwardPassPerfModel.best_available(_canonical(**lanes))
+        try:
+            return model.estimate_forward_pass_time_ms(prefill)
+        finally:
+            model.close()
+
+    default = estimate()
+    flashinfer = estimate(linear_attention_prefill_backend="flashinfer")
+    triton = estimate(linear_attention_prefill_backend="triton")
+    assert default is not None and triton is not None
+    assert default == flashinfer
+    assert triton != default
+
+
 def test_sglang_refuses_flashinfer_decode_with_fp32_state_on_blackwell():
     # The bundled Qwen3.5 config pins a float32 SSM state; SGLang refuses an
     # explicit FlashInfer decode for it on SM100+, and so does the engine.
@@ -332,6 +357,21 @@ def test_sweeper_fixes_lanes_for_every_candidate(monkeypatch):
     assert {field: getattr(request, field) for field in FIELDS} == LANES
     config = resolver.resolve_candidate(sample)["agg"].config
     assert {field: config[field] for field in FIELDS} == LANES
+
+
+@pytest.mark.parametrize("backends", [["vllm"], ["trtllm"], ["sglang", "vllm"]])
+def test_sweeper_rejects_lanes_outside_an_sglang_only_search(backends):
+    with pytest.raises(ValueError, match="require a search with backend=sglang only"):
+        SearchSpace(
+            model_name=QWEN35, hardware_sku="h200_sxm", backend=backends, linear_attention_decode_backend="triton"
+        )
+    SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=backends)
+
+
+def test_python_lane_names_come_from_the_core():
+    from aisim_core._native import LINEAR_ATTENTION_BACKENDS
+
+    assert LINEAR_ATTENTION_BACKENDS == ("triton", "flashinfer")
 
 
 def test_sweeper_rejects_invalid_lane_and_afd_roles():

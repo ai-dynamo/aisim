@@ -8,6 +8,7 @@ _MoeCommFallbackMetadata = tuple[_MoeCommFallbackPayload, list[_MoeCommFallbackP
 _PerOpValueWithMetadata = tuple[str, float, float, str, _MoeCommFallbackMetadata | None]
 
 AFD_DEFAULT_ROUTING_LOCATION: str
+LINEAR_ATTENTION_BACKENDS: tuple[str, ...]
 
 def validate_afd_routing_location(location: str) -> None: ...
 def validate_afd_attention_tp(a_tp_size: int) -> None: ...

@@ -1092,14 +1092,21 @@ class EstimatorPolicyConfig(StrictModel):
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
     # SGLang Gated DeltaNet kernel lanes; None keeps SGLang's default.
-    linear_attention_prefill_backend: Literal["triton", "flashinfer"] | None = None
-    linear_attention_decode_backend: Literal["triton", "flashinfer"] | None = None
+    linear_attention_prefill_backend: str | None = None
+    linear_attention_decode_backend: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
     kvcache_quant_mode: str | None = None
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
+
+    @field_validator("linear_attention_prefill_backend", "linear_attention_decode_backend")
+    @classmethod
+    def _validate_linear_attention_backend(cls, value, info):
+        from aisim_core.sdk.config import normalize_linear_attention_backend
+
+        return normalize_linear_attention_backend(value, info.field_name)
 
     @model_validator(mode="after")
     def _validate_engine_controls(self):

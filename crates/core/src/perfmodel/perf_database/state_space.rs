@@ -161,6 +161,13 @@ pub enum GdnLane {
 }
 
 impl GdnLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Triton => "triton",
+            Self::FlashInfer => "flashinfer",
+        }
+    }
+
     /// Parse an explicit lane selector. `field` names the rejected setting.
     pub fn parse(field: &str, value: &str) -> Result<Self, AicError> {
         match value {
@@ -215,10 +222,13 @@ impl SglangGdnLaneFacts {
         head_k_dim: u32,
         head_v_dim: u32,
     ) -> Result<GdnLane, AicError> {
+        // The chunk bound: SM9's 32768 tokens admits every default SGLang
+        // derives (2048-16384, or 4096 without a memory reading), so only SM10
+        // depends on the GPU memory.
         let (state_dtype, max_chunk) = match self.sm_major {
-            Some(9) => ("float32", 32768),
+            Some(9) => ("float32", None),
             // SGLang also requires CUDA >= 13 here; AISim assumes it.
-            Some(10) => ("bfloat16", 8192),
+            Some(10) => ("bfloat16", Some(8192)),
             _ => return Ok(GdnLane::Triton),
         };
         if !self.flashinfer_prefill_default
@@ -228,10 +238,13 @@ impl SglangGdnLaneFacts {
         {
             return Ok(GdnLane::Triton);
         }
+        let Some(max_chunk) = max_chunk else {
+            return Ok(GdnLane::FlashInfer);
+        };
         let chunk = self.default_chunked_prefill_size.ok_or_else(|| {
             AicError::InvalidEngineConfig(
-                "SGLang's default GDN prefill backend depends on the default chunked prefill \
-                 size, which needs gpu.mem_capacity in the system spec; set \
+                "SGLang's default SM10 GDN prefill backend depends on the default chunked \
+                 prefill size, which needs gpu.mem_capacity in the system spec; set \
                  linear_attention_prefill_backend explicitly"
                     .into(),
             )
@@ -549,6 +562,26 @@ impl StateSpaceTable {
                 None => Ok(None),
             },
         }
+    }
+
+    /// The resolved SGLang lane and the exact label a lane-dependent GDN
+    /// kernel (the context scan or the decode recurrence) reads; `None` for
+    /// the convolutions and on other backends. Diagnostics name this label,
+    /// which differs from the op's logical kernel on the FlashInfer lane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_lane_label(
+        &self,
+        kernel_source: &str,
+        phase: &str,
+        requested: Option<&str>,
+        mamba_ssm_dtype: &str,
+        head_k_dim: u32,
+        head_v_dim: u32,
+    ) -> Result<Option<(GdnLane, &'static str)>, AicError> {
+        let lane = self.gdn_lane(phase, requested, mamba_ssm_dtype, head_k_dim, head_v_dim)?;
+        Ok(lane.and_then(|lane| {
+            sglang_lane_label(kernel_source, phase, lane).map(|label| (lane, label))
+        }))
     }
 
     /// GDN latency for a layer instance. Same engine resolution as Mamba2
@@ -2419,23 +2452,41 @@ mod tests {
                 .unwrap(),
             Some(GdnLane::Triton)
         );
-        // The chunk-dependent default needs the GPU memory.
-        let no_memory = StateSpaceTable::with_sources(
-            PathBuf::from("test-data"),
-            "sglang",
-            "0.5.23",
-            Some(90),
-            None,
-            &SourceResolver::fixed(PerfDbSources::default()),
-        )
-        .unwrap();
-        let error = no_memory
-            .gdn_lane("context", None, "float32", 128, 128)
+        // Every SGLang default chunk is within SM9's 32768-token bound, so a
+        // Hopper system without the GPU memory still resolves FlashInfer.
+        let no_memory = |sm| {
+            StateSpaceTable::with_sources(
+                PathBuf::from("test-data"),
+                "sglang",
+                "0.5.23",
+                Some(sm),
+                None,
+                &SourceResolver::fixed(PerfDbSources::default()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            no_memory(90)
+                .gdn_lane("context", None, "float32", 128, 128)
+                .unwrap(),
+            Some(GdnLane::FlashInfer)
+        );
+        // SM10's 8192-token bound makes the default depend on the memory.
+        let blackwell = no_memory(100);
+        let error = blackwell
+            .gdn_lane("context", None, "bfloat16", 128, 128)
             .unwrap_err();
         assert!(error.to_string().contains("gpu.mem_capacity"), "{error}");
         assert_eq!(
-            no_memory
-                .gdn_lane("context", Some("triton"), "float32", 128, 128)
+            blackwell
+                .gdn_lane("context", Some("triton"), "bfloat16", 128, 128)
+                .unwrap(),
+            Some(GdnLane::Triton)
+        );
+        // Without a BF16 state the SM10 default is Triton whatever the chunk.
+        assert_eq!(
+            blackwell
+                .gdn_lane("context", None, "float32", 128, 128)
                 .unwrap(),
             Some(GdnLane::Triton)
         );

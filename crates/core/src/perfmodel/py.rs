@@ -34,7 +34,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyType;
+use pyo3::types::{PyTuple, PyType};
 
 use crate::common::error::AicError;
 use crate::perfmodel::EngineConfig;
@@ -2884,6 +2884,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "AFD_DEFAULT_ROUTING_LOCATION",
         crate::AfdRoutingLocation::default().as_str(),
+    )?;
+    // The SGLang linear-attention lane names; Python validates against these.
+    m.add(
+        "LINEAR_ATTENTION_BACKENDS",
+        PyTuple::new(
+            m.py(),
+            crate::perf_database::state_space::LINEAR_ATTENTION_BACKENDS,
+        )?,
     )?;
     m.add_function(wrap_pyfunction!(validate_afd_routing_location, m)?)?;
     m.add_function(wrap_pyfunction!(validate_afd_attention_tp, m)?)?;

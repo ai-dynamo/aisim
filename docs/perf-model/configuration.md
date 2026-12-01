@@ -177,14 +177,24 @@ Unset, AISim resolves SGLang v0.5.23's defaults from the system and the model:
   AISim does not know a deployment's `--chunked-prefill-size`, so it assumes the
   default SGLang derives from GPU memory (`gpu.mem_capacity`): 2048 tokens below
   20 GiB, 4096 below 60 GiB, 8192 below 160 GiB (H100, H200) and 16384 from
-  160 GiB (B200, B300, GB200, GB300). It does not divide that default by the
-  attention-DP size as SGLang does, and it assumes CUDA 13 or later on SM10,
-  which SGLang requires for this lane. With the bundled `float32` Qwen3.5
-  configurations, Hopper therefore prefills on FlashInfer and Blackwell on
-  Triton. Set the field when a deployment differs. A system without
-  `gpu.mem_capacity` must set it when the chunk size decides the lane.
+  160 GiB (B200, B300, GB200, GB300). Every such default is within SM9's
+  bound, so only SM10 depends on it. AISim does not divide the default by the
+  attention-DP size as SGLang does, and a replay's `max_batched_tokens` (sent
+  to the engine as `sglang.chunked_prefill_size`) does not feed it either. It
+  also assumes CUDA 13 or later on SM10, which SGLang requires for this lane.
+  With the bundled `float32` Qwen3.5 configurations, Hopper therefore prefills
+  on FlashInfer and Blackwell on Triton. Set the field when a deployment
+  differs, for example an SM10 deployment with attention DP or an explicit
+  `--chunked-prefill-size`. An SM10 system without `gpu.mem_capacity` must set
+  it when a `bfloat16` state makes the chunk size decide the lane.
 - **Decode**: FlashInfer on SM major 10 with a `bfloat16` state, Triton
-  otherwise.
+  otherwise. SGLang's decode default, and its refusal of an explicit FlashInfer
+  decode below, compare the `--mamba-ssm-dtype` server flag (default unset),
+  not the model config. AISim uses the model's resolved `mamba_ssm_dtype`, so it
+  assumes the deployment passes `--mamba-ssm-dtype` matching the config, as the
+  InferenceX recipes do. A config that declares `bfloat16` but is served
+  without the flag decodes on Triton in SGLang; model it with
+  `linear_attention_decode_backend: triton`.
 
 An explicit value forces that lane. As in SGLang, an explicit `flashinfer`
 decode with a state other than `bfloat16` on SM major 10 or later fails when the
@@ -201,8 +211,14 @@ and never another lane because its rows exist:
 The convolutions do not depend on the lane: SGLang 0.5.21 and later read the
 fused decode convolution `fused_qkvzba_causal_conv1d_update_contiguous` on
 either lane. A missing label behaves like any GDN miss: `HYBRID` prices the
-operation at its SOL bound and `SILICON` readiness reports the missing data.
+operation at its SOL bound and `SILICON` readiness reports the missing label.
 vLLM and TRT-LLM keep their own physical-label resolution.
+
+The deployment generator renders a set lane as SGLang's
+`--linear-attn-prefill-backend` or `--linear-attn-decode-backend` on every
+worker, from SGLang 0.5.11 on (its first launch template with the flags), and
+emits nothing for an unset lane. It rejects a set lane for another backend or
+an older SGLang instead of dropping it.
 
 ### Selection and fallback
 

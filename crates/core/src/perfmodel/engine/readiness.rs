@@ -443,35 +443,61 @@ impl Availability<'_> {
     fn linear_attention(&self, op: &Op) -> Result<(), AicError> {
         use Op::*;
         let table = &self.db.state_space;
+        let mut lane_note = String::new();
         let (family, dir, name, kernel, phase, found) = match op {
             Mamba2(o) => (
                 "Mamba2",
                 "linear_attention",
                 "mamba2_perf.parquet",
-                &o.kernel_source,
+                o.kernel_source.as_str(),
                 &o.phase,
                 table.mamba2_has_kernel(&o.kernel_source, &o.phase)?,
             ),
-            Gdn(o) => (
-                "GDN",
-                "linear_attention",
-                "gdn_perf.parquet",
-                &o.kernel_source,
-                &o.phase,
-                table.gdn_has_kernel(
+            Gdn(o) => {
+                let requested = o.linear_attention_backend.as_deref();
+                let found = table.gdn_has_kernel(
                     &o.kernel_source,
                     &o.phase,
                     &o.mamba_ssm_dtype,
-                    o.linear_attention_backend.as_deref(),
+                    requested,
                     o.head_k_dim,
                     o.head_v_dim,
-                )?,
-            ),
+                )?;
+                // Name the label the lookup reads: an SGLang lane reads its
+                // own label, not the op's logical kernel.
+                let kernel = match table.gdn_lane_label(
+                    &o.kernel_source,
+                    &o.phase,
+                    requested,
+                    &o.mamba_ssm_dtype,
+                    o.head_k_dim,
+                    o.head_v_dim,
+                )? {
+                    Some((lane, label)) if label != o.kernel_source => {
+                        lane_note = format!(
+                            ", the SGLang {} lane of {} with a {} state,",
+                            lane.as_str(),
+                            o.kernel_source,
+                            o.mamba_ssm_dtype
+                        );
+                        label
+                    }
+                    _ => o.kernel_source.as_str(),
+                };
+                (
+                    "GDN",
+                    "linear_attention",
+                    "gdn_perf.parquet",
+                    kernel,
+                    &o.phase,
+                    found,
+                )
+            }
             Kda(o) => (
                 "KDA",
                 "kda",
                 "kda_perf.parquet",
-                &o.kernel_source,
+                o.kernel_source.as_str(),
                 &o.phase,
                 table.kda_has_kernel(&o.kernel_source, &o.phase)?,
             ),
@@ -489,7 +515,7 @@ impl Availability<'_> {
             .and_then(std::path::Path::parent)
             .unwrap_or(&self.db.data_root);
         Err(AicError::LinearAttentionDataMissing(format!(
-            "{family} SILICON data missing for kernel {kernel} ({phase}) in {dir}/{}/{}/{name} \
+            "{family} SILICON data missing for kernel {kernel} ({phase}){lane_note} in {dir}/{}/{}/{name} \
              under {}: the table is missing, empty, or has no rows for this kernel; HYBRID, \
              EMPIRICAL and SOL use the analytic estimate",
             self.db.backend,
@@ -2104,6 +2130,64 @@ mod tests {
             "chunk_gated_delta_rule",
             "context",
             DELTA_RULE_SHAPE,
+        );
+    }
+
+    #[test]
+    fn gdn_silicon_readiness_names_the_label_of_the_sglang_lane() {
+        use crate::operators::GdnOp;
+        // The Triton (logical) rows exist; the explicit FlashInfer prefill
+        // lane reads its own label, which the table lacks.
+        let root = systems();
+        state_space_rows(
+            &root
+                .path()
+                .join("data/b200_sxm/linear_attention/sglang/0.5.23/gdn_perf.parquet"),
+            "context",
+            &["chunk_gated_delta_rule"],
+            DELTA_RULE_SHAPE,
+        );
+        let scan = |lane: Option<&str>| {
+            Op::Gdn(GdnOp {
+                name: "context_gdn_scan".into(),
+                scale_factor: 1.0,
+                kernel_source: "chunk_gated_delta_rule".into(),
+                phase: "context".into(),
+                d_model: 2048,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 32,
+                head_v_dim: 128,
+                mamba_ssm_dtype: "float32".into(),
+                linear_attention_backend: lane.map(str::to_owned),
+            })
+        };
+        let db = linear_attention_db(root.path(), "sglang", "0.5.23", DatabaseMode::Silicon);
+        // B200's default prefill lane for an FP32 state is Triton.
+        validate(&db, [&scan(None)].into_iter()).unwrap();
+        validate(&db, [&scan(Some("triton"))].into_iter()).unwrap();
+        let result = validate(&db, [&scan(Some("flashinfer"))].into_iter());
+        assert_typed_miss(
+            result,
+            "gdn_perf.parquet",
+            "flashinfer_chunk_gated_delta_rule",
+            "context",
+        );
+        let Err(AicError::LinearAttentionDataMissing(message)) =
+            validate(&db, [&scan(Some("flashinfer"))].into_iter())
+        else {
+            unreachable!()
+        };
+        assert!(
+            message.contains(
+                "the SGLang flashinfer lane of chunk_gated_delta_rule with a float32 state"
+            ),
+            "{message}"
+        );
+        assert!(
+            !message.contains("kernel chunk_gated_delta_rule ("),
+            "{message}"
         );
     }
 

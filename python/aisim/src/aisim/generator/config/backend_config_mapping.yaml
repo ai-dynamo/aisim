@@ -240,6 +240,18 @@ parameters:
   sglang: attention-backend
   trtllm: null
 
+# SGLang Gated DeltaNet kernel lanes (Task linear_attention_{prefill,decode}_backend).
+# vLLM and TRT-LLM have no such selector; module_bridge rejects a set lane there.
+- param_key: linear_attention_prefill_backend
+  vllm: null
+  sglang: linear-attn-prefill-backend
+  trtllm: null
+
+- param_key: linear_attention_decode_backend
+  vllm: null
+  sglang: linear-attn-decode-backend
+  trtllm: null
+
 - param_key: elastic_ep_backend
   vllm: null
   sglang: elastic-ep-backend
