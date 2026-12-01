@@ -254,7 +254,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   lengths). `write_step_eval_records.py` renames the last two to the AISimLab step inputs `num_draft_tokens` and
   `accept_len` in the record's `inputs_json`.
 - `--gate` takes the nominal gate; a phase passes up to the gate plus one point, and the result keeps both.
-- Decode counters are packed by the verification width `nextn + 1` and prefill KV is the cached prefix, the
+- Decode counters are packed by the verification width (the speculative depth plus one: `nextn`, or the depth of
+  `speculation: {kind: mtp, params: {depth}}`; the two must agree and no other scheme is scored) and prefill KV is the cached prefix, the
   operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other

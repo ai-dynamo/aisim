@@ -147,6 +147,27 @@ def query(fpm, width, op_level=True):
     return {**fpm, "scheduled_requests": s}
 
 
+def speculation_depth(timing_config):
+    """The speculative depth (``nextn``) of a timing configuration; the verification width is this plus one.
+
+    The canonical identity is ``speculation: {"kind": "mtp", "params": {"depth": N}}``, with the legacy ``nextn`` as
+    the same depth (``MTPScheme.verify_width()`` is ``depth + 1``). ``kind`` ``none`` leaves ``nextn`` in force. Another
+    scheme has no phase definition here, and an MTP depth that disagrees with ``nextn`` is ambiguous: both are errors.
+    """
+    nextn = timing_config.get("nextn") or 0
+    speculation = timing_config.get("speculation")
+    if not speculation or speculation.get("kind") == "none":
+        return int(nextn)
+    if speculation.get("kind") != "mtp":
+        raise ValueError(f"speculation kind {speculation.get('kind')!r} is not supported: only MTP phases are defined")
+    depth = (speculation.get("params") or {}).get("depth")
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
+        raise ValueError(f"speculation mtp needs an integer depth of at least 1, got {depth!r}")
+    if nextn and int(nextn) != depth:
+        raise ValueError(f"speculation mtp depth {depth} and nextn {nextn} disagree; set one")
+    return depth
+
+
 def build_estimator(timing_config):
     """One estimator from the evaluated wheel; a reviewed collection pin may be absent from the query slots."""
     engine_step = runtime_module("aisim_core.sdk.rust_engine_step")
@@ -298,8 +319,8 @@ def spec_fields(fpm):
 def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, skip=None, op_level=True):
     """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``.
 
-    ``width`` is the verification width ``nextn + 1`` of the timing configuration. A decode or mixed step whose
-    recorded ``spec_num_draft_tokens`` (when the capture carries it) differs from it was captured with other
+    ``width`` is the verification width (``speculation_depth + 1``) of the timing configuration. A decode or mixed step
+    whose recorded ``spec_num_draft_tokens`` (when the capture carries it) differs from it was captured with other
     speculation than the model is configured for, so it is ``invalid`` instead of priced at the wrong width.
     Without speculation each iteration is one forward pass and its row is at ``level`` ``forward``. With speculation
     the iteration row is at ``level`` ``iteration`` (the recorded ``wall_time``, which E2E latency is made of), and a
@@ -626,14 +647,14 @@ def score(args):
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
     estimator = build_estimator(timing_config)
-    width = int(timing_config.get("nextn") or 0) + 1
+    width = speculation_depth(timing_config) + 1
     # the learned FPM reads captures as recorded; operation-level timing reads replay's query convention
     op_level = timing_config.get("estimation_mode") != LEARNED
     gates = parse_gates(args.gate)
     unproducible = sorted(set(gates) - set(forward_phases(width)))
     if unproducible:
         raise ValueError(
-            f"With nextn={width - 1} the forward-level phases are {', '.join(forward_phases(width))}; a "
+            f"With speculation depth {width - 1} the forward-level phases are {', '.join(forward_phases(width))}; a "
             f"{' and a '.join(f'{p} gate' for p in unproducible)} would judge nothing. Gate those phases instead."
         )
     phase_ops = parse_phase_ops(args.mtp_phase_ops)
@@ -740,7 +761,7 @@ def merge(args):
         definitions = {json.dumps(r["inputs"].get("phase_ops") or {}, sort_keys=True) for r in results}
         modes = {mode for r in results for mode in (r["inputs"].get("drop_shifted") or {None: None}).values()}
         # a plain cell times a prefill by the iteration's wall time, a speculative one by the extend device timer
-        speculative = {int(r["inputs"]["timing_config"].get("nextn") or 0) > 0 for r in results}
+        speculative = {speculation_depth(r["inputs"]["timing_config"]) > 0 for r in results}
         if len(definitions) > 1 or len(modes) > 1 or len(speculative) > 1:
             raise ValueError(
                 "Merge inputs define the forward-pass phases (--mtp-phase-ops) or drop shifted steps "

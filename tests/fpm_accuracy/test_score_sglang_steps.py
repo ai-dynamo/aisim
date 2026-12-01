@@ -1227,3 +1227,36 @@ def test_a_shard_that_appears_while_a_build_runs_is_never_overwritten(tmp_path, 
         )
         == 2
     )
+
+
+def test_the_speculation_depth_follows_the_canonical_identity_and_the_legacy_field():
+    mtp = {"kind": "mtp", "params": {"depth": 3}}
+    assert scorer.speculation_depth({}) == 0 and scorer.speculation_depth({"nextn": 3}) == 3
+    assert scorer.speculation_depth({"speculation": mtp}) == 3
+    assert scorer.speculation_depth({"nextn": 3, "speculation": mtp}) == 3  # the same depth twice is not a conflict
+    assert scorer.speculation_depth({"nextn": 2, "speculation": {"kind": "none"}}) == 2
+    assert scorer.speculation_depth({"speculation": None, "nextn": None}) == 0
+    with pytest.raises(ValueError, match="disagree"):
+        scorer.speculation_depth({"nextn": 2, "speculation": mtp})
+    with pytest.raises(ValueError, match="only MTP"):
+        scorer.speculation_depth({"speculation": {"kind": "ngram", "params": {"depth": 3}}})
+    for depth in (0, -1, 2.5, "3", None, True):
+        with pytest.raises(ValueError, match="integer depth"):
+            scorer.speculation_depth({"speculation": {"kind": "mtp", "params": {"depth": depth}}})
+
+
+def test_a_canonical_mtp_configuration_scores_the_speculative_phases(tmp_path, monkeypatch):
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    records = [fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)] * 3
+    canonical = {"kind": "mtp", "params": {"depth": 3}}
+    results = {}
+    for name, config in (("legacy", {"nextn": 3}), ("canonical", {"speculation": canonical})):
+        out = score_cell(tmp_path, monkeypatch, name, records, config, "--gate", "verify=5", estimator=WithParts())
+        results[name] = json.loads(out.read_text())["phases"]
+    assert set(results["canonical"]) == {"verify", "draft", "draft_extend"}  # the width is 4, not 1
+    assert results["canonical"]["verify"]["scored"] == 3 and results["canonical"] == results["legacy"]
+    merged = tmp_path / "m.json"
+    plain = score_cell(tmp_path, monkeypatch, "plain", [fpm(decode=1, decode_kv=3)] * 40, {"nextn": 0})
+    spec = tmp_path / "canonical" / "result.json"
+    with pytest.raises(ValueError, match="plain and speculative"):
+        scorer.main(["merge", "--result", str(plain), "--result", str(spec), "--label", "m", "--out", str(merged)])

@@ -47,6 +47,7 @@ from aisim_core.data.eval import (
 )
 from aisim_core.data.parquet import write_parquet
 from aisim_core.data.systems import spec_file_sha256
+from scripts.fpm_accuracy.score_sglang_steps import speculation_depth
 
 CODE_PATH = "op_model_step"
 PER_CASE_SCHEMA = "aisim-eval-cases/v1"
@@ -157,8 +158,9 @@ def check_identity(timing_config, identity):
     """Refuse a result whose timing configuration declares other hardware or parallelism than the published cell.
 
     ``identity`` is the manifest's identity (the truth side). The record pairs it with predictions made from the
-    timing configuration, so the system, the speculation (``nextn`` against the published ``speculative_num_steps``,
-    which decides how a prefill is timed) and the tensor and expert parallel sizes must agree. A size that the
+    timing configuration, so the system, the speculation (``nextn`` or the MTP depth against the published
+    ``speculative_num_steps``, which decides how a prefill is timed) and the tensor and expert parallel sizes must
+    agree. A size that the
     configuration omits or leaves ambiguous (``effective_parallelism``) is refused when the published cell declares
     it, because the estimator would apply a default. The model is not compared: a configuration may name a local
     checkpoint directory, which the record pins by its ``config.json`` instead.
@@ -167,8 +169,9 @@ def check_identity(timing_config, identity):
     tp, ep = effective_parallelism(timing_config)
     problems = []
     steps = _size((identity.get("effective_settings") or {}).get("speculative_num_steps"))
-    if steps is not None and steps != (_size(timing_config.get("nextn")) or 0):
-        problems.append(f"nextn: configuration {_size(timing_config.get('nextn')) or 0}, published {steps}")
+    depth = speculation_depth(timing_config)
+    if steps is not None and steps != depth:
+        problems.append(f"speculation depth: configuration {depth}, published {steps}")
     system, hardware = timing_config.get("system"), identity.get("hardware")
     if system and hardware and system != hardware:
         problems.append(f"system: configuration {system!r}, published {hardware!r}")

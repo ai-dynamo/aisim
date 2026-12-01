@@ -527,7 +527,12 @@ def test_the_speculation_of_the_configuration_must_match_the_published_capture(t
 
     writer.build_record(ROWS, result(nextn=3), MANIFEST, **kwargs)  # the published capture declares 3 steps
     for wrong in (0, 1, None):  # a prefill-only result scored as a plain cell would use the wall time
-        with pytest.raises(ValueError, match="nextn: configuration"):
+        with pytest.raises(ValueError, match="speculation depth: configuration"):
             writer.build_record(ROWS, result(nextn=wrong), MANIFEST, **kwargs)
+    canonical = {"kind": "mtp", "params": {"depth": 3}}  # the canonical identity of the same speculation
+    writer.build_record(ROWS, result(nextn=None, speculation=canonical), MANIFEST, **kwargs)
+    wrong = {"kind": "mtp", "params": {"depth": 1}}
+    with pytest.raises(ValueError, match="speculation depth: configuration 1, published 3"):
+        writer.build_record(ROWS, result(nextn=None, speculation=wrong), MANIFEST, **kwargs)
     plain = {**MANIFEST, "identity": {**MANIFEST["identity"], "effective_settings": {}}}
     writer.build_record(ROWS, result(nextn=0), plain, **kwargs)  # nothing declared: nothing to compare
