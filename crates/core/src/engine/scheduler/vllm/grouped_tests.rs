@@ -338,7 +338,7 @@ fn drain(
                 .map(|admission| (admission.uuid, admission.reused_input_tokens)),
         );
         for output in pass.output_signals {
-            assert!(!output.rejected, "{} rejected", output.uuid);
+            assert!(!output.rejected);
         }
         if core.is_drained() {
             return admissions;
@@ -1408,7 +1408,7 @@ fn step_pd(core: &mut VllmCore, trace: &mut TraceCollector, from_step: &mut usiz
     let pass = core.execute_pass(trace, *from_step as f64);
     *from_step += 1;
     for output in &pass.output_signals {
-        assert!(!output.rejected, "{} rejected", output.uuid);
+        assert!(!output.rejected);
     }
     pass.output_signals.len()
 }
@@ -8517,7 +8517,7 @@ fn drain_async_passes(
     for _ in 0..600 {
         let pass = async_step(core, now_ms);
         for output in &pass.output_signals {
-            assert!(!output.rejected, "{} rejected", output.uuid);
+            assert!(!output.rejected);
         }
         passes.push(pass);
         if core.is_drained() {
