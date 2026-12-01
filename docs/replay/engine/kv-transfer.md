@@ -126,12 +126,14 @@ workers have no recorded backend or layout. Reordering the workers preserves
 their receipt. Older archives support the structural checks their recorded
 coordinates and counts permit.
 
-On vLLM 0.33.0, indexed import compares each Mamba view with the recorded
-state tensor packing. Detached raw and compact finalization records can
-admit an in-page gap between disjoint views. For example, moving the second
-view four bytes forward while keeping both views inside their page and
-allocation passes those offline checks. Indexed import rejects this change
-when the recorded state tensors specify adjacent views.
+On vLLM 0.33.0, indexed import checks that Mamba state tensors occupy
+consecutive bytes in the order recorded by the cache spec. Detached replay
+and profile finalization apply the same check to raw observations from the
+stock recorder and memory observer. Moving the second view forward four
+bytes fails that check even if both views still fit inside the page. With
+a custom recorder, detached replay and finalization can accept this gap.
+A `source_references_v2` receipt saved before finalization enforced this
+check can still replay because it omits the raw tensor views.
 
 For known non-MLA GPU caches, the decode worker checks the physical KV layout.
 When a probe omits the layout name, recorded layer and tensor byte strides narrow
