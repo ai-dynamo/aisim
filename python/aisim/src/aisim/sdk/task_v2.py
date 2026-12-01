@@ -1106,9 +1106,11 @@ class Task:
         # means the FP8 it runs. A whole-model FPM identity is caller-owned, as in
         # the resolvers (helpers.resolve_trtllm_mla_compute): its fmha_quant_mode
         # names the collected cell, not the kernel precision.
-        if self.forward_model == "fpm":
+        if self.forward_model == "fpm" and self._architecture == "KimiK31ForConditionalGeneration":
             return
         for role in roles:
+            if self.forward_model == "fpm":
+                continue  # Keep whole-model cell identity out of TRT-LLM kernel promotion.
             if role == "decode" or self._role_attr(role, "fmha_quant_mode") != common.FMHAQuantMode.bfloat16:
                 continue
             sm_version = load_system_spec(self._role_attr(role, "system_name")).get("gpu", {}).get("sm_version")

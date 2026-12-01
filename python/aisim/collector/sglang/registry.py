@@ -30,12 +30,7 @@ REGISTRY: list[OpEntry] = [
         run_func="run_kimi_k31_dsa_fullnode",
         perf_filename=PerfFile.DSA_CONTEXT_MODULE,
         # Native eager TP1/2/4/8 coverage: SM90 H100/H200, SM100 B200/GB200,
-        # SM103 B300/GB300. Receipts relative to benchmarks/evidence/collector/
-        # kimi-k31-dsa-expanded-20261109/: x86/smoke/*/*/validation.json;
-        # ARM arm/gb200/{tp1,tp24,tp8}/summary.json and
-        # arm/gb300/tp1248/summary.json bind formal observations and smoke
-        # hashes. The original ARM smoke payloads are outside the tree.
-        # See that campaign's README.md and the initial B300 campaign.
+        # SM103 B300/GB300. See docs/perf-model/models/kimi-k31.md for the campaign evidence.
         unverified_sms=(80, 86, 89, 120, 121),
     ),
     OpEntry(

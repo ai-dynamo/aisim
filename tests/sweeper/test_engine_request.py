@@ -398,8 +398,8 @@ def test_kv_quantization_auto_aliases_preserve_model_dtype(monkeypatch, alias):
     estimator = SimpleNamespace(dtype_bytes=2)
     estimator.kv_bytes_per_token = lambda: 100 * estimator.dtype_bytes
     monkeypatch.setattr(
-        "aisimulate_core.sdk.utils._load_model_config_from_model_path",
-        lambda *a, **k: {"architectures": ["LlamaForCausalLM"]},
+        "aisimulate_core.sdk.utils._load_model_config_documents",
+        lambda *a, **k: ({}, {"architectures": ["LlamaForCausalLM"]}),
     )
     monkeypatch.setattr(NaiveKVCacheEstimator, "from_hf_config", lambda *a, **k: estimator)
     assert estimate_kv_bytes_per_token("model", tp_size=1, pp_size=1, kvcache_quant_mode=alias) == 200
@@ -622,6 +622,41 @@ def test_kv_geometry_retains_raw_config_fallback_for_unparsed_family(tmp_path):
     )
     # 2 layers * K/V * 2 KV heads * 8 dims * 2 BF16 bytes.
     assert estimate_kv_bytes_per_token(str(tmp_path), tp_size=1, pp_size=1) == 128
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_remote_kv_geometry_preserves_modelopt_sidecar(monkeypatch, inline):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk import utils
+
+    raw = {
+        "architectures": ["UnparsedTestArchitecture"],
+        "model_type": "qwen3",
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "hidden_size": 32,
+        "head_dim": 8,
+        "intermediate_size": 64,
+        "vocab_size": 128,
+        "torch_dtype": "bfloat16",
+    }
+    # Inline runtime metadata takes precedence over an adjacent ModelOpt file.
+    if inline:
+        raw["quantization_config"] = {"quant_method": "fp8"}
+    sidecar = {
+        "producer": {"name": "modelopt"},
+        "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"},
+    }
+    monkeypatch.setattr(utils, "_download_hf_config", lambda _: raw)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *a, **k: sidecar)
+    utils._load_model_config_documents.cache_clear()
+    try:
+        # 2 layers * K/V * 2 KV heads * 8 dims * 1 FP8 byte = 64;
+        # the explicit inline metadata instead keeps the 128-byte BF16 cache.
+        assert estimate_kv_bytes_per_token("test/remote-sidecar", tp_size=1, pp_size=1) == (128 if inline else 64)
+    finally:
+        utils._load_model_config_documents.cache_clear()
 
 
 @pytest.mark.parametrize("precision,expected", [("bfloat16", 27_648), ("fp8", 13_824)])

@@ -102,7 +102,7 @@ TP1/2/4 points: 576 rows across 24 GPU/TP configurations, with 13 context and
 11 generation coordinates per configuration. Projections are BF16 with FP8
 packed FlashMLA KV. Context includes 128–16384 new tokens and cached-prefix
 extensions; generation includes 2048–131072 total history. The
-[expanded dataset README](../../../benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/README.md)
+[expanded dataset README](https://github.com/ai-dynamo/aisim/blob/c8c2f448c83e1bcf67b4d84a8f24493de0d6771f/benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/README.md)
 records the exact selected coordinates, platform runtimes, topology and
 provenance. The original 12 B300 preparation failures and successful follow-up
 remain in the [initial dataset README](../../../benchmarks/evidence/collector/kimi-k31-dsa-b300-20261109/README.md).

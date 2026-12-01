@@ -47,7 +47,7 @@ identifies the upstream repository as `radixark/sglang-k31`, commit
 publicly accessible. The immutable source is embedded in the official
 [`lmsysorg/sglang` image](https://hub.docker.com/r/lmsysorg/sglang/tags?name=dev-kimi-k31-pro) index
 `sha256:67fc77d1cbe67de27ca54d874c82757a4844743fea899ea7d0df547e30c2c391`,
-whose `.k31-source-commit` records that revision. The model implementation
+whose `.k31-source-commit` records that revision. The aarch64 model implementation
 is byte-identical to the public SGLang file at
 https://github.com/sgl-project/sglang/blob/e086da8aa1b675a61e08cc09c9aa940a7f66f490/python/sglang/srt/models/kimi_k3.py.
 

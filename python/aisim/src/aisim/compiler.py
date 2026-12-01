@@ -1343,12 +1343,13 @@ def _resolve_kv_bytes_per_token(
         return configured
     paths = worker.timing.systems_paths or engine.systems_paths
     parallel = worker.parallelism
+    sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
     return estimate_kv_bytes_per_token(
         engine.model,
         tp_size=parallel.tensor,
         pp_size=parallel.pipeline,
-        moe_tp_size=parallel.moe_tensor,
-        moe_ep_size=parallel.moe_expert,
+        moe_tp_size=parallel.moe_tensor if sharded_moe else None,
+        moe_ep_size=parallel.moe_expert if sharded_moe else None,
         backend=engine.backend,
         backend_version=engine.backend_version,
         attention_dp_size=parallel.attention_data,

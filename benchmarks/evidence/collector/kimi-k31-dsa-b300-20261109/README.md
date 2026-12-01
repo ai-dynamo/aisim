@@ -5,6 +5,13 @@ SPDX-License-Identifier: Apache-2.0
 
 # Kimi K3.1 Pro native DSA measurements on B300
 
+The six systems' context and generation tables are published in the
+[pinned Hugging Face dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/03b404cad4ff213c7474aaa78838c178cf1bbe4a/data/op-latency).
+The [collector export snapshot](https://github.com/ai-dynamo/aisim/tree/c8c2f448c83e1bcf67b4d84a8f24493de0d6771f/benchmarks/evidence/collector/kimi-k31-dsa-b300-20261109)
+preserves the original Parquet paths and bytes used by the manifests.
+For a shallow checkout, fetch the export snapshot before running the publication verifier with
+`git fetch origin c8c2f448c83e1bcf67b4d84a8f24493de0d6771f`.
+
 These tables measure the released Kimi Gated DSA module on NVIDIA B300 SXM6 AC
 (SM103, 275040 MiB, 1100 W, driver 615.71.10). The collector uses the native
 `KimiK3MLAAttention` and `Indexer`, preserves all 96 model heads, and creates
