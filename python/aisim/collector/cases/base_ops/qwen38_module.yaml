@@ -26,7 +26,15 @@ common_case_values:
     # QSA decode: one query token per request at absolute KV length x (the
     # cached tokens plus the decoded one). The indexer budget is 2048 tokens;
     # up to it every compressed block is selected, so the grid brackets it.
-    qsa_generation_batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128]
+    # The indexer's decode MQA kernel runs 256, 16 or 1 CTAs per query row,
+    # the smallest level reaching 4 * SMs / rows (qsa/mqa.py
+    # _decode_ctas_per_row). 256 -> 16 falls at 33 rows on H200 (132 SMs) and
+    # 37 on B200/B300/GB300 (148), between 32 and 48. MTP verify runs 4 rows per
+    # request at the padded graph batch (10 for 9 or 10 requests,
+    # arg_groups/cuda_graph_hook.py generate_decode_cuda_graph_batch_sizes), so
+    # 40 rows is the first verify batch past the switch; 40 is also a captured
+    # decode batch, which the collector times.
+    qsa_generation_batch_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 64, 96, 128]
     qsa_generation_kv_lengths:
     - 512
     - 1024
