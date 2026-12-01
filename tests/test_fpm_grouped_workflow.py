@@ -3032,6 +3032,60 @@ def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version
         assert requirement({"runtime": {}}, compact=compact, runtime_version="0.30.0") is None
 
 
+@pytest.mark.parametrize(
+    ("release_source", "second_layout", "phased", "conflict"),
+    [
+        ("cell", "NHD", False, True),
+        ("cell", "NHD", True, True),
+        ("raw", "NHD", False, True),
+        ("cell", "HND", False, False),
+        ("other_cell", "NHD", False, False),
+        ("missing", "NHD", False, False),
+    ],
+)
+def test_grouped_pd_uses_the_release_of_the_cell_that_contains_the_workers(
+    grouped_case, release_source, second_layout, phased, conflict
+):
+    original, root = grouped_case
+    version = "0.33.0"
+    profile = _with_transfer_markers(_with_prefix_evidence(original, version=version), version=version)
+    template = profile["deployments"][0]
+    profile["deployments"] = [dict(deepcopy(template), worker_type=role) for role in ("prefill", "decode")]
+    common = {
+        "kind": "worker",
+        "configuration": "tp2",
+        "attempt_id": "a",
+        "bundle_sha256": "1" * 64,
+        "phase": "prefill",
+        "dp_rank": 0,
+    }
+    workers = [
+        {**common, "cache": {"kv_cache_layout": "HND"}},
+        {**common, "tp_rank": 1, "cache": {"kv_cache_layout": second_layout}},
+    ]
+    capture = {"artifacts": [{"evidence": worker} for worker in workers]}
+    if release_source == "raw":
+        capture["runtime"] = {"version": version}
+    provenance = {"phases": {"prefill": capture}} if phased else capture
+    cell_memory = {"provenance": json.dumps(provenance)}
+    cells = [{"runtime_memory": cell_memory}]
+    if release_source == "cell":
+        cell_memory["runtime_framework_version"] = version
+    elif release_source == "other_cell":
+        cells.insert(0, {"runtime_memory": {"runtime_framework_version": version}})
+    prefill = profile["deployments"][0]["resources"]["runtime_memory"]
+    prefill["provenance"] = json.dumps(
+        {"schema_version": "aisimulate-onboarding-finalization/v1", "cell_observations": cells}
+    )
+    config = _pd_prediction(profile, root)
+    config["engine"]["context_length"] = 1024
+    if conflict:
+        with pytest.raises(ValueError, match="grouped kv_cache_layout conflicts"):
+            CorePredictionConfig.model_validate(config)
+    else:
+        CorePredictionConfig.model_validate(config)
+
+
 @pytest.mark.parametrize("form", ["raw", "compact", "historical"])
 def test_grouped_push_every_dp_peer_at_a_tp_rank_needs_a_common_first_backend(form):
     from aisim import _runtime

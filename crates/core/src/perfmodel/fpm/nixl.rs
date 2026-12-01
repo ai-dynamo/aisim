@@ -1464,7 +1464,7 @@ impl NixlIdentity {
             identity.normalized_groups(groups)?;
         }
         let artifacts = entry["artifacts"].as_array().ok_or_else(roster::invalid)?;
-        identity.observation(entry, None, Capture::Full, false)?;
+        identity.observation(entry, None, Capture::Full, false, None)?;
         if let (Some(selected), Some(measured)) = (
             cache_groups.and_then(Value::as_array),
             &identity.recorded_groups,
@@ -1809,13 +1809,13 @@ impl NixlIdentity {
         record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")
     }
 
-    fn memory(&mut self, data: &Value) -> Result<(), AicError> {
+    fn memory<'a>(&mut self, data: &'a Value) -> Result<Option<&'a str>, AicError> {
         self.record_dtype(&data["model_dtype"])?;
-        record(
-            &mut self.version,
-            data["runtime_framework_version"].as_str(),
-            "vllm_version",
-        )
+        let version = data["runtime_framework_version"]
+            .as_str()
+            .filter(|v| known(v));
+        record(&mut self.version, version, "vllm_version")?;
+        Ok(version)
     }
 
     fn checked_backend_sets(worker: &Worker) -> Result<BTreeSet<String>, AicError> {
@@ -1848,6 +1848,7 @@ impl NixlIdentity {
         v1_phase_width: Option<u64>,
         capture: Capture,
         skip_state_block_size: bool,
+        memory_version: Option<&str>,
     ) -> Result<bool, AicError> {
         if capture == Capture::References
             && (entry.get("worker_observations").is_some()
@@ -2214,7 +2215,7 @@ impl NixlIdentity {
                     self.normalized_groups(&Value::Array(groups))?;
                 }
             }
-            // Only a version recorded for this source applies to every executor in it.
+            // The containing runtime memory and this source each describe every executor in it.
             // project_workers also considers versions from workers in the same executor.
             let source_version = entry["runtime"]["version"]
                 .as_str()
@@ -2223,7 +2224,8 @@ impl NixlIdentity {
                     entry["backend_version"]
                         .as_str()
                         .filter(|v| formal && known(v))
-                });
+                })
+                .or(memory_version);
             self.workers.extend(Self::project_workers(
                 artifacts
                     .iter()
@@ -2275,8 +2277,9 @@ impl NixlIdentity {
         entry: &Value,
         capture: Capture,
         selected_phase: Option<&str>,
+        memory_version: Option<&str>,
     ) -> Result<bool, AicError> {
-        let mut found = self.observation(entry, None, capture, false)?;
+        let mut found = self.observation(entry, None, capture, false, memory_version)?;
         if let Some(phases) = roster::bound_phases(entry)? {
             if entry["source"] == "bound_collection_phases" {
                 Self::require_bound_phase(selected_phase, phases.keys().map(|p| Some(p.as_str())))?;
@@ -2296,6 +2299,7 @@ impl NixlIdentity {
                     None,
                     capture,
                     phase == "decode" && different_modes,
+                    memory_version,
                 )? {
                     self.workers.push(Worker::default());
                 }
@@ -2517,8 +2521,13 @@ impl NixlIdentity {
         Ok(())
     }
 
-    fn probe(&mut self, entry: &Value, selected_phase: Option<&str>) -> Result<(), AicError> {
-        self.collection(entry, Capture::Full, selected_phase)?;
+    fn probe(
+        &mut self,
+        entry: &Value,
+        selected_phase: Option<&str>,
+        memory_version: Option<&str>,
+    ) -> Result<(), AicError> {
+        self.collection(entry, Capture::Full, selected_phase, memory_version)?;
         let version = entry["schema_version"].as_str();
         let current = version == Some("aisimulate-onboarding-runtime-probe/v2");
         let snapshot = &entry["nixl_observation"];
@@ -2586,7 +2595,7 @@ impl NixlIdentity {
                 roster::validate_probe(entry)?;
                 self.normalized_groups(&entry["observed_resources"]["cache_groups"])?;
                 let memory = &entry["observed_resources"]["runtime_memory"];
-                self.memory(memory)?;
+                let memory_version = self.memory(memory)?.or(memory_version);
                 let legacy = entry["schema_version"] == "aisimulate-onboarding-runtime-probe/v1";
                 let snapshot = &entry["nixl_observation"];
                 if legacy && entry.get("nixl_observation").is_some() && !snapshot.is_object() {
@@ -2601,6 +2610,7 @@ impl NixlIdentity {
                         Capture::BoundReferences
                     },
                     false,
+                    memory_version,
                 )?;
                 if current {
                     let ranks = snapshot["worker_observations"]
@@ -2612,7 +2622,7 @@ impl NixlIdentity {
                     )?;
                 }
                 if let Some(direct) = parse_provenance(memory["provenance"].as_str())? {
-                    self.probe(&direct, selected_phase)?;
+                    self.probe(&direct, selected_phase, memory_version)?;
                 }
             }
             Some(other) if other.starts_with(PROBE_FAMILY) => {
@@ -2667,7 +2677,7 @@ impl NixlIdentity {
             (Some(a), Some(b)) if a != b => None,
             (a, b) => a.or(b),
         };
-        identity.probe(&evidence, selected_phase)?;
+        identity.probe(&evidence, selected_phase, None)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
         let schema = evidence["schema_version"].as_str().unwrap_or_default();
         let finalized = schema == FINALIZATION;
@@ -2682,7 +2692,7 @@ impl NixlIdentity {
             ));
         }
         if let Some(probe) = evidence.get("runtime_probe") {
-            identity.probe(probe, selected_phase)?;
+            identity.probe(probe, selected_phase, None)?;
         }
         let format = evidence["observation_provenance"].as_str();
         let capture = match format {
@@ -2722,7 +2732,7 @@ impl NixlIdentity {
             let mut capacities = Vec::new();
             for cell in cells {
                 let memory = &cell["runtime_memory"];
-                identity.memory(memory)?;
+                let memory_version = identity.memory(memory)?;
                 let nested = parse_provenance(memory["provenance"].as_str())?.unwrap_or_default();
                 if capture != Capture::Full
                     && (!roster::identified_source(&nested)
@@ -2803,8 +2813,8 @@ impl NixlIdentity {
                         .as_str()
                         .is_some_and(|s| s.starts_with(PROBE_FAMILY))
                 {
-                    identity.probe(&nested, selected_phase)?;
-                } else if !identity.collection(&nested, capture, selected_phase)? {
+                    identity.probe(&nested, selected_phase, memory_version)?;
+                } else if !identity.collection(&nested, capture, selected_phase, memory_version)? {
                     identity.workers.push(Worker::default());
                 }
             }
