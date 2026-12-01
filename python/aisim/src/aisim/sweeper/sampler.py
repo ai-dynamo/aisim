@@ -449,10 +449,14 @@ class RandomBranchSampler:
         arms = []
         for backend, config in pairs:
             allowed = branch.scheduler_domains.get(config, {})
-            domains = [
-                (name, allowed.get(name, values), len(allowed.get(name, values)), logarithmic)
-                for name, values, _, logarithmic in self._domains
-            ]
+            domains = (
+                [
+                    (name, allowed.get(name, values), len(allowed.get(name, values)), logarithmic)
+                    for name, values, _, logarithmic in self._domains
+                ]
+                if allowed
+                else self._domains
+            )
             self._arm_domains[config] = domains
             arms.append((backend, config, _UnseenIndices(math.prod(d[2] for d in domains)), set()))
         self._arms = deque(arms)

@@ -328,7 +328,8 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         ),
         validate_grouped_role=validate_grouped_role,
         # SearchSpace validates every in-domain pair before warm filtering. Its later enumeration reuses that check.
-        validate_transfer=True,
+        validate_transfer=validate_grouped_role is not None,
+        filter_missing_transfer=len(set(search_space.deployment_mode)) > 1 and not (raw_pinned or custom),
         kv_transfer=(
             KvTransferConfig.model_construct(bytes_per_token=search_space.kv_transfer_bytes_per_token)
             if search_space.kv_transfer_bytes_per_token is not None
@@ -1254,7 +1255,7 @@ def enumerate_branches(
                 scheduler_domains={
                     candidate: allowed
                     for _, topologies, allowed in scheduler_domains
-                    for candidate in topologies
+                    for candidate in topologies or ()
                     if candidate in support
                 },
             )

@@ -377,6 +377,7 @@ def _profile_parallel_configs(
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
     kv_transfer=None,
     validate_transfer: bool = True,
+    filter_missing_transfer: bool = False,
     require_pinned_pairs: bool = False,
     filter_warm_aggregate: bool = False,
     validate_grouped_role=None,
@@ -547,17 +548,21 @@ def _profile_parallel_configs(
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
             # Evaluate both roles: missing warm evidence cannot hide corrupt input.
             supported = [supports_prefix(error) for error in errors]
-            if validate_transfer:
-                try:
+            try:
+                if validate_transfer:
                     grouped_pd_transfer_requirements(
                         prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
                     )
-                except GroupedTransferEvidenceError as error:
-                    if require_pinned_pairs:
-                        raise
-                    transfer_error = transfer_error or error
-                    requirements[str(error)] = None
-                    return False
+                else:
+                    # Pair compatibility was checked by SearchSpace validation.
+                    # Retain the missing-evidence filter during enumeration.
+                    grouped_pd_transfer_geometry(prefill, backend_version=backend_version)
+            except GroupedTransferEvidenceError as error:
+                if require_pinned_pairs or not filter_missing_transfer:
+                    raise
+                transfer_error = transfer_error or error
+                requirements[str(error)] = None
+                return False
             if not all(supported):
                 return False
             for role, deployment, warm in zip(("prefill", "decode"), (prefill, decode), prefix_caching, strict=True):
