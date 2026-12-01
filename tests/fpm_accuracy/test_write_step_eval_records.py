@@ -418,6 +418,11 @@ def scored_cell(tmp_path, monkeypatch):
     return scorer, shard, pairs, out
 
 
+def recorded_scorer_revision(result):
+    """The commit the scorer recorded for itself, or ``SHA`` where it ran from a copy that is not a checkout."""
+    return result["runtime"]["scorer"]["git_revision"] or SHA
+
+
 def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     """The writer reads what the scorer writes: its ``--pairs-out`` rows and result, with the manifest hashes."""
     scorer, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
@@ -431,7 +436,7 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
         manifest,
         work=tmp_path / "work",
         pairs_sha256=scorer.sha256_file(pairs),
-        **{**KWARGS, "spec_sha256": spec},
+        **{**KWARGS, "spec_sha256": spec, "evaluator_revision": recorded_scorer_revision(result)},
     )
     assert (record.results.n_total, record.results.n_scored) == (9, 9)  # three forward passes of each of three rounds
     assumptions = {a.name: a.value for a in record.assumptions}
@@ -449,7 +454,8 @@ def test_the_writer_command_publishes_scorer_output_and_refuses_a_changed_pairs_
     root = tmp_path / "dataset"
     command = [
         "--pairs", str(pairs), "--result", str(out), "--manifest", str(manifest), "--dataset-revision", SHA,
-        "--code-version", SHA, "--op-latency-pin", str(pin), "--evaluator-revision", SHA, "--root", str(root),
+        "--code-version", SHA, "--op-latency-pin", str(pin), "--root", str(root),
+        "--evaluator-revision", recorded_scorer_revision(json.loads(out.read_text())),
         "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
     ]  # fmt: skip
     assert writer.main(command) == 0
