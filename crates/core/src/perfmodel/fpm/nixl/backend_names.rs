@@ -44,8 +44,15 @@ pub(super) struct ClassGroups {
     pub maximum: usize,
 }
 
+/// Bounds on distinct names that NIXL selects from the physical display-name union.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct SelectedNames {
+    pub minimum_observed: usize,
+    pub maximum_unobserved: usize,
+}
+
 impl ClassGroups {
-    pub fn observed(rank: &Value, names: &[String]) -> Option<Self> {
+    pub fn observed(rank: &Value, names: &[String]) -> Option<(Self, SelectedNames)> {
         if names.is_empty()
             || rank
                 .pointer("/resolved_config/cache_config/kv_sharing_fast_prefill")?
@@ -70,6 +77,9 @@ impl ClassGroups {
         let mut layers = BTreeMap::new();
         let mut classes = BTreeMap::<_, usize>::new();
         let mut unidentified = 0;
+        let mut multilayer = 0;
+        let mut unidentified_multilayer = 0;
+        let mut multilayer_classes = BTreeSet::new();
         for group in groups {
             let id = group["kv_cache_group_id"].as_u64()?;
             let group_layers = group["layer_names"].as_array()?;
@@ -82,7 +92,16 @@ impl ClassGroups {
                     return None;
                 }
             }
-            if let Some(class) = group["backend_class"].as_str().filter(|s| s.contains('.')) {
+            let class = group["backend_class"].as_str().filter(|s| s.contains('.'));
+            if group_layers.len() > 1 {
+                multilayer += 1;
+                if let Some(class) = class {
+                    multilayer_classes.insert(class);
+                } else {
+                    unidentified_multilayer += 1;
+                }
+            }
+            if let Some(class) = class {
                 *classes.entry(class).or_default() += 1;
             } else {
                 unidentified += 1;
@@ -109,15 +128,36 @@ impl ClassGroups {
         // The worker keys classes by (module, qualname). The observer joined those two
         // strings with a dot, so repeated paths can hide different importable classes.
         let minimum = classes.len().max(1);
+        // GPU groups follow the allocated cache order. NIXL walks local static layers.
+        // A multi-layer group can therefore report a different same-tuple class object.
+        // An independently keyed single-layer class still selects an observed name.
+        let stable_class = classes
+            .keys()
+            .filter(|path| !multilayer_classes.contains(**path))
+            .count()
+            > unidentified_multilayer;
         let upper = unidentified
             + classes
                 .into_iter()
                 .map(|(path, groups)| groups.min(path.bytes().filter(|&c| c == b'.').count()))
                 .sum::<usize>();
-        (names.len() <= groups.len() && minimum <= upper).then_some(Self {
-            groups: groups.len(),
-            minimum,
-            maximum: upper,
+        (names.len() <= groups.len() && minimum <= upper).then(|| {
+            let minimum_observed = names
+                .len()
+                .saturating_sub(groups.len() - minimum)
+                .saturating_sub(multilayer)
+                .max(usize::from(stable_class || multilayer == 0));
+            (
+                Self {
+                    groups: groups.len(),
+                    minimum,
+                    maximum: upper,
+                },
+                SelectedNames {
+                    minimum_observed,
+                    maximum_unobserved: multilayer.min(upper - minimum_observed),
+                },
+            )
         })
     }
 
@@ -324,6 +364,115 @@ impl Key<'_> {
     fn wire_bytes(&self) -> impl Iterator<Item = u8> {
         self.wire_names()
             .flat_map(|n| n.bytes().chain(std::iter::once(b',')))
+    }
+
+    /// A sorted wire can contain literal commas inside a display name. Check every
+    /// possible boundary on short wires, including an unobserved name from a
+    /// multi-layer GPU group, under the same budget as the other archive checks.
+    pub fn can_include(
+        &self,
+        observed: &[String],
+        selected: SelectedNames,
+        class_range: (usize, usize),
+        distinct_names: bool,
+    ) -> bool {
+        let parts = |n: &str| n.bytes().filter(|&b| b == b',').count() + 1;
+        let max_names = self
+            .classes
+            .map_or_else(|| self.exact.then_some(self.names.len()), |c| c.upper_bound);
+        let max_parts = self.names.iter().map(|n| parts(n)).max().unwrap_or(0);
+        if max_names.is_some_and(|n| n.saturating_mul(max_parts) < class_range.0) {
+            return false;
+        }
+        // With one unobserved name, a retained name must start or end the
+        // wire. Repeating a mandatory name on 0.31 cannot change either end.
+        if selected.maximum_unobserved == 1
+            && selected.minimum_observed > 0
+            && self.exact
+            && self.minimum_names.is_none()
+            && let (Some(first), Some(last)) = (self.names.first(), self.names.last())
+            && !observed.iter().any(|n| {
+                n.split(',').next() == first.split(',').next()
+                    || n.rsplit(',').next() == last.rsplit(',').next()
+            })
+        {
+            return false;
+        }
+        if self
+            .names
+            .iter()
+            .chain(observed)
+            .map(|n| n.len() + 1)
+            .sum::<usize>()
+            > 65_536
+        {
+            return true;
+        }
+        if self.fixed() {
+            let count = self.classes.map_or(self.names.len(), |c| c.count);
+            let size =
+                count.saturating_mul(self.names.iter().map(|n| n.len() + 1).max().unwrap_or(0));
+            if size <= 65_536 {
+                let mut wire = String::with_capacity(size);
+                for name in self.wire_names() {
+                    if !wire.is_empty() {
+                        wire.push(',');
+                    }
+                    wire.push_str(name);
+                }
+                let mut pending = vec![(wire.as_str(), "", 0usize, 0usize, 0usize)];
+                let mut budget = 65_536usize;
+                while let Some((remaining, previous, used, seen, unknown)) = pending.pop() {
+                    for end in remaining
+                        .match_indices(',')
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(remaining.len()))
+                    {
+                        let Some(left) = budget.checked_sub(end + 1) else {
+                            return true;
+                        };
+                        budget = left;
+                        let name = &remaining[..end];
+                        if name.is_empty() || name < previous || distinct_names && name == previous
+                        {
+                            continue;
+                        }
+                        let known = observed.binary_search_by(|n| n.as_str().cmp(name)).is_ok();
+                        let unseen = unknown + usize::from(!known);
+                        let used = used + 1;
+                        if unseen > selected.maximum_unobserved || used > class_range.1 {
+                            continue;
+                        }
+                        let seen = seen + usize::from(known && previous != name);
+                        if end == remaining.len() {
+                            if used >= class_range.0 && seen >= selected.minimum_observed {
+                                return true;
+                            }
+                        } else if used < class_range.1 {
+                            pending.push((&remaining[end + 1..], name, used, seen, unseen));
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        let fold = |s: &str| {
+            if self.exact {
+                s.to_owned()
+            } else {
+                s.to_ascii_lowercase()
+            }
+        };
+        let parts: BTreeSet<_> = self
+            .names
+            .iter()
+            .flat_map(|n| n.split(',').map(fold))
+            .collect();
+        observed
+            .iter()
+            .filter(|n| n.split(',').all(|p| parts.contains(&fold(p))))
+            .count()
+            >= selected.minimum_observed
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {

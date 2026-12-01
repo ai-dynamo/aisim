@@ -565,6 +565,8 @@ pub(crate) struct Worker {
     backend_class_count: Option<backend_names::ClassCount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_class_groups: Option<backend_names::ClassGroups>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_selected_names: Option<backend_names::SelectedNames>,
     // An external worker may directly declare its selected NIXL backend names.
     // The standard observer reports physical cache groups and can omit cacheless layers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -810,6 +812,7 @@ impl Worker {
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
                     backend_class_count: self.backend_class_count,
                     backend_class_groups: self.backend_class_groups,
+                    backend_selected_names: self.backend_selected_names,
                     backend_name_source: self.backend_name_source,
                     first_backend_names: self.first_backend_names.clone(),
                     ..Self::default()
@@ -877,6 +880,7 @@ impl Worker {
                 self.backend_name_source = other.backend_name_source;
                 self.backend_class_count = other.backend_class_count;
                 self.backend_class_groups = other.backend_class_groups;
+                self.backend_selected_names = other.backend_selected_names;
             }
         }
         if let Some(first) = &mut self.first_backend_names {
@@ -948,7 +952,50 @@ impl Worker {
     }
 
     fn selected_names_known(&self, rule: BackendNameRule) -> bool {
-        rule == BackendNameRule::Unspecified || self.has_backend_inventory()
+        rule == BackendNameRule::Unspecified
+            || self.backend_name_source == Some(BackendNameSource::Declared)
+            || self
+                .backend_selected_names
+                .is_some_and(|n| n.maximum_unobserved == 0)
+    }
+
+    fn permits_packed(&self, key: &backend_names::Key<'_>, rule: BackendNameRule) -> bool {
+        if self.selected_names_known(rule) || !self.has_backend_inventory() {
+            return true;
+        }
+        let Some(names) = self.recorded_backend_sets.first() else {
+            return true;
+        };
+        // Old compacts retained the class count but erased the number of layers per group.
+        let selected = self
+            .backend_selected_names
+            .unwrap_or(backend_names::SelectedNames {
+                minimum_observed: 0,
+                maximum_unobserved: usize::MAX,
+            });
+        let classes = self
+            .backend_class_groups
+            .map(|g| (g.minimum, g.maximum))
+            .or_else(|| {
+                self.backend_class_count.map(|n| {
+                    (
+                        if n.upper_bound.is_some() && n.count == names.len() {
+                            1
+                        } else {
+                            n.count
+                        },
+                        n.upper_bound.unwrap_or(usize::MAX),
+                    )
+                })
+            })
+            .unwrap_or((1, usize::MAX));
+        let distinct_names = rule == BackendNameRule::DistinctNames;
+        let minimum = if distinct_names {
+            selected.minimum_observed.max(1)
+        } else {
+            classes.0
+        };
+        key.can_include(names, selected, (minimum, classes.1), distinct_names)
     }
 
     fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
@@ -1070,11 +1117,15 @@ impl Worker {
         }
         let local = self.packed_keys(rule);
         let remote = peer.packed_keys(rule);
-        !local.is_empty()
-            && !remote.is_empty()
-            && !local
-                .iter()
-                .any(|key| remote.iter().any(|other| key.overlaps(other)))
+        if local.is_empty() {
+            return !remote.is_empty() && !remote.iter().any(|key| self.permits_packed(key, rule));
+        }
+        if remote.is_empty() {
+            return !local.iter().any(|key| peer.permits_packed(key, rule));
+        }
+        !local
+            .iter()
+            .any(|key| remote.iter().any(|other| key.overlaps(other)))
     }
 
     fn has_layout(&self) -> bool {
@@ -1417,7 +1468,8 @@ impl NixlIdentity {
                 // Selected runtime memory may supply the release after this projection.
                 // Retain complete class evidence until its version-specific rule is selected.
                 if let Some(names) = worker.recorded_backend_sets.first() {
-                    worker.backend_class_groups = backend_names::ClassGroups::observed(row, names);
+                    (worker.backend_class_groups, worker.backend_selected_names) =
+                        backend_names::ClassGroups::observed(row, names).unzip();
                     let inventory = worker
                         .backend_class_groups
                         .and_then(|g| g.former_count(names.len()));
@@ -1757,6 +1809,19 @@ impl NixlIdentity {
                     ))
                 })?;
                 if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
+                    return Err(roster::invalid());
+                }
+                if let Some(selected) = worker.backend_selected_names
+                    && worker.backend_class_groups.is_none_or(|g| {
+                        selected.maximum_unobserved > g.maximum
+                            || selected.minimum_observed > g.maximum
+                            || selected.maximum_unobserved == 0 && selected.minimum_observed == 0
+                            || worker
+                                .recorded_backend_sets
+                                .first()
+                                .is_none_or(|n| selected.minimum_observed > n.len())
+                    })
+                {
                     return Err(roster::invalid());
                 }
                 if let Some(g) = worker.backend_class_groups
@@ -2604,6 +2669,7 @@ impl NixlIdentity {
                 let recorded = std::mem::take(&mut worker.recorded_backend_sets);
                 let classes = worker.backend_class_count;
                 let groups = worker.backend_class_groups;
+                let selected = worker.backend_selected_names;
                 let name_source = worker.backend_name_source;
                 let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
@@ -2611,6 +2677,7 @@ impl NixlIdentity {
                     worker.recorded_backend_sets = recorded;
                     worker.backend_class_count = classes;
                     worker.backend_class_groups = groups;
+                    worker.backend_selected_names = selected;
                     worker.backend_name_source = name_source;
                 }
                 worker.packed_backends = packed;
@@ -3193,9 +3260,13 @@ impl NixlIdentity {
                 ));
             }
         }
-        let tp = self
-            .identified_tp_size()
-            .filter(|t| Some(*t) == decode.identified_tp_size() && *t > 0);
+        let prefill_tp = self.identified_tp_size();
+        let decode_tp = decode.identified_tp_size();
+        let bound_tp = match (prefill_tp, decode_tp) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => prefill_tp.or(decode_tp).filter(|&tp| tp > 0),
+        };
+        let tp = bound_tp.filter(|_| prefill_tp.is_some() && decode_tp.is_some());
         let excludes_backend = |p: &Worker, d: &Worker| {
             if checked != Some(TransferMode::Push) {
                 return p.excludes_first(
@@ -3273,10 +3344,10 @@ impl NixlIdentity {
                 layouts
             }
         });
-        if let Some(tp) = tp
+        if let Some(tp) = bound_tp
             && checked.is_some()
         {
-            // A missing sibling or capacity row cannot change an identified worker's TP slot.
+            // Equal-TP handoff lets either executor establish the width of an identified slot.
             // Only complete rosters below may constrain placement of anonymous workers.
             let mut known = BTreeMap::<_, Vec<_>>::new();
             for (role, workers) in [("prefill", &self.workers), ("decode", &decode.workers)] {
@@ -3597,6 +3668,28 @@ mod tests {
                     assert_eq!(prefill.mismatch(&decode).unwrap().0, "attention_backend");
                     let equal = identity("decode", p, version, topology, order);
                     assert!(prefill.mismatch(&equal).is_none());
+                }
+            }
+            // One executor records TP2 and the physical order on rank 1. Its
+            // peer retained rank 0 only, with neither a width nor a layout.
+            for (full_role, sparse_role) in [("prefill", "decode"), ("decode", "prefill")] {
+                let mut sparse =
+                    identity(sparse_role, &d[..1], version, (false, false, false), None);
+                sparse.workers[0].gpu_cache_layout = None;
+                for (order, compatible) in [("BLHNC", false), ("LBHNC", true)] {
+                    let full = identity(
+                        full_role,
+                        p,
+                        version,
+                        (false, false, true),
+                        Some(order.into()),
+                    );
+                    let result = if full_role == "prefill" {
+                        full.mismatch(&sparse)
+                    } else {
+                        sparse.mismatch(&full)
+                    };
+                    assert_eq!(result.is_none(), compatible);
                 }
             }
         }

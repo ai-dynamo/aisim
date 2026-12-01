@@ -2930,7 +2930,7 @@ pub(super) fn handoff_backends_fit(
                             .iter()
                             .enumerate()
                             .filter(|(_, k)| {
-                                own.is_empty()
+                                own.is_empty() && w.permits_packed(k, rule)
                                     || own.iter().any(|a| {
                                         (!a.exact || k.exact)
                                             && (!(a.fixed() || expanded.contains(a)) || k.fixed())
@@ -3164,6 +3164,10 @@ mod tests {
                 minimum: count,
                 maximum: count,
             }),
+            backend_selected_names: count.map(|_| super::super::backend_names::SelectedNames {
+                minimum_observed: names.len(),
+                maximum_unobserved: 0,
+            }),
             backend_class_count: count.map(|count| super::super::backend_names::ClassCount {
                 count,
                 complete: true,
@@ -3216,13 +3220,14 @@ mod tests {
         )];
         assert!(fits(std::slice::from_ref(&left), &peer));
         assert!(fits(std::slice::from_ref(&other), &peer));
-        // Former compacts lost the registration-to-name relation. Omitting the
-        // compound from both peers leaves single-component names and unequal counts.
+        // Former compacts also lost group layer counts. Multi-layer registrations
+        // can select a name absent from the measured union, including a compound.
         let archived = |mut w: Worker| {
             w.backend_class_groups = None;
+            w.backend_selected_names = None;
             w
         };
-        assert!(!fits(
+        assert!(fits(
             &[archived(left.clone()), archived(other.clone())],
             &peer.clone().map(archived)
         ));

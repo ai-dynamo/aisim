@@ -3165,6 +3165,8 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
         old_count=None,
         source=None,
         projected_count_only=False,
+        multilayer=False,
+        legacy_group_sizes=False,
         nested=False,
         connector="NixlPushConnector",
         layout="BLHNC",
@@ -3193,7 +3195,7 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
         if classes:
             worker["attention_groups"] = [
                 {
-                    "backend_class": f"example.{cls}",
+                    "backend_class": f"example.{cls}" if cls is not None else None,
                     "kv_cache_group_id": 0,
                     "layer_names": [f"layer{i}"],
                 }
@@ -3207,6 +3209,9 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
             }
             if cacheless:
                 worker["resolved_config"]["compilation_config"]["static_forward_context"]["encoder"] = {}
+        if multilayer:
+            worker["attention_groups"][0]["layer_names"].append("another_layer")
+            worker["resolved_config"]["compilation_config"]["static_forward_context"]["another_layer"] = {}
         if nested:
             worker["cache"]["attention_groups"] = worker.pop("attention_groups")
             worker["cache"]["attention_backends"] = worker.pop("attention_backend")
@@ -3222,6 +3227,8 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
                 row = ("bf16", version.split("+")[0], version, 1)
         if compact:
             rows = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            if projected_count_only or legacy_group_sizes:
+                rows[0].pop("backend_selected_names", None)
             if projected_count_only:
                 rows[0]["backend_class_count"].pop("upper_bound")
                 rows[0].pop("backend_name_source", None)
@@ -3244,6 +3251,32 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
         assert (prefill.requirement(decode) is not None) == (version_at != "unmeasured" and version.startswith("0.31."))
         same = observe("decode", "INDEXER,indexer", ["C", "C"], version_at=version_at)
         assert prefill.requirement(same) is None
+
+    # The GPU group and NIXL may retain different objects with the same class identity.
+    for layout in ("BLHNC", "LBHNC"):
+        other = observe("decode", "TRITON_ATTN", ["Peer"], layout=layout)
+        assert observe("prefill", "FLASH_ATTN", ["Pair"], multilayer=True, layout=layout).requirement(other) is None
+        assert "attention_backend" in observe("prefill", "FLASH_ATTN", ["Single"], layout=layout).requirement(other)
+        if compact:
+            assert (
+                observe(
+                    "prefill",
+                    "FLASH_ATTN",
+                    ["Single"],
+                    legacy_group_sizes=True,
+                    layout=layout,
+                ).requirement(other)
+                is None
+            )
+    mixed_group = observe("prefill", ["FLASH_ATTN", "FLASHINFER"], ["Pair", "Single"], multilayer=True)
+    assert mixed_group.requirement(observe("decode", ["FLASH_ATTN", "TRITON_ATTN"], ["A", "B"])) is None
+    assert "attention_backend" in mixed_group.requirement(observe("decode", "TRITON_ATTN", ["A"]))
+    # A selected physical name in the middle forces two additional names on this wire.
+    assert "attention_backend" in mixed_group.requirement(observe("decode", ["A", "FLASH_ATTN", "Z"], ["A", "B", "C"]))
+    assert "attention_backend" in mixed_group.requirement(observe("decode", ["A", "FLASH_ATTN", "Z"], []))
+    # One unidentified group cannot overwrite two independent single-layer classes.
+    unnamed = observe("prefill", "FLASH_ATTN", [None, "First", "Second"], multilayer=True)
+    assert "attention_backend" in unnamed.requirement(observe("decode", "TRITON_ATTN", ["A", "B", "C"]))
 
     # Hidden cacheless layers can yield an equal handshake for these exact physical groups.
     older = observe(*prefill_args, static=False)
