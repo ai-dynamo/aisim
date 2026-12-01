@@ -429,6 +429,8 @@ def archive_provenance(path, plan, producer):
 def replay_archives(archive_root, references, database, native):
     from collector.fpm_forward.runtime_memory import saved_plan_identity
 
+    from aisim_core.sdk.fpm_profile import load_fpm_profile
+
     archive_root = archive_root.resolve()
     expected = {r["rank_sha256"]: r["sidecar_sha256"] for r in references}
     results = {}
@@ -477,12 +479,27 @@ def replay_archives(archive_root, references, database, native):
             **{f.name: getattr(saved, f.name) for f in fields(saved)}, aic_revision=plan_input["aic_revision"]
         )
         cell = next(c for c in plan.cells if c.cell_id == cell_dir.name)
+        deployment = None
+        if "fpm_profile" in plan_input:
+            deployment = load_fpm_profile(plan_input["fpm_profile"]).select(
+                model=plan.model_path,
+                system=plan.system,
+                backend=plan.backend,
+                backend_version=plan.capability.aic_database_version,
+                tp_size=cell.topology.tp,
+                pp_size=cell.topology.pp,
+                attention_dp_size=cell.topology.dp,
+                moe_tp_size=cell.topology.moe_tp,
+                moe_ep_size=cell.topology.moe_ep,
+                cp_size=cell.topology.cp,
+                worker_type=plan_input["options"].get("worker_type") or "aggregated",
+            )
         attempt_id, provenance = archive_provenance(path, plan_input, rank["producer"])
         assert provenance["dynamo_version"] == rank["engine"]["versions"]["dynamo"], (
             "collector Dynamo version differs from the archived rank"
         )
         try:
-            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=attempt_id)
+            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=attempt_id, deployment=deployment)
         except ValueError as exc:
             publication = {"reject": str(exc).partition(f": {archive_root}")[0]}
         else:

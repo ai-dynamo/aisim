@@ -218,6 +218,53 @@ def test_replay_without_compare_refuses_an_unexpected_case_result(tmp_path, monk
     assert not output.exists()
 
 
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("hash_block", [2176, 16])
+def test_archive_writer_uses_the_saved_deployments_hash_block(tmp_path, monkeypatch, phase, hash_block):
+    from collector.fpm_forward import database, native_artifact
+    from tests.unit.collector import test_fpm_glm53flash_native_collection as fixtures
+    from tests.unit.collector import test_runtime_observations as observations
+    from tests.unit.collector.test_fpm_runtime_memory import _glm_plan, _glm_user_points
+
+    groups = observations.glm_tp4_cache_groups()
+    for group in groups:
+        if group["prefix_cacheable"]:
+            group["block_size_tokens"] = hash_block
+    monkeypatch.setattr(observations, "glm_tp4_cache_groups", lambda: groups)
+    plan = _glm_plan(tmp_path, hash_block_size_tokens=hash_block, worker_type=phase, **_glm_user_points(tmp_path))
+    (tmp_path / "collection-plan.json").write_text(json.dumps(plan.to_dict()))
+    cell = next(c for c in plan.cells if c.workload_kind == phase)
+    pod = fixtures._pod(tmp_path / "cells" / cell.cell_id, cell)
+    receipt = pod / "collector-provenance.json"
+    receipt.write_text(json.dumps({**json.loads(receipt.read_bytes()), "plan_sha256": plan.sha256}))
+    payload = fixtures.glm_native_payload(
+        phase, points=[fixtures.PREFILL_COLD if phase == "prefill" else fixtures.DECODE_POINTS[0]]
+    )
+    payload["execution_identity"] = dict(zip(fixtures.EXECUTION_COLUMNS, cell.execution_identity, strict=True))
+    payload["engine"] = {"versions": {"dynamo": "test"}}
+    payload["producer"]["runtime_source_manifest_sha256"] = "0" * 64
+    fixtures._glm_producer_shape(tmp_path)(phase, payload)
+    path = fixtures.write_glm_rank(pod, payload)
+    reference = {
+        "rank_sha256": digest(path.read_bytes()),
+        "sidecar_sha256": digest(path.with_suffix(".repetitions.jsonl").read_bytes()),
+    }
+    monkeypatch.setattr(replay, "archive_provenance", lambda *_: (fixtures.ATTEMPT_ID, {"dynamo_version": "test"}))
+
+    report = replay.replay_archives(tmp_path, [reference], database, native_artifact)[reference["rank_sha256"]]
+    reason = report["aggregate_cell"]["reject"]
+    if hash_block == 2176:
+        assert reason == (
+            "native GLM-5.3-Flash result lacks valid producer.runtime_source_manifest_sha256: "
+            f"expected '{cell.glm_producer_digests.runtime_source_manifest_sha256}', found '{'0' * 64}'"
+        )
+    else:
+        assert reason == (
+            "native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+            "expected 16, found 2176"
+        )
+
+
 def test_archive_gpu_count_uses_the_cells_slurm_allocation(tmp_path):
     run = tmp_path / "run"
     cell = run / "cell"
