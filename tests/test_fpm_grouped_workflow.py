@@ -3180,6 +3180,17 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
     ]:
         assert prefill.requirement(unknown) is None
 
+    # A cacheless Triton layer can give both physical rosters the same selected names.
+    visible = ("prefill", "FLASH_ATTN", ["Flash", "Flash"])
+    mixed = ("decode", ["FLASH_ATTN", "TRITON_ATTN"], ["Flash", "Triton"])
+    assert (observe(*visible, static=False).requirement(observe(*mixed, static=False)) is None) == version.startswith(
+        "0.31."
+    )
+    assert "attention_backend" in observe(*visible).requirement(observe(*mixed))
+    # A custom input can directly declare the NIXL names without a GPU group inventory.
+    declared = observe("prefill", "FLASH_ATTN", [], static=False)
+    assert "attention_backend" in declared.requirement(observe("decode", mixed[1], [], static=False))
+
     one = observe("prefill", "X", ["A"])
     two = observe("decode", "X", ["C", "D"])
     assert (one.requirement(two) is not None) == version.startswith("0.31.")
@@ -3290,12 +3301,14 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
     # Older projections could flatten the two workers into one anonymous list. Their
     # bytes also represent one unlabelled worker that actually saw all three backends.
     historical = {
-        key: value for key, value in compact[0].items() if key not in ("unphased_backend_sets", "recorded_backend_sets")
+        key: value
+        for key, value in compact[0].items()
+        if key not in ("unphased_backend_sets", "recorded_backend_sets", "packed_backend_names_complete")
     }
     peer = {"worker_observations": [historical]}
     for names in (["A", "B"], ["A", "C"], ["A", "B", "C"], ["A,B", "C"]):
         assert requirement(names, peer) is None
-    assert "attention_backend" in requirement(["A", "D"], peer)
+    assert (requirement(["A", "D"], peer) is None) == (version == "0.31.0")
 
     def historical_pair(left, right):
         def archive(names):

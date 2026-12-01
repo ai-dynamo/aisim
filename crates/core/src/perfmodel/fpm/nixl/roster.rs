@@ -2892,6 +2892,10 @@ pub(super) fn handoff_backends_fit(
                 }
                 if layouts & super::layout::BLOCK_FIRST != 0 {
                     let own = w.packed_keys(by_class);
+                    // Without a complete inventory all packed hashes remain possible.
+                    if own.is_empty() {
+                        names.push("packed:unknown".to_owned());
+                    }
                     // A lossy candidate can stand for several incompatible exact strings.
                     // Only workers lacking an exact spelling can share that anonymous candidate.
                     names.extend(
@@ -2899,14 +2903,15 @@ pub(super) fn handoff_backends_fit(
                             .iter()
                             .enumerate()
                             .filter(|(_, k)| {
-                                own.iter().any(|a| {
-                                    (!a.exact || k.exact)
-                                        && (!(a.fixed() || expanded.contains(a)) || k.fixed())
-                                        && (!a.classes.is_some_and(|n| n.complete)
-                                            || k.fixed()
-                                            || k.classes.is_some_and(|n| n.complete))
-                                        && a.overlaps(k)
-                                })
+                                own.is_empty()
+                                    || own.iter().any(|a| {
+                                        (!a.exact || k.exact)
+                                            && (!(a.fixed() || expanded.contains(a)) || k.fixed())
+                                            && (!a.classes.is_some_and(|n| n.complete)
+                                                || k.fixed()
+                                                || k.classes.is_some_and(|n| n.complete))
+                                            && a.overlaps(k)
+                                    })
                             })
                             .map(|(i, _)| format!("packed:{i}")),
                     );
@@ -3172,6 +3177,24 @@ mod tests {
         assert!(fits(std::slice::from_ref(&left), &peer));
         assert!(fits(std::slice::from_ref(&other), &peer));
         assert!(!fits(&[left, other], &peer));
+
+        // Every pair has a common wire. Different placements of repeated prefix
+        // names leave the same remaining class counts on all three workers.
+        let with_prefix = |dp, names: &[&str], count| {
+            let mut observed = vec!["00", "01", "02", "03", "04", "05", "06", "07"];
+            observed.extend(names);
+            worker(dp, &observed, Some(count))
+        };
+        let a = with_prefix(0, &["A", "B,B"], 16);
+        let b = with_prefix(1, &["A", "B", "A,A"], 17);
+        let c = with_prefix(0, &["A", "B", "A,A"], 19);
+        for (left, right) in [(&a, &b), (&b, &c), (&a, &c)] {
+            assert!(fits(
+                std::slice::from_ref(left),
+                std::slice::from_ref(right)
+            ));
+        }
+        assert!(!fits(&[a, b], &[c]));
     }
 
     #[test]

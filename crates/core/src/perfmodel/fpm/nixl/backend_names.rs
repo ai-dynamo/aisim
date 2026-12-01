@@ -319,7 +319,13 @@ pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
     // Each position records the name, its next component, and the number of
     // classes consumed including this name. Equal positions share all suffixes.
     let mut pending = vec![vec![vec![(0usize, 0usize, 1usize)]; keys.len()]];
+    let mut visited = BTreeSet::new();
     while let Some(workers) = pending.pop() {
+        // Different common prefixes can leave every worker at the same positions.
+        // Those prefixes have exactly the same possible continuations.
+        if !visited.insert(workers.clone()) {
+            continue;
+        }
         if workers
             .iter()
             .zip(&inventories)

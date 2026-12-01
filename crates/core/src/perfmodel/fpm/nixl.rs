@@ -523,6 +523,10 @@ pub(crate) struct Worker {
     recorded_backend_sets: BTreeSet<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_class_count: Option<backend_names::ClassCount>,
+    // An external worker may directly declare its selected NIXL backend names.
+    // The standard observer reports physical cache groups and can omit cacheless layers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    packed_backend_names_complete: bool,
     #[serde(skip)]
     first_backend_names: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -759,6 +763,7 @@ impl Worker {
                     backends: self.backends.clone(),
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
                     backend_class_count: self.backend_class_count,
+                    packed_backend_names_complete: self.packed_backend_names_complete,
                     first_backend_names: self.first_backend_names.clone(),
                     ..Self::default()
                 }
@@ -894,6 +899,12 @@ impl Worker {
 
     fn packed_keys(&self, by_class: bool) -> Vec<backend_names::Key<'_>> {
         use backend_names::Key;
+        if by_class
+            && !self.packed_backend_names_complete
+            && !self.backend_class_count.is_some_and(|n| n.complete)
+        {
+            return Vec::new();
+        }
         let classes = |min| {
             by_class.then(|| {
                 self.backend_class_count
@@ -960,11 +971,13 @@ impl Worker {
         if self.backends.is_empty() || peer.backends.is_empty() {
             return false;
         }
+        let local = self.packed_keys(by_class);
         let remote = peer.packed_keys(by_class);
-        !self
-            .packed_keys(by_class)
-            .iter()
-            .any(|key| remote.iter().any(|other| key.overlaps(other)))
+        !local.is_empty()
+            && !remote.is_empty()
+            && !local
+                .iter()
+                .any(|key| remote.iter().any(|other| key.overlaps(other)))
     }
 
     fn accepts_layout(
@@ -1307,6 +1320,9 @@ impl NixlIdentity {
                     && let Some(names) = worker.recorded_backend_sets.first()
                 {
                     worker.backend_class_count = backend_names::ClassCount::observed(row, names);
+                    worker.packed_backend_names_complete = source.is_none()
+                        && row["attention_groups"].is_null()
+                        && row["raw_cache_config"].is_null();
                     worker.runtime_version = installed.map(str::to_owned);
                 }
                 if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
@@ -1716,7 +1732,13 @@ impl NixlIdentity {
                     }
                     sets.insert(recorded);
                 }
-                self.workers.push(Worker::with_backend_sets(sets, true));
+                let mut worker = Worker::with_backend_sets(sets, true);
+                worker.packed_backend_names_complete = !worker.backends.is_empty()
+                    && !matches!(
+                        entry["source"].as_str(),
+                        Some("runtime_observations" | "vllm_initialized_cache")
+                    );
+                self.workers.push(worker);
             }
         }
         if let Some(artifacts) = entry["artifacts"].as_array() {
@@ -2432,11 +2454,13 @@ impl NixlIdentity {
                     .then(|| worker.backends.clone());
                 let recorded = std::mem::take(&mut worker.recorded_backend_sets);
                 let classes = worker.backend_class_count;
+                let complete_names = worker.packed_backend_names_complete;
                 let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
                 if had_names {
                     worker.recorded_backend_sets = recorded;
                     worker.backend_class_count = classes;
+                    worker.packed_backend_names_complete = complete_names;
                 }
                 worker.packed_backends = packed;
             }

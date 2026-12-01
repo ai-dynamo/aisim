@@ -396,7 +396,12 @@ def _worker_attention_backends(evidence: dict[str, Any]) -> list:
 
 
 # The original v2 compact writer retained lowercase backend selectors and omitted the installed worker version.
-_LATER_WORKER_FIELDS = ("recorded_backend_sets", "runtime_version")
+_LATER_WORKER_FIELDS = (
+    "recorded_backend_sets",
+    "runtime_version",
+    "backend_class_count",
+    "packed_backend_names_complete",
+)
 
 
 def _old_worker_projection(rows: list[dict[str, Any]]) -> bool:
