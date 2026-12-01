@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -54,8 +55,8 @@ def test_portable_wheel_comparison_checks_the_implementation_and_assembly_checks
         check_provenance(manifest, "wheel", {**run, "native_source_sha256": manifest["base_native_source_sha256"]})
 
 
-@pytest.mark.parametrize("change", ["modify", "add", "remove", "add_linked_directory"])
-def test_source_native_inventory_matches_all_build_inputs(tmp_path, change):
+@pytest.mark.parametrize("change", ["modify", "add", "remove", "add_linked_directory", "unreadable_linked_directory"])
+def test_source_native_inventory_matches_all_build_inputs(tmp_path, monkeypatch, change):
     built = {}
     for name in (
         "Cargo.toml",
@@ -72,6 +73,7 @@ def test_source_native_inventory_matches_all_build_inputs(tmp_path, change):
     assert native_source_digest(runtime, tmp_path) == digest(json.dumps(built, sort_keys=True).encode())
 
     library = tmp_path / "crates/core/src/lib.rs"
+    error = pytest.raises(ValueError, match="built from different sources")
     if change == "modify":
         library.write_text("different source")
     elif change == "add":
@@ -82,9 +84,20 @@ def test_source_native_inventory_matches_all_build_inputs(tmp_path, change):
         external = tmp_path / "more"
         external.mkdir()
         (external / "new.rs").touch()
+        link = library.with_name("more")
         try:
-            library.with_name("more").symlink_to(external, target_is_directory=True)
+            link.symlink_to(external, target_is_directory=True)
         except OSError:
             pytest.skip("creating directory symlinks is unavailable")
-    with pytest.raises(ValueError, match="built from different sources"):
+        if change == "unreadable_linked_directory":
+            scandir = os.scandir
+
+            def deny_link(path):
+                if os.fspath(path) == str(link):
+                    raise PermissionError("cannot scan linked directory")
+                return scandir(path)
+
+            monkeypatch.setattr(os, "scandir", deny_link)
+            error = pytest.raises(PermissionError, match="cannot scan linked directory")
+    with error:
         native_source_digest(runtime, tmp_path)

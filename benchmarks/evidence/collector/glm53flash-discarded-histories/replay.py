@@ -325,7 +325,11 @@ def native_source_digest(runtime, checkout):
         # crates/core/build.rs records the workspace and crate manifests and every file under src.
         crate = checkout / "crates/core"
         files = [checkout / "Cargo.toml", checkout / "Cargo.lock", crate / "Cargo.toml", crate / "build.rs"]
-        for directory, _, names in os.walk(crate / "src", followlinks=True):
+
+        def raise_scan_error(error):
+            raise error
+
+        for directory, _, names in os.walk(crate / "src", onerror=raise_scan_error, followlinks=True):
             entries = (Path(directory, name) for name in names)
             files.extend(path for path in entries if path.is_file())
         current = {path.relative_to(checkout).as_posix(): digest(path.read_bytes()) for path in files}
