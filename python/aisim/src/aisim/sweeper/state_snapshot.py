@@ -421,7 +421,12 @@ def derive_snapshot_roles(value: dict[str, Any]) -> dict[str, Any]:
         _pin_block_size(value, snapshot)
         shape = _pin_parallel_shape(value, snapshot)
         # After the shape is pinned: an unknown saved width takes the role's explicit value.
-        _reject_window_state_snapshot(snapshot, tp=shape["tp"])
+        _reject_window_state_snapshot(
+            snapshot,
+            tp=shape["tp"],
+            requested=value.get("backend_version"),
+            hardware=value.get(f"{role}_hardware_sku") or value.get("hardware_sku"),
+        )
         if snapshot.fitted:
             _check_fitted_shape(snapshot, shape)
             _pin_deployment_limits(value, snapshot)
@@ -474,7 +479,9 @@ def _check_role_identity(value: dict[str, Any], snapshot: SnapshotRole) -> None:
         )
 
 
-def _reject_window_state_snapshot(snapshot: SnapshotRole, *, tp: int) -> None:
+def _reject_window_state_snapshot(
+    snapshot: SnapshotRole, *, tp: int, requested: Any = None, hardware: str | None = None
+) -> None:
     """Reject a Gemma 4 vLLM snapshot whose role would run two different KV block sizes.
 
     vLLM grows the global group's block to match the sliding layers' page (64 to 128 at TP1 and
@@ -491,11 +498,25 @@ def _reject_window_state_snapshot(snapshot: SnapshotRole, *, tp: int) -> None:
     if identity["backend"] != "vllm" or not is_gemma4(str(identity["model"])):
         return
     saved = int(identity["kv_block_size"])
+    # A version or system the snapshot does not know stays the caller's, as
+    # ``_pin_engine_identity`` and ``_check_role_identity`` keep them.
+    version = identity.get("backend_version")
+    if version in (None, UNKNOWN):
+        version = requested.get("vllm") if isinstance(requested, dict) else requested
+        version = None if version is None else str(version).strip()
+    system = identity.get("system")
+    if system in (None, UNKNOWN):
+        system = hardware
     # Replay runs pipeline 1 only, so the pinned tensor width fixes the block.
-    if (
-        estimate_state_cache(str(identity["model"]), backend="vllm", tp_size=tp, block_size=saved)["block_size"]
-        == saved
-    ):
+    resolved = estimate_state_cache(
+        str(identity["model"]),
+        backend="vllm",
+        backend_version=None if version is None else str(version),
+        system=None if system in (None, UNKNOWN) else str(system),
+        tp_size=tp,
+        block_size=saved,
+    )
+    if resolved["block_size"] == saved:
         return
     raise ValueError(
         f"{snapshot.describe()} cannot time a Gemma 4 vLLM role: at tp={tp} the window-state pool's KV block "

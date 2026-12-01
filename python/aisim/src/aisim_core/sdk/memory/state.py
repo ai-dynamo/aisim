@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 
@@ -12,6 +13,9 @@ def estimate_state_cache(
     model_path: str,
     *,
     backend: str = "vllm",
+    backend_version: str | None = None,
+    system: str | None = None,
+    systems_paths: str | list[str] | None = None,
     tp_size: int = 1,
     pp_size: int = 1,
     block_size: int | None = None,
@@ -88,10 +92,12 @@ def estimate_state_cache(
         if num_speculative_tokens:
             raise ValueError("Gemma 4 state sizing does not model draft tokens in the sliding window")
         _reject_kv_shared_layers(model_path)
+        version = _gemma4_release(model_path, backend, backend_version, system, systems_paths)
+        geometry, kv_bytes_per_element = _gemma4_sizing(model_path, backend, version, kvcache_quant_mode)
         return gemma4_state_cache(
-            info["extra_params"],
+            geometry,
             tp_size=tp_size,
-            kv_bytes_per_element=_kv_element_bytes(model_path, backend, kvcache_quant_mode),
+            kv_bytes_per_element=kv_bytes_per_element,
             block_size=block_size,
         )
     return kimi_k3_state_cache(
@@ -116,17 +122,48 @@ def _reject_kv_shared_layers(model_path: str) -> None:
         raise ValueError("Gemma 4 state sizing does not support num_kv_shared_layers; vLLM caches none for them")
 
 
-def _kv_element_bytes(model_path: str, backend: str, kvcache_quant_mode: str | None) -> int:
-    """Bytes per cached element as AIC resolves them; ``None`` takes the checkpoint's KV dtype.
+def _gemma4_release(
+    model_path: str,
+    backend: str,
+    backend_version: str | None,
+    system: str | None,
+    systems_paths: str | list[str] | None,
+) -> str | None:
+    """The release a Gemma 4 config's cache shapes are read for, as the uniform path resolves it.
 
-    vLLM's ``--kv-cache-dtype auto`` follows the checkpoint's quantization config
-    (an FP8-KV checkpoint caches FP8), and so does AIC's model build.
+    Only a config whose cache fields changed between releases (``per_layer_config``) needs
+    one; an unset or aliased version then resolves on ``system`` (``kv_cache.py``'s
+    ``from_model_path``). Other configs keep the requested version.
+    """
+    from ..utils import _load_model_config_from_model_path, gemma4_cache_requires_release
+    from .kv_cache import _config_only_backend_version
+
+    raw = _load_model_config_from_model_path(model_path)
+    if not gemma4_cache_requires_release(raw.get("text_config") or raw, backend):
+        return backend_version
+    paths = list(systems_paths) if isinstance(systems_paths, (list, tuple)) else systems_paths
+    return _config_only_backend_version(system, backend, backend_version, paths)
+
+
+@functools.lru_cache(maxsize=64)
+def _gemma4_sizing(
+    model_path: str, backend: str, backend_version: str | None, kvcache_quant_mode: str | None
+) -> tuple[Any, int]:
+    """Gemma 4 geometry and bytes per cached element, as AIC's model build resolves them.
+
+    The build resolves the cache shapes for ``backend_version``: a config that
+    recent Transformers serialized keeps the global KV widths in
+    ``per_layer_config``, which only a known vLLM release reads. ``None`` for
+    ``kvcache_quant_mode`` takes the checkpoint's KV dtype: vLLM's
+    ``--kv-cache-dtype auto`` follows the checkpoint's quantization config (an
+    FP8-KV checkpoint caches FP8), and so does AIC's model build. Results are
+    immutable, so a sweep reuses one build per identity.
     """
     from ..config_builders import build_model_config
     from ..models import get_model
 
     try:
-        # Only the dtype is read, so a one-rank build avoids parallelism checks.
+        # Only the geometry and the dtype are read, so a one-rank build avoids parallelism checks.
         config = build_model_config(
             tp_size=1,
             pp_size=1,
@@ -138,11 +175,12 @@ def _kv_element_bytes(model_path: str, backend: str, kvcache_quant_mode: str | N
     except KeyError as error:
         raise ValueError(f"unsupported kvcache_quant_mode: {kvcache_quant_mode!r}") from error
     config.language_only = True
-    mode = get_model(model_path, config, backend).config.kvcache_quant_mode
+    model = get_model(model_path, config, backend, backend_version)
+    mode = model.config.kvcache_quant_mode
     width = mode.value.memory
     if width not in (1, 2):
         raise ValueError(f"Gemma 4 state sizing does not support kvcache_quant_mode {mode.name!r}")
-    return int(width)
+    return model.gemma4_config, int(width)
 
 
 def _integer(name: str, value: int, minimum: int) -> None:

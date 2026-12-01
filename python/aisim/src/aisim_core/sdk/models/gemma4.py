@@ -509,6 +509,11 @@ class Gemma4MixModel(BaseModel):
         self.visual_context_ops: list = []
         self._power_law_alpha = 1.01
 
+    @property
+    def gemma4_config(self) -> common.Gemma4MixConfig | None:
+        """The Gemma 4 geometry this model was built with, cache shapes resolved for its backend release."""
+        return self._gemma4_config
+
     def set_gemma4_config(self, cfg: common.Gemma4MixConfig) -> None:
         """Apply Gemma4MixConfig and rebuild text plus optional vision ops.
 

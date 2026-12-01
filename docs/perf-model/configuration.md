@@ -1601,9 +1601,11 @@ and a restored role runs exactly that block. For most models it is also vLLM's
 global group's block, which vLLM grows to match the sliding layers' page (64
 becomes 128 at TP1 and TP2). A model AISim compiles saves that pool block, a
 deployment saves the requested one, and the saved value does not say which.
-A Gemma 4 vLLM snapshot whose block would change when resolved, or whose tensor
-width or `kv_block_size` is unknown, is therefore rejected; at TP4 and above
-both blocks are equal and the snapshot restores. Supporting TP1 and TP2 would
+A Gemma 4 vLLM snapshot whose block would change when resolved, whose
+`kv_block_size` is unknown, or whose role cannot resolve one tensor width, is
+therefore rejected; an unknown saved width takes the one tensor width the
+role's search domain allows. At TP4 and above both blocks are equal and the
+snapshot restores. Supporting TP1 and TP2 would
 need the engine and the snapshot to carry both block sizes.
 
 #### Regression and learned snapshots

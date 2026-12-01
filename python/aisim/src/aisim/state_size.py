@@ -42,6 +42,14 @@ def resolve_state_size(engine: EnginePredictionConfig, worker: WorkerPredictionC
         result = estimate_state_cache(
             engine.model,
             backend=engine.backend,
+            # The release and data roots the uniform path sizes with (``compiler._resolve_kv_bytes_per_token``).
+            backend_version=engine.backend_version,
+            system=worker.hardware or engine.hardware,
+            **(
+                {"systems_paths": worker.timing.systems_paths or engine.systems_paths}
+                if engine.fpm_profile is None
+                else {}
+            ),
             tp_size=worker.parallelism.tensor,
             pp_size=worker.parallelism.pipeline,
             block_size=cache.block_size,

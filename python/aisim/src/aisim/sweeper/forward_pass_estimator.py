@@ -158,6 +158,8 @@ class ForwardPassEstimatorResolver:
             backend_version=self._search_space.requested_backend_version(backend),
             model=self._search_space.model_name,
             fpm_profile=self._search_space.fpm_profile,
+            # The roots this role's own request uses, with an explicit ``default`` preserved.
+            systems_paths=request_systems_paths(self._search_space.systems_paths_for(role)),
         )
         if window is not None:
             block_size = window["block_size"]

@@ -957,9 +957,9 @@ model the uniform pool instead; in disaggregated mode, `null` on either role
 keeps both roles uniform. The compiler and `recommend` resolve the state from
 the same rules, as `swa_prefix_tails` resolves DeepSeek-V4's SWA reuse. Rust
 replay consumes only the resolved geometry, so a native engine configuration
-gets the window state only when it sets `state_cache`, `block_size`,
-`kv_cache_bytes_per_token` and `num_gpu_blocks` explicitly; without them it uses
-the uniform pool. vLLM keeps only the last `sliding_window` tokens (1,024) of the sliding
+that omits `state_cache` uses the uniform pool. One that sets `state_cache` must
+also set `block_size`, `kv_cache_bytes_per_token` and `num_gpu_blocks`; Rust
+rejects it if any is missing, instead of falling back to the uniform pool. vLLM keeps only the last `sliding_window` tokens (1,024) of the sliding
 layers. It unifies every layer's page size by growing the block of the smaller
 pages, then splits the layers into equal groups: for Gemma-4-26B-A4B, one global
 group and five sliding groups of five layers each. Token KV then covers the
@@ -1152,7 +1152,8 @@ EAGLE block drop.
 This explicit mode models full-state scratch storage, not ReplaySSM or
 RecoverSSM rings or temporary records.
 
-Rejected: `recommend`, G3 offload, G2 for a recurrent state except as a
+Rejected: `recommend` with an authored `state_cache` (Gemma 4's
+[automatic state cache](#gemma-4-on-vllm) is the exception), G3 offload, G2 for a recurrent state except as a
 [hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
 `host_offload.connector` other than `offloading_v0_24`, and speculative
 sub-block matching without an explicit full-state scratch count.

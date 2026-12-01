@@ -320,6 +320,73 @@ def test_a_fitted_snapshot_sizes_the_window_pool_from_its_recorded_kv_capacity(t
     assert EngineReplayRunnerFactory().create(0).run(spec).metrics["completed_requests"] == 1
 
 
+def _serialized_gemma4(root):
+    """Gemma 4 as recent Transformers serialize it: the global KV widths move into ``per_layer_config``."""
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config(GEMMA4)
+    text = dict(document["text_config"])
+    head_dim, heads = text.pop("global_head_dim"), text.pop("num_global_key_value_heads")
+    text["per_layer_config"] = {
+        f"{index:02}": {"head_dim": head_dim, "num_key_value_heads": heads}
+        for index, kind in enumerate(text["layer_types"])
+        if kind == "full_attention"
+    }
+    (root / "config.json").write_text(json.dumps({**document, "text_config": text}))
+    return str(root)
+
+
+_GEOMETRY = ("block_size", "kv_bytes_per_token", "bytes_per_request", "fixed_blocks")
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_a_serialized_gemma4_config_sizes_its_window_state_for_the_vllm_release(tmp_path, tp):
+    from aisim_core.sdk import estimate_state_cache
+
+    model = _serialized_gemma4(tmp_path)
+    flat = estimate_state_cache(GEMMA4, tp_size=tp)
+    for version in ("0.32.0", "0.33.0"):
+        serialized = estimate_state_cache(model, tp_size=tp, backend_version=version)
+        assert {key: serialized[key] for key in _GEOMETRY} == {key: flat[key] for key in _GEOMETRY}
+    # Without a release the per-layer widths stay unreadable, as on the uniform path.
+    with pytest.raises(ValueError, match="vLLM release"):
+        estimate_state_cache(model, tp_size=tp)
+
+
+def test_predict_sizes_a_serialized_gemma4_window_state_for_its_vllm_release(tmp_path):
+    payload = _payload(model=_serialized_gemma4(tmp_path))
+    payload["engine"]["backend_version"] = "0.33.0"
+    _, args = _args(payload)
+    _, flat = _args(_payload())
+    for field in ("block_size", "kv_cache_bytes_per_token", "num_gpu_blocks", "state_cache"):
+        assert args[field] == flat[field]
+
+
+def test_the_sweeper_sizes_a_serialized_gemma4_window_state_for_its_vllm_release(tmp_path):
+    from aisim.sweeper.deploy import gemma4_window_geometry
+
+    serialized = _sweeper_sample(model_name=_serialized_gemma4(tmp_path))
+    state = gemma4_window_geometry(serialized, "agg", 64, backend_version="0.33.0")
+    assert state == gemma4_window_geometry(_sweeper_sample(), "agg", 64, backend_version="0.33.0")
+
+
+@pytest.mark.parametrize("version", [None, "current"])
+def test_an_unpinned_release_resolves_on_the_role_hardware_for_a_serialized_gemma4(tmp_path, version):
+    from aisim.sweeper.deploy import gemma4_window_geometry
+
+    model = _serialized_gemma4(tmp_path)
+    # As the uniform path: an unset or aliased version resolves on the worker's hardware.
+    payload = _payload(model=model)
+    payload["engine"]["backend_version"] = version
+    _, args = _args(payload)
+    _, flat = _args(_payload())
+    for field in ("block_size", "kv_cache_bytes_per_token", "num_gpu_blocks", "state_cache"):
+        assert args[field] == flat[field]
+    # The forward-pass resolver passes the search's requested version, unset unless pinned.
+    state = gemma4_window_geometry(_sweeper_sample(model_name=model), "agg", 64, backend_version=version)
+    assert state == gemma4_window_geometry(_sweeper_sample(), "agg", 64, backend_version=version)
+
+
 def test_sliding_window_state_null_keeps_the_uniform_pool():
     _, args = _args(_payload(tensor=2, sliding_window_state=None))
     assert "state_cache" not in args
@@ -478,14 +545,14 @@ def test_the_sweeper_rejects_a_kv_dtype_that_contradicts_the_profile():
         gemma4_window_geometry(sample, "agg", 64, backend_version="0.32.0", fpm_profile=profile)
 
 
-def _gemma4_snapshot(backend="vllm", tp=1, kv_block_size=64, pp=1):
+def _gemma4_snapshot(backend="vllm", tp=1, kv_block_size=64, pp=1, model=GEMMA4, version="0.32.0", system="h200_sxm"):
     from aisim.sweeper.state_snapshot import SnapshotRole
 
     identity = {
-        "model": GEMMA4,
+        "model": model,
         "backend": backend,
-        "backend_version": "0.32.0",
-        "system": "h200_sxm",
+        "backend_version": version,
+        "system": system,
         "kv_block_size": kv_block_size,
         "tp": tp,
         "pp": pp,
@@ -534,6 +601,19 @@ def test_a_gemma4_tp4_snapshot_with_an_unknown_pipeline_takes_the_explicit_one(m
     value = _derive_snapshot_role(monkeypatch, snapshot, parallel_independent_by_mode={"agg": {"pp": [1]}})
     assert value["agg_block_size"] == 64
     assert value["parallel_independent_by_mode"]["agg"]["tp"] == [4]
+
+
+def test_an_unversioned_gemma4_snapshot_checks_its_block_at_the_requested_release(tmp_path):
+    from aisim.sweeper.state_snapshot import UNKNOWN, _reject_window_state_snapshot
+
+    # A serialized config reads its cache shapes only for a known release; the snapshot knows none.
+    snapshot = _gemma4_snapshot(tp=4, model=_serialized_gemma4(tmp_path), version=UNKNOWN, system=UNKNOWN)
+    for requested in ("0.33.0", {"vllm": "0.33.0"}):
+        _reject_window_state_snapshot(snapshot, tp=4, requested=requested)
+    # An unset version resolves on the engine's hardware, which an unknown saved system takes.
+    _reject_window_state_snapshot(snapshot, tp=4, hardware="h200_sxm")
+    with pytest.raises(ValueError, match="vLLM release"):
+        _reject_window_state_snapshot(snapshot, tp=4)
 
 
 def test_a_gemma4_snapshot_on_another_backend_passes_the_window_state_guard():

@@ -265,6 +265,7 @@ def gemma4_window_geometry(
     backend_version: str | None,
     model: str | None = None,
     fpm_profile: Any = None,
+    systems_paths: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     """Gemma 4's window-state sizing for a candidate role, or ``None`` when it keeps the uniform pool.
 
@@ -295,6 +296,10 @@ def gemma4_window_geometry(
     state = estimate_state_cache(
         model,
         backend="vllm",
+        # An unset or aliased version resolves on the role's hardware where the config needs a release.
+        backend_version=backend_version,
+        system=_role_hardware_sku(sample, role),
+        systems_paths=systems_paths,
         tp_size=int(sample[f"{prefix}tp"]),
         pp_size=int(sample[f"{prefix}pp"]),
         block_size=int(block_size),

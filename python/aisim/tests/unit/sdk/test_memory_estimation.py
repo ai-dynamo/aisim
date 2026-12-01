@@ -3584,7 +3584,8 @@ def _compiled_vllm_transfer_widths(path, version, *, kvcache_quant_mode=None, ha
     worker = dict(
         parallelism={"tensor": 1},
         timing={"type": "fixed", "prefill_ms": 1, "decode_ms": 1},
-        kv_cache={"capacity": {"type": "fixed", "blocks": 256}},
+        # Transfer widths of the uniform pool; Gemma 4's window state transfers global-layer KV only.
+        kv_cache={"capacity": {"type": "fixed", "blocks": 256}, "sliding_window_state": None},
     )
     if kvcache_quant_mode is not None:
         worker["timing"] = {"type": "default"}
