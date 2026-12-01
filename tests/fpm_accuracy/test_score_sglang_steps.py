@@ -5,6 +5,7 @@
 import gzip
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -1142,3 +1143,81 @@ def test_the_correction_factor_of_the_estimate_scales_the_forward_passes():
         values, rows = predicted(Corrected(bad))
         assert set(values.values()) == {None}
         assert {r["reason"] for r in rows if "iteration_phase" in r} == {f"invalid correction_factor {bad!r}"}
+
+
+def test_unusable_measurements_become_null_in_the_exported_rows(tmp_path, monkeypatch):
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    spec = {"spec_num_draft_tokens": 4}
+    good = fpm(decode=2, decode_kv=40, device_time_s_by_category=categories, spec_accept_lengths=[2.0, 3.0], **spec)
+    bad = {
+        "wall_time": math.inf,
+        "scheduled_requests": {
+            **fpm(decode=2, decode_kv=40, **spec)["scheduled_requests"],
+            "device_time_s_by_category": {
+                "target_verify": math.nan,
+                "eagle_draft": None,
+                "eagle_draft_extend": math.inf,
+            },
+            "spec_accept_lengths": [2.0, math.nan],
+        },
+    }
+    nothing = fpm(decode=2, decode_kv=40, device_time_s_by_category={"target_verify": "x"}, **spec)  # not a number
+    pairs = tmp_path / "pairs.jsonl.gz"
+    out = score_cell(
+        tmp_path,
+        monkeypatch,
+        "bad",
+        [good, bad, nothing],
+        {"nextn": 3},
+        "--pairs-out",
+        str(pairs),
+        estimator=WithParts(),
+    )
+    result = json.loads(out.read_text())  # the run completed: strict JSON accepted every row
+    with gzip.open(pairs, "rt") as stream:
+        rows = [json.loads(line) for line in stream]
+    by_index = {}
+    for row in rows:
+        by_index.setdefault(row["index"], []).append(row)
+    assert {r["status"] for r in by_index[0]} == {"scored"} and by_index[0][0]["accept_length"] == 2.5
+    assert {r["status"] for r in by_index[1]} == {"invalid"}  # the iteration and all three forward passes
+    assert {r["measured_ms"] for r in by_index[1]} == {None}
+    assert {r["accept_length"] for r in by_index[1]} == {None}
+    assert set(by_index[1][0]["categories"].values()) == {None}
+    assert {r["status"] for r in by_index[2]} == {"scored", "invalid"} and result["phases"]["verify"]["invalid"] == 2
+
+
+def test_the_builder_refuses_a_busy_record_without_a_finite_receive_time(tmp_path):
+    for bad in (math.nan, math.inf, None, "1500"):
+        run = make_run(tmp_path / f"run-{bad}", [(1500.0, 1.0, True)])
+        lines = (run / "fpm.jsonl").read_text().splitlines()
+        record = json.loads(lines[0])
+        record["received_unix_s"] = bad
+        (run / "fpm.jsonl").write_text(json.dumps(record) + "\n")
+        with pytest.raises(ValueError, match="no finite receive time"):
+            builder.build(run, tmp_path / f"out-{bad}")
+
+
+def test_a_shard_that_appears_while_a_build_runs_is_never_overwritten(tmp_path, monkeypatch):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    real_link = builder.os.link
+
+    def raced(source, target):  # another builder created the shard after the early check
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        Path(target).write_bytes(b"theirs")
+        return real_link(source, target)
+
+    monkeypatch.setattr(builder.os, "link", raced)
+    with pytest.raises(FileExistsError, match="own --out"):
+        builder.build(run, tmp_path / "out")
+    assert (tmp_path / "out/step-capture/seed7/c8/warmup.jsonl.gz").read_bytes() == b"theirs"
+    assert not list((tmp_path / "out/step-capture").glob(".staging*"))
+    monkeypatch.setattr(builder.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no hard links")))
+    assert (
+        len(
+            builder.build(make_run(tmp_path / "two", [(10.0, 1.0, True), (1500.0, 1.0, True)]), tmp_path / "out2")[
+                "shards"
+            ]
+        )
+        == 2
+    )

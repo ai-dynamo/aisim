@@ -220,7 +220,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   AgentX client log of the tier and lists every shard with its SHA-256, and every window of every tier with its
   record count (`windows`; a warm-up window may hold none), in `step-capture/manifest-<run>.json`. The builder
   fails on a tier directory without a client log, a tier without a finished profiling window, on two directories for one seed and concurrency,
-  and on a profiling window with no busy record, so the manifest never hides a missing tier. Shards are staged
+  on a busy record without a finite receive time, and on a profiling window with no busy record, so the manifest never hides a
+  missing tier. Shards are staged
   outside `step-capture/seed*` and moved in only after every window has passed, so a rejected capture leaves no
   scoreable shard and the output path can be reused. Text is read and written as UTF-8. The scorer rejects a shard
   whose hash differs from its manifest, a manifest that lists no step shard (each manifest is checked on its own),
@@ -257,10 +258,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
-  than the configuration's is `invalid`, not repriced, and so is a step with prefill requests and no usable
+  than the configuration's is `invalid`, not repriced, and so, for operation-level scoring, is a step with prefill requests and no usable
   `past_kv_lengths` (its cached prefix is unknown; a pure prefill needs exactly one entry per request, a mixed step
   at least one per prefill request). A configuration with `estimation_mode` `fpm_learned` is asked
-  with the capture as recorded, as `agentx_learned.score_steps` does. Configurations with attention DP above 1
+  with the capture as recorded (no prefix check applies to it), as `agentx_learned.score_steps` does. Configurations with attention DP above 1
   (`attention_dp` or `attention_dp_size`) are rejected.
 - `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside
   an interval, for example the seconds around a late Triton kernel load or a CUDA allocator retry that the serving log
@@ -275,8 +276,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `pending evidence` when there are too few steps; without a gate the result is `measured, no threshold`.
 - A `--gate` on a phase the configuration does not produce is refused: `prefill`, `verify`, `draft` and
   `draft_extend` when it speculates, `prefill`, `decode` and `mixed` when it does not. A gated phase with no steps is
-  `pending evidence`, not absent. A gate must be a finite percent. A non-finite `wall_time` or device time is an
-  `invalid` measurement, not a number in the pairs file. The result records the model's `config.json` digest as it was
+  `pending evidence`, not absent. A gate must be a finite percent. A missing, null, non-finite or non-numeric `wall_time` or device time is an
+  `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
+  null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
   when the estimator was built (`inputs.model_config_sha256`, null for a hub id) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result.
@@ -296,8 +298,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   window, and every case ID must carry its row's seed. `--system-spec` must be the spec of the cell's system (its
   `data_dir` names it; the same file at another path passes). The record's `op_data_revision_check` assumption says
   which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`. The pairs
-  file is read once for the rows and its digest. A `fpm_learned` result is not written: the record's identity pins operation data,
-  not a learned data revision. When neither a revision-bearing path nor a data pin is
+  file is read once for the rows and its digest. Only an `op_level` result is written (a `fpm_learned`, `fpm_interpolation` or `auto` result depends
+  on data that the record's identity does not pin), `nextn` must equal the published `speculative_num_steps` (it
+  decides how a prefill is timed), and `systems_paths` must not mix a revision-named root with unversioned ones. When neither a revision-bearing path nor a data pin is
   recorded the `op` pin is asserted by the producer. `--manifest` is the `aisim-manifest.json` that publishing the
   configuration writes (`artifacts`, `identity`, `configuration_id`; its shard hashes equal the builder's), not the
   builder's `step-capture/manifest-<run>.json`; the writer raises a `ValueError` naming that format otherwise. The prediction

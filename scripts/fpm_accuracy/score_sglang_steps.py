@@ -273,13 +273,25 @@ def shards(root, seeds, window, *, verify=True):
     return found
 
 
+def _finite(value):
+    """``value`` if it is a finite number, else None (a missing, null, NaN or infinite measurement)."""
+    ok = isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    return value if ok else None
+
+
 def spec_fields(fpm):
+    """Accept length, verify width and device-time categories of a record, with unusable numbers as None.
+
+    The row is exported as strict JSON, so a NaN or infinite value must not reach it.
+    """
     s = fpm["scheduled_requests"]
     accepted = s.get("spec_accept_lengths", fpm.get("spec_accept_lengths"))
+    finite = [_finite(a) for a in accepted] if isinstance(accepted, list) else []
+    categories = categories_of(fpm)
     return {
-        "accept_length": (sum(accepted) / len(accepted)) if accepted else None,
+        "accept_length": (sum(finite) / len(finite)) if finite and None not in finite else None,
         "verify_width": s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens")),
-        "categories": categories_of(fpm),
+        "categories": {k: _finite(v) for k, v in categories.items()} if isinstance(categories, dict) else categories,
     }
 
 
@@ -304,8 +316,7 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         if phase is None:
             continue
         s = fpm["scheduled_requests"]
-        wall_time = fpm.get("wall_time")
-        measured = None if wall_time is None or not math.isfinite(wall_time) else wall_time * 1e3
+        measured = None if _finite(fpm.get("wall_time")) is None else fpm["wall_time"] * 1e3
         decoders = s["num_decode_requests"] * max(width, 1)
         row = {
             "index": index,
@@ -427,8 +438,7 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
             "predicted_ms": None,
             "iteration_phase": iteration["kind"],
         }
-        value = categories.get(category)
-        measured = value * 1e3 if value is not None and math.isfinite(value) else None
+        measured = None if _finite(categories.get(category)) is None else categories[category] * 1e3
         part["measured_ms"] = measured
         if status == "dropped":
             rows.append({**part, "status": status, "reason": reason})

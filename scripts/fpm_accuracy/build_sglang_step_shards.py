@@ -24,6 +24,7 @@ import gzip
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -135,6 +136,8 @@ def build(run, out):
                     idle += 1  # idle heartbeat: no scheduled work
                     continue
                 t = record["received_unix_s"]
+                if isinstance(t, bool) or not isinstance(t, int | float) or not math.isfinite(t):
+                    raise ValueError(f"A busy record of {run} has no finite receive time: {t!r}")
                 index = bisect.bisect_right(starts, t) - 1
                 if index < 0 or t > spans[index][1]:
                     outside += 1  # server start, drain between tiers
@@ -178,7 +181,15 @@ def build(run, out):
             if final.exists():
                 raise FileExistsError(f"{final} exists; write each run to its own --out directory")
             final.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(staging / final.relative_to(root), final)
+            staged = staging / final.relative_to(root)
+            try:
+                os.link(staged, final)  # fails if another builder created the shard meanwhile: never overwrites
+            except FileExistsError:
+                raise FileExistsError(f"{final} exists; write each run to its own --out directory") from None
+            except OSError:  # a file system without hard links
+                if final.exists():
+                    raise FileExistsError(f"{final} exists; write each run to its own --out directory") from None
+                os.rename(staged, final)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return {

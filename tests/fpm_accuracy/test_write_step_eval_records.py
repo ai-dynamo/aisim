@@ -95,6 +95,7 @@ RESULT = {
             "tp": 2,
             "moe_tp_size": 1,
             "moe_ep_size": 2,
+            "estimation_mode": "op_level",
         },
         "phase_ops": {},
     },
@@ -368,7 +369,18 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
             fpm = {"wall_time": 0.011, "scheduled_requests": {**scheduled, "device_time_s_by_category": categories}}
             stream.write(json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": fpm}) + "\n")
     timing = tmp_path / "timing.json"
-    timing.write_text(json.dumps({"nextn": 3, "system": "h200_sxm", "tp": 2, "moe_tp_size": 1, "moe_ep_size": 2}))
+    timing.write_text(
+        json.dumps(
+            {
+                "nextn": 3,
+                "system": "h200_sxm",
+                "tp": 2,
+                "moe_tp_size": 1,
+                "moe_ep_size": 2,
+                "estimation_mode": "op_level",
+            }
+        )
+    )
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Estimator())
     pairs, out = tmp_path / "pairs.jsonl.gz", tmp_path / "result.json"
     command = ["score", "--shards", str(tmp_path), "--timing-config", str(timing), "--cell", "cell"]
@@ -388,14 +400,16 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     assert assumptions["measured_accept_len_mean"] == pytest.approx(2.5) and assumptions["truth_drops"] == {}
 
 
-def test_a_learned_result_does_not_become_an_operation_model_record(tmp_path):
+def test_only_an_op_level_result_becomes_an_operation_model_record(tmp_path):
     kwargs = {**KWARGS, "work": tmp_path / "work"}
-    inputs = {
-        **RESULT["inputs"],
-        "timing_config": {**RESULT["inputs"]["timing_config"], "estimation_mode": "fpm_learned"},
-    }
-    with pytest.raises(ValueError, match="fpm_learned"):
-        writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, **kwargs)
+    config = {k: v for k, v in RESULT["inputs"]["timing_config"].items() if k != "estimation_mode"}
+    for mode in ("fpm_learned", "fpm_interpolation", "auto", None):  # a whole-forward or learned FPM, or unresolved
+        timing = {**config, **({} if mode is None else {"estimation_mode": mode})}
+        with pytest.raises(ValueError, match="only op_level results qualify"):
+            writer.build_record(
+                ROWS, {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}, MANIFEST, **kwargs
+            )
+    writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)
 
 
 def test_systems_paths_that_name_several_revisions_are_refused(tmp_path):
@@ -487,3 +501,33 @@ def test_the_expert_size_follows_what_the_real_estimator_accepts():
     assert writer.effective_parallelism({**base, "moe_tp_size": 1, "moe_ep_size": 2}) == (2, 2)
     assert writer.effective_parallelism({**base, "tp": 1}) == (1, 1)  # neither set: known on one GPU only
     assert writer.effective_parallelism(base) == (2, None)
+
+
+def test_mixed_systems_paths_are_refused_because_the_estimator_reads_the_first_usable_root(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    named = f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"
+
+    def result(*paths):
+        timing = {**RESULT["inputs"]["timing_config"], "systems_paths": list(paths)}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
+
+    writer.build_record(ROWS, result(named), MANIFEST, **kwargs)
+    writer.build_record(ROWS, result("/data/unversioned"), MANIFEST, **kwargs)  # no revision claimed: asserted
+    for order in (("/data/unversioned", named), (named, "/data/unversioned")):
+        with pytest.raises(ValueError, match="mix a revision-named root"):
+            writer.build_record(ROWS, result(*order), MANIFEST, **kwargs)
+
+
+def test_the_speculation_of_the_configuration_must_match_the_published_capture(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def result(**timing):
+        config = {**RESULT["inputs"]["timing_config"], **timing}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": config}}
+
+    writer.build_record(ROWS, result(nextn=3), MANIFEST, **kwargs)  # the published capture declares 3 steps
+    for wrong in (0, 1, None):  # a prefill-only result scored as a plain cell would use the wall time
+        with pytest.raises(ValueError, match="nextn: configuration"):
+            writer.build_record(ROWS, result(nextn=wrong), MANIFEST, **kwargs)
+    plain = {**MANIFEST, "identity": {**MANIFEST["identity"], "effective_settings": {}}}
+    writer.build_record(ROWS, result(nextn=0), plain, **kwargs)  # nothing declared: nothing to compare

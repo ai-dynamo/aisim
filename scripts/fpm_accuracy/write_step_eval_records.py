@@ -94,6 +94,10 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
     Returns the sources that checked the pin (``systems_paths``, ``data pin``), empty when it was only asserted.
     """
     named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
+    unversioned = [str(p) for p in timing_config.get("systems_paths") or [] if not OP_REVISION_IN_PATH.search(str(p))]
+    if named and unversioned:
+        # the estimator reads the first usable root, which may be one that names no revision
+        raise ValueError(f"systems_paths mix a revision-named root with roots that name none: {unversioned[:2]}")
     if len(named) > 1:
         # the estimator reads the first usable root, so which of several revisions it used is not recorded
         raise ValueError(f"systems_paths name several operation-data revisions {sorted(named)}; keep one")
@@ -153,7 +157,8 @@ def check_identity(timing_config, identity):
     """Refuse a result whose timing configuration declares other hardware or parallelism than the published cell.
 
     ``identity`` is the manifest's identity (the truth side). The record pairs it with predictions made from the
-    timing configuration, so the system and the tensor and expert parallel sizes must agree. A size that the
+    timing configuration, so the system, the speculation (``nextn`` against the published ``speculative_num_steps``,
+    which decides how a prefill is timed) and the tensor and expert parallel sizes must agree. A size that the
     configuration omits or leaves ambiguous (``effective_parallelism``) is refused when the published cell declares
     it, because the estimator would apply a default. The model is not compared: a configuration may name a local
     checkpoint directory, which the record pins by its ``config.json`` instead.
@@ -161,6 +166,9 @@ def check_identity(timing_config, identity):
     aggregated = (identity.get("parallelism") or {}).get("aggregated") or {}
     tp, ep = effective_parallelism(timing_config)
     problems = []
+    steps = _size((identity.get("effective_settings") or {}).get("speculative_num_steps"))
+    if steps is not None and steps != (_size(timing_config.get("nextn")) or 0):
+        problems.append(f"nextn: configuration {_size(timing_config.get('nextn')) or 0}, published {steps}")
     system, hardware = timing_config.get("system"), identity.get("hardware")
     if system and hardware and system != hardware:
         problems.append(f"system: configuration {system!r}, published {hardware!r}")
@@ -312,11 +320,12 @@ def build_record(
         raise ValueError(f"The result did not score {unscored[:3]}, which the manifest lists for its seeds and window")
     timing_config = result["inputs"]["timing_config"]
     op_pin, op_revision = op_latency_pin(op_latency_pin_bytes)
-    if timing_config.get("estimation_mode") == "fpm_learned":
-        # the identity below pins operation data and phase patterns, not the learned FPM's data revision
+    mode = timing_config.get("estimation_mode")
+    if mode != "op_level":
+        # the identity below pins operation data and phase patterns, not the data of a whole-forward or learned FPM
         raise ValueError(
-            "A fpm_learned result cannot become an op_model_step record: "
-            "its prediction identity would omit the learned data revision"
+            f"A result with estimation_mode {mode!r} cannot become an op_model_step record: "
+            "its prediction identity pins operation data, so only op_level results qualify"
         )
     op_checked = check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
     check_identity(timing_config, manifest["identity"])
