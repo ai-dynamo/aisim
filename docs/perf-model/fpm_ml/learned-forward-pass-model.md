@@ -104,7 +104,12 @@ overlap-on decode by 14%. On SGLang before 0.5.23, overlap off avoids merged
 records at the cost of that offset. The same applies to the SGLang
 simulator's own collection hook. This was checked with NEXTN speculation and
 without speculation; other speculative algorithms (for example STANDALONE)
-were not tested with FPM under overlap, so run a short smoke capture first.
+were not tested with FPM under overlap. Stock SGLang 0.5.23 can leave
+`seq_lens_cpu` as `None` in an overlap decode batch with STANDALONE
+speculation, and the stock FPM builder then raises and stops the scheduler. A
+smoke capture of STANDALONE is therefore only safe on a runtime with the
+upstream snapshot fix or when the engine is launched through
+`aisim_core.fpm_hooks`, whose `fill_decode_seq_lens` covers it.
 
 ### Per-request fields
 

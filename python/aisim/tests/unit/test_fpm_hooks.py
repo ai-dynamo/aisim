@@ -806,3 +806,39 @@ def test_learned_loader_keeps_the_recorder_receive_time():
 
     line = {"sequence": 7, "received_unix_s": 1700000000.25, "fpm": {"scheduled_requests": {}}}
     assert _unwrap_record(line)["recv_ms"] == 1700000000250
+
+
+def test_record_cli_rejects_a_non_empty_output(tmp_path):
+    from aisim_core.fpm_hooks import __main__ as cli
+
+    out = tmp_path / "fpm.jsonl"
+    out.write_bytes(b"{}\n")
+    with pytest.raises(SystemExit):
+        cli.main(["record", "--endpoint", "ipc:///nonexistent", "--output", str(out), "--duration", "0"])
+    assert out.read_bytes() == b"{}\n"
+
+
+def test_record_cli_writes_an_incomplete_summary_when_capture_fails(tmp_path, monkeypatch):
+    import json
+    import signal
+
+    import msgspec
+
+    from aisim_core.fpm_hooks import __main__ as cli
+    from aisim_core.fpm_hooks import _record
+
+    def broken_frames(*_):
+        yield (0).to_bytes(8, "big"), msgspec.msgpack.encode({"wall_time": 0.01})
+        raise RuntimeError("zmq failed")
+
+    monkeypatch.setattr(_record, "_zmq_frames", broken_frames)
+    out = tmp_path / "fpm.jsonl"
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(RuntimeError):
+            cli.main(["record", "--endpoint", "ipc:///x", "--output", str(out)])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    summary = json.loads((tmp_path / "fpm.jsonl.summary.json").read_text())
+    assert summary["complete"] is False and summary["messages"] == 1 and "zmq failed" in summary["error"]

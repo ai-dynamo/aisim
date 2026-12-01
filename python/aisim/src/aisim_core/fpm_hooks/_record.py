@@ -15,7 +15,7 @@ Decoding with the producer's typed ``ForwardPassMetrics`` would drop them
 
     {"sequence": n, "received_unix_s": t, "received_monotonic_s": m, "fpm": {...}}
 
-Idle heartbeats are kept as published. Run one recorder per capture run and
+Idle heartbeats are kept as published. Run one recorder per capture run and per output file, and
 split tiers afterwards by receive time. A summary with the message count and
 gaps between received sequence numbers is written to ``<output>.summary.json`` on exit.
 """
@@ -35,21 +35,22 @@ Frame = tuple[bytes, bytes]  # (sequence, payload)
 
 
 def record_frames(
-    frames: Iterable[Frame], out: IO[bytes], clock: Callable[[], tuple[float, float]] | None = None
+    frames: Iterable[Frame],
+    out: IO[bytes],
+    clock: Callable[[], tuple[float, float]] | None = None,
+    summary: dict[str, Any] | None = None,
 ) -> dict:
-    """Write each ``(sequence, payload)`` frame as one JSON line; return the run summary."""
+    """Write each ``(sequence, payload)`` frame as one JSON line; return the run summary.
+
+    Pass ``summary`` to keep the counts of a run that raises part way.
+    """
     import msgspec
 
     encode = msgspec.json.Encoder().encode
     decode = msgspec.msgpack.Decoder().decode  # untyped: every key survives
     clock = clock or (lambda: (time.time(), time.monotonic()))
-    summary: dict[str, Any] = {
-        "messages": 0,
-        "undecodable": 0,
-        "first_sequence": None,
-        "last_sequence": None,
-        "gaps": [],
-    }
+    summary = {} if summary is None else summary
+    summary.update(messages=0, undecodable=0, first_sequence=None, last_sequence=None, gaps=[])
     for sequence_bytes, payload in frames:
         sequence = int.from_bytes(sequence_bytes, "big")
         unix_s, monotonic_s = clock()
@@ -106,7 +107,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--endpoint", required=True, help="ZMQ endpoint including the rank suffix, e.g. ipc:///tmp/fpm.0"
     )
-    parser.add_argument("--output", required=True, type=Path, help="JSON Lines file to append to")
+    parser.add_argument(
+        "--output", required=True, type=Path, help="new JSON Lines file (an existing non-empty file is rejected)"
+    )
     parser.add_argument(
         "--duration", type=float, default=None, help="stop after this many seconds (default: until SIGINT/SIGTERM)"
     )
@@ -122,9 +125,20 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, request_stop)
     deadline = time.monotonic() + args.duration if args.duration is not None else None
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.output.exists() and args.output.stat().st_size > 0:
+        # The sidecar describes one run; appending would leave it covering only part of the file.
+        parser.error(f"{args.output} already has records; use a new --output per capture run")
     started = time.time()
+    summary: dict[str, Any] = {}
+    failure: BaseException | None = None
     with args.output.open("ab", buffering=1 << 20) as out:
-        summary = record_frames(_zmq_frames(args.endpoint, lambda: stopping, deadline), out)
+        try:
+            record_frames(_zmq_frames(args.endpoint, lambda: stopping, deadline), out, summary=summary)
+        except Exception as error:  # recorded in the sidecar, then re-raised below
+            failure = error
+    summary["complete"] = failure is None
+    if failure is not None:
+        summary["error"] = repr(failure)
     summary.update(
         {
             "endpoint": args.endpoint,
@@ -139,4 +153,6 @@ def main(argv: list[str]) -> int:
         f"fpm record: {summary['messages']} messages, {len(summary['gaps'])} sequence gaps -> {args.output}",
         file=sys.stderr,
     )
+    if failure is not None:
+        raise failure
     return 0
