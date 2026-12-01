@@ -100,6 +100,7 @@ RESULT = {
             "fallback_policy": "deny",
         },
         "phase_ops": {},
+        "system_spec_sha256": "3" * 64,  # the digest of KWARGS["spec_sha256"]: the scorer resolved the supplied spec
     },
     "outputs": {"pairs_sha256": "4" * 64},
 }
@@ -619,8 +620,16 @@ def test_the_supplied_system_spec_must_be_the_one_the_scorer_resolved(tmp_path):
         return {**RESULT, "inputs": inputs}
 
     writer.build_record(ROWS, result(kwargs["spec_sha256"]), MANIFEST, **kwargs)  # the same spec, wherever it lives
-    writer.build_record(ROWS, result(None), MANIFEST, **kwargs)  # not resolvable from the configuration: unchecked
-    writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # an older result records none
+    writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # the fixture's scorer resolved that spec
+    for unresolved in (
+        result(None),
+        {**RESULT, "inputs": {k: v for k, v in RESULT["inputs"].items() if k != "system_spec_sha256"}},
+    ):
+        with pytest.raises(
+            ValueError, match="recorded no digest of the system spec"
+        ):  # nothing ties the spec to the run
+            writer.build_record(ROWS, unresolved, MANIFEST, **kwargs)
+        writer.build_record(ROWS, unresolved, MANIFEST, assert_system_spec=True, **kwargs)  # the producer asserts it
     with pytest.raises(ValueError, match="not the system spec the scorer resolved"):
         writer.build_record(ROWS, result("9" * 64), MANIFEST, **kwargs)  # same data_dir, other contents
 
@@ -683,15 +692,17 @@ def test_the_record_names_no_backend_the_estimator_does_not_define(tmp_path):
 def test_an_unresolved_system_spec_is_a_producer_assertion(tmp_path):
     kwargs = {**KWARGS, "work": tmp_path / "work"}
 
-    def check(result):
-        record, _ = writer.build_record(ROWS, result, MANIFEST, **kwargs)
+    def check(result, **extra):
+        record, _ = writer.build_record(ROWS, result, MANIFEST, **{**kwargs, **extra})
         return assumption(record, "system_spec_check")
 
     resolved = check({**RESULT, "inputs": {**RESULT["inputs"], "system_spec_sha256": kwargs["spec_sha256"]}})
     assert resolved.status == "verified"
-    for unresolved in ({**RESULT, "inputs": {**RESULT["inputs"], "system_spec_sha256": None}}, RESULT):
-        asserted = check(unresolved)  # a data pin replaced the roots, or an older result records none
-        assert asserted.status == "estimated" and "asserted by the producer" in asserted.value
+    unresolved = {**RESULT, "inputs": {**RESULT["inputs"], "system_spec_sha256": None}}  # a data pin replaced the roots
+    with pytest.raises(ValueError, match="--assert-system-spec"):
+        check(unresolved)
+    asserted = check(unresolved, assert_system_spec=True)
+    assert asserted.status == "estimated" and "asserted by the producer" in asserted.value
 
 
 def test_the_system_spec_is_read_once_for_the_hardware_check_and_the_digest(tmp_path):
@@ -822,8 +833,17 @@ def test_roots_with_different_specs_reach_the_record_as_a_producer_assertion(tmp
     assert scorer.system_spec_sha256(timing) is None  # two different files: the one that built the estimator is unknown
     inputs = {**RESULT["inputs"], "timing_config": timing, "system_spec_sha256": scorer.system_spec_sha256(timing)}
     spec, digest = writer.read_system_spec(tmp_path / "first" / "h200_sxm.yaml")
+    with pytest.raises(ValueError, match="--assert-system-spec"):  # nothing ties the supplied spec to the run
+        writer.build_record(
+            ROWS, {**RESULT, "inputs": inputs}, MANIFEST, work=tmp_path / "work", **{**KWARGS, "spec_sha256": digest}
+        )
     record, _ = writer.build_record(
-        ROWS, {**RESULT, "inputs": inputs}, MANIFEST, work=tmp_path / "work", **{**KWARGS, "spec_sha256": digest}
+        ROWS,
+        {**RESULT, "inputs": inputs},
+        MANIFEST,
+        work=tmp_path / "work",
+        assert_system_spec=True,
+        **{**KWARGS, "spec_sha256": digest},
     )
     check = assumption(record, "system_spec_check")  # the supplied spec is accepted, and recorded as asserted
     assert check.status == "estimated" and "asserted by the producer" in check.value
@@ -833,3 +853,64 @@ def test_roots_with_different_specs_reach_the_record_as_a_producer_assertion(tmp
     assert (
         scorer.system_spec_sha256({**timing, "systems_paths": [roots[0], str(same)]}) == digest
     )  # agreeing roots name it
+
+
+def test_a_manifest_that_lists_an_artifact_twice_is_refused_in_either_order(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    good = MANIFEST["artifacts"][0]
+    conflicting = {**good, "sha256": "6" * 64}
+    for artifacts in ([good, conflicting], [conflicting, good], [good, good]):
+        with pytest.raises(ValueError, match="same artifact more than once"):
+            writer.build_record(ROWS, RESULT, {**MANIFEST, "artifacts": artifacts}, **kwargs)
+
+
+def test_a_result_that_does_not_say_whether_its_model_was_a_directory_must_be_scored_again(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    timing = {
+        **RESULT["inputs"]["timing_config"],
+        "model": "checkpoint",
+    }  # a hub ID or a directory: only the scorer saw
+    ambiguous = {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
+    with pytest.raises(ValueError, match="score it again with this scorer"):
+        writer.build_record(ROWS, ambiguous, MANIFEST, **kwargs)
+    hub = {**RESULT, "inputs": {**ambiguous["inputs"], "model_local": False}}
+    writer.build_record(ROWS, hub, MANIFEST, **kwargs)
+    digest = hashlib.sha256(b"{}").hexdigest()
+    local = {**RESULT, "inputs": {**ambiguous["inputs"], "model_local": True, "model_config_sha256": digest}}
+    writer.build_record(ROWS, local, MANIFEST, **kwargs)
+
+
+def test_the_writer_command_takes_assumptions_and_the_system_spec_assertion(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    scorer_module, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
+    result = json.loads(out.read_text())
+    manifest = tmp_path / "aisim-manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer_module.sha256_file(shard)}]}
+        )
+    )
+    pin = tmp_path / "op_latency_pin.json"
+    pin.write_bytes(PIN)
+    command = [
+        "--pairs", str(pairs), "--manifest", str(manifest), "--dataset-revision", SHA, "--code-version", SHA,
+        "--op-latency-pin", str(pin), "--evaluator-revision", recorded_scorer_revision(result),
+        "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
+    ]  # fmt: skip
+    root = tmp_path / "dataset"
+    assert writer.main([*command, "--result", str(out), "--root", str(root), "--assumption", "pricing=a shortcut"]) == 0
+    (published,) = list(root.rglob("eval/**/*.json"))
+    assert {a.name: a.value for a in load_record(published).assumptions}["pricing"] == "a shortcut"
+    for malformed in ("no-separator", "=text", "name="):
+        with pytest.raises(SystemExit, match="NAME=TEXT"):
+            writer.main([*command, "--result", str(out), "--root", str(tmp_path / "other"), "--assumption", malformed])
+    unresolved = tmp_path / "unresolved.json"  # a scorer that recorded no digest of the system spec
+    unresolved.write_text(json.dumps({**result, "inputs": {**result["inputs"], "system_spec_sha256": None}}))
+    with pytest.raises(ValueError, match="--assert-system-spec"):
+        writer.main([*command, "--result", str(unresolved), "--root", str(tmp_path / "refused")])
+    assert (
+        writer.main(
+            [*command, "--result", str(unresolved), "--root", str(tmp_path / "asserted"), "--assert-system-spec"]
+        )
+        == 0
+    )

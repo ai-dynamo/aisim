@@ -226,7 +226,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
   hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
   mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
-  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. If a removal itself fails, the `.staging*` directory stays (the scorer refuses a tree that has one) and the error names the files that remain. `build()` and the command both install a manifest
+  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. If a removal itself fails, the `.staging*` directory stays (the scorer refuses a tree that has one) and the install error carries a note naming the files that remain: confirm that no builder is running and build into a fresh `--out`. Removing only the `.staging*` directory is not safe, since final links of the interrupted attempt can remain. `build()` and the command both install a manifest
   (by default `manifest-<run>.json`). A custom
   `--manifest` must be a `manifest*.json` directly under `<out>/step-capture`, where the scorer looks (elsewhere it
   would score the shards without checking a hash); `build()` refuses any other location with a `ValueError` before it
@@ -241,9 +241,14 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   is publishing, or was interrupted) is refused, as is a tree whose shards or manifests changed while they were read (a
   manifest is read once and its bytes are compared again at the end, so one rewritten under the same name counts), or
   that holds a listed shard which appeared after the directory was listed, so a part of a build is never scored.
-  `--seeds` names seeds that must each have a shard: a requested seed without one is an error, not a reported seed. Two
+  `--seeds` (default: the held-out seed 7) names seeds that must each have a shard: a requested seed without one is an error, not a reported seed. Two
   shard paths with the same decompressed content (one capture copied under two tiers) are an error, so its steps are
   not priced twice; `--out` and `--pairs-out` must be different files.
+- `score` options and defaults: `--seeds` 7, `--window` `profiling` (`warmup` for diagnosis), `--drop-shifted` `auto` (`auto` drops
+  steps whose device time landed on an adjacent record when the shard's records carry device-time categories, `on` always,
+  `off` never; the resolved mode of each shard is `inputs.drop_shifted`), `--min-steps` 30, `--gate` none (`measured, no
+  threshold`), `--mtp-phase-ops` none, `--exclude-intervals` none, `--pairs-out` none. A result records `schema`
+  `aisim.sglang-step-accuracy/v2`.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
 - Scoring defaults to the held-out seed 7 profiling window; seed 42 is for diagnosis. Prefill, decode (a speculative
@@ -354,6 +359,23 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   pinned by the hash of its `config.json`) and the `--mtp-phase-ops` overrides, so a changed backend or phase
   pattern is a new prediction, not the same one. It also refuses a result that skipped a held-out shard the
   manifest lists.
+- Writer options: `--pairs`, `--result`, `--manifest`, `--dataset-revision`, `--code-version`, `--op-latency-pin`,
+  `--system-spec`, `--evaluator-revision`, `--root` and `--producer-name` are required; `--work` (default: a temporary
+  directory) holds the Parquet files while they are built; `--assumption NAME=TEXT` (repeatable, estimated calibration
+  note; a value that is not `NAME=TEXT` stops the command); `--allow-diagnostic` writes a calibration-seed or warm-up
+  record; `--assert-system-spec` exports a result whose scorer recorded no system spec digest (a data pin replaced the roots,
+  or the roots were not explicit) with `--system-spec` as the producer's assertion, which the record's `system_spec_check`
+  assumption says; without it such a result is refused, because nothing would tie the spec to the predictions. Example:
+
+  ```bash
+  python -m scripts.fpm_accuracy.write_step_eval_records --pairs pairs.jsonl.gz --result result.json \
+      --manifest aisim-manifest.json --dataset-revision <aisim-data commit> --code-version <aisim commit> \
+      --op-latency-pin op_latency_pin.json --system-spec h200_sxm.yaml --evaluator-revision <scorer commit> \
+      --producer-name q38-step --assumption pricing="a shortcut of the op model" --root dataset/
+  ```
+
+  A step record is `submitted` tier. This tool ships no predictor for `verify_record`, so step records are not
+  verifier-compatible and stay out of the verify/attest flow. A `--manifest` that lists one artifact more than once is refused.
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored
   the same shard under two labels (compared by the digest of the file, and by that of the decompressed rows where the

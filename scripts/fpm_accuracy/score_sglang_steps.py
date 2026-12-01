@@ -198,18 +198,27 @@ def is_local_model(model):
     return isinstance(model, str) and os.path.isdir(model)
 
 
-def scorer_identity():
+def scorer_identity(path=None):
     """What scored: this file's SHA-256 and, inside a git checkout, the commit and whether this file differs from it.
 
-    ``git_revision`` and ``file_modified`` are None outside a checkout (an installed or copied script), so the digest
-    alone names the code then.
+    ``git_revision`` and ``file_modified`` are None unless the file is tracked by the checkout it sits in: an installed
+    or copied script, or an ignored copy under a checkout (``.venv/``), has only its digest, because the checkout's
+    commit does not contain it.
     """
-    here = Path(__file__).resolve()
+    here = Path(path or __file__).resolve()
     identity = {"sha256": sha256_file(here), "git_revision": None, "file_modified": None}
     try:
         head = subprocess.run(
             ["git", "-C", str(here.parent), "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=30
         ).stdout.strip()
+        tracked = (
+            subprocess.run(
+                ["git", "-C", str(here.parent), "ls-files", "--error-unmatch", "--", str(here)],
+                capture_output=True,
+                timeout=30,
+            ).returncode
+            == 0
+        )
         changed = subprocess.run(
             ["git", "-C", str(here.parent), "status", "--porcelain", "--", str(here)],
             capture_output=True,
@@ -219,7 +228,7 @@ def scorer_identity():
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return identity
-    if re.fullmatch(r"[0-9a-f]{40}", head):
+    if tracked and re.fullmatch(r"[0-9a-f]{40}", head):
         identity.update(git_revision=head, file_modified=bool(changed))
     return identity
 
@@ -273,36 +282,39 @@ def sha256_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def parse_shard(data):
+def parse_shard(data, name="the shard"):
     """``(records, receive times, SHA-256, content SHA-256)`` of the bytes of one shard, so what was parsed is what was
     hashed. The content digest covers the decompressed lines: two builds of one capture differ in their compressed
     bytes (the gzip header) but not in it.
 
     Records are the FPM dictionaries exactly as the recorder published them, in record order; the receive time (unix
     seconds) is the recorder's. A record that names a ``version`` other than the integer 1 (null included) is refused
-    before anything is priced; one without the key is read as before.
+    before anything is priced; one without the key is read as before. A line that holds no FPM record with
+    ``scheduled_requests`` is an error naming its 1-based line number (the builder writes only such lines), so a verdict
+    is never computed over fewer steps than the shard holds.
     """
     records, times = [], []
     content = gzip.decompress(data)
-    for line in io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"):
+    for number, line in enumerate(io.TextIOWrapper(io.BytesIO(content), encoding="utf-8"), 1):
         raw = json.loads(line)
         fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
-        if isinstance(fpm, dict) and "scheduled_requests" in fpm:
-            if "version" in fpm and (type(fpm["version"]) is not int or fpm["version"] != 1):
-                raise ValueError(f"FPM record version {fpm['version']!r} is not supported (expected 1)")
-            records.append(fpm)
-            times.append(raw.get("received_unix_s"))
+        if not (isinstance(fpm, dict) and "scheduled_requests" in fpm):
+            raise ValueError(f"{name}: line {number} holds no FPM record with scheduled_requests")
+        if "version" in fpm and (type(fpm["version"]) is not int or fpm["version"] != 1):
+            raise ValueError(f"FPM record version {fpm['version']!r} is not supported (expected 1)")
+        records.append(fpm)
+        times.append(raw.get("received_unix_s"))
     return records, times, hashlib.sha256(data).hexdigest(), hashlib.sha256(content).hexdigest()
 
 
 def read_shard(path):
     """FPM dictionaries of one shard in record order, exactly as the recorder published them."""
-    return parse_shard(Path(path).read_bytes())[0]
+    return parse_shard(Path(path).read_bytes(), str(path))[0]
 
 
 def read_shard_times(path):
     """The recorder's receive time (unix seconds) of each record of a shard, aligned with ``read_shard``."""
-    return parse_shard(Path(path).read_bytes())[1]
+    return parse_shard(Path(path).read_bytes(), str(path))[1]
 
 
 def load_intervals(path):
@@ -477,6 +489,47 @@ def spec_fields(fpm):
     }
 
 
+WALL_TIME_INVALID = "wall_time is missing or not positive"
+
+
+def judge_iteration(estimator, fpm, row, width, op_level, *, skipped, is_shifted, wall_time_matters=True):
+    """``((status, reason), predicted_ms)`` of one iteration.
+
+    A dropped step, an unusable verify width and an unknown cached prefix decide the status as they are; otherwise the
+    estimator prices the step. ``wall_time_matters`` False judges it without the iteration's own measurement (a missing
+    or non-positive ``wall_time``), which is how the forward passes of a speculative iteration are judged: each has
+    its own device timer, and the iteration's invalid ``wall_time`` must not take them out of the truth table.
+    """
+    s = fpm["scheduled_requests"]
+    measured = row["measured_ms"]
+    usable = measured is not None and math.isfinite(measured) and measured > 0
+    raw = s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens"))
+    if skipped:
+        return ("dropped", skipped), None
+    if is_shifted:
+        return ("dropped", "device time attributed to an adjacent record"), None
+    if wall_time_matters and not usable:
+        return ("invalid", WALL_TIME_INVALID), None
+    if row["verify_width"] is None and raw is not None:
+        return ("invalid", f"recorded verify width {raw!r} is not a finite number"), None
+    if row["verify_width"] is not None and row["verify_width"] < 0:
+        return ("invalid", f"recorded verify width {row['verify_width']} is negative"), None
+    if row["kind"] != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
+        return ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}"), None
+    if op_level and needs_prefix_lengths(fpm):
+        return ("invalid", "prefill step without usable past_kv_lengths: its cached prefix is unknown"), None
+    try:
+        predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width, op_level)])
+    except (ValueError, RuntimeError) as error:
+        return ("unavailable", f"{type(error).__name__}: {error}"[:200]), None
+    if predicted is None or not (math.isfinite(predicted) and predicted > 0):
+        return ("unavailable", f"estimate {predicted!r} is not positive"), None
+    if usable and not within_error_range(predicted, measured):
+        # the measurement is usable; only the prediction cannot be scored, so it stays in truth and coverage
+        return ("unavailable", OUT_OF_RANGE), None
+    return ("scored", None), predicted
+
+
 def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, skip=None, op_level=True):
     """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``.
 
@@ -517,41 +570,27 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
             "predicted_ms": None,
             **spec_fields(fpm),
         }
-        outcome = ("scored", None)
-        if skipped:
-            outcome = ("dropped", skipped)
-        elif is_shifted:
-            outcome = ("dropped", "device time attributed to an adjacent record")
-        elif measured is None or not (math.isfinite(measured) and measured > 0):
-            outcome = ("invalid", "wall_time is missing or not positive")
-        elif (
-            row["verify_width"] is None and s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens")) is not None
-        ):
-            raw = s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens"))
-            outcome = ("invalid", f"recorded verify width {raw!r} is not a finite number")
-        elif row["verify_width"] is not None and row["verify_width"] < 0:
-            outcome = ("invalid", f"recorded verify width {row['verify_width']} is negative")
-        elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
-            outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
-        elif op_level and needs_prefix_lengths(fpm):
-            outcome = ("invalid", "prefill step without usable past_kv_lengths: its cached prefix is unknown")
-        else:
-            try:
-                predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width, op_level)])
-            except (ValueError, RuntimeError) as error:
-                outcome = ("unavailable", f"{type(error).__name__}: {error}"[:200])
-            else:
-                if predicted is None or not (math.isfinite(predicted) and predicted > 0):
-                    outcome = ("unavailable", f"estimate {predicted!r} is not positive")
-                elif not within_error_range(predicted, measured):
-                    # the measurement is usable; only the prediction cannot be scored, so it stays in truth and coverage
-                    outcome = ("unavailable", OUT_OF_RANGE)
-                else:
-                    row["predicted_ms"] = predicted
+        outcome, predicted = judge_iteration(
+            estimator, fpm, row, width, op_level, skipped=skipped, is_shifted=is_shifted
+        )
+        row["predicted_ms"] = predicted
         status, reason = outcome
         rows.append({**row, "status": status, **({"reason": reason} if reason else {})})
         if width > 1 and phase in FORWARDS:
-            rows += forward_rows(estimator, fpm, row, width, phase_ops, outcome, op_level)
+            forward_outcome = outcome
+            if outcome == ("invalid", WALL_TIME_INVALID):
+                # the iteration's wall_time is its own measurement: the forward passes carry their own device timers
+                forward_outcome, _ = judge_iteration(
+                    estimator,
+                    fpm,
+                    row,
+                    width,
+                    op_level,
+                    skipped=skipped,
+                    is_shifted=is_shifted,
+                    wall_time_matters=False,
+                )
+            rows += forward_rows(estimator, fpm, row, width, phase_ops, forward_outcome, op_level)
     return rows
 
 
@@ -888,7 +927,9 @@ def score(args):
         )
     for seed, conc, path, expected in selected:
         relative = path.relative_to(args.shards).as_posix()
-        records, times, digest, content = parse_shard(path.read_bytes())  # one read: the rows are the bytes hashed
+        records, times, digest, content = parse_shard(
+            path.read_bytes(), relative
+        )  # one read: the rows are the bytes hashed
         if expected is not None and digest != expected:
             raise ValueError(f"Step shard checksum mismatch: {relative}")  # replaced since the manifest was checked
         if content_owner.setdefault(content, relative) != relative:

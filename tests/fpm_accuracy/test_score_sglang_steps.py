@@ -6,6 +6,8 @@ import gzip
 import hashlib
 import json
 import math
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -1620,12 +1622,13 @@ def test_a_time_that_overflows_to_infinity_in_milliseconds_is_an_invalid_measure
     by_step = {(r["index"], r["level"], r["phase"]): r for r in rows}
     wall = by_step[(0, "iteration", "decode")]
     assert (wall["measured_ms"], wall["status"]) == (None, "invalid")
-    assert {by_step[(0, "forward", p)]["status"] for p in ("verify", "draft", "draft_extend")} == {"invalid"}
+    # the iteration's wall_time is its own measurement: its forward passes keep their own device timers
+    assert {by_step[(0, "forward", p)]["status"] for p in ("verify", "draft", "draft_extend")} == {"scored"}
     category = by_step[(1, "forward", "verify")]
     assert (category["measured_ms"], category["status"]) == (None, "invalid")
     assert by_step[(1, "forward", "draft")]["status"] == "scored"  # the other categories are unaffected
     assert by_step[(1, "iteration", "decode")]["status"] == "scored"
-    assert json.loads(out.read_text())["phases"]["verify"]["invalid"] == 2
+    assert json.loads(out.read_text())["phases"]["verify"]["invalid"] == 1  # only the overflowing device time
 
 
 def test_a_scorer_that_looks_during_publication_stops(tmp_path, monkeypatch):
@@ -1733,6 +1736,7 @@ def test_a_predictor_with_out_of_range_estimates_is_judged_incomplete_not_comple
     out = score_cell(tmp_path, monkeypatch, "range", records, {"nextn": 0}, "--gate", "decode=5")
     decode = json.loads(out.read_text())["phases"]["decode"]
     assert (decode["scored"], decode["unavailable"], decode["eligible"]) == (30, 2, 32)  # 30 of 32, not 30 of 30
+    assert decode["verdict"] == "incomplete"  # below MIN_COVERAGE of the priceable steps: not judged as a pass
 
 
 def test_a_corrected_estimate_that_overflows_is_unavailable_not_scored():
@@ -2192,13 +2196,20 @@ def test_a_rollback_that_cannot_remove_a_shard_keeps_the_staging_marker(tmp_path
 
     monkeypatch.setattr(builder.os, "link", fails_on_the_last_shard)
     monkeypatch.setattr(Path, "unlink", cannot_unlink_the_warmup_shard)
-    with pytest.raises(RuntimeError, match="could not remove") as failure:
+    with pytest.raises(OSError, match="Cannot publish") as failure:  # the install error stays the error
         builder.build(run, out)
-    assert "warmup.jsonl.gz" in str(failure.value) and isinstance(failure.value.__cause__, OSError)
+    notes = " ".join(failure.value.__notes__)  # with the recovery steps attached to it
+    assert "warmup.jsonl.gz" in notes and "fresh --out" in notes and isinstance(failure.value.__cause__, OSError)
     assert list((out / "step-capture").glob(".staging*"))  # the marker stays: the scorer refuses what is left
     monkeypatch.setattr(Path, "unlink", real_unlink)
     with pytest.raises(ValueError, match="in progress"):
         scorer.shards(out, {7}, "profiling")
+    # a rebuild into a fresh --out publishes whole and scores
+    monkeypatch.setattr(builder.os, "link", real_link)
+    builder.build(run, tmp_path / "fresh")
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    result = json.loads(score_root(tmp_path / "fresh", monkeypatch, config).read_text())
+    assert result["phases"]["decode"]["scored"] == 1
 
 
 def test_the_profiling_markers_are_those_of_a_real_agentx_log():
@@ -2208,3 +2219,136 @@ def test_the_profiling_markers_are_those_of_a_real_agentx_log():
     assert start == pytest.approx(1796108970.578412466)
     assert end == pytest.approx(1796110179.000257934)
     assert start - warm == pytest.approx(7.548, abs=1e-6)  # 23:09:30.579 - 23:09:23.031 on the log's own clock
+
+
+def test_a_retry_without_a_warm_up_marker_of_its_own_has_no_finished_window(tmp_path):
+    first = [
+        "10:00:00.000 INFO Credit phase start: warmup",
+        "10:20:00.000 INFO Credit phase start: profiling",
+        f"10:50:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns={1200 * 10**9}, "
+        f"requests_end_ns={3000 * 10**9})",
+    ]
+    retry = [
+        "11:00:00.000 INFO Credit phase start: profiling",
+        f"11:30:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns={5000 * 10**9}, "
+        f"requests_end_ns={6000 * 10**9})",
+    ]
+    log = tmp_path / "benchmark.log"
+    log.write_text("\n".join([*first, *retry]) + "\n")
+    assert builder.client_windows(log) is None  # the last warm-up marker belongs to the first attempt
+    log.write_text("\n".join([*first, "10:55:00.000 INFO Credit phase start: warmup", *retry]) + "\n")
+    assert builder.client_windows(log) == (4700.0, 5000.0, 6000.0)  # a complete retry is accepted
+    log.write_text("\n".join(first) + "\n")
+    assert builder.client_windows(log) == (0.0, 1200.0, 3000.0)  # and so is a single attempt
+
+
+def test_a_speculative_iteration_with_an_invalid_wall_time_keeps_its_forward_passes():
+    record = forward_round()
+    record["wall_time"] = 0.0
+    rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False)
+    iteration = next(r for r in rows if "iteration_phase" not in r)
+    parts = {r["phase"]: r for r in rows if "iteration_phase" in r}
+    assert (iteration["status"], iteration["reason"]) == ("invalid", scorer.WALL_TIME_INVALID)
+    assert {part["status"] for part in parts.values()} == {"scored"}  # their own device timers are usable
+    # every other reason still takes the forward passes with it
+    wrong = forward_round()
+    wrong["wall_time"] = 0.0
+    wrong["scheduled_requests"]["spec_num_draft_tokens"] = 6
+    rows = scorer.score_window(WithParts(), [wrong], 4, drop_shifted=False)
+    assert {r["status"] for r in rows if "iteration_phase" in r} == {"invalid"}
+    rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False, skip=["kernel load"])
+    assert {r["status"] for r in rows} == {"dropped"}
+
+
+def test_a_forward_estimate_beyond_the_error_range_is_unavailable_with_its_measurement_kept():
+    tiny = forward_round(target_verify=1e-160)  # seconds: the 8 ms estimate is an error of 1e160 percent
+    rows = scorer.score_window(WithParts(), [tiny], 4, drop_shifted=False)
+    verify = next(r for r in rows if "iteration_phase" in r and r["phase"] == "verify")
+    assert (verify["status"], verify["reason"]) == ("unavailable", scorer.OUT_OF_RANGE)
+    assert verify["measured_ms"] == pytest.approx(1e-157) and verify["predicted_ms"] is None
+    draft = next(r for r in rows if "iteration_phase" in r and r["phase"] == "draft")
+    assert draft["status"] == "scored"  # the other forward passes are judged on their own
+
+
+def test_the_scorer_file_is_a_committed_revision_only_when_the_checkout_tracks_it(tmp_path):
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def run(*args):
+        return subprocess.run([git, "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    run("init", "-q")
+    run("config", "user.email", "test@example.com")
+    run("config", "user.name", "test")
+    (repo / ".gitignore").write_text("ignored/\n")
+    tracked, ignored = repo / "scorer.py", repo / "ignored" / "scorer.py"
+    ignored.parent.mkdir()
+    for copy in (tracked, ignored):
+        shutil.copy(scorer.__file__, copy)
+    run("add", ".gitignore", "scorer.py")
+    run("-c", "commit.gpgsign=false", "commit", "-q", "-m", "scorer")
+    head = run("rev-parse", "HEAD")
+    identity = scorer.scorer_identity(tracked)
+    assert (identity["git_revision"], identity["file_modified"]) == (head, False)
+    tracked.write_text(tracked.read_text() + "\n# edited\n")
+    assert scorer.scorer_identity(tracked)["file_modified"] is True
+    copied = scorer.scorer_identity(ignored)  # an ignored copy is not in the commit that HEAD names
+    assert (copied["git_revision"], copied["file_modified"]) == (None, None)
+    assert copied["sha256"] == scorer.sha256_file(ignored)
+    outside = tmp_path / "outside.py"
+    shutil.copy(scorer.__file__, outside)
+    assert scorer.scorer_identity(outside)["git_revision"] is None  # not in a checkout at all
+
+
+def test_a_shard_line_without_an_fpm_record_is_an_error_naming_the_line():
+    good = json.dumps({"received_unix_s": 1.0, "fpm": fpm(decode=1, decode_kv=3)})
+    other = json.dumps({"received_unix_s": 2.0, "note": "not a step"})
+    data = gzip.compress(f"{good}\n{other}\n".encode(), mtime=0)
+    with pytest.raises(ValueError, match=r"shard\.jsonl\.gz: line 2 holds no FPM record with scheduled_requests"):
+        scorer.parse_shard(data, "shard.jsonl.gz")
+    assert len(scorer.parse_shard(gzip.compress(f"{good}\n".encode(), mtime=0))[0]) == 1
+
+
+def test_the_command_drops_the_records_of_an_excluded_interval_and_records_the_file(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3) for _ in range(6)])  # received at 100.0 .. 105.0
+    intervals = [{"start": 101.5, "end": 103.5, "reason": "kernel load"}]
+    path = tmp_path / "intervals.json"
+    path.write_text(json.dumps(intervals))
+    pairs = tmp_path / "pairs.jsonl.gz"
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    result = json.loads(
+        score_root(root, monkeypatch, config, "--exclude-intervals", str(path), "--pairs-out", str(pairs)).read_text()
+    )
+    assert result["inputs"]["exclude_intervals"] == intervals  # what the file says, recorded
+    (cell,) = result["cells"]
+    assert (cell["dropped"], cell["scored"]) == (2, 4)
+    with gzip.open(pairs, "rt") as stream:
+        rows = [json.loads(line) for line in stream]
+    assert [r["status"] for r in rows] == ["scored", "scored", "dropped", "dropped", "scored", "scored"]
+    assert {r["reason"] for r in rows if r["status"] == "dropped"} == {"kernel load"}
+
+
+def test_the_command_reads_the_window_and_the_shifted_step_mode_it_is_given(tmp_path, monkeypatch):
+    shifted = [
+        fpm(decode=1, decode_kv=5, device_time_s_by_category={"target_verify": 0.01}),
+        fpm(decode=1, decode_kv=5, device_time_s_by_category={"eagle_draft": 0.002}),
+        fpm(decode=1, decode_kv=5, device_time_s_by_category={"target_verify": 0.01}),
+    ]
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", shifted)
+    write_shard(root, 7, 8, "warmup", shifted[:1])
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 3}
+    by_mode = {}
+    for mode in ("auto", "on", "off"):
+        result = json.loads(score_root(root, monkeypatch, config, "--drop-shifted", mode).read_text())
+        assert result["schema"] == "aisim.sglang-step-accuracy/v2"
+        (setting,) = result["inputs"]["drop_shifted"].values()
+        by_mode[mode] = (setting, result["iterations"]["decode"]["dropped"])
+    # auto drops when the capture carries device times; the shifted steps are the ones whose category is another mode's
+    assert by_mode == {"auto": (True, 2), "on": (True, 2), "off": (False, 0)}
+    warm = json.loads(score_root(root, monkeypatch, config, "--window", "warmup").read_text())
+    assert warm["window"] == "warmup" and list(warm["inputs"]["shards"]) == ["step-capture/seed7/c8/warmup.jsonl.gz"]

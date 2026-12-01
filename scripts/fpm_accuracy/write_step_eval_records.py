@@ -342,12 +342,16 @@ def build_record(
     allow_diagnostic=False,
     pairs_sha256=None,
     notes=(),
+    assert_system_spec=False,
 ):
     """``(EvalRecord, sidecars)`` for one capture configuration; ``work`` is a scratch directory for Parquet files.
 
     ``pairs_sha256`` is the digest of the pairs file ``rows`` came from; it must be the one the result wrote.
     ``notes`` are ``(name, text)`` estimated-calibration assumptions the producer wants on the record, for example
-    a pricing shortcut of the evaluated op model.
+    a pricing shortcut of the evaluated op model. ``assert_system_spec`` lets a result export that records no digest of
+    the system spec the estimator read (a data pin replaced the roots, or the roots were not explicit): the supplied
+    spec then enters the prediction identity as the producer's assertion, which the record says. Without it such a
+    result is refused, because the identity would name a spec that nothing ties to the predictions.
     """
     work = Path(work)
     if not (
@@ -378,6 +382,11 @@ def build_record(
     )
     if outside:
         raise ValueError(f"The result read shards outside its seeds and window: {outside[:3]}")
+    artifact_ids = [a["artifact_id"] for a in manifest["artifacts"]]
+    repeated = sorted({i for i in artifact_ids if artifact_ids.count(i) > 1})
+    if repeated:
+        # a dictionary would keep the last hash of a repeated ID, whichever order they came in
+        raise ValueError(f"The manifest lists the same artifact more than once: {repeated[:3]}")
     listed = {a["artifact_id"]: a["sha256"] for a in manifest["artifacts"]}
     unlisted = [path for path, digest in result["inputs"]["shards"].items() if listed.get(path) != digest]
     if unlisted:
@@ -420,10 +429,22 @@ def build_record(
     check_identity(timing_config, manifest["identity"])
     model_config_sha256 = result["inputs"].get("model_config_sha256")
     model_local = result["inputs"].get("model_local")
+    if isinstance(timing_config.get("model"), str) and model_local is None:
+        # a bare relative name is a hub ID or a directory depending on the machine that scored it; only the scorer
+        # saw which
+        raise ValueError(
+            "The result does not record whether the SDK read the model as a local directory; "
+            "score it again with this scorer"
+        )
     resolved_spec = result["inputs"].get("system_spec_sha256")
     if resolved_spec is not None and resolved_spec != spec_sha256:
         # the prediction identity pins the supplied spec, which must be the file the estimator read
         raise ValueError(f"--system-spec ({spec_sha256}) is not the system spec the scorer resolved ({resolved_spec})")
+    if resolved_spec is None and not assert_system_spec:
+        raise ValueError(
+            "The scorer recorded no digest of the system spec the estimator read, so the supplied spec cannot be tied "
+            "to the predictions; pass --assert-system-spec to export it as the producer's assertion"
+        )
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
         raise ValueError("no scoreable forward-pass cases in the scorer rows")
@@ -473,7 +494,7 @@ def build_record(
             name="system_spec_check",
             value="the supplied spec is the one the scorer resolved"
             if resolved_spec is not None
-            else "asserted by the producer: the scorer could not name the spec the estimator loaded",
+            else "asserted by the producer (--assert-system-spec): the scorer could not name the loaded spec",
             status="verified" if resolved_spec is not None else "estimated",
             kind="calibration",
         ),
@@ -553,6 +574,11 @@ def main(argv=None):
         help="estimated-calibration assumption to record, for example a pricing shortcut of the evaluated op model",
     )
     parser.add_argument("--allow-diagnostic", action="store_true", help="write a calibration-seed or warm-up record")
+    parser.add_argument(
+        "--assert-system-spec",
+        action="store_true",
+        help="export a result with no recorded system spec digest, --system-spec being the producer's assertion",
+    )
     args = parser.parse_args(argv)
     started = time.monotonic()
     import tempfile
@@ -585,6 +611,7 @@ def main(argv=None):
             allow_diagnostic=args.allow_diagnostic,
             pairs_sha256=hashlib.sha256(pairs_bytes).hexdigest(),
             notes=notes,
+            assert_system_spec=args.assert_system_spec,
         )
         path = write_record(args.root, record, sidecars=sidecars)
     print(

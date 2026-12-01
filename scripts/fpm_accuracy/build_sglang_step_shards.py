@@ -59,6 +59,8 @@ def client_windows(log):
         return None
     if not warm[-1] < prof[-1] < stats[-1]:
         return None  # a later attempt began (its markers come after the last stats) but did not finish
+    if len(stats) > 1 and warm[-1] < stats[-2]:
+        return None  # the last attempt has no warm-up marker of its own: that one belongs to an earlier attempt
     start = int(re.search(r"start_ns=(\d+)", lines[stats[-1]]).group(1)) / 1e9
     end = int(re.search(r"requests_end_ns=(\d+)", lines[stats[-1]]).group(1)) / 1e9
     offset = _clock_seconds(lines[prof[-1]]) - _clock_seconds(lines[warm[-1]])
@@ -262,10 +264,11 @@ def build(run, out, manifest_path=None):
             # shards that stay without their manifest would read as an unverified capture; the staging directory is the
             # marker that makes a scorer refuse the tree, so it stays until the files are removed by hand
             keep_staging = True
-            raise RuntimeError(
-                f"The build failed and could not remove {[str(p) for p in remaining]}; remove them and "
-                f"{staging} before building again"
-            ) from error
+            # the install error stays the error (its type and message), with the recovery steps attached to it
+            error.add_note(
+                f"The rollback could not remove {[str(p) for p in remaining]}; the staging marker {staging} stays, so "
+                "a scorer refuses this tree. Confirm that no builder is running and build into a fresh --out."
+            )
         raise
     finally:
         if not keep_staging:
