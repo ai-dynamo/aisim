@@ -264,8 +264,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   needs the AISim runtime, and writes only held-out profiling results unless `--allow-diagnostic` is given. Forward
   passes of iterations that were dropped, invalid or unavailable are counted, not left out. It refuses a pairs file
   that is not the one the result wrote (SHA-256 and window), shards the manifest does not list with the same
-  hash, and a `--op-revision` that differs from the operation data the timing configuration read. The prediction
-  identity pins the operation data, the timing configuration (without `systems_paths`; a local `model` directory is
+  hash, and a `--op-latency-pin` that names other operation data than the timing configuration read. The prediction
+  identity pins the operation data (the SHA-256 of `op_latency_pin.json` at `--code-version`, as the E2E records do), the timing configuration (without `systems_paths`; a local `model` directory is
   pinned by the hash of its `config.json`) and the `--mtp-phase-ops` overrides, so a changed backend or phase
   pattern is a new prediction, not the same one. It also refuses a result that skipped a held-out shard the
   manifest lists.

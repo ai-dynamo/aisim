@@ -14,7 +14,7 @@ Usage::
 
     python -m scripts.fpm_accuracy.write_step_eval_records --pairs pairs.jsonl.gz --result result.json \\
         --manifest aisim-manifest.json --dataset-revision <aisim-data commit> --code-version <aisim commit> \\
-        --op-revision <aisim-data op-data commit> --system-spec h200_sxm.yaml --evaluator-revision <commit> \\
+        --op-latency-pin op_latency_pin.json --system-spec h200_sxm.yaml --evaluator-revision <commit> \\
         --producer-name <name> --root <dir> [--assumption NAME=TEXT ...]
 """
 
@@ -80,20 +80,25 @@ def timing_config_pin(timing_config):
 
 
 def check_op_revision(timing_config, op_revision):
-    """Refuse an ``--op-revision`` that the timing configuration's systems path (a data cache directory named after
-    the dataset commit) contradicts. A configuration that names no revision cannot be checked."""
+    """Refuse an operation-data revision that the timing configuration's systems path (a data cache directory named
+    after the dataset commit) contradicts. A configuration that names no revision cannot be checked."""
     named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
     if named and op_revision not in named:
         raise ValueError(
-            f"--op-revision {op_revision} differs from the operation data the result read: {sorted(named)}"
+            f"The pinned operation data {op_revision} differs from the data the result read: {sorted(named)}"
         )
 
 
-def op_data_pin(repository, revision):
-    """The ``op`` data pin: SHA-256 of the canonical operation-data identity (repository and full commit)."""
+def op_latency_pin(pin_bytes):
+    """``(op data pin, revision)`` from the bytes of ``op_latency_pin.json`` as it is at the record's code version.
+
+    The ``op`` data pin is the SHA-256 of that file (the AISimLab rule shared with the E2E records, so a step and an
+    E2E record of one attempt carry the same pin). The revision it names must be a full commit.
+    """
+    revision = json.loads(pin_bytes)["revision"]
     if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
-        raise ValueError(f"operation-data revision must be a full 40-hex commit, got {revision!r}")
-    return _digest({"repository": repository, "revision": revision})
+        raise ValueError(f"op_latency_pin.json must name a full 40-hex commit, got {revision!r}")
+    return hashlib.sha256(pin_bytes).hexdigest(), revision
 
 
 def step_inputs(row):
@@ -160,14 +165,13 @@ def build_record(
     *,
     dataset_revision,
     code_version,
-    op_revision,
+    op_latency_pin_bytes,
     spec_sha256,
     evaluator_revision,
     work,
     producer_name,
     created_at=None,
     allow_diagnostic=False,
-    op_repository="ai-dynamo/aisim-data",
     pairs_sha256=None,
     notes=(),
 ):
@@ -206,6 +210,7 @@ def build_record(
     if unscored:
         raise ValueError(f"The result did not score {unscored[:3]}, which the manifest lists for its seeds and window")
     timing_config = result["inputs"]["timing_config"]
+    op_pin, op_revision = op_latency_pin(op_latency_pin_bytes)
     check_op_revision(timing_config, op_revision)
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
@@ -260,7 +265,7 @@ def build_record(
         prediction=PredictionIdentity.build(
             CODE_PATH,
             {
-                "op": op_data_pin(op_repository, op_revision),
+                "op": op_pin,
                 "timing_config": timing_config_pin(timing_config),
                 "phase_ops": _digest(result["inputs"].get("phase_ops") or {}),
             },
@@ -300,7 +305,12 @@ def main(argv=None):
     )
     parser.add_argument("--dataset-revision", required=True, help="aisim-data commit that holds the configuration")
     parser.add_argument("--code-version", required=True, help="full aisim commit SHA the prediction ran at")
-    parser.add_argument("--op-revision", required=True, help="aisim-data commit of the operation data")
+    parser.add_argument(
+        "--op-latency-pin",
+        required=True,
+        type=Path,
+        help="op_latency_pin.json as it is at --code-version (its SHA-256 is the op data pin)",
+    )
     parser.add_argument("--system-spec", required=True, type=Path, help="system spec YAML of the cell's hardware")
     parser.add_argument("--evaluator-revision", required=True, help="commit of the scorer that produced the rows")
     parser.add_argument("--root", required=True, type=Path, help="dataset root; the record goes under eval/")
@@ -331,7 +341,7 @@ def main(argv=None):
             json.loads(args.manifest.read_text()),
             dataset_revision=args.dataset_revision,
             code_version=args.code_version,
-            op_revision=args.op_revision,
+            op_latency_pin_bytes=args.op_latency_pin.read_bytes(),
             spec_sha256=spec_file_sha256(args.system_spec),
             evaluator_revision=args.evaluator_revision,
             work=args.work or scratch,

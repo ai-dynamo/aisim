@@ -3,6 +3,7 @@
 """Step eval records: C1 per-case Parquet, C3 inputs, C6 exclusions and the written record."""
 
 import gzip
+import hashlib
 import json
 
 import pytest
@@ -13,6 +14,7 @@ writer = pytest.importorskip("scripts.fpm_accuracy.write_step_eval_records")
 load_record = pytest.importorskip("aisim_core.data.eval").load_record
 
 SHA = "ab" * 20
+PIN = json.dumps({"repo_id": "ai-dynamo/aisim-data", "revision": SHA}, indent=2).encode() + b"\n"
 
 
 def row(index, phase, measured, predicted, status="scored", reason=None, level="forward", accept=None):
@@ -93,7 +95,7 @@ RESULT = {
 KWARGS = {
     "dataset_revision": SHA,
     "code_version": SHA,
-    "op_revision": SHA,
+    "op_latency_pin_bytes": PIN,
     "spec_sha256": "3" * 64,
     "evaluator_revision": SHA,
     "producer_name": "test-producer",
@@ -128,7 +130,7 @@ def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_ta
         MANIFEST,
         dataset_revision=SHA,
         code_version=SHA,
-        op_revision=SHA,
+        op_latency_pin_bytes=PIN,
         spec_sha256="3" * 64,
         evaluator_revision=SHA,
         producer_name="test-producer",
@@ -139,7 +141,7 @@ def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_ta
     )
     assert record.prediction.code_path == "op_model_step" and record.prediction.code_version == SHA
     assert record.prediction.data_pins == {
-        "op": writer.op_data_pin("ai-dynamo/aisim-data", SHA),
+        "op": hashlib.sha256(PIN).hexdigest(),
         "timing_config": writer.timing_config_pin(RESULT["inputs"]["timing_config"]),
         "phase_ops": writer._digest({}),
     }
@@ -163,10 +165,13 @@ def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_ta
     assert set(table.column("case_id").to_pylist()) == set(pq.read_table(truth_path).column("case_id").to_pylist())
 
 
-def test_the_op_data_pin_needs_a_full_commit():
+def test_the_op_data_pin_is_the_hash_of_the_pin_file_and_needs_a_full_commit():
+    pin, revision = writer.op_latency_pin(PIN)
+    assert (pin, revision) == (hashlib.sha256(PIN).hexdigest(), SHA)
     with pytest.raises(ValueError, match="40-hex"):
-        writer.op_data_pin("ai-dynamo/aisim-data", "364147cc")
-    assert writer.op_data_pin("r", SHA) != writer.op_data_pin("r", "cd" * 20)
+        writer.op_latency_pin(b'{"repo_id": "r", "revision": "364147cc"}')
+    other = PIN.replace(b"ab", b"cd")
+    assert writer.op_latency_pin(other)[0] != pin
 
 
 def test_pairs_round_trip(tmp_path):
@@ -225,8 +230,8 @@ def test_the_op_revision_must_be_the_one_the_result_read(tmp_path):
     result = {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
     kwargs = {**KWARGS, "work": tmp_path / "work"}
     writer.build_record(ROWS, result, MANIFEST, **kwargs)
-    with pytest.raises(ValueError, match="differs from the operation data"):
-        writer.build_record(ROWS, result, MANIFEST, **{**kwargs, "op_revision": "cd" * 20})
+    with pytest.raises(ValueError, match="differs from the data the result read"):
+        writer.build_record(ROWS, result, MANIFEST, **{**kwargs, "op_latency_pin_bytes": PIN.replace(b"ab", b"cd")})
 
 
 def test_a_local_model_directory_is_pinned_by_its_config_json_not_its_path(tmp_path):
