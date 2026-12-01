@@ -2814,6 +2814,22 @@ class NaiveKVCacheEstimator:
                 raise ValueError(f"vLLM {name} does not support sliding attention for only some layers")
         return window, num_swa, num_global
 
+    @staticmethod
+    def _recurrent_layout(types: Any) -> dict:
+        """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
+
+        ``kv_attention_layers`` counts the ``full_attention`` layers, the only ones that hold token-linear
+        K/V (SGLang sizes its pool over ``full_attention_layer_ids``, and vLLM gives each linear layer a
+        fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
+        layout is not a plain full/linear split.
+        """
+        if "linear_attention" not in types:
+            return {}
+        layout: dict[str, Any] = {"recurrent_cache": True}
+        if set(types) <= {"full_attention", "linear_attention"}:
+            layout["kv_attention_layers"] = list(types).count("full_attention")
+        return layout
+
     @classmethod
     def _geometry(
         cls,
@@ -2875,7 +2891,7 @@ class NaiveKVCacheEstimator:
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
-                **({"recurrent_cache": True} if "linear_attention" in types else {}),
+                **cls._recurrent_layout(types),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
                 "swa_query_heads": swa_queries,
@@ -2930,7 +2946,7 @@ class NaiveKVCacheEstimator:
             )
         return {
             "layers": layers,
-            **({"recurrent_cache": True} if "linear_attention" in (hf_config.get("layer_types") or ()) else {}),
+            **cls._recurrent_layout(hf_config.get("layer_types") or ()),
             **({"swa_kv_heads": swa_heads, "swa_head_dim": swa_dim} if swa_heads or swa_dim else {}),
             "num_attention_heads": heads,
             "num_kv_heads": num_kv_heads or heads,
@@ -2963,6 +2979,10 @@ class NaiveKVCacheEstimator:
           remains BF16 when the latent is quantized.
         - Standard (GQA/MHA): ``2 * ceil(num_kv_heads / tp) * head_dim * layers *
           dtype_bytes``.
+
+        For a hybrid whose ``layer_types`` split into ``full_attention`` and
+        ``linear_attention`` layers, ``layers`` is the number of full-attention layers: the
+        linear layers keep per-request recurrent state, not token-linear K/V.
         """
         geom = self.geometry
         if self._selected_decoder is not None or self.architecture in ARCHITECTURE_TO_MODEL_FAMILY:
@@ -2994,6 +3014,10 @@ class NaiveKVCacheEstimator:
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
         if not layers:
             return None
+        # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.
+        if geom.get("recurrent_cache") and "kv_attention_layers" not in geom:
+            return None  # Linear layers mixed with other layer kinds: no plain full/linear split to count.
+        kv_layers = geom.get("kv_attention_layers", layers)
 
         kv_lora = geom.get("kv_lora_rank")
         if kv_lora:
@@ -3001,13 +3025,13 @@ class NaiveKVCacheEstimator:
             if not qk_rope:
                 # MLA but latent width unclear -> fail closed (None; the caller raises).
                 return None
-            return int(layers) * (int(kv_lora) + int(qk_rope)) * self.dtype_bytes
+            return int(kv_layers) * (int(kv_lora) + int(qk_rope)) * self.dtype_bytes
 
         if not geom.get("num_kv_heads") or not geom.get("head_dim"):
             return None
         if (geom.get("swa_kv_heads") or geom.get("swa_head_dim")) and geom.get("num_swa_layers") is not None:
             return sum(self._attention_group_rates())
-        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(layers)
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(kv_layers)
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry

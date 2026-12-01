@@ -2015,8 +2015,10 @@ def test_vllm_padding_uses_the_requested_version_and_a_bound_for_unverified_vers
     [
         ("nvidia/GLM-5.2-NVFP4", 78 * (512 + 64) * 2, False),
         ("nvidia/GLM-5.3-NVFP4", 78 * (512 + 64) * 2, False),
-        ("Qwen/Qwen3.8-2.4T-A95B", 376_832, True),
-        ("Qwen/Qwen3.8-2.4T-A95B-FP8", 376_832, True),
+        # 23 full-attention layers * 2 (K, V) * 4 KV heads * 256 head_dim * 2 bytes. The other 69 layers are
+        # Gated DeltaNet and keep recurrent state, not token-linear K/V.
+        ("Qwen/Qwen3.8-2.4T-A95B", 23 * 2 * 4 * 256 * 2, True),
+        ("Qwen/Qwen3.8-2.4T-A95B-FP8", 23 * 2 * 4 * 256 * 2, True),
     ],
 )
 def test_non_sliding_decoder_types_retain_their_existing_marginal_geometry(tmp_path, name, rate, recurrent):
@@ -2054,6 +2056,173 @@ def test_non_sliding_decoder_types_retain_their_existing_marginal_geometry(tmp_p
                     function(model, "missing", "vllm", **opts)
             else:
                 assert function(model, "missing", "vllm", **opts)
+
+
+def _linear_attention_hybrids():
+    """Every bundled decoder that splits its layers into full attention and linear-attention (recurrent) layers."""
+    from aisim_core.sdk.utils import _get_model_config_path, _load_pre_downloaded_hf_config
+
+    names = []
+    for path in sorted(_get_model_config_path().glob("*_config.json")):
+        name = path.name.removesuffix("_config.json").replace("--", "/", 1)
+        text = (raw := _load_pre_downloaded_hf_config(name)).get("text_config") or raw
+        types = set(text.get("layer_types") or ())
+        if "linear_attention" in types and types <= {"full_attention", "linear_attention"}:
+            names.append(name)
+        elif "deepseek_sparse_attention" not in types and {"kda_layers", "full_attn_layers"} <= set(
+            text.get("linear_attn_config") or ()
+        ):
+            names.append(name)  # Kimi K3 lists its layers in linear_attn_config instead.
+    return names
+
+
+def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes):
+    """Per-rank bytes one token adds to SGLang's hybrid linear KV pool, from the raw HF config alone.
+
+    ``get_cell_size_per_token`` (sglang v0.5.10 ``model_runner_kv_cache_mixin.py``; v0.5.23
+    ``pool_configurator.py``) sizes the pool over ``mambaish_config.full_attention_layer_ids``:
+    ``get_num_kv_heads(tp) * (head_dim + v_head_dim) * len(full_attention_layer_ids) * element_size``,
+    or ``(kv_lora_rank + qk_rope_head_dim) * len(full_attention_layer_ids) * element_size`` for MLA.
+    """
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    text = (raw := _load_pre_downloaded_hf_config(name)).get("text_config") or raw
+    if "linear_attn_config" in text:  # Kimi K3: MLA latent on the listed layers, KDA state elsewhere.
+        layers = len(text["linear_attn_config"]["full_attn_layers"])
+        return layers * (text["kv_lora_rank"] + text["qk_rope_head_dim"]) * element_bytes
+    layers = sum(kind == "full_attention" for kind in text["layer_types"])
+    heads = max(1, text["num_key_value_heads"] // tp_size)  # ModelConfig.get_num_kv_heads
+    return layers * heads * (text["head_dim"] + text["head_dim"]) * element_bytes
+
+
+@pytest.mark.parametrize("name", ["zai-org/GLM-5.3-Flash", "nvidia/GLM-5.3-Flash-NVFP4"])
+def test_sparse_mla_linear_attention_hybrids_still_need_runtime_cache_geometry(name):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    with pytest.raises(ValueError, match="could not derive KV bytes per token"):
+        estimate_kv_bytes_per_token(name, tp_size=1, pp_size=1, backend="sglang")
+
+
+def test_every_linear_attention_hybrid_is_covered_by_the_kv_oracle():
+    assert {
+        "Qwen/Qwen3.5-27B",
+        "Qwen/Qwen3.5-35B-A3B",
+        "Qwen/Qwen3.5-122B-A10B",
+        "Qwen/Qwen3.5-397B-A17B",
+        "Qwen/Qwen3.8-2.4T-A95B",
+        "Qwen/Qwen3.8-2.4T-A95B-FP8",
+        "moonshotai/Kimi-K3",
+    } <= set(_linear_attention_hybrids())
+
+
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
+@pytest.mark.parametrize(("kv_mode", "element_bytes"), [("bfloat16", 2), ("fp8", 1)])
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("name", _linear_attention_hybrids())
+def test_linear_attention_hybrids_price_kv_for_their_full_attention_layers_only(
+    name, tp_size, kv_mode, element_bytes, backend
+):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    assert estimate_kv_bytes_per_token(
+        name, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
+    ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes)
+
+
+@pytest.mark.parametrize(
+    ("name", "per_token_bytes"),
+    [
+        # Full-attention layers of one in four, so a quarter of the dense-over-all-layers rate.
+        ("Qwen/Qwen3.5-27B", 16 * 2 * 4 * 256 * 2),
+        ("Qwen/Qwen3.5-35B-A3B", 10 * 2 * 2 * 256 * 2),
+        ("Qwen/Qwen3.5-122B-A10B", 12 * 2 * 2 * 256 * 2),
+        ("Qwen/Qwen3.5-397B-A17B", 15 * 2 * 2 * 256 * 2),
+        ("Qwen/Qwen3.8-2.4T-A95B", 23 * 2 * 4 * 256 * 2),
+        # Kimi K3: 24 MLA layers of (512 latent + 64 rope) elements; the other 69 layers are KDA state.
+        ("moonshotai/Kimi-K3", 24 * (512 + 64) * 2),
+    ],
+)
+def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_token_bytes):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    assert estimate_kv_bytes_per_token(name, tp_size=1, pp_size=1, backend="sglang") == per_token_bytes
+
+
+@pytest.mark.parametrize("tp_size", [1, 4])
+@pytest.mark.parametrize(
+    "name",
+    ["Qwen/Qwen3.5-27B", "Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.8-2.4T-A95B", "moonshotai/Kimi-K3"],
+)
+def test_linear_attention_hybrid_rate_matches_the_native_model_cache_accounting(name, tp_size):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim.sdk import common
+    from aisim.sdk import config as sdk_config
+    from aisim_core.sdk import models as core_models
+
+    config = sdk_config.ModelConfig(
+        tp_size=tp_size,
+        pp_size=1,
+        moe_tp_size=tp_size,
+        moe_ep_size=1,
+        attention_dp_size=1,
+        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
+    )
+    config.language_only = True
+    model = core_models.get_model(name, config, "sglang")
+    native = model.get_kvcache_elements_per_token() * common.KVCacheQuantMode.bfloat16.value.memory
+    assert (
+        estimate_kv_bytes_per_token(name, tp_size=tp_size, pp_size=1, backend="sglang", kvcache_quant_mode="bfloat16")
+        == native
+    )
+
+
+def _hybrid_decoder(tmp_path, **fields):
+    """A decoder of an unregistered architecture, so the estimator reads its raw layer list."""
+    config = {
+        "architectures": ["UnregisteredForCausalLM"],
+        "model_type": "unregistered_hybrid",
+        "hidden_size": 1024,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "vocab_size": 1000,
+        "intermediate_size": 2048,
+        "torch_dtype": "bfloat16",
+        **fields,
+    }
+    return _write_config(tmp_path, config)
+
+
+def test_a_raw_hybrid_config_counts_its_declared_full_attention_layers(tmp_path):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    pattern = ["linear_attention"] * 3 + ["full_attention"]
+    model = _hybrid_decoder(tmp_path, layer_types=pattern * 2)
+    # 2 full-attention layers * 2 (K, V) * 2 KV heads * 128 head_dim * 2 bytes.
+    assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1) == 2 * 2 * 2 * 128 * 2
+    # TP 2 holds one KV head per rank; TP 4 replicates the same single head.
+    assert estimate_kv_bytes_per_token(model, tp_size=2, pp_size=1) == 2 * 2 * 1 * 128 * 2
+    assert estimate_kv_bytes_per_token(model, tp_size=4, pp_size=1) == 2 * 2 * 1 * 128 * 2
+    # A layer list without linear layers is a dense decoder and still counts all eight.
+    dense = _hybrid_decoder(tmp_path, layer_types=["full_attention"] * 8)
+    assert estimate_kv_bytes_per_token(dense, tp_size=1, pp_size=1) == 8 * 2 * 2 * 128 * 2
+
+
+@pytest.mark.parametrize(
+    ("layer_types", "reason"),
+    [
+        (["linear_attention"] * 8, "could not derive KV bytes per token"),
+        (["linear_attention"] * 7 + ["mystery_attention"], "could not derive KV bytes per token"),
+    ],
+)
+def test_a_raw_hybrid_config_without_a_plain_full_linear_split_is_refused(tmp_path, layer_types, reason):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    model = _hybrid_decoder(tmp_path, layer_types=layer_types)
+    with pytest.raises(ValueError, match=reason):
+        estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1)
 
 
 @pytest.mark.parametrize(
