@@ -1238,11 +1238,14 @@ def test_glm_unseeded_decode_checks_every_prompt_rotation(tmp_path, batch, chang
     )
 
 
-@pytest.mark.parametrize("variance", [32 / 3, (32 / 3) * (1 - 1e-10), 1])
-def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_path, variance):
+def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error):
     cell = glm_cell("prefill")
-    prompts = [4, 8, 12, 16, 20, 24]
-    point = {**PREFILL_COLD, "batch_size": 6, "total_prefill_tokens": sum(prompts), "rows": [[n, 0] for n in prompts]}
+    point = {
+        **PREFILL_COLD,
+        "batch_size": len(prompts),
+        "total_prefill_tokens": sum(prompts),
+        "rows": [[n, 0] for n in prompts],
+    }
     payload = glm_native_payload("prefill", points=[point])
     _glm_producer_shape(tmp_path)("prefill", payload)
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
@@ -1256,17 +1259,18 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
             for slot, segments in enumerate(accepted["prompt_specs"]):
                 segments[0][0] += 53
                 accepted["salts"][slot] = f"run-p{record['benchmark_id']}-s{slot}-r{accepted['attempt']}"
-        dropped["prefill_chunks"] = [[[0, n] for n in group] for group in (prompts[:3], prompts[3:])]
-        dropped["rejection_reason"] = "recorded 2 native FPMs, expected 1"
+        dropped["prefill_chunks"] = chunks
+        dropped["rejection_reason"] = f"recorded {len(chunks)} native FPMs, expected 1"
         (template,) = dropped["fpms"]
         dropped.update(fpms=[], dispatches=[], scheduled_token_counts=[])
-        for index, chunks in enumerate(dropped["prefill_chunks"]):
+        for index, (step, variance) in enumerate(zip(chunks, variances, strict=True)):
             fpm = copy.deepcopy(template)
-            count = sum(n for _, n in chunks)
+            count = sum(n for _, n in step)
             fpm["scheduled_requests"].update(
-                num_prefill_requests=3,
+                num_prefill_requests=len(step),
+                sum_prefill_kv_tokens=sum(start for start, _ in step),
                 sum_prefill_tokens=count,
-                var_prefill_length=variance if index == 0 else statistics.pvariance(prompts[3:]),
+                var_prefill_length=variance,
             )
             sample = fpm["benchmark_sample"]
             sample.update(sample_index=index, forward_index=index)
@@ -1277,7 +1281,38 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
             dropped["scheduled_token_counts"].append(count)
         record["rejected_repetitions"] = [dropped]
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, "variance" if variance == 1 else None)
+    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, error)
+
+
+@pytest.mark.parametrize("variance", [32 / 3, (32 / 3) * (1 - 1e-10), 1])
+def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_path, variance):
+    prompts = [4, 8, 12, 16, 20, 24]
+    chunks = [[[0, n] for n in group] for group in (prompts[:3], prompts[3:])]
+    _check_discarded_cold_prefill(
+        tmp_path, prompts, chunks, [variance, statistics.pvariance(prompts[3:])], "variance" if variance == 1 else None
+    )
+
+
+@pytest.mark.parametrize(("later_variance", "error"), [(4096, "variance"), (2304, None)])
+def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(tmp_path, later_variance, error):
+    # The first forward contains one 64 and one 96. The fourth needs its 64, leaving its 96 for the fifth.
+    chunks = [
+        [[0, 16], [0, 16]],
+        [[0, 128]],
+        [[0, 32]],
+        [[16, 48], [32, 32]],
+        [[16, 16], [128, 64]],
+        [[32, 32]],
+        [[64, 32]],
+    ]
+    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192], chunks, [256, 0, 0, 0, later_variance, 0, 0], error)
+
+
+def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
+    # Sixteen requests end at each length. Trying every assignment at the final forward takes (16!)² choices.
+    prompts = [64] * 16 + [96] * 16
+    chunks = [[[0, 32]] * 32, [[32, prompt - 32] for prompt in prompts]]
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, [256, 256], None)
 
 
 @pytest.mark.parametrize(

@@ -217,10 +217,12 @@ this producer. The cell selects these rules, not the artifact:
   At any offset the chunks covering that token need distinct requests.
   The reader uses each whole forward's variance to constrain the lengths of
   those requests, including when other chunks in the forward cover different
-  offsets. It checks small combinations of possible length multisets. When
-  that search exceeds 496 alternatives (the number of pairs in a 32-request
-  batch), it enforces required multiplicities and variance bounds. Larger
-  anonymous histories that satisfy these bounds can remain ambiguous.
+  offsets. It checks small combinations of possible length multisets and
+  traces each request across forwards from its completed prompt back to its
+  available prefix. When the search exceeds 496 alternatives (the number of
+  pairs in a 32-request batch), it enforces required multiplicities and
+  variance bounds. Larger anonymous histories that satisfy these bounds can
+  remain ambiguous.
   The variance must also be compatible with integer token lengths and their
   common spacing, within the producer's floating-point tolerance.
   A request can decode after its prompt completes and advances by one token
