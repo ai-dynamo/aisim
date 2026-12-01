@@ -91,7 +91,7 @@ requires-dist = [
     { name = "flax", specifier = "==0.10.0" },
     { name = "google-vizier", extras = ["jax"], specifier = "==0.1.21" },
     { name = "googleapis-common-protos", specifier = "<1.75.4" },
-    { name = "huggingface-hub", specifier = ">=0.24" },
+    { name = "huggingface-hub", specifier = ">=0.34" },
     { name = "ijson", specifier = ">=3.4,<4" },
     { name = "import-ipynb", marker = "extra == 'dev'", specifier = "==0.2" },
     { name = "jax", specifier = "==0.4.38" },

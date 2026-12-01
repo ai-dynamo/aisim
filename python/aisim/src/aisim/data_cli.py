@@ -203,6 +203,8 @@ def run_init(args: argparse.Namespace) -> int:
                 "database now), --on-demand (download when a run needs it) or --hardware H (one platform now)"
             )
         mode = _prompt_mode()
+    # AISIM_DATA_OFFLINE=1 means offline for every phase, as --offline does: token, dataset and models.
+    args.offline = bool(args.offline) or hf_model_files.offline_requested()
     if not args.offline:
         _hf_token_step()
     path = config_path(cache_dir=args.cache_dir)
@@ -317,9 +319,18 @@ def run_fetch_model_configs(args: argparse.Namespace) -> int:
             )
     if args.all or args.configuration:
         raise UsageError(f"--all and --configuration do not apply to --category {MODEL_CONFIG_CATEGORY}")
+    if args.purpose in ("validation", "results"):
+        raise UnsupportedSelectionError(
+            f"purpose {args.purpose!r} is not supported by 'data fetch' yet; use 'prediction' or 'full-evidence'"
+        )
     models = tuple(m.strip() for m in (args.model or "").split(",") if m.strip())
     if args.model is not None and not models:
         raise UsageError("--model needs at least one Hugging Face model ID")
+    for model in models:  # every ID is checked before anything is fetched
+        try:
+            hf_model_files.check_repo(model)
+        except hf_model_files.HuggingFaceDownloadError as exc:
+            raise UsageError(f"--model: {exc}") from exc
     if args.revision and len(models) != 1:
         raise UsageError("--revision names one model's commit: pass exactly one --model with it")
     result = prefetch_model_configs(
@@ -455,14 +466,20 @@ def run_clear(args: argparse.Namespace) -> int:
     cache = Cache(Path(args.cache_dir) if args.cache_dir else None)
     path = config_path(cache_dir=args.cache_dir)
     targets = [p for _, _, p in _sha_dirs(cache)]
-    extras = [p for p in (cache.root / "materialized", _model_config_cache(args).root) if p.exists()]
+    model_cache = _model_config_cache(args).root
+    extras = [p for p in (cache.root / "materialized", model_cache) if p.exists()]
     sizes = sum(_dir_size(p) for p in (*targets, *extras))
     if not args.yes:
         if not sys.stdin.isatty():
             raise UsageError("clear asks for confirmation; pass --yes to remove without a terminal")
         sys.stderr.write(
-            f"Remove {len(targets)} cached revision(s) ({_mib(sizes)}) under {cache.root} and the init config "
-            f"{path}? [y/N] "
+            f"Remove {len(targets)} cached revision(s) ({_mib(sizes)}) under {cache.root}"
+            + (
+                f", the Hugging Face model-config cache {model_cache} (offline runs of non-bundled models need it)"
+                if model_cache in extras
+                else ""
+            )
+            + f" and the init config {path}? [y/N] "
         )
         sys.stderr.flush()
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):

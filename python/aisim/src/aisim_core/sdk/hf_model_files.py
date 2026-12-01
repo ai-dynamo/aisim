@@ -67,9 +67,10 @@ class HuggingFaceDownloadError(Exception):
 class HuggingFaceHTTPError(HuggingFaceDownloadError):
     """Hugging Face answered with an HTTP error; ``status`` is its code."""
 
-    def __init__(self, message: str, status: int):
+    def __init__(self, message: str, status: int, error_code: str | None = None):
         super().__init__(message)
         self.status = status
+        self.error_code = error_code  # the Hub's ``X-Error-Code`` header, such as ``EntryNotFound``
 
 
 class ModelFileMissingError(HuggingFaceDownloadError):
@@ -197,7 +198,9 @@ class UrllibTransport:
         try:
             return self._get(url, f"{repo}'s {filename}")
         except HuggingFaceHTTPError as exc:
-            if exc.status == 404:
+            # Only a missing entry means "the commit has no such file". Another 404 (an unknown revision or
+            # repository) must not be recorded as absent metadata.
+            if exc.status == 404 and exc.error_code in (None, "EntryNotFound"):
                 return None
             raise
 
@@ -246,7 +249,8 @@ class UrllibTransport:
             message += f" Hugging Face is rate limiting this client.{wait} To raise the limit, {_auth_hint()}."
         elif exc.code in (401, 403):
             message += f" If this is a gated or private model, accept its terms on huggingface.co and {_auth_hint()}."
-        return HuggingFaceHTTPError(message, exc.code)
+        error_code = exc.headers.get("X-Error-Code") if exc.headers is not None else None
+        return HuggingFaceHTTPError(message, exc.code, error_code)
 
 
 def make_transport() -> ModelFileTransport:
@@ -332,8 +336,28 @@ class ModelFileCache:
             )
         return sha
 
-    def pin(self, repo: str, revision: str, sha: str) -> None:
-        _atomic_write(self.repo_dir(repo) / "refs" / quote(revision, safe=""), sha.encode())
+    def pin(self, repo: str, revision: str, sha: str, *, replace: bool = True) -> str:
+        """Record ``revision`` -> ``sha`` and return the pin now in effect.
+
+        ``replace=False`` publishes only when no pin exists, atomically across processes, so an ordinary run never
+        overwrites a pin that another run (such as a refresh) published after this one resolved the revision.
+        """
+        path = self.repo_dir(repo) / "refs" / quote(revision, safe="")
+        if replace:
+            _atomic_write(path, sha.encode())
+            return sha
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(sha.encode())
+            try:
+                os.link(tmp_name, path)  # fails if another run published first
+            except FileExistsError:
+                return self.pinned(repo, revision) or sha
+            return sha
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
 
     def read(self, repo: str, sha: str, filename: str) -> tuple[str, Any]:
         """``("hit", parsed)``, ``("absent", None)`` (the commit has no such file) or ``("miss", None)``."""
@@ -345,7 +369,9 @@ class ModelFileCache:
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
+            # The file exists, so an absence marker left beside it is stale: download the file again.
             logger.warning("Ignoring unreadable cached %s (%s); it will be downloaded again", path, exc)
+            return "miss", None
         else:
             if not isinstance(data, dict):
                 raise HuggingFaceDownloadError(f"Cached {path} must contain a JSON object")
@@ -385,12 +411,14 @@ class ModelFiles:
         cache: ModelFileCache | None = None,
         offline: bool | None = None,
         refresh: bool = False,
+        defer_pin: bool = False,
     ):
         check_repo(repo)
         self.repo, self.revision = repo, revision
         self.cache = cache if cache is not None else ModelFileCache()
         self.offline = offline_requested() if offline is None else offline
         self.refresh = refresh
+        self.defer_pin = defer_pin  # publish the pin only through commit_pin(), once every wanted file is cached
         self._transport = transport
         self._sha: str | None = revision if _FULL_SHA.fullmatch(revision) else None
         self.downloaded = False  # True once this object has asked Hugging Face anything
@@ -425,10 +453,19 @@ class ModelFiles:
         return self._sha
 
     def _record_pin(self) -> None:
-        if self._unrecorded:
-            self._unrecorded = False
-            self.cache.pin(self.repo, self.revision, self.sha)
+        if self._unrecorded and not self.defer_pin:
+            self.commit_pin()
+
+    def commit_pin(self) -> None:
+        """Publish a freshly resolved commit. Stays retryable until the write succeeds."""
+        if not self._unrecorded:
+            return
+        published = self.cache.pin(self.repo, self.revision, self.sha, replace=self.refresh)
+        self._unrecorded = False
+        if published == self.sha:
             logger.info("Pinned %s@%s to commit %s", self.repo, self.revision, self.sha)
+        else:
+            logger.info("Kept %s@%s pinned to %s, published by another run", self.repo, self.revision, published)
 
     def get(self, filename: str, *, required: bool = True) -> tuple[dict | None, str]:
         check_filename(filename)
@@ -539,8 +576,20 @@ def prefetch_model(
     entry = PrefetchEntry(model, "cached")
     try:
         files = ModelFiles(
-            model, revision or DEFAULT_REVISION, transport=transport, cache=cache, offline=offline, refresh=refresh
+            model,
+            revision or DEFAULT_REVISION,
+            transport=transport,
+            cache=cache,
+            offline=offline,
+            refresh=refresh,
+            defer_pin=refresh,  # a failed refresh keeps the previous, complete pin; downloaded files stay for a retry
         )
+        try:
+            _ = files.sha  # resolve first, so a missing revision is told apart from a missing config.json
+        except HuggingFaceHTTPError as exc:
+            if revision is not None and exc.status == 404:
+                raise HuggingFaceDownloadError(f"revision {revision!r} of {model} was not found: {exc}") from exc
+            raise
         config, source = files.get("config.json")
         entry.revision = files.sha
         entry.files["config.json"] = source
@@ -552,6 +601,7 @@ def prefetch_model(
                     entry.files[name] = "absent"
                     raise HuggingFaceDownloadError(f"Incomplete model config cache: {exc}") from exc
                 raise
+        files.commit_pin()
     except ModelFileMissingError as exc:
         entry.status, entry.reason = "missing", str(exc)
     except HuggingFaceHTTPError as exc:

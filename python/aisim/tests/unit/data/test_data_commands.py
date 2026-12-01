@@ -1004,6 +1004,9 @@ def test_model_prefetch_honors_the_offline_environment_without_constructing_a_tr
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setattr(hf_model_files, "make_transport", lambda: pytest.fail("offline built a model transport"))
     if command == "init":
+        # The token step and the dataset phase honor the environment as well: no transport, no prompt.
+        monkeypatch.setattr(data_cli, "make_transport", lambda: pytest.fail("offline built a dataset transport"))
+        _tty(monkeypatch, answer="", token=pytest.fail)
         status, out, _ = run("init", "--all", "--revision", SHA)
         result = json.loads(out)["model_configs"]
         assert status == 0  # init warns for missing models
@@ -1065,3 +1068,32 @@ def test_the_model_cache_follows_cache_dir(run, tmp_path):
     status, out, _ = run("fetch", "--category", "model-config", "--model", ALPHA, "--cache-dir", str(elsewhere))
     assert status == 0 and json.loads(out)["cache"] == str(elsewhere / "model-configs")
     assert _cached_models(elsewhere) == ["Alpha"] and _cached_models(run.cache) == []
+
+
+@pytest.mark.parametrize("purpose", ["results", "validation"])
+def test_fetch_model_config_rejects_reserved_purposes(run, purpose):
+    status, _, err = run("fetch", "--category", "model-config", "--model", ALPHA, "--purpose", purpose)
+    assert status == 2 and "not supported" in err and run.hub.calls == []
+
+
+def test_fetch_model_config_checks_every_model_id_before_fetching_any(run):
+    status, _, err = run("fetch", "--category", "model-config", "--model", f"{ALPHA},acme/..")
+    assert status == 2 and "acme/.." in err and run.hub.calls == []
+    assert _cached_models(run.cache) == []
+
+
+def test_fetch_model_config_fails_for_an_explicit_revision_that_does_not_exist(run, monkeypatch):
+    def resolve(repo, revision):
+        raise hf_model_files.HuggingFaceHTTPError(f"{repo}@{revision} not found", 404)
+
+    monkeypatch.setattr(run.hub, "resolve_revision", resolve)
+    status, out, _ = run("fetch", "--category", "model-config", "--model", ALPHA, "--revision", "release/v9")
+    entry = json.loads(out)["models"][0]
+    assert status == 1 and entry["status"] == "failed" and "release/v9" in entry["reason"]
+
+
+def test_clear_names_the_model_config_cache_in_its_confirmation(run, monkeypatch):
+    run("fetch", "--category", "model-config", "--model", ALPHA)
+    _tty(monkeypatch, answer="n")
+    status, _, err = run("data", "clear")
+    assert status == 1 and "model-config cache" in err and str(run.cache / "model-configs") in err

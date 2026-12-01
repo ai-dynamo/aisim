@@ -742,6 +742,51 @@ def _parse_kimi_k25_vision_encoder_config(
     )
 
 
+def _normalize_llama4_image_processor(image_processor_cfg: object, image_size: object) -> dict:
+    """Validate Llama 4 image-processor metadata and fill the processor defaults; shared with prefetch."""
+    processor_required = ("max_patches", "resize_to_max_canvas", "add_global_tile")
+    if not isinstance(image_processor_cfg, dict):
+        raise TypeError(
+            "Llama 4 config must preserve image_processor_config metadata or provide preprocessor_config.json"
+        )
+    if "image_processor_type" in image_processor_cfg:
+        if image_processor_cfg["image_processor_type"] not in ("Llama4ImageProcessor", "Llama4ImageProcessorFast"):
+            raise ValueError(
+                f"Unsupported Llama 4 image_processor_type: {image_processor_cfg['image_processor_type']!r}"
+            )
+        # Processor defaults and conditional global tile adapted from Transformers:
+        # https://github.com/huggingface/transformers/blob/0720e206c6ba28887e4d60ef60a6a089f6c1cc76/src/transformers/models/llama4/image_processing_llama4_fast.py
+        # Copyright 2025 HuggingFace Inc. team. All rights reserved.
+        # Apache-2.0; modified to normalize metadata without loading image tensors.
+        image_processor_cfg = {
+            "max_patches": 16,
+            "resize_to_max_canvas": False,
+            "add_global_tile": True,
+            "size": {"height": 336, "width": 336},
+            **image_processor_cfg,
+        }
+    if "size" in image_processor_cfg:
+        size = image_processor_cfg["size"]
+        if (
+            not isinstance(size, dict)
+            or any(
+                not isinstance(size.get(axis), int) or isinstance(size.get(axis), bool) for axis in ("height", "width")
+            )
+            or size != {"height": image_size, "width": image_size}
+        ):
+            raise ValueError("Llama 4 image processor size must match the square vision_config.image_size")
+    processor_missing = [key for key in processor_required if key not in image_processor_cfg]
+    if processor_missing:
+        raise ValueError("Llama 4 image_processor_config is missing required fields: " + ", ".join(processor_missing))
+    max_patches = image_processor_cfg["max_patches"]
+    if not isinstance(max_patches, int) or isinstance(max_patches, bool) or max_patches <= 0:
+        raise ValueError(f"Llama 4 image_processor_config.max_patches must be a positive integer, got {max_patches!r}")
+    for key in ("resize_to_max_canvas", "add_global_tile"):
+        if not isinstance(image_processor_cfg[key], bool):
+            raise TypeError(f"Llama 4 image_processor_config.{key} must be boolean")
+    return image_processor_cfg
+
+
 def _parse_llama4_vision_config(
     vision_cfg: dict,
     image_processor_cfg: dict | None,
@@ -780,46 +825,8 @@ def _parse_llama4_vision_config(
             f"hidden_size={hidden}, num_attention_heads={num_heads}"
         )
 
-    processor_required = ("max_patches", "resize_to_max_canvas", "add_global_tile")
-    if not isinstance(image_processor_cfg, dict):
-        raise TypeError(
-            "Llama 4 config must preserve image_processor_config metadata or provide preprocessor_config.json"
-        )
-    if "image_processor_type" in image_processor_cfg:
-        if image_processor_cfg["image_processor_type"] not in ("Llama4ImageProcessor", "Llama4ImageProcessorFast"):
-            raise ValueError(
-                f"Unsupported Llama 4 image_processor_type: {image_processor_cfg['image_processor_type']!r}"
-            )
-        # Processor defaults and conditional global tile adapted from Transformers:
-        # https://github.com/huggingface/transformers/blob/0720e206c6ba28887e4d60ef60a6a089f6c1cc76/src/transformers/models/llama4/image_processing_llama4_fast.py
-        # Copyright 2025 HuggingFace Inc. team. All rights reserved.
-        # Apache-2.0; modified to normalize metadata without loading image tensors.
-        image_processor_cfg = {
-            "max_patches": 16,
-            "resize_to_max_canvas": False,
-            "add_global_tile": True,
-            "size": {"height": 336, "width": 336},
-            **image_processor_cfg,
-        }
-    if "size" in image_processor_cfg:
-        size = image_processor_cfg["size"]
-        if (
-            not isinstance(size, dict)
-            or any(
-                not isinstance(size.get(axis), int) or isinstance(size.get(axis), bool) for axis in ("height", "width")
-            )
-            or size != {"height": vision_cfg["image_size"], "width": vision_cfg["image_size"]}
-        ):
-            raise ValueError("Llama 4 image processor size must match the square vision_config.image_size")
-    processor_missing = [key for key in processor_required if key not in image_processor_cfg]
-    if processor_missing:
-        raise ValueError("Llama 4 image_processor_config is missing required fields: " + ", ".join(processor_missing))
+    image_processor_cfg = _normalize_llama4_image_processor(image_processor_cfg, vision_cfg["image_size"])
     max_patches = image_processor_cfg["max_patches"]
-    if not isinstance(max_patches, int) or isinstance(max_patches, bool) or max_patches <= 0:
-        raise ValueError(f"Llama 4 image_processor_config.max_patches must be a positive integer, got {max_patches!r}")
-    for key in ("resize_to_max_canvas", "add_global_tile"):
-        if not isinstance(image_processor_cfg[key], bool):
-            raise TypeError(f"Llama 4 image_processor_config.{key} must be boolean")
 
     ratio = vision_cfg["pixel_shuffle_ratio"]
     if not isinstance(ratio, (int, float)) or isinstance(ratio, bool) or ratio <= 0:
@@ -2456,6 +2463,11 @@ def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
     """
     architecture = (raw_config.get("architectures") or [None])[0]
     files = {"hf_quant_config.json": False}
+    if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" in raw_config:
+        # Inline metadata replaces preprocessor_config.json, so it must already be usable by the runtime parser.
+        _normalize_llama4_image_processor(
+            raw_config["image_processor_config"], (raw_config.get("vision_config") or {}).get("image_size")
+        )
     if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" not in raw_config:
         files["preprocessor_config.json"] = True
     elif architecture in _KIMI_PROCESSOR_ARCHITECTURES:

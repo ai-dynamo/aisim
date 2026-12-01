@@ -75,6 +75,12 @@ def cache(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _online_by_default(monkeypatch):
+    """An ambient AISIM_DATA_OFFLINE must not change this module's cold-cache tests; offline tests set it."""
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_network(monkeypatch):
     """Nothing in this module reaches Hugging Face: a test injects a transport or none may be built."""
 
@@ -565,7 +571,11 @@ def test_prefetch_reports_a_missing_required_llama4_processor_as_incomplete(cach
 @pytest.mark.parametrize(
     "raw",
     [
-        {"architectures": ["Llama4ForConditionalGeneration"], "image_processor_config": {}},
+        {
+            "architectures": ["Llama4ForConditionalGeneration"],
+            "vision_config": {"image_size": 336},
+            "image_processor_config": {"max_patches": 16, "resize_to_max_canvas": False, "add_global_tile": True},
+        },
         {"architectures": ["KimiK3ForConditionalGeneration"]},
         {"architectures": ["Qwen3VLForConditionalGeneration"]},
     ],
@@ -788,3 +798,74 @@ def test_a_repository_that_cannot_be_read_leaves_no_pin_behind(cache):
     fake.refs[(gated, "main")] = SHA_B
     assert hf.load_model_json(gated, "config.json", transport=fake, cache=cache) == CONFIG
     assert cache.pinned(gated, "main") == SHA_B
+
+
+@pytest.mark.parametrize("inline", [{}, {"max_patches": 0, "resize_to_max_canvas": False, "add_global_tile": True}])
+def test_prefetch_rejects_inline_llama4_processor_metadata_the_runtime_rejects(cache, inline):
+    raw = {"architectures": ["Llama4ForConditionalGeneration"], "image_processor_config": inline}
+    fake = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(raw)})
+    entry = hf.prefetch_model(MODEL, transport=fake, cache=cache, extra_files=utils.model_files_to_cache)
+    assert entry.status == "failed" and "image_processor_config" in entry.reason
+    with pytest.raises(ValueError, match="image_processor_config"):
+        utils._normalize_llama4_image_processor(inline, 336)
+
+
+def test_an_unreadable_cached_file_is_downloaded_again_despite_a_stale_absence_marker(cache):
+    quant = {"quantization": {"quant_algo": "NVFP4"}}
+    fake = FakeTransport(files={(MODEL, SHA_A, "hf_quant_config.json"): blob(quant)})
+    hf.load_model_json(MODEL, "config.json", transport=fake, cache=cache)
+    directory = cache.root / "acme" / "Fake-Model" / SHA_A
+    (directory / "hf_quant_config.json").write_text("{truncated")
+    (directory / "hf_quant_config.json.absent").write_bytes(b"")
+    assert hf.load_model_json(MODEL, "hf_quant_config.json", required=False, transport=fake, cache=cache) == quant
+
+
+def test_a_failed_pin_write_is_retried_by_the_same_session(cache, monkeypatch):
+    files = hf.ModelFiles(MODEL, transport=FakeTransport(), cache=cache)
+    real_pin = cache.pin
+
+    def failing(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cache, "pin", failing)
+    with pytest.raises(OSError):
+        files.get("config.json")
+    monkeypatch.setattr(cache, "pin", real_pin)
+    assert files.get("config.json")[1] == "cached"
+    assert cache.pinned(MODEL, "main") == SHA_A
+
+
+def test_an_ordinary_run_never_overwrites_a_pin_published_after_it_resolved(cache):
+    files = hf.ModelFiles(MODEL, transport=FakeTransport(), cache=cache)
+    assert files.sha == SHA_A  # resolved, not yet published
+    cache.pin(MODEL, "main", SHA_B)  # a concurrent refresh publishes B
+    files.get("config.json")
+    assert cache.pinned(MODEL, "main") == SHA_B
+
+
+def test_a_failed_refresh_prefetch_keeps_the_previous_complete_pin(cache):
+    hf.prefetch_model(MODEL, transport=FakeTransport(), cache=cache)
+    assert cache.pinned(MODEL, "main") == SHA_A
+    moved = FakeTransport(
+        files={(MODEL, SHA_B, "config.json"): blob(CONFIG)},
+        refs={(MODEL, "main"): SHA_B},
+        errors={(MODEL, "hf_quant_config.json"): hf.HuggingFaceHTTPError("HTTP 503", 503)},
+    )
+    entry = hf.prefetch_model(MODEL, transport=moved, cache=cache, refresh=True)
+    assert entry.status == "failed" and cache.pinned(MODEL, "main") == SHA_A
+    assert (cache.root / "acme" / "Fake-Model" / SHA_B / "config.json").is_file()  # kept for a retry
+    moved.errors.clear()
+    assert hf.prefetch_model(MODEL, transport=moved, cache=cache, refresh=True).status == "fetched"
+    assert cache.pinned(MODEL, "main") == SHA_B
+
+
+@pytest.mark.parametrize("error_code", ["RevisionNotFound", "RepoNotFound"])
+def test_only_a_missing_entry_404_counts_as_an_absent_file(error_code):
+    error = http_error(404)
+    error.headers["X-Error-Code"] = error_code
+    with pytest.raises(hf.HuggingFaceHTTPError) as caught:
+        http(FakeNetwork(error)).read_file(MODEL, SHA_A, "hf_quant_config.json")
+    assert caught.value.status == 404 and caught.value.error_code == error_code
+    missing = http_error(404)
+    missing.headers["X-Error-Code"] = "EntryNotFound"
+    assert http(FakeNetwork(missing)).read_file(MODEL, SHA_A, "hf_quant_config.json") is None
