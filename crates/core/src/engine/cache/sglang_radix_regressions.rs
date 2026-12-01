@@ -2777,8 +2777,223 @@ fn repair_review_ring_match_keeps_device_boundaries_and_deeper_host_matches() {
             assert_eq!(matched.last_device_node_id, b);
             assert_eq!(matched.device_indices.as_slice(), &[1, 2]);
             assert_eq!(matched.host_hit_length, usize::from(host_tail));
+            assert_eq!(matched.swa_host_hit_length, if host_tail { 2 } else { 0 });
+            let (full, mut auxiliary) = tree.build_load_back_spec(best, None).unwrap();
+            if host_tail {
+                assert_eq!(
+                    auxiliary[&SWA][0].nodes_to_load.as_deref(),
+                    Some(&[b, best][..])
+                );
+                auxiliary.get_mut(&SWA).unwrap()[0].device_indices =
+                    Some(PageValue::from_vec(vec![302, 303]));
+            } else {
+                // The request-owned ring supplies this incomplete window.
+                assert!(!auxiliary.contains_key(&SWA));
+                let partial = HashMap::from([(
+                    SWA,
+                    vec![PoolTransfer {
+                        name: PoolName::Swa,
+                        nodes_to_load: Some(vec![b]),
+                        node_row_counts: Some(vec![1]),
+                        host_indices: Some(PageValue::from_vec(vec![202])),
+                        device_indices: Some(PageValue::from_vec(vec![302])),
+                        ..Default::default()
+                    }],
+                )]);
+                assert!(matches!(
+                    tree.commit_load_back(
+                        best,
+                        1,
+                        PageValue::empty(),
+                        tree.build_load_back_spec(best, None).unwrap().0,
+                        partial,
+                    ),
+                    Err(TreeCoreRuntimeError::InvalidLoadBackSpec { .. })
+                ));
+                assert!(tree.get_component_device_value(b, SWA).unwrap().is_none());
+            }
+            tree.commit_load_back(
+                best,
+                1,
+                PageValue::from_vec(if host_tail { vec![4] } else { vec![] }),
+                full,
+                auxiliary,
+            )
+            .unwrap();
+            tree.finish_load_back(best, 1).unwrap();
+            let matched = tree.match_prefix(&MatchPrefixParams {
+                key: &query,
+                namespace: Default::default(),
+            });
+            assert_eq!(matched.last_device_node_id, best);
+            assert_eq!(matched.swa_host_hit_length, 0);
+            assert_eq!(
+                tree.get_component_device_value(b, SWA)
+                    .unwrap()
+                    .map(|v| v.as_slice().to_vec()),
+                host_tail.then(|| vec![302])
+            );
             tree.try_sanity_check(&[], &[]).unwrap();
         }
+    }
+}
+
+#[test]
+fn repair_review_auxiliary_backup_requires_full_backing_after_the_batch() {
+    for generic_entrypoint in [false, true] {
+        for auxiliary in [MAMBA, SWA] {
+            for write_back in [false, true] {
+                for (existing_full, staged_full) in [(false, false), (false, true), (true, false)] {
+                    let mut tree = Core::new(
+                        CacheInitParams {
+                            enable_hicache: true,
+                            enable_kv_cache_events: true,
+                            is_write_back: write_back,
+                            mamba_cache_chunk_size: Some(1),
+                            swa_sliding_window_size: Some(2),
+                            has_swa_host_pool: true,
+                            ..Default::default()
+                        },
+                        vec![FULL, auxiliary],
+                    );
+                    let key = vec![10, 20];
+                    let mut p = params(&key, &[1, 2]);
+                    p.mamba_value = (auxiliary == MAMBA).then(|| PageValue::from_vec(vec![11]));
+                    let leaf = tree.insert(&p).last_device_node_id.unwrap();
+                    if auxiliary == SWA {
+                        tree.attach_swa_window(
+                            &key,
+                            Default::default(),
+                            0,
+                            2,
+                            &PageValue::from_vec(vec![11, 12]),
+                        )
+                        .unwrap();
+                    }
+                    if existing_full {
+                        complete_backup(&mut tree, leaf);
+                    }
+                    let (_, mut transfers) = tree.build_backup_spec(leaf).unwrap();
+                    let rows = if auxiliary == MAMBA {
+                        vec![201]
+                    } else {
+                        vec![201, 202]
+                    };
+                    transfers.get_mut(&auxiliary).unwrap()[0].host_indices =
+                        Some(PageValue::from_vec(rows.clone()));
+                    tree.take_events();
+                    let nodes = tree.inspect_get_all_node_ids();
+                    let sizes = (
+                        tree.total_size(),
+                        tree.evictable_size(),
+                        tree.protected_size(),
+                    );
+                    let result = commit_staged_backup(
+                        &mut tree,
+                        leaf,
+                        if staged_full { vec![101, 102] } else { vec![] },
+                        transfers,
+                        generic_entrypoint,
+                    );
+                    let accepted = write_back || existing_full || staged_full;
+                    let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+                    if accepted {
+                        result.unwrap();
+                        assert_eq!(node.host_value(auxiliary).as_slice(), rows.as_slice());
+                        assert_eq!(node.has_host_value(FULL), existing_full || staged_full);
+                        acknowledge_backup(&mut tree, leaf);
+                    } else {
+                        assert!(
+                            matches!(result, Err(TreeCoreRuntimeError::InvalidBackupSpec { component_type, .. }) if component_type == auxiliary)
+                        );
+                        assert!(!node.has_host_value(FULL));
+                        assert!(!node.has_host_value(auxiliary));
+                        assert_eq!(tree.inspect_get_all_node_ids(), nodes);
+                        assert_eq!(
+                            (
+                                tree.total_size(),
+                                tree.evictable_size(),
+                                tree.protected_size()
+                            ),
+                            sizes
+                        );
+                        assert!(tree.take_events().is_empty());
+                    }
+                    tree.try_sanity_check(&[], &[]).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repair_review_swa_prefetch_releases_unaligned_windows_before_splitting() {
+    for staged in [2, 3] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                page_size: 2,
+                enable_hicache: true,
+                has_swa_host_pool: true,
+                swa_sliding_window_size: Some(2),
+                ..Default::default()
+            },
+            vec![FULL, SWA],
+        );
+        let root = tree.root_node_handle(None);
+        let mut graft = tree
+            .insert_host(
+                root,
+                None,
+                vec![10, 20, 30, 40],
+                PageValue::from_vec(vec![101, 102, 103, 104]),
+                vec!["a".repeat(64), "b".repeat(64)],
+            )
+            .unwrap();
+        let leaf = graft.inserted_host_node.unwrap();
+        let nodes = tree.inspect_get_all_node_ids();
+        let rows = vec![201, 202, 203][..staged].to_vec();
+        let mut actions = Vec::new();
+        tree.commit_hicache_transfers(
+            root,
+            CacheTransferPhase::Prefetch,
+            HashMap::from([(
+                SWA,
+                vec![PoolTransfer {
+                    name: PoolName::Swa,
+                    host_indices: Some(PageValue::from_vec(rows.clone())),
+                    ..Default::default()
+                }],
+            )]),
+            &mut actions,
+            Some(&mut graft),
+            Some(&PoolTransferResult {
+                kv_hit_pages: 2,
+                extra_pool_hit_pages: HashMap::from([(PoolName::Swa, 1)]),
+            }),
+        )
+        .unwrap();
+        let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
+        if staged == 2 {
+            assert_eq!(node.host_value(SWA).as_slice(), rows.as_slice());
+            assert_eq!(node.key.atom_len(), 2);
+            assert!(actions.is_empty());
+        } else {
+            assert!(!node.has_host_value(SWA));
+            assert_eq!(tree.inspect_get_all_node_ids(), nodes);
+            assert_eq!(node.host_value(FULL).as_slice(), &[101, 102, 103, 104]);
+            let [
+                CacheAction::FreeComponentHostSlot {
+                    component_type,
+                    host_indices,
+                },
+            ] = actions.as_slice()
+            else {
+                panic!("expected the entire unaligned allocation back")
+            };
+            assert_eq!(*component_type, SWA);
+            assert_eq!(PageValue::concat(host_indices).as_slice(), rows.as_slice());
+        }
+        tree.try_sanity_check(&[], &[]).unwrap();
     }
 }
 

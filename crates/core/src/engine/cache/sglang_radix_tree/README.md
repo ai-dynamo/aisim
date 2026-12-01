@@ -262,6 +262,15 @@ following local corrections to this pinned revision:
   older side of its saved suffix, including splits reached by host insertion.
 - Compare all freed duplicate rows in the compressed-overlap regression so an
   additional free of retained rows fails the assertion.
+- Return unaligned SWA prefetch windows intact before any attachment or split.
+  Aligned trailing windows retain their normal split-and-adopt path.
+- Use request-owned SWA for ring matches with incomplete cached windows, even
+  when a partial host window exists. Host-hit accounting, load-back planning,
+  and commit agree on this Full-only restore; complete cached windows still
+  restore their host rows, and partial or foreign transfers remain invalid.
+- Validate Full backing for every auxiliary backup destination before adopting
+  any component. Existing host Full rows and Full rows in the same batch qualify;
+  write-back also permits device Full backing, preserving its existing invariant.
 
 These are local deviations from upstream, covered by the AISimulate-authored
 `../sglang_radix_regressions.rs` and adapter tests. The pinned eviction policies,

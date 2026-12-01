@@ -11,6 +11,39 @@ The SGLang dependency remains `f0fda25fc95c357368b714f90a13a69c1b67f50a`.
 These synthetic tests establish cache behavior and host cost, not measured
 serving accuracy.
 
+## Shared growth and canceled destination activation
+
+The follow-up to starting head `03e5180fb58c1bfa027f5218792aed7dabb41fec`
+preserves retained-path refresh for nonempty fallback growth and preserves the
+reservation's recency when destination activation has no complete suffix pages.
+Exclusive append and completion retain their existing behavior.
+
+`repair_review_shared_growth_refreshes_ancestors_before_eviction` holds two
+leases on Q in a P→Q path, touches and locks unrelated B, then grows one lease
+with X. After aborting both leases, it removes X and Q with B still locked.
+Unlocking B and evicting one more page removes B; a repeat of P reuses four
+tokens. The test checks the actual published hashes and drains all 24 token
+slots. `repair_review_full_hit_activation_and_cancel_preserve_recency` reserves
+one-page A, touches B, then activates and aborts A without execution. The next
+eviction removes A; repeat admissions reuse zero tokens for A and four for B.
+Both tests fail on the starting head's recency counters before reaching those
+victim assertions, and pass with the correction. These are behavioral
+regressions, not a new cross-revision timing campaign.
+
+The empty activation now skips insertion. Nonempty shared/overlapping fallback
+inserts use the native retained-path replay already used by completion, adding
+O(retained path depth) work only when the exclusive append path declines the
+operation. This restores the required ancestor recency; it does not add another
+full-key copy or scan unrelated cache branches. SWA transfer checks remain
+bounded by the affected window, and auxiliary Full-backing checks add constant
+work per existing backup destination. No numerical golden was changed.
+
+Run these and the SWA/backup regressions with:
+
+```bash
+cargo test -p aisimulate-core --lib repair_review_ --locked
+```
+
 ## Recency and request-key ownership
 
 `PRRT_kwDOT0t9uc65JEIW`: Belady carries the retained prefix's original recency

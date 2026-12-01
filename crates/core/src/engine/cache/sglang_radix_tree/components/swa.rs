@@ -321,6 +321,12 @@ impl SwaComponent {
             self.release_swa_host_(host_indices.shallow_clone(), cache_actions);
             return;
         };
+        if !loaded_start.is_multiple_of(page_size) {
+            // A partial staging page cannot form a valid tree edge. Return the
+            // entire window before attaching rows or splitting any tombstone.
+            self.release_swa_host_(host_indices.shallow_clone(), cache_actions);
+            return;
+        }
 
         // Walk leaf -> anchor; pos is the right edge of cur in tokens.
         let mut pos = insert_result.total_len;
@@ -452,6 +458,7 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
         // toward the SWA host hit.
         let mut n_swa = 0;
         let mut swa_host_hit = 0;
+        let mut complete_window = true;
         let mut node = tree_core.arena.node(best_match_node_idx);
         while !node.is_root() && n_swa < self.sliding_window_size {
             if node.has_device_value(SWA) {
@@ -465,11 +472,14 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
                 swa_host_hit += host_len;
                 n_swa += host_len;
             } else {
+                complete_window = false;
                 break;
             }
             node = tree_core.arena.node(node.parent());
         }
-        if swa_host_hit > 0 {
+        // A ring match may have a partial cached window. Its request-owned
+        // ring supplies SWA instead, so no partial host rows will be restored.
+        if swa_host_hit > 0 && (!self.swa_req_ring || complete_window) {
             result.swa_host_hit_length = result.swa_host_hit_length.max(swa_host_hit);
         }
         result
@@ -973,13 +983,6 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
         {
             return Err(invalid());
         }
-        if self.swa_req_ring && !node.has_device_value(SWA) && !node.has_host_value(SWA) {
-            return if transfers.is_empty() {
-                Ok(())
-            } else {
-                Err(invalid())
-            };
-        }
         // The commit hook consumes the first transfer, ordered ancestors first.
         // Walk its borrowed handles backwards alongside the required window.
         let mut planned = transfers
@@ -989,18 +992,26 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
             .iter()
             .rev();
         let mut covered = 0usize;
+        let mut valid_plan = true;
         while !node.is_root() && covered < self.sliding_window_size {
             if node.has_device_value(SWA) {
                 covered += node.device_value_len(SWA);
             } else {
-                if !node.has_host_value(SWA) || planned.next() != Some(&node.id) {
-                    return Err(invalid());
+                if !node.has_host_value(SWA) {
+                    // An incomplete ring window uses request-owned SWA only.
+                    // Reject even a partial tree transfer at that boundary.
+                    return if self.swa_req_ring && transfers.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(invalid())
+                    };
                 }
+                valid_plan &= planned.next() == Some(&node.id);
                 covered += node.host_value_len(SWA);
             }
             node = tree_core.arena.node(node.parent());
         }
-        if planned.next().is_some() {
+        if !valid_plan || planned.next().is_some() {
             return Err(invalid());
         }
         Ok(())
@@ -1047,14 +1058,9 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
                 }])
             }
             CacheTransferPhase::LoadBack => {
-                let node = tree_core.arena.node(node_id);
-                if self.swa_req_ring && !node.has_device_value(SWA) && !node.has_host_value(SWA) {
-                    // Ring-layout matches may reuse Full KV without cached SWA
-                    // rows, as accepted by create_match_validator.
-                    return Ok(None);
-                }
                 // `node` is best_match_node; the SWA validator guarantees every
-                // ancestor within `sliding_window_size` has value or host_value.
+                // ancestor within `sliding_window_size` has value or host_value,
+                // unless a request-owned ring supplies the incomplete window.
                 let mut n_swa = 0;
                 let mut backed_up: Vec<V> = Vec::new();
                 let mut nodes_to_load: Vec<NodeId> = Vec::new();
@@ -1069,6 +1075,10 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
                         nodes_to_load.push(cur.id);
                         n_swa += host_value.len();
                     } else {
+                        if self.swa_req_ring {
+                            // Do not restore an unusable partial host window.
+                            return Ok(None);
+                        }
                         return Err(TreeCoreRuntimeError::SwaLoadBackMissingValue {
                             node_id: cur.id,
                         });

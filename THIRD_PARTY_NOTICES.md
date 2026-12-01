@@ -164,6 +164,9 @@ to controller operation IDs, validate SWA transfer bounds and destinations, and
 refresh Full eviction after split-priority changes and descendant host unlocks.
 They also keep ring match boundaries compatible, requeue replacement-backed
 victims, validate write-through backup parents, and invalidate split SWA cursors.
+Additional corrections release unaligned SWA staging, use request-owned rings
+for incomplete cached windows, and validate auxiliary destinations' Full backing
+before any backup rows are adopted.
 The bundled source is part of the existing
 `aisimulate-core` crate and the `aisimulate` wheel, not an additional artifact.
 

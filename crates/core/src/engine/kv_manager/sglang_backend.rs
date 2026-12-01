@@ -684,9 +684,16 @@ impl SglangKvManager {
         );
 
         self.publish_stored_hashes(page_hashes, pages, first_new_token, token_ids);
-        let insert =
-            self.cache
-                .insert_page_hashes_from_node(last_node, first_new_token, key, pages, true);
+        // Shared or overlapping growth takes this fallback after exclusive
+        // append declines it. Preserve the full retained path's access update.
+        let chunked = first_new_token == complete_len;
+        let insert = self.cache.insert_page_hashes_from_node(
+            last_node,
+            first_new_token,
+            key,
+            pages,
+            chunked,
+        );
         let new_last_node = insert.last_node;
 
         // An interleaved insert can retain different physical pages for the same prefix.
@@ -784,23 +791,29 @@ impl SglangKvManager {
             allocated_tokens: _,
         } = reservation;
         prefix_pages.append(&mut unpublished_pages);
-        let (new_last_node, cached_tokens) = if self.enable_prefix_caching {
-            (
-                self.cache_unfinished_hashes(
-                    PageKey::shared(
-                        Arc::clone(&lease.page_hashes),
-                        token_count / self.cache.page_size(),
+        let complete_len = token_count / self.cache.page_size() * self.cache.page_size();
+        let (new_last_node, cached_tokens) =
+            if self.enable_prefix_caching && prefix_len == complete_len {
+                // No complete suffix pages were transferred. Preserve the retained
+                // anchor's recency if this destination is canceled before running.
+                (last_node, complete_len)
+            } else if self.enable_prefix_caching {
+                (
+                    self.cache_unfinished_hashes(
+                        PageKey::shared(
+                            Arc::clone(&lease.page_hashes),
+                            token_count / self.cache.page_size(),
+                        ),
+                        &mut prefix_pages,
+                        last_node,
+                        prefix_len,
+                        token_ids,
                     ),
-                    &mut prefix_pages,
-                    last_node,
-                    prefix_len,
-                    token_ids,
-                ),
-                token_count / self.cache.page_size() * self.cache.page_size(),
-            )
-        } else {
-            (last_node, 0)
-        };
+                    complete_len,
+                )
+            } else {
+                (last_node, 0)
+            };
         self.log_trace("activate_destination", missing_tokens);
         lease.pages = prefix_pages;
         lease.materialized_tokens = token_count;
@@ -1605,6 +1618,100 @@ mod tests {
             assert_eq!(mgr.cache().evictable_size(), len / 4 * 4);
             assert_eq!(mgr.cache().available_tokens(), 32 - len / 4 * 4);
         }
+    }
+
+    #[test]
+    fn repair_review_shared_growth_refreshes_ancestors_before_eviction() {
+        let sink = Arc::new(MockSink::new());
+        let mut mgr = SglangKvManager::new(24, 4, KvEventPublishers::new(Some(sink.clone())), 0);
+        let tokens: Vec<u32> = (1..=12).collect();
+        let b = [20, 21, 22, 23];
+        for len in [4, 8] {
+            let initial = mgr.allocate_for_request(&tokens[..len]).unwrap();
+            mgr.finish(&tokens[..len], initial.lease);
+        }
+        let mut first = mgr.allocate_for_request(&tokens[..8]).unwrap().lease;
+        let second = mgr.allocate_for_request(&tokens[..8]).unwrap().lease;
+        let q = first.last_node();
+        let p = mgr.cache().node(q).parent.unwrap();
+        assert_ne!(p, mgr.cache().root());
+        assert_eq!(mgr.cache().node(q).lock_ref, 2);
+        let unrelated = mgr.allocate_for_request(&b).unwrap();
+        mgr.finish(&b, unrelated.lease);
+        let unrelated = mgr.allocate_for_request(&b).unwrap().lease;
+
+        mgr.extend_allocation(&tokens, &mut first).unwrap();
+        mgr.extend_cached_prefix(&tokens, &mut first);
+        assert!(
+            mgr.cache().node(p).last_access_counter
+                > mgr.cache().node(unrelated.last_node()).last_access_counter
+        );
+        mgr.abort(first);
+        mgr.abort(second);
+        let start = sink.clone_events().len();
+        mgr.evict(8);
+        mgr.abort(unrelated);
+        mgr.evict(4);
+        let removed: Vec<_> = sink.clone_events()[start..]
+            .iter()
+            .flat_map(|event| match &event.data {
+                KvEventData::Removed { block_hashes } => block_hashes.clone(),
+                _ => panic!("eviction must publish only removals"),
+            })
+            .collect();
+        let hashes = compute_seq_hash_for_block(&compute_block_hash_for_seq(&tokens, 4));
+        let b_hash = compute_seq_hash_for_block(&compute_block_hash_for_seq(&b, 4))[0];
+        assert_eq!(removed, vec![hashes[2], hashes[1], b_hash]);
+        let repeat = mgr.allocate_for_request(&tokens[..4]).unwrap();
+        assert_eq!(repeat.prefix_len, 4);
+        mgr.abort(repeat.lease);
+        mgr.evict(24);
+        assert_eq!(mgr.cache().available_tokens(), 24);
+        mgr.cache().assert_invariants();
+    }
+
+    #[test]
+    fn repair_review_full_hit_activation_and_cancel_preserve_recency() {
+        let sink = Arc::new(MockSink::new());
+        let mut mgr = SglangKvManager::new(24, 4, KvEventPublishers::new(Some(sink.clone())), 0);
+        let a = [1, 2, 3, 4];
+        let b = [20, 21, 22, 23];
+        let initial = mgr.allocate_for_request(&a).unwrap();
+        mgr.finish(&a, initial.lease);
+        let mut lease = lease_with_hashes(&a, 4);
+        let reservation = mgr.reserve_destination_lease(&lease, a.len()).unwrap();
+        assert_eq!(reservation.transferable_prompt_tokens(), 0);
+        let anchor = reservation.last_node;
+        let recency = mgr.cache().node(anchor).last_access_counter;
+        let unrelated = mgr.allocate_for_request(&b).unwrap();
+        mgr.finish(&b, unrelated.lease);
+        let start = sink.clone_events().len();
+        assert_eq!(
+            mgr.activate_destination_lease(reservation, &a, &mut lease),
+            4
+        );
+        assert_eq!(mgr.cache().node(anchor).last_access_counter, recency);
+        mgr.abort(lease);
+        mgr.evict(4);
+        let removed: Vec<_> = sink.clone_events()[start..]
+            .iter()
+            .flat_map(|event| match &event.data {
+                KvEventData::Removed { block_hashes } => block_hashes.clone(),
+                _ => panic!("empty activation must not publish stored pages"),
+            })
+            .collect();
+        assert_eq!(
+            removed,
+            compute_seq_hash_for_block(&compute_block_hash_for_seq(&a, 4))
+        );
+        for (prompt, expected_reuse) in [(&a, 0), (&b, 4)] {
+            let repeat = mgr.allocate_for_request(prompt).unwrap();
+            assert_eq!(repeat.prefix_len, expected_reuse);
+            mgr.abort(repeat.lease);
+        }
+        mgr.evict(24);
+        assert_eq!(mgr.cache().available_tokens(), 24);
+        mgr.cache().assert_invariants();
     }
 
     #[test]

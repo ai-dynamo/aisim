@@ -364,7 +364,7 @@
      fn build_hicache_transfers(
 --- a/components/swa.rs
 +++ b/components/swa.rs
-@@ -315,7 +315,12 @@
+@@ -315,7 +315,18 @@
          let insert_result = insert_result.expect("target implies an insert result");
 
          // The buffer covers token range [loaded_start, total_len).
@@ -375,10 +375,16 @@
 +            self.release_swa_host_(host_indices.shallow_clone(), cache_actions);
 +            return;
 +        };
++        if !loaded_start.is_multiple_of(page_size) {
++            // A partial staging page cannot form a valid tree edge. Return the
++            // entire window before attaching rows or splitting any tombstone.
++            self.release_swa_host_(host_indices.shallow_clone(), cache_actions);
++            return;
++        }
 
          // Walk leaf -> anchor; pos is the right edge of cur in tokens.
          let mut pos = insert_result.total_len;
-@@ -384,10 +389,17 @@
+@@ -384,10 +395,17 @@
              LRURefreshPhase::Walkdown => {}
              LRURefreshPhase::MatchEnd | LRURefreshPhase::InsertEnd => {
                  let window = self.sliding_window_size + tree_core.page_size;
@@ -397,7 +403,7 @@
              }
          }
      }
-@@ -426,8 +438,9 @@
+@@ -426,8 +444,9 @@
          params: &MatchPrefixParams<'_, K>,
          value_chunks: &[V],
          best_value_len: usize,
@@ -408,7 +414,31 @@
 
          // Branch at the last page-aligned Full-KV position past the SWA boundary.
          let page_aligned_full_hit_len =
-@@ -608,7 +621,7 @@
+@@ -439,6 +458,7 @@
+         // toward the SWA host hit.
+         let mut n_swa = 0;
+         let mut swa_host_hit = 0;
++        let mut complete_window = true;
+         let mut node = tree_core.arena.node(best_match_node_idx);
+         while !node.is_root() && n_swa < self.sliding_window_size {
+             if node.has_device_value(SWA) {
+@@ -452,11 +472,14 @@
+                 swa_host_hit += host_len;
+                 n_swa += host_len;
+             } else {
++                complete_window = false;
+                 break;
+             }
+             node = tree_core.arena.node(node.parent());
+         }
+-        if swa_host_hit > 0 {
++        // A ring match may have a partial cached window. Its request-owned
++        // ring supplies SWA instead, so no partial host rows will be restored.
++        if swa_host_hit > 0 && (!self.swa_req_ring || complete_window) {
+             result.swa_host_hit_length = result.swa_host_hit_length.max(swa_host_hit);
+         }
+         result
+@@ -608,7 +631,7 @@
          cache_actions: &mut Vec<CacheAction<V>>,
      ) {
          if let Some(branching_seqlen) = params.swa_branching_seqlen {
@@ -417,7 +447,7 @@
          }
 
          if !is_new_leaf {
-@@ -782,14 +795,17 @@
+@@ -782,14 +805,17 @@
              "finish the pending internal SWA eviction before advancing"
          );
          let mut cursor = tree_core.component_state(SWA).evict_device_cursor;
@@ -439,7 +469,7 @@
              if tracker[&ct] >= tree_core.component_state(SWA).evict_device_request_cnt {
                  break 'step None;
              }
-@@ -806,6 +822,9 @@
+@@ -806,6 +832,9 @@
              cursor = tree_core
                  .device_lru_list(SWA)
                  .get_prev_no_lock(x, &tree_core.arena);
@@ -449,7 +479,7 @@
              // The SWA LRU filters its own transfer/request locks. A Full load
              // pin can also cover an ancestor outside the loaded SWA window,
              // whose separately restored SWA rows remain independently evictable.
-@@ -844,7 +863,7 @@
+@@ -844,7 +873,7 @@
                  Some(tracker),
              );
              tree_core.cascade_evict_(x, ct, tracker, device_frees, host_frees, EvictLayer::Device);
@@ -458,7 +488,7 @@
          };
          tree_core.component_state_mut(SWA).evict_device_cursor = cursor;
          next
-@@ -912,6 +931,81 @@
+@@ -912,6 +941,82 @@
          }
      }
 
@@ -504,13 +534,6 @@
 +        {
 +            return Err(invalid());
 +        }
-+        if self.swa_req_ring && !node.has_device_value(SWA) && !node.has_host_value(SWA) {
-+            return if transfers.is_empty() {
-+                Ok(())
-+            } else {
-+                Err(invalid())
-+            };
-+        }
 +        // The commit hook consumes the first transfer, ordered ancestors first.
 +        // Walk its borrowed handles backwards alongside the required window.
 +        let mut planned = transfers
@@ -520,18 +543,26 @@
 +            .iter()
 +            .rev();
 +        let mut covered = 0usize;
++        let mut valid_plan = true;
 +        while !node.is_root() && covered < self.sliding_window_size {
 +            if node.has_device_value(SWA) {
 +                covered += node.device_value_len(SWA);
 +            } else {
-+                if !node.has_host_value(SWA) || planned.next() != Some(&node.id) {
-+                    return Err(invalid());
++                if !node.has_host_value(SWA) {
++                    // An incomplete ring window uses request-owned SWA only.
++                    // Reject even a partial tree transfer at that boundary.
++                    return if self.swa_req_ring && transfers.is_empty() {
++                        Ok(())
++                    } else {
++                        Err(invalid())
++                    };
 +                }
++                valid_plan &= planned.next() == Some(&node.id);
 +                covered += node.host_value_len(SWA);
 +            }
 +            node = tree_core.arena.node(node.parent());
 +        }
-+        if planned.next().is_some() {
++        if !valid_plan || planned.next().is_some() {
 +            return Err(invalid());
 +        }
 +        Ok(())
@@ -540,20 +571,28 @@
      fn build_hicache_transfers(
          &self,
          tree_core: &UnifiedTreeCore<K, V>,
-@@ -953,6 +1047,12 @@
-                 }])
+@@ -954,7 +1059,8 @@
              }
              CacheTransferPhase::LoadBack => {
-+                let node = tree_core.arena.node(node_id);
-+                if self.swa_req_ring && !node.has_device_value(SWA) && !node.has_host_value(SWA) {
-+                    // Ring-layout matches may reuse Full KV without cached SWA
-+                    // rows, as accepted by create_match_validator.
-+                    return Ok(None);
-+                }
                  // `node` is best_match_node; the SWA validator guarantees every
-                 // ancestor within `sliding_window_size` has value or host_value.
+-                // ancestor within `sliding_window_size` has value or host_value.
++                // ancestor within `sliding_window_size` has value or host_value,
++                // unless a request-owned ring supplies the incomplete window.
                  let mut n_swa = 0;
-@@ -982,6 +1082,7 @@
+                 let mut backed_up: Vec<V> = Vec::new();
+                 let mut nodes_to_load: Vec<NodeId> = Vec::new();
+@@ -969,6 +1075,10 @@
+                         nodes_to_load.push(cur.id);
+                         n_swa += host_value.len();
+                     } else {
++                        if self.swa_req_ring {
++                            // Do not restore an unusable partial host window.
++                            return Ok(None);
++                        }
+                         return Err(TreeCoreRuntimeError::SwaLoadBackMissingValue {
+                             node_id: cur.id,
+                         });
+@@ -982,6 +1092,7 @@
                  nodes_to_load.reverse();
                  Some(vec![PoolTransfer {
                      name: PoolName::Swa,
@@ -561,7 +600,7 @@
                      host_indices: Some(V::concat(&backed_up)),
                      nodes_to_load: Some(nodes_to_load),
                      ..Default::default()
-@@ -1263,6 +1364,11 @@
+@@ -1263,6 +1374,11 @@
              }
              Self::dec_lock_ref(tree_core.arena.node_mut(cur), lock_host);
              if lock_ref == 1 {
@@ -573,7 +612,7 @@
                  // This may have been the last lock holding the node out of
                  // the evictable-leaf sets; refresh it here rather than rely
                  // on the Full walk running after this one.
-@@ -1314,6 +1420,7 @@
+@@ -1314,6 +1430,7 @@
              node.dec_device_lock_ref(SWA);
              let now_unlocked = node.device_lock_ref(SWA) == 0;
              if now_unlocked {
@@ -2266,7 +2305,7 @@
                  ..Default::default()
              };
              return Ok((empty_kv, HashMap::new()));
-@@ -4389,9 +4896,26 @@
+@@ -4389,9 +4896,29 @@
          cache_actions: &mut Vec<CacheAction<V>>,
          mut insert_result: Option<&mut InsertResult<V>>,
          pool_storage_result: Option<&PoolTransferResult>,
@@ -2279,8 +2318,11 @@
 +        }
          self.validate_pool_transfer_handles(comp_xfers.values().flatten())?;
 +        if phase == CacheTransferPhase::BackupHost {
++            let full_backup = comp_xfers
++                .get(&FULL)
++                .is_some_and(|transfers| transfers.iter().any(|t| t.host_indices.is_some()));
 +            for (&component_type, transfers) in &comp_xfers {
-+                self.validate_backup_transfers_(node_id, component_type, transfers)?;
++                self.validate_backup_transfers_(node_id, component_type, transfers, full_backup)?;
 +            }
 +        }
 +        for &component_type in comp_xfers.keys() {
@@ -2294,7 +2336,7 @@
          if let Some(insert_result) = insert_result.as_deref() {
              if let Some(last_device_node_id) = insert_result.last_device_node_id {
                  self.arena.resolve(last_device_node_id)?;
-@@ -4415,15 +4939,110 @@
+@@ -4415,15 +4942,125 @@
          Ok(())
      }
 
@@ -2326,6 +2368,7 @@
 +        node_id: NodeIdx_,
 +        component_type: ComponentType,
 +        transfers: &[PoolTransfer<V>],
++        full_backup: bool,
 +    ) -> Result<(), TreeCoreRuntimeError> {
 +        let invalid = || TreeCoreRuntimeError::InvalidBackupSpec {
 +            node_id: self.arena.node(node_id).id,
@@ -2334,6 +2377,12 @@
 +        if self.components_by_type[component_type.idx()].is_none() || transfers.len() > 1 {
 +            return Err(invalid());
 +        }
++        let has_full_backing = |target| {
++            let node = self.arena.node(target);
++            node.has_host_value(FULL)
++                || (target == node_id && full_backup)
++                || (self.is_write_back && node.has_device_value(FULL))
++        };
 +        let mut seen = HashSet::new();
 +        for transfer in transfers {
 +            let Some(host_indices) = &transfer.host_indices else {
@@ -2344,6 +2393,7 @@
 +            } else if component_type == MAMBA {
 +                let node = self.arena.node(node_id);
 +                if host_indices.len() != 1
++                    || !has_full_backing(node_id)
 +                    || !node.has_device_value(MAMBA)
 +                    || node.has_host_value(MAMBA)
 +                {
@@ -2360,8 +2410,10 @@
 +                    .validate_backup_window(self, node_id, targets)?;
 +                let mut total = 0usize;
 +                for &target in targets {
-+                    let node = self.arena.node(self.arena.resolve(target)?);
++                    let target_idx = self.arena.resolve(target)?;
++                    let node = self.arena.node(target_idx);
 +                    if !seen.insert(target)
++                        || !has_full_backing(target_idx)
 +                        || !node.has_device_value(SWA)
 +                        || node.has_host_value(SWA)
 +                    {
@@ -2401,12 +2453,17 @@
 +            self.validate_full_backup_(node_id, &host_indices)?;
 +        }
 +        for (&component_type, transfers) in &comp_xfers {
-+            self.validate_backup_transfers_(node_id, component_type, transfers)?;
++            self.validate_backup_transfers_(
++                node_id,
++                component_type,
++                transfers,
++                !host_indices.is_empty(),
++            )?;
 +        }
          let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
          if !host_indices.is_empty() {
              let kv_xfer = PoolTransfer {
-@@ -4462,16 +5081,20 @@
+@@ -4462,16 +5099,20 @@
      }
 
      /// Commit a successful H->D load-back onto the node; the SWA full->swa mapping
@@ -2429,7 +2486,7 @@
          let loaded_node_indices = kv_xfer
              .nodes_to_load
              .iter()
-@@ -4479,6 +5102,154 @@
+@@ -4479,6 +5120,154 @@
              .map(|&loaded_id| self.arena.resolve(loaded_id))
              .collect::<Result<Vec<_>, _>>()?;
          self.validate_pool_transfer_handles(comp_xfers.values().flatten())?;
@@ -2584,7 +2641,7 @@
          let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
          kv_xfer.device_indices = Some(device_indices);
          let nodes_to_load = kv_xfer.nodes_to_load.clone();
-@@ -4491,11 +5262,13 @@
+@@ -4491,11 +5280,13 @@
              {
                  let pinned = self.arena.node_mut(pinned_idx);
                  assert!(
@@ -2600,7 +2657,7 @@
                  self.update_evictable_leaf_sets_(pinned_idx);
              }
          }
-@@ -4533,20 +5306,30 @@
+@@ -4533,20 +5324,30 @@
      /// Write-back clears matching Full KV source pins. Write-through has no
      /// pins, but both policies refresh Full host/device duplicate tracking once
      /// the device copies are visible.
@@ -2633,7 +2690,7 @@
              }
              self.update_full_coexisting_host_tracking_(idx);
              node_id = self.arena.node(idx).try_parent();
-@@ -4708,9 +5491,16 @@
+@@ -4708,9 +5509,16 @@
              let node = self.arena.node_mut(node_idx);
              if node.write_through_pending_id == Some(ack_id) {
                  node.write_through_pending_id = None;
@@ -2652,7 +2709,7 @@
          }
          Ok(())
      }
-@@ -4830,6 +5620,11 @@
+@@ -4830,6 +5638,11 @@
              if pos + prefix_len <= window_start {
                  continue;
              }
@@ -2664,7 +2721,7 @@
              if self.arena.has_device_value(child_id, SWA) {
                  return Err(format!(
                      "attach_swa_window over live SWA at [{}, {})",
-@@ -5026,7 +5821,8 @@
+@@ -5026,7 +5839,8 @@
          }
          // Parent ↔ child bidirectional consistency
          for &node_id in &all_nodes {
@@ -2674,7 +2731,7 @@
                  let child = self.arena.node(child_id);
                  let child_parent = child.try_parent();
                  if child_parent != Some(node_id) {
-@@ -5384,12 +6180,17 @@
+@@ -5384,12 +6198,17 @@
              }
          }
          // Reject load-back pins that would survive their operation.
@@ -2696,7 +2753,7 @@
              {
                  errors.push(format!(
                      "[Ongoing] node {node_id} load_back_pending_id={anchor} \
-@@ -5601,14 +6402,7 @@
+@@ -5601,14 +6420,7 @@
      /// Whether the node is currently eligible as a Full device leaf.
      pub fn inspect_is_device_leaf(&self, node_id: NodeId) -> Result<bool, NodeAccessError> {
          let node_id = self.arena.resolve(node_id)?;
@@ -2712,7 +2769,7 @@
      }
 
      /// Materialize every live tree node handle.
-@@ -5833,6 +6627,12 @@
+@@ -5833,6 +6645,12 @@
          let last_device_node_idx = self.arena.resolve(result.last_device_node_id)?;
          self.arena.resolve(result.last_host_node_id)?;
          let best_match_node_idx = self.arena.resolve(result.best_match_node_id)?;
@@ -2725,7 +2782,7 @@
          Ok(self
              .component_by_type_(component_type)
              .finalize_match_result_in_tree_core(
-@@ -5843,6 +6643,7 @@
+@@ -5843,6 +6661,7 @@
                  params,
                  value_chunks,
                  best_value_len,

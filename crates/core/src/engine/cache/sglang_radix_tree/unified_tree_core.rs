@@ -4904,8 +4904,11 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         }
         self.validate_pool_transfer_handles(comp_xfers.values().flatten())?;
         if phase == CacheTransferPhase::BackupHost {
+            let full_backup = comp_xfers
+                .get(&FULL)
+                .is_some_and(|transfers| transfers.iter().any(|t| t.host_indices.is_some()));
             for (&component_type, transfers) in &comp_xfers {
-                self.validate_backup_transfers_(node_id, component_type, transfers)?;
+                self.validate_backup_transfers_(node_id, component_type, transfers, full_backup)?;
             }
         }
         for &component_type in comp_xfers.keys() {
@@ -4967,6 +4970,7 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         node_id: NodeIdx_,
         component_type: ComponentType,
         transfers: &[PoolTransfer<V>],
+        full_backup: bool,
     ) -> Result<(), TreeCoreRuntimeError> {
         let invalid = || TreeCoreRuntimeError::InvalidBackupSpec {
             node_id: self.arena.node(node_id).id,
@@ -4975,6 +4979,12 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         if self.components_by_type[component_type.idx()].is_none() || transfers.len() > 1 {
             return Err(invalid());
         }
+        let has_full_backing = |target| {
+            let node = self.arena.node(target);
+            node.has_host_value(FULL)
+                || (target == node_id && full_backup)
+                || (self.is_write_back && node.has_device_value(FULL))
+        };
         let mut seen = HashSet::new();
         for transfer in transfers {
             let Some(host_indices) = &transfer.host_indices else {
@@ -4985,6 +4995,7 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             } else if component_type == MAMBA {
                 let node = self.arena.node(node_id);
                 if host_indices.len() != 1
+                    || !has_full_backing(node_id)
                     || !node.has_device_value(MAMBA)
                     || node.has_host_value(MAMBA)
                 {
@@ -5001,8 +5012,10 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                     .validate_backup_window(self, node_id, targets)?;
                 let mut total = 0usize;
                 for &target in targets {
-                    let node = self.arena.node(self.arena.resolve(target)?);
+                    let target_idx = self.arena.resolve(target)?;
+                    let node = self.arena.node(target_idx);
                     if !seen.insert(target)
+                        || !has_full_backing(target_idx)
                         || !node.has_device_value(SWA)
                         || node.has_host_value(SWA)
                     {
@@ -5041,7 +5054,12 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             self.validate_full_backup_(node_id, &host_indices)?;
         }
         for (&component_type, transfers) in &comp_xfers {
-            self.validate_backup_transfers_(node_id, component_type, transfers)?;
+            self.validate_backup_transfers_(
+                node_id,
+                component_type,
+                transfers,
+                !host_indices.is_empty(),
+            )?;
         }
         let mut cache_actions: Vec<CacheAction<V>> = Vec::new();
         if !host_indices.is_empty() {
