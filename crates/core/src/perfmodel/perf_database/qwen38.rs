@@ -175,8 +175,10 @@ impl Qwen38ModuleTable {
     /// Rows that answer this QSA op: its exact key, or for the MTP draft
     /// decode (`mtp_draft`, which SGLang runs only inside the draft worker
     /// and the collector cannot invoke natively) the target decode rows of
-    /// the same geometry. Those include the indexer the draft skips, so they
-    /// are a measured upper bound for the draft call.
+    /// the same geometry, read at a context of at most `indexer_budget`
+    /// (`query_qsa`). Those rows still run the indexer's projections and its
+    /// trivial top-k on the side stream; the operator adds the exposed part of
+    /// the draft's selection lookup (`Qwen38QsaOp::draft_lookup_exposed_ms`).
     fn qsa_rows(&self, op: &Qwen38QsaOp) -> Result<Option<&BatchCurves>, AicError> {
         let grids = self.grids()?;
         let key = QsaKey::of(op);
@@ -223,6 +225,19 @@ impl Qwen38ModuleTable {
     ) -> Result<Option<f64>, AicError> {
         let Some(batches) = self.qsa_rows(op)? else {
             return Ok(None);
+        };
+        // The MTP draft decode reads the selection its draft extend captured
+        // (indexer_budget + ratio - 1 columns, qwen_sparse_attn_backend.py
+        // `lookup_mtp_sparse_indices` and `QSAMTPSharedSparseIndices.lookup`)
+        // and runs no indexer, so its cost does not grow with the context. A
+        // target decode row at x <= indexer_budget scores nothing either: its
+        // compressed keys fit the block top-k (mqa.py `min_scored_len`), and the
+        // sparse attention reads the whole, budget-sized context. Borrowed rows
+        // are read there.
+        let x = if self.borrows_target_rows(op)? {
+            x.min(op.indexer_budget)
+        } else {
+            x
         };
         let failure = RefCell::new(None);
         let sol_at = |b: f64, p: f64, w: f64| anchor(sol(b, p, w), &failure);
@@ -572,6 +587,11 @@ pub(crate) mod tests {
         assert!(table.borrows_target_rows(&draft).unwrap());
         assert!(!table.borrows_target_rows(&op).unwrap());
         assert!((table.query_qsa(&draft, 1, 0, 1024, &sol).unwrap().unwrap() - 0.10).abs() < 1e-12);
+        // Its cost stops growing at the indexer budget (2048): the draft reuses
+        // the extend's selection, while the target grows with the context.
+        let draft_at = |x| table.query_qsa(&draft, 1, 0, x, &sol).unwrap().unwrap();
+        assert!((draft_at(65536) - draft_at(2048)).abs() < 1e-12);
+        assert!(draft_at(2048) < at(1, 4096) && at(1, 65536) > at(1, 4096));
     }
 
     #[test]

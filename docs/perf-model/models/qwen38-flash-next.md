@@ -75,8 +75,10 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
   graph-replayed kernels about 20 us high per round on B200 and GB300 TP1.
   At `nextn` 1 there are no draft decodes and SGLang skips the 18 top-k
   capture kernels, so 8 remain (not measured);
-- `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reuses
-  the target top-k and skips the indexer (role `mtp_draft`).
+- `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reads
+  the selection the draft extend captured and skips the indexer (role
+  `mtp_draft`), plus 8 framework kernels per decode (the top-1 draft sampling
+  and input and buffer copies) at the same constant latency.
 
 The prefill adds one draft extend over the prompt. Each MTP forward also runs
 the shared token embedding and its all-reduce and two pre-fusion norms. The
@@ -85,8 +87,12 @@ are shared with the target and counted once.
 
 SGLang runs the `mtp_draft` QSA call only inside the draft worker, so the
 collector cannot time it on its own. When the table has no `mtp_draft` rows,
-the draft decode reads the target decode rows of the same geometry, which
-include the skipped indexer: an upper bound, reported with source
+the draft decode reads the target decode rows of the same geometry at a
+context of at most `indexer_budget`. The draft attends a selection of about
+that size at any context, and a target row there scores nothing in the
+indexer. On top, it adds the selection lookup that replaces the indexer: 10
+launch-bound kernels on the side stream at the constant latency, minus the
+q/k/v projection they overlap. The result is reported with source
 `estimated`.
 
 ## Memory
