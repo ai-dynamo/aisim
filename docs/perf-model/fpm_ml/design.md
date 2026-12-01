@@ -179,7 +179,7 @@ Each JSON line holds the publisher `sequence`, the receive time (Unix and monoto
 and the payload under `fpm`, decoded without a type so the hook fields survive (item
 6 above). Split tiers afterwards by receive time. On exit (SIGINT, SIGTERM or
 `--duration`), `fpm.jsonl.summary.json` gives the message count and any gaps between
-received sequence numbers; it names the output file and the endpoint scheme only, never a path or an address, so it can be published with the capture. The output file must be new: the recorder rejects a non-empty
+received sequence numbers; it names the output file and the endpoint scheme only, never a path or an address (the `error` text of a failed run is an exception's `repr`), so it can be published with the capture. The output file must be new: the recorder rejects a non-empty
 one so the summary always covers the whole file. If capture fails part way, the summary
 is still written with `"complete": false` and the error, and the command exits nonzero. SGLang numbers records after dequeuing them, so records it
 drops on publisher queue overflow leave no gap: zero gaps does not prove that no record

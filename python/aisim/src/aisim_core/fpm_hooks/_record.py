@@ -17,7 +17,7 @@ Decoding with the producer's typed ``ForwardPassMetrics`` would drop them
 
 Idle heartbeats are kept as published. Run one recorder per capture run and per output file, and
 split tiers afterwards by receive time. A summary with the message count and
-gaps between received sequence numbers is written to ``<output>.summary.json`` on exit. The summary names the
+gaps between received sequence numbers is written to ``<output>.summary.json`` on exit. The fields the recorder chooses name the
 output file and the endpoint scheme only, never a path or an address.
 """
 
@@ -147,11 +147,12 @@ def main(argv: list[str]) -> int:
     summary["complete"] = failure is None
     if failure is not None:
         summary["error"] = repr(failure)
+    scheme, sep, _ = args.endpoint.partition("://")
     summary.update(
         {
             # Names, not locations: the sidecar travels with published captures, and an absolute path or an endpoint
             # address would name the collection host.
-            "endpoint_scheme": args.endpoint.partition("://")[0],
+            "endpoint_scheme": scheme if sep else None,
             "output": args.output.name,
             "started_unix_s": started,
             "stopped_unix_s": time.time(),
