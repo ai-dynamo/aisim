@@ -172,9 +172,30 @@ impl Qwen38ModuleTable {
             .map_err(|e| AicError::InvalidPerfData(e.clone()))
     }
 
-    /// Whether the table holds rows for this QSA op's exact key.
+    /// Rows that answer this QSA op: its exact key, or for the MTP draft
+    /// decode (`mtp_draft`, which SGLang runs only inside the draft worker
+    /// and the collector cannot invoke natively) the target decode rows of
+    /// the same geometry. Those include the indexer the draft skips, so they
+    /// are a measured upper bound for the draft call.
+    fn qsa_rows(&self, op: &Qwen38QsaOp) -> Result<Option<&BatchCurves>, AicError> {
+        let grids = self.grids()?;
+        let key = QsaKey::of(op);
+        if let Some(rows) = grids.qsa.get(&key) {
+            return Ok(Some(rows));
+        }
+        if op.role == "mtp_draft" {
+            let target = QsaKey {
+                role: "target".into(),
+                ..key
+            };
+            return Ok(grids.qsa.get(&target));
+        }
+        Ok(None)
+    }
+
+    /// Whether the table holds rows that answer this QSA op (see `qsa_rows`).
     pub fn covers_qsa(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
-        Ok(self.grids()?.qsa.contains_key(&QsaKey::of(op)))
+        Ok(self.qsa_rows(op)?.is_some())
     }
 
     /// Whether the table holds rows for this PLE op's exact key.
@@ -192,8 +213,7 @@ impl Qwen38ModuleTable {
         x: u32,
         sol: &dyn Fn(f64, f64, f64) -> Result<f64, AicError>,
     ) -> Result<Option<f64>, AicError> {
-        let grids = self.grids()?;
-        let Some(batches) = grids.qsa.get(&QsaKey::of(op)) else {
+        let Some(batches) = self.qsa_rows(op)? else {
             return Ok(None);
         };
         let failure = RefCell::new(None);
@@ -535,10 +555,13 @@ pub(crate) mod tests {
         let mut fp8 = qsa(false);
         fp8.kv_cache_dtype = KvCacheQuantMode::Fp8;
         assert!(table.query_qsa(&fp8, 1, 0, 1024, &sol).unwrap().is_none());
+        assert!(table.covers_qsa(&op).unwrap());
+        // The MTP draft decode reads the target decode rows (an upper bound
+        // that includes the skipped indexer) when it has none of its own.
         let mut draft = qsa(false);
         draft.role = "mtp_draft".into();
-        assert!(!table.covers_qsa(&draft).unwrap());
-        assert!(table.covers_qsa(&op).unwrap());
+        assert!(table.covers_qsa(&draft).unwrap());
+        assert!((table.query_qsa(&draft, 1, 0, 1024, &sol).unwrap().unwrap() - 0.10).abs() < 1e-12);
     }
 
     #[test]

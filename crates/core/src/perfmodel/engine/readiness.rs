@@ -465,18 +465,33 @@ impl Availability<'_> {
                 .is_some_and(|path| path.is_file())
         };
         let (covered, what) = match op {
-            Op::Qwen38Hc(o) => (
-                self.db.mhc.has_architecture_rows(
-                    ARCHITECTURE,
-                    &o.role,
-                    o.hc_count,
-                    o.hidden_size,
-                )?,
-                format!(
-                    "{ARCHITECTURE} mhc_module_perf rows for role {} (hc_count={}, hidden_size={})",
-                    o.role, o.hc_count, o.hidden_size
-                ),
-            ),
+            Op::Qwen38Hc(o) => {
+                // Fused sites run fused only for one row on SM10x and fall
+                // back to the plain call otherwise, so both must be covered
+                // where both are reachable.
+                let spec = &self.db.system_spec;
+                let mut roles = vec![o.effective_role(spec, 2).to_owned()];
+                if o.effective_role(spec, 1) != roles[0] {
+                    roles.push(o.effective_role(spec, 1).to_owned());
+                }
+                let mut covered = true;
+                for role in &roles {
+                    covered &= self.db.mhc.has_architecture_rows(
+                        ARCHITECTURE,
+                        role,
+                        o.hc_count,
+                        o.hidden_size,
+                    )?;
+                }
+                (
+                    covered,
+                    format!(
+                        "{ARCHITECTURE} mhc_module_perf rows for roles {roles:?} (hc_count={}, \
+                         hidden_size={})",
+                        o.hc_count, o.hidden_size
+                    ),
+                )
+            }
             Op::Qwen38Qsa(o) => (
                 module_file() && self.db.qwen38.covers_qsa(o)?,
                 format!(

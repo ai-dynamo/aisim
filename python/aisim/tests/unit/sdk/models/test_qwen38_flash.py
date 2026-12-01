@@ -166,8 +166,14 @@ def test_hyper_connection_sites_follow_norm_fusion(checkpoint):
     for spec in _kinds(build(path, tp=2, ep=1).generation_ops, "Qwen38Hc"):
         fused[spec["role"]] += spec["scale_factor"]
     # 2 reads and 2 writes per layer plus the final mix. The stack's first
-    # read and the PLE layer's attention read are not prenormalized.
-    assert fused == {"mix": 2, "mix_prenormed": 2 * LAYERS - 1, "combine_and_normalize": 2 * LAYERS}
+    # read and the PLE layer's attention read are not prenormalized, and the
+    # write before the PLE layer hands no norm on.
+    assert fused == {
+        "mix": 2,
+        "mix_prenormed": 2 * LAYERS - 1,
+        "combine": 1,
+        "combine_and_normalize": 2 * LAYERS - 1,
+    }
     unfused = Counter()
     for spec in _kinds(build(path, tp=2, ep=2).generation_ops, "Qwen38Hc"):
         unfused[spec["role"]] += spec["scale_factor"]
@@ -226,7 +232,7 @@ def test_pinned_ple_table_stays_off_device_and_vision_is_resident(checkpoint):
     model = build(checkpoint(), tp=2)
     table = (320_001_536 // 2) * 160  # FP8, 16 heads x 160 values per row
     assert model.ple_host_table_bytes() == table
-    (ple,) = [op for op in model.context_ops if op._name.startswith("context_ple_")]
+    (ple,) = [op for op in model.context_ops if op._name == "context_ple_2"]
     assert ple.get_weights() < 1e8
     encoder = sum(op.get_weights() for op in model.encoder_ops)
     assert encoder > 0
@@ -306,3 +312,21 @@ def test_bf16_state_from_config_reaches_gdn_ops(checkpoint):
     assert gdn and {op._mamba_ssm_dtype for op in gdn} == {"bfloat16"}
     # BF16 state halves the recurrent bytes: 36 x 48 x 128 x 128 x 2 B plus conv.
     assert model._gdn_state_bytes_per_request() == 36 * (48 * 128 * 128 * 2 + (2 * 2048 + 6144) * 3 * 2)
+
+
+def test_mtp_weights_share_the_target_embedding_and_lm_head(checkpoint):
+    path = checkpoint()
+    base = build(path, tp=2)
+    mtp = build(path, tp=2, nextn=3)
+    draft = [op for op in mtp.context_ops if op._name.startswith("draft_")]
+    head = [op for op in draft if op._name in ("draft_mtp_prefill_embedding", "draft_mtp_prefill_logits_gemm")]
+    assert len(head) == 2 and all(op.get_weights() > 0 for op in head)
+    own = sum(op.get_weights() for op in draft) - sum(op.get_weights() for op in head)
+    assert mtp.get_resident_weights_bytes() - base.get_resident_weights_bytes() == pytest.approx(own)
+
+
+def test_ple_gather_is_all_reduced_under_tensor_parallelism(checkpoint):
+    path = checkpoint()
+    assert not [op for op in build(path, tp=1).context_ops if op._name == "context_ple_2_ar"]
+    (ar,) = [op for op in build(path, tp=2).context_ops if op._name == "context_ple_2_ar"]
+    assert json.loads(ar._spec_json())["CustomAllReduce"]["tp_size"] == 2

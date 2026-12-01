@@ -30,8 +30,8 @@ four places:
 | Component | Execution boundary | Data |
 | --- | --- | --- |
 | QSA attention | One `self_attention` call: fused QKV and output-gate projection, Q/K norm and partial RoPE, the replicated indexer (Q/K projection, compressed-key update, block top-k of `indexer_budget` tokens), sparse GQA attention and `o_proj`. The TP all-reduce is a separate operation. | `qwen38_module_perf.parquet`, component `qsa` |
-| Hyper-connections | A read (`mix`) and a write (`combine`) around every attention, GDN and MLP block, plus one final `mix`. With attention DP, CP and expert parallelism all at 1, serving fuses each write with the next read's norm (`combine_and_normalize`, `mix_prenormed`); the stack's first read and the PLE layer's attention read stay plain. | `mhc_module_perf.parquet` rows with `architecture: Qwen4ExpForConditionalGeneration` |
-| PLE | The forward of each `ple_layer_ids` layer on gathered n-gram rows: projections, grouped norms, gate and the dilated short convolution. | `qwen38_module_perf.parquet`, component `ple` |
+| Hyper-connections | A read (`mix`) and a write (`combine`) around every attention, GDN and MLP block, plus one final `mix`. With attention DP, CP and expert parallelism all at 1, a write can hand the next read its norm (`combine_and_normalize`, `mix_prenormed`), except around the PLE layer and at the stack's first read. SGLang takes that fused pair only for one BF16 row on SM10x (the side-stream gate path); every other shape runs the plain calls, and AISim resolves the role per query. | `mhc_module_perf.parquet` rows with `architecture: Qwen4ExpForConditionalGeneration` |
+| PLE | The forward of each `ple_layer_ids` layer on gathered n-gram rows: projections, grouped norms, gate and the dilated short convolution. Under TP the vocabulary-sharded gather is all-reduced first (a separate all-reduce operation). | `qwen38_module_perf.parquet`, component `ple` |
 | Norms | The per-layer RMSNorms of Qwen3.5 live inside the hyper-connections and are not priced separately. | — |
 
 The QSA and PLE tables are read only from the exact runtime version: earlier
@@ -71,8 +71,15 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
 - `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reuses
   the target top-k and skips the indexer (role `mtp_draft`).
 
-The prefill adds one draft extend over the prompt. The MTP layer's weights and
-its KV cache are counted.
+The prefill adds one draft extend over the prompt. Each MTP forward also runs
+the shared token embedding and its all-reduce and two pre-fusion norms. The
+MTP layer's weights and its KV cache are counted; the embedding and LM head
+are shared with the target and counted once.
+
+SGLang runs the `mtp_draft` QSA call only inside the draft worker, so the
+collector cannot time it on its own. When the table has no `mtp_draft` rows,
+the draft decode reads the target decode rows of the same geometry, which
+include the skipped indexer: a measured upper bound.
 
 ## Memory
 

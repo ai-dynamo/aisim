@@ -498,7 +498,28 @@ impl Qwen38HcOp {
         values * 2.0 * self.scale_factor
     }
 
-    pub fn sol(&self, spec: &SystemSpec, tokens: f64) -> Result<PerformanceResult, AicError> {
+    /// The call SGLang actually makes at this shape. The norm-fused pair
+    /// (`mix_prenormed` after `combine_and_normalize`) exists only when the
+    /// read produced gate partials on the side stream: exactly one BF16 row
+    /// on a capability-major-10 GPU (`hyperconnection.py` `mix` and
+    /// `combine_and_normalize`). Every other shape runs a plain `combine`
+    /// and a `mix` that computes its own norm.
+    pub fn effective_role(&self, spec: &SystemSpec, tokens: u32) -> &str {
+        let gate_partials = tokens == 1 && spec.gpu.sm_version.is_some_and(|sm| sm / 10 == 10);
+        match self.role.as_str() {
+            "mix_prenormed" if !gate_partials => "mix",
+            "combine_and_normalize" if !gate_partials => "combine",
+            role => role,
+        }
+    }
+
+    /// Roofline of one `role` call over `tokens` rows.
+    pub fn sol_for(
+        &self,
+        spec: &SystemSpec,
+        role: &str,
+        tokens: f64,
+    ) -> Result<PerformanceResult, AicError> {
         self.validate()?;
         if tokens <= 0.0 {
             return Ok(PerformanceResult::sol(SolComponents::new(0.0, 0.0)));
@@ -506,7 +527,7 @@ impl Qwen38HcOp {
         let width = f64::from(self.hc_count) * f64::from(self.hidden_size);
         let h = f64::from(self.hidden_size);
         let r = f64::from(self.hc_lowrank);
-        let (flops, activations) = match self.role.as_str() {
+        let (flops, activations) = match role {
             // Norm, down, up, sigmoid gate and the stream average.
             "mix" => (
                 4.0 * tokens * width * r + 6.0 * tokens * width,
@@ -531,9 +552,17 @@ impl Qwen38HcOp {
         Ok(leaf(spec, flops, bytes, bf16_rate(spec)?))
     }
 
+    /// Roofline of this site's effective call at `tokens` rows.
+    pub fn sol(&self, spec: &SystemSpec, tokens: f64) -> Result<PerformanceResult, AicError> {
+        self.sol_for(spec, self.effective_role(spec, tokens as u32), tokens)
+    }
+
     pub fn query(&self, db: &PerfDatabase, tokens: u32) -> Result<PerformanceResult, AicError> {
         let spec = &db.system_spec;
-        let analytical = self.sol(spec, f64::from(tokens))?.scaled(self.scale_factor);
+        let role = self.effective_role(spec, tokens);
+        let analytical = self
+            .sol_for(spec, role, f64::from(tokens))?
+            .scaled(self.scale_factor);
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
             return Ok(analytical);
         }
@@ -543,12 +572,12 @@ impl Qwen38HcOp {
         // Only rows tagged with this architecture answer: other models'
         // mHC rows of a matching shape time different call sites.
         let anchor = |_: &str, t: f64| {
-            self.sol(spec, t)
+            self.sol_for(spec, role, t)
                 .map_or(f64::NAN, |result| result.latency_ms)
         };
         match db.mhc.query_architecture_module(
             ARCHITECTURE,
-            &self.role,
+            role,
             tokens,
             self.hc_count,
             self.hidden_size,
@@ -691,6 +720,33 @@ pub(crate) mod tests {
         bad.placement = "pinned".into();
         bad.table_dtype = "int8".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn hc_norm_fusion_applies_only_to_one_row_on_sm10x() {
+        let mut spec = crate::perf_database::energy_test_fixtures::energy_test_spec();
+        let fused = hc("mix_prenormed");
+        let write = hc("combine_and_normalize");
+        spec.gpu.sm_version = Some(103);
+        assert_eq!(fused.effective_role(&spec, 1), "mix_prenormed");
+        assert_eq!(write.effective_role(&spec, 1), "combine_and_normalize");
+        assert_eq!(fused.effective_role(&spec, 2), "mix");
+        assert_eq!(write.effective_role(&spec, 8), "combine");
+        spec.gpu.sm_version = Some(90);
+        assert_eq!(fused.effective_role(&spec, 1), "mix");
+        assert_eq!(hc("mix").effective_role(&spec, 1), "mix");
+    }
+
+    #[test]
+    fn hc_combine_roofline_is_hand_derived() {
+        // combine over 4 rows: width 10240, BF16 gate weights 10240 x 4.
+        // flops = 2*4*10240*4 + 2*4*10240 = 409_600
+        // bytes = 10240*4*2 + 4*(2*10240 + 2560)*2 = 81_920 + 184_320 = 266_240
+        let spec = crate::perf_database::energy_test_fixtures::energy_test_spec();
+        let sol = hc("combine").sol(&spec, 4.0).unwrap();
+        let math: f64 = 409_600.0 / 2.25e15 * 1e3;
+        let mem = 266_240.0 / 7.7e12 * 1e3;
+        assert!((sol.latency_ms - math.max(mem)).abs() < 1e-15);
     }
 
     #[test]

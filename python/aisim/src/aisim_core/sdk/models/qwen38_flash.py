@@ -238,15 +238,20 @@ class Qwen38FlashModel(Qwen35Model):
             hc_lowrank=cfg.hc_lowrank,
         )
 
-    def _hc_sites(self, prefix: str, blocks: float, final_mixes: float, plain_reads: float) -> list:
+    def _hc_sites(
+        self, prefix: str, blocks: float, final_mixes: float, plain_reads: float, plain_writes: float = 0
+    ) -> list:
         """Hyper-connection call sites: a read and a write around each of
         ``blocks`` wrapped blocks (two per decoder layer) plus ``final_mixes``
         stream collapses.
 
-        Fused serving prenormalizes every read except ``plain_reads`` (a
-        stack's first read and each PLE layer's attention read), and every
-        write normalizes for the next read. Unfused serving uses plain reads
-        and writes.
+        Where the topology allows the norm fusion (``hc_norms``), every write
+        hands the next read its norm except ``plain_writes`` (the write before
+        each PLE layer, whose embedding update intervenes), and every read
+        consumes it except ``plain_reads`` (a stack's first read and each PLE
+        layer's attention read). The fused pair runs fused only for one row
+        on SM10x; the engine resolves it to the plain calls at other shapes
+        (``Qwen38HcOp::effective_role``).
         """
         mixes = blocks + final_mixes
         if not self._hc_fused:
@@ -258,7 +263,9 @@ class Qwen38FlashModel(Qwen35Model):
         sites = [self._hc(f"{prefix}_hc_mix", plain, "mix")]
         if mixes > plain:
             sites.append(self._hc(f"{prefix}_hc_mix_prenormed", mixes - plain, "mix_prenormed"))
-        sites.append(self._hc(f"{prefix}_hc_combine_and_normalize", blocks, "combine_and_normalize"))
+        if plain_writes:
+            sites.append(self._hc(f"{prefix}_hc_combine", plain_writes, "combine"))
+        sites.append(self._hc(f"{prefix}_hc_combine_and_normalize", blocks - plain_writes, "combine_and_normalize"))
         return sites
 
     def _ple_ops(self, prefix: str, context: bool) -> list:
@@ -283,6 +290,12 @@ class Qwen38FlashModel(Qwen35Model):
                     placement=self._ple_placement,
                 )
             )
+            if self.config.tp_size > 1:
+                # The vocabulary-sharded gather is all-reduced over TP before
+                # the PLE forward consumes it (qwen4_exp.py ``_embed_ngram_ids``).
+                result.append(
+                    ops.CustomAllReduce(f"{prefix}_ple_{layer}_ar", 1, cfg.ple_embed_dim, self.config.tp_size)
+                )
         return result
 
     def _qwen38_ops(self, phase: str, base_ops: list) -> list:
@@ -309,6 +322,7 @@ class Qwen38FlashModel(Qwen35Model):
                         2 * self._num_layers,
                         final_mixes=1,
                         plain_reads=1 + len(cfg.ple_layer_ids),
+                        plain_writes=sum(1 for layer in cfg.ple_layer_ids if layer > 1),
                     )
                 )
         return result
@@ -331,8 +345,13 @@ class Qwen38FlashModel(Qwen35Model):
             else self.config.workload_distribution
         )
         layer = [
-            # fc_embedding on the token embedding and fc_hidden on each of the
+            # The shared token embedding, the two pre-fusion RMSNorms, then
+            # fc_embedding on the embedding and fc_hidden on each of the
             # hc_count streams (qwen4_exp_mtp.py ``_fuse_residual_linear_shared``).
+            ops.Embedding(f"{prefix}_embedding", count, self._vocab_size // tp, h, 0.3),
+            ops.CustomAllReduce(f"{prefix}_embedding_ar", count, h, tp),
+            ops.ElementWise(f"{prefix}_pre_fc_norm_embedding", count, 2 * h, 2 * h, 0.8),
+            ops.ElementWise(f"{prefix}_pre_fc_norm_hidden", count, 2 * cfg.hc_count * h, 2 * cfg.hc_count * h, 0.8),
             ops.GEMM(f"{prefix}_fc_embedding_gemm", count, h, h, bf16),
             self._token_scaled(ops.GEMM(f"{prefix}_fc_hidden_gemm", count, h, h, bf16), cfg.hc_count, 1),
             *self._hc_sites(prefix, 2 * count, final_mixes=count, plain_reads=count),
@@ -420,7 +439,12 @@ class Qwen38FlashModel(Qwen35Model):
         SGLang loads for text-only serving unless the checkpoint is
         language-model-only. The PLE table counts only when resident."""
         target = sum(op.get_weights() for op in self.context_ops if not op._name.startswith("draft_"))
-        mtp = sum(op.get_weights() for op in self.context_ops if op._name.startswith("draft_"))
+        # The draft shares the target's embedding and LM head
+        # (speculative/eagle_worker_v2.py, models/qwen3_5_mtp.py).
+        shared = {"draft_mtp_prefill_embedding", "draft_mtp_prefill_logits_gemm"}
+        mtp = sum(
+            op.get_weights() for op in self.context_ops if op._name.startswith("draft_") and op._name not in shared
+        )
         encoder = 0.0 if self.config.language_only else sum(op.get_weights() for op in self.encoder_ops)
         return float(target + mtp + encoder)
 

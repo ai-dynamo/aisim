@@ -881,10 +881,16 @@ fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
             }
             let phase = row.str_owned(phase_col)?;
             let kernel_source = normalize_gdn_kernel_source(row.str_owned(kernel_source_col)?);
-            // Absence is the historical FP32 contract, not permission to
-            // infer BF16 from a kernel label. Present null/invalid cells fail.
+            // Absence is the historical contract: FP32 state, except the
+            // FlashInfer decode label, which serving and collection select
+            // only for a BF16 state pool (SGLang `_handle_linear_attn_backend`;
+            // `collect_gdn.py` `_resolve_flashinfer_gdn_decode`). Present
+            // null/invalid cells fail.
             let state_dtype = match state_dtype_col {
                 Some(col) => row.str_owned(col)?,
+                None if kernel_source == "flashinfer_gated_delta_rule_decode" => {
+                    "bfloat16".to_string()
+                }
                 None => "float32".to_string(),
             };
             let key = GdnKey {
@@ -2551,6 +2557,37 @@ mod tests {
             )
             .unwrap()
             .map(|leaf| leaf.latency)
+    }
+
+    #[test]
+    fn untyped_flashinfer_decode_rows_stay_on_the_bf16_lane() {
+        // Packaged SGLang tables carry FlashInfer decode rows without the
+        // state-dtype column; that kernel only ever ran a BF16 state.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gdn_perf.parquet");
+        write_typed_gdn_fixture(&path, "flashinfer_gated_delta_rule_decode", None);
+        let table = StateSpaceTable::with_sources(
+            tmp.path().to_path_buf(),
+            "sglang",
+            "0.5.17",
+            Some(100),
+            &SourceResolver::fixed(PerfDbSources::default()),
+        )
+        .unwrap();
+        assert!(
+            table
+                .gdn
+                .set(load_gdn_parquet(&[PerfSource(path, None)]))
+                .is_ok()
+        );
+        let kernel = "fused_sigmoid_gating_delta_rule_update";
+        assert_eq!(query_typed_gdn(&table, kernel, "bfloat16"), Some(1.0));
+        assert!(
+            table
+                .gdn_has_kernel(kernel, "generation", "bfloat16")
+                .unwrap()
+        );
+        assert_eq!(query_typed_gdn(&table, kernel, "float32"), None);
     }
 
     #[test]
