@@ -234,6 +234,8 @@ def _version_sort_tuple(version_str: str) -> tuple:
 
 _QUERY_VERSIONS_BASENAME = "query_versions.yaml"
 _SLOT_ALIASES = ("current", "previous", "next")
+# Every process parses all systems-root YAMLs here; use libyaml's parser when PyYAML has it.
+_SLOT_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 class StrictProvenanceError(ValueError):
@@ -255,7 +257,7 @@ def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
         if os.path.isfile(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    return yaml.safe_load(f) or {}
+                    return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
             except Exception as e:
                 logger.warning(f"failed to parse {path}: {e}; version slots disabled")
                 return None
@@ -294,7 +296,7 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
             continue
         try:
             with open(system_yaml_path) as f:
-                system_spec = yaml.safe_load(f) or {}
+                system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
             data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
             if any(True for _ in _iter_backend_version_dirs(data_dir, backend)):
                 has_any_version_dir = True
@@ -350,7 +352,7 @@ def _derive_fleet_next(
                 continue
             try:
                 with open(os.path.join(systems_root, entry)) as f:
-                    system_spec = yaml.safe_load(f) or {}
+                    system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
                 if not os.path.isdir(data_dir):
                     continue
