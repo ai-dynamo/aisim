@@ -3767,9 +3767,9 @@ def estimate_kv_cache(
     budget arithmetic to ``RustForwardPassPerfModel.estimate_cache_budget``.
     Grouped token-capacity and bytes-per-token fields are ``None``. The legacy Rust
     ``aisim_core::memory::estimate_kv_cache`` transport calls this function
-    and rebuilds scalar results; it rejects grouped results. That transport does not forward
-    the scheduler block size or DCP width. A config-only nested decoder at TP>1 therefore
-    needs the Python entry point with an explicit DCP width, or native/profile memory coverage.
+    and rebuilds scalar results. It rejects grouped results and forwards the engine's
+    optional scheduler block size and DCP width. Config-only sizing of a nested decoder
+    at TP>1 requires an explicit DCP width.
 
     Native path: :meth:`KVCacheEstimator.from_request` builds AIC's full backend
     memory model and :meth:`KVCacheEstimator.estimate` does the OfFree (TRT-LLM) /

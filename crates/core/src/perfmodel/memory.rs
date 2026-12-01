@@ -328,6 +328,12 @@ fn estimate_kwargs<'py>(
     kwargs.set_item("moe_tp_size", parallel.moe_tp_size)?;
     kwargs.set_item("moe_ep_size", parallel.moe_ep_size)?;
     kwargs.set_item("cp_size", parallel.cp_size.unwrap_or(1))?;
+    if let Some(dcp_size) = parallel.dcp_size {
+        kwargs.set_item("dcp_size", dcp_size)?;
+    }
+    if let Some(block_size) = engine.kv_block_size {
+        kwargs.set_item("scheduler_block_size", block_size)?;
+    }
     kwargs.set_item(
         "fpm_profile",
         engine.extra.get("fpm_profile").map(String::as_str),
@@ -664,6 +670,8 @@ mod tests {
         );
         Python::attach(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
+            assert!(!kwargs.contains("dcp_size")?);
+            assert!(!kwargs.contains("scheduler_block_size")?);
             assert_eq!(
                 kwargs
                     .get_item("fpm_profile")?

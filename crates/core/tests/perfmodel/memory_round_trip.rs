@@ -195,3 +195,67 @@ fn memory_round_trip_forwards_tolerance_and_parses_adjusted() {
     // The raw fields are unchanged when a tolerance is applied.
     assert_eq!(adjusted.total_kv_size_bytes, raw.total_kv_size_bytes);
 }
+
+#[test]
+fn nested_scalar_capacity_forwards_optional_dcp_and_block_size() {
+    if !python_memory_importable() {
+        assert!(std::env::var_os("AIC_REQUIRE_EMBEDDED_ROUND_TRIP").is_none());
+        return;
+    }
+
+    let model_dir = tempfile::tempdir().unwrap();
+    let config = Python::attach(|py| -> PyResult<String> {
+        let decoder = py
+            .import("aisim_core.sdk.utils")?
+            .call_method1("_load_pre_downloaded_hf_config", ("openai/gpt-oss-20b",))?;
+        let wrapper = pyo3::types::PyDict::new(py);
+        wrapper.set_item("architectures", ["UnknownWrapperForConditionalGeneration"])?;
+        wrapper.set_item("text_config", decoder)?;
+        py.import("json")?
+            .call_method1("dumps", (wrapper,))?
+            .extract()
+    })
+    .unwrap();
+    std::fs::write(model_dir.path().join("config.json"), config).unwrap();
+
+    let mut req = request(None);
+    req.engine.model_name = model_dir.path().to_str().unwrap().into();
+    req.engine.system_name = "missing-memory-spec".into();
+    req.engine.systems_path = Some(model_dir.path().into());
+    req.engine.backend = BackendKind::Vllm;
+    req.engine.backend_version = Some("0.33.0".into());
+    req.engine.parallel.tp_size = 2;
+    req.engine.parallel.moe_tp_size = Some(1);
+    req.engine.parallel.moe_ep_size = Some(2);
+    req.max_num_tokens = 4096;
+    req.max_batch_size = 1;
+    req.kv_cache_memory_fraction = KvCacheMemoryFraction::OfTotal(0.9);
+    req.gpu_memory_capacity_bytes_override = Some(60 << 30);
+    req.cuda_graph_reserved_bytes = 0;
+    req.options.allow_naive_fallback = true;
+
+    // The 34,687,746,048-byte budget fits 1,411,448 tokens at 24,576 bytes each.
+    // A known block size reserves one null block. An unknown size reserves half the budget.
+    for (block_size, expected_tokens) in [
+        (None, 705_724),
+        (Some(16), 1_411_424),
+        (Some(32), 1_411_392),
+    ] {
+        req.engine.kv_block_size = block_size;
+        req.engine.parallel.dcp_size = None;
+        let error = estimate_kv_cache(req.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("requires explicit dcp_size"),
+            "{error}"
+        );
+
+        req.engine.parallel.dcp_size = Some(1);
+        let estimate = estimate_kv_cache(req.clone()).unwrap();
+        assert_eq!(estimate.source, EstimateSource::NaiveFallback);
+        assert_eq!(estimate.total_kv_size_tokens, expected_tokens);
+    }
+
+    req.engine.parallel.dcp_size = Some(2);
+    let error = estimate_kv_cache(req).unwrap_err();
+    assert!(error.to_string().contains("context parallelism"), "{error}");
+}

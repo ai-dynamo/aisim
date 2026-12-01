@@ -74,11 +74,13 @@ pub struct FpmCacheGroup {
     pub prefix_cacheable: Option<bool>,
     /// The bytes that vLLM's P/D connector reads for one block of this group in
     /// a transfer on one TP rank, for the vLLM version of the deployment. The
+    /// vLLM 0.33.0 probe importer writes it only from a prefix-cached phase
+    /// with the measured hybrid layout of GLM-5.3-Flash. The
     /// connector reads a block in regions that layers of other groups can
     /// share, so the value can be larger than `page_size_bytes`. Positive and at
-    /// most 2**53. The probe import of a vLLM 0.33.0 record does not write it:
-    /// what the P/D connector of vLLM 0.33.0 reads for a block depends on facts
-    /// that the record does not hold. Sizing does not read it.
+    /// most 2**53. A profile can supply the connector's measured or derived
+    /// per-group value. Grouped P/D requires this field for every group. Cache
+    /// sizing does not use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_bytes_per_block: Option<u64>,
     /// The `num_prefill_checkpoint_blocks` of a Mamba spec: 0 or 1, and only
