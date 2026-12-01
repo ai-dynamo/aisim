@@ -435,6 +435,60 @@ def test_measured_worker_checks_its_record_identity(tmp_path, field, value):
         _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
 
 
+@pytest.mark.parametrize("discriminator", ["configuration", "attempt_id", "bundle_sha256"])
+@pytest.mark.parametrize("schedulers_first", [True, False])
+def test_detached_scheduler_layout_requires_an_identifiable_capture(discriminator, schedulers_first):
+    from aisim import _runtime
+
+    origin = {"configuration": "cfg", "attempt_id": "a", "bundle_sha256": "1" * 64}
+    other = {**origin, discriminator: "2" * 64}
+    partial = {key: value for key, value in origin.items() if key != discriminator}
+    worker = {"phase": "decode", "dp_rank": 0, "kind": "worker"}
+    scheduler = {**worker, "kind": "scheduler", "cache": {"kv_cache_layout": "HND"}}
+
+    def layouts(workers, schedulers, *, bound=False):
+        rows = schedulers + workers if schedulers_first else workers + schedulers[::-1]
+        records = {"artifacts": [{"evidence": row} for row in rows]} if bound else rows
+        projected = json.loads(_runtime.nixl_worker_observations(json.dumps(records)))
+        return [row.get("gpu_cache_layout") for row in projected]
+
+    workers = [{**worker, **origin}, {**worker, **other}]
+    ambiguous = {**scheduler, **partial}
+    identified = {**scheduler, **other, "cache": {"kv_cache_layout": "NHD"}}
+    assert layouts(workers, [ambiguous]) == [None, None]
+    assert layouts(workers, [ambiguous, identified]) == [None, "LBNHC"]
+    assert layouts([workers[0], {**workers[1], "cache": identified["cache"]}], [ambiguous]) == [None, "LBNHC"]
+    assert layouts(workers[:1], [ambiguous]) == ["LBHNC"]
+    assert layouts(workers[:1], [ambiguous], bound=True) == ["LBHNC"]
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        layouts(workers[1:], [ambiguous, identified])
+
+    # The third worker can belong to either capture. Only their common layout is established.
+    workers.append({**worker, **partial})
+    assert layouts(workers, [identified]) == [None, "LBNHC", None]
+    assert layouts(workers, [{**scheduler, **origin}, identified]) == ["LBHNC", "LBNHC", None]
+    assert layouts(workers, [{**scheduler, **origin}, {**scheduler, **other}]) == ["LBHNC"] * 3
+
+
+def test_detached_partial_rows_reuse_their_identified_captures():
+    from aisim import _runtime
+
+    worker = {"kind": "worker", "phase": "decode", "dp_rank": 0}
+    scheduler = {**worker, "kind": "scheduler"}
+    workers = [{**worker, "configuration": name, "attempt_id": name, "bundle_sha256": name * 64} for name in "abc"] + [
+        {**worker, "attempt_id": "b"}
+    ]
+    schedulers = [
+        {**scheduler, "configuration": "a", "cache": {"kv_cache_layout": "NHD"}},
+        {**scheduler, "bundle_sha256": "b" * 64, "cache": {"kv_cache_layout": "HND"}},
+        {**scheduler, "phase": "prefill", "configuration": "c", "cache": {"kv_cache_layout": "HND"}},
+        {**scheduler, "dp_rank": 1, "configuration": "c", "cache": {"kv_cache_layout": "NHD"}},
+    ]
+    for rows in [workers + schedulers, schedulers[::-1] + workers]:
+        projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+        assert [row.get("gpu_cache_layout") for row in projected] == ["LBNHC", "LBHNC", None, "LBHNC"]
+
+
 def test_single_role_worker_capture_retains_its_role_after_compaction(tmp_path):
     from collector.fpm_forward.runtime_observations import validate_observations
 

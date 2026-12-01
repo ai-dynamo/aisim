@@ -931,6 +931,83 @@ enum Capture {
     BoundReferences,
 }
 
+type CaptureLabels<'a> = [Option<&'a str>; 3];
+
+fn merge_capture_labels<'a>(
+    mut labels: CaptureLabels<'a>,
+    other: CaptureLabels<'a>,
+) -> Option<CaptureLabels<'a>> {
+    for (label, other) in labels.iter_mut().zip(other) {
+        if label.zip(other).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
+        *label = label.or(other);
+    }
+    Some(labels)
+}
+
+#[derive(Default)]
+struct SchedulerLayouts<'a> {
+    captures: BTreeSet<CaptureLabels<'a>>,
+    layouts: BTreeMap<CaptureLabels<'a>, Layouts>,
+}
+
+impl<'a> SchedulerLayouts<'a> {
+    fn retain_distinct_captures(&mut self) {
+        // Drop the proper subsets of each observed identity. A row missing some
+        // of those three labels does not, by itself, establish another capture.
+        for id in self.captures.iter().copied().collect::<Vec<_>>() {
+            for mask in 0..7 {
+                let subset =
+                    std::array::from_fn(|i| if mask & (1 << i) != 0 { id[i] } else { None });
+                if subset != id {
+                    self.captures.remove(&subset);
+                }
+            }
+        }
+    }
+
+    fn refinements(&self, id: CaptureLabels<'a>) -> impl Iterator<Item = CaptureLabels<'a>> {
+        self.captures
+            .iter()
+            .filter_map(move |&other| merge_capture_labels(id, other))
+            .filter(move |merged| *merged != id)
+    }
+
+    fn record(&mut self, id: CaptureLabels<'a>, layout: Layouts) -> Result<(), AicError> {
+        // Complete labels select their capture directly. A partial scheduler can describe
+        // only one capture, so every compatible record must agree on the missing labels.
+        let id = if !id.contains(&None) {
+            Some(id)
+        } else {
+            self.refinements(id).try_fold(id, merge_capture_labels)
+        };
+        if let Some(id) = id
+            && let Some(previous) = self.layouts.insert(id, layout.clone())
+            && previous != layout
+        {
+            return Err(conflict("kv_cache_layout"));
+        }
+        Ok(())
+    }
+
+    fn layout(&self, id: CaptureLabels<'a>) -> Option<&Layouts> {
+        if let Some(layout) = self.layouts.get(&id) {
+            return Some(layout);
+        }
+        if self.layouts.is_empty() || !id.contains(&None) {
+            return None;
+        }
+        // An unidentified worker inherits a layout only when every possible capture
+        // independently supplies it. Each refinement fills at least one missing label.
+        let mut candidates = self.refinements(id);
+        let layout = self.layout(candidates.next()?)?;
+        candidates
+            .all(|candidate| self.layout(candidate) == Some(layout))
+            .then_some(layout)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NixlIdentity {
     pub(crate) metadata: TransferMetadata,
@@ -1034,35 +1111,33 @@ impl NixlIdentity {
                     .filter(|label| !single_capture && known(label))
             })
         };
-        let mut schedulers = BTreeMap::new();
+        let pool = |row: &'a Value| (row["phase"].as_str(), row["dp_rank"].as_u64());
+        let mut pools: BTreeMap<_, SchedulerLayouts> = BTreeMap::new();
+        if !single_capture && records.clone().any(|row| capture(row).contains(&None)) {
+            for row in records.clone() {
+                pools
+                    .entry(pool(row))
+                    .or_default()
+                    .captures
+                    .insert(capture(row));
+            }
+            for schedulers in pools.values_mut() {
+                schedulers.retain_distinct_captures();
+            }
+        }
         for row in records.clone().filter(|r| r["kind"] == "scheduler") {
             if let Some(layout) = Worker::named_layout(row)? {
-                let pool = (row["phase"].as_str(), row["dp_rank"].as_u64());
-                if schedulers
-                    .entry(pool)
-                    .or_insert_with(BTreeMap::new)
-                    .insert(capture(row), layout.clone())
-                    .is_some_and(|old| old != layout)
-                {
-                    return Err(conflict("kv_cache_layout"));
-                }
+                pools
+                    .entry(pool(row))
+                    .or_default()
+                    .record(capture(row), layout)?;
             }
         }
         records
             .filter(|r| r["kind"] != "scheduler")
             .map(|row| {
                 let mut worker = Worker::observed(row, architecture)?;
-                let pool = (row["phase"].as_str(), worker.dp_rank);
-                let identity = capture(row);
-                for (scheduler, layout) in schedulers.get(&pool).into_iter().flatten() {
-                    // A detached row may omit a label, but any two known labels must agree.
-                    if identity
-                        .iter()
-                        .zip(scheduler)
-                        .any(|(a, b)| a.zip(*b).is_some_and(|(a, b)| a != b))
-                    {
-                        continue;
-                    }
+                if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                     if worker
                         .gpu_cache_layout
                         .as_ref()
