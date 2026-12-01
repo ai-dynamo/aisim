@@ -3033,18 +3033,21 @@ def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version
 
 
 @pytest.mark.parametrize(
-    ("release_source", "second_layout", "phased", "conflict"),
+    ("release_source", "second_layout", "phased", "row_label", "conflict"),
     [
-        ("cell", "NHD", False, True),
-        ("cell", "NHD", True, True),
-        ("raw", "NHD", False, True),
-        ("cell", "HND", False, False),
-        ("other_cell", "NHD", False, False),
-        ("missing", "NHD", False, False),
+        ("cell", "NHD", False, None, True),
+        ("cell", "NHD", True, None, True),
+        ("raw", "NHD", False, None, True),
+        ("cell", "HND", False, None, False),
+        ("other_cell", "NHD", False, None, False),
+        ("missing", "NHD", False, None, False),
+        ("cell", "NHD", False, "unknown", True),
+        ("cell", "NHD", False, "0.30.0", True),
+        ("missing", "NHD", False, "0.33.0", False),
     ],
 )
 def test_grouped_pd_uses_the_release_of_the_cell_that_contains_the_workers(
-    grouped_case, release_source, second_layout, phased, conflict
+    grouped_case, release_source, second_layout, phased, row_label, conflict
 ):
     original, root = grouped_case
     version = "0.33.0"
@@ -3059,6 +3062,8 @@ def test_grouped_pd_uses_the_release_of_the_cell_that_contains_the_workers(
         "phase": "prefill",
         "dp_rank": 0,
     }
+    if row_label is not None:
+        common["backend_version"] = row_label
     workers = [
         {**common, "cache": {"kv_cache_layout": "HND"}},
         {**common, "tp_rank": 1, "cache": {"kv_cache_layout": second_layout}},

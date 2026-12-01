@@ -587,6 +587,15 @@ def test_detached_worker_version_only_applies_to_its_executor(version):
         _runtime.nixl_worker_observations(envelope(left, right, witness))
     with pytest.raises(ValueError, match="kv_cache_layout"):
         _runtime.nixl_worker_observations(envelope(left, right, runtime={"version": version}))
+    labeled = {**left, "backend_version": version}
+    assert len(json.loads(_runtime.nixl_worker_observations(envelope(labeled, right)))) == 2
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(envelope(labeled, right, source="vllm_initialized_cache"))
+    formal = {**labeled, "schema_name": "aisimulate_fpm_runtime_memory", "schema_version": 1}
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(json.dumps([formal, right]))
+    with pytest.raises(ValueError, match="vllm_version"):
+        _runtime.nixl_worker_observations(json.dumps([{**formal, "runtime": {"version": "0.30.0"}}]))
     for key, value in (
         ("configuration", "other"),
         ("attempt_id", "b"),

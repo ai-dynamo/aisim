@@ -1582,29 +1582,46 @@ impl NixlIdentity {
         let mut broadcasts = BTreeMap::<_, Layouts>::new();
         let mut workers = Vec::new();
         let mut versions = BTreeMap::new();
+        let formal = envelope.is_some_and(|entry| entry["source"] == "vllm_initialized_cache");
+        let runtime_version =
+            |row: &'a Value| row["runtime"]["version"].as_str().filter(|s| known(s));
+        let formal_version = |row: &'a Value| {
+            let observer = row["schema_name"] == "aisimulate_fpm_runtime_memory"
+                && row["schema_version"].as_u64() == Some(1);
+            row["backend_version"]
+                .as_str()
+                .filter(|s| !previous_layouts && (formal || observer) && known(s))
+        };
         for row in records.clone().filter(|r| r["kind"] != "scheduler") {
-            if let (Some(id), Some(version)) = (
-                engine(row),
-                row["runtime"]["version"].as_str().filter(|s| known(s)),
-            ) {
-                record(
-                    versions.entry(id).or_default(),
-                    Some(version),
-                    "vllm_version",
-                )?;
+            let runtime = runtime_version(row);
+            let observed = formal_version(row);
+            if let Some(measured) = observed
+                && [runtime, observed_version]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v != measured)
+            {
+                return Err(conflict("vllm_version"));
+            }
+            if let (Some(id), Some(version)) = (engine(row), runtime.or(observed)) {
+                let (release, from_runtime) = versions.entry(id).or_insert((None, false));
+                record(release, Some(version), "vllm_version")?;
+                *from_runtime |= runtime.is_some();
             }
         }
+        // Existing compact rows store the runtime field separately from formal collector labels.
+        let executor_runtime = |id| {
+            let (release, from_runtime) = versions.get(&id)?;
+            release.as_deref().filter(|_| *from_runtime)
+        };
         for row in records.filter(|r| r["kind"] != "scheduler") {
             let mut worker = Worker::observed(row, architecture)?;
             let engine = engine(row);
-            let installed = row["runtime"]["version"]
-                .as_str()
-                .filter(|s| known(s))
-                .or_else(|| {
-                    engine
-                        .filter(|_| !previous_layouts)
-                        .and_then(|id| versions.get(&id)?.as_deref())
-                });
+            let installed = runtime_version(row).or_else(|| {
+                engine
+                    .filter(|_| !previous_layouts)
+                    .and_then(executor_runtime)
+            });
             worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
@@ -1618,11 +1635,17 @@ impl NixlIdentity {
             }
             // Stock EngineCore broadcasts one GPU layout to every TP worker in its executor.
             // A different phase, DP engine or capture cannot supply that fact.
-            let version = installed
-                .or(row["backend_version"].as_str())
-                .or_else(|| source?["runtime"]["version"].as_str())
-                .or_else(|| source?["backend_version"].as_str())
-                .or(observed_version.filter(|_| !previous_layouts));
+            let version = if previous_layouts {
+                installed
+                    .or(row["backend_version"].as_str())
+                    .or_else(|| source?["runtime"]["version"].as_str())
+                    .or_else(|| source?["backend_version"].as_str())
+            } else {
+                installed
+                    .or_else(|| formal_version(row))
+                    .or_else(|| engine.and_then(|id| versions.get(&id)?.0.as_deref()))
+                    .or(observed_version)
+            };
             let key = engine.zip(version.filter(|v| {
                 matches!(
                     FpmRuntimeMemoryConfig::modeled_release(v),
@@ -1635,16 +1658,14 @@ impl NixlIdentity {
                     *saved = saved.intersect(layout)?;
                 }
             }
-            workers.push((key, engine, row, worker));
+            workers.push((key, engine, row, worker, version));
         }
         Ok(workers
             .into_iter()
-            .map(|(key, engine, row, mut worker)| {
+            .map(|(key, engine, row, mut worker, version)| {
                 // The installed release can be recorded once for the source or the TP executor.
-                let installed = row["runtime"]["version"]
-                    .as_str()
-                    .filter(|s| known(s))
-                    .or_else(|| engine.and_then(|id| versions.get(&id)?.as_deref()))
+                let installed = runtime_version(row)
+                    .or_else(|| engine.and_then(executor_runtime))
                     .or(observed_version);
                 // Selected runtime memory may supply the release after this projection.
                 // Retain complete class evidence until its version-specific rule is selected.
@@ -1672,8 +1693,12 @@ impl NixlIdentity {
                     } else {
                         None
                     };
-                    if installed
-                        .or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
+                    let release = if previous_layouts {
+                        installed.or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
+                    } else {
+                        version
+                    };
+                    if release
                         .is_none_or(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0")
                     {
                         worker.backend_class_count = inventory;
