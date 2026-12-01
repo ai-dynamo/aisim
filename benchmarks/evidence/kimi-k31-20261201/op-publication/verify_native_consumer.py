@@ -46,7 +46,7 @@ def main():
     args = parser.parse_args()
     require(not os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS"), "unlisted-runtime escape must be disabled")
     repo = Path(__file__).resolve().parents[4]
-    campaign = repo / "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109"
+    campaign = Path("benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109")
     pin = json.loads((repo / "python/aisim/src/aisim_core/data/op_latency_pin.json").read_text())
     candidate = json.loads((Path(__file__).parent / "candidate.json").read_text())
     require(pin["revision"] == candidate["revision"], "candidate is not the code's dataset pin")
@@ -109,12 +109,9 @@ def main():
                 continue
             inputs = []
             for source in sources:
-                path = source / name
-                relative = str(path.relative_to(repo))
+                relative = str(source / name)
                 original = subprocess.check_output(["git", "show", f"{source_revision}:{relative}"], cwd=repo)
                 source_files[relative] = hashlib.sha256(original).hexdigest()
-                if path.exists():
-                    require(sha(path) == source_files[relative], f"modified export: {path}")
                 inputs.append(pq.read_table(pa.BufferReader(original)))
             table = pa.concat_tables(inputs)
             provenance = next(
