@@ -1699,12 +1699,14 @@ def test_an_unusable_cached_prefix_is_an_invalid_step_not_an_aborted_run():
 def test_op_level_scoring_needs_a_configuration_that_denies_fallback(tmp_path, monkeypatch):
     records = [fpm(decode=1, decode_kv=3)] * 3
 
+    built = []
+
     def score_unchecked(name, config):
         root = tmp_path / name
         write_shard(root, 7, 8, "profiling", records)
         timing = root / "timing.json"
         timing.write_text(json.dumps(config))  # written as given: no default policy is added
-        monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+        monkeypatch.setattr(scorer, "build_estimator", lambda cfg: built.append(cfg) or Ratio())
         scorer.main(
             [
                 "score",
@@ -1722,6 +1724,7 @@ def test_op_level_scoring_needs_a_configuration_that_denies_fallback(tmp_path, m
     for name, config in (("allow", {"fallback_policy": "allow"}), ("warn", {"fallback_policy": "warn"}), ("unset", {})):
         with pytest.raises(ValueError, match="fallback_policy 'deny'"):
             score_unchecked(name, {"nextn": 0, **config})
+    assert not built  # refused before an estimator is built
     score_unchecked("denied", {"nextn": 0, "fallback_policy": "deny"})
     # a learned estimator reads the capture as recorded, so there is no packed query to protect
     score_unchecked("learned", {"nextn": 0, "estimation_mode": "fpm_learned", "fallback_policy": "allow"})

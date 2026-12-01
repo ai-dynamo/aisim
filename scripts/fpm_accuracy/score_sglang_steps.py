@@ -740,14 +740,14 @@ def score(args):
     spec_sha256 = system_spec_sha256(timing_config)  # the spec the estimator is about to read
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
-    estimator = build_estimator(timing_config)
-    width = speculation_depth(timing_config) + 1
     # the learned FPM reads captures as recorded; operation-level timing reads replay's query convention
     op_level = timing_config.get("estimation_mode") != LEARNED
     if op_level and timing_config.get("fallback_policy") != "deny":
         # with fallback allowed the runtime may select another estimator, which would read the packed query as counts
-        # and which it does not report, so the verdicts could describe the wrong model
+        # and which it does not report, so the verdicts could describe the wrong model; refused before one is built
         raise ValueError("op-level scoring needs fallback_policy 'deny' in the timing configuration")
+    width = speculation_depth(timing_config) + 1
+    estimator = build_estimator(timing_config)
     gates = parse_gates(args.gate)
     unproducible = sorted(set(gates) - set(forward_phases(width)))
     if unproducible:
