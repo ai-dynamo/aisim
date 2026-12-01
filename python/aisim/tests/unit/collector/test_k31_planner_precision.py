@@ -403,6 +403,8 @@ def test_formal_plan_uses_observed_precision_and_keeps_final_launch_validation(i
         generator_overrides=runtime_probe.probe_generator_overrides(inputs["runtime_launch"]),
     )
     plan = planner.build_collection_plan(**plan_args)
+    with pytest.raises(ValueError, match="no-fpm-measure-power"):
+        planner.build_collection_plan(**{**plan_args, "options": replace(inputs["options"], measure_power=True)})
     assert calls == [True]
     assert plan.cells and {cell.moe_quant_mode for cell in plan.cells} == {"w4a8_mxfp4_mxfp8_trtllm"}
     assert plan.runtime_instrumentation.sha256 == inputs["runtime_instrumentation"].sha256

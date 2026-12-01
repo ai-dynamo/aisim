@@ -1249,6 +1249,11 @@ def build_collection_plan(
         "KimiK31ForConditionalGeneration"
     ]:
         raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
+    if k31_listed and options.measure_power:
+        raise ValueError(
+            "the pinned Kimi K3.1 runtime does not support power measurement; "
+            "set --no-fpm-measure-power or collection.measure_power: false"
+        )
     if (
         policy_architecture == "KimiK31ForConditionalGeneration"
         and "fp8" in capability.dtype.kv_cache_dtypes

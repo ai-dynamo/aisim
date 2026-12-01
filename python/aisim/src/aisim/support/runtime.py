@@ -1112,6 +1112,24 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     output = _new_root(args.output_dir, checkpoint, fresh=False)
     overrides = {key: getattr(args, key) for key in FPMDeployment.model_fields if getattr(args, key, None) is not None}
     launches, failed, private_environment, detected = {}, {}, {}, {}
+    deferred_detection = set()
+
+    def detect_version(name, launch):
+        from collector.fpm_forward.config import resolve_archived_generator_overrides
+
+        from .versioning import detect_runtime_versions
+
+        deployment = dict(launch["deployment"])
+        deployment["extra_env"] = resolve_archived_generator_overrides(
+            {"K8sConfig": {"extra_env": private_environment[name] or []}}
+        )["K8sConfig"]["extra_env"]
+        return detect_runtime_versions(FPMDeployment.model_validate(deployment))["backend_version"]
+
+    def before_worker_launch(name, launch):
+        if name in deferred_detection:
+            return detect_version(name, launch)
+        return detected.get(name) or launch["identity"]["runtime_framework_version"]
+
     for name in names:
         try:
             _, launches[name], _ = checkpoint_launch(
@@ -1124,16 +1142,22 @@ def run_runtime_command(args: argparse.Namespace) -> int:
                 private_environment=private_environment,
             )
             if args.execute and launches[name]["identity"].get("runtime_framework_version") is None:
-                from collector.fpm_forward.config import resolve_archived_generator_overrides
+                from collector.fpm_forward.bundled_instrumentation import bundled_instrumentation
 
-                from .versioning import detect_runtime_versions
-
-                deployment = dict(launches[name]["deployment"])
-                deployment["extra_env"] = resolve_archived_generator_overrides(
-                    {"K8sConfig": {"extra_env": private_environment[name] or []}}
-                )["K8sConfig"]["extra_env"]
-                observed = detect_runtime_versions(FPMDeployment.model_validate(deployment))
-                actual = observed["backend_version"]
+                if (
+                    args.resume
+                    and (output / "probe-plan.json").is_file()
+                    and (
+                        args.instrumentation
+                        or bundled_instrumentation(launches[name]["identity"].get("framework_version"))
+                    )
+                ):
+                    # The probe verifies the frozen identity, reuses completed
+                    # artifacts and tears down interrupted workers before any
+                    # new delivery needs credentials or container detection.
+                    deferred_detection.add(name)
+                    continue
+                actual = detect_version(name, launches[name])
                 detected[name] = actual
                 # Preserve old numeric launch identities when observation agrees.
                 # Custom labels carry a separate runtime pin into instrumentation.
@@ -1167,6 +1191,7 @@ def run_runtime_command(args: argparse.Namespace) -> int:
                 and event.get("sha256")
             },
             detected_versions=detected,
+            **({"before_worker_launch": before_worker_launch} if deferred_detection else {}),
         )
         if launches
         else {"status": "failed", "configurations": {}}

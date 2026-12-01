@@ -2132,15 +2132,36 @@ def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp
     old = staged[0]
     assert old.exists() and not old.is_relative_to(output)
     receipt = next(output.rglob(RECEIPT))
+    detected = []
+
+    def before_launch(name, frozen):
+        from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+
+        assert not old.exists() and not receipt.exists()
+        detected.append(name)
+        return load_instrumentation(manifest).manifest["runtime"]["version"]
+
     failed = runtime_probe.probe_runtime(
-        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+        {"tp4": launch},
+        instrumentation=manifest,
+        output_dir=output,
+        execute=True,
+        resume=True,
+        before_worker_launch=before_launch,
     )
     assert failed["status"] == "failed" and old.exists() and receipt.exists()
+    assert detected == []
     blocked = False
     report = runtime_probe.probe_runtime(
-        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+        {"tp4": launch},
+        instrumentation=manifest,
+        output_dir=output,
+        execute=True,
+        resume=True,
+        before_worker_launch=before_launch,
     )
     assert report["status"] == "completed", report
+    assert detected == ["tp4"]
     assert not old.exists() and not receipt.exists()
     assert all(not path.exists() for path in staged)
 

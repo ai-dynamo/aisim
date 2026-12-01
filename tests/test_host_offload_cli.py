@@ -594,6 +594,8 @@ def test_saved_prediction_preserves_kv_layout_precision_and_parallelism(
                 "cp_size": 2,
                 "dcp_size": 2,
                 "kvcache_quant_mode": "fp8",
+                "system": "h200_sxm",
+                "systems_paths": None,
             },
         )
     ]

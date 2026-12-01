@@ -3525,6 +3525,54 @@ def test_collection_inputs_without_probe_do_not_reverify_finalized_quality(monke
     assert runtime.runtime_collection_inputs(None, None) == ([], None)
 
 
+def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_path, monkeypatch):
+    from collector.fpm_forward import runner
+
+    from aisim.support import versioning
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, index, launch = _campaign(tmp_path)
+    state = _load(checkpoint)
+    monkeypatch.setenv("HF_TOKEN", "synthetic-private-resume-value")
+    save_checkpoint(
+        checkpoint,
+        patch={
+            "inputs": {
+                "collection_deployment": {
+                    "extra_env": [{"name": "HF_TOKEN", "value": "synthetic-private-resume-value"}]
+                }
+            }
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda *_: {"backend_version": launch["identity"]["framework_version"]}
+    )
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(tmp_path / "fresh-probe"),
+        "--instrumentation",
+        str(index.parent / "manifest.yaml"),
+        "--execute",
+    ]
+    assert cli.main(command) == 0
+    assert len(executions) == 2
+    monkeypatch.delenv("HF_TOKEN")
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("resume must reuse first"))
+    assert cli.main([*command, "--resume"]) == 0
+    assert len(executions) == 2
+
+
 @pytest.mark.parametrize("label", [None, "custom-vllm"])
 @pytest.mark.parametrize("resume", [False, True])
 def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, monkeypatch, label, resume):

@@ -64,7 +64,9 @@ The collector policies and evidence checks are preliminary integration work.
 They include a source-bound K3.1 adapter pinned to vLLM
 `0.1.dev24216+g266e88c05` for native KDA state and observed FP8 indexer cache;
 unknown cache representations are rejected. This does not qualify the adapter
-for a deployment. A pinned native image, an adapter checked
+for a deployment. This pinned runtime lacks the power-window hook: planning requires
+`--no-fpm-measure-power` (or `collection.measure_power: false`), including smoke runs.
+A pinned native image, an adapter checked
 against that image, real checkpoint state, complete rank evidence and measured
 rows remain necessary before publishing a K3.1 FPM profile. MXFP4 weight
 configuration alone cannot attest W4A16 execution: the native MoE backend may

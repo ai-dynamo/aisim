@@ -2190,6 +2190,7 @@ def _recover_completed_attempt(
         status not in FPM_RECOVERABLE_STATUSES
         or "cleanup_error" in entry
         or "private_cleanup_error" in entry
+        or "private_sweep_cleanup_error" in entry
         or "diagnostic_error" in entry
     ):
         return None
@@ -2522,19 +2523,25 @@ def _run_collection_impl(
             try:
                 _cell_runner(plan, cell, cell_dir / FPM_MANIFEST_FILENAME, cell_dir).cleanup()
                 reclaim_delivery(cell_dir)
-                if "private_cleanup_error" in entry:
-                    entry.pop("private_cleanup_error")
+                if {"private_cleanup_error", "private_sweep_cleanup_error"} & entry.keys():
+                    entry.pop("private_cleanup_error", None)
+                    entry.pop("private_sweep_cleanup_error", None)
+                    previous_status = entry.pop("private_sweep_previous_status", "failed")
                     if (
                         entry.get("status") == "cleanup_failed"
                         and not {"cleanup_error", "diagnostic_error"} & entry.keys()
                     ):
-                        entry["status"] = "failed"
+                        entry["status"] = previous_status
                     _atomic_json(checkpoint_path, checkpoint)
             except Exception as error:
+                previous = checkpoint["cells"].get(cell.cell_id, {})
                 checkpoint["cells"][cell.cell_id] = {
-                    **checkpoint["cells"].get(cell.cell_id, {}),
+                    **previous,
+                    "private_sweep_previous_status": previous.get(
+                        "private_sweep_previous_status", previous.get("status", "failed")
+                    ),
                     "status": "cleanup_failed",
-                    "cleanup_error": redact(str(error), sensitive_values),
+                    "private_sweep_cleanup_error": redact(str(error), sensitive_values),
                     "artifact_dir": str(cell_dir),
                 }
                 errors.append(

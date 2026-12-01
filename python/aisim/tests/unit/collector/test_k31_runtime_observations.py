@@ -1011,6 +1011,16 @@ def _complete_fixture(
     return path, launches
 
 
+@pytest.mark.parametrize("overrides", [{}, {"num_hidden_layers": 2}])
+def test_native_import_rejects_matching_unreviewed_hf_overrides(tmp_path, monkeypatch, overrides):
+    path, launches = _complete_fixture(tmp_path, monkeypatch)
+    _mutate(path, lambda record: record["resolved_config"]["model_config"].update(hf_overrides=overrides))
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == ("complete" if not overrides else "incomplete")
+    if overrides:
+        assert "hf_overrides" in str(result["diagnostics"])
+
+
 def test_import_rejects_worker_with_self_consistent_but_missing_configured_moe_layer(tmp_path, monkeypatch):
     from collector.fpm_forward.runtime_observations import validate_observation_phase
 

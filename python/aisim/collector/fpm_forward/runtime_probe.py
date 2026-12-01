@@ -15,6 +15,7 @@ import re
 import shutil
 import uuid
 import zipfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -975,6 +976,7 @@ def probe_runtime(
     private_environment: dict[str, Any] | None = None,
     previous_reports: dict[str, str] | None = None,
     detected_versions: dict[str, str] | None = None,
+    before_worker_launch: Callable[[str, dict[str, Any]], str] | None = None,
 ) -> dict[str, Any]:
     """Preview or capture all selected exact tuples; preserve every attempt."""
 
@@ -1138,6 +1140,15 @@ def probe_runtime(
                 except Exception as error:
                     result["status"] = "failed"
                     result["diagnostics"].append(f"previous attempt cleanup failed: {error}")
+                    continue
+            if execute and before_worker_launch is not None:
+                try:
+                    detected = before_worker_launch(configuration, plan.launch)
+                    if detected != bundle.manifest["runtime"]["version"]:
+                        raise ValueError("detected runtime differs from the frozen probe instrumentation")
+                except (ValueError, OSError) as error:
+                    result["status"] = "failed"
+                    result["diagnostics"].append(str(error))
                     continue
             attempt_id = uuid.uuid4().hex
             attempt_dir = root / ("attempts" if execute else "previews") / slug / attempt_id

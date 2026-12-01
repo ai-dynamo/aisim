@@ -13,7 +13,7 @@
     "files": [
       "test_fpm_library.py",
       "test_redaction_scan.py",
-      "test_data_hygiene.py"
+      "test_hygiene.py"
     ],
     "note": "Library schema 6 and 7 native loads, rejection boundaries and publication disclosure checks."
   },
@@ -49,5 +49,18 @@
     "Local results are author-reported, not current-head hosted Full CI.",
     "No GPU collection or serving-accuracy qualification.",
     "Prefill heldout p95 APE 23.3388% exceeds 20% acceptance; development tier retained."
+  ],
+  "additional_review_repairs": {
+    "k31_planner_and_observations": 456,
+    "probe_and_onboarding": 380,
+    "slurm_sweep_recovery_targeted": 5,
+    "host_offload_g3_grouped_workflows": 359,
+    "scope": "Synthetic CPU tests, including native extension; no serving accuracy qualification."
+  },
+  "repairs": [
+    "Refuse unsupported power measurement before planning a pinned native K3.1 launch.",
+    "Reject matching unreviewed native HF overrides.",
+    "Keep private Slurm sweep failures separate, restoring recovery only after verified teardown and reclamation.",
+    "Reuse completed probes and clean interrupted workers before resolving credentials/runtime detection for a new launch."
   ]
 }

@@ -2962,6 +2962,62 @@ def test_resume_publishes_saved_zero_kv_prefill_without_rerun(monkeypatch, tmp_p
         assert checkpoint["cells"][decode.cell_id] == records[decode.cell_id]
 
 
+@pytest.mark.parametrize("repeated_failure", [False, True])
+def test_slurm_resume_recovers_after_transient_private_sweep_failure(tmp_path, monkeypatch, repeated_failure):
+    from collector.fpm_forward.private_inputs import SlurmDelivery
+
+    cell = _cell()
+    plan = _plan(cell)
+    plan.options.executor = "slurm"
+    plan.options.slurm_cpus_per_task = 8
+    plan.options.slurm_cpu_bind = "cores"
+    artifacts = tmp_path / "artifacts"
+    directory = artifacts / plan.sha256[:16] / "smoke/cells" / cell.cell_id
+    raw = directory / "raw/pod-0"
+    raw.mkdir(parents=True)
+    _write_provenance(raw / "collector-provenance.json", cell_id=cell.cell_id, plan_sha256=plan.sha256, attempt_id="a1")
+    (raw / "benchmark.json").write_text(json.dumps(_native_payload(phase="prefill", rank=0, dp=1)))
+    checkpoint = tmp_path / "checkpoints"
+    checkpoint.mkdir()
+    path = checkpoint / "fpm_forward_smoke.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": fpm_runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": plan.sha256,
+                "cells": {cell.cell_id: {"status": "interrupted", "attempt_id": "a1"}},
+            }
+        )
+    )
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    delivery = SlurmDelivery(artifacts, directory)
+    calls = []
+
+    def cleanup():
+        calls.append(True)
+        if len(calls) == 1 or repeated_failure:
+            raise RuntimeError("transient verified-teardown failure")
+
+    monkeypatch.setattr(fpm_runner, "_cell_runner", lambda *args: SimpleNamespace(cleanup=cleanup))
+    monkeypatch.setattr(fpm_runner, "_render_cell", lambda *a, **kw: pytest.fail("must reuse the completed attempt"))
+    kwargs = dict(
+        generator_overrides={},
+        checkpoint_dir=str(checkpoint),
+        artifact_root=str(artifacts),
+        resume=True,
+        retry_failed=False,
+        smoke=True,
+    )
+    assert run_collection(plan, **kwargs)
+    assert json.loads(path.read_text())["cells"][cell.cell_id]["status"] == "cleanup_failed"
+    errors = run_collection(plan, **kwargs)
+    entry = json.loads(path.read_text())["cells"][cell.cell_id]
+    assert bool(errors) == repeated_failure
+    assert entry["status"] == ("cleanup_failed" if repeated_failure else "passed")
+    assert ("private_sweep_cleanup_error" in entry) == repeated_failure
+    assert Path(delivery.name).exists() == repeated_failure
+
+
 def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tmp_path):
     cell = _cell()
     plan = _plan(cell)
