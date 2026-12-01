@@ -795,6 +795,36 @@ def _conditional_arm_id(assignments: dict[str, Any]) -> str:
 def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace]]:
     """Expand conditional selectors into flat sampler-compatible branch arms."""
 
+    if branch.scheduler_domains:
+        arms = []
+        for index, (topologies, allowed) in enumerate(branch.scheduler_domains):
+            choices = dict(branch.knob_choices)
+            integers = dict(branch.integer_ranges)
+            floats = dict(branch.float_ranges)
+            supported = {config: branch.supported_backends[config] for config in topologies}
+            choices["backend"] = [
+                b for b in choices["backend"] if any(b in backends for backends in supported.values())
+            ]
+            for name, values in allowed.items():
+                if name in integers and len(values) > 1:
+                    integers[name] = (values[0], values[-1])
+                else:
+                    integers.pop(name, None)
+                    floats.pop(name, None)
+                    choices[name] = list(values)
+            scoped = replace(
+                branch,
+                parallel_configs=topologies,
+                supported_backends=supported,
+                knob_choices=choices,
+                float_ranges=floats,
+                integer_ranges=integers,
+                scheduler_domains=(),
+            )
+            for selector_id, arm in _expand_conditional_arms(scoped):
+                arms.append((_conditional_arm_id({"scheduler": index, "selectors": selector_id}), arm))
+        return arms
+
     selectors = tuple(dict.fromkeys(condition.selector for condition in branch.conditional_dimensions))
     arms: list[tuple[str, BranchSpace]] = []
     for raw_values in product(*(branch.knob_choices[selector] for selector in selectors)):
@@ -943,7 +973,7 @@ def make_branch_sampler(
             seed=flat_seed,
         )
 
-    if branch.conditional_dimensions:
+    if branch.conditional_dimensions or branch.scheduler_domains:
         return ConditionalBranchSampler(
             branch,
             sampler_factory=construct,

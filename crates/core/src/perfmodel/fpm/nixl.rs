@@ -810,6 +810,7 @@ pub(crate) struct NixlIdentity {
     pub(crate) model_aliases: BTreeSet<String>,
     pub architecture: Option<String>,
     pub kv_cache_dtype: Option<String>,
+    pub(crate) physical_kv_dtype: Option<String>,
     pub attention_backend: Option<String>,
     pub model_dtype: Option<String>,
     pub version: Option<String>,
@@ -887,20 +888,29 @@ impl NixlIdentity {
         roster::check_measured_workers(records.iter())?;
         Ok(serde_json::json!(Self::project_workers(
             records.iter(),
-            architecture
+            architecture,
+            false,
         )?))
     }
 
     fn project_workers<'a>(
         records: impl Iterator<Item = &'a Value> + Clone,
         architecture: Option<&str>,
+        single_capture: bool,
     ) -> Result<Vec<Worker>, AicError> {
+        let pool = |row: &'a Value, dp_rank| {
+            (
+                roster::capture(row, single_capture),
+                row["phase"].as_str(),
+                dp_rank,
+            )
+        };
         let mut schedulers = BTreeMap::new();
         for row in records.clone().filter(|r| r["kind"] == "scheduler") {
             if let Some(layout) = Worker::named_layout(row)? {
-                let pool = (row["phase"].as_str(), row["dp_rank"].as_u64());
+                let key = pool(row, row["dp_rank"].as_u64());
                 if schedulers
-                    .insert(pool, layout.clone())
+                    .insert(key, layout.clone())
                     .is_some_and(|old| old != layout)
                 {
                     return Err(conflict("kv_cache_layout"));
@@ -911,7 +921,7 @@ impl NixlIdentity {
             .filter(|r| r["kind"] != "scheduler")
             .map(|row| {
                 let mut worker = Worker::observed(row, architecture)?;
-                if let Some(layout) = schedulers.get(&(row["phase"].as_str(), worker.dp_rank)) {
+                if let Some(layout) = schedulers.get(&pool(row, worker.dp_rank)) {
                     if worker
                         .gpu_cache_layout
                         .as_ref()
@@ -1325,6 +1335,7 @@ impl NixlIdentity {
                     .map(|a| &a["evidence"])
                     .filter(|r| matches!(r["kind"].as_str(), Some("worker" | "scheduler"))),
                 self.architecture.as_deref(),
+                true,
             )?);
         }
         let count = self.workers.len() - start;
@@ -1742,8 +1753,14 @@ impl NixlIdentity {
             model_dtype: FpmRuntimeMemoryConfig::observed_model_dtype(recorded_dtype)?,
             ..Self::default()
         };
-        let Ok(evidence) = serde_json::from_str::<Value>(provenance) else {
-            return Ok(identity);
+        let evidence = match serde_json::from_str::<Value>(provenance) {
+            Ok(value) => value,
+            Err(error) if provenance.trim_start().starts_with(['{', '[']) => {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "invalid structured runtime memory provenance: {error}"
+                )));
+            }
+            Err(_) => return Ok(identity),
         };
         identity.probe(&evidence, selected_phase)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
@@ -2229,21 +2246,23 @@ impl NixlIdentity {
         self.modeled_version = modeled_version.filter(|s| known(s)).map(str::to_owned);
         record(&mut self.version, recorded_version, "vllm_version")?;
         self.check_version(recorded_version, prefix_caching)?;
-        if let (Some(raw), Some(label)) = (
-            self.kv_cache_dtype.as_deref(),
-            precision.filter(|s| known(s) && *s != "auto"),
-        ) {
-            let physical = if raw == "auto" {
-                self.model_dtype.as_deref()
+        let physical = |value: &str| {
+            if value.trim().eq_ignore_ascii_case("auto") {
+                self.model_dtype.as_deref().and_then(canonical_cache_dtype)
             } else {
-                Some(raw)
-            };
-            if physical
-                .is_some_and(|value| canonical_cache_dtype(value) != canonical_cache_dtype(label))
-            {
-                return Err(conflict("kv_cache_dtype"));
+                canonical_cache_dtype(value)
             }
+        };
+        let observed = self.kv_cache_dtype.as_deref().and_then(physical);
+        let declared = precision.filter(|s| known(s)).and_then(physical);
+        if observed
+            .as_ref()
+            .zip(declared.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(conflict("kv_cache_dtype"));
         }
+        self.physical_kv_dtype = observed.or(declared);
         Ok(())
     }
 
@@ -2376,6 +2395,11 @@ impl NixlIdentity {
             return Some(("model", a.clone(), b.clone()));
         }
         for (field, a, b) in [
+            (
+                "kv_cache_dtype",
+                &self.physical_kv_dtype,
+                &decode.physical_kv_dtype,
+            ),
             (
                 "kv_cache_dtype",
                 &self.kv_cache_dtype,
@@ -3103,6 +3127,67 @@ mod tests {
             assert_eq!(bound.mismatch(&different).unwrap().0, "model");
             assert!(bound.record_model(Some(path), &launch("org/B")).is_err());
         }
+    }
+
+    #[test]
+    fn grouped_observation_rejects_truncated_json_and_accepts_archived_text() {
+        let read = |provenance| NixlIdentity::observed(None, provenance, None, None, None);
+        assert!(read("Archived worker memory log").is_ok());
+        assert!(read("").is_ok());
+        for broken in [
+            "  {\"schema_version\":\"aisimulate-onboarding-runtime-probe/v2\",",
+            "[{",
+        ] {
+            assert!(
+                read(broken)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("structured runtime memory provenance")
+            );
+        }
+    }
+
+    #[test]
+    fn one_sided_kv_precision_checks_the_peer_runtime() {
+        let raw = json!({"runtime_settings":{"model_config":{"dtype":"torch.bfloat16"},"cache_config":{"cache_dtype":"auto"}}});
+        for (phase, peer) in [("prefill", "decode"), ("decode", "prefill")] {
+            let mut observed = observe(raw.clone(), peer);
+            observed
+                .select(peer, None, None, None, None, false)
+                .unwrap();
+            for (dtype, matching) in [("fp8", false), ("bf16", true)] {
+                let mut declared = NixlIdentity::default();
+                declared
+                    .select(phase, None, Some(dtype), None, None, false)
+                    .unwrap();
+                assert_eq!(declared.mismatch(&observed).is_none(), matching);
+                assert_eq!(observed.mismatch(&declared).is_none(), matching);
+            }
+        }
+    }
+
+    #[test]
+    fn bare_array_keeps_each_attempts_scheduler_layout() {
+        let mut records = Vec::new();
+        for (attempt, layout) in [("one", Some("NHD")), ("two", Some("HND")), ("three", None)] {
+            let row = json!({"configuration":"tp1", "attempt_id":attempt, "bundle_sha256":"bundle", "phase":"prefill", "dp_rank":0});
+            if let Some(layout) = layout {
+                let mut scheduler = row.clone();
+                scheduler["kind"] = json!("scheduler");
+                scheduler["cache"] = json!({"kv_cache_layout":layout});
+                records.push(scheduler);
+            }
+            let mut worker = row;
+            worker["kind"] = json!("worker");
+            records.push(worker);
+        }
+        let workers = NixlIdentity::compact_workers(&records, None).unwrap();
+        assert_eq!(workers[0]["gpu_cache_layout"], json!("LBNHC"));
+        assert_eq!(workers[1]["gpu_cache_layout"], json!("LBHNC"));
+        assert!(workers[2]["gpu_cache_layout"].is_null());
+        records[2]["attempt_id"] = json!("one");
+        assert!(NixlIdentity::compact_workers(&records, None).is_err());
     }
 
     #[test]
@@ -4048,6 +4133,28 @@ mod tests {
                     112,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn exact_kv_head_count_must_shard_or_replicate_on_the_selected_tp() {
+        for (heads, valid) in [
+            (json!(3), false),
+            (json!(4), true),
+            (json!(1), true),
+            (Value::Null, true),
+        ] {
+            let mut role = NixlIdentity {
+                architecture: Some("LlamaForCausalLM".into()),
+                tp_size: Some(2),
+                metadata: serde_json::from_value(json!({"uniform_attention":{
+                    "architecture":"LlamaForCausalLM","ordered_architecture":true,"num_kv_heads":heads,"head_size":64
+                }})).unwrap(), ..Default::default()
+            };
+            assert_eq!(
+                role.select("decode", None, None, None, None, false).is_ok(),
+                valid
+            );
         }
     }
 

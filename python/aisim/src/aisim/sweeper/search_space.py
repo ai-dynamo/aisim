@@ -143,6 +143,8 @@ class BranchSpace:
     parallel_independent_log_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
     parallel_custom_choices: dict[str, tuple[ReplicaParallelConfig, ...]] = field(default_factory=dict)
     conditional_dimensions: tuple[ConditionalDimensionSpace, ...] = ()
+    # Each set of FPM topologies has one joint scheduler envelope.
+    scheduler_domains: tuple[tuple[tuple[_ParallelConfig, ...], dict[str, range | tuple]], ...] = ()
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
 
@@ -1129,11 +1131,12 @@ def enumerate_branches(
             float_ranges[name] = (float(bounds[0]), float(bounds[1]))
             if name in ss.engine_log_ranges:
                 log_float_ranges.add(name)
-        supported_domains = [
-            allowed
+        by_topology = [
+            (tuple(c for c in topologies if c in support), allowed)
             for _, topologies, allowed in scheduler_domains
             if topologies and any(c in support for c in topologies)
         ]
+        supported_domains = [allowed for _, allowed in by_topology]
         for name, choices in knob_choices.items():
             if (
                 supported_domains
@@ -1180,6 +1183,7 @@ def enumerate_branches(
                 log_float_ranges=frozenset(log_float_ranges),
                 log_integer_ranges=frozenset(log_integer_ranges),
                 log_discrete_choices=frozenset(log_discrete_choices),
+                scheduler_domains=tuple(by_topology) if len(by_topology) > 1 else (),
                 flat_parallel_choices=deployment_mode in ss.flat_parallel_modes,
                 parallel_independent_choices={
                     name: tuple(

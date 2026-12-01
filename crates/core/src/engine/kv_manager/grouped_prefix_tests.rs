@@ -1039,17 +1039,19 @@ fn decode_side_hit_of_a_state_model_is_its_full_attention_hit_floored_to_its_blo
     let (ends, tokens) =
         coordinator.full_attention_hit(pool, &request, &coordinator.rules.specs[0], 60);
     assert_eq!((ends, tokens), (vec![16, 32, 36], 36));
-    let (hit, matched) = coordinator.lookup_destination(pool, &request, 64, 63);
+    let (hit, matched, no_read) = coordinator.lookup_destination(pool, &request, 64, 63);
+    assert!(!no_read);
     assert_eq!((matched, hit.tokens), (36, 32));
     assert_eq!(hit.junction_tokens, 0);
     assert!(matches!(&hit.per_group[0], GroupHitBlocks::Attention(keys) if keys.len() == 2));
     assert_eq!(hit.per_group[1], GroupHitBlocks::None);
-    // The cap at `num_tokens - 1` applies before the floor.
+    // With a 33-token prompt, attention covers all 32 transferable tokens, but the sole
+    // state at 36 lies beyond the lookup. No state supports a positive local resume.
     assert_eq!(
         coordinator
             .find_destination_hit(pool, &lease(33, 4), 33, 32)
             .tokens,
-        32
+        0
     );
     assert_eq!(
         coordinator

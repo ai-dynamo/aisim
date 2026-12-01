@@ -73,12 +73,8 @@ impl DestinationReservation {
         self.inner.fresh_source_reads()
     }
 
-    pub(crate) fn full_local_hit(&self) -> bool {
-        self.inner.full_local_hit()
-    }
-
-    pub(crate) fn grouped_local_prefix_tokens(&self, loaded_tokens: usize) -> usize {
-        self.inner.grouped_local_prefix_tokens(loaded_tokens)
+    pub(crate) fn grouped_local_prefix_tokens(&self) -> usize {
+        self.inner.grouped_local_prefix_tokens()
     }
 
     pub(crate) fn transferable_prompt_tokens(&self, block_size: usize) -> usize {

@@ -70,9 +70,9 @@ pub enum TransferTimingMode {
 pub struct HandoffTransferTiming {
     /// Which prompt footprint contributes to transfer time.
     pub mode: TransferTimingMode,
-    /// Full source prompt length.
+    /// Full source footprint: tokens for a linear cache, bytes for a grouped cache.
     pub full_prompt_tokens: usize,
-    /// Modeled KV bytes occupied by one prompt token.
+    /// Modeled bytes per unit of the reported footprint; one for a grouped cache.
     pub kv_bytes_per_token: Option<usize>,
     /// Bytes sent once per request whatever the prompt footprint, such as one
     /// recurrent-state copy. Zero for token-only KV.

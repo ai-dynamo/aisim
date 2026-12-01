@@ -322,6 +322,12 @@ impl ReplayRoleConfig {
                     "grouped replay rank max_model_len exceeds runtime memory max_model_len={limit}"
                 );
             }
+            if let Some(recorded) = memory["kv_cache_bytes"].as_u64() {
+                ensure!(
+                    self.rank.kv_cache_capacity_bytes == Some(recorded),
+                    "grouped replay rank kv_cache_capacity_bytes must match runtime memory kv_cache_bytes={recorded}"
+                );
+            }
             observed.selected_memory(
                 memory,
                 Some((
@@ -1218,7 +1224,7 @@ mod disaggregated_tests {
                 "fpm_profile":{"model":"model","deployments":[{"system":"gpu","backend":"vllm","backend_version":"0.33.0",
                     "worker_type":phase,"tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
                     "resources":{"cache_layout":"grouped","cache_groups":groups,"max_num_tokens":128,"max_batch_size":32,
-                        "runtime_memory":{"max_model_len":128}}}]}}}}})
+                        "runtime_memory":{"max_model_len":128,"kv_cache_bytes":2048}}}]}}}}})
         };
         let spec: ReplaySpec = serde_json::from_value(json!({"topology":{"kind":"disaggregated",
             "prefill":{"initial_workers":1},"decode":{"initial_workers":1}},
@@ -1233,7 +1239,34 @@ mod disaggregated_tests {
                 .completed_requests,
             1
         );
+        // An injected timing model may carry only a precision label on one
+        // role and a sparse worker receipt on its peer. Check their wire dtype.
+        for (declared, observed) in [("prefill", "decode"), ("decode", "prefill")] {
+            let mut paired = spec.clone();
+            let config = &mut paired.engine[observed]["rank"]["timing_model"]["config"];
+            let memory =
+                &mut config["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"];
+            memory["provenance"] = json!(json!({"runtime_settings": {
+                "cache_config": {"cache_dtype": "auto"}, "model_config": {"dtype": "torch.bfloat16"}
+            }}).to_string());
+            for (dtype, matches) in [("bfloat16", true), ("fp8", false)] {
+                paired.engine[declared]["rank"]["timing_model"]["config"]["kvcache_quant_mode"] =
+                    json!(dtype);
+                let result = run_engine_replay_with_timing(paired.clone(), timing.clone());
+                if matches {
+                    assert_eq!(result.unwrap().request_counts.completed_requests, 1);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("matching kv_cache_dtype")
+                    );
+                }
+            }
+        }
         for (field, value, expected) in [
+            ("kv_cache_capacity_bytes", 4096, "kv_cache_bytes"),
             ("max_num_seqs", 64, "max_batch_size"),
             ("max_num_batched_tokens", 256, "max_num_tokens"),
             ("max_model_len", 256, "max_model_len"),

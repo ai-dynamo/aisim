@@ -553,8 +553,9 @@ def _profile_parallel_configs(
                 requirements[str(error)] = None
                 return False
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
-            unavailable = next((e for e in errors if isinstance(e, GroupedPrefixEvidenceError)), None)
-            if not supports_prefix(unavailable or errors[0] or errors[1]):
+            # Check both roles even if missing warm evidence excludes the first.
+            prefill_available, decode_available = map(supports_prefix, errors)
+            if not prefill_available or not decode_available:
                 return False
             for role, deployment, warm in zip(("prefill", "decode"), (prefill, decode), prefix_caching, strict=True):
                 if warm:

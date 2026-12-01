@@ -1067,7 +1067,7 @@ impl GroupedPrefixCoordinator {
     ///    `sched:1179-1185`). A Mamba list keeps `min(floor / B, len)` blocks
     ///    (V31 `mgr:852-853`, V32 `mgr:826-827`, v0.33 `mgr:835-836`).
     ///
-    /// This finder always floors, so the decode rank loads the sub-block tail
+    /// The connector reservation floors its hit, so the decode rank loads the sub-block tail
     /// of a fine-grained hit again, also where vLLM keeps it. With a hash
     /// block smaller than the scheduler block, vLLM keeps it when the first
     /// `num_tokens - 1` tokens end on a hash block boundary and are all
@@ -1090,16 +1090,20 @@ impl GroupedPrefixCoordinator {
     /// the state. A window group keeps its hit blocks inside the window, where
     /// this finder takes new blocks.
     /// The second result is the local G1 match before connector alignment.
+    /// When the third result is true, full attention covered the remote tokens
+    /// and there is no read. The scheduler replaces the connector reservation
+    /// with the regular, unrounded common hit (V31 `sched:996-1006`, V32
+    /// `sched:1029-1039`, v0.33 `sched:1199-1209`).
     pub(crate) fn lookup_destination(
         &self,
         pool: &GroupedBlockPool,
         lease: &BlockRequestLease,
         num_tokens: usize,
         loaded_tokens: usize,
-    ) -> (GroupedHit, usize) {
+    ) -> (GroupedHit, usize, bool) {
         let rules = &self.rules;
         if num_tokens == 0 {
-            return (self.empty_hit(), 0);
+            return (self.empty_hit(), 0, false);
         }
         let max = (num_tokens - 1) / rules.alignment * rules.alignment;
         // Full attention sorts first in the spec groups. If no other spec
@@ -1112,12 +1116,16 @@ impl GroupedPrefixCoordinator {
                     .any(|rule| rule.kind == GroupRuleKind::State)
         });
         let mut first_full = None;
+        let mut reconcile_no_read = false;
         let local = full.and_then(|(spec, others)| {
             let (ends, tokens) = self.full_attention_hit(pool, lease, spec, max);
             let mut hit = self.empty_hit();
             for other in others {
                 let own = self.own_hit(pool, lease, other, max);
-                if own > tokens {
+                if own < tokens && tokens >= loaded_tokens && self.full_attention_is_cacheable() {
+                    reconcile_no_read = true;
+                }
+                if own > tokens || reconcile_no_read {
                     first_full = Some((ends, tokens));
                     return None;
                 }
@@ -1139,6 +1147,11 @@ impl GroupedPrefixCoordinator {
             hit.tokens = tokens;
             Some(hit)
         });
+        if reconcile_no_read {
+            let hit = self.common_hit(pool, lease, num_tokens, first_full, true);
+            let matched = hit.tokens;
+            return (hit, matched, true);
+        }
         let mut hit = match local {
             Some(hit) => hit,
             // Rules 1 and 3: the fixed point, with no hit block outside full
@@ -1185,7 +1198,7 @@ impl GroupedPrefixCoordinator {
                 *blocks = GroupHitBlocks::None;
             }
         }
-        (hit, matched_tokens)
+        (hit, matched_tokens, false)
     }
 
     /// The hit of `spec` looked up alone at `max`, as vLLM's per-group lookup

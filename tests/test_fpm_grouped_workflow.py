@@ -647,7 +647,10 @@ def test_public_predict_uses_group_bytes_with_tp_and_dep(grouped_case, tmp_path,
 @pytest.mark.parametrize("dep", [False, True])
 def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     profile, root = grouped_case
-    raw = _prediction(_with_state_group(profile), root, dep=dep)
+    profile = _with_state_group(profile)
+    for deployment in profile["deployments"]:
+        deployment["resources"]["comm_overhead_bytes"] = 48
+    raw = _prediction(profile, root, dep=dep)
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
     diagnostics = {}
     lowered = materialize_aic_num_gpu_blocks(spec.backend_deployment.agg_engine_args, memory_diagnostics=diagnostics)
@@ -656,7 +659,7 @@ def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     groups = {group["name"]: group for group in lowered["kv_cache_groups"]}
     assert groups["state"] == {**_STATE_GROUP, "sliding_window": None}
     assert all("blocks_per_request" not in group for name, group in groups.items() if name != "state")
-    assert lowered["kv_cache_capacity_bytes"] == 3486
+    assert lowered["kv_cache_capacity_bytes"] == 3488
     # 2048 full-history + 784 sliding-window (cdiv(511 + 256, 16) + 1 = 49 pages of 16 bytes) + 528 convolution
     # (cdiv(3 + 256, 4) + 1 = 66 pages of 8 bytes) + 128 state bytes (2 blocks of 64). Each window term counts vLLM's
     # startup count with two batches of 128 tokens in flight.
@@ -671,7 +674,7 @@ def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     assert all(row["output_length"] == 4 for row in report["per_request"])
     assert report["fpm_query_coverage"]["status"] == "covered"
     memory = report["details"]["sections"]["memory"]["roles"]["aggregated"]
-    assert memory["total_kv_size_bytes"] == 3486
+    assert memory["total_kv_size_bytes"] == 3488
     assert memory["total_kv_size_tokens"] is None
 
 
@@ -998,8 +1001,9 @@ def test_grouped_kv_load_sizes_each_pd_role_by_its_bytes(grouped_case):
             sample, workload=workload, parallel_config=candidate, ratio=1.0, backend_version="0.31.0"
         )
         # Prefill holds the 1,152 input tokens. Decode has two more tokens on average.
-        # They open one additional full-attention block; the window footprints have the same bound.
-        assert result.role_request_cache_bytes == {"prefill": 1696, "decode": 1760}
+        # Prefill's 128-token chunk holds up to 41 window pages of 16 bytes and 34 convolution pages of 8.
+        # Decode holds 19 full pages, 33 window pages and two convolution pages for its one-token step.
+        assert result.role_request_cache_bytes == {"prefill": 1152 + 41 * 16 + 34 * 8, "decode": 1760}
         assert result.role_capacity_bytes == {
             "prefill": 3486 * candidate.prefill.shape.dp,
             "decode": 3486 * candidate.decode.shape.dp,
@@ -1026,6 +1030,7 @@ def test_grouped_kv_load_sizes_each_pd_role_with_its_own_context_length(grouped_
         resources = deployment["resources"]
         for name in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
             resources.pop(name)
+        next(group for group in resources["cache_groups"] if group["name"] == "window")["sliding_window"] = 128
         resources["max_batch_size"] = 4
         resources["runtime_memory"] = {
             "kv_cache_bytes": 3486,
@@ -1088,7 +1093,9 @@ def test_grouped_kv_load_sizes_each_pd_role_with_its_own_context_length(grouped_
         backend_version="0.31.0",
     )
     assert sized == {"prefill": (257, 256), "decode": (512, 320)}
-    assert set(result.role_request_cache_bytes) == {"prefill", "decode"}
+    # A 128-token window with 16-token pages takes 16 pages for a 128-token prefill chunk
+    # at 256 tokens, and 9 pages for decode's one-token step at 320 tokens.
+    assert result.role_request_cache_bytes == {"prefill": 4 * 64 + 16 * 16 + 34 * 8, "decode": 5 * 64 + 9 * 16 + 2 * 8}
 
 
 @pytest.mark.parametrize(
@@ -2382,6 +2389,36 @@ def test_direct_grouped_pd_prefix_policy_checks_each_role(grouped_case, pinned, 
         assert candidates("prefill") == candidates("decode") == [rank]
 
 
+def test_cold_prefill_does_not_hide_invalid_warm_decode_budget(grouped_case):
+    profile, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(profile))
+    profile["architecture"] = "Glm5NextForConditionalGeneration"
+    shared = profile["deployments"][0]
+    prefill, decode = ({**deepcopy(shared), "worker_type": role} for role in ("prefill", "decode"))
+    profile["deployments"] = [prefill, decode]
+    prefill_memory = prefill["resources"]["runtime_memory"]
+    prefill_memory.update(enable_prefix_caching=False, mamba_cache_mode="none")
+    prefill_memory.pop("hash_block_size_tokens")
+    decode["resources"]["max_num_tokens"] = 130
+    with pytest.raises(ValueError, match="max_batched_tokens.*multiples of 4") as error:
+        parallel_configs_for(
+            profile["model"],
+            "h200_sxm",
+            backend="vllm",
+            backend_version="0.31.0",
+            deployment_mode="disagg",
+            gpu_budget=4,
+            max_seq_len=128,
+            max_num_tokens=128,
+            max_batch_size=4,
+            fpm_profile=profile,
+            systems_paths=[str(root)],
+            prefill_enable_prefix_caching=True,
+            decode_enable_prefix_caching=True,
+        )
+    assert "cold replay" not in str(error.value)
+
+
 @pytest.mark.parametrize("modes", [["agg", "disagg"], ["disagg", "agg"]])
 @pytest.mark.parametrize("warm", ["agg", "prefill"])
 def test_warm_exhaustion_leaves_feasible_modes(grouped_case, modes, warm):
@@ -2980,6 +3017,7 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
     from aisim.runner import EngineReplayRunnerFactory
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim.sweeper.sampler import make_branch_sampler
     from aisim.sweeper.search import _materialize_one
     from aisim.sweeper.search_space import enumerate_branches
 
@@ -3009,19 +3047,26 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
     resolver = Mock(spec=ForwardPassEstimatorResolver)
     resolver.resolve_candidate.return_value = {}
 
+    sampler = make_branch_sampler(branch, study_id="measured-tuples", algorithm="random", seed=42)
+    rows = sampler.suggest(16)
+    assert {row.parallel_config.prefill.shape.tp for row in rows} == {1, 2}
+    for row in rows:
+        tokens, seqs = (96, 8) if row.parallel_config.prefill.shape.tp == 1 else (128, 4)
+        for role in ("prefill", "decode"):
+            assert (row.selection[f"{role}_max_num_batched_tokens"], row.selection[f"{role}_max_num_seqs"]) == (
+                tokens,
+                seqs,
+            )
+
     assert [name for name in branch.knob_choices if name in ranges] == list(ranges)
     assert ranges.keys() <= branch.log_discrete_choices
-    for candidate in {c.prefill.shape.tp: c for c in branch.parallel_configs}.values():
+    for row in {r.parallel_config.prefill.shape.tp: r for r in rows}.values():
+        candidate = row.parallel_config
         tokens, seqs = (96, 8) if candidate.prefill.shape.tp == 1 else (128, 4)
         for compatible in [True, False]:
-            selection = {"deployment_mode": "disagg", "backend": "vllm"}
-            for role in ("prefill", "decode"):
-                selection[f"{role}_max_num_batched_tokens"] = tokens
-                selection[f"{role}_max_num_seqs"] = seqs
+            selection = dict(row.selection)
             if not compatible:
                 selection["decode_max_num_seqs"] = 12 - seqs
-            if relative_load:
-                selection["kv_load_ratio"] = 0.5
             candidate_result, failure = _materialize_one(
                 selection,
                 candidate,
@@ -3045,7 +3090,7 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
 
 def test_mixed_scheduler_log_range_excludes_budgets_unsupported_on_every_shape(grouped_case):
     from aisim.sweeper.config import SmartSearchConfig
-    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.sampler import make_branch_sampler
     from aisim.sweeper.search_space import enumerate_branches
 
     original, root = grouped_case
@@ -3060,7 +3105,10 @@ def test_mixed_scheduler_log_range_excludes_budgets_unsupported_on_every_shape(g
     config = SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=3, request_count=2, concurrency=1))
     (branch,) = enumerate_branches(config, max_seq_len=512)
     assert {pair.prefill.shape.tp for pair in branch.parallel_configs} == {1, 2}
-    suggestions = RandomBranchSampler(branch, seed=42).suggest(64)
+    suggestions = make_branch_sampler(branch, study_id="mixed", algorithm="random", seed=42).suggest(64)
+    for row in suggestions:
+        allowed = {64, 65} if row.parallel_config.prefill.shape.tp == 1 else {128}
+        assert all(row.selection[name] in allowed for name in fields)
     for name in fields:
         assert {row.selection[name] for row in suggestions} == {64, 65, 128}
         assert name in branch.log_integer_ranges

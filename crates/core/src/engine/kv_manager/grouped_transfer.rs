@@ -89,8 +89,8 @@
 //! group's own `block_size_tokens`, because vLLM clips the block list of each
 //! group with that group's spec (V31 `nixl/base_scheduler.py:133-146`,
 //! `:282-297`, V32 `:138-151`, `:280-291`), and the decode rank allocates it
-//! with that group's manager (see `fixed_bytes`). The timing unit is the one
-//! block of the full-attention groups. `GroupedPrefixRules` reads the other
+//! with that group's manager (see `fixed_bytes`). The source and destination
+//! report the total remote payload in bytes. `GroupedPrefixRules` reads the other
 //! three: the decode-side hit reads the hit alignment and is floored to the
 //! scheduler block, and the checkpoint rule reads the cacheable block,
 //! `cache_config.block_size` in vLLM 0.32.0. For
@@ -326,24 +326,19 @@ impl GroupedTransferRules {
     /// moves a token (V31 `nixl/base_worker.py:3507-3528`, V32 `:3472-3492`,
     /// v0.33 `:3810-3830`). When the decode rank holds every block, vLLM
     /// moves nothing (V31, V32 and v0.33 `nixl/pull_scheduler.py:59-65`).
-    /// The destination reports that case separately from the number of full blocks.
-    #[cfg(test)]
+    /// A destination that needs no remote read reports zero bytes directly.
     pub(crate) fn payload_bytes(&self, transfer_tokens: usize, local_full_blocks: usize) -> u64 {
         let missing = self
             .full_blocks(transfer_tokens)
             .saturating_sub(local_full_blocks);
-        missing as u64 * self.bytes_per_full_block() + self.fixed_bytes(transfer_tokens)
+        (missing as u64)
+            .saturating_mul(self.bytes_per_full_block())
+            .saturating_add(self.fixed_bytes(transfer_tokens))
     }
 
-    /// The handoff timing of one request, counted in full-attention blocks,
-    /// not tokens. `full_prompt_tokens` is `full_blocks(transfer_tokens)`,
-    /// `kv_bytes_per_token` holds the bytes of one full-attention block and
-    /// `state_bytes` holds the fixed bytes. The destination reports its
-    /// missing full-attention blocks in the same unit, as vLLM pulls only the
-    /// blocks that the decode rank lacks (`nixl/pull_scheduler.py:149-156`,
-    /// the same in V31, V32 and v0.33). A full local hit is reported separately:
-    /// a Pull notification needs no KV read. Other loads use this payload and
-    /// the configured bandwidth.
+    /// Use a byte as the common source and destination unit. The source reports
+    /// the full payload. The destination includes its own fixed/window/state
+    /// bytes only when it needs a remote read.
     pub(crate) fn handoff_transfer_timing(
         &self,
         transfer_tokens: usize,
@@ -351,10 +346,10 @@ impl GroupedTransferRules {
         mode: KvTransferTimingMode,
     ) -> HandoffTransferTiming {
         prefill_handoff_transfer_timing(
-            self.full_blocks(transfer_tokens),
+            usize::try_from(self.payload_bytes(transfer_tokens, 0)).unwrap_or(usize::MAX),
             bandwidth_gb_s,
-            Some(self.bytes_per_full_block() as usize),
-            self.fixed_bytes(transfer_tokens) as usize,
+            Some(1),
+            0,
             mode,
         )
     }
@@ -539,9 +534,9 @@ mod tests {
             assert_eq!(rules.payload_bytes(999, 5), fixed, "{version}");
             let full =
                 rules.handoff_transfer_timing(999, Some(1.0), KvTransferTimingMode::FullPrompt);
-            assert_eq!(full.full_prompt_tokens, 1);
-            assert_eq!(full.kv_bytes_per_token, Some(block));
-            assert_eq!(full.state_bytes, fixed as usize);
+            assert_eq!(full.full_prompt_tokens, block + fixed as usize);
+            assert_eq!(full.kv_bytes_per_token, Some(1));
+            assert_eq!(full.state_bytes, 0);
             let row = measured_rows(version)[0].2;
             assert!(close(full.delay_ms(0), row as f64 / 1e6), "{version}");
             let missing = rules.handoff_transfer_timing(
@@ -551,8 +546,15 @@ mod tests {
             );
             // Zero missing full-attention blocks still incur the fixed bytes if
             // other groups need a read. A full local hit bypasses the KV read.
-            assert!(close(missing.delay_ms(0), fixed as f64 / 1e6), "{version}");
-            assert!(close(missing.delay_ms(1), row as f64 / 1e6), "{version}");
+            assert!(close(missing.delay_ms(0), 0.0), "{version}");
+            assert!(
+                close(missing.delay_ms(fixed as usize), fixed as f64 / 1e6),
+                "{version}"
+            );
+            assert!(
+                close(missing.delay_ms(row as usize), row as f64 / 1e6),
+                "{version}"
+            );
         }
     }
 
@@ -745,6 +747,8 @@ mod tests {
         // The timing holds the saturated value.
         let timing =
             saturated.handoff_transfer_timing(16, Some(1.0), KvTransferTimingMode::FullPrompt);
-        assert_eq!(timing.kv_bytes_per_token, Some(usize::MAX));
+        assert_eq!(timing.full_prompt_tokens, usize::MAX);
+        assert_eq!(timing.kv_bytes_per_token, Some(1));
+        assert_eq!(saturated.payload_bytes(32, 0), u64::MAX);
     }
 }

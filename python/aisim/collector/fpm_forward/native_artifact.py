@@ -56,7 +56,7 @@ PRODUCER_RECEIPT_FILENAME = "producer-receipt.json"
 
 
 class _InvalidGlmMeasurement(ValueError):
-    """The retained GLM measurement contradicts its raw evidence."""
+    """The retained GLM measurement contradicts its raw evidence or the accepted deployment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1690,7 +1690,7 @@ def _validate_glm_provenance(
     if serving.get("need_mamba_block_aligned_split") is not True:
         raise lacks("serving_config.need_mamba_block_aligned_split")
     if expected_hash_block is not None and block != expected_hash_block:
-        raise ValueError(
+        raise _InvalidGlmMeasurement(
             f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
             f"expected {expected_hash_block}, found {block}: {path}"
         )
