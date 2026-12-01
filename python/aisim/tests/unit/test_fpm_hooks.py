@@ -991,3 +991,31 @@ def test_record_cli_writes_the_sidecar_and_keeps_the_open_failure_when_the_outpu
     assert summary["complete"] is False and summary["messages"] == 0
     assert "symbolic links" in summary["error"] and "Symlink loop" not in summary["error"]
     assert str(tmp_path) not in text
+
+
+def test_record_cli_redacts_an_endpoint_that_the_error_repr_escapes(tmp_path, monkeypatch):
+    import json
+    import signal
+
+    from aisim_core.fpm_hooks import __main__ as cli
+    from aisim_core.fpm_hooks import _record
+
+    endpoint = "tpc://collector\\private:5555"
+    out = tmp_path / "fpm.jsonl"
+
+    def rejected(address, *_):
+        raise RuntimeError(f"Invalid argument (addr={address!r})")  # pyzmq formats the address with !r
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(_record, "_zmq_frames", rejected)
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(RuntimeError):
+            cli.main(["record", "--endpoint", endpoint, "--output", str(out)])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    text = (tmp_path / "fpm.jsonl.summary.json").read_text()
+    summary = json.loads(text)
+    assert "addr='<endpoint>'" in summary["error"]
+    assert "collector" not in text and "private" not in text

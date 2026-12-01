@@ -43,7 +43,8 @@ def _redacted(text: str, endpoint: str, output: Path) -> str:
     """``text`` with the endpoint and the output path (as given, absolute and resolved) replaced by placeholders.
 
     Best effort: a path that cannot be resolved is left out of the replacements, never an error of its own.
-    pyzmq appends ``(addr='<endpoint>')`` to the error of a rejected endpoint, and a failed open names the path.
+    pyzmq appends ``(addr='<endpoint>')`` to the error of a rejected endpoint (formatted with ``!r``), and a failed
+    open names the path.
     """
     try:
         resolved = str(output.resolve())
@@ -58,8 +59,15 @@ def _redacted(text: str, endpoint: str, output: Path) -> str:
         (str(output.absolute()), "<output>"),
         (str(output), "<output>"),
     ):
-        if value:
-            text = text.replace(value, label)
+        # a message that formats the value with !r, inside an exception's repr, escapes backslashes and quotes once
+        # per layer, so redact the value as it reads after each layer, longest first
+        forms, form = [], value
+        for _ in range(3):
+            forms.append(form)
+            form = repr(form)[1:-1]
+        for form in sorted(set(forms), key=len, reverse=True):
+            if form:
+                text = text.replace(form, label)
     return text
 
 
