@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use crate::common::enums::{DatabaseMode, GemmQuantMode, KvCacheQuantMode};
 use crate::common::error::AicError;
 use crate::common::system_spec::{SystemSpec, quant_tc_flops};
-use crate::operators::attention::query_mem_op;
 use crate::operators::base::{PerformanceResult, SolComponents, Source};
+use crate::operators::elementwise::graph_kernel_latency_ms;
 use crate::operators::gemm::GemmOp;
 use crate::operators::op::RuntimeContext;
 use crate::perf_database::PerfDatabase;
@@ -334,12 +334,12 @@ impl Qwen38QsaOp {
     /// (qwen_sparse_attn_backend.py `lookup_mtp_sparse_indices`,
     /// `QSAMTPSharedSparseIndices.lookup`: two index gathers, dtype copies, the
     /// tail add and compare, `where` and the tail write). These launch-bound
-    /// kernels, each at the system's constant memory-op latency, run on the
+    /// kernels, each at the system's graph-kernel latency, run on the
     /// indexer's side stream while the main stream runs the q/k/v projection,
     /// and the KV write waits for both; the part beyond the projection is
     /// exposed. The borrowed target row covers the projection.
     fn draft_lookup_exposed_ms(&self, db: &PerfDatabase, batch: u32) -> Result<f64, AicError> {
-        let lookup = DRAFT_LOOKUP_KERNELS * query_mem_op(db, 0.0).latency_ms;
+        let lookup = DRAFT_LOOKUP_KERNELS * graph_kernel_latency_ms(db)?;
         let (qkv, _, _) = self.projection_values();
         let projection = GemmOp::new(
             format!("{}.qkv_proj", self.name),
@@ -783,11 +783,12 @@ pub(crate) mod tests {
             };
             draft.query(&db, &ctx).unwrap()
         };
-        // Ten lookup kernels at 3 us (b200_sxm.yaml) = 0.030 ms against a 0.010 ms
-        // projection: 0.020 ms exposed, added to the budget row, per layer.
+        // Ten lookup kernels at the 2.19 us graph-kernel latency (b200_sxm.yaml) =
+        // 0.0219 ms against a 0.010 ms projection: 0.0119 ms exposed, added to the
+        // budget row, per layer.
         let one = at(1, 65536);
         assert_eq!(one.source, Source::Estimated);
-        assert!((one.latency_ms - 2.0 * (0.040 + 0.020)).abs() < 1e-9);
+        assert!((one.latency_ms - 2.0 * (0.040 + 0.0119)).abs() < 1e-9);
         // The context does not matter past the budget.
         assert!((at(1, 4096).latency_ms - one.latency_ms).abs() < 1e-9);
         // A 0.040 ms projection hides the lookup.

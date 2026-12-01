@@ -73,15 +73,14 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
   decodes reuse, the logits row gathers and softcap, copies), each at the
   system's
   [`gpu.graph_kernel_latency`](../methods/op-level.md#graph-replayed-framework-kernels).
-  nsys shows about 2.1-2.4 us per kernel, graph-node gap included. No shipped
-  system records this latency yet, so each kernel costs the 3 us
-  `mem_empirical_constant_latency`, about 20 us high per round on B200 and
-  GB300 TP1. At `nextn` 1 there are no draft decodes and SGLang skips the 18
-  top-k capture kernels, so 8 remain (not measured);
+  The shipped H200, B200, B300 and GB300 specs record 2.08-2.35 us. FP8 KV,
+  TP4 and H200 graphs run 2-9 more such kernels than the 26 priced. At `nextn` 1
+  there are no draft decodes and SGLang skips the 18 top-k capture kernels, so 8
+  remain (not measured);
 - `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reads
   the selection the draft extend captured and skips the indexer (role
   `mtp_draft`), plus 8 framework kernels per decode (the top-1 draft sampling
-  and input and buffer copies) at the 3 us memory-op constant.
+  and input and buffer copies) at the same graph-kernel latency.
 
 The prefill adds one draft extend over the prompt. Each MTP forward also runs
 the shared token embedding and its all-reduce and two pre-fusion norms. The

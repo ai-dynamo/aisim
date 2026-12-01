@@ -6,6 +6,7 @@ gpu:
   mem_bw: 4800000000000 # 4800GB/s
   mem_bw_empirical_scaling_factor: 0.8 # some nonofficial correction based on observations, you should try to modify based on your own observations
   mem_empirical_constant_latency: 0.000003 # 3us some nonofficial correction based on observations, you should try to modify based on your own observations
+  graph_kernel_latency: 0.00000208 # one framework kernel in a replayed SGLang v0.5.23 CUDA graph, node gap included: nsys mean of the Qwen3.8 draft-extend glue (H200 TP2/EP2 job 6671089, AgentX seed 42)
   mem_capacity: 151397597184 # 141GiB
   bfloat16_tc_flops: 989000000000000 # 989TFLOPS
   fp32_flops: 67000000000000 # 67 TFLOPS scalar FP32, https://www.nvidia.com/en-us/data-center/h200/

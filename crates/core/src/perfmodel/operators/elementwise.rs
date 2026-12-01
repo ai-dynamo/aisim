@@ -114,21 +114,10 @@ impl ElementwiseOp {
     pub fn query(&self, db: &PerfDatabase, num_tokens: u32) -> Result<PerformanceResult, AicError> {
         self.validate()?;
         if self.graph_kernel {
-            let gpu = &db.system_spec.gpu;
             let one = match db.database_mode {
                 // Like the zero-byte memory op: no payload, no SOL time.
                 DatabaseMode::Sol | DatabaseMode::SolFull => query_mem_op(db, 0.0),
-                _ => {
-                    let seconds = gpu
-                        .graph_kernel_latency
-                        .unwrap_or(gpu.mem_empirical_constant_latency);
-                    if !(seconds.is_finite() && seconds >= 0.0) {
-                        return Err(AicError::InvalidEngineConfig(format!(
-                            "gpu.graph_kernel_latency must be finite and non-negative, got {seconds}"
-                        )));
-                    }
-                    PerformanceResult::new(seconds * 1000.0, Source::Empirical)
-                }
+                _ => PerformanceResult::new(graph_kernel_latency_ms(db)?, Source::Empirical),
             };
             return Ok(one.scaled(self.scale_factor));
         }
@@ -140,6 +129,22 @@ impl ElementwiseOp {
         let bytes = self.bytes_per_token * (num_tokens as f64);
         Ok(query_mem_op(db, bytes).scaled(self.scale_factor))
     }
+}
+
+/// One graph-replayed framework kernel in ms: the system's
+/// `gpu.graph_kernel_latency`, or `gpu.mem_empirical_constant_latency` when
+/// the system does not record it. Not SOL-aware: callers handle SOL.
+pub(crate) fn graph_kernel_latency_ms(db: &PerfDatabase) -> Result<f64, AicError> {
+    let gpu = &db.system_spec.gpu;
+    let seconds = gpu
+        .graph_kernel_latency
+        .unwrap_or(gpu.mem_empirical_constant_latency);
+    if !(seconds.is_finite() && seconds >= 0.0) {
+        return Err(AicError::InvalidEngineConfig(format!(
+            "gpu.graph_kernel_latency must be finite and non-negative, got {seconds}"
+        )));
+    }
+    Ok(seconds * 1000.0)
 }
 
 #[cfg(test)]

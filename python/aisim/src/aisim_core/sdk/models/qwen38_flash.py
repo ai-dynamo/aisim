@@ -60,10 +60,10 @@ from aisim_core.sdk.utils import _get_language_quantization_config
 # 639a307567bb5e1b35693815f83b8425c25cbf98,
 # evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys), about 2.1-2.4 us
 # per kernel. Each is priced at the system's ``graph_kernel_latency`` (a replayed
-# graph kernel, node gap included, measured per GPU). Until a
-# system YAML records it, the price falls back to ``mem_empirical_constant_latency``
-# (3 us): about 78 us, so 20 us high on B200 and GB300 TP1 and close where the
-# graph runs more glue kernels.
+# graph kernel, node gap included): the nsys mean of these glue kernels in serving,
+# 2.08-2.35 us on H200, B200, B300 and GB300. A system that does not record it
+# falls back to ``mem_empirical_constant_latency`` (3 us). The count stays 26: the
+# 2-9 more kernels of FP8 KV, TP4 and H200 graphs leave those 5-20 us low.
 _DRAFT_EXTEND_GLUE_KERNELS = 26
 _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 
@@ -75,7 +75,8 @@ _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 # buffer copy in the MoE block). Its 10-kernel selection lookup, which replaces
 # the indexer, is priced with the QSA call (``Qwen38QsaOp`` role ``mtp_draft``).
 # nsys of the v0.5.23 graph counts these 8 per decode at TP1 and TP4 (B200,
-# GB300, B300; more on H200 TP2). AISIM-2537 evidence as above.
+# GB300, B300; more on H200 TP2), at the system's ``graph_kernel_latency`` like the
+# draft extend's. Evidence as above.
 _DRAFT_DECODE_GLUE_KERNELS = 8
 
 # Qwen3.5 per-layer ops the Qwen3.8 layer does not run: its RMSNorms live in
@@ -457,7 +458,11 @@ class Qwen38FlashModel(Qwen35Model):
         if nextn > 1:
             decode = self._mtp_layer_ops("draft_mtp_decode", context=False, role="mtp_draft", count=nextn - 1)
             draft.extend(self._token_scaled(op, 1, width) for op in decode)
-            draft.append(ops.ElementWise("draft_mtp_decode_glue", _DRAFT_DECODE_GLUE_KERNELS * (nextn - 1), 0, 0))
+            draft.append(
+                ops.ElementWise(
+                    "draft_mtp_decode_glue", _DRAFT_DECODE_GLUE_KERNELS * (nextn - 1), 0, 0, graph_kernel=True
+                )
+            )
         return draft
 
     # ------------------------------------------------------------------

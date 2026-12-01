@@ -44,7 +44,7 @@ with `graph_kernel=True` and no payload (`dim_in` and `dim_out` 0). Its
 
 | System field | Unit | Meaning |
 | --- | --- | --- |
-| `gpu.graph_kernel_latency` | seconds | Time of one small kernel in a replayed CUDA graph, graph-node gap included. It is measured per GPU by timing a CUDA graph of small framework kernels. Unset falls back to `gpu.mem_empirical_constant_latency`. |
+| `gpu.graph_kernel_latency` | seconds | Time of one small kernel in a replayed CUDA graph, graph-node gap included. The shipped H200, B200, B300 and GB300 values are the nsys mean of such kernels in SGLang serving on that GPU. Unset falls back to `gpu.mem_empirical_constant_latency`. |
 
 These ops are tagged `empirical` and cost 0 under `SOL` and `SOL_FULL`.
 

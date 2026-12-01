@@ -240,12 +240,11 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
 
 
 @pytest.mark.parametrize(("nextn", "kernels"), [(3, 26), (1, 8)])
-@pytest.mark.parametrize(("database_mode", "per_kernel_ms"), [("HYBRID", 3e-3), ("SOL", 0.0)])
+@pytest.mark.parametrize(("database_mode", "per_kernel_ms"), [("HYBRID", 2.19e-3), ("SOL", 0.0)])
 def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kernels, database_mode, per_kernel_ms):
     """The draft extend graph's framework kernels are graph kernels of no payload: each
     costs the system's graph-kernel latency at every batch, and nothing under SOL.
-    b200_sxm.yaml does not record that latency yet, so each falls back to the 3 us
-    memory-op constant, the price these kernels had before. Only the decode-round
+    b200_sxm.yaml records 2.19 us. Only the decode-round
     draft extend runs them, and without draft decodes (nextn 1) SGLang skips the 18
     that capture the top-k rows. Each draft decode adds 8 framework kernels."""
     path = checkpoint()
@@ -256,8 +255,8 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
     assert glue["graph_kernel"] is True
     decode_glue = [s for s in _kinds(model.generation_ops, "Elementwise") if s["name"] == "draft_mtp_decode_glue"]
     decode_kernels = 8 * (nextn - 1)
-    expected = [(decode_kernels, 0)] if decode_kernels else []
-    assert [(s["scale_factor"], s["bytes_per_token"]) for s in decode_glue] == expected
+    expected = [(decode_kernels, 0, True)] if decode_kernels else []
+    assert [(s["scale_factor"], s["bytes_per_token"], s["graph_kernel"]) for s in decode_glue] == expected
     assert not any("glue" in op._name for op in model.context_ops)
     assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=2, nextn=0).generation_ops)
     config = ForwardPassPerfModelConfig(

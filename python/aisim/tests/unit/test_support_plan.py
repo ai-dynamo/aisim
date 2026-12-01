@@ -47,11 +47,15 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
     frozen = json.loads(fixture.read_text())
     documents = frozen["cases"][case]
     root.mkdir(parents=True)
-    # Relocate the frozen writer output, then rebind only hashes affected by
-    # that path substitution. No current plan generation is used in this fixture.
+    # Relocate the frozen writer output and refresh its copy of the packaged
+    # system specification, which a plan copies verbatim, then rebind only the
+    # hashes those substitutions affect. No current plan generation is used.
     for relative, content in documents.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
+        if Path(relative).parent == Path("systems"):
+            path.write_bytes((files("aisim_core") / "systems" / Path(relative).name).read_bytes())
+            continue
         path.write_text(content.replace(frozen["root_placeholder"], str(root)))
     path = root / "support-plan.json"
     plan = json.loads(path.read_text())

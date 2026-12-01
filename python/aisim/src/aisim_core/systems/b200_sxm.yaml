@@ -9,6 +9,7 @@ gpu:
   mem_bw: 7700000000000 # 7.7TB/s
   mem_bw_empirical_scaling_factor: 0.8 # some nonofficial correction based on observations, you should try to modify based on your own observations
   mem_empirical_constant_latency: 0.000003 # 3us some nonofficial correction based on observations, you should try to modify based on your own observations
+  graph_kernel_latency: 0.00000219 # one framework kernel in a replayed SGLang v0.5.23 CUDA graph, node gap included: nsys mean of the Qwen3.8 draft-extend glue (B200 TP1 job 3100201, AgentX seed 42)
   mem_capacity: 193273528320 # 180GiB
   bfloat16_tc_flops: 2250000000000000 # 2250TFLOPS
   int8_tc_flops: 4500000000000000 # 4500TFLOPS
