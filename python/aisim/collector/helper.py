@@ -3430,6 +3430,28 @@ def _identity_keys(table, identity: list[str]) -> list[tuple]:
     return list(zip(*columns, strict=True)) if columns else [()] * table.num_rows
 
 
+# SGLang gdn_perf rows record their SSM state dtype since the column was added
+# (collector/sglang/collect_gdn.py); tables collected before it hold none.
+_GDN_STATE_DTYPE_COLUMN = "mamba_ssm_dtype"
+
+
+def _backfill_gdn_state_dtype(table, *, pa):
+    """Give a gdn_perf table without ``mamba_ssm_dtype`` the column, by the consumer's absence rule.
+
+    A row without the column ran the bfloat16 state when its kernel is the FlashInfer
+    state-pool decode (``flashinfer_gated_delta_rule_decode``, the only lane serving runs
+    on a bfloat16 state for those tables) and the float32 state otherwise.
+    """
+    if _GDN_STATE_DTYPE_COLUMN in table.column_names:
+        return table
+    if "kernel_source" in table.column_names:
+        sources = table.column("kernel_source").to_pylist()
+    else:
+        sources = [None] * table.num_rows
+    dtypes = ["bfloat16" if source == "flashinfer_gated_delta_rule_decode" else "float32" for source in sources]
+    return table.append_column(_GDN_STATE_DTYPE_COLUMN, pa.array(dtypes, type=pa.string()))
+
+
 def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
     """Merge freshly-collected rows into an existing perf parquet, keeping the
     newest row per identity key. Returns ``(table, merged_existing,
@@ -3456,6 +3478,15 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
             old_table = old_table.append_column(
                 "default_eligible", pa.array([True] * old_table.num_rows, type=pa.bool_())
             )
+
+    # The SSM state dtype is identity on gdn_perf (a float32 and a bfloat16 state
+    # are two keys); a table from before the column gets it by the absence rule
+    # instead of failing the schema comparison below and being overwritten.
+    if parquet_path.name == "gdn_perf.parquet" and (_GDN_STATE_DTYPE_COLUMN in old_table.column_names) != (
+        _GDN_STATE_DTYPE_COLUMN in new_table.column_names
+    ):
+        old_table = _backfill_gdn_state_dtype(old_table, pa=pa)
+        new_table = _backfill_gdn_state_dtype(new_table, pa=pa)
 
     # Compare (name, type) pairs for IDENTITY columns only: matching names
     # with drifted types would otherwise be concatenated and silently rewrite

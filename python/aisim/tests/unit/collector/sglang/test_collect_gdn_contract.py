@@ -63,7 +63,9 @@ def _load_function(source_path: Path, name: str, namespace: dict | None = None):
 
 
 def test_gdn_collector_entry_rejects_unplanned_state_dtypes_before_runtime_imports(monkeypatch):
-    run_gdn = _load_function(SOURCE_PATH, "run_gdn_torch", {"_GDN_SSM_STATE_DTYPES": ("float32", "bfloat16")})
+    from collector.case_generator import GDN_SSM_STATE_DTYPES
+
+    run_gdn = _load_function(SOURCE_PATH, "run_gdn_torch", {"GDN_SSM_STATE_DTYPES": GDN_SSM_STATE_DTYPES})
     imported = []
     original_import = __import__
 
@@ -90,20 +92,6 @@ def test_gdn_collector_entry_rejects_unplanned_state_dtypes_before_runtime_impor
         )
 
     assert imported == []
-
-
-def test_gdn_collector_state_dtypes_match_the_plan():
-    from collector.case_generator import GDN_SSM_STATE_DTYPES
-
-    namespace = {}
-    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"), filename=str(SOURCE_PATH))
-    assign = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "_GDN_SSM_STATE_DTYPES" for t in node.targets)
-    )
-    exec(compile(ast.Module(body=[assign], type_ignores=[]), str(SOURCE_PATH), "exec"), namespace)
-    assert namespace["_GDN_SSM_STATE_DTYPES"] == GDN_SSM_STATE_DTYPES
 
 
 class TestResolveFlashinferGdnDecode:
@@ -561,3 +549,171 @@ def test_triton_dispatch_where_serving_defaults_to_flashinfer_raises():
             decode_backend="triton",
             extra_namespace={"get_sm_version": lambda: 100},
         )
+
+
+# --- prefill lanes -------------------------------------------------------------
+
+
+class _CudaVersion:
+    def __init__(self, cuda):
+        self.cuda = cuda
+
+
+def _fake_lanes(invoked):
+    def prefill_fn(**_kwargs):
+        invoked.append("flashinfer_chunk_gated_delta_rule")
+        return None, None
+
+    return {
+        "flashinfer_prefill_available": lambda: True,
+        "flashinfer_kernels": lambda: (True, prefill_fn, None, None, None),
+        "qkv_prepare": lambda q, k, v: (q, k, v),
+    }
+
+
+def _resolve_prefill(sm_version, *, chunk, cuda="13.0", invoked=None):
+    torch = types.SimpleNamespace(version=_CudaVersion(cuda))
+    return _load_function(
+        SOURCE_PATH,
+        "_resolve_flashinfer_gdn_prefill",
+        {
+            "torch": torch,
+            "get_sm_version": lambda: sm_version,
+            "_sglang_gdn_lanes_0521": lambda: _fake_lanes([] if invoked is None else invoked),
+            "serving_memory_defaults": lambda tp_size: (chunk, 512),
+        },
+    )
+
+
+def test_sm100_default_prefill_is_triton_at_the_16k_default_chunk_and_explicit_flashinfer_wins():
+    resolve = _resolve_prefill(100, chunk=16384)
+    assert resolve(128, 128, "bfloat16") is None
+    assert resolve(128, 128, "bfloat16", "flashinfer") is not None
+
+
+@pytest.mark.parametrize(
+    ("sm", "dtype", "chunk"), [(100, "bfloat16", 8192), (90, "float32", 16384), (90, "float32", 8192)]
+)
+def test_default_prefill_is_flashinfer_within_the_chunk_bound(sm, dtype, chunk):
+    assert _resolve_prefill(sm, chunk=chunk)(128, 128, dtype) is not None
+
+
+def test_explicit_flashinfer_prefill_on_sm100_below_cuda_13_raises_like_serving():
+    with pytest.raises(RuntimeError, match="needs CUDA 13"):
+        _resolve_prefill(100, chunk=16384, cuda="12.9")(128, 128, "bfloat16", "flashinfer")
+
+
+class _CtxTensor(_FakeTensor):
+    dtype = "bfloat16"
+
+    def transpose(self, *_args):
+        return self
+
+    def to(self, *_args, **_kwargs):
+        return self
+
+    def contiguous(self):
+        return self
+
+    def index_copy_(self, *_args):
+        return self
+
+    def __getitem__(self, _index):
+        return self
+
+
+class _CtxTorch(_FakeTorch):
+    int64 = "int64"
+    bool = "bool"
+    version = _CudaVersion("13.0")
+    nn = types.SimpleNamespace(functional=types.SimpleNamespace(logsigmoid=lambda tensor: tensor))
+
+    @staticmethod
+    def randn(*_args, **_kwargs):
+        return _CtxTensor()
+
+    @staticmethod
+    def zeros(*_args, **_kwargs):
+        return _CtxTensor()
+
+    @staticmethod
+    def arange(*_args, **_kwargs):
+        return _CtxTensor()
+
+    @staticmethod
+    def sigmoid(tensor):
+        return tensor
+
+    @staticmethod
+    def exp(tensor):
+        return tensor
+
+    @staticmethod
+    def empty_like(tensor):
+        return tensor
+
+
+def _run_context_case(*, sm_version, dtype, prefill_backend, chunk):
+    invoked, logged = [], []
+    torch = _CtxTorch()
+    resolve = _load_function(
+        SOURCE_PATH,
+        "_resolve_flashinfer_gdn_prefill",
+        {
+            "torch": torch,
+            "get_sm_version": lambda: sm_version,
+            "_sglang_gdn_lanes_0521": lambda: _fake_lanes(invoked),
+            "serving_memory_defaults": lambda tp_size: (chunk, 512),
+        },
+    )
+    run_context = _load_function(
+        SOURCE_PATH,
+        "run_gdn_context_benchmark",
+        {
+            "gc": gc,
+            "torch": torch,
+            "aic_debug": 0,
+            "get_sm_version": lambda: sm_version,
+            "causal_conv1d_fn": lambda *_args, **_kwargs: invoked.append("causal_conv1d_fn"),
+            "chunk_gated_delta_rule": lambda *_args, **_kwargs: invoked.append("chunk_gated_delta_rule"),
+            "_gdn_state_dtype": _load_function(SOURCE_PATH, "_gdn_state_dtype", {"torch": torch}),
+            "_resolve_flashinfer_gdn_prefill": resolve,
+            "benchmark_with_power": lambda *, kernel_func, **_kwargs: _FakeBenchmark(kernel_func),
+            "log_perf": lambda **kwargs: logged.append((kwargs["kernel_source"], kwargs["item_list"][0])) or True,
+        },
+    )
+    run_context(
+        d_model=2560,
+        d_conv=4,
+        num_k_heads=16,
+        head_k_dim=128,
+        num_v_heads=48,
+        head_v_dim=128,
+        batch_size_list=[1],
+        seq_len_list=[1024],
+        model_name="explicit-test-fixture",
+        perf_filename="unused.txt",
+        sglang_version="0.5.23",
+        device="cuda:0",
+        mamba_ssm_dtype=dtype,
+        prefill_backend=prefill_backend,
+    )
+    return invoked, logged
+
+
+def test_sm100_bf16_context_default_lane_is_triton_and_the_explicit_lane_flashinfer():
+    """SM100, bf16 state, serving's default 16384-token chunk: the default lane times the
+    conv and the Triton FLA scan; the explicit lane times only the FlashInfer scan."""
+    invoked, logged = _run_context_case(sm_version=100, dtype="bfloat16", prefill_backend=None, chunk=16384)
+    assert invoked == ["causal_conv1d_fn", "chunk_gated_delta_rule"]
+    assert [source for source, _row in logged] == ["causal_conv1d_fn", "chunk_gated_delta_rule"]
+
+    invoked, logged = _run_context_case(sm_version=100, dtype="bfloat16", prefill_backend="flashinfer", chunk=16384)
+    assert invoked == ["flashinfer_chunk_gated_delta_rule"]
+    assert [source for source, _row in logged] == ["flashinfer_chunk_gated_delta_rule"]
+    assert {row["mamba_ssm_dtype"] for _source, row in logged} == {"bfloat16"}
+
+
+def test_explicit_prefill_lane_refuses_to_repeat_a_flashinfer_default():
+    with pytest.raises(ValueError, match="would repeat the default lane"):
+        _run_context_case(sm_version=100, dtype="bfloat16", prefill_backend="flashinfer", chunk=8192)

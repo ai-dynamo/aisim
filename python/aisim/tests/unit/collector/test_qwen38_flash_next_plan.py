@@ -89,9 +89,7 @@ def test_sglang_gdn_decode_dispatch_mirrors_serving(sm, dtype, dispatches):
     op_plan = plan("gdn", "sglang", sm)
     by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
     generation = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "generation"]
-    context = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "context"]
     assert {by_case[case] for case in generation if case.mamba_ssm_dtype == dtype} == {dispatches}
-    assert {by_case[case] for case in context} == {("auto",)}
 
 
 def test_sglang_gdn_rows_pass_the_state_dtype_and_the_decode_backend():
@@ -273,3 +271,22 @@ def test_sglang_rows_time_every_case_once_on_one_build_per_key():
     for component, phase, *_rest, row_points in rows:
         if (component, phase) == ("qsa", "context"):
             assert len({batch for batch, _p, _x in row_points}) == 1
+
+
+@pytest.mark.parametrize(
+    ("sm", "dtype", "dispatches"),
+    [
+        (100, "bfloat16", ("auto", "flashinfer")),
+        (103, "bfloat16", ("auto", "flashinfer")),
+        (100, "float32", ("auto",)),
+        (90, "float32", ("auto",)),
+        (90, "bfloat16", ("auto",)),
+        (120, "bfloat16", ("auto",)),
+    ],
+)
+def test_sglang_gdn_prefill_adds_explicit_flashinfer_where_the_default_is_triton(sm, dtype, dispatches):
+    op_plan = plan("gdn", "sglang", sm)
+    by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
+    context = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "context" and case.mamba_ssm_dtype == dtype]
+    assert context
+    assert {by_case[case] for case in context} == {dispatches}

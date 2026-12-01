@@ -847,11 +847,17 @@ def _gdn_rows_without_state_dtype(case: GdnCase, sm_version: int | None, runner:
 
 
 def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[str, ...]:
-    """The GDN decode backend SGLang serves a generation case on (Source: sglang v0.5.23).
+    """The GDN kernel backend SGLang serves a case on (Source: sglang v0.5.23).
 
-    A context case runs the prefill backend SGLang resolves itself
+    Prefill: "auto" is the backend SGLang resolves by default
     (collect_gdn._resolve_flashinfer_gdn_prefill mirrors
-    srt/layers/attention/linear/gdn_backend.py:191-236): "auto".
+    srt/layers/attention/linear/gdn_backend.py:191-236). On SM100/103 that default
+    takes FlashInfer only up to an 8192-token chunk (:205-221), and serving's default
+    chunk is 16384 on those GPUs (arg_groups/memory_hook.py:159-167), so it is Triton;
+    an explicit --linear-attn-prefill-backend flashinfer wins whatever the chunk
+    (layers/attention/linear/utils.py:81-94). A bfloat16-state context case with
+    128/128 heads there is also timed on "flashinfer". On SM90 the default already
+    takes FlashInfer for a float32 state (chunk bound 32768).
 
     Decode: on SM100/103 a bfloat16 state flips the default decode backend to
     FlashInfer (srt/arg_groups/attention_hook.py:288-307; capability major 10
@@ -864,9 +870,12 @@ def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[s
     (kernels/gdn_flashinfer.py:207-208, 387-480), so a float32 SM90 case is
     timed on both kernels. Every other case runs Triton.
     """
-    if case.phase != "generation":
-        return "auto"
     major = None if sm_version is None else sm_version // 10
+    if case.phase != "generation":
+        flashinfer_prefill = (
+            major == 10 and case.mamba_ssm_dtype == "bfloat16" and case.head_k_dim == case.head_v_dim == 128
+        )
+        return ("auto", "flashinfer") if flashinfer_prefill else "auto"
     if major == 10 and case.mamba_ssm_dtype == "bfloat16":
         return "flashinfer"
     if major == 9 and case.mamba_ssm_dtype == "float32":
@@ -875,7 +884,7 @@ def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[s
 
 
 def _sglang_gdn_rows(case: GdnCase, sm_version: int | None, runner: str | None) -> list[list]:
-    """SGLang's run_gdn_torch takes the case, then the decode backend its dispatch names (None: auto)."""
+    """SGLang's run_gdn_torch takes the case, then the kernel backend its dispatch names (None: auto)."""
     return [
         [*(list(value) if isinstance(value, tuple) else value for value in case), None if runner == "auto" else runner]
     ]

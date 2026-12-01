@@ -830,6 +830,65 @@ def test_moe_eligibility_survives_merges_with_legacy_schemas(tmp_path, existing_
     assert rows["s3"]["default_eligible"] is True
 
 
+def test_gdn_merge_backfills_the_state_dtype_of_rows_written_before_the_column(tmp_path):
+    """An existing untyped gdn_perf keeps every row: each gets mamba_ssm_dtype by the consumer's
+    absence rule (FlashInfer state-pool decode bfloat16, every other kernel float32), and a new
+    typed row replaces only the old row of its own (state-dtype) key."""
+    perf = tmp_path / "gdn_perf.txt"
+    perf.write_text(
+        "kernel_source,phase,batch_size,d_model,latency\n"
+        "causal_conv1d_update,generation,1,2048,1.0\n"
+        "fused_recurrent_gated_delta_rule_packed_decode,generation,1,2048,2.0\n"
+        "flashinfer_gated_delta_rule_decode,generation,1,2048,3.0\n"
+        "chunk_gated_delta_rule,context,1,2048,4.0\n"
+    )
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text(
+        "kernel_source,phase,batch_size,d_model,mamba_ssm_dtype,latency\n"
+        "fused_recurrent_gated_delta_rule_packed_decode,generation,1,2048,float32,20.0\n"
+        "fused_recurrent_gated_delta_rule_packed_decode,generation,1,2048,bfloat16,21.0\n"
+        "flashinfer_gated_delta_rule_decode,generation,1,2560,bfloat16,30.0\n"
+    )
+    finalize_perf_files([perf])
+
+    rows = {
+        (row["kernel_source"], row["d_model"], row["mamba_ssm_dtype"]): row["latency"]
+        for row in pq.read_table(parquet).to_pylist()
+    }
+    assert rows == {
+        ("causal_conv1d_update", 2048, "float32"): 1.0,
+        ("fused_recurrent_gated_delta_rule_packed_decode", 2048, "float32"): 20.0,
+        ("fused_recurrent_gated_delta_rule_packed_decode", 2048, "bfloat16"): 21.0,
+        ("flashinfer_gated_delta_rule_decode", 2048, "bfloat16"): 3.0,
+        ("chunk_gated_delta_rule", 2048, "float32"): 4.0,
+        ("flashinfer_gated_delta_rule_decode", 2560, "bfloat16"): 30.0,
+    }
+
+
+def test_gdn_merge_backfills_untyped_new_rows_into_a_typed_table(tmp_path):
+    perf = tmp_path / "gdn_perf.txt"
+    perf.write_text("kernel_source,batch_size,mamba_ssm_dtype,latency\nchunk_gated_delta_rule,1,bfloat16,1.0\n")
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text("kernel_source,batch_size,latency\nchunk_gated_delta_rule,1,2.0\n")
+    finalize_perf_files([perf])
+
+    rows = {row["mamba_ssm_dtype"]: row["latency"] for row in pq.read_table(parquet).to_pylist()}
+    assert rows == {"bfloat16": 1.0, "float32": 2.0}
+
+
+def test_state_dtype_backfill_is_scoped_to_gdn_perf(tmp_path):
+    perf = tmp_path / "kda_perf.txt"
+    perf.write_text("kernel_source,batch_size,latency\nk,1,1.0\n")
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text("kernel_source,batch_size,mamba_ssm_dtype,latency\nk,2,float32,2.0\n")
+    finalize_perf_files([perf])
+
+    # Another table keeps the existing schema-mismatch behavior.
+    assert pq.read_table(parquet).to_pylist() == [
+        {"kernel_source": "k", "batch_size": 2, "mamba_ssm_dtype": "float32", "latency": 2.0}
+    ]
+
+
 @pytest.mark.parametrize("row", ["exact,s1,1.0,0", "exact,s1,1.0,", "exact,s1,1.0,invalid", ",s1,1.0,false"])
 def test_moe_eligibility_validation_precedes_publication(tmp_path, row):
     perf = tmp_path / "moe_perf.txt"

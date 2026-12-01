@@ -30,6 +30,11 @@ Generation (decode) phase:
           an additional op-plan dispatch next to the default Triton row
           (op_plans._sglang_gdn_dispatch).
 
+Context prefill runs serving's default lane (FlashInfer only within its chunk
+bound, see _resolve_flashinfer_gdn_prefill: Triton FLA on SM100/103 at the default
+16384-token chunk) and, on SM100/103 with a bfloat16 state, an additional dispatch
+for an explicit --linear-attn-prefill-backend flashinfer.
+
 Every row records its SSM state dtype (column mamba_ssm_dtype, float32 or
 bfloat16): the state dtype is part of the case identity and the persisted key.
 
@@ -127,17 +132,15 @@ except ModuleNotFoundError:
         log_perf,
     )
 
+from collector.case_generator import GDN_SSM_STATE_DTYPES
 from collector.op_plans import plan_cases
+from collector.sglang.runtime_limits import serving_memory_defaults
 
 aic_debug = int(os.getenv("aic_gdn_debug", "0"))  # noqa: SIM112
 
 
 def get_gdn_test_cases():
     return plan_cases("gdn", "sglang", get_sm_version())
-
-
-# The SSM state dtypes the plan collects (case_generator.GDN_SSM_STATE_DTYPES).
-_GDN_SSM_STATE_DTYPES = ("float32", "bfloat16")
 
 
 def _gdn_state_dtype(mamba_ssm_dtype: str):
@@ -206,6 +209,7 @@ def run_gdn_context_benchmark(
     sglang_version: str,
     device: str = "cuda:0",
     mamba_ssm_dtype: str = "float32",
+    prefill_backend: str | None = None,
 ):
     """
     Benchmark GDN operations for context (prefill) phase using SGLang's Triton FLA kernels.
@@ -213,8 +217,15 @@ def run_gdn_context_benchmark(
     Benchmarks:
     1. causal_conv1d_fn  — Conv1D over packed Q+K+V channels
     2. chunk_gated_delta_rule — GDN scan (Q, K, V, g, beta) via SGLang's vendored FLA,
-       or flashinfer_chunk_gated_delta_rule when sglang>=0.5.21 serving defaults the
-       prefill backend to FlashInfer for the case (see _resolve_flashinfer_gdn_prefill)
+       or flashinfer_chunk_gated_delta_rule when serving's default prefill backend
+       resolves to FlashInfer for the case, or under an explicit
+       --linear-attn-prefill-backend flashinfer (see _resolve_flashinfer_gdn_prefill)
+
+    ``prefill_backend`` is the op plan's dispatch: None is serving's default lane,
+    "flashinfer" the explicit one (op_plans._sglang_gdn_dispatch plans it where the
+    default is Triton). The explicit lane does not time the Conv1D again: serving runs
+    the same causal_conv1d_fn before either scan (linear/gdn_backend.py forward_extend
+    :948-1228), and the case's default dispatch writes that row.
 
     The temporal state is allocated in the case's SSM state dtype: serving's mamba
     pool holds it in mamba_ssm_dtype (configs/mamba_utils.py, mem_cache/memory_pool.py
@@ -239,6 +250,16 @@ def run_gdn_context_benchmark(
 
     conv_weight = torch.randn(conv_channels, d_conv, dtype=dtype, device=device)
     flashinfer_prefill = _resolve_flashinfer_gdn_prefill(head_k_dim, head_v_dim, mamba_ssm_dtype)
+    explicit_lane = prefill_backend == "flashinfer"
+    if explicit_lane:
+        if flashinfer_prefill is not None:
+            raise ValueError(
+                "the explicit FlashInfer GDN prefill dispatch would repeat the default lane, which already "
+                "resolves to FlashInfer on this device (op_plans._sglang_gdn_dispatch)"
+            )
+        flashinfer_prefill = _resolve_flashinfer_gdn_prefill(head_k_dim, head_v_dim, mamba_ssm_dtype, "flashinfer")
+    elif prefill_backend is not None:
+        raise ValueError(f"unknown GDN prefill backend {prefill_backend!r}")
     successful_points = 0
     failed_points = 0
 
@@ -343,24 +364,25 @@ def run_gdn_context_benchmark(
                         seq_lens_cpu=seq_lens_cpu,
                     )
 
-                with benchmark_with_power(
-                    device=device,
-                    kernel_func=run_conv1d,
-                    num_warmups=num_warmups,
-                    num_runs=num_runs,
-                    repeat_n=10,
-                ) as results:
-                    if not log_perf(
-                        item_list=[{**common_log_data, "latency": results["latency_ms"]}],
-                        framework="SGLang",
-                        version=sglang_version,
-                        device_name=torch.cuda.get_device_name(device),
-                        op_name="gdn",
-                        kernel_source="causal_conv1d_fn",
-                        perf_filename=perf_filename,
-                        power_stats=results["power_stats"],
-                    ):
-                        raise RuntimeError(f"failed to persist SGLang GDN context row to {perf_filename}")
+                if not explicit_lane:
+                    with benchmark_with_power(
+                        device=device,
+                        kernel_func=run_conv1d,
+                        num_warmups=num_warmups,
+                        num_runs=num_runs,
+                        repeat_n=10,
+                    ) as results:
+                        if not log_perf(
+                            item_list=[{**common_log_data, "latency": results["latency_ms"]}],
+                            framework="SGLang",
+                            version=sglang_version,
+                            device_name=torch.cuda.get_device_name(device),
+                            op_name="gdn",
+                            kernel_source="causal_conv1d_fn",
+                            perf_filename=perf_filename,
+                            power_stats=results["power_stats"],
+                        ):
+                            raise RuntimeError(f"failed to persist SGLang GDN context row to {perf_filename}")
 
                 if flashinfer_prefill is None:
                     scan_kernel_source = "chunk_gated_delta_rule"
@@ -558,45 +580,85 @@ def _sglang_gdn_lanes_0521():
     }
 
 
-def _resolve_flashinfer_gdn_prefill(head_k_dim: int, head_v_dim: int, mamba_ssm_dtype: str):
-    """Mirror sglang>=0.5.21's own prefill-backend default for the case.
+def _resolve_flashinfer_gdn_prefill(
+    head_k_dim: int, head_v_dim: int, mamba_ssm_dtype: str, prefill_backend: str | None = None
+):
+    """The FlashInfer GDN prefill lane serving runs for the case, or None for Triton FLA.
 
-    gdn_backend.py:191-236 flashinfer_gdn_prefill_default: FlashInfer only when
-    no explicit --linear-attn-prefill-backend, linear_attn_backend == triton,
-    no deterministic / page-major mode, SM major 9 or 10 (SM100 additionally
-    CUDA >= 13 and a bf16 state pool; SM90 an fp32 state pool), key/value head
-    dim 128, a static chunked_prefill_size within the validated chunk bound
-    (serving default sizing: derived, not None, dynamic chunking off), and the
-    FlashInfer prefill kernels importable. Everything else keeps Triton FLA,
-    and so does this collector. Returns ``(prefill_fn, qkv_prepare)`` or
-    ``None`` (FLA lane); FlashInfer missing is serving's own Triton fallback
-    (:230-231), so it is not an error here.
+    ``prefill_backend`` None mirrors serving's default (no --linear-attn-prefill-backend):
+    gdn_backend.py:191-236 flashinfer_gdn_prefill_default picks FlashInfer only when
+    linear_attn_backend == triton, no deterministic mode, SM major 9 or 10 (SM100
+    additionally CUDA >= 13 and a bf16 state pool; SM90 an fp32 state pool), key/value
+    head dim 128, dynamic chunking off, a static chunked_prefill_size with
+    1 <= chunk <= 8192 on SM100 or <= 32768 on SM90 (:205-221), and the FlashInfer
+    prefill kernels importable. The chunk is the one serving derives from device
+    memory (arg_groups/memory_hook.py:89-180, runtime_limits.serving_memory_defaults):
+    16384 on GPUs of 160 GB or more, so the default lane on B200/B300/GB200/GB300 is
+    Triton, and at most 16384 everywhere, so SM90's default is FlashInfer. FlashInfer
+    missing is serving's own Triton fallback (:230-231), not an error.
+
+    ``prefill_backend="flashinfer"`` is an explicit --linear-attn-prefill-backend
+    flashinfer, which wins over the default whatever the chunk
+    (layers/attention/linear/utils.py:81-94 resolve_linear_attn_backends) and builds
+    FlashInferGDNKernel for the extend (linear/gdn_backend.py:327-339). Serving refuses
+    it on SM100+ below CUDA 13 (arg_groups/attention_hook.py:379-393), and a missing
+    kernel fails its startup, so those raise here (a classified failure, no Triton row).
+
+    Returns ``(prefill_fn, qkv_prepare)`` or ``None`` (FLA lane).
     """
+    explicit = prefill_backend == "flashinfer"
+    if prefill_backend not in (None, "flashinfer"):
+        raise ValueError(f"unknown GDN prefill backend {prefill_backend!r}")
     lanes = _sglang_gdn_lanes_0521()
-    if lanes is None:
-        return None
     sm_version = get_sm_version()
     sm_major = sm_version // 10
+    if lanes is None:
+        if explicit:
+            raise RuntimeError("this SGLang runtime has no FlashInfer GDN prefill lane")
+        return None
+    cuda_major = int(torch.version.cuda.split(".", 1)[0]) if torch.version.cuda else 0
+    if explicit:
+        if sm_major >= 10 and cuda_major < 13:
+            raise RuntimeError(
+                f"SM{sm_version}: --linear-attn-prefill-backend flashinfer needs CUDA 13+ "
+                f"(cuda={torch.version.cuda}); serving refuses it (arg_groups/attention_hook.py:379-393)"
+            )
+        if not lanes["flashinfer_prefill_available"]():
+            raise RuntimeError(
+                f"SM{sm_version}: FlashInfer GDN prefill kernels unavailable; a server with "
+                "--linear-attn-prefill-backend flashinfer fails the same way -- a collection environment gap"
+            )
+        _available, prefill_fn, *_rest = lanes["flashinfer_kernels"]()
+        return prefill_fn, lanes["qkv_prepare"]
     if sm_major not in (9, 10):
         print(f"  SM{sm_version}: sglang>=0.5.21 keeps Triton FLA GDN prefill (flashinfer default is SM90/SM100 only).")
         return None
     if sm_major == 10:
-        cuda_major = int(torch.version.cuda.split(".", 1)[0]) if torch.version.cuda else 0
+        max_chunk = 8192
         if cuda_major < 13 or mamba_ssm_dtype != "bfloat16":
             print(
                 f"  SM{sm_version}, cuda={torch.version.cuda}, mamba_ssm_dtype={mamba_ssm_dtype!r}: "
                 "sglang>=0.5.21 FlashInfer GDN prefill needs CUDA>=13 and a bf16 state pool on SM100; Triton FLA."
             )
             return None
-    elif mamba_ssm_dtype != "float32":
-        print(
-            f"  SM{sm_version}, mamba_ssm_dtype={mamba_ssm_dtype!r}: "
-            "FlashInfer GDN prefill needs an fp32 state pool on SM90; Triton FLA."
-        )
-        return None
+    else:
+        max_chunk = 32768
+        if mamba_ssm_dtype != "float32":
+            print(
+                f"  SM{sm_version}, mamba_ssm_dtype={mamba_ssm_dtype!r}: "
+                "FlashInfer GDN prefill needs an fp32 state pool on SM90; Triton FLA."
+            )
+            return None
     if head_k_dim != 128 or head_v_dim != 128:
         print(
             f"  head_k_dim={head_k_dim}, head_v_dim={head_v_dim}: FlashInfer GDN prefill is 128/128 only; Triton FLA."
+        )
+        return None
+    chunk = int(serving_memory_defaults(tp_size=1)[0])
+    if not 1 <= chunk <= max_chunk:
+        print(
+            f"  SM{sm_version}: serving's default chunked_prefill_size={chunk} exceeds the FlashInfer GDN "
+            f"prefill bound {max_chunk}; the default prefill lane is Triton FLA."
         )
         return None
     if not lanes["flashinfer_prefill_available"]():
@@ -1019,7 +1081,7 @@ def run_gdn_torch(
     seq_len_list: list[int] | None,
     model_name: str,
     mamba_ssm_dtype: str = "float32",
-    decode_backend: str | None = None,
+    kernel_backend: str | None = None,
     *,
     perf_filename: str,
     device: str = "cuda:0",
@@ -1030,12 +1092,13 @@ def run_gdn_torch(
     Routes to appropriate benchmark function based on phase.
     Imports the target SGLang kernels at runtime. ``mamba_ssm_dtype`` is the
     case's SSM state dtype (float32 or bfloat16, persisted in every row);
-    ``decode_backend`` is the op plan's dispatch for a generation case
-    (op_plans._sglang_gdn_dispatch; None for context).
+    ``kernel_backend`` is the op plan's dispatch (op_plans._sglang_gdn_dispatch):
+    the prefill backend of a context case, the decode backend of a generation
+    case; None is serving's default lane.
     """
-    if mamba_ssm_dtype not in _GDN_SSM_STATE_DTYPES:
+    if mamba_ssm_dtype not in GDN_SSM_STATE_DTYPES:
         raise ValueError(
-            f"SGLang GDN collection supports mamba_ssm_dtype in {list(_GDN_SSM_STATE_DTYPES)}, got {mamba_ssm_dtype!r}"
+            f"SGLang GDN collection supports mamba_ssm_dtype in {list(GDN_SSM_STATE_DTYPES)}, got {mamba_ssm_dtype!r}"
         )
 
     import contextlib
@@ -1108,6 +1171,7 @@ def run_gdn_torch(
             sglang_version=sglang_version,
             device=device,
             mamba_ssm_dtype=mamba_ssm_dtype,
+            prefill_backend=kernel_backend,
         )
     elif phase == "generation":
         run_gdn_generation_benchmark(
@@ -1123,7 +1187,7 @@ def run_gdn_torch(
             sglang_version=sglang_version,
             device=device,
             mamba_ssm_dtype=mamba_ssm_dtype,
-            decode_backend=decode_backend,
+            decode_backend=kernel_backend,
         )
     else:
         raise ValueError(f"Unknown phase: {phase}")
@@ -1171,7 +1235,7 @@ if __name__ == "__main__":
             seq_len_list,
             model_name,
             mamba_ssm_dtype,
-            decode_backend,
+            kernel_backend,
         ) = test_case
 
         print(f"\n[{i + 1}/{len(test_cases)}] {model_name} - {phase}")
@@ -1198,7 +1262,7 @@ if __name__ == "__main__":
             seq_len_list=seq_len_list,
             model_name=model_name,
             mamba_ssm_dtype=mamba_ssm_dtype,
-            decode_backend=decode_backend,
+            kernel_backend=kernel_backend,
             perf_filename=PerfFile.GDN,
         )
 
