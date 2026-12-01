@@ -253,7 +253,12 @@ def select_native_measurements(collection: NativeCollection, *, cell_id: str) ->
 
 
 def _validate_execution_provenance(
-    cell: FPMCell, payload: dict[str, Any], path: Path, *, producer_digests: dict[str, str] | None = None
+    cell: FPMCell,
+    payload: dict[str, Any],
+    path: Path,
+    *,
+    producer_digests: dict[str, str] | None = None,
+    expected_hash_block: int | None = None,
 ) -> dict[str, Any] | None:
     """Config-bound curves require engine evidence for execution and real input.
 
@@ -280,7 +285,9 @@ def _validate_execution_provenance(
             f"native execution identity cell expects execution mode {expected_mode!r}, found {mode!r}: {path}"
         )
     if mode == "native_graph_policy":
-        return _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
+        return _validate_glm_provenance(
+            cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
+        )
     expected = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
     if payload.get("execution_identity") != expected:
         raise ValueError(f"native execution identity differs from the frozen V4.1 cell: {path}")
@@ -1546,7 +1553,12 @@ def _validate_glm_repetitions(
 
 
 def _validate_glm_provenance(
-    cell: FPMCell, payload: dict[str, Any], path: Path, *, producer_digests: dict[str, str] | None = None
+    cell: FPMCell,
+    payload: dict[str, Any],
+    path: Path,
+    *,
+    producer_digests: dict[str, str] | None = None,
+    expected_hash_block: int | None = None,
 ) -> dict[str, Any]:
     """Require the evidence that the GLM-5.3-Flash vLLM producer writes beside its graph-timed measurements.
 
@@ -1677,6 +1689,11 @@ def _validate_glm_provenance(
         raise lacks("serving_config.block_size")
     if serving.get("need_mamba_block_aligned_split") is not True:
         raise lacks("serving_config.need_mamba_block_aligned_split")
+    if expected_hash_block is not None and block != expected_hash_block:
+        raise ValueError(
+            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+            f"expected {expected_hash_block}, found {block}: {path}"
+        )
     # The producer record must be the one that the supported producer writes, field by field and with the same JSON
     # types. A field that the record lacks or adds is refused too.
     producer = payload.get("producer")
@@ -2216,6 +2233,8 @@ def validate_native_collection(
         if _glm_contract(cell)
         else None
     )
+    memory = deployment.resources.runtime_memory if deployment is not None else None
+    expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None
@@ -2265,7 +2284,9 @@ def validate_native_collection(
             raise ValueError(f"native result is missing coverage/results/iteration_groups: {path}")
         if any(not isinstance(row, dict) or not isinstance(row.get("point"), dict) for row in rows):
             raise ValueError(f"native result has malformed result points: {path}")
-        evidence = _validate_execution_provenance(cell, payload, path, producer_digests=producer_digests)
+        evidence = _validate_execution_provenance(
+            cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
+        )
         # The validation above has proven that the artifact's mode is the mode of the cell's contract.
         execution_mode = payload.get("execution_mode") if evidence is not None else None
         if execution_mode == "eager":
@@ -2282,14 +2303,6 @@ def validate_native_collection(
             raise ValueError(f"native DP ranks disagree on input provenance: {path}")
         # One launch shares one scheduler configuration, so the ranks must agree on the checkpoint evidence of it.
         serving = payload.get("serving_config")
-        if execution_mode == "native_graph_policy" and deployment is not None:
-            memory = deployment.resources.runtime_memory
-            expected_block = memory.hash_block_size_tokens if memory is not None else None
-            if expected_block is not None and serving["hash_block_size"] != expected_block:
-                raise ValueError(
-                    f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
-                    f"expected {expected_block}, found {serving['hash_block_size']}: {path}"
-                )
         checkpoint = (
             serving.get("mamba_prefill_checkpoint", _NO_CHECKPOINT_EVIDENCE)
             if isinstance(serving, dict)
