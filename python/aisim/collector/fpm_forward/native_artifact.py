@@ -1385,6 +1385,132 @@ def _glm_prefill_slot_lengths(options: set[tuple[int, ...]], choice: set[int], o
     return choice if projected is None else {p for (p,) in projected}
 
 
+@dataclass
+class _GlmPrefillOffset:
+    sources: list[set[int]]
+    targets: list[set[int]]
+    edges: list[set[int]]
+    parents: list[set[int]]
+    arriving: dict[int, int]
+    departing: dict[int, int]
+
+
+def _glm_routed_prefill_variance_fits(
+    choices: list[set[int]], variance: float, population: Counter[int], offsets: list[_GlmPrefillOffset]
+) -> bool:
+    """Each measured slot inherits and passes on its length through distinct requests at both offsets."""
+    count = len(choices)
+    directions: list[list[tuple[set[int], set[int]]]] = [[], []]
+    covered: list[set[int]] = [set(), set()]
+    next_exit = MAX_BATCH
+    for offset in offsets:
+        for side, (sources, edges, inside) in enumerate(
+            ((offset.sources, offset.edges, offset.departing), (offset.targets, offset.parents, offset.arriving))
+        ):
+            if not inside:
+                continue
+            covered[side].update(inside.values())
+            for lengths, candidates in zip(sources, edges, strict=True):
+                reachable = set().union(*(choices[inside[k]] for k in candidates if k in inside))
+                directions[side].append((lengths & reachable, {next_exit + k for k in candidates - inside.keys()}))
+        next_exit += len(offset.sources)
+    for routes, slots in zip(directions, covered, strict=True):
+        if routes:
+            routes.extend((group, set()) for j, group in enumerate(choices) if j not in slots)
+    _, groups = _glm_measured_prefill_groups(population, choices, variance)
+    budget = math.comb(MAX_BATCH, 2)
+
+    def fits(group: tuple[int, ...]) -> bool:
+        # This relaxation forgets which physical slot supplied a length, but still
+        # reserves one distinct measured copy or one distinct outside exit per arrival.
+        for routes in directions:
+            copies = [exits | {j for j, p in enumerate(group) if p in allowed} for allowed, exits in routes]
+            if len(_glm_slot_matching(copies)) != len(routes):
+                return False
+        remaining = Counter(group)
+        order = sorted(range(count), key=lambda j: len(choices[j] & remaining.keys()))
+        assigned: dict[int, int] = {}
+
+        def place(index: int) -> bool:
+            nonlocal budget
+            unused = {p for p in remaining if remaining[p]}
+            options = [{assigned[j]} if j in assigned else allowed & unused for j, allowed in enumerate(choices)]
+            for offset in offsets:
+                # If both sides touch this forward, they must use the same offset
+                # matching. Other measured slots may belong to different offsets.
+                left = [
+                    options[offset.arriving[r]] if r in offset.arriving else src for r, src in enumerate(offset.sources)
+                ]
+                right = [
+                    options[offset.departing[k]] if k in offset.departing else dst
+                    for k, dst in enumerate(offset.targets)
+                ]
+                edges = [
+                    {k for k in candidates if not source.isdisjoint(right[k])}
+                    for source, candidates in zip(left, offset.edges, strict=True)
+                ]
+                if len(_glm_slot_matching(edges)) != len(left):
+                    return False
+            if index == count:
+                return True
+            j = order[index]
+            available = sorted(options[j])
+            for p in available:
+                if len(available) > 1:
+                    if not budget:
+                        return True  # Still ambiguous within the bounded forward search.
+                    budget -= 1
+                assigned[j] = p
+                remaining[p] -= 1
+                possible = place(index + 1)
+                remaining[p] += 1
+                del assigned[j]
+                if possible:
+                    return True
+            return False
+
+        return place(0)
+
+    if groups is not None:
+        return any(fits(group) for group in groups)
+
+    # An arrival whose reachable lengths all belong to a set must use one of
+    # those lengths unless it takes an outside exit. Other arrivals can share
+    # the same possible exit, but only one of them can actually depart there.
+    pool = set.union(*choices)
+    scopes = {frozenset(group) for routes in directions for group, _ in routes if group and group != pool}
+    minimum = {}
+    for scope in scopes:
+        for routes in directions:
+            restricted = [exits for group, exits in routes if group <= scope]
+            needed = len(restricted) - len(_glm_slot_matching(restricted))
+            if needed:
+                minimum[scope] = max(needed, minimum.get(scope, 0))
+    fixed = [{next(iter(scope))} for scope, n in minimum.items() if len(scope) == 1 for _ in range(n)]
+    combined = fixed.copy()
+    bounds_to_check = [combined]
+    for scope, n in sorted(minimum.items(), key=lambda item: len(item[0])):
+        if len(scope) > 1:
+            # Disjoint demands need different copies. For overlapping length
+            # sets, credit every copy that could already satisfy this demand.
+            separate = fixed.copy()
+            for required in (combined, separate):
+                credited = sum(not scope.isdisjoint(group) for group in required)
+                required.extend([set(scope)] * max(0, n - credited))
+            bounds_to_check.append(separate)
+    for required in bounds_to_check:
+        if len(required) > count:
+            return False
+        bounds = required + [pool] * (count - len(required))
+        _, narrow = _glm_measured_prefill_groups(population, bounds, variance)
+        if narrow is not None:
+            # The narrowed choices give a superset of every genuine assignment.
+            return any(fits(group) for group in narrow)
+        if not _glm_variance_possible(sorted(population.elements()), count, variance, choices=bounds):
+            return False
+    return True
+
+
 def _glm_prefill_request_spans(
     steps: list[tuple[list[list[int]], list[set[int]], float]],
     domains: list[list[set[int]]],
@@ -1397,7 +1523,7 @@ def _glm_prefill_request_spans(
     previous = {}
     starts = {}
     stops = {}
-    compulsory: dict[int, list[tuple[set[int], set[int]]]] = {}
+    measured_offsets: dict[int, list[_GlmPrefillOffset]] = {}
     for offset in arrivals.keys() | departures.keys():
         incoming = arrivals.get(offset, [])
         outgoing = departures.get(offset, [])
@@ -1420,43 +1546,37 @@ def _glm_prefill_request_spans(
         supported = _glm_supported_slots(edges)
         if supported is None:
             return None
-        parents: list[list[int]] = [[] for _ in targets]
+        parents: list[set[int]] = [set() for _ in targets]
         for r, options in enumerate(supported):
             for k in options:
-                parents[k].append(r)
+                parents[k].add(r)
             if r < len(incoming):
                 i, j = incoming[r]
                 domains[i][j] = sources[r].intersection(set.union(*(targets[k] for k in options)))
                 # Until the earliest possible departure this copy is distinct from
                 # every other request. A completed prompt cannot be used again.
-                first = stops[i, j] = min(target_steps[k] for k in options)
+                stops[i, j] = min(target_steps[k] for k in options)
                 if len(options) == 1 and (k := next(iter(options))) < len(outgoing):
                     previous[outgoing[k]] = incoming[r]
-                elif (
-                    first < len(steps)
-                    and all(target_steps[k] == first for k in options)
-                    and any(not targets[k] <= domains[i][j] for k in options)
-                ):
-                    compulsory.setdefault(first, []).append((domains[i][j], {outgoing[k][1] for k in options}))
         for (i, j), origins in zip(outgoing, parents, strict=False):
             domains[i][j] = domains[i][j].intersection(set.union(*(sources[r] for r in origins)))
             starts[i, j] = 0 if all(r >= len(incoming) for r in origins) else i
 
-    for i, inherited in compulsory.items():
-        # These arrivals must run in this forward, even when no individual slot
-        # has a unique owner. Its other slots still contribute to the same variance.
-        covered = set.union(*(slots for _, slots in inherited))
-        required = [lengths for lengths, _ in inherited] + [
-            group for j, group in enumerate(domains[i]) if j not in covered
-        ]
-        _, groups = _glm_measured_prefill_groups(population, domains[i], steps[i][2])
-        if groups is None:
-            # Unassigned slots in the covered part may take any length reachable there.
-            remaining = len(domains[i]) - len(required)
-            choices = required + [set.union(*(domains[i][j] for j in covered))] * remaining
-            if not _glm_variance_possible(sorted(population.elements()), len(choices), steps[i][2], choices=choices):
-                return None
-        elif not any(_glm_matched_slots(required, group) == len(required) for group in groups):
+        measured = {
+            i
+            for positions, owners, peers in ((outgoing, parents, sources), (incoming, supported, targets))
+            for (i, j), candidates in zip(positions, owners, strict=False)
+            if len(steps[i][0]) > 1 and any(not domains[i][j] <= peers[k] for k in candidates)
+        }
+        for i in measured:
+            arriving = {r: j for r, (step, j) in enumerate(incoming) if step == i}
+            departing = {k: j for k, (step, j) in enumerate(outgoing) if step == i}
+            measured_offsets.setdefault(i, []).append(
+                _GlmPrefillOffset(sources, targets, supported, parents, arriving, departing)
+            )
+
+    for i, offsets in measured_offsets.items():
+        if not _glm_routed_prefill_variance_fits(domains[i], steps[i][2], population, offsets):
             return None
 
     lengths: list[set[int]] = []

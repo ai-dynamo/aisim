@@ -1595,6 +1595,67 @@ def test_discarded_prefill_matches_interchangeable_departures(tmp_path, extra_ex
     _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
 
 
+@pytest.mark.parametrize(
+    ("arrivals", "exits", "departing", "accepted"),
+    [
+        (3, 1, (64, 96, 96), False),
+        (3, 1, (64, 64, 96), True),
+        (3, 2, (64, 96, 96), True),
+        (3, 1, (64, 96, 96, 96), False),
+        (3, 1, (64, 64, 96, 96), True),
+        (4, 1, (64, 64, 96, 96, 96), False),
+        (4, 1, (64, 64, 64, 96, 96), True),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_discarded_prefill_limits_shared_later_exits(tmp_path, arrivals, exits, departing, accepted, reverse):
+    # Each measured arrival at 8 must be 64. Each separate exit can carry just
+    # one of these arrivals; the rest must occur together beside the 160-token peer.
+    middle = len(departing)
+    final = [64] * arrivals + [96] * middle + [100, 104, 108, 112, 116, 120, 136, 140]
+    prompts = [*final, *([96] * arrivals), 8, 160, *([64] * exits)]
+    starts = [[[0, 8], [0, 96]]] * arrivals + [[[0, 8]]] * (1 + middle + exits - arrivals)
+    measured = [[8, 24]] * middle + [[0, 160]]
+    if reverse:
+        starts.reverse()
+        measured.reverse()
+    chunks = [*starts, measured, *([[[0, 32]]] * (len(final) - middle)), [[32, p - 32] for p in final]]
+    variances = [
+        *(256 if len(step) == 2 else 0 for step in starts),
+        statistics.pvariance((*departing, 160)),
+        *([0] * (len(final) - middle)),
+        statistics.pvariance(final),
+    ]
+    _check_discarded_cold_prefill(
+        tmp_path,
+        prompts,
+        chunks + [[[8, 56]]] * exits,
+        variances + [0] * exits,
+        None if accepted else "variances",
+        publish=True,
+    )
+
+
+@pytest.mark.parametrize(("earlier", "observed", "accepted"), [(1, 1, False), (1, 2, True), (2, 1, True)])
+def test_discarded_prefill_limits_alternative_arrivals(tmp_path, earlier, observed, accepted):
+    # Three later 32->48 continuations must be 64-token requests. Each alternative
+    # 0->32 arrival can supply one of them outside the measured forward.
+    final = [64] * 3 + [96] * 3 + [100, 104, 108, 112, 116, 120, 136, 140]
+    prompts = [*final, 96, 96, 96, 160]
+    other = len(final) - 3 - earlier
+    chunks = [
+        *([[[0, 32]]] * earlier),
+        [[0, 32], [0, 32], [0, 32], [0, 160]],
+        *([[[32, 16], [0, 96]]] * 3),
+        *([[[32, 16]]] * earlier),
+        *([[[0, 48]]] * other),
+        [[48, p - 48] for p in final],
+    ]
+    variance = statistics.pvariance([64] * observed + [96] * (3 - observed) + [160])
+    measured = [*([0] * earlier), variance, 256, 256, 256, *([0] * (earlier + other)), statistics.pvariance(final)]
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, measured, None if accepted else "variances", publish=True)
+
+
 @pytest.mark.parametrize("enough", [False, True])
 def test_discarded_prefill_matches_overlapping_length_choices_to_prompt_copies(tmp_path, enough):
     # Three distinct requests are simultaneously live. Each is measured beside 96

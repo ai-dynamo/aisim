@@ -226,9 +226,12 @@ this producer. The cell selects these rules, not the artifact:
   traces each request across forwards from its completed prompt back to its
   available prefix. When the search exceeds 496 alternatives (the number of
   pairs in a 32-request batch), it matches arrivals at each offset to later
-  chunks or completed prompts. Requests waiting for a continuation and
-  requests in the same forward must fit distinct copies of the permitted
-  prompt lengths whenever their lifetimes overlap. Larger anonymous
+  chunks or completed prompts. Each alternative arrival or departure outside
+  a measured forward can account for only one request. The remaining requests
+  must fit the lengths measured across all chunks in that forward.
+  Requests waiting for a continuation and requests in the same forward must
+  fit distinct copies of the permitted prompt lengths whenever their lifetimes
+  overlap. Larger anonymous
   histories that satisfy these checks and variance bounds can remain ambiguous.
   The variance must also be compatible with integer token lengths and their
   common spacing, within the producer's floating-point tolerance.
