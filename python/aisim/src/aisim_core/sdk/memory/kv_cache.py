@@ -1865,10 +1865,12 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        checkpoint_dir: Path | None = None,
     ) -> NaiveKVCacheEstimator:
         """Build directly from an already-loaded HF ``config.json`` dictionary.
 
-        Callers that already loaded a config can reuse it without issuing a second HF request.
+        Callers can include ``hf_quant_config`` and a local ``checkpoint_dir``
+        to retain sidecar/path-based evidence without loading vision metadata.
         """
         backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         estimator = cls._from_resolved_hf_config(
@@ -1880,6 +1882,7 @@ class NaiveKVCacheEstimator:
             backend=backend,
             backend_version=backend_version,
             dtype_target=(system, systems_paths),
+            checkpoint_dir=checkpoint_dir,
         )
         if backend == "vllm" and estimator.architecture not in _VLLM_DENSE_DECODERS:
             check_gemma4_adapter_runtime(
