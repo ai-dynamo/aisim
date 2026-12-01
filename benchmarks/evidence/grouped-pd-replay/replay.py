@@ -16,6 +16,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WALL = {"wall_time_ms", "processed_tokens_per_s", "processed_output_tokens_per_s"}
+STAGE_SOURCES = {
+    "aggregate": ("48d70f8ce", "366606e69", "178c225c8", "1fd677fe6", "4c830ee59"),
+    "pd": ("da8b34af7", "0b17c18d4", "b9aa0cc1e", "178c225c8", "1fd677fe6", "4c830ee59"),
+    "short": ("da8b34af7", "0b17c18d4", "b9aa0cc1e", "2b0cf36cf", "178c225c8", "1fd677fe6", "4c830ee59"),
+}
 
 
 def read(path):
@@ -216,6 +221,54 @@ def verify_cli_run(run, expected, case):
                 raise ValueError(f"invalid CLI host metric {key} for {case}")
 
 
+def verify_stages(suite, name, payload, row, predictions, short_masks):
+    sources = STAGE_SOURCES[suite]
+    if suite == "aggregate":
+        warm = payload["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"]
+        first = "aggregate_prefix_and_admission" if warm else "aggregate_sequence_admission"
+        causes = (first, "input_prefix_reuse", None, None)
+    elif suite == "pd":
+        causes = ("input_prefix_reuse", "destination_admission", "destination_window", None, None)
+    else:
+        groups = payload["spec"]["engine"]["decode"]["rank"]["kv_cache_groups"]
+        recurrent = any(group["kind"] == "state" and group["prefix_cacheable"] for group in groups)
+        if row.get("cacheable_mamba") is not recurrent:
+            raise ValueError(f"cacheable Mamba state differs for {suite} {name}")
+        causes = (
+            "complete_local_transfer" if recurrent else "decode_final_prompt_token",
+            "usable_destination_prefix" if short_masks.get(name) == 4 else "destination_admission",
+            "resident_recurrent_state",
+            "destination_window",
+            "destination_waiting_queue",
+            None,
+        )
+
+    stages = row.get("stages")
+    error = f"stage attribution differs for {suite} {name}"
+    if not isinstance(stages, list):
+        raise ValueError(error)
+    index = 0
+    for before, after, cause in zip(sources[:-1], sources[1:], causes, strict=True):
+        fields = differences(predictions[before][name], predictions[after][name])
+        mask_stage = suite == "short" and after == "b9aa0cc1e"
+        if mask_stage and bool(fields) != (name in short_masks):
+            raise ValueError(f"restoring mask inventory differs for {suite} {name}")
+        if not fields:
+            continue
+        if cause is None or index >= len(stages) or not isinstance(stages[index], dict):
+            raise ValueError(error)
+        stage = stages[index]
+        if stage.get("cause") != cause or digest(stage.get("fields")) != digest(fields):
+            raise ValueError(error)
+        if mask_stage and (
+            type(stage.get("restoring_mask")) is not int or stage["restoring_mask"] != short_masks[name]
+        ):
+            raise ValueError(f"restoring mask differs for {suite} {name}")
+        index += 1
+    if index != len(stages):
+        raise ValueError(error)
+
+
 def verify(_args):
     manifest = read(HERE / "manifest.json")
     for name, expected in manifest["hashes"].items():
@@ -228,13 +281,17 @@ def verify(_args):
     inputs["short"] = read(HERE / "inputs/short.json.gz")
     suites = manifest["matrices"].keys()
     if (
-        inputs.keys() != suites
+        STAGE_SOURCES.keys() != suites
+        or inputs.keys() != suites
         or comparisons.keys() != suites
         or results.keys() != suites
         or runs.keys() != suites - {"short"}
     ):
         raise ValueError("matrix suites differ between the manifest, inputs and results")
     current = manifest["implementation"][:9]
+    short_masks = manifest["controls"]["admission-and-prefix"]["short_restoring_masks"]
+    if not short_masks.keys() <= inputs["short"].keys():
+        raise ValueError("unknown short restoring mask case")
     for suite, cases in inputs.items():
         matrix = manifest["matrices"][suite]
         if len(cases) != matrix["cases"] or cases.keys() != comparisons[suite].keys():
@@ -242,6 +299,18 @@ def verify(_args):
         sources = set(matrix["sources"])
         if len(sources) != len(matrix["sources"]) or sources != results[suite].keys():
             raise ValueError(f"prediction sources differ for {suite}")
+        expected_sources = STAGE_SOURCES[suite]
+        references = (
+            {"different_from_base": expected_sources[0], "different_from_archived": expected_sources[1]}
+            if suite == "aggregate"
+            else {"different_from_archived": expected_sources[0], "different_from_reviewed": "178c225c8"}
+        )
+        if (
+            tuple(matrix["sources"]) != expected_sources
+            or current != expected_sources[-1]
+            or matrix["comparisons"] != references
+        ):
+            raise ValueError(f"stage source sequence or references differ for {suite}")
         for revision, predictions in results[suite].items():
             if predictions.keys() != cases.keys():
                 raise ValueError(f"prediction cases differ for {suite} {revision}")
@@ -262,17 +331,10 @@ def verify(_args):
                     raise ValueError(f"output digest differs for {suite} {revision} {name}")
                 if suite != "short":
                     verify_cli_run(cli[name][revision], expected, f"{suite} {revision} {name}")
-            first = matrix["comparisons"].get("different_from_base", matrix["comparisons"]["different_from_archived"])
-            accumulated = dict(results[suite][first][name])
-            for stage in row["stages"]:
-                for field, (old, new) in stage["fields"].items():
-                    if accumulated[field] != old:
-                        raise ValueError(f"broken stage attribution for {suite} {name} {field}")
-                    accumulated[field] = new
-            if accumulated != results[suite][current][name]:
-                raise ValueError(f"incomplete stage attribution for {suite} {name}")
+            verify_stages(suite, name, payload, row, results[suite], short_masks)
             for reference, revision in matrix["comparisons"].items():
-                if differences(results[suite][revision][name], results[suite][current][name]) != row[reference]:
+                fields = differences(results[suite][revision][name], results[suite][current][name])
+                if digest(fields) != digest(row[reference]):
                     raise ValueError(f"field values differ for {suite} {reference} {name}")
         print(f"{suite}: {len(cases)} verified inputs, {matrix['repeats']} run(s) per case and source")
 

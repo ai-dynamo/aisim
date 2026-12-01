@@ -21,6 +21,7 @@ EVIDENCE = Path(__file__).resolve().parents[1] / "benchmarks/evidence/grouped-pd
     ("file", "fault", "error"),
     [
         ("predictions.json.gz", "missing source", "prediction sources differ for short"),
+        ("comparisons.json.gz", "invented intermediate value", "stage attribution differs for short"),
         ("cli-runs.json.gz", "wrong digest", "CLI output digests differ for pd"),
         ("cli-runs.json.gz", "missing repeat", "CLI output digests differ for pd"),
         ("cli-runs.json.gz", "missing suite", "matrix suites differ"),
@@ -38,6 +39,11 @@ def test_rehashed_evidence_must_still_match_the_recorded_runs(tmp_path, file, fa
         data = json.load(stream)
     if fault == "missing source":
         del data["short"]["b9aa0cc1e"]
+    elif fault == "invented intermediate value":
+        stages = data["short"]["0.31.0 full_conv_ring both True False"]["stages"]
+        field = "committed_prefill_tokens"
+        assert [stage["fields"][field] for stage in stages] == [[100, 114], [114, 98]]
+        stages[0]["fields"][field][1] = stages[1]["fields"][field][0] = 110
     elif fault == "missing suite":
         del data["pd"]
     elif fault == "null suite":
@@ -70,6 +76,42 @@ def test_short_matrix_verifies_without_separate_cli_runs():
     result = subprocess.run([sys.executable, EVIDENCE / "replay.py", "verify"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "short: 288 verified inputs, 1 run(s) per case and source" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("suite", "name", "stage_index", "fault"),
+    [
+        ("pd", "tight-coarse-on-async", 0, "missing"),
+        ("pd", "tight-coarse-on-async", 0, "duplicate"),
+        ("aggregate", "glm-0.31.0-coarse-off-async", 0, "incorrect cause"),
+        ("short", "0.31.0 full_conv_ring neither True True", 1, "incorrect restoring mask"),
+    ],
+)
+def test_recorded_stages_follow_adjacent_source_predictions(suite, name, stage_index, fault):
+    verifier = runpy.run_path(str(EVIDENCE / "replay.py"))
+    read = verifier["read"]
+    inputs = (
+        read(EVIDENCE / "inputs/short.json.gz")
+        if suite == "short"
+        else read(EVIDENCE / "inputs/configs.json.gz")[suite]
+    )
+    row = read(EVIDENCE / "comparisons.json.gz")[suite][name]
+    predictions = read(EVIDENCE / "predictions.json.gz")[suite]
+    masks = read(EVIDENCE / "manifest.json")["controls"]["admission-and-prefix"]["short_restoring_masks"]
+    check = verifier["verify_stages"]
+    check(suite, name, inputs[name], row, predictions, masks)
+    stages = row["stages"]
+    if fault == "missing":
+        stages.pop(stage_index)
+    elif fault == "duplicate":
+        stages.insert(stage_index, stages[stage_index])
+    elif fault == "incorrect cause":
+        stages[stage_index]["cause"] = "aggregate_prefix_and_admission"
+    else:
+        assert stages[stage_index]["restoring_mask"] == 1
+        stages[stage_index]["restoring_mask"] = 5
+    with pytest.raises(ValueError, match="stage attribution differs|restoring mask differs"):
+        check(suite, name, inputs[name], row, predictions, masks)
 
 
 @pytest.mark.parametrize(
