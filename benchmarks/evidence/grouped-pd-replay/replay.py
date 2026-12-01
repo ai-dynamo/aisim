@@ -447,6 +447,9 @@ def verify(args):
 
 
 def main():
+    checkout = HERE.parent.parent.parent
+    if checkout / "benchmarks/evidence/grouped-pd-replay" != HERE or not (checkout / "python/aisim").is_dir():
+        checkout = Path.cwd()
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("verify", help="check the committed file, input, output and field-level comparisons")
@@ -454,7 +457,7 @@ def main():
     check.add_argument(
         "--checkout",
         type=Path,
-        default=HERE.parents[2] if HERE.parts[-3:] == ("benchmarks", "evidence", "grouped-pd-replay") else Path.cwd(),
+        default=checkout,
         help="checkout supplying the recorded H200 and Kimi inputs for a copied benchmark",
     )
     execute = commands.add_parser("run", help="run a matrix using this interpreter's selected native extension")

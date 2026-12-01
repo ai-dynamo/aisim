@@ -237,6 +237,44 @@ def test_verify_copied_evidence_against_an_explicit_checkout(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+def test_verify_standalone_export_with_repository_paths_from_checkout(tmp_path):
+    copied = tmp_path / "benchmarks/evidence/grouped-pd-replay"
+    shutil.copytree(EVIDENCE, copied)
+
+    result = verify_copy(copied)
+    assert result.returncode == 0, result.stderr
+    assert "short: 288 verified inputs" in result.stdout
+
+
+@pytest.mark.parametrize("fault", [None, "missing system", "changed Kimi"])
+def test_verify_uses_the_enclosing_source_snapshot(tmp_path, fault):
+    checkout = EVIDENCE.parents[2]
+    copied = tmp_path / "benchmarks/evidence/grouped-pd-replay"
+    shutil.copytree(EVIDENCE, copied)
+    fixture = json.loads((copied / "manifest.json").read_bytes())["portable_forward_fixture"]
+    for name in (fixture["system_file"], fixture["kimi_config"]):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(checkout / name, target)
+    if fault == "missing system":
+        (tmp_path / fixture["system_file"]).unlink()
+    elif fault == "changed Kimi":
+        (tmp_path / fixture["kimi_config"]).write_text("{}")
+
+    result = subprocess.run(
+        [sys.executable, copied / "replay.py", "verify"],
+        cwd=checkout if fault else copied,
+        capture_output=True,
+        text=True,
+    )
+    if fault:
+        assert result.returncode == 1
+        error = "h200_sxm.yaml" if fault == "missing system" else "Kimi architecture configuration differs"
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     "fault",
     ["missing trace", "wrong path", "missing file and checksum", "wrong count", "missing raw checksum"],
