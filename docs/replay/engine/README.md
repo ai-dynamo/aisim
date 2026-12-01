@@ -249,6 +249,12 @@ version, endpoint, host CPU and tokenizer:
   queued tokenizer stage (on B300 Qwen2, 1.532 instead of about
   1.230 µs/token without hashing). Set `engine.tokenization` by hand for that
   case.
+- The measured `engine.tokenization` block carries the tokenizer worker count
+  the deployment was measured with: the SGLang 0.5.23 Qwen3.8 entries were
+  served with `--tokenizer-worker-num 6`, so replay queues them on 6 tokenizer
+  servers. For another worker count, set the whole `engine.tokenization`
+  block, costs included: a block with only `workers` has zero costs and turns
+  the stage off.
 - A deployment with no tokenizer measurement gets nothing: there is no
   default. Online replay, adapters, AFD, encoder pools and SGLang frontend
   stages are left unchanged.
@@ -261,6 +267,7 @@ Measured on B300 (Intel Xeon Platinum 8559C):
 |---|---|---|
 | vLLM 0.31.0, chat, Qwen2 tokenizer | 1.532 µs/token | 29.5 ms + 0.149 µs/token |
 | SGLang 0.5.20 (unqueued) and 0.5.21 (tokenizer), chat, GLM tokenizer | 0.29 ms + 1.217 µs/token | 12.29 ms + 0.342 µs/token |
+| SGLang 0.5.23, chat, Qwen3.8 tokenizer, 6 tokenizer workers | 1.324 µs/token | 5.94 ms + 0.333 µs/token |
 
 <a id="detokenization"></a>
 

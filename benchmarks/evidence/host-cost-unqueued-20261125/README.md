@@ -1,7 +1,7 @@
 # Unqueued host-cost entries, B300 (2026-11-25)
 
 Source of the two `host-cost-unqueued` entries published to `ai-dynamo/aisim-data` at
-`e81092f6d675cc20152707bc8da1f2c04a053707` (the revision in `aisim_core/data/host_cost_pin.json`). Host names, job
+`e81092f6d675cc20152707bc8da1f2c04a053707` (the revision `aisim_core/data/host_cost_pin.json` pinned at the time). Host names, job
 IDs and the raw SGLang seed-42 inputs are in `aisim-data-internal` under
 `evidence/data/host-cost/<framework>/<version>/b300_sxm/<tokenizer>/unqueued-chat/`.
 
