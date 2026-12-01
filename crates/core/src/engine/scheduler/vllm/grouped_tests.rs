@@ -4403,8 +4403,10 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
                 .key_hit(1, hash_of(&prefix, 4, 36))
                 .is_some()
         );
-        for (prompt, missing_blocks, scheduled, peak) in
-            [(37, 0, &[4, 1][..], 6), (41, 1, &[1][..], 5)]
+        // A local resume holds two attention pages and the state at 32. The
+        // longer remote load opens the third attention page before activation.
+        for (prompt, missing_blocks, scheduled, held) in
+            [(37, 0, &[4, 1][..], 3), (41, 1, &[1][..], 4)]
         {
             let mut tokens = prefix[..36].to_vec();
             tokens.resize(prompt, prompt as u32);
@@ -4419,7 +4421,7 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
             );
             assert_eq!(core.kv_manager.grouped_copy_source_count(), 0, "{version}");
             activate(&mut core, handoff_id);
-            assert_eq!(block_pool(&core).active_blocks(), 4, "{version}");
+            let active_at_load = block_pool(&core).active_blocks();
             block_pool(&core).reset_peak_active_blocks();
             for (i, &tokens) in scheduled.iter().enumerate() {
                 let pass = async_step(&mut core, &mut now);
@@ -4439,7 +4441,11 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
                     assert!(pass.output_signals.is_empty());
                 }
             }
-            assert_eq!(block_pool(&core).peak_active_blocks(), peak, "{version}");
+            assert_eq!(
+                (active_at_load, block_pool(&core).peak_active_blocks()),
+                (held, 5),
+                "{version} {prompt}"
+            );
             let next = async_step(&mut core, &mut now);
             assert_eq!(next.output_signals[0].cached_tokens, None, "{version}");
         }

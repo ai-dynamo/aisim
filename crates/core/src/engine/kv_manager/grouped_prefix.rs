@@ -1138,10 +1138,10 @@ impl GroupedPrefixCoordinator {
         });
         let mut hit = match local {
             Some(hit) => hit,
-            // Rules 1 and 3: the fixed point, with no hit block outside full
-            // attention. A state group keeps the agreed hit as its own.
+            // Preserve the common state and full-attention keys. Destination
+            // lookup only needs the window's match length here.
             None => {
-                let mut hit = self.common_hit(pool, lease, num_tokens, first_full, true);
+                let mut hit = self.common_hit(pool, lease, num_tokens, first_full, false);
                 let tokens = hit.tokens;
                 if full_no_read || tokens >= loaded_tokens && self.full_attention_is_cacheable() {
                     return (hit, tokens, true);
