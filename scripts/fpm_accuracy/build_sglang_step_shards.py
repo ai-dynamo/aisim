@@ -24,8 +24,11 @@ import gzip
 import hashlib
 import itertools
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 HMS = re.compile(r"^(\d\d):(\d\d):(\d\d\.\d+)")
@@ -42,7 +45,7 @@ def _clock_seconds(line):
 
 def client_windows(log):
     """``(warmup_start, profiling_start, profiling_end)`` in unix seconds from one AgentX client log, or None."""
-    lines = Path(log).read_text(errors="replace").splitlines()
+    lines = Path(log).read_text(encoding="utf-8", errors="replace").splitlines()
     stats = [line for line in lines if "PhaseRecordsStats(" in line and "phase_name='profiling'" in line]
     warm = [line for line in lines if "Credit phase start: warmup" in line]
     prof = [line for line in lines if "Credit phase start: profiling" in line]
@@ -57,7 +60,7 @@ def client_windows(log):
 
 
 def run_identity(run):
-    text = (run / "point.sh").read_text() if (run / "point.sh").is_file() else ""
+    text = (run / "point.sh").read_text(encoding="utf-8") if (run / "point.sh").is_file() else ""
     values = dict(re.findall(r"^([A-Z_]+)=(\S+)$", text, flags=re.MULTILINE))
     return {key.lower(): values.get(key) for key in ("POINT_ID", "SKU", "TP", "EP", "GPUS", "CONC")}
 
@@ -118,49 +121,66 @@ def build(run, out):
             )
     starts = [span[0] for span in spans]
     handles, counts, idle, outside = {}, {}, 0, 0
-    entries = []
-    with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open() as recording:
-        for line in recording:
-            record = json.loads(line)
-            scheduled = record["fpm"].get("scheduled_requests") or {}
-            if not (scheduled.get("num_prefill_requests") or scheduled.get("num_decode_requests")):
-                idle += 1  # idle heartbeat: no scheduled work
-                continue
-            t = record["received_unix_s"]
-            index = bisect.bisect_right(starts, t) - 1
-            if index < 0 or t > spans[index][1]:
-                outside += 1  # server start, drain between tiers
-                continue
-            _, _, seed, conc, name = spans[index]
-            key = (seed, conc, name)
-            if key not in handles:
-                path = shard_path(out, seed, conc, name)
-                if path.exists():
-                    raise FileExistsError(f"{path} exists; write each run to its own --out directory")
-                path.parent.mkdir(parents=True, exist_ok=True)
-                handles[key] = stack.enter_context(gzip.open(path, "wt"))
-            handles[key].write(line)
-            counts[key] = counts.get(key, 0) + 1
-    windows = []
-    for start, end, seed, conc, name in spans:
-        path = shard_path(out, seed, conc, name)
-        records = counts.get((seed, conc, name), 0)
-        windows.append({"seed": seed, "concurrency": conc, "window": name, "records": records})
-        if name == "profiling" and not records:
-            raise ValueError(f"The profiling window of seed {seed} at concurrency {conc} holds no busy record in {run}")
-        if records:
-            entries.append(
-                {
-                    "path": path.relative_to(out).as_posix(),
-                    "seed": seed,
-                    "concurrency": conc,
-                    "window": name,
-                    "start_unix_s": start,
-                    "end_unix_s": end,
-                    "records": counts[(seed, conc, name)],
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                }
-            )
+    # Shards are written outside the discoverable tree and moved in only once every window has passed validation, so a
+    # rejected capture leaves nothing a scorer could find (or a retry could trip over).
+    root = out / "step-capture"
+    root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+    try:
+        with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open(encoding="utf-8") as recording:
+            for line in recording:
+                record = json.loads(line)
+                scheduled = record["fpm"].get("scheduled_requests") or {}
+                if not (scheduled.get("num_prefill_requests") or scheduled.get("num_decode_requests")):
+                    idle += 1  # idle heartbeat: no scheduled work
+                    continue
+                t = record["received_unix_s"]
+                index = bisect.bisect_right(starts, t) - 1
+                if index < 0 or t > spans[index][1]:
+                    outside += 1  # server start, drain between tiers
+                    continue
+                _, _, seed, conc, name = spans[index]
+                key = (seed, conc, name)
+                if key not in handles:
+                    final = shard_path(out, seed, conc, name)
+                    if final.exists():
+                        raise FileExistsError(f"{final} exists; write each run to its own --out directory")
+                    path = staging / final.relative_to(root)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    handles[key] = stack.enter_context(gzip.open(path, "wt", encoding="utf-8"))
+                handles[key].write(line)
+                counts[key] = counts.get(key, 0) + 1
+        windows, entries = [], []
+        for start, end, seed, conc, name in spans:
+            records = counts.get((seed, conc, name), 0)
+            windows.append({"seed": seed, "concurrency": conc, "window": name, "records": records})
+            if name == "profiling" and not records:
+                raise ValueError(
+                    f"The profiling window of seed {seed} at concurrency {conc} holds no busy record in {run}"
+                )
+            if records:
+                final = shard_path(out, seed, conc, name)
+                staged = staging / final.relative_to(root)
+                entries.append(
+                    {
+                        "path": final.relative_to(out).as_posix(),
+                        "seed": seed,
+                        "concurrency": conc,
+                        "window": name,
+                        "start_unix_s": start,
+                        "end_unix_s": end,
+                        "records": records,
+                        "sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+                    }
+                )
+        for entry in entries:
+            final = out / entry["path"]
+            if final.exists():
+                raise FileExistsError(f"{final} exists; write each run to its own --out directory")
+            final.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(staging / final.relative_to(root), final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     return {
         "run": run.name,
         **identity,
@@ -180,7 +200,8 @@ def main(argv=None):
     summary = build(args.run, args.out)
     manifest = args.manifest or args.out / "step-capture" / f"manifest-{args.run.name}.json"
     manifest.write_text(
-        json.dumps({"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}, indent=1)
+        json.dumps({"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}, indent=1),
+        encoding="utf-8",
     )
     for item in summary["shards"]:
         print(f"seed{item['seed']} c{item['concurrency']} {item['window']:9} {item['records']:7d} records")

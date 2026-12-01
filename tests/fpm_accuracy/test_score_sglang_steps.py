@@ -208,7 +208,13 @@ def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
     )
     assert {r["reason"] for r in leaving if "iteration_phase" in r} == {"prediction_unsupported:ambiguous_operations"}
     gap = scorer.score_window(WithParts(), [record], 4, drop_shifted=False, phase_ops={"decode:draft": "nothing_"})
-    assert {r["reason"] for r in gap if "iteration_phase" in r} <= {
+    gap_rows = [r for r in gap if "iteration_phase" in r]
+    assert sorted((r["phase"], r["status"]) for r in gap_rows) == [  # every forward pass is reported, none omitted
+        ("draft", "unavailable"),
+        ("draft_extend", "unavailable"),
+        ("verify", "unavailable"),
+    ]
+    assert {r["reason"] for r in gap_rows} <= {
         "prediction_unsupported:unassigned_operations",
         "prediction_unsupported:mtp_phase_breakdown",
     }
@@ -755,7 +761,7 @@ def test_a_manifest_must_list_the_shards_and_every_listed_shard_must_exist(tmp_p
     manifest = tmp_path / "aisim-manifest.json"
     # A manifest that lists other artifacts only would leave every shard unverified.
     manifest.write_text(json.dumps({"artifacts": [{"artifact_id": "collection/summary.json", "sha256": "0" * 64}]}))
-    with pytest.raises(ValueError, match="list no step-capture shard"):
+    with pytest.raises(ValueError, match="lists no step-capture shard"):
         scorer.shards(tmp_path, {7}, "profiling")
     digest = scorer.sha256_file(tmp_path / relative)
     absent = relative.replace("c8", "c16")
@@ -952,3 +958,138 @@ def test_the_builder_refuses_a_tier_directory_without_a_client_log(tmp_path):
         (run / "fpm.jsonl").write_text("")
         with pytest.raises(ValueError, match=f"Tier directory .*{missing} has no benchmark.log"):
             builder.build(run, tmp_path / f"out-{layout}")
+
+
+def test_a_rejected_build_leaves_no_discoverable_shard_and_the_output_can_be_reused(tmp_path):
+    run = tmp_path / "run"
+    logs = {
+        "c8-s7": CLIENT_LOG,  # windows 0 / 1200 / 3000
+        "c1-s7": (
+            "11:00:00.000 INFO Credit phase start: warmup\n11:05:00.000 INFO Credit phase start: profiling\n"
+            "11:30:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns=4000000000000, "
+            "requests_end_ns=5000000000000)\n"
+        ),  # windows 3700 / 4000 / 5000
+    }
+    for name, text in logs.items():
+        (run / name).mkdir(parents=True)
+        (run / name / "benchmark.log").write_text(text)
+    (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+
+    def record(times):
+        with (run / "fpm.jsonl").open("w") as stream:
+            for index, t in enumerate(times):
+                stream.write(
+                    json.dumps({"sequence": index, "received_unix_s": t, "fpm": fpm(decode=1, decode_kv=2)}) + "\n"
+                )
+
+    out = tmp_path / "out"
+    record([10.0, 1500.0, 3800.0])  # the c1 profiling window holds no busy record
+    with pytest.raises(ValueError, match="holds no busy record"):
+        builder.build(run, out)
+    assert not list(out.rglob("*.jsonl.gz")) and not list((out / "step-capture").glob(".staging*"))
+    record([10.0, 1500.0, 3800.0, 4500.0])  # a corrected run reuses the same output path
+    assert len(builder.build(run, out)["shards"]) == 4
+    assert len(list(out.rglob("*.jsonl.gz"))) == 4
+    with pytest.raises(FileExistsError):
+        builder.build(run, out)  # shards are still never overwritten
+    assert not list((out / "step-capture").glob(".staging*"))
+
+
+def test_shards_of_one_tier_under_two_spellings_are_refused(tmp_path):
+    write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    write_shard(tmp_path, "07", 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=11.0)])
+    with pytest.raises(ValueError, match="same seed and concurrency"):
+        scorer.shards(tmp_path, {7}, "profiling")
+    write_shard(tmp_path, 7, "08", "profiling", [fpm(decode=1, decode_kv=3)])
+    with pytest.raises(ValueError, match="same seed and concurrency"):
+        scorer.shards(tmp_path, {7}, "profiling")
+
+
+def test_every_manifest_must_list_a_step_shard_on_its_own(tmp_path):
+    shard = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    relative = "step-capture/seed7/c8/profiling.jsonl.gz"
+    (tmp_path / "step-capture" / "manifest-run.json").write_text(
+        json.dumps({"shards": [{"path": relative, "sha256": scorer.sha256_file(shard)}]})
+    )
+    assert len(scorer.shards(tmp_path, {7}, "profiling")) == 1
+    (tmp_path / "aisim-manifest.json").write_text(
+        json.dumps({"artifacts": [{"artifact_id": "summary.json", "sha256": "0" * 64}]})
+    )
+    with pytest.raises(ValueError, match="aisim-manifest.json lists no step-capture shard"):
+        scorer.shards(tmp_path, {7}, "profiling")  # the builder manifest must not vouch for it
+
+
+def test_a_shard_is_parsed_and_hashed_from_one_read_as_utf_8(tmp_path):
+    record = fpm(decode=1, decode_kv=3, note="\u0410")  # a Cyrillic capital A in a record
+    path = write_shard(tmp_path, 7, 8, "profiling", [record])
+    records, times, digest = scorer.parse_shard(path.read_bytes())
+    assert (
+        digest == scorer.sha256_file(path) and times == [100.0] and records[0]["scheduled_requests"]["note"] == "\u0410"
+    )
+    assert scorer.read_shard(path) == records and scorer.read_shard_times(path) == times
+
+
+def test_a_record_of_another_fpm_version_is_refused_before_pricing(tmp_path):
+    other = {**fpm(decode=1, decode_kv=3), "version": 2}
+    write_shard(tmp_path, 7, 8, "profiling", [{**fpm(decode=1, decode_kv=3), "version": 1}])
+    assert len(scorer.read_shard(tmp_path / "step-capture/seed7/c8/profiling.jsonl.gz")) == 1
+    path = write_shard(tmp_path / "other", 7, 8, "profiling", [other])
+    with pytest.raises(ValueError, match="version 2"):
+        scorer.read_shard(path)
+
+
+def test_non_finite_gates_and_measurements_do_not_break_scoring(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="finite"):
+        scorer.parse_gates(["decode=nan"])
+    with pytest.raises(ValueError, match="finite"):
+        scorer.parse_gates(["decode=inf"])
+    assert scorer.parse_gates(["decode=5"]) == {"decode": 5.0}
+    records = [fpm(decode=1, decode_kv=3, wall_ms=math.nan), fpm(decode=1, decode_kv=3, wall_ms=math.inf)]
+    rows = scorer.score_window(Ratio(), records, 1, drop_shifted=False)
+    assert [(r["status"], r["measured_ms"]) for r in rows] == [("invalid", None), ("invalid", None)]
+    null_category = forward_round(eagle_draft=None, eagle_draft_extend=math.nan)
+    parts = {
+        r["phase"]: r
+        for r in scorer.score_window(WithParts(), [null_category], 4, drop_shifted=False)
+        if "iteration_phase" in r
+    }
+    assert (parts["draft"]["status"], parts["draft"]["measured_ms"]) == ("invalid", None)
+    assert parts["draft_extend"]["status"] == "invalid" and parts["verify"]["status"] == "scored"
+    dropped = scorer.score_window(WithParts(), [null_category], 4, drop_shifted=False, skip=["late kernel load"])
+    assert {r["status"] for r in dropped if "iteration_phase" in r} == {"dropped"}
+    out = score_cell(
+        tmp_path,
+        monkeypatch,
+        "nan",
+        [*records, fpm(decode=1, decode_kv=3)],
+        {"nextn": 0},
+        "--pairs-out",
+        str(tmp_path / "p.gz"),
+    )
+    assert json.loads(out.read_text())["phases"]["decode"]["invalid"] == 2  # the pairs file was written too
+
+
+def test_cells_that_measure_a_phase_differently_are_not_pooled(tmp_path, monkeypatch):
+    plain = score_cell(tmp_path, monkeypatch, "plain", [fpm(decode=1, decode_kv=3, wall_ms=10.0)] * 40, {"nextn": 0})
+    speculative = score_cell(
+        tmp_path, monkeypatch, "spec", [fpm(decode=1, decode_kv=3, wall_ms=11.0)] * 40, {"nextn": 3}
+    )
+    merged = tmp_path / "m.json"
+    args = ["merge", "--result", str(plain), "--result", str(speculative), "--label", "m", "--out", str(merged)]
+    with pytest.raises(ValueError, match="plain and speculative"):
+        scorer.main(args)
+    scorer.main([*args, "--allow-diagnostic"])
+
+
+def test_the_model_config_digest_is_recorded_when_the_estimator_is_built(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"architectures": ["X"]}')
+    out = score_cell(
+        tmp_path, monkeypatch, "local", [fpm(decode=1, decode_kv=3)], {"nextn": 0, "model": str(checkpoint)}
+    )
+    assert json.loads(out.read_text())["inputs"]["model_config_sha256"] == scorer.sha256_file(
+        checkpoint / "config.json"
+    )
+    hub = score_cell(tmp_path, monkeypatch, "hub", [fpm(decode=1, decode_kv=3)], {"nextn": 0, "model": "org/name"})
+    assert json.loads(hub.read_text())["inputs"]["model_config_sha256"] is None

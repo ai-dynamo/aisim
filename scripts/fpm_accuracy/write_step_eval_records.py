@@ -22,6 +22,7 @@ import argparse
 import datetime as dt
 import gzip
 import hashlib
+import io
 import json
 import math
 import re
@@ -61,21 +62,25 @@ def _digest(value):
 OP_REVISION_IN_PATH = re.compile(r"aisim-data-([0-9a-f]{40})")
 
 
-def timing_config_pin(timing_config):
+def timing_config_pin(timing_config, model_config_sha256=None):
     """SHA-256 of the timing configuration, without its machine-local parts.
 
     ``systems_paths`` is left out (the operation data is pinned separately). A ``model`` that is a local directory is
     replaced by the SHA-256 of its ``config.json``, so the same architecture hashes the same wherever the checkpoint
-    lives and a changed ``config.json`` changes the pin; a directory without one cannot be pinned. A changed backend,
+    lives and a changed ``config.json`` changes the pin; a directory without one cannot be pinned. The scorer records
+    that digest when it builds the estimator (``model_config_sha256``); it is used when given, so a ``config.json`` that
+    changes between scoring and export does not take over predictions made with the old one. A changed backend,
     quantization or speculation setting changes the pin.
     """
     config = {key: value for key, value in timing_config.items() if key != "systems_paths"}
     model = config.get("model")
     if isinstance(model, str) and model.startswith("/"):
         config_json = Path(model) / "config.json"
-        if not config_json.is_file():
-            raise ValueError(f"The timing configuration names a local model directory without config.json: {model}")
-        config["model"] = {"config_json_sha256": hashlib.sha256(config_json.read_bytes()).hexdigest()}
+        if model_config_sha256 is None:
+            if not config_json.is_file():
+                raise ValueError(f"The timing configuration names a local model directory without config.json: {model}")
+            model_config_sha256 = hashlib.sha256(config_json.read_bytes()).hexdigest()
+        config["model"] = {"config_json_sha256": model_config_sha256}
     return _digest(config)
 
 
@@ -86,6 +91,7 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
     named after the dataset commit) and the revisions the scorer recorded from the data pin (``dataset_revisions``,
     keyed by category: ``op-latency``). A pin can replace the paths, so both are checked. A result with neither (an
     explicit path that names no revision, no pin) cannot be checked: its ``op`` pin is asserted by the producer.
+    Returns the sources that checked the pin (``systems_paths``, ``data pin``), empty when it was only asserted.
     """
     named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
     if len(named) > 1:
@@ -100,6 +106,23 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
         raise ValueError(
             f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
         )
+    return [name for name, used in (("systems_paths", bool(named)), ("data pin", resolved is not None)) if used]
+
+
+SPEC_DATA_DIR = re.compile(r"^data_dir:\s*(\S+)", re.MULTILINE)
+
+
+def check_system_spec(timing_config, spec_path):
+    """Refuse a system spec file of other hardware than the cell's ``system``.
+
+    A spec names its data directory after the system (``data_dir: data/h200_sxm``), so a B200 file given for an H200
+    cell is caught before its digest enters the prediction identity. The same spec at another path passes; a spec
+    without a ``data_dir`` cannot be checked.
+    """
+    system = timing_config.get("system")
+    match = SPEC_DATA_DIR.search(Path(spec_path).read_text(encoding="utf-8"))
+    if system and match and Path(match.group(1)).name != system:
+        raise ValueError(f"--system-spec is for {Path(match.group(1)).name!r}, but the cell's system is {system!r}")
 
 
 def _size(value):
@@ -258,7 +281,7 @@ def build_record(
             f"Only held-out results (seed 7, profiling window) become records; got seeds {result['seeds']}, "
             f"window {result['window']!r}. Pass allow_diagnostic to write a diagnostic record."
         )
-    stray = [r["case_id"] for r in rows if not r["case_id"].startswith(f"{result['label']}:s")]
+    stray = [r["case_id"] for r in rows if not r["case_id"].startswith(f"{result['label']}:s{r['seed']}:")]
     if stray or any(r["seed"] not in result["seeds"] for r in rows):
         raise ValueError(f"Rows do not belong to the result {result['label']!r}: {stray[:3]}")
     if {r.get("window") for r in rows} != {result["window"]}:
@@ -266,6 +289,14 @@ def build_record(
     written = (result.get("outputs") or {}).get("pairs_sha256")
     if pairs_sha256 is not None and pairs_sha256 != written:
         raise ValueError("The pairs file is not the one the result wrote (SHA-256 differs)")
+    read_shards = re.compile(rf"step-capture/seed(\d+)/c\d+/{result['window']}\.jsonl\.gz$")
+    outside = sorted(
+        path
+        for path in result["inputs"]["shards"]
+        if not (m := read_shards.search(path)) or int(m.group(1)) not in result["seeds"]
+    )
+    if outside:
+        raise ValueError(f"The result read shards outside its seeds and window: {outside[:3]}")
     listed = {a["artifact_id"]: a["sha256"] for a in manifest["artifacts"]}
     unlisted = [path for path, digest in result["inputs"]["shards"].items() if listed.get(path) != digest]
     if unlisted:
@@ -288,8 +319,9 @@ def build_record(
             "A fpm_learned result cannot become an op_model_step record: "
             "its prediction identity would omit the learned data revision"
         )
-    check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
+    op_checked = check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
     check_identity(timing_config, manifest["identity"])
+    model_config_sha256 = result["inputs"].get("model_config_sha256")
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
         raise ValueError("no scoreable forward-pass cases in the scorer rows")
@@ -324,7 +356,16 @@ def build_record(
         Assumption(name="truth_drops", value=drops, status="verified", kind="truth"),
         Assumption(name="phase_gates_percent", value=gates, status="verified", kind="calibration"),
         Assumption(
-            name="timing_config_sha256", value=timing_config_pin(timing_config), status="verified", kind="calibration"
+            name="timing_config_sha256",
+            value=timing_config_pin(timing_config, model_config_sha256),
+            status="verified",
+            kind="calibration",
+        ),
+        Assumption(
+            name="op_data_revision_check",
+            value=op_checked or "asserted by the producer",
+            status="verified" if op_checked else "estimated",
+            kind="calibration",
         ),
         Assumption(
             name="linear_attention_backends",
@@ -349,7 +390,7 @@ def build_record(
             CODE_PATH,
             {
                 "op": op_pin,
-                "timing_config": timing_config_pin(timing_config),
+                "timing_config": timing_config_pin(timing_config, model_config_sha256),
                 "phase_ops": _digest(result["inputs"].get("phase_ops") or {}),
             },
             spec_sha256,
@@ -374,9 +415,14 @@ def build_record(
     return record, {truth_artifact.path: truth_bytes, per_case_artifact.path: per_case_bytes}
 
 
-def read_pairs(path):
-    with gzip.open(path, "rt") as stream:
+def parse_pairs(data):
+    """The step rows of the bytes of one ``--pairs-out`` file."""
+    with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as stream:
         return [json.loads(line) for line in stream]
+
+
+def read_pairs(path):
+    return parse_pairs(Path(path).read_bytes())
 
 
 def main(argv=None):
@@ -411,6 +457,10 @@ def main(argv=None):
     started = time.monotonic()
     import tempfile
 
+    pairs_bytes = args.pairs.read_bytes()  # one read: the exported rows are the bytes that were hashed
+    result = json.loads(args.result.read_text(encoding="utf-8"))
+    check_system_spec(result["inputs"]["timing_config"], args.system_spec)
+
     with tempfile.TemporaryDirectory() as scratch:
         notes = []
         for item in args.assumption:
@@ -419,9 +469,9 @@ def main(argv=None):
                 raise SystemExit(f"--assumption expects NAME=TEXT, got {item!r}")
             notes.append((name, text))
         record, sidecars = build_record(
-            read_pairs(args.pairs),
-            json.loads(args.result.read_text()),
-            json.loads(args.manifest.read_text()),
+            parse_pairs(pairs_bytes),
+            result,
+            json.loads(args.manifest.read_text(encoding="utf-8")),
             dataset_revision=args.dataset_revision,
             code_version=args.code_version,
             op_latency_pin_bytes=args.op_latency_pin.read_bytes(),
@@ -430,7 +480,7 @@ def main(argv=None):
             work=args.work or scratch,
             producer_name=args.producer_name,
             allow_diagnostic=args.allow_diagnostic,
-            pairs_sha256=hashlib.sha256(args.pairs.read_bytes()).hexdigest(),
+            pairs_sha256=hashlib.sha256(pairs_bytes).hexdigest(),
             notes=notes,
         )
         path = write_record(args.root, record, sidecars=sidecars)

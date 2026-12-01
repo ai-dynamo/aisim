@@ -28,6 +28,7 @@ Scoring defaults to the held-out seed; the calibration seed is for diagnosis onl
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -165,33 +166,39 @@ def sha256_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def read_shard(path):
-    """FPM dictionaries of one shard in record order, exactly as the recorder published them."""
-    records = []
-    with gzip.open(path, "rt") as stream:
+def parse_shard(data):
+    """``(records, receive times, SHA-256)`` of the bytes of one shard, so what was parsed is what was hashed.
+
+    Records are the FPM dictionaries exactly as the recorder published them, in record order; the receive time (unix
+    seconds) is the recorder's. A record that names a ``version`` other than 1 is refused before anything is priced.
+    """
+    records, times = [], []
+    with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as stream:
         for line in stream:
             raw = json.loads(line)
             fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
             if isinstance(fpm, dict) and "scheduled_requests" in fpm:
+                version = fpm.get("version")
+                if version is not None and (type(version) is not int or version != 1):
+                    raise ValueError(f"FPM record version {version!r} is not supported (expected 1)")
                 records.append(fpm)
-    return records
+                times.append(raw.get("received_unix_s"))
+    return records, times, hashlib.sha256(data).hexdigest()
+
+
+def read_shard(path):
+    """FPM dictionaries of one shard in record order, exactly as the recorder published them."""
+    return parse_shard(Path(path).read_bytes())[0]
 
 
 def read_shard_times(path):
     """The recorder's receive time (unix seconds) of each record of a shard, aligned with ``read_shard``."""
-    times = []
-    with gzip.open(path, "rt") as stream:
-        for line in stream:
-            raw = json.loads(line)
-            fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
-            if isinstance(fpm, dict) and "scheduled_requests" in fpm:
-                times.append(raw.get("received_unix_s"))
-    return times
+    return parse_shard(Path(path).read_bytes())[1]
 
 
 def load_intervals(path):
     """The ``{start, end, reason}`` list of an ``--exclude-intervals`` file; a malformed interval is an error."""
-    intervals = json.loads(Path(path).read_text())
+    intervals = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(intervals, list):
         raise ValueError(f"{path} must hold a JSON list of {{start, end, reason}}")
     for item in intervals:
@@ -226,16 +233,19 @@ def shards(root, seeds, window, *, verify=True):
     expected = {}
     manifests = sorted(root.glob("step-capture/manifest*.json")) + sorted(root.glob("aisim-manifest.json"))
     for manifest_path in manifests:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        listed = 0
         for item in manifest.get("shards") or manifest.get("artifacts") or []:
             key = item.get("path") or item.get("artifact_id")
             if not SHARD_PATH.search(key):
                 continue
+            listed += 1
             key = SHARD_PATH.search(key).group(0)
             if expected.setdefault(key, item["sha256"]) != item["sha256"]:
                 raise ValueError(f"Manifests disagree on the hash of {key}")
-    if verify and manifests and not expected:
-        raise ValueError(f"{[m.name for m in manifests]} list no step-capture shard, so none could be verified")
+        if verify and not listed:
+            # each manifest is checked on its own: another manifest's shards must not vouch for this one
+            raise ValueError(f"{manifest_path.name} lists no step-capture shard, so none could be verified")
     found = []
     for path in sorted(root.glob("step-capture/seed*/c*/*.jsonl.gz")):
         relative = path.relative_to(root).as_posix()
@@ -247,6 +257,10 @@ def shards(root, seeds, window, *, verify=True):
         if verify and relative in expected and sha256_file(path) != expected[relative]:
             raise ValueError(f"Step shard checksum mismatch: {relative}")
         found.append((int(match.group(1)), int(match.group(2)), path))
+    names = [(seed, conc) for seed, conc, _ in found]
+    if len(set(names)) != len(names):
+        # seed7 and seed07 (or c8 and c08) are one tier, and their rows would share case IDs
+        raise ValueError(f"Several {window} shards name the same seed and concurrency under {root / 'step-capture'}")
     if verify:
         wanted = [
             k for k in expected if (m := SHARD_PATH.search(k)) and int(m.group(1)) in seeds and m.group(3) == window
@@ -290,7 +304,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         if phase is None:
             continue
         s = fpm["scheduled_requests"]
-        measured = None if fpm.get("wall_time") is None else fpm["wall_time"] * 1e3
+        wall_time = fpm.get("wall_time")
+        measured = None if wall_time is None or not math.isfinite(wall_time) else wall_time * 1e3
         decoders = s["num_decode_requests"] * max(width, 1)
         row = {
             "index": index,
@@ -395,7 +410,8 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
             "predicted_ms": None,
             "iteration_phase": iteration["kind"],
         }
-        measured = categories[category] * 1e3 if category in categories else None
+        value = categories.get(category)
+        measured = value * 1e3 if value is not None and math.isfinite(value) else None
         part["measured_ms"] = measured
         if status == "dropped":
             rows.append({**part, "status": status, "reason": reason})
@@ -552,6 +568,8 @@ def parse_gates(values):
         if phase not in PHASES or not number:
             raise ValueError(f"--gate expects <{'|'.join(PHASES)}>=<percent>, got {item!r}")
         gates[phase] = float(number)
+        if not math.isfinite(gates[phase]):
+            raise ValueError(f"--gate needs a finite percent, got {item!r}")
     return gates
 
 
@@ -573,7 +591,11 @@ def forward_phases(width):
 
 
 def score(args):
-    timing_config = json.loads(Path(args.timing_config).read_text())
+    timing_config = json.loads(Path(args.timing_config).read_text(encoding="utf-8"))
+    # a local checkpoint is pinned by its config.json as it is when the estimator is built, not when a record is written
+    model = timing_config.get("model")
+    model_config = Path(model) / "config.json" if isinstance(model, str) and model.startswith("/") else None
+    model_config_sha256 = sha256_file(model_config) if model_config and model_config.is_file() else None
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
     estimator = build_estimator(timing_config)
@@ -594,10 +616,10 @@ def score(args):
     pairs = []
     manifest_hashes, drop_modes = {}, {}
     for seed, conc, path in shards(args.shards, seeds, args.window):
-        records = read_shard(path)
-        skip = skip_reasons(read_shard_times(path), intervals) if intervals else None
+        records, times, digest = parse_shard(path.read_bytes())  # one read: the rows are the bytes that were hashed
+        skip = skip_reasons(times, intervals) if intervals else None
         drop = {"on": True, "off": False}.get(args.drop_shifted, any(categories_of(r) for r in records))
-        manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
+        manifest_hashes[path.relative_to(args.shards).as_posix()] = digest
         drop_modes[path.relative_to(args.shards).as_posix()] = drop
         rows = score_window(
             estimator, records, width, drop_shifted=drop, phase_ops=phase_ops, skip=skip, op_level=op_level
@@ -637,6 +659,7 @@ def score(args):
             "phase_ops": phase_ops,
             "exclude_intervals": intervals,
             "drop_shifted": drop_modes,
+            "model_config_sha256": model_config_sha256,
         },
         "runtime": {
             "estimator": type(estimator).__name__,
@@ -659,7 +682,7 @@ def score(args):
             for row in pairs:
                 stream.write((json.dumps(row, default=str, allow_nan=False) + "\n").encode())
         result["outputs"] = {"pairs_sha256": sha256_file(args.pairs_out), "pairs_rows": len(pairs)}
-    Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
+    Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False), encoding="utf-8")
     return result
 
 
@@ -669,7 +692,7 @@ def merge(args):
     Inputs must be distinct cells that scored the same seeds and window; pooling the calibration seed or the
     warm-up window needs ``--allow-diagnostic`` so a diagnostic number is never taken for the held-out one.
     """
-    results = [json.loads(Path(p).read_text()) for p in args.result]
+    results = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.result]
     stale = sorted({r.get("schema") for r in results} - {SCHEMA})
     if stale:
         raise ValueError(f"Merge inputs have schema {stale}, expected {SCHEMA}")
@@ -689,10 +712,13 @@ def merge(args):
         # cells that define a phase differently or select steps differently must not be pooled into one number
         definitions = {json.dumps(r["inputs"].get("phase_ops") or {}, sort_keys=True) for r in results}
         modes = {mode for r in results for mode in (r["inputs"].get("drop_shifted") or {None: None}).values()}
-        if len(definitions) > 1 or len(modes) > 1:
+        # a plain cell times a prefill by the iteration's wall time, a speculative one by the extend device timer
+        speculative = {int(r["inputs"]["timing_config"].get("nextn") or 0) > 0 for r in results}
+        if len(definitions) > 1 or len(modes) > 1 or len(speculative) > 1:
             raise ValueError(
                 "Merge inputs define the forward-pass phases (--mtp-phase-ops) or drop shifted steps "
-                "(--drop-shifted) differently; pooling needs --allow-diagnostic"
+                "(--drop-shifted) differently, or mix plain and speculative cells (their phases are measured "
+                "differently); pooling needs --allow-diagnostic"
             )
     settings = {(tuple(r["seeds"]), r["window"]) for r in results}
     if len(settings) != 1:
@@ -723,7 +749,7 @@ def merge(args):
         "phases": pooled_level("phases", True),
         "iterations": pooled_level("iterations", False),
     }
-    Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
+    Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False), encoding="utf-8")
     return out
 
 

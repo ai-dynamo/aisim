@@ -198,10 +198,23 @@ def test_only_held_out_results_with_matching_rows_become_records(tmp_path):
         writer.build_record(ROWS, {**RESULT, "window": "warmup"}, MANIFEST, **kwargs)
     with pytest.raises(ValueError, match="do not belong"):
         writer.build_record(ROWS, {**RESULT, "label": "other"}, MANIFEST, **kwargs)
-    diagnostic = {**RESULT, "seeds": [42]}
-    rows = [{**r, "seed": 42} for r in ROWS]
-    record, _ = writer.build_record(rows, diagnostic, MANIFEST, allow_diagnostic=True, **kwargs)
+    shard42 = "step-capture/seed42/c8/profiling.jsonl.gz"
+    manifest42 = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "artifact_id": shard42}]}
+    diagnostic = {**RESULT, "seeds": [42], "inputs": {**RESULT["inputs"], "shards": {shard42: "2" * 64}}}
+    rows = [{**r, "seed": 42, "case_id": r["case_id"].replace(":s7:", ":s42:")} for r in ROWS]
+    record, _ = writer.build_record(rows, diagnostic, manifest42, allow_diagnostic=True, **kwargs)
     assert {a.name: a.value for a in record.assumptions}["seed"] == [42]
+    # evidence of another seed must not be labelled with the declared one
+    read_seven = {**diagnostic, "inputs": {**RESULT["inputs"]}}  # declares seed 42 but read the seed 7 shard
+    with pytest.raises(ValueError, match="outside its seeds"):
+        writer.build_record(rows, read_seven, MANIFEST, allow_diagnostic=True, **kwargs)
+    with pytest.raises(ValueError, match="outside its seeds"):
+        writer.build_record(
+            ROWS, {**RESULT, "inputs": {**RESULT["inputs"], "shards": {shard42: "2" * 64}}}, manifest42, **kwargs
+        )
+    relabelled = [{**r, "seed": 42} for r in ROWS]  # rows say seed 42, their case IDs say seed 7
+    with pytest.raises(ValueError, match="do not belong"):
+        writer.build_record(relabelled, diagnostic, manifest42, allow_diagnostic=True, **kwargs)
 
 
 def test_the_timing_configuration_and_phase_patterns_are_part_of_the_prediction_identity(tmp_path):
@@ -401,3 +414,58 @@ def test_systems_paths_that_name_several_revisions_are_refused(tmp_path):
     for order in ((other, SHA), (SHA, other)):  # the estimator reads the first usable root
         with pytest.raises(ValueError, match="several operation-data revisions"):
             writer.build_record(ROWS, result(*order), MANIFEST, **kwargs)
+
+
+def test_the_op_pin_records_whether_a_source_checked_it(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def check(result):
+        record, _ = writer.build_record(ROWS, result, MANIFEST, **kwargs)
+        return next(a for a in record.assumptions if a.name == "op_data_revision_check")
+
+    asserted = check(RESULT)  # systems_paths names no revision and no data pin was recorded
+    assert (asserted.value, asserted.status) == ("asserted by the producer", "estimated")
+    named = {**RESULT["inputs"]["timing_config"], "systems_paths": [f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"]}
+    by_path = check({**RESULT, "inputs": {**RESULT["inputs"], "timing_config": named}})
+    assert (by_path.value, by_path.status) == (["systems_paths"], "verified")
+    by_pin = check({**RESULT, "runtime": {"dataset_revisions": {"op-latency": SHA}}})
+    assert (by_pin.value, by_pin.status) == (["data pin"], "verified")
+
+
+def test_a_local_model_config_is_pinned_as_scored_not_as_exported(tmp_path):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"architectures": ["X"]}')
+    scored = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
+    config = {"nextn": 3, "model": str(checkpoint)}
+    pin = writer.timing_config_pin(config)
+    (checkpoint / "config.json").write_text('{"architectures": ["Y"]}')  # changed after scoring
+    assert writer.timing_config_pin(config) != pin
+    assert writer.timing_config_pin(config, scored) == pin  # the digest recorded at scoring time wins
+    (checkpoint / "config.json").unlink()
+    assert writer.timing_config_pin(config, scored) == pin  # a moved checkpoint keeps its pin
+
+
+def test_the_system_spec_must_belong_to_the_cells_system(tmp_path):
+    h200, b200, bare = tmp_path / "h200_sxm.yaml", tmp_path / "other" / "b200_sxm.yaml", tmp_path / "bare.yaml"
+    b200.parent.mkdir()
+    h200.write_text("data_dir: data/h200_sxm # relative to systems_dir\ngpu: {}\n")
+    b200.write_text("data_dir: data/b200_sxm\ngpu: {}\n")
+    bare.write_text("gpu: {}\n")
+    config = {"system": "h200_sxm"}
+    writer.check_system_spec(config, h200)
+    writer.check_system_spec(config, bare)  # no data_dir: nothing to compare
+    copied = tmp_path / "copy" / "spec.yaml"  # the same spec at another path passes
+    copied.parent.mkdir()
+    copied.write_text(h200.read_text())
+    writer.check_system_spec(config, copied)
+    with pytest.raises(ValueError, match="b200_sxm"):
+        writer.check_system_spec(config, b200)
+
+
+def test_the_pairs_are_parsed_from_the_bytes_that_are_hashed(tmp_path):
+    path = tmp_path / "pairs.jsonl.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as stream:
+        stream.write(json.dumps({"case_id": "\u0410:x"}) + "\n")  # a Cyrillic capital A
+    data = path.read_bytes()
+    assert writer.parse_pairs(data) == writer.read_pairs(path) == [{"case_id": "\u0410:x"}]
