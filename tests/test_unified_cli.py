@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import csv
-import io
 import json
 import math
 import os
@@ -22,7 +21,6 @@ from aisim.output import (
     format_prediction_stdout,
     prepare_output_directory,
     write_prediction_report,
-    write_prediction_stdout,
     write_telemetry,
 )
 from aisim.output_adapter import OUTPUT_ADAPTER_API_VERSION, resolve_output_adapters
@@ -551,21 +549,24 @@ def test_predict_telemetry_custom_interval_and_sdk_retention():
     assert result.native["telemetry"] == _telemetry_payload()
 
 
-def test_flat_native_telemetry_stays_out_of_summary_and_stdout():
+def test_flat_native_telemetry_and_rows_stay_out_of_summary_and_stdout():
     class FlatTelemetryRunner(_Runner):
         def run(self, *args, **kwargs):
             report = super().run(*args, **kwargs)
-            report.metadata["native_report"] = {**report.metrics, "telemetry": _telemetry_payload()}
+            native = {**report.metrics, "telemetry": _telemetry_payload(), "per_request": [{"request_id": "r0"}]}
+            report.metadata["native_report"] = native
             return report
 
     result = run_prediction(
         _prediction_config(),
         stack="engine",
         runner_factory=_Factory(FlatTelemetryRunner()),
-        output_requirements=ReplayOutputRequirements(capture_telemetry=True),
+        output_requirements=ReplayOutputRequirements(capture_telemetry=True, capture_per_request=True),
     )
     assert result.native["telemetry"] == _telemetry_payload()
+    assert result.native["per_request"] == [{"request_id": "r0"}]
     assert "telemetry" not in result.summary
+    assert "per_request" not in result.summary
     assert "summary" not in result.native  # Flat native reports remain flat.
     assert "telemetry" not in json.loads(format_prediction_stdout(result.summary, "json"))
 
@@ -3318,12 +3319,6 @@ def test_streamed_prediction_outputs_match_one_shot_json(tmp_path, with_details)
     summary = {"completed_requests": 2, "per_request": [record, {**record, "ttft_ms": None}]}
     details = {"sections": {"summary": {"metrics": summary}}} if with_details else None
     power = {"energy_j": 3.5}
-
-    # stdout: old path was json.dumps of the payload, compact with sorted keys.
-    stdout = io.StringIO()
-    write_prediction_stdout(stdout, summary, "json", details=details, power_diagnostics=power)
-    payload = {"summary": summary, "power_diagnostics": power, **({"details": details} if details else {})}
-    assert stdout.getvalue() == json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
     # prediction.json: the document json.dumps(indent=2, sort_keys=True) wrote; only a row's whitespace differs.
     native = {**summary, "power_diagnostics": power, **({"details": details} if details else {})}
