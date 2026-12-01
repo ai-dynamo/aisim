@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import combinations, islice, product
+from itertools import combinations, islice, permutations, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -1413,6 +1413,48 @@ def _glm_prefill_origins_fit(
     return False
 
 
+def _glm_prefill_history_fits(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], requests: list[tuple[int, int]]
+) -> bool:
+    """Trace distinct requests backwards from their complete prompt lengths to their available cached prefixes."""
+    prompts, prefixes = zip(*requests, strict=True)
+    positions = {prompts}
+    alternatives = math.comb(MAX_BATCH, 2) - 1
+    for chunks, _, variance in reversed(steps):
+        starts_by_end: dict[int, list[int]] = {}
+        for start, size in chunks:
+            starts_by_end.setdefault(start + size, []).append(start)
+        starts = [start for group in starts_by_end.values() for start in group]
+        following = set()
+        # A deterministic step costs one transition. Bound additional alternatives across the entire history.
+        remaining = alternatives + 1
+        for state in positions:
+            choices = [
+                ([i for i, offset in enumerate(state) if offset == end], len(group))
+                for end, group in starts_by_end.items()
+            ]
+            count = math.prod(math.perm(len(slots), n) for slots, n in choices)
+            if not count:
+                continue
+            remaining -= count
+            if remaining < 0:
+                return True  # Keep the preceding capacity and variance bounds for ambiguous larger histories.
+            # Slots at different end offsets are disjoint. Within one offset each request supplies at most one chunk.
+            for groups in product(*(permutations(slots, n) for slots, n in choices)):
+                active = [i for group in groups for i in group]
+                if not math.isclose(variance, _glm_population_variance([prompts[i] for i in active]), rel_tol=1e-9):
+                    continue
+                before = list(state)
+                for i, start in zip(active, starts, strict=True):
+                    before[i] = start
+                following.add(tuple(before))
+        if not following:
+            return False
+        positions = following
+        alternatives = remaining
+    return any(all(start <= prefix for start, prefix in zip(state, prefixes, strict=True)) for state in positions)
+
+
 def _glm_prefill_partitions_fit(
     steps: list[tuple[list[list[int]], list[set[int]], float]],
     prompts: list[int],
@@ -1902,6 +1944,8 @@ def _validate_glm_rejected_outputs(
             raise ValueError(f"GLM rejected prefill forward contradicts its dispatch: {path}")
         if not _glm_prefill_partitions_fit(prefill_steps, prompts, requests):
             raise ValueError(f"GLM rejected prefill variances require the same prompt twice at one offset: {path}")
+        if requests is not None and not _glm_prefill_history_fits(prefill_steps, requests):
+            raise ValueError(f"GLM rejected prefill variances cannot match one chunk history per request: {path}")
         return indices or {None}
 
     # Each positive output is either a prefill/mixed step (one chunk list), or pure decode
