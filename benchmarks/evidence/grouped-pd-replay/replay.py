@@ -154,7 +154,24 @@ def run(args):
         "tree": subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD^{tree}"], text=True).strip(),
         "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
         "python": sys.version.split()[0],
-        "source_changes": subprocess.check_output(["git", "-C", checkout, "diff", "HEAD", "--stat"], text=True),
+        "source_changes": subprocess.check_output(
+            [
+                "git",
+                "-C",
+                checkout,
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+            ]
+        ).decode("utf-8", "surrogateescape"),
         "control": args.control,
         "control_environment": {
             k: os.environ[k]

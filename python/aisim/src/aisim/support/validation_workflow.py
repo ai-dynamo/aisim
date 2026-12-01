@@ -602,13 +602,12 @@ def check_collection_report(
 
 def _check_replay(path: Path, original: SupportRequest, collection: dict[str, Any], source_plan: Any) -> dict[str, Any]:
     from .finalization import (
-        _finalized_resources,
         _verify_collection,
         finalization_manifest,
         verify_finalized_data,
         verify_finalized_quality,
     )
-    from .runtime import _ordered_runtime_evidence
+    from .runtime import _matches_finalized_resources
     from .validation import _completion_issues, _fpm_artifacts, _prediction_config
 
     report = _json(path)
@@ -646,16 +645,7 @@ def _check_replay(path: Path, original: SupportRequest, collection: dict[str, An
         quality = verify_finalized_quality(manifest)
         if quality is not None:
             verified_manifest["collection_quality"] = quality
-        expected_resources, _ = _finalized_resources(
-            original,
-            observations,
-            verified_manifest,
-            source_references="observation_provenance" in manifest,
-            observation_format=manifest.get("observation_provenance", "source_references"),
-            saved_manifest=manifest,
-        )
-        actual_resources = request.profile_deployment().resources.model_dump(mode="json")
-        if _ordered_runtime_evidence(actual_resources) != _ordered_runtime_evidence(expected_resources):
+        if not _matches_finalized_resources(request, original, observations, verified_manifest, manifest):
             raise ValueError("finalized replay resources differ from verified collection memory")
     request.profile_deployment().resources.require_memory()
     trace = _checked(report["trace"])

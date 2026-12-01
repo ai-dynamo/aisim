@@ -543,13 +543,13 @@ def _profile_parallel_configs(
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
             # Check both roles even if missing warm evidence excludes the first.
             try:
-                prefill_available, decode_available = map(supports_prefix, errors)
                 if validate_transfer:
                     grouped_pd_transfer_requirements(
                         prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
                     )
                 else:
-                    grouped_pd_transfer_evidence(prefill.resources.cache_groups)
+                    grouped_pd_transfer_evidence(prefill.resources.cache_groups, kv_transfer=kv_transfer)
+                prefill_available, decode_available = map(supports_prefix, errors)
             except GroupedTransferUnsupported as error:
                 if require_pinned_pairs or not skip_missing_transfer:
                     raise

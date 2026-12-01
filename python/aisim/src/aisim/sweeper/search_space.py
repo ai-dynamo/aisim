@@ -148,6 +148,12 @@ class BranchSpace:
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
 
+    @property
+    def parallel_pinned(self) -> bool:
+        return len(self.parallel_configs) == 1 and not (
+            self.parallel_independent_choices or self.parallel_independent_log_ranges
+        )
+
 
 def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
     def role_values(prefix: str, role: ReplicaParallelConfig) -> dict[str, int]:

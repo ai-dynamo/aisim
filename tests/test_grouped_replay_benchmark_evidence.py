@@ -474,3 +474,66 @@ def test_per_repeat_cli_measurements(field, value, error):
             verify_cli_run(run, expected, "pd fixture")
     else:
         verify_cli_run(run, expected, "pd fixture")
+
+
+def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_path, monkeypatch):
+    runtime = pytest.importorskip("aisim._runtime")
+    checkout = tmp_path / "checkout"
+    package = checkout / "python/aisim/src/aisim"
+    package.mkdir(parents=True)
+    shutil.copyfile(EVIDENCE.parents[2] / "python/aisim/src/aisim/__init__.py", package / "__init__.py")
+    native = Path(runtime.__file__)
+    shutil.copyfile(native, package / native.name)
+    monkeypatch.setenv("PYTHONPATH", str(package.parent))
+    payload = package / "diagnostic.bin"
+    payload.write_bytes(b"\x00original\r\n")
+
+    def git(*args, **kwargs):
+        return subprocess.run(["git", "-C", checkout, *args], check=True, capture_output=True, **kwargs)
+
+    git("init", "-q")
+    git("add", "python/aisim/src/aisim/diagnostic.bin")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "baseline",
+    )
+    name = next(iter(runpy.run_path(EVIDENCE / "replay.py")["read"](EVIDENCE / "inputs/short.json.gz")))
+
+    def run(label):
+        out = tmp_path / label
+        subprocess.run(
+            [
+                sys.executable,
+                EVIDENCE / "replay.py",
+                "run",
+                "--checkout",
+                checkout,
+                "--out",
+                out,
+                "--suite",
+                "short",
+                "--case",
+                name,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return json.loads((out / "receipt.json").read_bytes())["source_changes"]
+
+    assert run("clean") == ""
+    extra = package / "control.py"
+    extra.write_bytes(b"setting = 1\r\n")
+    git("add", str(extra))
+    payload.write_bytes(b"\x00changed\xfe\r\n")
+    patch = run("diagnostic").encode("utf-8", "surrogateescape")
+    git("apply", "--reverse", "-", input=patch)
+    assert not extra.exists() and payload.read_bytes() == b"\x00original\r\n"
+    git("apply", "-", input=patch)
+    assert extra.read_bytes() == b"setting = 1\r\n" and payload.read_bytes() == b"\x00changed\xfe\r\n"

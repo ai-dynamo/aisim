@@ -260,6 +260,48 @@ def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
         assert pinned[0].handle.inner_suggestion.handle.final_measurement.metrics["objective"].value == 1.0
 
 
+def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(monkeypatch):
+    from vizier import pyvizier as vz
+
+    prefill = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=4, moe_ep=1), replicas=1)
+    decode = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    legal = DisaggParallelConfig(prefill=prefill, decode=decode)
+    branch = BranchSpace(
+        deployment_mode="disagg",
+        parallel_configs=(legal,),
+        supported_backends={legal: frozenset({"vllm"})},
+        knob_choices={"backend": ["vllm"]},
+        parallel_independent_choices={
+            "prefill_tp": (2, 4),
+            "prefill_pp": (1,),
+            "prefill_attention_dp": (1,),
+            "prefill_moe_tp": (4,),
+            "prefill_moe_ep": (1,),
+            "prefill_replicas": (1,),
+        },
+        parallel_custom_choices={"decode": (decode,)},
+        scheduler_domains=(((legal,), {}),),
+    )
+    sampler = make_branch_sampler(branch, study_id="projected-single-topology", algorithm="bayesian", seed=11)
+    designer = sampler._samplers[0]._designer
+    template = designer.suggest(1)[0].parameters.as_dict()
+    proposals = iter((2, 4))
+    monkeypatch.setattr(
+        designer,
+        "suggest",
+        lambda count: [
+            vz.TrialSuggestion(parameters={**template, "prefill_tp": next(proposals)}) for _ in range(count)
+        ],
+    )
+    (miss,) = sampler.suggest(1)
+    assert miss.infeasible_reason
+    sampler.observe_infeasible(miss, miss.infeasible_reason)
+    assert not sampler.exhausted
+    (hit,) = sampler.suggest(1)
+    assert hit.infeasible_reason is None and hit.parallel_config == legal
+    sampler.observe(hit, {"objective": 1.0})
+
+
 def _conditional_branch() -> BranchSpace:
     parallel = ReplicaParallelConfig(
         ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1),

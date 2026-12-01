@@ -1986,14 +1986,14 @@ def grouped_pd_transfer_requirements(
     prefill_deployment, decode_deployment, *, backend_version: str | None, kv_transfer
 ) -> None:
     """Check the transfer evidence for a pair with compatible grouped cache layouts."""
-    grouped_pd_transfer_geometry(prefill_deployment, backend_version=backend_version)
+    grouped_pd_transfer_geometry(prefill_deployment, backend_version=backend_version, kv_transfer=kv_transfer)
     require_runtime_version(decode_deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
+
+
+def grouped_pd_transfer_evidence(groups, *, kv_transfer=None) -> None:
+    """Require the declared per-group transfer sizes of a P/D pair."""
     if kv_transfer is not None and kv_transfer.bytes_per_token != "auto":
         raise ValueError("grouped FPM cache derives kv_transfer.bytes_per_token from its cache groups; set it to auto")
-
-
-def grouped_pd_transfer_evidence(groups) -> None:
-    """Require the declared per-group transfer sizes of a P/D pair."""
     if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
         raise GroupedTransferEvidenceError(
             "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
@@ -2009,8 +2009,19 @@ def grouped_pd_transfer_evidence(groups) -> None:
     ):
         raise GroupedTransferUnsupported(GROUPED_PD_REPLAY_WINDOW_TEXT)
 
+    if any(group.kind == "state" and group.blocks_per_request != 1 for group in groups):
+        raise ValueError("grouped FPM cache P/D requires blocks_per_request=1 for every state group")
+    full_blocks = {
+        group.block_size_tokens for group in groups if group.kind == "attention" and group.sliding_window is None
+    }
+    if len(full_blocks) > 1:
+        raise GroupedTransferUnsupported(
+            "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across "
+            "full-attention groups"
+        )
 
-def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> None:
+
+def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None, kv_transfer=None) -> None:
     """Check the rank-local transfer requirements shared by selected P/D workers."""
     # The versions come first, as in the Rust gate and the prefix-caching rule: no marker makes P/D of another
     # version run.
@@ -2018,17 +2029,7 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
         raise ValueError(GROUPED_PD_VERSION_TEXT)
     require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
     groups = deployment.resources.cache_groups
-    grouped_pd_transfer_evidence(groups)
-    if any(group.kind == "state" and group.blocks_per_request != 1 for group in groups):
-        raise ValueError("grouped FPM cache P/D requires blocks_per_request=1 for every state group")
-    full_blocks = {
-        group.block_size_tokens for group in groups if group.kind == "attention" and group.sliding_window is None
-    }
-    if len(full_blocks) > 1:
-        raise ValueError(
-            "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across "
-            "full-attention groups"
-        )
+    grouped_pd_transfer_evidence(groups, kv_transfer=kv_transfer)
 
 
 def _validate_prediction_prefix_match_unit(engine: EnginePredictionConfig) -> None:

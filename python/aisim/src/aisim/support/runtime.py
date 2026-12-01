@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -341,10 +342,10 @@ def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
         return None
     text = provenance.lstrip(" \t\r\n").removeprefix("\ufeff")
     try:
-        value = json.loads(text)
+        value = json.loads(text, object_pairs_hook=_unique_object)
     except ValueError as error:
-        first = next((c for c in provenance if not c.isspace() and c != "\ufeff"), "")
-        if first in ("{", "["):
+        start = re.sub(r"^[\s\ufeff]+", "", provenance)
+        if start.startswith(("{", "[")) and not re.match(r"^\[[A-Za-z][A-Za-z0-9 _-]*\](?:\s|$)", start):
             raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
         return None
     if not isinstance(value, (dict, list)):
@@ -418,6 +419,7 @@ _LATER_WORKER_FIELDS = (
     "backend_class_groups",
     "backend_selected_names",
     "packed_backend_names_complete",
+    "transfer_widths",
     "backend_name_source",
 )
 
@@ -450,6 +452,7 @@ def _worker_observations(
     include_class_groups: bool = True,
     include_selected_names: bool = True,
     include_class_bounds: bool = True,
+    include_transfer_widths: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -485,6 +488,9 @@ def _worker_observations(
             worker.pop("backend_name_source", None)
             if classes := worker.get("backend_class_count"):
                 classes.pop("upper_bound", None)
+    if not include_transfer_widths:
+        for worker in workers:
+            worker.pop("transfer_widths", None)
     if not include_class_groups:
         for worker in workers:
             worker.pop("backend_class_groups", None)
@@ -552,6 +558,7 @@ def _observed_transfer_settings(
     include_class_groups: bool = True,
     include_selected_names: bool = True,
     include_class_bounds: bool = True,
+    include_transfer_widths: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -582,6 +589,7 @@ def _observed_transfer_settings(
             include_class_groups=include_class_groups,
             include_selected_names=include_selected_names,
             include_class_bounds=include_class_bounds,
+            include_transfer_widths=include_transfer_widths,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -740,12 +748,39 @@ def _has_indexed_cell(manifest: dict[str, Any]) -> bool:
     return indexed
 
 
+def _matches_finalized_resources(
+    request: SupportRequest,
+    source: SupportRequest,
+    observations: list[dict[str, Any]],
+    evidence: dict[str, Any],
+    manifest: dict[str, Any],
+) -> bool:
+    """Compare the complete saved resources with each applicable projection of the verified sources."""
+    from .finalization import _finalized_resources
+
+    actual = _ordered_runtime_evidence(request.profile_deployment().resources.model_dump(mode="json"))
+    observation_format = manifest.get("observation_provenance", "source_references")
+    projections = (False, True) if observation_format == "source_references_v2" else (False,)
+    for previous_layouts in projections:
+        expected, _ = _finalized_resources(
+            source,
+            observations,
+            evidence,
+            source_references="observation_provenance" in manifest,
+            observation_format=observation_format,
+            saved_manifest=manifest,
+            previous_layouts=previous_layouts,
+        )
+        if actual == _ordered_runtime_evidence(expected):
+            return True
+    return False
+
+
 def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
     """Revalidate source files and the exact runtime binding of an imported draft."""
     manifest = runtime_probe_manifest(request)
     if manifest is None:
         from .finalization import (
-            _finalized_resources,
             _verify_collection,
             finalization_manifest,
             verify_finalized_quality,
@@ -777,22 +812,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             )
             if quality is not None:
                 evidence["collection_quality"] = quality
-            actual = _ordered_runtime_evidence(request.profile_deployment().resources.model_dump(mode="json"))
-            observation_format = finalized.get("observation_provenance", "source_references")
-            projections = (False, True) if observation_format == "source_references_v2" else (False,)
-            for previous_layouts in projections:
-                expected, _ = _finalized_resources(
-                    original,
-                    observations,
-                    evidence,
-                    source_references="observation_provenance" in finalized,
-                    observation_format=observation_format,
-                    saved_manifest=finalized,
-                    previous_layouts=previous_layouts,
-                )
-                if actual == _ordered_runtime_evidence(expected):
-                    break
-            else:
+            if not _matches_finalized_resources(request, original, observations, evidence, finalized):
                 raise ValueError("finalized runtime resources differ from verified formal observations")
             launch = source["provenance"]["launch"]
             if _request_launch(request, launch) != launch:
@@ -861,6 +881,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 include_class_groups=not _old_worker_projection(workers, ("backend_class_groups",)),
                 include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
                 include_class_bounds=_has_selected_class_bounds(workers),
+                include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
             )
             if "worker_observations" in fresh:
                 fresh["worker_observations"].sort(key=_json)

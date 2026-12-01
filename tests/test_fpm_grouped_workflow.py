@@ -2672,6 +2672,8 @@ def test_warm_grouped_pd_search_compares_transfer_peers_before_installed_build(
         (' \ufeff{"runtime_settings":{"model_config":{"dtype":"torch.float16"}}}', False, "matching model_dtype"),
         ('\ufeff{"runtime_settings":{"model_config":{"dtype":"torch.bfloat16"}}}', True, None),
         ("historical worker memory log", True, None),
+        ("[archived] operator note", True, None),
+        ('[{"note":"archived"}]', True, "structured runtime memory provenance"),
     ],
 )
 def test_grouped_pd_runtime_provenance_reaches_predict_and_search(
@@ -7092,18 +7094,22 @@ def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
                 assert engine_args["max_num_seqs"] == sequences
 
 
-def test_mixed_search_keeps_aggregate_when_only_grouped_pd_windows_are_unsupported(
-    grouped_case,
-):
+@pytest.mark.parametrize("geometry,error", [("window", "sliding-window"), ("full", "one block_size_tokens")])
+def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupported(grouped_case, geometry, error):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search_space import enumerate_branches
 
     original, root = grouped_case
     profile = _with_transfer_markers(original)
     for deployment in profile["deployments"]:
-        for group in deployment["resources"]["cache_groups"]:
-            if group.get("sliding_window"):
-                group["prefix_cacheable"] = False
+        groups = deployment["resources"]["cache_groups"]
+        if geometry == "window":
+            for group in groups:
+                if group.get("sliding_window"):
+                    group["prefix_cacheable"] = False
+        else:
+            groups[0]["block_size_tokens"] = 16
+            groups.append({**groups[0], "name": "other_full", "block_size_tokens": 32})
     raw = {
         **_pd_search(profile, root),
         "deployment_mode": ["agg", "disagg"],
@@ -7113,19 +7119,34 @@ def test_mixed_search_keeps_aggregate_when_only_grouped_pd_windows_are_unsupport
     }
     workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
     config = SmartSearchConfig(search_space=raw, workload=workload)
-    with pytest.warns(UserWarning, match="disagg.*skipped.*sliding-window"):
+    with pytest.warns(UserWarning, match=f"disagg.*skipped.*{error}"):
         assert [b.deployment_mode for b in enumerate_branches(config, max_seq_len=128)] == ["agg"]
-    with pytest.raises(ValueError, match="sliding-window"):
+    with pytest.raises(ValueError, match=error):
         SmartSearchConfig(search_space={**raw, "deployment_mode": ["disagg"]}, workload=workload)
+    pin = {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}
+    with pytest.raises(ValueError, match=error):
+        SmartSearchConfig(
+            search_space={**raw, "parallel_configs_by_mode": {"disagg": [{"prefill": pin, "decode": pin}]}},
+            workload=workload,
+        )
+    with pytest.raises(ValueError, match=error):
+        CorePredictionConfig.model_validate(_pd_prediction(profile, root))
+    with pytest.raises(ValueError, match="set it to auto"):
+        SmartSearchConfig(search_space={**raw, "kv_transfer_bytes_per_token": 8}, workload=workload)
 
 
 def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
     grouped_case,
 ):
+    from unittest.mock import Mock
+
+    from aisim.runner import EngineReplayRunnerFactory
     from aisim.sweeper.config import SmartSearchConfig
-    from aisim.sweeper.kv_load import InfeasibleKVCapacity, check_grouped_window_startup
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim.sweeper.result import ReasonCategory
     from aisim.sweeper.sample import unroll_sample
     from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search import _materialize_one
     from aisim.sweeper.search_space import enumerate_branches
 
     original, root = grouped_case
@@ -7167,6 +7188,8 @@ def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
     workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
     config = SmartSearchConfig(search_space=raw, workload=workload)
     (branch,) = enumerate_branches(config)
+    resolver = Mock(spec=ForwardPassEstimatorResolver)
+    resolver.resolve_candidate.return_value = {}
     seen = set()
     for row in RandomBranchSampler(branch, seed=42).suggest(32):
         sample = unroll_sample(
@@ -7179,21 +7202,23 @@ def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
             sample["prefill_gpu_memory_utilization"],
         )
         seen.add(key)
+        prepared, failure = _materialize_one(
+            row.selection,
+            row.parallel_config,
+            config=config,
+            goal=config.goal,
+            providers={},
+            provider_plans={},
+            runner_factory=EngineReplayRunnerFactory(),
+            estimator_resolver=resolver,
+        )
         if key == (128, 0.5):
-            with pytest.raises(InfeasibleKVCapacity):
-                check_grouped_window_startup(
-                    sample,
-                    config.search_space,
-                    row.parallel_config,
-                    shared["backend_version"],
-                )
+            assert prepared is None
+            assert (failure.outcome, failure.reason_category) == ("infeasible", ReasonCategory.KV_CAPACITY)
+            assert "selected prefill chunk at its memory fraction" in failure.reason
         else:
-            check_grouped_window_startup(
-                sample,
-                config.search_space,
-                row.parallel_config,
-                shared["backend_version"],
-            )
+            assert failure is None, failure
+            assert prepared.replay_spec is not None
     assert seen == {(64, 0.5), (64, 1.0), (128, 0.5), (128, 1.0)}
     raw.update(
         prefill_gpu_memory_utilization=[0.5],

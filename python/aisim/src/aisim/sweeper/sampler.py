@@ -228,7 +228,7 @@ class VizierBranchSampler:
         self._decoders: dict[str, Callable[[Any], Any]] = {}
         self._constants: dict[str, Any] = {}
         self._parallel_projector = ParallelConfigProjector(branch)
-        self._parallel_pinned = len(branch.parallel_configs) == 1 and not branch.parallel_independent_choices
+        self._parallel_pinned = branch.parallel_pinned
 
         problem = vz.ProblemStatement()
         root = problem.search_space.root
@@ -439,7 +439,7 @@ class RandomBranchSampler:
             return self._domain_arms(branch, seed)
         self._rng = random.Random(seed)
         self._projector = ParallelConfigProjector(branch)
-        self._parallel_pinned = len(branch.parallel_configs) == 1 and not branch.parallel_independent_choices
+        self._parallel_pinned = branch.parallel_pinned
         self._domains = []
         for name, choices in branch.knob_choices.items():
             if name == "backend":
@@ -684,7 +684,7 @@ class SeededBayesianBranchSampler:
         self._decoders: dict[str, Callable[[Any], Any]] = {}
         self._constants: dict[str, Any] = {}
         self._parallel_projector = ParallelConfigProjector(branch)
-        self._parallel_pinned = len(branch.parallel_configs) == 1 and not branch.parallel_independent_choices
+        self._parallel_pinned = branch.parallel_pinned
         self._next_trial_id = 1
         self._active: dict[int, Any] = {}
 
@@ -933,7 +933,7 @@ class ConditionalBranchSampler:
         self._used_fixed_arms: set[int] = set()
         for arm_id, arm in _expand_conditional_arms(branch):
             if (
-                len(arm.parallel_configs) == 1
+                arm.parallel_pinned
                 and all(len(values) == 1 for values in arm.knob_choices.values())
                 and not arm.integer_ranges
                 and not arm.float_ranges

@@ -6498,6 +6498,7 @@ def test_archived_sd_glm_probe_imports_memory_without_nixl_transfer_bytes(tmp_pa
 @pytest.mark.parametrize("fault", ["sd", "missing-source", "patched-source", "wrong-shape", "wrong-size"])
 def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_path, fault):
     from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
 
     path, launches = observation_fixture(tmp_path, layout="glm_tp4")
 
@@ -6531,13 +6532,15 @@ def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_
         for group, width in zip(resources["cache_groups"], LIVE_TRANSFER_BYTES, strict=True)
     ]
     FpmResourceProfile.model_validate({**resources, "cache_groups": declared})
-    evidence = (resources["runtime_memory"]["provenance"], None, "auto")
-    _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(resources["cache_groups"]))
-    if fault in ("wrong-shape", "wrong-size"):
-        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+    compact = _merge_resources([resources], {}, source_references=True)
+    for profile in (resources, compact):
+        evidence = (profile["runtime_memory"]["provenance"], None, "auto")
+        _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(resources["cache_groups"]))
+        if fault in ("wrong-shape", "wrong-size"):
+            with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
+        else:
             _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
-    else:
-        _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
     assert ("source" if fault.endswith("source") else "DS convolution") in result["transfer_bytes_reason"]
 
 
@@ -6866,6 +6869,7 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
 @pytest.mark.parametrize("peer", ["different", "unmeasured"])
 def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase, peer):
     from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
 
     path, launches = observation_fixture(tmp_path, layout="glm_tp4")
     resources = runtime_observations.validate_observation_phase(
@@ -6892,16 +6896,23 @@ def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, 
     for artifact in provenance["artifacts"]:
         data = (path.parent / artifact["path"]).read_bytes()
         artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
-    evidence = (json.dumps(provenance), None, "auto")
     legacy = [{k: v for k, v in group.items() if k != "transfer_bytes_per_block"} for group in groups]
-    _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(legacy))
-    for widths in [LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]]:
-        declared = [{**group, "transfer_bytes_per_block": n} for group, n in zip(legacy, widths, strict=True)]
-        if peer == "unmeasured" and widths == LIVE_TRANSFER_BYTES:
-            _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
-        else:
-            with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+    cell = {
+        **resources,
+        "cache_groups": legacy,
+        "runtime_memory": {**resources["runtime_memory"], "provenance": json.dumps(provenance)},
+    }
+    compact = _merge_resources([cell], {}, source_references=True)
+    for profile in (cell, compact):
+        evidence = (profile["runtime_memory"]["provenance"], None, "auto")
+        _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(legacy))
+        for widths in [LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]]:
+            declared = [{**group, "transfer_bytes_per_block": n} for group, n in zip(legacy, widths, strict=True)]
+            if peer == "unmeasured" and widths == LIVE_TRANSFER_BYTES:
                 _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
+            else:
+                with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                    _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
 
 
 def _stock_probe_record(observer, kind):

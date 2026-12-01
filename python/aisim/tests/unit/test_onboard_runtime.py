@@ -2068,6 +2068,48 @@ def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, cap
     check_plan(SupportRequest.from_yaml(root / "request.yaml"), root)
 
 
+def test_checkpoint_rejects_duplicate_probe_configuration_with_the_valid_value_last(tmp_path, capsys):
+    from aisim.support.runtime import verify_runtime_profile
+
+    checkpoint, _, request, _ = _imported(tmp_path, capsys)
+    draft = request.model_dump(mode="json", exclude_none=True)
+    memory = draft["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]
+    assert json.loads(memory["provenance"])["configuration"] == "tp2"
+    memory["provenance"] = '{"configuration":"different",' + memory["provenance"].lstrip()[1:]
+    with pytest.raises(ValueError, match="duplicate config JSON key: configuration"):
+        verify_runtime_profile(SupportRequest.model_validate(draft))
+    before = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="duplicate config JSON key: configuration"):
+        save_checkpoint(
+            checkpoint,
+            patch={"configurations": {"tp2": {"draft_request": draft}}},
+            expected_revision=_load(checkpoint).revision,
+            accept=["tp2"],
+        )
+    assert checkpoint.read_bytes() == before
+
+
+def test_checkpoint_preserves_and_replaces_a_bracketed_operator_note(tmp_path, capsys):
+    checkpoint, _, _, _ = _imported(tmp_path, capsys)
+    saved = json.loads(checkpoint.read_bytes())
+    draft = saved["configurations"]["tp2"]["draft_request"]
+    memory = draft["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]
+    memory["provenance"] = "[archived] operator note"
+    _write(checkpoint, saved)
+    draft["workload"]["request_count"] += 1
+    for note in ("[archived] operator note", "new note"):
+        memory["provenance"] = note
+        state, _ = save_checkpoint(
+            checkpoint,
+            patch={"configurations": {"tp2": {"draft_request": draft}}},
+            expected_revision=_load(checkpoint).revision,
+            accept=[],
+        )
+        persisted = SupportRequest.model_validate(state.configurations["tp2"].draft_request)
+        assert persisted.profile_deployment().resources.runtime_memory.provenance == note
+        assert persisted.workload.request_count == draft["workload"]["request_count"]
+
+
 def test_profile_edit_preserves_measured_values_and_requires_fresh_probe_for_settings(tmp_path, capsys):
     from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile
 
@@ -4682,14 +4724,39 @@ def _finalized(tmp_path, capsys, request, root):
     return SupportRequest.from_yaml(target / "request.yaml")
 
 
-@pytest.mark.parametrize("previous_layouts", [False, True])
-def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
-    tmp_path, capsys, monkeypatch, previous_layouts
+@pytest.mark.parametrize("historical", [False, True])
+def test_verified_v2_probe_keeps_measured_widths_and_reads_the_previous_projection(
+    tmp_path, capsys, monkeypatch, historical
 ):
     from aisim.support import runtime
 
+    original = runtime._worker_observations
+    with monkeypatch.context() as writer:
+        if historical:
+            writer.setattr(
+                runtime,
+                "_worker_observations",
+                lambda *args, **kwargs: original(*args, **{**kwargs, "include_transfer_widths": False}),
+            )
+        _, _, request, _ = _imported(tmp_path, capsys, layout="glm_tp4", tp=4)
+    verified = runtime.verify_runtime_profile(request)
+    manifest = runtime.runtime_probe_manifest(request)
+    snapshot = manifest["nixl_observation"]
+    workers = snapshot["worker_observations"]
+    assert workers and any("transfer_widths" in row for row in workers) == (not historical)
+    if not historical:
+        measured = next(row["transfer_widths"]["measured"] for row in workers if "transfer_widths" in row)
+        measured[0] += 1
+        snapshot["worker_observations_sha256"] = runtime._worker_observation_digest(
+            snapshot, verified["provenance"], manifest, draft=True
+        )
+        request.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+        with pytest.raises(ValueError, match="saved NIXL settings differ"):
+            runtime.verify_runtime_profile(request)
+
+
+def _use_scheduler_layout_campaign(monkeypatch):
     campaign = _campaign
-    project = runtime._worker_observations
 
     def scheduler_layout(*args, **kwargs):
         checkpoint, index, launch = campaign(*args, **kwargs)
@@ -4700,9 +4767,19 @@ def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
         )
         return checkpoint, index, launch
 
+    monkeypatch.setattr(sys.modules[__name__], "_campaign", scheduler_layout)
+
+
+@pytest.mark.parametrize("previous_layouts", [False, True])
+def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
+    tmp_path, capsys, monkeypatch, previous_layouts
+):
+    from aisim.support import runtime
+
+    project = runtime._worker_observations
     with monkeypatch.context() as old:
         if previous_layouts:
-            old.setattr(sys.modules[__name__], "_campaign", scheduler_layout)
+            _use_scheduler_layout_campaign(old)
         old.setattr(
             runtime,
             "_worker_observations",
