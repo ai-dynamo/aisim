@@ -941,7 +941,8 @@ def test_only_the_per_cell_result_of_score_becomes_a_record(tmp_path, monkeypatc
     pooled = tmp_path / "merged.json"
     pooled.write_text(json.dumps(merged))
     command = [
-        "--pairs", str(pairs), "--manifest", str(tmp_path / "unused.json"), "--dataset-revision", SHA,
+        "--pairs", str(tmp_path / "no-such-pairs.jsonl.gz"), "--manifest", str(tmp_path / "unused.json"),
+        "--dataset-revision", SHA,
         "--code-version", SHA,
         "--op-latency-pin", str(tmp_path / "unused-pin.json"), "--evaluator-revision", SHA,
         "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",

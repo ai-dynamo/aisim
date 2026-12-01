@@ -605,8 +605,8 @@ def main(argv=None):
     started = time.monotonic()
     import tempfile
 
+    result = check_result(json.loads(args.result.read_text(encoding="utf-8")))  # refused before the pairs are read
     pairs_bytes = args.pairs.read_bytes()  # one read: the exported rows are the bytes that were hashed
-    result = check_result(json.loads(args.result.read_text(encoding="utf-8")))
     spec, spec_digest = read_system_spec(
         args.system_spec
     )  # one read: the hardware check and the digest see the same file
