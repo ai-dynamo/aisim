@@ -2031,6 +2031,47 @@ def test_the_self_test_expects_the_cached_counts_of_the_page_size(tmp_path):
     assert [len(call.prompts[0]) for call in free[:6]] == [unit, unit, 2 * unit, 2 * unit + 7, 2 * unit + 7, unit]
 
 
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_an_engine_that_runs_one_request_at_a_time_passes_the_self_test_with_single_requests(tmp_path, mode):
+    # ``--fpm-max-num-seqs 1`` gives the engine a running-request limit of 1. No call of two requests fits such
+    # an engine, and its grid holds points of one request only.
+    fake = _start(tmp_path, mode, limits=_limits(1, max_running_requests=1))
+
+    assert (fake.run.status, fake.run.reason) == ("complete", None)
+    assert fake.built.points and {point.batch_size for point in fake.built.points} == {1}
+    # Every call of the self-test (benchmark id 0, before the warm-up) held one request, and all four checks
+    # ran: the two free calls, the seed and the shot of the aligned prefix, and the unaligned prompt twice.
+    unit = 16
+    free = [call for call in fake.engine.calls if call.key[0] == 0]
+    assert [[len(prompt) for prompt in call.prompts] for call in free[:6]] == [
+        [unit],
+        [unit],
+        [2 * unit],
+        [2 * unit + 7],
+        [2 * unit + 7],
+        [unit],
+    ]
+    producer = fake.payload()["producer"]
+    assert producer["self_test"] == list(driver.SELF_TEST_CHECKS)
+    # One slot and two free prompts for the self-test, where a pair takes two slots and four free prompts.
+    pair = _start(tmp_path / "pair", mode).payload()["producer"]["first_token_need"]
+    assert pair["self_test_free_prompts"] == 4
+    assert producer["first_token_need"]["self_test_free_prompts"] == 2
+    if mode == "prefill":
+        assert producer["first_token_need"]["slots"] == 1
+
+
+def test_a_self_test_call_that_one_request_does_not_fit_fails_in_the_words_of_one_request(tmp_path):
+    # One running request, and a chunk budget below one cached unit: not even one request of 16 tokens fits.
+    fake = _start(tmp_path, limits=_limits(1, max_running_requests=1, chunked_prefill_size=8))
+
+    assert fake.run.reason == (
+        "self_test_failed: batch_shape: the limits of this engine do not admit one request of 16 tokens in one "
+        "extend batch: chunk_budget"
+    )
+    assert fake.engine.calls == []
+
+
 def test_limits_that_do_not_admit_a_self_test_call_fail_the_self_test(tmp_path):
     # A chunk budget of one cached unit holds one request of 16 tokens, not two.
     fake = _start(tmp_path, limits=_limits(1, chunked_prefill_size=16))
@@ -2547,6 +2588,23 @@ def test_a_text_run_of_a_small_grid_passes_the_validator_and_the_gate(tmp_path, 
     assert len(free) == 7 and len(whole) > 8
     for call in whole:
         assert all(_is_fake_text(prompt[1:]) for prompt in call.prompts)
+    if mode == "prefill":
+        # The one new token of a shot with one new token, the only token its timed batch computes for a
+        # request, is text: with no cached tokens the whole prompt, and after a cached prefix the token that
+        # follows it. The engine's cache model reported the planned count for each of them, warm and measured.
+        one_new = {point.benchmark_id: point for point in built.points if point.new_tokens == 1}
+        assert {point.cached_tokens > 0 for point in one_new.values()} == {False, True}
+        shots = [call for call in fake.engine.calls if call.key[0] in one_new and call.key[1] in ("warm", "meas")]
+        assert len(shots) == 2 * len(one_new)
+        for call in shots:
+            cached = one_new[call.key[0]].cached_tokens
+            assert all(len(prompt) == cached + 1 and _is_fake_text(prompt[-1:]) for prompt in call.prompts)
+        # A shot of more new tokens still has one allocated id in the place of its first new token.
+        wider = {point.benchmark_id: point for point in built.points if point.new_tokens > 1}
+        for call in fake.engine.calls:
+            if call.key[0] in wider and call.key[1] == "meas":
+                first_new = wider[call.key[0]].cached_tokens
+                assert all(TOKEN_LOW <= prompt[first_new] < TOKEN_HIGH for prompt in call.prompts)
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
@@ -2806,7 +2864,10 @@ def test_a_text_run_with_two_ranks_passes_the_validator_and_the_gate(tmp_path, m
     for call in whole:
         assert all(_is_fake_text(prompt[1:]) for prompt in call.prompts)
     for call in fake.engine.calls:
-        assert all(own != other for own, other in zip(call.prompts[0::2], call.prompts[1::2], strict=True))
+        pairs = zip(call.prompts[0::2], call.prompts[1::2], strict=True)
+        # A prompt of one token of text can be the same on both ranks: the FAKE conversations begin with the
+        # same ids, and each rank has a cache of its own.
+        assert all(own != other for own, other in pairs if len(own) > 1)
 
 
 # -- placement

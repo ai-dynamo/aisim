@@ -136,7 +136,21 @@ over from a block stay with the stream, so its ``i``-th token does not depend on
 
 With a text pool the three content streams (``slot``, ``shot`` and ``zero``) are text chains with the same keys
 and the same meaning; the two allocation streams (``rot`` and ``off``) stay streams of token ids, and the first
-tokens are allocated as above. The text chain ``(kind, *parts)`` of a pool with ``N`` conversations:
+tokens are allocated as above, with one exception.
+
+The exception is a prefill shot of ONE new token (``n == 1``) of a plan with a text pool. Its one new token is
+the only token the timed batch computes for the request, and it is text; no token is allocated for it:
+
+* with ``k > 0`` the prompt is ``seq[:k + 1]``: the new token is the slot's own next token ``seq[k]``, and the
+  warm shot, the measured shot and a re-stage are the same prompt;
+* with ``k == 0`` the prompt is the first token of a text chain of its own, ``("one", rank, j)``, where ``j``
+  counts the earlier prompts of this kind on the rank. Two of them can be the same token.
+
+Both rest on one rule of SGLang: at most ``input_len - 1`` tokens of a prompt are reported cached ("Checked
+against"), so the last token of a prompt is computed whatever the cache holds, also when the same prompt was
+sent before. A plan without a pool allocates the new token of such a shot as it does for every other shot.
+
+The text chain ``(kind, *parts)`` of a pool with ``N`` conversations:
 
 * It draws conversation indices from a counter stream built as above, over ``[0, N)`` in the place of the
   token range (a word ``w`` is used when ``w < (2**32 // N) * N`` and gives the index ``w % N``), whose block
@@ -164,9 +178,18 @@ Invariants (the correctness argument; each one is tested)
 * I1 prefix property: ``slot_prefix(r, s, x)`` is a prefix of ``slot_prefix(r, s, y)`` for ``x <= y``.
 * I2 for ``k > 0``: within one ``(rank, slot, k)`` all first suffix tokens are pairwise distinct and none
   equals ``seq[k]``. So a shot matches the slot's stored prefix up to ``k`` and then leaves every stored
-  path: deeper seeds continue with ``seq[k]``, earlier shots with another first suffix token.
+  path: deeper seeds continue with ``seq[k]``, earlier shots with another first suffix token. A shot of one
+  new token of a text plan has no first suffix token and stays on the slot's path: it is ``seq[:k + 1]``,
+  and its count is ``k`` because the last token of a prompt is never reported cached. What it stores is a
+  prefix of the slot's own sequence, as a deeper seed stores it.
 * I3 zero-cached prompts: on one rank their first tokens are pairwise distinct and distinct from the first
-  token of every slot sequence of that rank. Nothing stored can match their first page.
+  token of every slot sequence of that rank. Nothing stored can match their first page. A zero-cached
+  prompt of one token of a text plan has no allocated first token; its count is 0 because its one token is
+  its last. At page size 1 it stores that token, which no allocation owns. The plan keeps the tokens these
+  prompts were, per rank, and never gives one of them to a later zero-cached prompt as its first token: the
+  allocation passes it over. A slot whose first token is such a token is not passed over, and need not be:
+  the stored token is then a prefix of the slot's own sequence, and no count of a slot depends on how much
+  of its sequence is stored beyond what its seeds stored.
 * I4 every allocated token and every token drawn from a stream is in ``[token_low, token_high)``. A token of
   a text chain is in the range of its pool, which holds the token range and can be wider: a text keeps the
   ids its tokenizer gave it, a special or added id among them.
@@ -175,7 +198,9 @@ Invariants (the correctness argument; each one is tested)
   counts earlier prompts of the same kind. ``slot_prefix(r, s, x)`` is the same list whatever was requested
   before it. Two plans with the same seed and the same call sequence produce identical output; another
   seed changes the content. With a text pool the content is a pure function of the seed, the pool (its
-  conversations in their order) and the same indices.
+  conversations in their order) and the same indices. There, ``j`` of a zero-cached prompt of two or more
+  tokens also counts the first tokens that were passed over before it (I3), so it follows the one-token
+  prompts issued earlier on the rank as well.
 * I6 slot first tokens: on one rank the first tokens of all slot sequences are pairwise distinct. With I3,
   every prompt of a rank starts with a token owned by exactly one slot or one zero-cached prompt, so the
   stored paths of one slot never lie on the path of another prompt.
@@ -191,7 +216,9 @@ page size, so the invariants always hold.
 Conditions on the caller
 ------------------------
 * A prompt returned by ``prefill_prompt`` or ``free_prompt`` is submitted at most once (a second
-  submission would find itself in the cache).
+  submission would find itself in the cache). A shot of one new token of a text plan is the exception: every
+  call returns the prompt for one submission, and the calls for one ``(rank, slot, k)`` return the same
+  prompt, whose count does not depend on the cache holding it.
 * Every prompt is submitted to the rank it was issued for and to no other rank.
 * A seed has finished before the shots that rely on it are submitted.
 * The cached length of a prefill shot is a multiple of the engine's page size (the grid module plans only
@@ -240,7 +267,8 @@ Conditions on the caller
   compare before the sweep. A pool may not change once a plan was built on it: the plan freezes it.
 * One allocated token per prompt part is not text. The first token of a slot sequence, the first token of a
   zero-cached prompt and the first suffix token of a shot come from the token range, as they do without a
-  pool; only the tokens after them are text. The deviation note at ``ContentPlan`` says what that costs.
+  pool; only the tokens after them are text. A shot of one new token is the exception ("Content layout"):
+  its new token is text. The deviation note at ``ContentPlan`` says what the allocated tokens cost.
 
 Known limit, enforced
 ---------------------
@@ -669,14 +697,15 @@ class _SlotSequence:
 #   time does not depend on token values. For a model with expert layers the experts a token is routed to
 #   depend on content, so seeded ids would route as uniform random ids do and not as text does; this module
 #   cannot tell which model is served, so the caller must give such a model a text pool. With a pool the
-#   allocated tokens are at most two positions of a prompt whose other tokens are text (a prompt of one token
-#   is its allocated token alone). A prefill shot, however, is timed over its new tokens only, and the first
-#   of them is always an allocated one: one in ``new`` of the tokens per request that the timed batch
-#   computes is not text. With ``new == 1``, a value every generated prefill grid holds, the timed batch
-#   computes allocated ids only, which are routed as ids picked without regard to text are, after a text
-#   prefix when ``cached > 0``. Whether that changes the time of a prefill batch was not measured for any
-#   ``new``. For decode runs, whose timed steps compute generated tokens, no effect on the routing of a batch
-#   is expected; that was not measured either.
+#   allocated tokens are at most two positions of a prompt whose other tokens are text (a free prompt of one
+#   token is its allocated token alone). A prefill shot, however, is timed over its new tokens only, and with
+#   two or more new tokens the first of them is an allocated one: one in ``new`` of the tokens per request
+#   that the timed batch computes is not text. With ``new == 1``, a value every generated prefill grid holds,
+#   that would be every token the timed batch computes, so such a shot takes its one new token from the text
+#   and allocates none ("Content layout"; SGLang never reports the last token of a prompt as cached, which
+#   keeps its count exact). Whether an allocated first new token changes the time of a prefill batch was not
+#   measured for any ``new``. For decode runs, whose timed steps compute generated tokens, no effect on the
+#   routing of a batch is expected; that was not measured either.
 # - Sources: AISim's existing SGLang producer (collector/fpm_forward/sglang_native_fpm.py) also sends seeded
 #   ids, drawn by collector/glm53flash_attention_tokens.py with the same method (a SHA-256 counter stream
 #   with rejection sampling). The text recipe and the chain follow Dynamo's vLLM self-benchmark, as the module
@@ -684,8 +713,10 @@ class _SlotSequence:
 #   prompt (_bench_synthetic_token_ids); a plan with a pool takes every prompt from text, the seeds, the
 #   warm-up and the self-tests included.
 # - Retire by: for the seeded source, building every plan on a text pool; the caller decides which cells get
-#   one. For the allocated tokens, a way to keep the cached counts exact without them. None is known: at page
-#   size 1 one token of text that repeats a stored token is one cached token more than planned.
+#   one. For the allocated tokens, a way to keep the cached counts exact without them. One is known for the
+#   last token of a prompt only, and a shot of one new token uses it. For a first new token that other new
+#   tokens follow none is known: at page size 1 one token of text that repeats a stored token is one cached
+#   token more than planned.
 class ContentPlan:
     """Deterministic prompts for one benchmark run; see the module docstring for the layout and the proof.
 
@@ -738,7 +769,11 @@ class ContentPlan:
         self._slots: dict[tuple[int, int], _SlotSequence] = {}
         self._rotations: dict[int, int] = {}  # rank -> a (a memo: the value is a pure function of the seed)
         self._highest_slot: dict[int, int] = {}  # rank -> highest slot index with a sequence
-        self._zero_cached_issued: dict[int, int] = {}  # rank -> zero-cached prompts issued (prefill and free)
+        # rank -> first tokens of zero-cached prompts used up (prefill and free): the prompts issued, and the
+        # first tokens that were passed over because a one-token prompt of text had stored them
+        self._zero_cached_issued: dict[int, int] = {}
+        self._one_token_issued: dict[int, int] = {}  # rank -> one-token zero-cached prompts of text issued
+        self._one_tokens: dict[int, set[int]] = {}  # rank -> the tokens those prompts were
         self._shots_issued: dict[tuple[int, int, int], int] = {}  # (rank, slot, k) -> shots issued
         self._decode_prompt_lengths: dict[tuple[int, int], set[int]] = {}  # (rank, slot) -> decode prompt lengths
         self._counts = dict.fromkeys(
@@ -833,19 +868,49 @@ class ContentPlan:
         return sequence.tokens
 
     def _zero_cached_prompt(self, rank: int, length: int) -> list[int]:
-        """Issue the next zero-cached prompt of the rank (one counter for prefill and free prompts)."""
+        """Issue the next zero-cached prompt of the rank (one counter for prefill and free prompts).
+
+        A first token that a one-token prompt of text was (``_one_text_token``) is passed over and given to
+        no prompt: at page size 1 that prompt stored it, and a prompt that started with it would report one
+        cached token. A token passed over is used up like an issued one.
+        """
         issued = self._zero_cached_issued.get(rank, 0)
         slots_in_use = self._highest_slot.get(rank, -1) + 1
-        if slots_in_use + issued + 1 > self._vocab_size:
-            raise ValueError(
-                f"first tokens exhausted on rank {rank}: {slots_in_use} slot(s) in use and {issued} zero-cached "
-                f"prompt(s) already issued fill the range of {self._vocab_size} token ids"
-            )
-        first_token = self._token_low + (self._rotation(rank) - 1 - issued) % self._vocab_size
+        stored = self._one_tokens.get(rank, ())
+        while True:
+            if slots_in_use + issued + 1 > self._vocab_size:
+                raise ValueError(
+                    f"first tokens exhausted on rank {rank}: {slots_in_use} slot(s) in use and {issued} zero-cached "
+                    f"prompt(s) already issued fill the range of {self._vocab_size} token ids"
+                )
+            first_token = self._token_low + (self._rotation(rank) - 1 - issued) % self._vocab_size
+            if first_token not in stored:
+                break
+            issued += 1
         # A text chain that is too short raises here, before the prompt is counted as issued.
         tail = self._content_stream("zero", rank, issued).take(length - 1)
         self._zero_cached_issued[rank] = issued + 1
         return [first_token, *tail]
+
+    def _one_text_token(self, rank: int) -> list[int]:
+        """Issue the next zero-cached prompt of ONE token of a plan with a text pool: one token of text.
+
+        SGLang reports at most ``input_len - 1`` tokens of a prompt as cached (module docstring, "Checked
+        against"), so a prompt of one token is computed whole whatever the cache holds. It needs no allocated
+        first token to keep its cached count at 0, and its one token, the only one the timed batch computes
+        for it, can be text. The token is the first one of a chain of its own, ``("one", rank, j)``, where
+        ``j`` counts the earlier prompts of this kind on the rank. Two such prompts can be the same token.
+
+        The prompt takes no first token from the allocation. What it stores at page size 1, its one token,
+        is kept here, and ``_zero_cached_prompt`` passes that token over from then on (I3).
+        """
+        issued = self._one_token_issued.get(rank, 0)
+        # A pool holds at least one conversation; one without a token raises here, before anything changes.
+        self._check_text_supply("one", (rank, issued), 1)
+        token = self._content_stream("one", rank, issued).take(1)[0]
+        self._one_token_issued[rank] = issued + 1
+        self._one_tokens.setdefault(rank, set()).add(token)
+        return [token]
 
     def _check_not_after_decode(self, rank: int, slot: int, cached: int) -> None:
         """The known limit (module docstring): refuse a shot whose prefix ends inside a decode run's tail.
@@ -894,13 +959,22 @@ class ContentPlan:
 
         Each call is one shot and advances a counter, so the warm shot, the measured shot and a re-stage are
         separate calls that return different prompts.
+
+        ``new == 1`` with a text pool is the exception to both: the one new token is text, and no token is
+        allocated for it. With ``cached == 0`` it is the first token of a chain of its own
+        (``_one_text_token``). With ``cached > 0`` it is the slot's own next token, so the prompt is
+        ``slot_prefix(rank, slot, cached + 1)`` on every call. SGLang reports at most ``input_len - 1`` tokens
+        of a prompt as cached, which is ``cached`` here: the last token of a prompt is computed whatever the
+        cache holds, also when the same prompt was sent before. Run with the FAKE engines of the unit tests
+        only; the cap was seen on running engines for longer prompts (module docstring, check_3).
         """
         _check_int("rank", rank, 0)
         _check_int("slot", slot, 0)
         _check_int("cached", cached, 0)
         _check_int("new", new, 1)
         if cached == 0:
-            tokens = self._zero_cached_prompt(rank, new)
+            one_text_token = new == 1 and self._pool is not None
+            tokens = self._one_text_token(rank) if one_text_token else self._zero_cached_prompt(rank, new)
             self._counts["zero_cached_prompts"] += 1
             return tokens
 
@@ -921,6 +995,11 @@ class ContentPlan:
 
         # One token more than the prefix: seq[cached] is the token a deeper seed of this slot continues with.
         sequence = self._slot_tokens(rank, slot, cached + 1)
+        if new == 1 and self._pool is not None:
+            # The one new token is text: the slot's own next token. No first suffix token is issued for it,
+            # so the shots of this (rank, slot, cached) with more new tokens count as before.
+            self._counts["shots"] += 1
+            return sequence[: cached + 1].tolist()
         # Invariant I2. Walk the token range as a circle from a start offset, leave out the slot's own next
         # token, and give shot number ``shot`` the element at that position. The vocab_size - 1 elements are
         # pairwise distinct and none is seq[cached], with no draw-and-retry and no memory of earlier shots.
@@ -978,7 +1057,8 @@ class ContentPlan:
 
         ``slots`` is the number of slot sequences, ``slot_tokens`` the tokens generated and kept for them;
         the other keys count calls: ``prefill_seed_prompt``, ``prefill_prompt`` with ``cached > 0`` (shots)
-        and with ``cached == 0`` (zero-cached), ``free_prompt`` and ``decode_prompt``.
+        and with ``cached == 0`` (zero-cached), ``free_prompt`` and ``decode_prompt``. The shots of one new
+        token of a text plan are counted with the others of their kind.
         """
         return {
             "slots": len(self._slots),

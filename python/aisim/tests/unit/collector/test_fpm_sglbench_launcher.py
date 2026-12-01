@@ -109,11 +109,12 @@ import types
 from pathlib import Path
 
 import pytest
+from collector.fpm_forward.database import aggregate_cell
 from collector.fpm_forward.native_artifact import validate_native_collection
 from collector.fpm_forward.types import ParallelTopology
 
 from .test_fpm_runner import _cell
-from .test_fpm_sglbench_artifact import GATE_ACCEPT, GATE_INVALID, _gate, _pod, _validate
+from .test_fpm_sglbench_artifact import GATE_ACCEPT, GATE_INVALID, _gate, _pod, _sglang_plan, _validate
 from .test_fpm_sglbench_content import PageCacheModel
 from .test_fpm_sglbench_preflight import SOURCES_ENV, seam_rows_not_in_source, sglang_source_roots
 
@@ -4492,7 +4493,7 @@ _HOST_HAS_NO_RULE_FOR_THE_LABEL = (
 # The stored dtypes that each label with a rule stands for, as the host words them. For ``nvfp4`` the host
 # wants the resolved argument as well, because SGLang stores two FP4 recipes in one dtype.
 _STORED_DTYPES_OF_A_LABEL = {
-    "bfloat16": "'torch.bfloat16' or 'torch.float16'",
+    "bfloat16": "'torch.bfloat16'",
     "fp8": "'torch.float8_e4m3fn'",
     "nvfp4": "'torch.float4_e2m1fn_x2' with producer.kv_cache_dtype 'nvfp4'",
 }
@@ -4506,8 +4507,9 @@ _RUNS_OF_THE_KV_CACHE = {
     # The command of an fp8 cell and that of a bfloat16 cell, for a FAKE model that loads in bfloat16.
     "an-fp8-cell": ("fp8_e4m3", {}, None, "fp8_e4m3", "torch.float8_e4m3fn", ("fp8",)),
     "a-bfloat16-cell": ("auto", {}, None, "auto", "torch.bfloat16", ("bfloat16",)),
-    # A FAKE engine whose model loads in float16, as SGLang loads a float16 or a float32 checkpoint.
-    "a-bfloat16-cell-of-a-float16-model": ("auto", {}, "float16", "auto", "torch.float16", ("bfloat16",)),
+    # A FAKE engine whose model loads in float16, as SGLang loads a float16 or a float32 checkpoint. No label
+    # stands for that pool: AISim has no KV-cache dtype for float16, and its rows may not pass for bfloat16.
+    "a-bfloat16-cell-of-a-float16-model": ("auto", {}, "float16", "auto", "torch.float16", ()),
     # A FAKE engine that stores FP8 for ``auto``, as SGLang does for a model whose quantization config asks for
     # an FP8 KV cache. The argument still says ``auto``, and the files are those of an fp8 cell: the argument is
     # compared with nothing.
@@ -4598,6 +4600,188 @@ def test_end_to_end_the_host_holds_the_dtype_the_engine_stored_against_the_kv_ca
                 dtypes = _STORED_DTYPES_OF_A_LABEL[label]
                 text = _HOST_WANTS_THE_KV_CACHE_OF_THE_CELL.format(label, dtypes, stored, resolved)
             assert str(refused.value) == text + str(launch.rank_path)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Where the points come from: the command of a cell names it, and the host holds the result against the plan
+# ---------------------------------------------------------------------------------------------------------------
+
+POINTS_SOURCE_FLAG = "--benchmark-points-source"
+ENV_POINTS_FILE = "DYN_BENCHMARK_POINTS_FILE"
+# A valid points file of one point for each phase, as a pod could inherit it from its image or its deployment.
+ONE_POINT_MANIFEST = {
+    "schema_version": 3,
+    "prefill": [{"batch_size": 1, "total_prefill_tokens": 16, "total_kv_read_tokens": 0}],
+    "decode": [{"batch_size": 1, "total_kv_read_tokens": 16}],
+}
+# The braces take what the plan names, and the source and the points file the host found in the rank file.
+_HOST_WANTS_THE_POINTS_OF_THE_PLAN = (
+    "native SGLang rank artifact did not measure the points of its plan: the plan names {}, "
+    "found config.points_source {!r} and producer.points_file {!r}: "
+)
+_THE_GENERATED_GRID = "the generated grid (config.points_source 'generated', producer.points_file None)"
+_THE_POINTS_FILE = "the points file of the plan (config.points_source 'manifest', producer.points_file.sha256 {!r})"
+
+
+def _inherited_points_file(tmp_path: Path) -> tuple[Path, str]:
+    """Write the one-point file where no result file goes; return its path and the SHA256 of its bytes."""
+    path = tmp_path / "inherited" / "points.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(ONE_POINT_MANIFEST), encoding="utf-8")
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _plan_without_a_points_file(cell):
+    """The stand-in plan of the runner suite as an SGLang plan whose options hold no points file."""
+    plan = _sglang_plan(cell)
+    plan.options.benchmark_points_json = None
+    plan.options.benchmark_points_sha256 = None
+    return plan
+
+
+def test_a_command_that_names_the_source_of_its_points_reads_no_points_file_from_the_environment(tmp_path, capsys):
+    inherited, digest = _inherited_points_file(tmp_path)
+    variables = {ENV_POINTS_FILE: str(inherited)}
+
+    # Without the flag the variable gives the points file, as before.
+    by_variable = _options([], variables)
+    assert (by_variable.rejection, by_variable.points_file, by_variable.points_sha256) == (None, str(inherited), digest)
+    assert launcher._config_block(by_variable)["points_source"] == "manifest"
+    assert _stderr_lines(capsys) == []
+
+    # The command of a cell without a points file names the generated grid. The variable is then not read,
+    # and the launcher says so.
+    generated = _options([POINTS_SOURCE_FLAG, "generated"], variables)
+    assert (generated.rejection, generated.points_file, generated.manifest) == (None, None, None)
+    assert launcher._config_block(generated)["points_source"] == "generated"
+    assert _stderr_lines(capsys) == [
+        f"[sglbench] {ENV_POINTS_FILE} is set and not read: the command names its points with {POINTS_SOURCE_FLAG}"
+    ]
+    # Nothing is said when the variable is not there.
+    assert _options([POINTS_SOURCE_FLAG, "generated"]).points_file is None
+    assert _stderr_lines(capsys) == []
+
+    # The command of a cell with a points file names the file itself. The variable is not read for it either.
+    staged = tmp_path / "benchmark-points.json"
+    staged.write_text(json.dumps({**ONE_POINT_MANIFEST, "decode": []}), encoding="utf-8")
+    manifest = _options([POINTS_SOURCE_FLAG, "manifest", "--benchmark-points-file", str(staged)], variables)
+    assert (manifest.rejection, manifest.points_file) == (None, str(staged))
+    assert manifest.points_sha256 == hashlib.sha256(staged.read_bytes()).hexdigest() != digest
+    assert launcher._config_block(manifest)["points_source"] == "manifest"
+
+
+@pytest.mark.parametrize(
+    ("flags", "rejection"),
+    [
+        (
+            [POINTS_SOURCE_FLAG, "generated", "--benchmark-points-file", "/results/points.json"],
+            f"{POINTS_SOURCE_FLAG} generated is given with --benchmark-points-file '/results/points.json'",
+        ),
+        # The variable does not stand in for the file a command says it has.
+        ([POINTS_SOURCE_FLAG, "manifest"], f"{POINTS_SOURCE_FLAG} manifest is given without --benchmark-points-file"),
+    ],
+    ids=["generated-with-a-file", "manifest-without-a-file"],
+)
+def test_a_command_whose_points_file_contradicts_the_source_it_names_is_rejected(tmp_path, flags, rejection):
+    inherited, _digest = _inherited_points_file(tmp_path)
+
+    options = _options(flags, {ENV_POINTS_FILE: str(inherited)})
+
+    assert options.rejection == rejection
+    assert (options.points_file, options.manifest) == (None, None)
+
+
+def test_a_source_the_launcher_does_not_know_ends_as_an_argparse_error(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        _options([POINTS_SOURCE_FLAG, "inherited"])
+
+    assert stopped.value.code == 2
+    assert "argument --benchmark-points-source: invalid choice: 'inherited'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_end_to_end_a_pod_that_inherits_a_points_file_measures_the_grid_its_command_names(tmp_path, monkeypatch, mode):
+    inherited, _digest = _inherited_points_file(tmp_path)
+    cell = _dense_tp_cell(mode, 1)
+    pod_dir = _pod(tmp_path, cell, sglang_version=FAKE_SGLANG_VERSION)
+
+    # The command the cell builder writes for a plan without a points file.
+    launch = _launch(
+        tmp_path,
+        monkeypatch,
+        mode,
+        flags=[POINTS_SOURCE_FLAG, "generated"],
+        env={ENV_POINTS_FILE: str(inherited)},
+        pod=(cell, pod_dir),
+    )
+
+    # The launcher measured its generated grid, which holds more than the one point of the inherited file.
+    on_disk = launch.artifact()
+    planned = launch.planned().points
+    assert launch.code == 0 and (on_disk["status"], on_disk["error"]) == ("complete", None)
+    assert on_disk["coverage"]["expected_points"] == on_disk["coverage"]["completed_points"] == len(planned) > 1
+    assert (on_disk["config"]["points_source"], on_disk["producer"]["points_file"]) == ("generated", None)
+    # The host takes the files for the plan, and the writer of the rows gives a row for every point.
+    plan = _plan_without_a_points_file(cell)
+    rows = aggregate_cell(plan, cell, launch.root, expected_attempt_id="attempt")
+    assert len(rows) == len(planned)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_end_to_end_the_host_refuses_the_points_of_an_inherited_file_for_a_plan_without_one(
+    tmp_path, monkeypatch, mode
+):
+    inherited, digest = _inherited_points_file(tmp_path)
+    cell = _dense_tp_cell(mode, 1)
+    pod_dir = _pod(tmp_path, cell, sglang_version=FAKE_SGLANG_VERSION)
+
+    # A command without the flag, as a launcher of before read it: the pod's variable gives the points.
+    launch = _launch(
+        tmp_path,
+        monkeypatch,
+        mode,
+        env={ENV_POINTS_FILE: str(inherited)},
+        pod=(cell, pod_dir),
+        manifest=ONE_POINT_MANIFEST,
+    )
+
+    # The run is complete and accounts for every point it expected, which is one. The gate in the pod and
+    # the rules of the validator that count points have nothing to hold against it.
+    on_disk = launch.artifact()
+    assert launch.code == 0 and (on_disk["status"], on_disk["valid"], on_disk["error"]) == ("complete", True, None)
+    assert (on_disk["coverage"]["expected_points"], on_disk["coverage"]["completed_points"]) == (1, 1)
+    assert _gate([str(launch.rank_path)], launch.mode).returncode == GATE_ACCEPT
+    points_file = {"name": "points.json", "sha256": digest}
+    assert (on_disk["config"]["points_source"], on_disk["producer"]["points_file"]) == ("manifest", points_file)
+    keywords = {"expected_plan_sha256": "plan-sha", "expected_attempt_id": "attempt", "expected_backend": "sglang"}
+    assert len(validate_native_collection(cell, launch.root / "raw", **keywords).points) == 1
+
+    # Held against the plan, which has no points file, the files are refused: by the validator, and by the
+    # writer of the rows, so that the one row is not published as the cell.
+    refusal = _HOST_WANTS_THE_POINTS_OF_THE_PLAN.format(_THE_GENERATED_GRID, "manifest", points_file)
+    with pytest.raises(ValueError) as refused:
+        validate_native_collection(cell, launch.root / "raw", expected_points=("generated", None), **keywords)
+    assert str(refused.value) == refusal + str(launch.rank_path)
+    with pytest.raises(ValueError) as refused:
+        aggregate_cell(_plan_without_a_points_file(cell), cell, launch.root, expected_attempt_id="attempt")
+    assert str(refused.value) == refusal + str(launch.rank_path)
+
+    # The same files are those of a plan that froze this very file, and of no plan that froze another one.
+    assert (
+        len(
+            validate_native_collection(
+                cell, launch.root / "raw", expected_points=("manifest", digest), **keywords
+            ).points
+        )
+        == 1
+    )
+    other = "0" * 64
+    with pytest.raises(ValueError) as refused:
+        validate_native_collection(cell, launch.root / "raw", expected_points=("manifest", other), **keywords)
+    assert str(refused.value) == (
+        _HOST_WANTS_THE_POINTS_OF_THE_PLAN.format(_THE_POINTS_FILE.format(other), "manifest", points_file)
+        + str(launch.rank_path)
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -5137,23 +5321,24 @@ POOL_LEVER_LINE = (
     "[sglbench] a larger pool needs a larger memory share (SGLang's --mem-fraction-static, which a plan of AISim's "
     "collector gives as --fpm-gpu-memory-utilization), or a larger --max-total-tokens where the command gives one"
 )
-# For the FAKE limits at page 1 and the launcher's default caps, typed here on their own. The 32 pairs are
-# batch 1, 2 and 4 for each n of 1, 2, 4, 5, 8, 9, 16 and 17, batch 1, 2 and 3 for 32, batch 1 and 2 for 33 and
-# batch 1 for 64, 65 and 96. The pool of 1,184 tokens ends the cached prefix of the 8 pairs at batch 4 and of
-# the pair of n = 32 at batch 3, and the longest batch of four, 4 * (425 + 2) = 1,708 tokens, must stay below
-# the pool.
+# For the FAKE limits at page 1 and the launcher's default caps, typed here on their own. The 34 pairs are
+# batch 1, 2 and 4 for each n of 1, 2, 4, 5, 8, 9, 16 and 17, batch 1, 2 and 3 for 32, batch 1 and 2 for 33,
+# batch 1 for 64, 65 and 96, and batch 2 and 4 for n = 3, where two requests cross the graph size 4 and four
+# requests the size 8. The pool of 1,184 tokens ends the cached prefix of the 9 pairs at batch 4 and of the
+# pair of n = 32 at batch 3, and the longest batch of four, 4 * (425 + 2) = 1,708 tokens, must stay below the
+# pool.
 POOL_CUT_LINES = [
-    "[sglbench] the KV pool of one rank, 1184 tokens, cuts the prefill grid: of the 32 pairs of new tokens and "
-    "batch size planned without the pool limit, pairs left out: 0, pairs that end at a shorter cached prefix: 9; "
+    "[sglbench] the KV pool of one rank, 1184 tokens, cuts the prefill grid: of the 34 pairs of new tokens and "
+    "batch size planned without the pool limit, pairs left out: 0, pairs that end at a shorter cached prefix: 10; "
     "a pool of 1709 tokens holds the whole grid",
     POOL_LEVER_LINE,
 ]
 # A pool of 434 tokens at page 1, the FAKE input limit of 428 and 6: a pool that is not above the model's
-# context. It keeps every pair and shortens the 10 at batch 2 (every n up to 33), the 8 at batch 4 and the one at
+# context. It keeps every pair and shortens the 11 at batch 2 (every n up to 33), the 9 at batch 4 and the one at
 # batch 3. The limits do not say whether the pool is below the context or equal to it, so the line says "if".
 POOL_CUT_LINES_NOT_ABOVE_THE_CONTEXT = [
-    "[sglbench] the KV pool of one rank, 434 tokens, cuts the prefill grid: of the 32 pairs of new tokens and "
-    "batch size planned without the pool limit, pairs left out: 0, pairs that end at a shorter cached prefix: 19; "
+    "[sglbench] the KV pool of one rank, 434 tokens, cuts the prefill grid: of the 34 pairs of new tokens and "
+    "batch size planned without the pool limit, pairs left out: 0, pairs that end at a shorter cached prefix: 21; "
     "with the present input limit a pool of 1709 tokens holds the whole grid; the pool is not above the model's "
     "context: if it is below the context, SGLang took the input limit from the pool, and a larger pool raises "
     "the input limit too, which can lengthen the grid",

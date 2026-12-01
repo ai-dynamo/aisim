@@ -71,9 +71,14 @@ POD_KV_CACHE = {
     "fp8": {"kv_cache_dtype": "fp8_e4m3", "kv_cache_stored_dtype": "torch.float8_e4m3fn"},
     "nvfp4": {"kv_cache_dtype": "nvfp4", "kv_cache_stored_dtype": "torch.float4_e2m1fn_x2"},
 }
+# What the FAKE pod of a cell records about where its points came from, as the launcher writes it for a
+# command that names the generated grid: the source in the config block and no points file in the producer
+# block. The validator holds both against the plan of the cell when its caller has one. Typed here.
+POD_POINTS_CONFIG = {"points_source": "generated"}
+POD_POINTS_FILE = {"points_file": None}
 # The keys of the producer block that the validator asks of every rank artifact of an SGLang cell. The KV
 # cache is that of an fp8 cell, which the stand-in cell of test_fpm_runner.py is.
-LAUNCHER_PRODUCER = {"sglang_version": POD_SGLANG_VERSION, **POD_KV_CACHE["fp8"]}
+LAUNCHER_PRODUCER = {"sglang_version": POD_SGLANG_VERSION, **POD_KV_CACHE["fp8"], **POD_POINTS_FILE}
 
 FAKE_RUN_ID = "fake-run-1"
 FAKE_GRID_DIGEST = "fake-grid-digest"
@@ -281,8 +286,10 @@ def _build_kwargs(mode: str, points: list[dict], *, dp: int = 1, completed: int 
 
 def _rank_artifacts(mode: str, points: list[dict], *, dp: int = 1, completed: int | None = None, **extra) -> list[dict]:
     kwargs = {**_build_kwargs(mode, points, dp=dp, completed=completed), **extra}
-    # Without a producer block of its own, an artifact carries what the launcher always adds to one.
+    # Without a producer block of its own, an artifact carries what the launcher always adds to one, and
+    # without a config block the source of the points, which the launcher always writes into it.
     kwargs.setdefault("producer", LAUNCHER_PRODUCER)
+    kwargs.setdefault("config", POD_POINTS_CONFIG)
     elapsed = kwargs.pop("benchmark_elapsed_seconds")
     kwargs.pop("dp_rank")
     # Ranks may report different elapsed times; the validator allows that.

@@ -57,7 +57,12 @@ from .glm53flash_points import (
     glm_measured_context,
     glm_smoke_subset,
 )
-from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, plan_is_moe, validate_native_collection
+from .native_artifact import (
+    COLLECTOR_PROVENANCE_FILENAME,
+    plan_is_moe,
+    plan_points_source,
+    validate_native_collection,
+)
 from .planner import FPMCell, FPMCollectionPlan
 from .runtime.fpm_memory_observer import (
     EXECUTION_SUPPORTED_VERSIONS,
@@ -1919,10 +1924,12 @@ def _runtime_collection_summary(
     expected_attempt_id: str | None = None,
     backend: str = "vllm",
     is_moe: bool | None = None,
+    points_source: tuple[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Return auditable unique-axis counts from a validated native grid.
 
-    ``backend`` and ``is_moe`` are those of the plan the cell belongs to (``validate_native_collection``).
+    ``backend``, ``is_moe`` and ``points_source`` are those of the plan the cell belongs to
+    (``validate_native_collection``).
     """
 
     collection = validate_native_collection(
@@ -1932,6 +1939,7 @@ def _runtime_collection_summary(
         expected_attempt_id=expected_attempt_id,
         expected_backend=backend,
         expected_moe=is_moe,
+        expected_points=points_source,
     )
     points = tuple(measurement.point for measurement in collection.points)
     summary = {
@@ -2092,6 +2100,7 @@ def _recover_completed_attempt(
             expected_attempt_id=attempt_id,
             backend=getattr(plan, "backend", "vllm"),
             is_moe=plan_is_moe(plan),
+            points_source=plan_points_source(plan),
         )
     except (OSError, TypeError, ValueError) as error:
         logger.info(
@@ -2415,6 +2424,7 @@ def _run_collection_impl(
                     expected_attempt_id=_required_attempt_id(entry, cell.cell_id),
                     backend=getattr(plan, "backend", "vllm"),
                     is_moe=plan_is_moe(plan),
+                    points_source=plan_points_source(plan),
                 )
             )
         except (OSError, TypeError, ValueError) as error:
@@ -2616,6 +2626,7 @@ def _run_collection_impl(
                 expected_attempt_id=attempt_id,
                 backend=getattr(plan, "backend", "vllm"),
                 is_moe=plan_is_moe(plan),
+                points_source=plan_points_source(plan),
             )
             checkpoint["cells"][cell.cell_id] = {
                 **base_record,

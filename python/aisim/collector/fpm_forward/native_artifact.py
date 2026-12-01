@@ -873,11 +873,79 @@ def plan_is_moe(plan: object) -> bool | None:
     return is_moe if isinstance(is_moe, bool) else None
 
 
+def plan_points_source(plan: object) -> tuple[str, str | None] | None:
+    """Where the points of an SGLang cell of ``plan`` come from, for ``expected_points`` of the validator.
+
+    ``("manifest", sha256)`` for a plan with a frozen points file, where the digest is that of the file the
+    runner stages (runner.py ``_stage_points_file``), and ``("generated", None)`` for a plan without one. This
+    holds for every cell of an SGLang plan and for a smoke of it: a plan with a points file runs no smoke
+    (runner.py ``_cell_points``), and the list a plan generates for itself belongs to a vLLM architecture.
+
+    None for a plan of another backend, whose rank files are not held against it, and for a plan that does
+    not say: the options of a plan are optional for the callers that hand over a stand-in.
+
+    A saved plan keeps the points and not their digest (runtime_memory.py ``saved_plan_identity``). The
+    digest is then made here as the freezer makes it (config.py ``_freeze_benchmark_points``): of the
+    canonical text of the points, which is the text the runner stages.
+    """
+    options = getattr(plan, "options", None)
+    if getattr(plan, "backend", None) != "sglang" or not hasattr(options, "benchmark_points_json"):
+        return None
+    points_json = options.benchmark_points_json
+    if points_json is None:
+        return ("generated", None)
+    digest = getattr(options, "benchmark_points_sha256", None)
+    if not isinstance(digest, str) or not digest:
+        canonical = json.dumps(
+            json.loads(points_json), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        )
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return ("manifest", digest)
+
+
+def _validate_sglang_points_source(expected: tuple[str, str | None], payload: dict, path: Path) -> None:
+    """Refuse an SGLang rank artifact whose pod did not measure the points its plan names.
+
+    The points of a cell are those of its plan: the launcher's generated grid, or the points file the plan
+    froze. The cell says which in its command (sglang_fpm_builder.py ``_POINTS_SOURCE_FLAG``), and the
+    launcher then reads no points file from its environment. A launcher that was started without the flag
+    reads ``DYN_BENCHMARK_POINTS_FILE``, which a pod can inherit: with a valid one-point file in it, a cell
+    of a plan without a points file runs that one point, completes, and passes every other rule of this
+    module, which count the points a file says it expected. Its one row would be published as the cell.
+
+    The launcher records what it measured in every rank file: ``config.points_source``, ``generated`` or
+    ``manifest`` (runtime/sglbench_launcher.py ``_benchmark_config``), and ``producer.points_file``, None or
+    the name and the SHA256 of the file it read. Both are held against ``expected``, which is
+    ``plan_points_source`` of the plan. The name of the file is not compared: it is a place in the pod.
+
+    Run in the unit tests only, on the files the launcher writes there with a FAKE in the place of SGLang.
+    """
+    source, digest = expected
+    config = payload.get("config")
+    producer = payload.get("producer")
+    found_source = config.get("points_source") if isinstance(config, dict) else None
+    found_file = producer.get("points_file") if isinstance(producer, dict) else None
+    found_digest = found_file.get("sha256") if isinstance(found_file, dict) else None
+    if source == "generated":
+        wanted = "the generated grid (config.points_source 'generated', producer.points_file None)"
+        matches = found_source == "generated" and found_file is None
+    else:
+        wanted = (
+            f"the points file of the plan (config.points_source 'manifest', producer.points_file.sha256 {digest!r})"
+        )
+        matches = found_source == "manifest" and found_digest == digest
+    if not matches:
+        raise ValueError(
+            f"native SGLang rank artifact did not measure the points of its plan: the plan names {wanted}, "
+            f"found config.points_source {found_source!r} and producer.points_file {found_file!r}: {path}"
+        )
+
+
 # The dtypes of the engine's KV pool that each KV-cache label of an SGLang cell stands for, as the pod records
 # them: the text of a torch dtype. ``_validate_sglang_kv_cache_dtype`` says why each is there and which label
 # has no entry.
 _SGLANG_STORED_KV_DTYPES = {
-    "bfloat16": ("torch.bfloat16", "torch.float16"),
+    "bfloat16": ("torch.bfloat16",),
     "fp8": ("torch.float8_e4m3fn",),
     "nvfp4": ("torch.float4_e2m1fn_x2",),
 }
@@ -920,11 +988,14 @@ def _validate_sglang_kv_cache_dtype(cell: FPMCell, producer: object, path: Path)
     KV-cache dtype 'nvfp4'``). The rule of ``nvfp4`` is there for a caller that hands this function a cell
     with that label, and for a plan once planning admits it. What each label stands for:
 
-    - ``bfloat16`` stands for ``torch.bfloat16`` and for ``torch.float16``. A float16 pool holds values of
-      the same width, AISim has no KV-cache mode for float16, and SGLang loads many checkpoints in float16:
-      one whose config names float16, and one whose config names float32 or no dtype unless the model is a
-      Gemma (``configs/model_config.py``, ``_get_and_verify_dtype``). Such a checkpoint could not be
-      collected otherwise;
+    - ``bfloat16`` stands for ``torch.bfloat16`` only. A float16 pool is refused, although its values are
+      as wide: AISim has no KV-cache mode for float16, so its rows would carry ``bfloat16`` as their
+      KV-cache mode and as their attention mode, and a lookup for a bfloat16 engine would match a time
+      measured with a float16 pool. SGLang loads many checkpoints in float16: one whose config names
+      float16, and one whose config names float32 or no dtype unless the model is a Gemma
+      (``configs/model_config.py``, ``_get_and_verify_dtype``). A ``bfloat16`` cell of such a checkpoint
+      runs to the end in its pod and publishes no row, until the writer and the reader carry a mode of
+      their own for float16;
     - ``fp8`` stands for ``torch.float8_e4m3fn`` only, the dtype SGLang stores for ``fp8_e4m3`` on an NVIDIA
       GPU. Its other FP8 dtypes are the one of ``fp8_e5m2``, which no cell asks for, and the one of an AMD
       GPU, which the launcher refuses. SGLang stores ``torch.float8_e4m3fn`` for its argument ``mxfp8`` as
@@ -1189,6 +1260,7 @@ def validate_native_collection(
     expected_attempt_id: str | None = None,
     expected_backend: str = "vllm",
     expected_moe: bool | None = None,
+    expected_points: tuple[str, str | None] | None = None,
 ) -> NativeCollection:
     """Validate a complete native rank set and return synchronized measurements.
 
@@ -1200,6 +1272,11 @@ def validate_native_collection(
     When the backend is ``sglang``, what the pod recorded is held against the cell: for True the content and the
     layout (``_validate_sglang_moe_producer``), for False the layout (``_validate_sglang_dense_producer``). A
     caller without a plan passes nothing, and neither comparison is then made.
+
+    ``expected_points`` says where the points of the cell come from under that plan (``plan_points_source``):
+    the launcher's generated grid, or the points file the plan froze. When the backend is ``sglang``, what
+    every rank file records about its points is held against it (``_validate_sglang_points_source``). A caller
+    without a plan passes nothing, and the comparison is then not made.
 
     Two comparisons are made for every rank file of the backend ``sglang``, with or without a plan: the release
     the launcher checked against the pod's provenance file, and the dtype of the engine's KV pool against the
@@ -1294,6 +1371,8 @@ def validate_native_collection(
             # The rows of the cell carry its KV-cache label, and SGLang chooses the dtype of an ``auto`` pool
             # itself. The pod records the dtype every scheduler process stored.
             _validate_sglang_kv_cache_dtype(cell, producer, path)
+            if expected_points is not None:
+                _validate_sglang_points_source(expected_points, payload, path)
         if input_provenance is None:
             input_provenance = evidence
         elif _without_sidecar_names(evidence) != _without_sidecar_names(input_provenance):

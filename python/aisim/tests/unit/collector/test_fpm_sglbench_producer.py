@@ -172,9 +172,15 @@ class _FakeTable:
 
 
 def _publish_with_fake_times(
-    root: Path, monkeypatch, limits: grid.Limits, fake_seconds_of: Callable[[dict], float]
+    root: Path,
+    monkeypatch,
+    limits: grid.Limits,
+    fake_seconds_of: Callable[[dict], float],
+    caps: grid.SampleCaps | None = None,
 ) -> _FakeTable:
-    """Plan the default grid for ``limits``, write it with FAKE times, publish it under ``root``, open the reader.
+    """Plan the grid for ``limits``, write it with FAKE times, publish it under ``root``, open the reader.
+
+    The grid is the one of the launcher's default caps, or of ``caps``.
 
     The path is ``aggregate_cell`` and ``write_formal_database`` (collector/fpm_forward/database.py), then
     ``PerfDatabase`` and ``EngineHandle.for_database``, loaded as tests/unit/sdk/test_fpm_forward.py loads them.
@@ -225,7 +231,7 @@ def _publish_with_fake_times(
     fake_ms = {}  # (phase, benchmark id) -> the FAKE time in the published unit
     rows = []
     for phase, cell in cells.items():
-        built = grid.build_grid(phase, limits)
+        built = grid.build_grid(phase, limits, caps)
         assert built.missing_phases == () and built.source == "generated"
         grids[phase] = built
         cell_dir = root / "cells" / cell.cell_id
@@ -337,7 +343,7 @@ def test_default_h200_grid_published_with_fake_times_is_served_by_the_compiled_r
     #    asserted: the reader raises when it has none.
     decode_sizes = limits.decode_graph_sizes
     decode_batches = {point.batch_size for point in grids["decode"].points}
-    new_tokens = {point.new_tokens for point in grids["prefill"].points}
+    new_tokens = {point.new_tokens for point in grids["prefill"].points if point.batch_size == 1}
     answered = {}
     # A decode batch of 6 lies between two neighbouring decode graph sizes, 4 and 8, and was not collected.
     assert {4, 8} <= set(decode_sizes) and not any(4 < size < 8 for size in decode_sizes)
@@ -355,3 +361,72 @@ def test_default_h200_grid_published_with_fake_times_is_served_by_the_compiled_r
         for new in (1, 2, 3):
             answered["prefill", mode, new] = reader_ms("prefill", mode, 1, new)
     assert len(answered) == 10 and all(math.isfinite(value) for value in answered.values()), answered
+
+
+def _fake_graph_ms(sizes: tuple[int, ...], total_tokens: int) -> float:
+    """FAKE time of a prefill batch, in milliseconds: the size of the graph SGLang replays for its total tokens.
+
+    The rule is SGLang's (sglbench_grid.py ``PREFILL_GRAPH_PADDING_FACTOR``): the smallest captured size that
+    holds the batch, when it is at most twice the batch's own tokens. A batch without a graph gets a FAKE
+    time of its own, half a millisecond per token.
+    """
+    fitting = [size for size in sizes if total_tokens <= size <= grid.PREFILL_GRAPH_PADDING_FACTOR * total_tokens]
+    return float(min(fitting)) if fitting else 0.5 * total_tokens
+
+
+@pytest.mark.parametrize("sampled_at_its_own_steps", [True, False])
+def test_a_batch_of_two_requests_is_read_back_on_its_own_side_of_a_graph_step(
+    tmp_path, monkeypatch, sampled_at_its_own_steps
+):
+    """Two requests of 2, 3 and 4 new tokens replay the graphs of 4, 8 and 8 tokens, and the reader says so.
+
+    SGLang chooses a prefill graph by the total new tokens of a batch. The new-token axis holds 2, 4 and 5,
+    the sides of the steps of one request. With those rows alone the reader prices two requests of 3 tokens on
+    the line between the row of the graph of 4 and the row of the graph of 8: 6 FAKE ms where the batch runs
+    the graph of 8. The grid samples a batch at its own steps, so the row is there. The second case takes
+    those samples away again, to show the 6 ms.
+
+    The times are FAKE: the size of the graph, in milliseconds. No engine ran.
+    """
+    if not sampled_at_its_own_steps:
+        monkeypatch.setattr(grid, "prefill_batch_step_tokens", lambda _limits, _caps, _batch: [])
+    limits = _default_h200_limits(H200_PAGE_1)
+    sizes = limits.prefill_graph_sizes
+    assert sizes[:3] == (4, 8, 12)
+    # The new-token cap of a cell of AISim's collector, its token budget, which cuts no graph size off the
+    # axis (the launcher's own default of 64 keeps one side only of most steps). The other caps are small, to
+    # keep the FAKE table small: two cached prefixes for each group, and four decode points.
+    caps = grid.SampleCaps(
+        prefill_max_new_token_samples=limits.chunked_prefill_size,
+        prefill_max_kv_read_token_samples=2,
+        decode_max_kv_read_token_samples=2,
+        decode_max_batch_size_samples=2,
+    )
+
+    def fake_seconds(point: dict) -> float:
+        if not point.get("total_prefill_tokens"):
+            return _fake_reader_seconds(point)
+        return _fake_graph_ms(sizes, point["total_prefill_tokens"]) / 1000.0
+
+    table = _publish_with_fake_times(tmp_path, monkeypatch, limits, fake_seconds, caps)
+    prefill = table.grids["prefill"].points
+    on_axis = {point.new_tokens for point in prefill if point.batch_size == 1}
+    assert {2, 4, 5} <= on_axis and 3 not in on_axis
+    # The rows of two requests without a cached prefix: 3 new tokens each is among them, beside the axis.
+    two = {point.new_tokens for point in prefill if (point.batch_size, point.cached_tokens) == (2, 0)}
+    if not sampled_at_its_own_steps:
+        # The grid of before: the reader's direct mode draws the line between the rows of 2 and of 4 tokens.
+        assert two <= on_axis and {2, 4, 5} <= two
+        direct = [table.reader_ms("prefill", "direct", 2, new) for new in (2, 3, 4)]
+        assert direct == [4.0, 6.0, 8.0]
+        return
+    assert {2, 3, 4, 5} <= two
+    for mode in table.op_specs["prefill"]:
+        read = [table.reader_ms("prefill", mode, 2, new) for new in (2, 3, 4)]
+        assert read == [4.0, 8.0, 8.0], (mode, read)
+        # Four requests cross the same sizes at other counts: 1 and 2 tokens each around the size 4, 2 and 3
+        # around the size 8, and 3 and 4 around the size 12.
+        read = [table.reader_ms("prefill", mode, 4, new) for new in (1, 2, 3, 4)]
+        assert read == [4.0, 8.0, 12.0, 16.0], (mode, read)
+        # One request is read as before.
+        assert [table.reader_ms("prefill", mode, 1, new) for new in (2, 4, 5, 8, 9)] == [4.0, 4.0, 8.0, 8.0, 12.0]

@@ -378,6 +378,8 @@ def _simulate_and_check(plan, page_size: int, order: str, one_by_one: bool, gene
     # turn, so six runs in seven continue the slot's sequence) and go on with random ids of the range. The test
     # builds those tokens, so it knows how deep every slot is stored and every count is asserted exactly.
     caches = [PageCacheModel(page_size) for _ in range(RANKS)]
+    # With a text pool the one new token of a shot is text and no token is allocated for it.
+    text = plan.source == content.CONTENT_TEXT_CHAINS
     # Whole-page tokens of each slot's own sequence that the test knows to be stored: (rank, slot) -> depth.
     stored_depth: dict[tuple[int, int], int] = {}
     # The same depth counted from the prompts alone, as if no generated token had continued a sequence.
@@ -429,6 +431,17 @@ def _simulate_and_check(plan, page_size: int, order: str, one_by_one: bool, gene
                     counts = _submit(caches[rank], shots, one_by_one)
                     assert counts == [cached] * batch, (stage, rank, batch, new, cached)
                     assert [len(shot) - count for shot, count in zip(shots, counts, strict=True)] == [new] * batch
+                    if text and new == 1 and cached > 0:
+                        # The shot is the slot's own sequence one token further, the same prompt in the warm
+                        # shot, the measured shot and a re-stage. It got its planned count each time, and it
+                        # stored the slot one token deeper, in whole pages.
+                        for slot, shot in enumerate(shots):
+                            assert shot == plan.slot_prefix(rank, slot, cached + 1)
+                            for depths in (stored_depth, prompt_depth):
+                                depths[(rank, slot)] = max(depths.get((rank, slot), 0), _floor(cached + 1, page_size))
+                    elif text and new == 1:
+                        # One token of text, which no allocation keeps apart from another prompt's.
+                        assert all(len(shot) == 1 for shot in shots)
 
     decode = _ordered(_decode_points(page_size), order)
     for index, (batch, context) in enumerate(decode):
@@ -471,8 +484,18 @@ def _simulate_and_check(plan, page_size: int, order: str, one_by_one: bool, gene
     assert stats["decode_prompts"] == RANKS * 2 * sum(batch * rounds for batch, rounds in decode_rounds)
     assert stats["free_prompts"] == 0
     assert stats["slots"] == RANKS * 6  # the largest batch that uses slot sequences
+    # A one-token zero-cached prompt of a text plan takes no first token. A later zero-cached prompt passes
+    # over a first token that such a prompt was, and each of those prompts can cost one token that way.
+    one_token = 0
+    if text:
+        one_token = 2 * sum(
+            batch * _rounds(index) for index, (batch, new, cached) in enumerate(prefill) if (new, cached) == (1, 0)
+        )
     for rank in range(RANKS):
-        assert plan.remaining_zero_cached(rank) == (HIGH - LOW) - 6 - stats["zero_cached_prompts"] // RANKS
+        taken = (HIGH - LOW) - 6 - plan.remaining_zero_cached(rank)
+        allocated = stats["zero_cached_prompts"] // RANKS - one_token
+        assert allocated <= taken <= allocated + one_token
+        assert text or taken == allocated
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1064,10 +1087,124 @@ def test_no_shot_gets_a_next_token_that_lies_just_before_or_at_the_start_offset(
     next_token = LOW + start - 1 if before_the_offset else LOW + start
     plan = content.ContentPlan("0", LOW, SMALL_HIGH, content.TextPool([[next_token] * 40], LOW, SMALL_HIGH))
     assert plan.slot_prefix(0, 0, cached + 1)[cached] == next_token
-    firsts = [plan.prefill_prompt(0, 0, cached, 1)[cached] for _ in range(4095)]
+    # Shots of two new tokens: the one new token of a one-token shot of a text plan is the next token itself.
+    firsts = [plan.prefill_prompt(0, 0, cached, 2)[cached] for _ in range(4095)]
     assert next_token not in firsts
     assert firsts == _reference_shot_firsts(LOW, SMALL_HIGH, start, next_token)
     assert sorted([*firsts, next_token]) == list(range(LOW, SMALL_HIGH))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# One new token of a text plan is text
+# ---------------------------------------------------------------------------------------------------------
+
+
+def _two_id_plan(token_high: int = HIGH):
+    """A plan over FAKE text that holds two ids only, 911 and 922, both below the token range."""
+    pool = content.TextPool([[911, 922] * 40, [922, 911] * 40], 0, token_high)
+    return content.ContentPlan("0", LOW, token_high, pool)
+
+
+def test_a_one_token_zero_cached_shot_of_a_text_plan_is_a_token_of_the_text():
+    plan = _two_id_plan()
+
+    shots = [plan.prefill_prompt(0, slot, 0, 1) for slot in (0, 1, 0, 1)]
+
+    # Every shot is one token of the text. No id of the token range was allocated for it.
+    assert all(len(shot) == 1 and shot[0] in (911, 922) for shot in shots)
+    assert plan.source == content.CONTENT_TEXT_CHAINS
+    assert plan.stats()["zero_cached_prompts"] == 4
+    assert plan.remaining_zero_cached(0) == HIGH - LOW
+    # The token is the first one of a chain of its own, so it does not depend on what was issued before.
+    again = _two_id_plan()
+    again.prefill_prompt(0, 0, 0, 7)
+    again.free_prompt(0, 9)
+    assert [again.prefill_prompt(0, 0, 0, 1) for _ in range(4)] == shots
+    # Another rank has chains of its own, and a free prompt of one token keeps its allocated id.
+    assert len(plan.prefill_prompt(1, 0, 0, 1)) == 1
+    free = plan.free_prompt(0, 1)
+    assert len(free) == 1 and LOW <= free[0] < HIGH
+    # A longer zero-cached prompt starts with an allocated id, and its other tokens are text.
+    longer = plan.prefill_prompt(0, 0, 0, 3)
+    assert LOW <= longer[0] < HIGH and set(longer[1:]) <= {911, 922}
+
+
+def test_a_one_token_zero_cached_shot_of_a_seeded_plan_keeps_its_allocated_token():
+    plan = content.ContentPlan("0", LOW, HIGH)
+
+    shots = [plan.prefill_prompt(0, 0, 0, 1) for _ in range(50)]
+
+    assert len({shot[0] for shot in shots}) == 50 and all(LOW <= shot[0] < HIGH for shot in shots)
+    assert plan.remaining_zero_cached(0) == HIGH - LOW - 50
+
+
+@pytest.mark.parametrize("cached", [1, 16, 64])
+def test_a_one_token_cached_shot_of_a_text_plan_is_the_slots_own_next_token(cached):
+    plan = _two_id_plan()
+    own = plan.slot_prefix(0, 3, cached + 1)
+
+    shots = [plan.prefill_prompt(0, 3, cached, 1) for _ in range(5)]
+
+    # The warm shot, the measured shot and every re-stage are the same prompt: the slot one token further.
+    assert shots == [own] * 5
+    assert own[cached] in (911, 922)
+    assert plan.stats()["shots"] == 5
+    # A shot of more new tokens on the same slot and prefix still leaves the slot's path at its first new
+    # token, and the shots of that kind count from their first one.
+    wider = [plan.prefill_prompt(0, 3, cached, 2) for _ in range(3)]
+    assert all(shot[:cached] == own[:cached] and shot[cached] != own[cached] for shot in wider)
+    assert len({shot[cached] for shot in wider}) == 3
+    fresh = _two_id_plan()
+    assert [fresh.prefill_prompt(0, 3, cached, 2) for _ in range(3)] == wider
+    # The seeded plan allocates the one new token, as before.
+    seeded = content.ContentPlan("0", LOW, HIGH)
+    firsts = [seeded.prefill_prompt(0, 3, cached, 1)[cached] for _ in range(5)]
+    assert len(set(firsts)) == 5 and seeded.slot_prefix(0, 3, cached + 1)[cached] not in firsts
+
+
+@pytest.mark.parametrize("page_size", [1, 16])
+def test_one_token_shots_of_a_text_plan_get_their_planned_counts_when_they_repeat(page_size):
+    # The same one-token prompt is sent again and again, on a cache that holds it: the count stays the planned
+    # one, because the last token of a prompt is never reported cached.
+    plan = _two_id_plan()
+    cache = PageCacheModel(page_size)
+    cached = 2 * page_size
+
+    for _ in range(4):
+        zero = [plan.prefill_prompt(0, slot, 0, 1) for slot in range(3)]
+        assert _submit(cache, zero, one_by_one=True) == [0, 0, 0]
+    assert _submit(cache, [plan.prefill_seed_prompt(0, slot, cached) for slot in range(3)], one_by_one=False)
+    for _ in range(4):
+        shots = [plan.prefill_prompt(0, slot, cached, 1) for slot in range(3)]
+        assert _submit(cache, shots, one_by_one=True) == [cached] * 3
+    # A zero-cached prompt of two tokens, issued after the one-token prompts were stored, finds nothing.
+    later = [plan.prefill_prompt(0, slot, 0, 2) for slot in range(3)]
+    assert _submit(cache, later, one_by_one=True) == [0, 0, 0]
+
+
+def test_a_first_token_that_a_one_token_text_prompt_was_is_passed_over():
+    # FAKE text of one id: the id the first zero-cached prompt of rank 0 would be given as its first token.
+    rotation = _reference_stream("0", LOW, SMALL_HIGH, "rot", (0,), 1)[0][0] - LOW
+    first = LOW + (rotation - 1) % 4096
+    second = LOW + (rotation - 2) % 4096
+    plan = content.ContentPlan("0", LOW, SMALL_HIGH, content.TextPool([[first] * 40], LOW, SMALL_HIGH))
+
+    assert plan.prefill_prompt(0, 0, 0, 1) == [first]
+    assert plan.remaining_zero_cached(0) == 4096
+
+    # At page size 1 the cache now holds that id. The next zero-cached prompt does not start with it, so it
+    # finds nothing, and the id is used up with the one the prompt took.
+    cache = PageCacheModel(1)
+    cache.finish_prefill([first])
+    longer = plan.prefill_prompt(0, 0, 0, 2)
+    assert longer[0] == second and cache.cached(longer) == 0
+    assert plan.remaining_zero_cached(0) == 4094
+    # Without the one-token prompt the same call gives the id, which would be one cached token.
+    untouched = content.ContentPlan("0", LOW, SMALL_HIGH, content.TextPool([[first] * 40], LOW, SMALL_HIGH))
+    assert untouched.prefill_prompt(0, 0, 0, 2)[0] == first and cache.cached([first, first]) == 1
+    # Another rank has not stored the id, and gives its own first tokens as before.
+    other = _reference_stream("0", LOW, SMALL_HIGH, "rot", (1,), 1)[0][0] - LOW
+    assert plan.prefill_prompt(1, 0, 0, 2)[0] == LOW + (other - 1) % 4096
 
 
 @pytest.mark.parametrize("kind", REPETITIVE_POOLS)

@@ -140,6 +140,16 @@ _TENSOR_PARALLEL_FLAG = "--tensor-parallel-size"
 _DATA_PARALLEL_FLAG = "--data-parallel-size"
 _EXPERT_PARALLEL_SWITCH = "--enable-expert-parallel"
 _POINTS_FILE_FLAG = "--benchmark-points-file"
+# The launcher's flag that says where the points of the cell come from, and its two values
+# (runtime/sglbench_launcher.py ``POINTS_SOURCE_FLAG``, runtime/sglbench_grid.py ``SOURCE_GENERATED`` and
+# ``SOURCE_MANIFEST``; a test compares them). Every command carries it. The launcher then reads the points
+# file from the command alone and not from DYN_BENCHMARK_POINTS_FILE, which a pod can inherit from its image
+# or its deployment: a cell of a plan without a points file would run the points of that file, complete, and
+# be published as the generated grid of the plan. The host holds what the pod recorded against the plan as
+# well (native_artifact.py ``_validate_sglang_points_source``).
+_POINTS_SOURCE_FLAG = "--benchmark-points-source"
+_GENERATED_POINTS = "generated"
+_MANIFEST_POINTS = "manifest"
 _TOKEN_BUDGET_FLAG = "--max-num-batched-tokens"
 # The cap of the prefill new-token axis. An SGLang plan has the runtime graph policy, under which the vLLM
 # command carries no cap: the host has no list of the graph sizes, the launcher reads them from the engine.
@@ -309,7 +319,11 @@ _DROPPED_SWITCH = _Row(takes_value=False)
 # --cuda-graph-bs-decode list (src/aisim/generator/rule_plugin/sglang.rule). The cell passes neither: the
 # launcher refuses mixed chunk (runtime/sglbench_launcher.py ``_RESOLVED_CHECKS``), and no row writes a graph
 # list. The table is measured with mixed chunk off and with the decode graph sizes SGLang captures by itself,
-# on every system.
+# on every system. That is the scope of its decode rows (collector README, "SGLang cells"): they are exact
+# for an engine with SGLang's own sizes. Between those sizes the generated deployment replays another graph
+# than the one the row was measured on: with SGLang's defaults a batch of 5 runs on the graph of 8, and the
+# deployment captures a graph of 5. The reader does not compare the two lists: the identity it matches a cell
+# by holds no graph list (src/aisim_core/sdk/operations/fpm_forward.py ``_CELL_MATCH_COLUMNS``).
 # Direction of the error: not known.
 # How to retire it: a launcher that covers mixed chunk, and a plan option that carries the serving graph list.
 #
@@ -523,6 +537,9 @@ def _translate_command(tokens: list[str]) -> list[str]:
                 "new-token axis"
             )
         command.extend([_NEW_TOKEN_CAP_FLAG, str(max(_MIN_SAMPLE_CAP, int(budget)))])
+    # The vLLM command of a cell holds the points file exactly when the plan has one (runner.py
+    # ``_stage_points_file`` and the Generator's FPM target).
+    command.extend([_POINTS_SOURCE_FLAG, _MANIFEST_POINTS if _POINTS_FILE_FLAG in given else _GENERATED_POINTS])
     return command
 
 

@@ -622,10 +622,19 @@ def test_sample_caps_reject_each_bad_input(overrides, error):
 
 
 def _axes(points) -> dict:
-    """The axes a list of points was built from, recovered from the points alone."""
-    axes = {"new": set(), "batches": {}, "cached": {}, "decode_batches": set(), "contexts": {}}
+    """The axes a list of points was built from, recovered from the points alone.
+
+    ``new``, ``batches`` and ``cached`` are the new-token axis and its groups. Every value of the axis has a
+    row of one request. A value of new tokens that only batches of two or more requests have is not on the
+    axis: it is one side of a graph step of those batch sizes (``prefill_batch_step_tokens``), and its groups
+    are kept apart under ``steps``, ``(new, batch)`` to the cached values.
+    """
+    axes = {"new": set(), "batches": {}, "cached": {}, "steps": {}, "decode_batches": set(), "contexts": {}}
+    on_axis = {point.new_tokens for point in points if point.phase == "prefill" and point.batch_size == 1}
     for point in points:
-        if point.phase == "prefill":
+        if point.phase == "prefill" and point.new_tokens not in on_axis:
+            axes["steps"].setdefault((point.new_tokens, point.batch_size), []).append(point.cached_tokens)
+        elif point.phase == "prefill":
             axes["new"].add(point.new_tokens)
             axes["batches"].setdefault(point.new_tokens, set()).add(point.batch_size)
             axes["cached"].setdefault((point.new_tokens, point.batch_size), []).append(point.cached_tokens)
@@ -664,11 +673,19 @@ def test_each_cap_changes_only_its_own_axis():
     assert {min(axes["new"]), max(axes["new"])} == {min(full["new"]), max(full["new"])}
     assert axes["batches"] == {new: full["batches"][new] for new in axes["new"]}
     assert axes["cached"] == {key: value for key, value in full["cached"].items() if key[0] in axes["new"]}
+    # The steps the cut axis still has on both sides are the low end, 1 and 2, and the size 512 with 513.
+    # Batches of two or more requests are sampled at those two steps alone: 2 // b and 513 // b tokens are
+    # the upper sides, 512 // b the lower one. A group that the uncut grid has too holds the same prefixes.
+    assert axes["steps"] and {new * batch for new, batch in axes["steps"]} <= set(range(2, 2 * 513))
+    for (new, batch), cached in axes["steps"].items():
+        assert new in {1 // batch + 1, 512 // batch, 512 // batch + 1} and batch > 1
+        assert cached == {**full["cached"], **full["steps"]}[new, batch]
     assert _decode_shapes(points) == _decode_shapes(base)
 
-    # Prefill batch cap ("prefix" in the flag name): the FIRST values, here the smallest one only.
+    # Prefill batch cap ("prefix" in the flag name): the FIRST values, here the smallest one only. With one
+    # request in every batch no step of a larger batch is sampled.
     points, axes = capped(prefix_max_batch_size_samples=1)
-    assert axes["new"] == full["new"]
+    assert axes["new"] == full["new"] and axes["steps"] == {} and full["steps"]
     assert axes["batches"] == {new: {min(batches)} for new, batches in full["batches"].items()}
     assert all(batches == {1} for batches in axes["batches"].values())
     assert axes["cached"] == {key: value for key, value in full["cached"].items() if key[1] == 1}
@@ -677,12 +694,13 @@ def test_each_cap_changes_only_its_own_axis():
     # Cached-token cap: at most three per (n, b), 0 and the maximum always kept.
     points, axes = capped(prefill_max_kv_read_token_samples=3)
     assert axes["new"] == full["new"] and axes["batches"] == full["batches"]
-    assert set(axes["cached"]) == set(full["cached"])
+    assert set(axes["cached"]) == set(full["cached"]) and set(axes["steps"]) == set(full["steps"])
     assert any(len(values) > 3 for values in full["cached"].values())
-    for key, values in axes["cached"].items():
-        assert len(values) == min(3, len(full["cached"][key]))
-        assert values[0] == full["cached"][key][0] and values[-1] == 0  # descending: the maximum, then 0 last
-        assert set(values) <= set(full["cached"][key])
+    for name in ("cached", "steps"):
+        for key, values in axes[name].items():
+            assert len(values) == min(3, len(full[name][key]))
+            assert values[0] == full[name][key][0] and values[-1] == 0  # descending: the maximum, then 0 last
+            assert set(values) <= set(full[name][key])
     assert _decode_shapes(points) == _decode_shapes(base)
 
     # Decode batch cap: four values, both ends kept; contexts of the surviving batches unchanged.
@@ -1277,18 +1295,25 @@ def _measured_grid(pool: int) -> grid.Grid:
 
 # The measured cells were collected with the earlier new-token axis, which had 1 in front of the graph sizes
 # and no 2: 116 values, 305 pairs and 3,314 points. The axis of today also holds 2, the first batch that runs
-# with a graph: 117 values, 308 pairs and 3,347 points, and the tests below pin the grid of today.
+# with a graph: 117 values, 308 pairs and 3,347 points. The grid of today holds 62 more pairs, of two, three or
+# four requests at a graph step of that batch size, with 682 points: 370 pairs and 4,029 points. The tests
+# below pin the grid of today. No cell was collected with it.
 
 
 @pytest.mark.parametrize("pool", [389_686, 638_230])
 def test_no_pool_of_the_measured_dep_cells_cut_the_prefill_grid(pool):
     """The smallest and the largest pool of the four runs (two and four ranks, SGLang's own share or one given).
 
-    Neither cuts the grid of today, which has the 33 points of n = 2 on top of the 3,314 the cells were
-    collected with. The largest of those, four requests with a prefix of 8,176 tokens, needs
-    4 * (8,176 + 2 + 2) = 32,720 pool tokens.
+    Neither cuts the grid of today, which has the 33 points of n = 2 and the 682 points at the graph steps of
+    the larger batches on top of the 3,314 the cells were collected with. The largest of the collected
+    points, four requests with a prefix of 8,176 tokens, needs 4 * (8,176 + 2 + 2) = 32,720 pool tokens.
     """
-    assert len(_measured_grid(pool).points) == 3347
+    points = _measured_grid(pool).points
+    axes = _axes(points)
+    assert len(points) == 4029
+    assert (len(axes["new"]), len(axes["cached"]), len(axes["steps"])) == (117, 308, 62)
+    assert sum(len(cached) for cached in axes["cached"].values()) == 3347
+    assert sum(len(cached) for cached in axes["steps"].values()) == 682
     assert grid.prefill_pool_cut(_measured_limits(pool), MEASURED_CAPS) is None
 
 
@@ -1296,13 +1321,13 @@ def test_a_pool_that_is_not_above_the_context_also_sets_the_input_limit():
     """SGLang reports an input limit of the pool less 6 when the pool is not above the model's context.
 
     With a context of 40,960 and a pool of 30,000 the engine reports I = 29,994. The record says that the
-    input limit is the pool less 6: the block "without the pool" is planned for that I, so the 191 of 308 pairs
+    input limit is the pool less 6: the block "without the pool" is planned for that I, so the 253 of 370 pairs
     and the 119,981 tokens are for the grid of that input limit. A pool of 119,981 tokens would be above this
     context and would raise the input limit to 40,954, which gives another, longer grid.
 
     The counts. The new-token axis ends at the chunk budget of 8,192 here and has as many values and pairs as
     the measured one. One request reaches the input limit before the pool, and every pair at a larger batch
-    ends shorter: 308 - 117 = 191. The largest point is four requests with a prompt of 29,993 tokens, which
+    ends shorter: 370 - 117 = 253. The largest point is four requests with a prompt of 29,993 tokens, which
     hold 4 * (29,993 + 2) = 119,980 tokens.
     """
     limits = _measured_limits(30_000, max_req_input_len=29_994)
@@ -1310,9 +1335,9 @@ def test_a_pool_that_is_not_above_the_context_also_sets_the_input_limit():
     assert len(grid.prefill_new_token_axis(limits, MEASURED_CAPS)) == 117
     assert grid.prefill_pool_cut(limits, MEASURED_CAPS) == grid.PoolCut(
         pool_tokens=30_000,
-        pairs=308,
+        pairs=370,
         dropped_pairs=0,
-        shortened_pairs=191,
+        shortened_pairs=253,
         whole_grid_pool_tokens=119_981,
         pool_sets_input_limit=True,
     )
@@ -1671,6 +1696,37 @@ def test_manifest_grid_lists_an_empty_phase_of_the_mode_as_missing():
 def test_manifest_grid_rejects_totals_that_do_not_divide(prefill, decode, match):
     with pytest.raises(ValueError, match=match):
         grid.build_grid("agg", MANIFEST_LIMITS, manifest=_parsed(prefill, decode))
+    # The rule needs no limits, so the collector host applies it by itself when it makes a plan.
+    with pytest.raises(ValueError, match=match):
+        grid.require_uniform_points(_parsed(prefill, decode), ("prefill", "decode"))
+
+
+def test_the_uniform_rule_alone_reads_only_the_phases_it_is_given_and_no_limit():
+    uneven_prefill = _parsed([_prefill_point(4, 257, 512)], [_decode_point(2, 8)])
+    uneven_decode = _parsed([_prefill_point(4, 256, 512)], [_decode_point(1, 4), _decode_point(4, 513)])
+
+    # A phase that is not named is not read: the pod of a cell runs the points of its own phase only.
+    assert grid.require_uniform_points(uneven_prefill, ("decode",)) is None
+    assert grid.require_uniform_points(uneven_decode, ("prefill",)) is None
+    assert grid.require_uniform_points(uneven_decode, ()) is None
+    with pytest.raises(ValueError) as refused:
+        grid.require_uniform_points(uneven_prefill, ("prefill",))
+    assert str(refused.value) == (
+        "prefill[0]: uniform requests only: totals are not divisible by batch_size: "
+        "point={'batch_size': 4, 'total_prefill_tokens': 257, 'total_kv_read_tokens': 512}"
+    )
+    with pytest.raises(ValueError) as refused:
+        grid.require_uniform_points(uneven_decode, ("prefill", "decode"))
+    assert str(refused.value) == (
+        "decode[1]: uniform requests only: totals are not divisible by batch_size: "
+        "point={'batch_size': 4, 'total_kv_read_tokens': 513}"
+    )
+    # A point that no engine of MANIFEST_LIMITS could run passes: whether a point fits is not this rule.
+    assert grid.require_uniform_points(_parsed([_prefill_point(3, 9000, 0)], []), ("prefill",)) is None
+    with pytest.raises(ValueError, match=r"^phase must be one of \('prefill', 'decode'\), got 'agg'$"):
+        grid.require_uniform_points(uneven_prefill, ("agg",))
+    with pytest.raises(ValueError, match="^manifest must be the result of parse_points_manifest"):
+        grid.require_uniform_points({"prefill": []}, ("prefill",))
 
 
 @pytest.mark.parametrize(
@@ -1726,9 +1782,10 @@ def _ladder(rows) -> tuple[int, ...]:
     [
         # Page 1. First prefill point: n = C = 8192, one request, k = floor16(40954 - 8192 - 1) = 32752.
         # First decode point: b = R = 4096, k = (1165357 // 4096) - 1 - 7 + 3 = 279.
-        (1, 1_165_358, (1, 8192, 32752), (4096, 279), {1: 923, 2: 798, 3: 42, 4: 672}),
+        # Of the points of two and of four requests, 112 and 98 are at a graph step of that batch size.
+        (1, 1_165_358, (1, 8192, 32752), (4096, 279), {1: 923, 2: 798 + 112, 3: 42, 4: 672 + 98}),
         # Page 64. k = floor64(32761) = 32704. Decode: floor64(284 - 64 - 7) + 3 = 192 + 3 = 195.
-        (64, 1_165_312, (1, 8192, 32704), (4096, 195), {1: 791, 2: 684, 3: 36, 4: 576}),
+        (64, 1_165_312, (1, 8192, 32704), (4096, 195), {1: 791, 2: 684 + 96, 3: 36, 4: 576 + 84}),
     ],
 )
 def test_default_grid_for_the_engine_probe_limits(page, pool, first_prefill, first_decode, expected_points_per_batch):
@@ -1780,7 +1837,29 @@ def test_default_grid_for_the_engine_probe_limits(page, pool, first_prefill, fir
     assert uncut[:5] == [1, 2, 4, 5, 8] and uncut[-2:] == [7681, 8192]
     assert new_axis[:2] == [1, 2] and new_axis[2:] == grid.limit_graph_axis(graph_values, prefill_sizes, 64)
     assert len(new_axis) == 66 and new_axis[-1] == 8192
-    assert sorted({point.new_tokens for point in prefill}) == new_axis
+    assert sorted({point.new_tokens for point in prefill if point.batch_size == 1}) == new_axis
+
+    # Batches of two and of four requests at the graph steps of their own. The cut axis holds both sides of
+    # seven steps: the low end, 1 and 2, and six graph sizes. (The cut to 64 values keeps one side only of
+    # the other sizes; a cell of AISim's collector sets the cap to its token budget, which cuts nothing.) A
+    # batch of b requests crosses the step after a total of t tokens between t // b and t // b + 1 tokens
+    # each. Of those values, 15 are not on the axis: for two requests 6 and 7 (the size 12), 56 and 57 (112),
+    # 128 (256), 320 (640), 896 (1792) and 2304 (4608); for four requests 3 (12), 28 (112), 65 (256),
+    # 160 (640), 449 (1792), and 1152 and 1153 (4608).
+    steps = [size for size in (1, *prefill_sizes) if size in new_axis and size + 1 in new_axis]
+    assert steps == [1, 12, 112, 256, 640, 1792, 4608]
+    step_groups = sorted({(p.batch_size, p.new_tokens) for p in prefill if p.new_tokens not in new_axis})
+    assert step_groups == [
+        *((2, new) for new in (6, 7, 56, 57, 128, 320, 896, 2304)),
+        *((4, new) for new in (3, 28, 65, 160, 449, 1152, 1153)),
+    ]
+    assert [grid.prefill_batch_step_tokens(limits, caps, 1)] == [sorted({*steps, *(size + 1 for size in steps)})]
+    for batch in (2, 4):
+        sides = {side for size in steps for side in (size // batch, size // batch + 1) if side >= 1}
+        assert grid.prefill_batch_step_tokens(limits, caps, batch) == sorted(sides)
+        assert {new for group, new in step_groups if group == batch} == {
+            new for new in sides - set(new_axis) if batch in grid.prefill_batch_axis(limits, caps, new)
+        }
 
     # Prefill batch axis: the first three of the powers of two and b_max. It is 1, 2, 4 wherever four requests
     # fit; 1, 2, 3 for the three n between C / 4 and C / 3, where b_max = C // ceilP(n) = 3; 1, 2 where two fit;
@@ -1789,7 +1868,8 @@ def test_default_grid_for_the_engine_probe_limits(page, pool, first_prefill, fir
     assert grid.largest_prefill_batch(limits, 64) == 128  # 128 * 64 = 8192 = C
     batches_of = {}
     for point in prefill:
-        batches_of.setdefault(point.new_tokens, set()).add(point.batch_size)
+        if point.new_tokens in new_axis:
+            batches_of.setdefault(point.new_tokens, set()).add(point.batch_size)
     shapes = {}
     for new, batches in batches_of.items():
         shapes.setdefault(tuple(sorted(batches)), []).append(new)

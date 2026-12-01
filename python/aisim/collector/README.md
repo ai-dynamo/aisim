@@ -311,6 +311,21 @@ the vLLM producer. Staging, the in-pod gate, validation and publication are
 therefore the ones described above, and the rows are published with
 `backend: sglang` under the same measurement policy.
 
+Scope of the decode rows. An SGLang table predicts an engine that captures
+the decode graph sizes SGLang chooses by itself, with graph padding on. That
+is not the configuration of AISim's generated SGLang serving deployment,
+which passes its own list of decode graph sizes (`--cuda-graph-bs-decode`,
+from `src/aisim/generator/rule_plugin/sglang.rule`). The two lists differ
+between SGLang's sizes. With SGLang's defaults a decode batch of 5 runs on
+the graph of 8, and the table holds that time under a batch of 5; the
+generated deployment captures a graph of 5 and runs the batch on it. A row
+of the table is therefore exact for an engine started with SGLang's own
+sizes, and for a generated deployment only at the batch sizes that both
+lists capture. The reader does not compare the two lists: the identity it
+matches a cell by holds no graph list. The cell passes no graph list of its
+own and the plan has no option that carries one; the first deviation note
+below says the same from the side of the cell.
+
 ```bash
 python3 -m collector.fpm_forward \
   --backend sglang \
@@ -355,6 +370,35 @@ table is published with metadata schema 7. The option is refused and not
 ignored so that a saved plan never names a measurement its rows do not hold.
 `--no-fpm-measure-power` is accepted and changes nothing.
 
+The points of a cell are those of its plan: the launcher's generated grid,
+or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
+
+- The launcher gives every request of a point the same counts, where
+  Dynamo's vLLM producer splits a total over the requests. A points file
+  whose totals do not divide by the batch size is therefore refused when the
+  plan is made, with the row (`prefill[0]: uniform requests only`), for the
+  phases the plan runs. Planning reads the file with the launcher's own
+  parser, so a file the launcher could not read is refused there as well.
+  Whether a point fits the engine is known in the pod only, and such a point
+  is refused there.
+- The command of every cell names the source of its points
+  (`--benchmark-points-source generated` or `manifest`), and the launcher
+  then reads no points file from `DYN_BENCHMARK_POINTS_FILE`. A pod can
+  inherit that variable from its image or its deployment, and its launcher
+  would then run the points of that file and complete. Every rank file
+  records what was measured (`config.points_source` and
+  `producer.points_file`, with the SHA-256 of the file), and validation
+  refuses a file that does not record the points of the plan
+  (`_validate_sglang_points_source` in `native_artifact.py`), so such a
+  cell publishes no row. The other variables a pod can inherit, the sample
+  caps, the content seed and the prompt mode, are read as before, as for a
+  vLLM cell.
+
+A cell whose engine runs one request at a time (`--fpm-max-num-seqs 1`)
+holds points of one request only, and the launcher's self-test then sends
+one request in each of its calls, where it otherwise sends a pair. This has
+run in the unit tests only.
+
 An SGLang cell runs on one node. Planning does not know how many GPUs a node
 holds, so a plan whose `--fpm-max-gpus` exceeds one node is admitted and each
 of its multi-node cells is refused when it is rendered, before a pod is
@@ -393,15 +437,33 @@ H200 a batch of one new token took 36 to 48 ms and a batch of four took 5 to
 graph sizes (`prefill_new_token_axis` in `runtime/sglbench_grid.py`), and
 the two values do not count against `--prefill-max-new-token-samples`.
 
+SGLang chooses the graph by the total new tokens of a batch, so a batch of
+two or more requests crosses a graph size at another count per request than
+one request does. With the sizes 4 and 8, two requests of 2, 3 and 4 new
+tokens each run the graphs of 4, 8 and 8. The axis above holds 2, 4 and 5,
+and from those rows the reader would price two requests of 3 tokens halfway
+between a row of the graph of 4 and a row of the graph of 8. The launcher
+therefore plans each batch size of two or more requests on both sides of
+every step that the axis samples for one request: `t // b` and `t // b + 1`
+new tokens for `b` requests at a step after a total of `t` tokens
+(`prefill_batch_step_tokens`). A value that the axis does not hold is
+planned for those batch sizes only. These rows were added on 2026-11-30 and
+no cell has been collected with them: the rule was read in SGLang's source
+at both releases, and the unit tests publish such a grid with typed-in times
+and read two requests of 3 tokens back at the time of the larger graph. With
+SGLang's default graph sizes and the caps of a formal cell, the prefill grid
+that had 3,347 points has 4,029, about a fifth more, and its grid digest
+differs from that of every cell collected before.
+
 The 2 was added on 2026-11-23. Every cell named in this file, except the DEP
 cells and the pure TP cells collected that day, was collected before that, with an axis of 1, 4, 5,
 8 and so on, and the point counts given for those cells are the counts of
 that grid. From such a table AISim's
 reader prices a prefill of 2 or 3 new tokens on the line between a row
 without a graph and a row with one: for 8 such steps of a served engine the
-prediction was 3.7 times the measured time. A cell collected now plans the
-2 at each of its batch sizes: 3,347 points where the formal DEP prefill cell
-had 3,314, and 8 where a smoke prefill cell had 6. Its grid digest differs,
+prediction was 3.7 times the measured time. With the 2 a cell plans it at
+each of its batch sizes: 3,347 points where the formal DEP prefill cell had
+3,314, and 8 where a smoke prefill cell had 6. Its grid digest differs,
 so rank files of an earlier collection cannot be mixed with new ones, and
 its rows reach a table only in a root that does not hold the cell yet
 (first publisher wins). The rule is read from SGLang's source at both
@@ -427,7 +489,9 @@ serving deployment, and the last two apply to DEP cells only
 - Mixed chunk and the decode graph list (`sglang_fpm_builder.py`). The
   generated serving deployment switches mixed chunk on and passes its own
   decode graph list. The launcher refuses mixed chunk and the cell passes no
-  graph list, so the table measures SGLang's defaults for both.
+  graph list, so the table measures SGLang's defaults for both. For the
+  decode rows this sets the scope of the table, given at the top of this
+  section: they are those of SGLang's own graph sizes.
 - Context length (`sglang_fpm_builder.py`). `--fpm-max-model-len -1`, the
   default, means vLLM's auto-fit. For SGLang no context length is passed and the
   model's own limit applies.
@@ -498,13 +562,16 @@ for, in every rank file of every SGLang cell, of a dense and of an MoE model
 
 | KV-cache dtype of the cell | Stored dtype | Resolved argument |
 |---|---|---|
-| `bfloat16` | `torch.bfloat16` or `torch.float16` | not compared |
+| `bfloat16` | `torch.bfloat16` | not compared |
 | `fp8` | `torch.float8_e4m3fn` | not compared |
 | `nvfp4` | `torch.float4_e2m1fn_x2` | `nvfp4` |
 
-A float16 pool passes for a `bfloat16` cell: its values are as wide, AISim
-has no KV-cache dtype for float16, and a checkpoint that SGLang loads in
-float16 could not be collected otherwise.
+A float16 pool is refused for a `bfloat16` cell, although its values are as
+wide. AISim has no KV-cache dtype for float16, so the rows would carry
+`bfloat16`, and a lookup for a bfloat16 engine would match a time measured
+with a float16 pool. A `bfloat16` cell of a checkpoint that SGLang loads in
+float16 therefore publishes no row. Such a checkpoint cannot be collected
+until the tables carry a KV-cache dtype of their own for float16.
 
 `nvfp4` is the KV-cache dtype AISim infers for a checkpoint whose
 quantization config declares an NVFP4 KV cache. No plan carries it today.
@@ -545,8 +612,8 @@ resolved argument:
 ```text
 native SGLang rank artifact did not store the KV cache of its cell: the
 cell's kv_cache_dtype 'bfloat16' stands for producer.kv_cache_stored_dtype
-'torch.bfloat16' or 'torch.float16', found 'torch.float8_e4m3fn'
-(producer.kv_cache_dtype 'auto'): <rank file>
+'torch.bfloat16', found 'torch.float8_e4m3fn' (producer.kv_cache_dtype
+'auto'): <rank file>
 ```
 
 The message is one line; it is wrapped here. A cell that is refused in this
@@ -630,7 +697,7 @@ Where no rule applies, the dtype of the model is not always bfloat16
 either. For a config that names float16 it is float16, and for one that
 names float32 or no dtype it is float16 unless the model is a Gemma
 (`_get_and_verify_dtype` in `srt/configs/model_config.py`). Such a cell
-stores float16 and is accepted as a `bfloat16` cell.
+stores float16 and is refused as a `bfloat16` cell: it publishes no row.
 
 The 97 packaged model configs were held against the rules on 2026-11-24:
 the architecture names and config keys above, beside the KV-cache dtype
@@ -856,7 +923,15 @@ dataset, tokenized by the engine's tokenizer and put in an order that the
 content seed fixes, each conversation at most once per chain. The first token
 of each prompt part is not text: the launcher chooses it so that no two
 prompts share a cached prefix that the point did not ask for
-(`runtime/sglbench_content.py`).
+(`runtime/sglbench_content.py`). A prefill request of one new token is the
+exception. Its one new token is the only token the timed batch computes for
+it, so it is text: the token that follows the cached prefix in the same
+conversation, or, without a cached prefix, the first token of a
+conversation. SGLang never reports the last token of a prompt as cached,
+which keeps the cached count of such a request at the planned one without a
+token of the launcher's choosing. This was added on 2026-11-30 and has run
+in the unit tests only; every MoE cell named in this file sent an id of the
+launcher's choosing as that token.
 
 `DYN_BENCH_PREFILL_CONTENT` chooses the content of a cell:
 

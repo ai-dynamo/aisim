@@ -942,17 +942,13 @@ def prefill_new_token_axis(limits: Limits, caps: SampleCaps) -> list[int]:
     table held 1 and 4, and AISim's reader priced a batch of 2 or 3 new tokens on the line between a row
     without a graph and a row with one: in serving of 2026-11-23 such steps were predicted 3.7 times too slow.
     SGLang keys a prefill graph on the batch's TOTAL new tokens (``b * n``), so the graph sizes and the low end
-    line up with this per-request axis exactly at ``b = 1``.
+    line up with this per-request axis exactly at ``b = 1``. A batch of two or more requests crosses the same
+    steps at other counts per request. ``prefill_batch_step_tokens`` gives those, and the generated grid
+    samples each batch size there as well (``_generated_prefill``).
 
-    Not sampled, and neither can happen with SGLang's default sizes:
-
-    - A step inside the graph sizes, where one size is more than ``PREFILL_GRAPH_PADDING_FACTOR`` times the
-      size before it and the batches just above the smaller one run without a graph. The default sizes have
-      no such pair.
-    - The first step of the rows of two or more requests, when the smallest size is 7 or more. With a
-      smallest size of 8 the low end is 1, 3 and 4: two requests of one new token run without a graph and
-      two requests of two with it, and the table holds two requests of one and of three. With the default
-      smallest size of 4 every batch of two or more requests runs with a graph.
+    Not sampled, and it cannot happen with SGLang's default sizes: a step inside the graph sizes, where one
+    size is more than ``PREFILL_GRAPH_PADDING_FACTOR`` times the size before it and the batches just above
+    the smaller one run without a graph. The default sizes have no such pair.
     """
     caps = _require_caps(caps)
     n_limit = largest_prefill_new_tokens(limits)
@@ -969,6 +965,42 @@ def prefill_new_token_axis(limits: Limits, caps: SampleCaps) -> list[int]:
     if first is not None:
         low_end.update(value for value in (first - 1, first) if 1 <= value <= n_limit)
     return sorted({*axis, *low_end})
+
+
+def prefill_batch_step_tokens(limits: Limits, caps: SampleCaps, batch_size: int) -> list[int]:
+    """New tokens per request, ascending, on the two sides of each sampled graph step for ``batch_size`` requests.
+
+    SGLang keys a prefill graph on the batch's total new tokens, ``b * n``. ``prefill_new_token_axis`` puts
+    the two sides of a step on the axis where ONE request crosses it: a graph size ``c`` and ``c + 1``, and at
+    the low end ``first - 1`` and ``first``. A batch of ``b`` requests crosses the same step, between a total
+    of ``t`` and of ``t + 1`` tokens, between ``t // b`` and ``t // b + 1`` tokens per request. With the graph
+    sizes 4 and 8, two requests of 2, 3 and 4 new tokens each replay the graphs of 4, 8 and 8: the step lies
+    between 2 and 3, and the per-request axis holds 2, 4 and 5. Without the 3 AISim's reader prices two
+    requests of 3 tokens on the line between a row of the graph of 4 and a row of the graph of 8.
+
+    The steps are those the per-request axis samples on both sides, so a cap that cut one side of a step for
+    one request leaves it out here too. For each of them the function gives ``t // b``, when that is at
+    least 1, and ``t // b + 1``. It does not ask whether a batch of that shape fits: ``_generated_prefill``
+    keeps a value for a batch size only when that batch size is on the batch axis of the value. For one
+    request the values are the two sides themselves.
+
+    Not run on an engine: the rule was read in SGLang's source at v0.5.22 and v0.5.23
+    (``PREFILL_GRAPH_PADDING_FACTOR`` names the file), and no collected cell held these rows.
+    """
+    limits = _require_limits(limits)
+    batch = _require_int("batch_size", batch_size)
+    if batch < 1:
+        raise ValueError(f"batch_size must be at least 1, got {batch}")
+    on_axis = set(prefill_new_token_axis(limits, caps))
+    below_a_step = {size for size in limits.prefill_graph_sizes if _require_int("graph size", size) >= 1}
+    first = first_prefill_graph_tokens(limits.prefill_graph_sizes)
+    if first is not None:
+        below_a_step.add(first - 1)
+    values = set()
+    for total in below_a_step:
+        if total in on_axis and total + 1 in on_axis:
+            values.update(value for value in (total // batch, total // batch + 1) if value >= 1)
+    return sorted(values)
 
 
 def prefill_batch_axis(limits: Limits, caps: SampleCaps, new_tokens: int) -> list[int]:
@@ -1139,6 +1171,11 @@ class Grid:
 def _generated_prefill(limits: Limits, caps: SampleCaps) -> list[tuple[int, int, int]]:
     """``(b, n, k)`` of the generated prefill block: new tokens, then batch, then cached tokens, all descending.
 
+    The new tokens are those of ``prefill_new_token_axis``, each with every batch size of its batch axis, and
+    beside them the values of ``prefill_batch_step_tokens`` that the axis does not hold. Such a value is
+    sampled for the batch sizes of two or more requests whose graph step it lies at, and for no other batch
+    size: one request has its steps on the axis already.
+
     Inside one ``(n, b)`` group the cached prefix descends: the group's longest prefix ``k_max(n, b)`` comes
     first, and a seed of that length holds every shorter prefix of the group. Across groups the prefix does not
     descend. ``k_max(n, b)`` is never smaller for a smaller ``n`` or a smaller ``b`` and is usually larger, so
@@ -1150,9 +1187,22 @@ def _generated_prefill(limits: Limits, caps: SampleCaps) -> list[tuple[int, int,
     function, and every rule is monotone in the searched variable. A candidate that does not fit is a bug in
     this module and raises ``RuntimeError``; it is never left out.
     """
+    axis = prefill_new_token_axis(limits, caps)
+    on_axis = set(axis)
+    batches = sorted({batch for new in axis for batch in prefill_batch_axis(limits, caps, new)})
+    # new tokens that are not on the axis -> the batch sizes they are a side of a graph step for
+    at_a_step: dict[int, set[int]] = {}
+    for batch in batches:
+        if batch == 1:
+            continue
+        for new in prefill_batch_step_tokens(limits, caps, batch):
+            if new not in on_axis and batch in prefill_batch_axis(limits, caps, new):
+                at_a_step.setdefault(new, set()).add(batch)
     shapes = []
-    for new in reversed(prefill_new_token_axis(limits, caps)):
+    for new in sorted({*axis, *at_a_step}, reverse=True):
         for batch in reversed(prefill_batch_axis(limits, caps, new)):
+            if new not in on_axis and batch not in at_a_step[new]:
+                continue
             for cached in reversed(prefill_cached_axis(limits, caps, batch, new)):
                 reason = prefill_unfit_reason(limits, batch, new, cached)
                 if reason is not None:
@@ -1187,27 +1237,50 @@ def _generated_decode(limits: Limits, caps: SampleCaps) -> list[tuple[int, int, 
     return shapes
 
 
+def _uniform_point(phase: str, index: int, entry: Sequence[int]) -> tuple[str, dict, int, int, int]:
+    """The label and shown form of one manifest coordinate, and its ``(b, n, k)``. Uneven requests raise.
+
+    Deviation from Dynamo's vLLM producer: it splits a total as evenly as it can (``_balanced_partition``), so
+    that two requests differ by at most one token in new tokens and in decode context, and by at most one hash
+    block in cached prefill tokens. Here every request of a point is the same, so a total must divide by the
+    batch size.
+    """
+    label = f"{phase}[{index}]"
+    if phase == PREFILL:
+        batch, total_new, total_kv = entry
+        point = {"batch_size": batch, "total_prefill_tokens": total_new, "total_kv_read_tokens": total_kv}
+    else:
+        batch, total_kv = entry
+        total_new = 0
+        point = {"batch_size": batch, "total_kv_read_tokens": total_kv}
+    if total_new % batch or total_kv % batch:
+        raise ValueError(
+            f"{label}: uniform requests only: totals are not divisible by batch_size: point={_shown(point)}"
+        )
+    return label, point, batch, total_new // batch, total_kv // batch
+
+
+def require_uniform_points(manifest: Mapping, phases: Iterable[str]) -> None:
+    """Refuse a manifest that asks for uneven requests in one of ``phases``, with the ``phase[index]`` of the row.
+
+    ``manifest`` is the result of ``parse_points_manifest``. The rule reads the manifest alone and no limit of
+    an engine, so AISim's collector host applies it when it makes a plan (collector/fpm_forward/planner.py),
+    before a cell is scheduled. ``build_grid`` applies it again in the pod, to the phases of the run's mode.
+    Whether a point fits needs the limits of the engine and is decided in the pod only.
+    """
+    manifest = _checked_manifest(manifest)
+    for phase in phases:
+        if phase not in (PREFILL, DECODE):
+            raise ValueError(f"phase must be one of {(PREFILL, DECODE)}, got {_shown(phase)}")
+        for index, entry in enumerate(manifest[phase]):
+            _uniform_point(phase, index, entry)
+
+
 def _explicit_shapes(phase: str, entries: Sequence[tuple[int, ...]], limits: Limits) -> list[tuple[int, int, int]]:
     """``(b, n, k)`` of one manifest phase, in file order. A point that cannot be staged raises."""
     shapes = []
     for index, entry in enumerate(entries):
-        label = f"{phase}[{index}]"
-        if phase == PREFILL:
-            batch, total_new, total_kv = entry
-            point = {"batch_size": batch, "total_prefill_tokens": total_new, "total_kv_read_tokens": total_kv}
-        else:
-            batch, total_kv = entry
-            total_new = 0
-            point = {"batch_size": batch, "total_kv_read_tokens": total_kv}
-        # Deviation from Dynamo's vLLM producer: it splits a total as evenly as it can (``_balanced_partition``),
-        # so that two requests differ by at most one token in new tokens and in decode context, and by at most
-        # one hash block in cached prefill tokens. Here every request of a point is the same, so a total must
-        # divide by the batch size.
-        if total_new % batch or total_kv % batch:
-            raise ValueError(
-                f"{label}: uniform requests only: totals are not divisible by batch_size: point={_shown(point)}"
-            )
-        new, cached = total_new // batch, total_kv // batch
+        label, point, batch, new, cached = _uniform_point(phase, index, entry)
         if phase == PREFILL:
             reason = prefill_unfit_reason(limits, batch, new, cached)
         else:

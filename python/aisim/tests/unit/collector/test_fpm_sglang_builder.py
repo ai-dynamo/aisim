@@ -92,16 +92,22 @@ ENGINE = f"--model-path {MODEL} --served-model-name {MODEL} --tp-size 2 --kv-cac
 BENCHMARK = "--benchmark-timeout 10200 --benchmark-mode {phase} --benchmark-warmup-iterations 5"
 RESULT_FILES = "--dump-config-to /results/resolved-config-node0.json --benchmark-output-path /results/benchmark.json"
 TOKEN_BUDGET = "--chunked-prefill-size 8192 --max-prefill-tokens 8192"
+# The last flag of every command: where the points of the cell come from. A plan without a points file
+# measures the launcher's generated grid, and the command says so, so that the launcher reads no points file
+# from the pod's environment.
+GENERATED_POINTS = "--benchmark-points-source generated"
+MANIFEST_POINTS = "--benchmark-points-source manifest"
 PREFILL_COMMAND = (
     f"{LAUNCHER} {ENGINE} {BENCHMARK.format(phase='prefill')} --prefill-max-kv-read-token-samples 29"
-    f" {TOKEN_BUDGET} {RESULT_FILES} --prefill-max-new-token-samples 8192"
+    f" {TOKEN_BUDGET} {RESULT_FILES} --prefill-max-new-token-samples 8192 {GENERATED_POINTS}"
 ).split()
-DECODE_COMMAND = f"{LAUNCHER} {ENGINE} {BENCHMARK.format(phase='decode')} {RESULT_FILES}".split()
+DECODE_COMMAND = f"{LAUNCHER} {ENGINE} {BENCHMARK.format(phase='decode')} {RESULT_FILES} {GENERATED_POINTS}".split()
 
 # The flags the builder writes, by the parser that takes them.
 LAUNCHER_FLAGS = {
     "--benchmark-mode",
     "--benchmark-points-file",
+    "--benchmark-points-source",
     "--benchmark-warmup-iterations",
     "--benchmark-output-path",
     "--benchmark-timeout",
@@ -330,9 +336,9 @@ def test_dense_tp_cell_command(tmp_path, monkeypatch, phase, expected):
 MOE_ENGINE = f"--model-path {MOE_MODEL} --served-model-name {MOE_MODEL} --tp-size {{sizes}} --kv-cache-dtype fp8_e4m3"
 MOE_PREFILL = (
     f"{LAUNCHER} {MOE_ENGINE} {BENCHMARK.format(phase='prefill')} --prefill-max-kv-read-token-samples 29"
-    f" {TOKEN_BUDGET} {RESULT_FILES} --prefill-max-new-token-samples 8192"
+    f" {TOKEN_BUDGET} {RESULT_FILES} --prefill-max-new-token-samples 8192 {GENERATED_POINTS}"
 )
-MOE_DECODE = f"{LAUNCHER} {MOE_ENGINE} {BENCHMARK.format(phase='decode')} {RESULT_FILES}"
+MOE_DECODE = f"{LAUNCHER} {MOE_ENGINE} {BENCHMARK.format(phase='decode')} {RESULT_FILES} {GENERATED_POINTS}"
 
 
 @pytest.mark.parametrize(
@@ -676,7 +682,7 @@ def test_smoke_cell_keeps_its_own_caps(tmp_path, monkeypatch, phase, caps):
     _render(plan, _cell(plan, phase), tmp_path / "cell", smoke=True)
 
     # A smoke prefill cell has no token budget and no need of one: its cap of 2 is already there.
-    expected = f"{LAUNCHER} {ENGINE} {BENCHMARK.format(phase=phase)} {caps} {RESULT_FILES}"
+    expected = f"{LAUNCHER} {ENGINE} {BENCHMARK.format(phase=phase)} {caps} {RESULT_FILES} {GENERATED_POINTS}"
     assert _command(tmp_path / "cell") == expected.split()
 
 
@@ -700,6 +706,7 @@ def test_points_file_cell_gets_no_new_token_cap(tmp_path, monkeypatch, phase):
     # The staged file is the runner's; the launcher only reads it. A manifest replaces the generated grid, so
     # no cap applies.
     assert command[command.index("--benchmark-points-file") + 1] == "/tmp/fpm-bench/benchmark-points.json"
+    assert command[-2:] == MANIFEST_POINTS.split()
     assert "--prefill-max-new-token-samples" not in command
     if phase == "prefill":
         assert command[command.index("--chunked-prefill-size") + 1] == "8192"
@@ -721,11 +728,11 @@ def test_context_length_memory_fraction_and_decode_batch(tmp_path, monkeypatch):
     prefill = (
         f"{LAUNCHER} {engine} {BENCHMARK.format(phase='prefill')} --context-length 32768"
         f" --prefill-max-kv-read-token-samples 29 {TOKEN_BUDGET} {RESULT_FILES}"
-        " --prefill-max-new-token-samples 8192"
+        f" --prefill-max-new-token-samples 8192 {GENERATED_POINTS}"
     )
     decode = (
         f"{LAUNCHER} {engine} {BENCHMARK.format(phase='decode')} --context-length 32768"
-        f" --max-running-requests 64 {RESULT_FILES}"
+        f" --max-running-requests 64 {RESULT_FILES} {GENERATED_POINTS}"
     )
     assert _command(tmp_path / "prefill") == prefill.split()
     assert _command(tmp_path / "decode") == decode.split()
@@ -1072,10 +1079,12 @@ def test_every_row_of_the_table_in_one_command():
             " --prefill-max-kv-read-token-samples 1 --prefix-max-batch-size-samples 1"
             " --decode-max-kv-read-token-samples 1 --decode-max-batch-size-samples 1 --benchmark-timeout 6600"
             " --context-length 4096 --chunked-prefill-size 4096 --max-prefill-tokens 2048 --max-running-requests 2"
+            # The command holds a points file, so its points are those of the file.
+            f" {MANIFEST_POINTS}"
         ).split()
     )
-    # The table is the whole of what can be written.
-    assert {token for token in command if token.startswith("--")} == _written_flags()
+    # The table, and the flag that names the source of the points, are the whole of what can be written.
+    assert {token for token in command if token.startswith("--")} == {*_written_flags(), "--benchmark-points-source"}
 
 
 @pytest.mark.parametrize(
@@ -1145,7 +1154,30 @@ def test_every_row_of_the_table_in_one_command():
     ],
 )
 def test_translation_of_single_flags(flags, expected):
-    assert builder._translate_command(_vllm(*flags.split())) == f"{LAUNCHER} {expected}".split()
+    # None of these commands holds a points file, so each names the generated grid after its own flags.
+    assert builder._translate_command(_vllm(*flags.split())) == f"{LAUNCHER} {expected} {GENERATED_POINTS}".split()
+
+
+@pytest.mark.parametrize(
+    ("flags", "source"),
+    [
+        ("--benchmark-mode decode", "generated"),
+        ("--benchmark-mode decode --benchmark-points-file /results/benchmark-points.json", "manifest"),
+        ("--benchmark-mode prefill --benchmark-points-file=/results/benchmark-points.json", "manifest"),
+    ],
+)
+def test_every_command_names_the_source_of_its_points_once_and_as_its_last_flag(flags, source):
+    command = builder._translate_command(_vllm(*flags.split()))
+
+    assert command[-2:] == ["--benchmark-points-source", source]
+    assert command.count("--benchmark-points-source") == 1
+    # The flag and its two values are the launcher's own, and the launcher's reader takes the command.
+    assert (builder._POINTS_SOURCE_FLAG, builder._GENERATED_POINTS, builder._MANIFEST_POINTS) == (
+        launcher.POINTS_SOURCE_FLAG,
+        grid.SOURCE_GENERATED,
+        grid.SOURCE_MANIFEST,
+    )
+    assert launcher._build_parser().parse_known_args(command[2:])[0].benchmark_points_source == source
 
 
 @pytest.mark.parametrize(
@@ -1244,6 +1276,9 @@ def test_written_flags_are_the_launchers_or_sglangs():
         option for action in launcher._build_parser()._actions for option in action.option_strings
     }
 
+    # The source of the points is written by the builder itself, for every command, and not by a row.
+    assert builder._POINTS_SOURCE_FLAG in declared_by_the_launcher - written
+    written.add(builder._POINTS_SOURCE_FLAG)
     assert written & declared_by_the_launcher == LAUNCHER_FLAGS
     assert written - declared_by_the_launcher == SGLANG_FLAGS
     # The sixth cap, the end of the decode batch axis, is not written: the cell bounds the batch on the engine.

@@ -258,11 +258,12 @@ REASON_INTERNAL = "internal_error"
 REASON_DP_PLACEMENT = "dp_rank_placement_mismatch"
 REASON_DP_STEP = "dp_ranks_out_of_step"
 
-# The self-test sends pairs of requests.
+# The self-test sends pairs of requests, and single requests to an engine that runs one request at a time
+# (``Driver._self_test_requests``).
 SELF_TEST_REQUESTS = 2
 SELF_TEST_CHECKS = ("batch_shape", "aligned_prefix", "unaligned_prompt", "seven_token_run")
-# Free prompts of the self-test: one pair for the batch-shape check and one for the seven-token run.
-_SELF_TEST_FREE_PROMPTS = 2 * SELF_TEST_REQUESTS
+# The self-test calls that take free prompts: the batch-shape check and the seven-token run.
+_SELF_TEST_FREE_CALLS = 2
 # The unaligned prompt of the self-test is this many tokens longer than two cached units, which are whole pages.
 # It then ends inside a page at every page size but 1 and 7. At those two it ends on a page boundary, and the
 # check still holds the engine to the count it must report: the prompt less its last page (at page size 1 its
@@ -1238,8 +1239,8 @@ class BenchmarkRun:
         ``Scheduler._abort_on_queued_limit``). Both are caps of one scheduler, and the batch of a point is the
         batch of one attention-DP rank, so the comparison is the same with any number of ranks.
         """
-        # The self-test sends pairs, whatever the grid holds.
-        largest = max(SELF_TEST_REQUESTS, *(point.batch_size for point in self._grid.points))
+        # The self-test sends its calls whatever the grid holds.
+        largest = max(self._self_test_requests(), *(point.batch_size for point in self._grid.points))
         caps = [
             ("prefill_max_requests", self.settings.prefill_max_requests),
             ("max_queued_requests", self.settings.max_queued_requests),
@@ -1262,6 +1263,11 @@ class BenchmarkRun:
         without cached tokens, by the warm-up and by each free prompt of the self-test. The reserve covers the
         re-stage of the largest such prefill point: two more prompts for each of its requests.
 
+        In a text run the count is an upper bound. A prefill request of one new token and no cached tokens
+        takes no first token there: its one token is text. A later zero-cached prompt passes over a first
+        token that such a request was, at most one for each of them, so the two cancel at worst
+        (sglbench_content.py, I3).
+
         Every number is the need of ONE attention-DP rank. The plan allocates the first tokens of each rank on
         their own from the whole token range, and every rank is sent the same stages, so the need of a rank
         is the need of the run whatever the number of ranks.
@@ -1270,10 +1276,10 @@ class BenchmarkRun:
         slot_batches = [point.batch_size for point in points if point.phase == grid.DECODE or point.cached_tokens]
         zero_cached = [point.batch_size for point in points if point.phase == grid.PREFILL and not point.cached_tokens]
         need = {
-            "slots": max([SELF_TEST_REQUESTS, *slot_batches]),
+            "slots": max([self._self_test_requests(), *slot_batches]),
             "zero_cached_prefill_prompts": 2 * sum(zero_cached),
             "warmup_prompts": 1 if self.settings.warmup_iterations else 0,
-            "self_test_free_prompts": _SELF_TEST_FREE_PROMPTS,
+            "self_test_free_prompts": _SELF_TEST_FREE_CALLS * self._self_test_requests(),
             "restage_reserve": 2 * max(zero_cached, default=0),
         }
         need["total"] = sum(need.values())
@@ -1895,6 +1901,12 @@ class BenchmarkRun:
         slots 0 and 1 with one-token requests only, so no generated token follows a slot sequence in the
         cache before the prefill points run.
 
+        Every check sends a pair of requests. An engine whose ``max_running_requests`` is 1 (a cell planned
+        with ``--fpm-max-num-seqs 1``) puts no two requests into one batch, and its grid holds points of one
+        request only. On such an engine every check sends one request (``_self_test_requests``): that is the
+        only batch shape the sweep relies on there. Any other limit that does not admit a call of the
+        self-test still fails it (``_require_shape``).
+
         With several attention-DP ranks every check sends its pair to every rank in one balanced call and
         holds on every rank: each rank has a prefix cache of its own, and a rank the self-test never reached
         would be measured without any of this known about it. The three checks that look at batches also
@@ -1928,6 +1940,18 @@ class BenchmarkRun:
                 raise _Failure(f"{REASON_SELF_TEST}: {name}: {miss}") from miss
             self._self_test_passed.append(name)
 
+    def _self_test_requests(self) -> int:
+        """Requests one self-test call sends to a rank: ``SELF_TEST_REQUESTS``, or 1 on an engine that runs 1.
+
+        Read after the limits of the engine are known. Run with the FAKE engine of the unit tests only: no
+        engine with ``max_running_requests`` of 1 was started for it.
+        """
+        return min(SELF_TEST_REQUESTS, self._limits.max_running_requests)
+
+    def _self_test_call(self) -> str:
+        """The requests of one self-test call, in words, for the sentence of ``_require_shape``."""
+        return "two requests" if self._self_test_requests() == SELF_TEST_REQUESTS else "one request"
+
     def _require_shape(self, what: str, reason: str | None, allowed: tuple[str, ...] = ()) -> None:
         """A self-test call must fit the limits of this engine; otherwise the check could not tell anything."""
         if reason is not None and reason not in allowed:
@@ -1935,25 +1959,27 @@ class BenchmarkRun:
 
     def _self_test_batch_shape(self, engine: object, unit: int) -> None:
         """One call of two requests gives one extend batch that holds both, and no other batch."""
+        count = self._self_test_requests()
         self._require_shape(
-            f"two requests of {unit} tokens in one extend batch",
-            grid.prefill_unfit_reason(self._limits, SELF_TEST_REQUESTS, unit, 0),
+            f"{self._self_test_call()} of {unit} tokens in one extend batch",
+            grid.prefill_unfit_reason(self._limits, count, unit, 0),
         )
-        prompts = self._for_every_rank(SELF_TEST_REQUESTS, lambda rank, _slot: self._plan.free_prompt(rank, unit))
+        prompts = self._for_every_rank(count, lambda rank, _slot: self._plan.free_prompt(rank, unit))
         call = self._free_stage(engine, prompts, _ONE_OUTPUT_TOKEN, followers=True)
         self._require_cached(call, 0)
         self._require_same_step([[self._one_extend_batch(part)] for part in call.ranks])
 
     def _self_test_aligned_prefix(self, engine: object, unit: int) -> None:
         """Two requests that continue a stored page-aligned prefix report exactly that prefix as cached."""
+        count = self._self_test_requests()
         self._require_shape(
-            f"two requests of {unit} cached and {unit} new tokens in one extend batch",
-            grid.prefill_unfit_reason(self._limits, SELF_TEST_REQUESTS, unit, unit),
+            f"{self._self_test_call()} of {unit} cached and {unit} new tokens in one extend batch",
+            grid.prefill_unfit_reason(self._limits, count, unit, unit),
         )
         plan = self._plan
-        seeds = self._for_every_rank(SELF_TEST_REQUESTS, lambda rank, slot: plan.prefill_seed_prompt(rank, slot, unit))
+        seeds = self._for_every_rank(count, lambda rank, slot: plan.prefill_seed_prompt(rank, slot, unit))
         self._free_stage(engine, seeds, _ONE_OUTPUT_TOKEN, followers=False)
-        shots = self._for_every_rank(SELF_TEST_REQUESTS, lambda rank, slot: plan.prefill_prompt(rank, slot, unit, unit))
+        shots = self._for_every_rank(count, lambda rank, slot: plan.prefill_prompt(rank, slot, unit, unit))
         call = self._free_stage(engine, shots, _ONE_OUTPUT_TOKEN, followers=True)
         self._require_cached(call, grid.expected_cached_tokens(grid.PREFILL, unit, self._limits.page_size))
         self._require_same_step([[self._one_extend_batch(part)] for part in call.ranks])
@@ -1966,14 +1992,13 @@ class BenchmarkRun:
         grid module derives for a decode point with this prompt.
         """
         length = 2 * unit + _UNALIGNED_EXTRA_TOKENS
+        count = self._self_test_requests()
         self._require_shape(
-            f"two requests of {length} tokens",
-            grid.prefill_unfit_reason(self._limits, SELF_TEST_REQUESTS, length, 0),
+            f"{self._self_test_call()} of {length} tokens",
+            grid.prefill_unfit_reason(self._limits, count, length, 0),
             allowed=(grid.REASON_CHUNK_BUDGET, grid.REASON_PREFILL_TOKEN_BUDGET),
         )
-        prompts = self._for_every_rank(
-            SELF_TEST_REQUESTS, lambda rank, slot: self._plan.prefill_seed_prompt(rank, slot, length)
-        )
+        prompts = self._for_every_rank(count, lambda rank, slot: self._plan.prefill_seed_prompt(rank, slot, length))
         self._free_stage(engine, prompts, _ONE_OUTPUT_TOKEN, followers=False)
         call = self._free_stage(engine, prompts, _ONE_OUTPUT_TOKEN, followers=False)
         context = length + grid.DECODE_PROMPT_LEAD
@@ -1982,12 +2007,13 @@ class BenchmarkRun:
     def _self_test_seven_token_run(self, engine: object, unit: int) -> None:
         """A seven-token call of two requests gives one extend batch and then six decode batches of both."""
         context = unit + grid.DECODE_PROMPT_LEAD
+        count = self._self_test_requests()
         self._require_shape(
-            f"a seven-token run of two requests of {unit} tokens",
-            grid.prefill_unfit_reason(self._limits, SELF_TEST_REQUESTS, unit, 0)
-            or grid.decode_unfit_reason(self._limits, SELF_TEST_REQUESTS, context),
+            f"a seven-token run of {self._self_test_call()} of {unit} tokens",
+            grid.prefill_unfit_reason(self._limits, count, unit, 0)
+            or grid.decode_unfit_reason(self._limits, count, context),
         )
-        prompts = self._for_every_rank(SELF_TEST_REQUESTS, lambda rank, _slot: self._plan.free_prompt(rank, unit))
+        prompts = self._for_every_rank(count, lambda rank, _slot: self._plan.free_prompt(rank, unit))
         call = self._free_stage(engine, prompts, grid.DECODE_OUTPUT_TOKENS, followers=True)
         self._require_cached(call, 0)
         kept = []

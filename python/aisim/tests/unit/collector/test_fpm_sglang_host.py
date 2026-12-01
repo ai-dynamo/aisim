@@ -988,6 +988,7 @@ def test_the_validator_wants_the_launchers_release_to_be_the_installed_one(tmp_p
         "sglang_version": POD_SGLANG_VERSION,
         "kv_cache_dtype": "fp8_e4m3",
         "kv_cache_stored_dtype": "torch.float8_e4m3fn",
+        "points_file": None,
     }
     assert POD_SGLANG_VERSION == "0.5.23"
     cell = _collected(tmp_path, installed=installed, edit=edit)
@@ -1175,6 +1176,79 @@ def test_an_sglang_campaign_renders_with_the_real_builder_publishes_and_resumes(
 # ---------------------------------------------------------------------------------------------------------------
 # The checkpoint record of a cell
 # ---------------------------------------------------------------------------------------------------------------
+
+
+def _points_file(tmp_path: Path, prefill: list, decode: list) -> str:
+    path = tmp_path / "points.json"
+    path.write_text(json.dumps({"schema_version": 3, "prefill": prefill, "decode": decode}))
+    return str(path)
+
+
+# 257 new tokens over 4 requests is AISim's own vLLM fixture: Dynamo's vLLM producer splits a total as evenly
+# as it can. The launcher gives every request of a point the same counts and refuses the row, after the model
+# is loaded. The row alone says so, and planning says it first.
+_UNEVEN_PREFILL = {"batch_size": 4, "total_prefill_tokens": 257, "total_kv_read_tokens": 512}
+_UNEVEN_DECODE = {"batch_size": 2, "total_kv_read_tokens": 257}
+_EVEN_PREFILL = {"batch_size": 4, "total_prefill_tokens": 256, "total_kv_read_tokens": 512}
+_EVEN_DECODE = {"batch_size": 2, "total_kv_read_tokens": 256}
+
+
+@pytest.mark.parametrize(
+    ("prefill", "decode", "row"),
+    [
+        (
+            [_UNEVEN_PREFILL],
+            [_EVEN_DECODE],
+            r"prefill\[0\]: uniform requests only: totals are not divisible by batch_size: "
+            r"point=\{'batch_size': 4, 'total_prefill_tokens': 257, 'total_kv_read_tokens': 512\}",
+        ),
+        (
+            [_EVEN_PREFILL],
+            [_EVEN_DECODE, _UNEVEN_DECODE],
+            r"decode\[1\]: uniform requests only: totals are not divisible by batch_size: "
+            r"point=\{'batch_size': 2, 'total_kv_read_tokens': 257\}",
+        ),
+    ],
+    ids=["prefill", "decode"],
+)
+def test_a_points_file_that_asks_for_uneven_requests_is_refused_when_the_plan_is_made(tmp_path, prefill, decode, row):
+    points = _points_file(tmp_path, prefill, decode)
+
+    _refused(
+        tmp_path,
+        f"^--fpm-benchmark-points-file is not supported with --backend sglang as it is: {row}$",
+        options=_options(fpm_benchmark_points_file=points),
+    )
+    # A vLLM plan takes the file: its producer splits a total over the requests of a point.
+    assert FPMCollectionOptions.from_args(
+        argparse.Namespace(backend="vllm", fpm_max_gpus=2, fpm_benchmark_points_file=points)
+    ).benchmark_points_sha256
+
+
+@pytest.mark.parametrize(
+    ("worker_type", "prefill", "decode"),
+    [("decode", [_UNEVEN_PREFILL], [_EVEN_DECODE]), ("prefill", [_EVEN_PREFILL], [_UNEVEN_DECODE])],
+    ids=["decode-only", "prefill-only"],
+)
+def test_an_uneven_row_of_a_phase_the_plan_does_not_run_is_not_refused(tmp_path, worker_type, prefill, decode):
+    # The pod of a cell runs the rows of its own phase only, so the rows of the other phase are never staged.
+    options = _options(fpm_worker_type=worker_type, fpm_benchmark_points_file=_points_file(tmp_path, prefill, decode))
+
+    plan = build_collection_plan(**_plan_inputs(tmp_path, options=options))
+
+    assert {cell.workload_kind for cell in plan.cells} == {worker_type}
+
+
+def test_a_points_file_the_launcher_cannot_read_is_refused_when_the_plan_is_made(tmp_path):
+    # The host's freezer takes a row twice; the launcher's parser, which planning runs over the same text,
+    # refuses it by its place in the file.
+    points = _points_file(tmp_path, [_EVEN_PREFILL, _EVEN_PREFILL], [])
+
+    _refused(
+        tmp_path,
+        r"^--fpm-benchmark-points-file is not supported with --backend sglang as it is: prefill\[1\]: ",
+        options=_options(fpm_benchmark_points_file=points),
+    )
 
 
 def test_the_record_of_an_sglang_cell_with_a_points_file_names_the_file(tmp_path):

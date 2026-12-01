@@ -319,6 +319,8 @@ STREAMING_FLAG = "--incremental-streaming-output"
 # - SGLang's flag for the field ``max_total_tokens`` (the same file of fields): a cap on the pool in tokens,
 #   whatever the share (``_apply_token_constraints`` in kv_cache_configurator.py). A cell of the collector
 #   never carries it; a command typed by hand can.
+# The launcher's flag that names where the points come from. The cell builder writes it into every command.
+POINTS_SOURCE_FLAG = "--benchmark-points-source"
 MEMORY_SHARE_FLAG = "--mem-fraction-static"
 PLAN_MEMORY_SHARE_FLAG = "--fpm-gpu-memory-utilization"
 POOL_TOKENS_FLAG = "--max-total-tokens"
@@ -747,6 +749,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="required: prefill, decode or agg (the prefill points, then the decode points)",
     )
     parser.add_argument("--benchmark-points-file", default=None, help="points manifest; replaces the generated grid")
+    parser.add_argument(
+        POINTS_SOURCE_FLAG,
+        choices=(grid.SOURCE_GENERATED, grid.SOURCE_MANIFEST),
+        default=None,
+        help=(
+            "where the points come from, said by the command alone: with it DYN_BENCHMARK_POINTS_FILE is not "
+            f"read; {grid.SOURCE_MANIFEST} needs --benchmark-points-file, {grid.SOURCE_GENERATED} refuses it"
+        ),
+    )
     for name, default in _CAP_DEFAULTS.items():
         parser.add_argument(
             f"--{name.replace('_', '-')}", type=int, default=None, help=f"sample cap, default {default}"
@@ -969,7 +980,27 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
     # set it through ``K8sConfig.extra_env``, so that it is part of the plan; see the comment at the constants.
     dataset_environ = {name: environ[name] for name in _DATASET_VARIABLES if environ.get(name)}
 
-    points_file = text_value("benchmark_points_file", None)
+    # Where the points come from. A cell of AISim's collector says it in its command (sglang_fpm_builder.py
+    # writes ``POINTS_SOURCE_FLAG`` into every command), because the points of a cell are those of its plan: a
+    # plan without a points file measures the generated grid, and the rows of the cell are published as that
+    # grid. The variable is then not read. A pod that inherited it, from its image or its deployment, would
+    # otherwise run the points of that file, complete, and hand the host a cell of those points only. A
+    # command without the flag, as a launch by hand gives it, reads the variable as before.
+    points_source = flags.benchmark_points_source
+    variable = _FLAG_VARIABLES["benchmark_points_file"]
+    if points_source is None:
+        points_file = text_value("benchmark_points_file", None)
+    else:
+        points_file = flags.benchmark_points_file
+        if variable in environ:
+            _say(f"{variable} is set and not read: the command names its points with {POINTS_SOURCE_FLAG}")
+        if points_source == grid.SOURCE_GENERATED and points_file is not None:
+            problems.append(
+                f"{POINTS_SOURCE_FLAG} {grid.SOURCE_GENERATED} is given with --benchmark-points-file {points_file!r}"
+            )
+            points_file = None
+        elif points_source == grid.SOURCE_MANIFEST and points_file is None:
+            problems.append(f"{POINTS_SOURCE_FLAG} {grid.SOURCE_MANIFEST} is given without --benchmark-points-file")
     manifest, points_sha256 = None, None
     if points_file is not None:
         try:

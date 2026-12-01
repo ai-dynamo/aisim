@@ -32,18 +32,20 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import hashlib
 import json
 import re
 import shlex
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow.parquet as pq
 import pytest
 from collector.fpm_forward import cli, native_artifact, planner, runner
 from collector.fpm_forward.database import aggregate_cell
 from collector.fpm_forward.entry import resolve_inputs
-from collector.fpm_forward.native_artifact import plan_is_moe, validate_native_collection
+from collector.fpm_forward.native_artifact import plan_is_moe, plan_points_source, validate_native_collection
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
 from collector.fpm_forward.runtime_memory import saved_plan_identity
@@ -53,6 +55,7 @@ from collector.model_cases import build_collection_case_plan
 from .test_fpm_sglbench_artifact import (
     EXPECTED_KVWARM,
     POD_KV_CACHE,
+    POD_POINTS_FILE,
     POD_SGLANG_VERSION,
     _points,
     _rank_artifacts,
@@ -89,6 +92,7 @@ def _fake_producer(cell) -> dict:
     producer = {
         "sglang_version": POD_SGLANG_VERSION,
         **POD_KV_CACHE[cell.kv_cache_dtype],
+        **POD_POINTS_FILE,
         "tp_size": ranks,
         "attn_dp_size": cell.topology.dp,
         # One scheduler process per rank of the engine.
@@ -222,8 +226,10 @@ def _written_past_the_writer(root: Path, plan, cell, payloads: list[dict]) -> li
 
 
 def _validate(plan, cell, root: Path, **keywords):
-    """Validate as the runner and the row builder do: with the backend of the plan and what it says of the model."""
+    """Validate as the runner and the row builder do: with the backend of the plan, what it says of the model
+    and where it takes its points from."""
     keywords.setdefault("expected_moe", plan_is_moe(plan))
+    keywords.setdefault("expected_points", plan_points_source(plan))
     return validate_native_collection(
         cell,
         root / "raw",
@@ -502,6 +508,7 @@ def _fake_dense_producer(cell) -> dict:
     return {
         "sglang_version": POD_SGLANG_VERSION,
         **POD_KV_CACHE[cell.kv_cache_dtype],
+        **POD_POINTS_FILE,
         "tp_size": cell.topology.tp,
         "attn_dp_size": 1,
         "scheduler_processes": cell.topology.tp,
@@ -679,7 +686,7 @@ def test_a_dense_result_that_differs_from_its_cell_is_refused(tmp_path, name):
 # The stored dtypes that each label with a rule stands for, as the refusal words them, and for ``nvfp4`` the
 # resolved argument it wants beside the dtype. Typed here on their own.
 _STANDS_FOR = {
-    "bfloat16": "'torch.bfloat16' or 'torch.float16'",
+    "bfloat16": "'torch.bfloat16'",
     "fp8": "'torch.float8_e4m3fn'",
     "nvfp4": "'torch.float4_e2m1fn_x2' with producer.kv_cache_dtype 'nvfp4'",
 }
@@ -764,23 +771,157 @@ def test_a_plan_of_both_kv_cache_dtypes_takes_the_files_of_each_cell_for_that_ce
             aggregate_cell(plan, other, swapped, expected_attempt_id="attempt")
 
 
-def test_a_float16_pool_is_accepted_for_a_bfloat16_cell_and_for_no_fp8_cell(tmp_path):
+@pytest.mark.parametrize("label", ["bfloat16", "fp8"])
+def test_a_float16_pool_is_refused_for_a_bfloat16_cell_and_for_an_fp8_cell(tmp_path, label):
+    # A model that SGLang loads in float16 stores float16 for ``auto``. No label stands for that pool: rows
+    # of it under ``bfloat16`` would answer a lookup for a bfloat16 engine with a float16 measurement.
     phase = "decode"
     plan = _plan_of("dense", "bfloat16", "fp8")
-    bfloat16, fp8 = (_two_gpu_cell(plan, phase, label) for label in ("bfloat16", "fp8"))
+    cell = _two_gpu_cell(plan, phase, label)
 
     def float16(producer: dict) -> None:
         producer.update(kv_cache_dtype="auto", kv_cache_stored_dtype="torch.float16")
 
-    _collected(tmp_path / "bfloat16", plan, bfloat16, _files_of(plan, bfloat16, float16))
-    assert len(_validate(plan, bfloat16, tmp_path / "bfloat16").points) == len(_points(phase))
-    rows = aggregate_cell(plan, bfloat16, tmp_path / "bfloat16", expected_attempt_id="attempt")
-    assert {row["kv_cache_dtype"] for row in rows} == {"bfloat16"}
-
-    written = _collected(tmp_path / "fp8", plan, fp8, _files_of(plan, fp8, float16))
+    written = _collected(tmp_path, plan, cell, _files_of(plan, cell, float16))
+    message = _not_the_kv_cache(label, "'torch.float16'", "'auto'") + written["rank_files"][0]
     with pytest.raises(ValueError) as refused:
-        _validate(plan, fp8, tmp_path / "fp8")
-    assert str(refused.value) == _not_the_kv_cache("fp8", "'torch.float16'", "'auto'") + written["rank_files"][0]
+        _validate(plan, cell, tmp_path)
+    assert str(refused.value) == message
+    # The writer of the rows refuses the files as well, so no row of the cell carries the label.
+    with pytest.raises(ValueError) as refused:
+        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
+    assert str(refused.value) == message
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The points a pod measured, held against the points of its plan
+# ---------------------------------------------------------------------------------------------------------------
+
+# The braces take what the plan names, and the source and the points file the host found in the rank file.
+_NOT_THE_POINTS_OF_THE_PLAN = (
+    "native SGLang rank artifact did not measure the points of its plan: the plan names {}, "
+    "found config.points_source {!r} and producer.points_file {!r}: "
+)
+_THE_GENERATED_GRID = "the generated grid (config.points_source 'generated', producer.points_file None)"
+_THE_POINTS_FILE = "the points file of the plan (config.points_source 'manifest', producer.points_file.sha256 {!r})"
+# A points file of one point for each phase.
+ONE_POINT_FILE = {
+    "schema_version": 3,
+    "prefill": [{"batch_size": 1, "total_prefill_tokens": 16, "total_kv_read_tokens": 0}],
+    "decode": [{"batch_size": 1, "total_kv_read_tokens": 16}],
+}
+
+
+def _recorded_points(payloads: list[dict], source: object, points_file: object) -> list[dict]:
+    """Make ``payloads`` those of a pod whose launcher recorded this source of its points and this points file."""
+    for payload in payloads:
+        payload["config"]["points_source"] = source
+        payload["producer"]["points_file"] = points_file
+    return payloads
+
+
+def test_a_plan_says_where_its_points_come_from_and_a_stand_in_without_options_says_nothing(tmp_path):
+    points = tmp_path / "points.json"
+    points.write_text(json.dumps(ONE_POINT_FILE))
+
+    without = _plan_of("dense")
+    frozen, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
+
+    assert plan_points_source(without) == ("generated", None)
+    # The digest is the one of the bytes the runner stages for a cell, which the launcher hashes in the pod.
+    digest = frozen.options.benchmark_points_sha256
+    assert digest == hashlib.sha256(frozen.options.benchmark_points_json.encode("utf-8")).hexdigest()
+    assert plan_points_source(frozen) == ("manifest", digest)
+    # A saved plan keeps the points and not their digest, and the text of its points is not the canonical
+    # one. The digest is still the one of the staged file. The same plan read back for vLLM says nothing:
+    # the rank files of a vLLM cell are not held against the source of their points.
+    saved = saved_plan_identity(json.loads(json.dumps(frozen.to_dict())))
+    assert saved.backend == "sglang" and not hasattr(saved.options, "benchmark_points_sha256")
+    assert saved.options.benchmark_points_json != frozen.options.benchmark_points_json
+    assert plan_points_source(saved) == ("manifest", digest)
+    assert plan_points_source(saved_plan_identity(json.loads(json.dumps(without.to_dict())))) == ("generated", None)
+    assert plan_points_source(dataclasses.replace(saved, backend="vllm")) is None
+    assert plan_points_source(SimpleNamespace(sha256="plan-sha", backend="sglang")) is None
+    stand_in = SimpleNamespace(backend="sglang", options=SimpleNamespace(warmup_iterations=3))
+    assert plan_points_source(stand_in) is None
+    assert plan_points_source(SimpleNamespace(options=SimpleNamespace(benchmark_points_json=None))) is None
+
+
+@pytest.mark.parametrize("kind", ["dense", "moe"])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_the_files_of_a_pod_that_ran_a_points_file_are_refused_for_a_plan_without_one(tmp_path, kind, phase):
+    plan = _plan_of(kind)
+    cell = _two_gpu_cell(plan, phase, plan.cells[0].kv_cache_dtype)
+    points_file = {"name": "points.json", "sha256": "1" * 64}
+
+    # As a launcher writes them for the command of the cell, the files are those of the plan.
+    accepted = tmp_path / "accepted"
+    _collected(accepted, plan, cell, _files_of(plan, cell))
+    assert len(_validate(plan, cell, accepted).points) == len(_points(phase))
+
+    # A pod whose launcher read a points file from its environment records that file. Every other rule
+    # passes: the files account for every point they expected.
+    refused_root = tmp_path / "refused"
+    written = _collected(refused_root, plan, cell, _recorded_points(_files_of(plan, cell), "manifest", points_file))
+    message = _NOT_THE_POINTS_OF_THE_PLAN.format(_THE_GENERATED_GRID, "manifest", points_file)
+    assert len(_validate(plan, cell, refused_root, expected_points=None).points) == len(_points(phase))
+    with pytest.raises(ValueError) as refused:
+        _validate(plan, cell, refused_root)
+    assert str(refused.value) == message + written["rank_files"][0]
+    # The writer of the rows refuses them too, so no row of the inherited points is published as the cell.
+    with pytest.raises(ValueError) as refused:
+        aggregate_cell(plan, cell, refused_root, expected_attempt_id="attempt")
+    assert str(refused.value) == message + written["rank_files"][0]
+    # So does the summary the runner makes of a collected cell.
+    with pytest.raises(ValueError) as refused:
+        runner._runtime_collection_summary(
+            cell,
+            refused_root / "raw",
+            expected_plan_sha256=plan.sha256,
+            expected_attempt_id="attempt",
+            backend="sglang",
+            is_moe=plan_is_moe(plan),
+            points_source=plan_points_source(plan),
+        )
+    assert str(refused.value) == message + written["rank_files"][0]
+
+
+# name: (the source and the points file the pod recorded; None for the file stands for the file of the plan)
+_NOT_THE_POINTS_FILE_OF_THE_PLAN = {
+    "the-generated-grid": ("generated", None),
+    "another-file": ("manifest", {"name": "benchmark-points.json", "sha256": "2" * 64}),
+    "a-file-without-a-digest": ("manifest", {"name": "benchmark-points.json"}),
+    "a-source-and-no-file": ("manifest", None),
+    "no-source": (None, None),
+}
+
+
+@pytest.mark.parametrize("name", [None, *_NOT_THE_POINTS_FILE_OF_THE_PLAN])
+def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_path, name):
+    points = tmp_path / "points.json"
+    points.write_text(json.dumps(ONE_POINT_FILE))
+    plan, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
+    digest = plan.options.benchmark_points_sha256
+    cell = _two_gpu_cell(plan, "decode", plan.cells[0].kv_cache_dtype)
+    # The name is the one of the staged file in the pod; it is not compared.
+    own_file = {"name": "benchmark-points.json", "sha256": digest}
+    source, points_file = ("manifest", own_file) if name is None else _NOT_THE_POINTS_FILE_OF_THE_PLAN[name]
+    if name == "the-generated-grid":
+        points_file = None
+
+    written = _collected(tmp_path, plan, cell, _recorded_points(_files_of(plan, cell), source, points_file))
+
+    if name is None:
+        assert len(_validate(plan, cell, tmp_path).points) == len(_points("decode"))
+        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")) == len(_points("decode"))
+        return
+    message = _NOT_THE_POINTS_OF_THE_PLAN.format(_THE_POINTS_FILE.format(digest), source, points_file)
+    with pytest.raises(ValueError) as refused:
+        _validate(plan, cell, tmp_path)
+    assert str(refused.value) == message + written["rank_files"][0]
+    with pytest.raises(ValueError) as refused:
+        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
+    assert str(refused.value) == message + written["rank_files"][0]
 
 
 # name: (the change to the producer block of a bfloat16 cell, what the refusal says it found, what it says of

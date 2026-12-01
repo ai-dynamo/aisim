@@ -28,6 +28,7 @@ from .native_artifact import (
     NativeCollection,
     _rank_artifacts,
     plan_is_moe,
+    plan_points_source,
     select_native_measurements,
     validate_native_collection,
 )
@@ -239,6 +240,7 @@ def aggregate_cell(
         expected_attempt_id=expected_attempt_id,
         expected_backend=plan.backend,
         expected_moe=plan_is_moe(plan),
+        expected_points=plan_points_source(plan),
     )
     if collection.execution_mode == "native_graph_policy":
         # Raises on a malformed or contradictory record. A gap that the reader reports, such as prompt hashes that

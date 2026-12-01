@@ -40,6 +40,7 @@ from .config import (
 )
 from .glm53flash_points import GLM_ARCHITECTURE, GLM_POINTS_ORIGIN, glm_plan_manifest
 from .memory_admission import TopologyMemoryDecision, filter_memory_infeasible_topologies
+from .runtime import sglbench_grid
 from .runtime.fpm_memory_observer import MEMORY_SUPPORTED_VERSIONS, audited_release
 from .runtime.sglbench_compat import TESTED_VERSIONS as SGLANG_TESTED_VERSIONS
 from .topology import enumerate_fpm_topologies, topology_strategy
@@ -829,6 +830,20 @@ def _require_sglang_launcher_inputs(
             "--fpm-measure-power is not supported with --backend sglang: the launcher has no power window, so an "
             "SGLang plan measures no power and its rows carry no power_w; leave the option out"
         )
+    if options.benchmark_points_json is not None:
+        # A points file is read here as the launcher reads it in the pod, and held against the one rule of the
+        # launcher's grid that needs no engine: every request of a point is the same, so the totals of a point
+        # divide by its batch size (runtime/sglbench_grid.py, ``require_uniform_points``). The launcher applies
+        # the rule after the model is loaded, when it knows the limits; a file that breaks it would cost a GPU
+        # allocation per cell to say what the file alone says. Only the phases the plan runs are held against
+        # it, as in the pod. Whether a point fits the engine is still decided in the pod.
+        try:
+            manifest = sglbench_grid.parse_points_manifest(options.benchmark_points_json.encode("utf-8"))
+            sglbench_grid.require_uniform_points(manifest, options.workload_kinds)
+        except ValueError as refused:
+            raise ValueError(
+                f"--fpm-benchmark-points-file is not supported with --backend sglang as it is: {refused}"
+            ) from refused
     if options.compilation_config:
         raise ValueError(
             "SGLang FPM collection cannot pass a vLLM compilation config "
