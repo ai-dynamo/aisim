@@ -83,10 +83,22 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                             if isinstance(value, list):
                                 return [scrub(item, (*location, index)) for index, item in enumerate(value)]
                             if isinstance(value, dict):
+                                if any(redact(key, values) != key for key in value):
+                                    # Renaming keys can merge distinct entries.
+                                    # Discard this diagnostic instead; native
+                                    # evidence uses the separate path above.
+                                    raise ValueError("private diagnostic key")
                                 return {key: scrub(item, (*location, key)) for key, item in value.items()}
                             return value
 
-                        redacted = scrub(payload)
+                        try:
+                            redacted = scrub(payload)
+                        except ValueError:
+                            if update is None:
+                                path.unlink()
+                            else:
+                                update(path, None)
+                            continue
                         if redacted == payload:
                             continue
                         sanitized = json.dumps(redacted, ensure_ascii=False) + "\n"

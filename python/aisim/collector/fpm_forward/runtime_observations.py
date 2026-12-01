@@ -2329,7 +2329,6 @@ def _configuration(
         "runtime_artifacts": runtime_artifacts,
         "instrumentation": {
             "manifest": str(bundle_path.relative_to(root)),
-            "manifest_sha256": bundle.manifest_sha256,
             "files": bundle.files,
             "import_binding": "verified" if all(import_bindings) else "unverified_legacy",
         },
@@ -2362,7 +2361,15 @@ def _configuration(
         "and ranks, including padding and permanent reservations.",
     }
     FpmResourceProfile.model_validate(resources)
-    result = {"status": "complete", "resources": resources, "diagnostics": [], "provenance": provenance}
+    result = {
+        "status": "complete",
+        "resources": resources,
+        "diagnostics": [],
+        "provenance": provenance,
+        # Bind the exact manifest bytes parsed above without changing serialized
+        # provenance, which existing finalized campaigns compare byte for byte.
+        "instrumentation_manifest_sha256": bundle.manifest_sha256,
+    }
     if isinstance(transfer_bytes, str):
         result["transfer_bytes_reason"] = transfer_bytes
     return result

@@ -2215,7 +2215,9 @@ def test_probe_sanitization_failure_persists_terminal_phase(tmp_path, monkeypatc
         assert "diagnostic sanitization" in str(result)
     index = json.loads((output / "observations.json").read_text())
     phase = index["configurations"]["tp4"]["attempts"][0]["phases"]["prefill"]
-    assert phase["status"] == ("interrupted" if interrupt else "cleanup_failed" if cleanup_fails else "failed")
+    assert phase["status"] == (
+        "interrupted" if interrupt else "cleanup_failed" if cleanup_fails else "publication_pending"
+    )
     assert phase["diagnostic_error"] == "diagnostic rewrite denied"
     assert not list(output.rglob("unsafe.log"))
     assert phase["artifacts"] == []
@@ -2270,7 +2272,11 @@ def test_probe_never_publishes_unsanitized_diagnostics_when_rewrite_and_cleanup_
     result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
     assert result["status"] == "failed"
     assert "diagnostic rewrite denied" in str(result)
-    assert "private diagnostic removal denied" in str(result)
+    if executor == "kubernetes":
+        assert "private diagnostic removal denied" in str(result)
+    else:
+        assert "private diagnostic removal denied" not in str(result)
+        assert result["configurations"]["tp4"]["phases"]["prefill"]["status"] == "publication_pending"
     assert originals and all(not path.is_relative_to(output) for path in originals)
     if executor == "slurm":
         assert all(path.is_file() for path in originals)
@@ -2375,6 +2381,256 @@ def test_kubernetes_recovery_sanitizes_salvaged_diagnostics(tmp_path, monkeypatc
     for path in output.rglob("*"):
         if path.is_file():
             assert token.encode() not in path.read_bytes(), path
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_slurm_probe_discards_diagnostic_json_with_private_keys(tmp_path, monkeypatch, nested):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    token = 'https://private.example/"endpoint"'
+    launch["deployment"]["extra_env"] = [{"name": "PRIVATE_ENDPOINT", "value": token}]
+
+    class Executor(_SyntheticExecutor):
+        def execute(self, pods):
+            super().execute(pods)
+            self.runtime_dir.mkdir(exist_ok=True)
+            private = {token: "private", "<redacted>": "distinct entry"}
+            (self.runtime_dir / "private.json").write_text(json.dumps({"nested": [private]} if nested else private))
+            (self.runtime_dir / "public.json").write_text(json.dumps({"endpoint": token, "healthy": True}))
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, []))
+    output = tmp_path / "probe"
+    result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "completed", result
+    assert not list(output.rglob("private.json"))
+    public = list(output.glob("attempts/*/*/*/logs/slurm-runtime/public.json"))
+    assert len(public) == 2
+    assert all(json.loads(path.read_text()) == {"endpoint": "<redacted>", "healthy": True} for path in public)
+    # Source-bound observation files still follow their native evidence path.
+    for phase in result["configurations"]["tp4"]["phases"].values():
+        assert any(item["kind"] == "observation" for item in phase["artifacts"])
+    for path in output.rglob("*"):
+        if path.is_file():
+            assert token.encode() not in path.read_bytes()
+            assert json.dumps(token)[1:-1].encode() not in path.read_bytes()
+
+
+def test_kubernetes_recovery_keeps_evidence_through_second_interruption(tmp_path, monkeypatch):
+    from collector.fpm_forward import runner, runtime_probe
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+
+    launch, manifest, _ = _inputs(tmp_path)
+    token = "private-recovery-endpoint"
+    launch["deployment"] = {
+        "executor": "kubernetes",
+        "image": "synthetic:image",
+        "extra_env": [{"name": "PRIVATE_ENDPOINT", "value": token}],
+    }
+    monkeypatch.setenv("PRIVATE_ENDPOINT", token)
+
+    class Interrupted(_SyntheticExecutor):
+        def execute(self, pods):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Interrupted(p, c, d, []))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *args: None)
+    output = tmp_path / "probe"
+    with pytest.raises(KeyboardInterrupt):
+        runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    index = json.loads((output / "observations.json").read_text())
+    entry = index["configurations"]["tp4"]
+    plan = runtime_probe.build_runtime_probe_plan("tp4", entry["launch"], load_instrumentation(manifest))
+    pod_exists = True
+    teardown_count = 0
+    first_recovery = True
+    publish = runtime_probe._publish_probe_diagnostics
+
+    def publish_while_host_alive(*args, **kwargs):
+        # A hard stop cannot execute Python finally blocks. Refuse publication
+        # after the first deletion to model that boundary without killing pytest.
+        if first_recovery and not pod_exists:
+            raise KeyboardInterrupt
+        return publish(*args, **kwargs)
+
+    def salvage(resource, cell_id):
+        if pod_exists:
+            raw = resource.output_dir / "raw/pod"
+            raw.mkdir(parents=True)
+            (raw / "salvaged-observation.json").write_text(
+                json.dumps({"schema_version": "aisimulate-runtime-observation/v1", "synthetic": True})
+            )
+            logs = resource.output_dir / "logs"
+            logs.mkdir()
+            (logs / "debug.json").write_text(json.dumps({"endpoint": token}))
+
+    class Recovery(_SyntheticExecutor):
+        def cleanup(self):
+            nonlocal pod_exists, teardown_count
+            pod_exists = False
+            teardown_count += 1
+            if teardown_count == 1:
+                raise KeyboardInterrupt  # Host stopped immediately after successful pod deletion.
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Recovery(p, c, d, []))
+    monkeypatch.setattr(runner, "_salvage_artifacts", salvage)
+    monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", publish_while_host_alive)
+    with pytest.raises(KeyboardInterrupt):
+        runtime_probe._cleanup_previous_attempt(output, plan, entry["attempts"][0])
+    assert not pod_exists
+    first_recovery = False
+    # Resume from the unchanged on-disk index, with no pod left to salvage.
+    entry = json.loads((output / "observations.json").read_text())["configurations"]["tp4"]
+    runtime_probe._cleanup_previous_attempt(output, plan, entry["attempts"][0])
+    references = entry["attempts"][0]["phases"]["prefill"]["recovery_artifacts"]
+    observations = [output / ref["path"] for ref in references if ref["kind"] == "observation"]
+    assert len(observations) == 1
+    assert json.loads(observations[0].read_text())["synthetic"] is True
+    logs = [output / ref["path"] for ref in references if ref["path"].endswith("debug.json")]
+    assert len(logs) == 1 and json.loads(logs[0].read_text()) == {"endpoint": "<redacted>"}
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_slurm_probe_retries_publication_without_relaunching_workers(tmp_path, monkeypatch, retry_fails):
+    from collector.fpm_forward import runner, runtime_probe
+    from collector.fpm_forward.private_inputs import RECEIPT
+
+    launch, manifest, _ = _inputs(tmp_path)
+    token = "synthetic-retry-private-endpoint"
+    launch["deployment"]["extra_env"] = [{"name": "PRIVATE_ENDPOINT", "value": token}]
+    executions, deliveries = [], []
+
+    class Executor(_SyntheticExecutor):
+        def execute(self, pods):
+            super().execute(pods)
+            deliveries.append(self.output_dir.parent)
+            self.runtime_dir.mkdir(exist_ok=True)
+            (self.runtime_dir / "debug.json").write_text(json.dumps({"endpoint": token}))
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *args: None)
+    publish = runtime_probe._publish_probe_diagnostics
+    failed = False
+
+    def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("transient diagnostic copy failure")
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", fail_once)
+    output = tmp_path / "probe"
+    result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "failed", result
+    original = result["configurations"]["tp4"]
+    assert original["phases"]["prefill"]["status"] == "publication_pending"
+    assert deliveries[0].exists() and not deliveries[1].exists()
+    assert len(list(output.rglob(RECEIPT))) == 1
+    if retry_fails:
+
+        def fail_again(*args, **kwargs):
+            raise OSError("second transient diagnostic copy failure")
+
+        monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", fail_again)
+        retry = runtime_probe.probe_runtime(
+            {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+        )
+        assert retry["status"] == "failed", retry
+        assert deliveries[0].exists() and len(list(output.rglob(RECEIPT))) == 1
+        monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", publish)
+    resumed = runtime_probe.probe_runtime(
+        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+    )
+    assert resumed["status"] == "completed", resumed
+    current = resumed["configurations"]["tp4"]
+    assert current["resumed"] and current["attempt_id"] == original["attempt_id"]
+    assert executions == [("tp4", "prefill"), ("tp4", "decode")]
+    assert not any(path.exists() for path in deliveries)
+    assert not list(output.rglob(RECEIPT))
+    diagnostics = list(output.glob("attempts/*/*/*/logs/slurm-runtime/debug.json"))
+    assert len(diagnostics) == 2
+    assert all(json.loads(path.read_text()) == {"endpoint": "<redacted>"} for path in diagnostics)
+    for phase in current["phases"].values():
+        assert phase["status"] == "completed" and "diagnostic_error" not in phase
+        assert any(item["kind"] == "observation" for item in phase["artifacts"])
+
+
+def test_slurm_failed_collection_retries_publication_without_accepting_failed_phase(tmp_path, monkeypatch):
+    from collector.fpm_forward import runner, runtime_probe
+    from collector.fpm_forward.private_inputs import RECEIPT
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    executions = []
+
+    class Executor(_SyntheticExecutor):
+        def execute(self, pods):
+            super().execute(pods)
+            if len(executions) == 1:
+                raise RuntimeError("failed initial collection")
+
+    publish = runtime_probe._publish_probe_diagnostics
+
+    def fail_publication(*args, **kwargs):
+        raise OSError("diagnostic copy failure")
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *args: None)
+    monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", fail_publication)
+    output = tmp_path / "probe"
+    first = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert first["status"] == "failed"
+    assert first["configurations"]["tp4"]["phases"]["prefill"]["status"] == "cleanup_failed"
+    assert len(list(output.rglob(RECEIPT))) == 1
+    monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", publish)
+    resumed = runtime_probe.probe_runtime(
+        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+    )
+    assert resumed["status"] == "completed", resumed
+    assert len(executions) == 2  # A failed collection must run again, after recovering the old diagnostics.
+    attempts = json.loads((output / "observations.json").read_text())["configurations"]["tp4"]["attempts"]
+    assert len(attempts) == 2 and attempts[0]["status"] == "failed"
+    assert any(ref["kind"] == "observation" for ref in attempts[0]["phases"]["prefill"]["recovery_artifacts"])
+    assert not list(output.rglob(RECEIPT))
+    assert not list((tmp_path / "shared-private-delivery").iterdir())
+
+
+def test_slurm_publication_index_failure_still_tears_down_worker(tmp_path, monkeypatch):
+    from collector.fpm_forward import runner, runtime_probe
+    from collector.fpm_forward.private_inputs import RECEIPT
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    cleanups = []
+
+    class Executor(_SyntheticExecutor):
+        def cleanup(self):
+            cleanups.append(self.cell_dir)
+
+    atomic = runner._atomic_json
+    failed = False
+
+    def fail_index_once(path, value):
+        nonlocal failed
+        if path.name == "observations.json" and not failed:
+            for entry in value["configurations"].values():
+                if entry["attempts"] and any(
+                    phase["status"] == "publication_pending" for phase in entry["attempts"][-1]["phases"].values()
+                ):
+                    failed = True
+                    raise OSError("publication checkpoint unavailable")
+        return atomic(path, value)
+
+    monkeypatch.setattr(runner, "_atomic_json", fail_index_once)
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, []))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *args: None)
+    output = tmp_path / "probe"
+    result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "failed" and "publication checkpoint unavailable" in str(result)
+    assert len(cleanups) == 2  # Initial ownership cleanup and teardown after the index failure.
+    assert not list(output.rglob(RECEIPT))
+    assert not list((tmp_path / "shared-private-delivery").iterdir())
 
 
 def test_slurm_delivery_removes_private_directory_on_receipt_failure(tmp_path, monkeypatch):

@@ -26,6 +26,58 @@ from .test_runtime_instrumentation import _manifest
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize(
+    "version,layout",
+    [("0.27.0", "attention"), ("0.28.0", "attention"), ("0.32.0", "attention"), ("0.33.0", "mamba_hybrid")],
+)
+def test_import_keeps_serialized_instrumentation_provenance_compatible(tmp_path, version, layout):
+    if version == "0.32.0":
+        path, launches = _strided_fixture(tmp_path)
+    else:
+        path, launches = observation_fixture(tmp_path, version=version, layout=layout)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result
+    instrumentation = result["provenance"]["instrumentation"]
+    assert set(instrumentation) == {"manifest", "files", "import_binding"}
+    assert json.loads(result["resources"]["runtime_memory"]["provenance"])["instrumentation"] == instrumentation
+    manifest = path.parent / instrumentation["manifest"]
+    assert result["instrumentation_manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("layout", ["attention", "mamba_hybrid"])
+def test_preexisting_finalized_provenance_remains_verifiable(tmp_path, capsys, monkeypatch, layout):
+    from aisim.support.finalization import finalize
+    from aisim.support.plan import check_plan
+    from aisim.support.runtime import verify_runtime_profile
+    from aisim.support.schema import SupportRequest
+    from aisim_core.sdk import perf_database
+
+    from ..test_onboard_runtime import _completed_runtime_collection
+
+    # Finalization needs hardware capacity, not operation measurements. Use the
+    # packaged hardware specs with the fixture's synthetic FPM table explicitly.
+    specs = Path(perf_database.__file__).resolve().parents[1] / "systems"
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(specs))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(specs)])
+    current = runtime_observations._configuration
+
+    def historical_import(*args, **kwargs):
+        result = current(*args, **kwargs)
+        # Previously finalized campaigns serialized this exact instrumentation
+        # shape, including hybrid vLLM 0.33.0 campaigns. Keep their old bytes.
+        result["provenance"]["instrumentation"].pop("manifest_sha256", None)
+        return result
+
+    target = tmp_path / "finalized"
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_observations, "_configuration", historical_import)
+        _, request, _, root = _completed_runtime_collection(tmp_path, capsys, layout=layout)
+        finalize(request, root, target)
+    resolved = SupportRequest.from_yaml(target / "request.yaml")
+    assert verify_runtime_profile(resolved) is None
+    check_plan(resolved, target)
+
+
 @pytest.mark.parametrize("observed", [None, {}, {"hf_quant_config.json": "b" * 64}, {"hf_quant_config.json": "a" * 64}])
 def test_import_independently_verifies_model_config_source_hashes(tmp_path, observed):
     path, launches = observation_fixture(tmp_path)

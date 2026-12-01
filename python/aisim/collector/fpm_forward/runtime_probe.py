@@ -934,7 +934,7 @@ def _resource_manifest_reference(root: Path, plan, cell, directory: Path) -> dic
     }
 
 
-def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None:
+def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool:
     """Verify saved launch ownership before any recovery command is allowed."""
 
     from .runtime_instrumentation import load_instrumentation
@@ -953,7 +953,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None
     verified = []
     for cell in previous_plan.cells:
         phase = attempt.get("phases", {}).get(cell.workload_kind, {})
-        if phase.get("status") not in {"running", "interrupted", "cleanup_failed"}:
+        if phase.get("status") not in {"running", "interrupted", "cleanup_failed", "publication_pending"}:
             continue
         reference = phase.get("launch_manifest")
         if reference is None:
@@ -975,6 +975,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None
         if resource_reference != _resource_manifest_reference(root, previous_plan, cell, phase_dir):
             raise ValueError("saved runtime resource manifest identity mismatch")
         verified.append((cell, phase, phase_dir, manifest))
+    recovered_publication = False
     for cell, phase, phase_dir, manifest in verified:
         resource = runner._cell_runner(previous_plan, cell, manifest, phase_dir)
         from .private_inputs import sanitize_recovered_diagnostics
@@ -990,10 +991,8 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None
             resource._private_values = ()
             if delivery is not None:
                 resource.runtime_dir = delivery / "slurm-runtime"
-            try:
-                runner._salvage_artifacts(resource, cell.cell_id)
-                resource.cleanup()
-            finally:
+
+            def publish():
                 _publish_probe_diagnostics(
                     resource.output_dir,
                     phase_dir,
@@ -1007,8 +1006,31 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None
                     ),
                     runtime_dir=delivery / "slurm-runtime" if delivery is not None else None,
                 )
+
+            try:
+                runner._salvage_artifacts(resource, cell.cell_id)
+                if plan.options.executor == "kubernetes":
+                    # Once the pod is gone this is the only copy. Publish the
+                    # sanitized bytes before teardown, even on repeated resume.
+                    publish()
+                resource.cleanup()
+            finally:
+                if plan.options.executor == "slurm":
+                    publish()
             reclaim_delivery(phase_dir)
         phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+        if phase["status"] == "publication_pending":
+            phase.update(status="completed", artifacts=phase["recovery_artifacts"])
+            phase.pop("diagnostic_error", None)
+            recovered_publication = True
+    phases = attempt.get("phases", {})
+    if (
+        recovered_publication
+        and set(phases) == set(previous_plan.options.workload_kinds)
+        and all(phase.get("status") == "completed" for phase in phases.values())
+    ):
+        attempt["status"] = "completed"
+    return recovered_publication
 
 
 @contextmanager
@@ -1194,7 +1216,18 @@ def probe_runtime(
                 continue
             if execute and resume and previous is not None:
                 try:
-                    _cleanup_previous_attempt(root, plan, previous)
+                    recovered_publication = _cleanup_previous_attempt(root, plan, previous)
+                    runner._atomic_json(index_path, index)
+                    if recovered_publication and _recorded_attempt_valid(
+                        root, previous, bundle, plan.options.workload_kinds
+                    ):
+                        result.update(
+                            status="completed",
+                            resumed=True,
+                            attempt_id=previous["attempt_id"],
+                            phases=copy.deepcopy(previous["phases"]),
+                        )
+                        continue
                 except Exception as error:
                     result["status"] = "failed"
                     result["diagnostics"].append(f"previous attempt cleanup failed: {error}")
@@ -1292,6 +1325,12 @@ def probe_runtime(
                         resource.execute(pods)
                         resource.collect(pods, require_benchmark=False)
                     phase["status"] = "completed" if execute else "preview"
+                    if execute and plan.options.executor == "slurm":
+                        # Publication is retryable from the receipt-backed private
+                        # delivery, without launching another GPU worker. Keep
+                        # this write inside the try so teardown runs if it fails.
+                        phase["status"] = "publication_pending"
+                        runner._atomic_json(index_path, index)
                 except KeyboardInterrupt:
                     phase["status"] = "interrupted"
                     result["status"] = attempt["status"] = "interrupted"
@@ -1329,17 +1368,25 @@ def probe_runtime(
                                 lambda snapshot: redact_diagnostics(snapshot, sensitive_values, cell=cell),
                                 runtime_dir=resource.runtime_dir if plan.options.executor == "slurm" else None,
                             )
+                        if phase["status"] == "publication_pending":
+                            phase["status"] = "completed"
                     except Exception as error:
                         diagnostics_ok = False
                         phase["diagnostic_error"] = redact(str(error), sensitive_values)
-                        if phase["status"] not in {"interrupted", "cleanup_failed"}:
-                            phase["status"] = "failed"
+                        if phase["status"] not in {"interrupted", "cleanup_failed", "publication_pending"}:
+                            # A failed collection still needs its retained private
+                            # delivery published and reclaimed on cleanup retry.
+                            phase["status"] = "cleanup_failed" if plan.options.executor == "slurm" else "failed"
                         if result["status"] != "interrupted":
                             result["status"] = "failed"
                         result["diagnostics"].append(
                             f"{cell.workload_kind} diagnostic sanitization: {phase['diagnostic_error']}"
                         )
-                    if delivery_directory is not None and teardown_ok:
+                    if (
+                        delivery_directory is not None
+                        and teardown_ok
+                        and (diagnostics_ok or plan.options.executor != "slurm")
+                    ):
                         try:
                             delivery_directory.cleanup()
                         except Exception as error:
