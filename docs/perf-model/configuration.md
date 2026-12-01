@@ -222,7 +222,9 @@ lane. It picks the launch template from the generated config version
 `render-artifacts --version`), which can differ from the performance-data
 version the prediction used; templates render the flags from SGLang 0.5.11 on.
 Rendering fails, rather than dropping a lane, when the selected template has no
-such flag or the backend is not SGLang.
+such flag or the backend is not SGLang. `render-artifacts` and the Python API
+raise; `aisim cli exp --save-dir` logs a warning naming the lane, flag and
+template and writes no artifacts for that row, as for any other render failure.
 
 ### Selection and fallback
 
