@@ -592,6 +592,18 @@ def test_detached_worker_version_only_applies_to_its_executor(version):
     with pytest.raises(ValueError, match="kv_cache_layout"):
         _runtime.nixl_worker_observations(envelope(labeled, right, source="vllm_initialized_cache"))
     formal = {**labeled, "schema_name": "aisimulate_fpm_runtime_memory", "schema_version": 1}
+    for rank, measured in [(formal, version), (labeled, None)]:
+        workers = json.loads(_runtime.nixl_worker_observations(json.dumps([rank])))
+        assert workers[0].get("runtime_version") == measured
+        for source in [envelope(rank), json.dumps({"worker_observations": workers})]:
+            selected = ("bfloat16", version, None, 1)
+            _runtime.GroupedPdObservation("decode", (source, None, "auto"), selected, 1)
+            other = ("bfloat16", "0.32.0" if version != "0.32.0" else "0.33.0", None, 1)
+            if measured is None:
+                _runtime.GroupedPdObservation("decode", (source, None, "auto"), other, 1)
+            else:
+                with pytest.raises(ValueError, match="vllm_version"):
+                    _runtime.GroupedPdObservation("decode", (source, None, "auto"), other, 1)
     with pytest.raises(ValueError, match="kv_cache_layout"):
         _runtime.nixl_worker_observations(json.dumps([formal, right]))
     with pytest.raises(ValueError, match="vllm_version"):

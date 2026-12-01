@@ -80,6 +80,14 @@ fn known(value: &str) -> bool {
     !value.trim().is_empty() && !value.eq_ignore_ascii_case("unknown")
 }
 
+fn collector_version(row: &Value, formal_source: bool) -> Option<&str> {
+    let observer = row["schema_name"] == "aisimulate_fpm_runtime_memory"
+        && row["schema_version"].as_u64() == Some(1);
+    row["backend_version"]
+        .as_str()
+        .filter(|v| (formal_source || observer) && known(v))
+}
+
 fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError> {
     let text = provenance.unwrap_or_default();
     let json = text
@@ -1585,13 +1593,9 @@ impl NixlIdentity {
         let formal = envelope.is_some_and(|entry| entry["source"] == "vllm_initialized_cache");
         let runtime_version =
             |row: &'a Value| row["runtime"]["version"].as_str().filter(|s| known(s));
-        let formal_version = |row: &'a Value| {
-            let observer = row["schema_name"] == "aisimulate_fpm_runtime_memory"
-                && row["schema_version"].as_u64() == Some(1);
-            row["backend_version"]
-                .as_str()
-                .filter(|s| !previous_layouts && (formal || observer) && known(s))
-        };
+        // The old compact writer retained runtime.version but omitted formal collector labels.
+        let formal_version =
+            |row: &'a Value| collector_version(row, formal).filter(|_| !previous_layouts);
         for row in records.clone().filter(|r| r["kind"] != "scheduler") {
             let runtime = runtime_version(row);
             let observed = formal_version(row);
@@ -1604,24 +1608,19 @@ impl NixlIdentity {
                 return Err(conflict("vllm_version"));
             }
             if let (Some(id), Some(version)) = (engine(row), runtime.or(observed)) {
-                let (release, from_runtime) = versions.entry(id).or_insert((None, false));
-                record(release, Some(version), "vllm_version")?;
-                *from_runtime |= runtime.is_some();
+                record(
+                    versions.entry(id).or_default(),
+                    Some(version),
+                    "vllm_version",
+                )?;
             }
         }
-        // Existing compact rows store the runtime field separately from formal collector labels.
-        let executor_runtime = |id| {
-            let (release, from_runtime) = versions.get(&id)?;
-            release.as_deref().filter(|_| *from_runtime)
-        };
         for row in records.filter(|r| r["kind"] != "scheduler") {
             let mut worker = Worker::observed(row, architecture)?;
             let engine = engine(row);
-            let installed = runtime_version(row).or_else(|| {
-                engine
-                    .filter(|_| !previous_layouts)
-                    .and_then(executor_runtime)
-            });
+            let measured = runtime_version(row).or_else(|| formal_version(row));
+            let executor = engine.and_then(|id| versions.get(&id)?.as_deref());
+            let installed = measured.or(executor.filter(|_| !previous_layouts));
             worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
@@ -1635,18 +1634,16 @@ impl NixlIdentity {
             }
             // Stock EngineCore broadcasts one GPU layout to every TP worker in its executor.
             // A different phase, DP engine or capture cannot supply that fact.
-            let version = if previous_layouts {
+            let source_version = measured.or(executor).or(observed_version);
+            let broadcast_version = if previous_layouts {
                 installed
                     .or(row["backend_version"].as_str())
                     .or_else(|| source?["runtime"]["version"].as_str())
                     .or_else(|| source?["backend_version"].as_str())
             } else {
-                installed
-                    .or_else(|| formal_version(row))
-                    .or_else(|| engine.and_then(|id| versions.get(&id)?.0.as_deref()))
-                    .or(observed_version)
+                source_version
             };
-            let key = engine.zip(version.filter(|v| {
+            let key = engine.zip(broadcast_version.filter(|v| {
                 matches!(
                     FpmRuntimeMemoryConfig::modeled_release(v),
                     "0.31.0" | "0.32.0" | "0.33.0"
@@ -1658,15 +1655,11 @@ impl NixlIdentity {
                     *saved = saved.intersect(layout)?;
                 }
             }
-            workers.push((key, engine, row, worker, version));
+            workers.push((key, row, worker, source_version));
         }
         Ok(workers
             .into_iter()
-            .map(|(key, engine, row, mut worker, version)| {
-                // The installed release can be recorded once for the source or the TP executor.
-                let installed = runtime_version(row)
-                    .or_else(|| engine.and_then(executor_runtime))
-                    .or(observed_version);
+            .map(|(key, row, mut worker, source_version)| {
                 // Selected runtime memory may supply the release after this projection.
                 // Retain complete class evidence until its version-specific rule is selected.
                 if let Some(names) = worker.recorded_backend_sets.first() {
@@ -1693,16 +1686,16 @@ impl NixlIdentity {
                     } else {
                         None
                     };
-                    let release = if previous_layouts {
-                        installed.or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
-                    } else {
-                        version
-                    };
+                    let release = source_version.or_else(|| {
+                        row["backend_version"]
+                            .as_str()
+                            .filter(|v| previous_layouts && known(v))
+                    });
                     if release
                         .is_none_or(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0")
                     {
                         worker.backend_class_count = inventory;
-                        worker.runtime_version = installed.map(str::to_owned);
+                        worker.runtime_version = source_version.map(str::to_owned);
                     }
                 }
                 if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
@@ -2186,32 +2179,19 @@ impl NixlIdentity {
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
                 if rank["kind"].as_str() == Some("worker") {
+                    let runtime = rank["runtime"]["version"].as_str().filter(|v| known(v));
+                    let collector = collector_version(rank, formal);
+                    record(&mut self.version, runtime, "vllm_version")?;
+                    record(&mut self.version, collector, "vllm_version")?;
                     self.settings(&rank["resolved_config"], entry)?;
                     if roster::identified_source(entry) {
                         phase_groups
                             .entry(rank["phase"].as_str())
                             .or_default()
-                            .worker_groups(
-                                &rank["cache"],
-                                rank["runtime"]["version"]
-                                    .as_str()
-                                    .or(rank["backend_version"].as_str()),
-                            )?;
+                            .worker_groups(&rank["cache"], runtime.or(collector))?;
                     } else {
                         self.measured_groups(&rank["cache"]["groups"])?;
                     }
-                    if entry["source"] == "vllm_initialized_cache" {
-                        record(
-                            &mut self.version,
-                            rank["backend_version"].as_str(),
-                            "vllm_version",
-                        )?;
-                    }
-                    record(
-                        &mut self.version,
-                        rank.pointer("/runtime/version").and_then(Value::as_str),
-                        "vllm_version",
-                    )?;
                 }
             }
             // The importer keeps prefill geometry first in a capture of both phases. Mamba
