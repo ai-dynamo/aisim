@@ -30,7 +30,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from scripts.e2e_accuracy.agentx_learned import op_level_query, unattributed
+from scripts.e2e_accuracy.agentx_learned import op_level_query
 from scripts.e2e_accuracy.agentx_metrics import percentile, step_accumulator, step_summary
 from scripts.release.package_identity import runtime_module
 
@@ -53,19 +53,40 @@ def classify(fpm):
     return "prefill" if prefill else "decode" if decode else None
 
 
+def shifted(records, speculative):
+    """Flags for steps whose device-time categories lack their own target forward, and the record before.
+
+    With overlap scheduling SGLang 0.5.20 could attribute a step's forward to the adjacent record. The target
+    category is ``extend`` for a prefill, ``target_verify`` for a speculative decode round and ``decode`` for a
+    plain decode (``eager_runner``/``decode_cuda_graph_runner`` timing names). Records without categories are
+    never flagged.
+    """
+    flags = [False] * len(records)
+    for index, fpm in enumerate(records):
+        phase = classify(fpm)
+        categories = fpm["scheduled_requests"].get("device_time_s_by_category") or fpm.get("device_time_s_by_category")
+        if phase is None or not categories:
+            continue
+        target = "extend" if phase in ("prefill", "mixed") else "target_verify" if speculative else "decode"
+        if target not in categories:
+            flags[index] = True
+            if index:
+                flags[index - 1] = True
+    return flags
+
+
 def query(fpm, width):
     """The operation-level query convention for one recorded step; see ``agentx_learned.op_level_query``.
 
-    Mixed steps pack the decode requests by the verification width like pure decode, and read the prefill KV
-    as the cached prefix of the prefill requests. SGLang schedules prefill requests ahead of the running decode
-    requests (``ScheduleBatch.mix_with_running``), so the first ``num_prefill_requests`` list entries are prefill.
+    A pure decode packs its requests by the verification width. SGLang degrades the running requests of a mixed
+    step to a plain one-token decode (``ScheduleBatch.mix_with_running``), so a mixed step keeps its decode counters
+    unpacked and reads the prefill KV as the cached prefix of the prefill requests, which come first in the
+    per-request lists.
     """
     if classify(fpm) != "mixed":
         return op_level_query(fpm, width)
     source = fpm["scheduled_requests"]
     s = {key: value for key, value in source.items() if not isinstance(value, list)}
-    s["num_decode_requests"] *= width
-    s["sum_decode_kv_tokens"] *= width
     past = source.get("past_kv_lengths")
     if isinstance(past, list):
         s["sum_prefill_kv_tokens"] = sum(past[: source["num_prefill_requests"]])
@@ -106,8 +127,9 @@ def read_shard(path):
 def shards(root, seeds, window, *, verify=True):
     """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
 
-    ``root`` is the directory holding ``step-capture/``. When ``step-capture/manifest.json`` (written by
-    ``build_sglang_step_shards.py``) or an ``aisim-manifest.json`` envelope lists a shard, its ``sha256`` must match.
+    ``root`` is the directory holding ``step-capture/``. When any ``step-capture/manifest*.json`` (written by
+    ``build_sglang_step_shards.py``) or ``aisim-manifest.json`` envelope exists, every shard must be listed with a
+    matching ``sha256``; a tree without a manifest is read unverified.
     """
     root = Path(root)
     expected = {}
@@ -115,13 +137,20 @@ def shards(root, seeds, window, *, verify=True):
     for manifest_path in manifests:
         manifest = json.loads(manifest_path.read_text())
         for item in manifest.get("shards") or manifest.get("artifacts") or []:
-            expected[item.get("path") or item.get("artifact_id")] = item["sha256"]
+            key = item.get("path") or item.get("artifact_id")
+            if not SHARD_PATH.search(key):
+                continue
+            key = SHARD_PATH.search(key).group(0)
+            if expected.setdefault(key, item["sha256"]) != item["sha256"]:
+                raise ValueError(f"Manifests disagree on the hash of {key}")
     found = []
     for path in sorted(root.glob("step-capture/seed*/c*/*.jsonl.gz")):
         relative = path.relative_to(root).as_posix()
         match = SHARD_PATH.search(relative)
         if not match or int(match.group(1)) not in seeds or match.group(3) != window:
             continue
+        if verify and expected and relative not in expected:
+            raise ValueError(f"Step shard {relative} is not listed in any manifest")
         if verify and relative in expected and sha256_file(path) != expected[relative]:
             raise ValueError(f"Step shard checksum mismatch: {relative}")
         found.append((int(match.group(1)), int(match.group(2)), path))
@@ -141,10 +170,15 @@ def spec_fields(fpm):
 
 
 def score_window(estimator, records, width, *, drop_shifted):
-    """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``."""
-    flags = unattributed(records) if drop_shifted else [False] * len(records)
+    """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``.
+
+    ``width`` is the verification width ``nextn + 1`` of the timing configuration. A decode or mixed step whose
+    recorded ``spec_num_draft_tokens`` (when the capture carries it) differs from it was captured with other
+    speculation than the model is configured for, so it is ``invalid`` instead of priced at the wrong width.
+    """
+    flags = shifted(records, width > 1) if drop_shifted else [False] * len(records)
     rows = []
-    for index, (fpm, shifted) in enumerate(zip(records, flags, strict=True)):
+    for index, (fpm, is_shifted) in enumerate(zip(records, flags, strict=True)):
         phase = classify(fpm)
         if phase is None:
             continue
@@ -162,10 +196,13 @@ def score_window(estimator, records, width, *, drop_shifted):
             "predicted_ms": None,
             **spec_fields(fpm),
         }
-        if shifted:
+        if is_shifted:
             rows.append({**row, "status": "dropped", "reason": "device time attributed to an adjacent record"})
         elif not (math.isfinite(measured) and measured > 0):
             rows.append({**row, "status": "invalid", "reason": "wall_time is not positive"})
+        elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
+            reason = f"recorded verify width {row['verify_width']} differs from the configured {width}"
+            rows.append({**row, "status": "invalid", "reason": reason})
         else:
             try:
                 predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width)])
@@ -273,6 +310,8 @@ def parse_gates(values):
 
 def score(args):
     timing_config = json.loads(Path(args.timing_config).read_text())
+    if int(timing_config.get("attention_dp") or 1) > 1:
+        raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
     estimator = build_estimator(timing_config)
     width = int(timing_config.get("nextn") or 0) + 1
     gates = parse_gates(args.gate)
@@ -328,8 +367,21 @@ def score(args):
 
 
 def merge(args):
-    """Pool several per-cell results into one label, for example every cell of one SKU."""
+    """Pool several per-cell results into one label, for example every cell of one SKU.
+
+    Inputs must be distinct cells that scored the same seeds and window; pooling the calibration seed or the
+    warm-up window needs ``--allow-diagnostic`` so a diagnostic number is never taken for the held-out one.
+    """
     results = [json.loads(Path(p).read_text()) for p in args.result]
+    labels = [r["label"] for r in results]
+    if len(set(labels)) != len(labels):
+        raise ValueError(f"Duplicate cell labels in merge inputs: {sorted(labels)}")
+    settings = {(tuple(r["seeds"]), r["window"]) for r in results}
+    if len(settings) != 1:
+        raise ValueError(f"Merge inputs scored different seeds or windows: {sorted(settings)}")
+    (seeds, window) = settings.pop()
+    if (seeds != (HELD_OUT_SEED,) or window != "profiling") and not args.allow_diagnostic:
+        raise ValueError(f"Merge inputs are not held-out profiling results (seeds {list(seeds)}, {window})")
     gates = parse_gates(args.gate)
     pooled = {}
     for phase in PHASES:
@@ -338,7 +390,14 @@ def merge(args):
             pooled[phase] = pool(selected)
             pooled[phase]["verdict"] = verdict(pooled[phase], gates.get(phase), args.min_steps)
             pooled[phase]["cells"] = [r["label"] for r in results if phase in r["phases"]]
-    out = {"schema": SCHEMA, "label": args.label, "pooled_from": [r["label"] for r in results], "phases": pooled}
+    out = {
+        "schema": SCHEMA,
+        "label": args.label,
+        "seeds": list(seeds),
+        "window": window,
+        "pooled_from": labels,
+        "phases": pooled,
+    }
     Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
     return out
 
@@ -369,6 +428,7 @@ def main(argv=None):
     pooled.add_argument("--label", required=True)
     pooled.add_argument("--gate", action="append")
     pooled.add_argument("--min-steps", type=int, default=30)
+    pooled.add_argument("--allow-diagnostic", action="store_true", help="pool calibration-seed or warm-up results")
     pooled.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     result = score(args) if args.command == "score" else merge(args)

@@ -6,7 +6,9 @@ A capture run directory holds the FPM recording (``fpm.jsonl``), ``tiers.jsonl``
 client log ``s<seed>/benchmark.log``. The client's profiling window is its ``PhaseRecordsStats`` start and end; the
 warm-up window starts when its ``Credit phase start: warmup`` line was logged, measured as a wall-clock offset from
 the profiling start. Records outside both windows (server start, drain between tiers) are not written. Idle
-heartbeats (``wall_time`` 0) are dropped and counted. Each record keeps the recorder's receive time.
+heartbeats (no scheduled work) are dropped and counted, as are busy records outside both windows; a busy record
+with a non-positive ``wall_time`` is kept so the scorer reports it as invalid. Each record keeps the recorder's
+receive time. A shard is never overwritten: write each run to its own ``--out``.
 
 ``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256.
 """
@@ -27,7 +29,10 @@ SCHEMA = "aisim.sglang-step-shards/v1"
 
 
 def _clock_seconds(line):
-    hours, minutes, seconds = HMS.match(line).groups()
+    match = HMS.match(line)
+    if match is None:
+        raise ValueError(f"AgentX client log line does not start with HH:MM:SS.fff: {line[:80]!r}")
+    hours, minutes, seconds = match.groups()
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
@@ -50,7 +55,10 @@ def client_windows(log):
 def run_identity(run):
     text = (run / "point.sh").read_text() if (run / "point.sh").is_file() else ""
     values = dict(re.findall(r"^([A-Z_]+)=(\S+)$", text, flags=re.MULTILINE))
-    return {key.lower(): values.get(key) for key in ("POINT_ID", "SKU", "TP", "EP", "GPUS", "CONC")}
+    identity = {key.lower(): values.get(key) for key in ("POINT_ID", "SKU", "TP", "EP", "GPUS", "CONC")}
+    if identity["conc"] is None:
+        raise ValueError(f"{run}/point.sh does not define CONC")
+    return identity
 
 
 def build(run, out):
@@ -71,21 +79,25 @@ def build(run, out):
         for name, start, end in (("warmup", warm, start_), ("profiling", start_, end_))
     )
     starts = [span[0] for span in spans]
-    handles, counts, idle = {}, {}, 0
+    handles, counts, idle, outside = {}, {}, 0, 0
     entries = []
     with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open() as recording:
         for line in recording:
             record = json.loads(line)
-            if record["fpm"].get("wall_time", 0) <= 0:
-                idle += 1
+            scheduled = record["fpm"].get("scheduled_requests") or {}
+            if not (scheduled.get("num_prefill_requests") or scheduled.get("num_decode_requests")):
+                idle += 1  # idle heartbeat: no scheduled work
                 continue
             t = record["received_unix_s"]
             index = bisect.bisect_right(starts, t) - 1
             if index < 0 or t > spans[index][1]:
+                outside += 1  # server start, drain between tiers
                 continue
             _, _, seed, name = spans[index]
             if (seed, name) not in handles:
                 path = out / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{name}.jsonl.gz"
+                if path.exists():
+                    raise FileExistsError(f"{path} exists; write each run to its own --out directory")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 handles[(seed, name)] = stack.enter_context(gzip.open(path, "wt"))
             handles[(seed, name)].write(line)
@@ -105,7 +117,13 @@ def build(run, out):
                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 }
             )
-    return {"run": run.name, **identity, "idle_records_dropped": idle, "shards": entries}
+    return {
+        "run": run.name,
+        **identity,
+        "idle_records_dropped": idle,
+        "busy_records_outside_windows": outside,
+        "shards": entries,
+    }
 
 
 def main(argv=None):

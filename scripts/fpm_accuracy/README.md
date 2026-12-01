@@ -224,12 +224,18 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   round is one recorded iteration) and mixed steps are scored separately, with MAPE, standard error `std / sqrt(n)`,
   signed bias, median and p90, and bins by batch size and prefill tokens. Idle heartbeats are not steps.
 - Decode counters are packed by the verification width `nextn + 1` and prefill KV is the cached prefix, the
-  operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. The first `num_prefill_requests`
-  entries of the per-request lists are the prefill requests of a mixed step.
+  operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
+  counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
+  `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
+  than the configuration's is `invalid`, not repriced. Configurations with attention DP above 1 are rejected.
 - Unavailable predictions, non-positive measurements and steps whose device time landed on an adjacent record
-  (SGLang 0.5.20) are counted next to the MAPE, never scored as zero. `--gate` reports `pass`, `fail` or
+  (SGLang 0.5.20; target category `extend`, `target_verify` or `decode`) are counted next to the MAPE, never scored
+  as zero. The builder keeps busy records with no `wall_time` so they show up as `invalid`, and counts the busy
+  records it leaves outside the windows in the manifest. `--gate` reports `pass`, `fail` or
   `pending evidence` (fewer than `--min-steps` scored steps); without a gate the result is `measured, no threshold`.
-- `merge` pools cell results exactly from their sums, a micro average over steps with its denominators.
+- `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
+  denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`. The scorer refuses a
+  shard that no manifest lists once any manifest exists, and the builder never overwrites a shard.
 
 ## Scenario comparison
 

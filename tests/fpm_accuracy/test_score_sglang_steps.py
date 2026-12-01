@@ -47,7 +47,7 @@ def test_classify_names_each_phase_and_skips_idle():
     assert scorer.classify(fpm()) is None
 
 
-def test_decode_query_packs_the_verification_width_and_mixed_keeps_prefill_prefix():
+def test_decode_packs_the_verification_width_but_a_mixed_step_keeps_its_one_token_decode():
     decode = scorer.query(fpm(decode=2, decode_kv=100), 4)["scheduled_requests"]
     assert (decode["num_decode_requests"], decode["sum_decode_kv_tokens"]) == (8, 400)
     mixed = fpm(
@@ -58,10 +58,13 @@ def test_decode_query_packs_the_verification_width_and_mixed_keeps_prefill_prefi
         decode_kv=60,
         past_kv_lengths=[10, 20, 5, 5, 5],
     )
-    packed = scorer.query(mixed, 4)["scheduled_requests"]
-    assert (packed["num_decode_requests"], packed["sum_decode_kv_tokens"]) == (12, 240)
-    assert packed["sum_prefill_kv_tokens"] == 30
-    assert not any(isinstance(value, list) for value in packed.values())
+    unpacked = scorer.query(mixed, 4)["scheduled_requests"]
+    assert (unpacked["num_decode_requests"], unpacked["sum_decode_kv_tokens"]) == (
+        3,
+        60,
+    )
+    assert unpacked["sum_prefill_kv_tokens"] == 30
+    assert not any(isinstance(value, list) for value in unpacked.values())
 
 
 def test_every_outcome_is_counted_and_none_becomes_a_zero():
@@ -88,18 +91,49 @@ def test_every_outcome_is_counted_and_none_becomes_a_zero():
     assert zero[0]["status"] == "unavailable"
 
 
-def test_shifted_steps_are_dropped_when_their_device_time_lacks_the_target_forward():
+def test_a_decode_step_recorded_at_another_verify_width_is_invalid_not_repriced():
     records = [
+        fpm(decode=2, decode_kv=8, spec_num_draft_tokens=4),
+        fpm(decode=2, decode_kv=8, spec_num_draft_tokens=6),
+        fpm(prefill=1, tokens=64, spec_num_draft_tokens=6),
+    ]
+    rows = scorer.score_window(Ratio(), records, 4, drop_shifted=False)
+    assert [r["status"] for r in rows] == ["scored", "invalid", "scored"]
+    assert "verify width 6" in rows[1]["reason"]
+    plain = scorer.score_window(
+        Ratio(),
+        [fpm(decode=2, decode_kv=8, spec_num_draft_tokens=4)],
+        1,
+        drop_shifted=False,
+    )
+    assert plain[0]["status"] == "invalid"
+
+
+def test_shifted_steps_are_dropped_by_the_target_category_of_their_own_mode():
+    speculative = [
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"target_verify": 0.01}),
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"eagle_draft": 0.002}),
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"target_verify": 0.01}),
     ]
-    rows = scorer.score_window(Ratio(), records, 4, drop_shifted=True)
+    rows = scorer.score_window(Ratio(), speculative, 4, drop_shifted=True)
     assert [r["status"] for r in rows] == ["dropped", "dropped", "scored"]
     assert [
         r["status"]
-        for r in scorer.score_window(Ratio(), records, 4, drop_shifted=False)
+        for r in scorer.score_window(Ratio(), speculative, 4, drop_shifted=False)
     ] == ["scored"] * 3
+    # A plain decode times under "decode" and a prefill under "extend": neither is a shifted step.
+    plain = [
+        fpm(decode=1, decode_kv=5, device_time_s_by_category={"decode": 0.01}),
+        fpm(prefill=1, tokens=64, device_time_s_by_category={"extend": 0.01}),
+    ]
+    assert [
+        r["status"] for r in scorer.score_window(Ratio(), plain, 1, drop_shifted=True)
+    ] == ["scored", "scored"]
+    misplaced = [
+        *plain,
+        fpm(prefill=1, tokens=64, device_time_s_by_category={"decode": 0.01}),
+    ]
+    assert scorer.shifted(misplaced, speculative=False) == [False, True, True]
 
 
 def test_summary_is_mape_with_standard_error_and_pools_exactly():
@@ -151,29 +185,48 @@ def write_shard(root, seed, conc, window, records):
     return path
 
 
-def test_shards_filter_seed_and_window_and_verify_the_manifest(tmp_path):
+def test_shards_filter_seed_and_window_and_verify_every_listed_hash(tmp_path):
     held = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     write_shard(tmp_path, 42, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     write_shard(tmp_path, 7, 8, "warmup", [fpm(decode=1, decode_kv=3)])
     assert [
         (s, c, p.name) for s, c, p in scorer.shards(tmp_path, {7}, "profiling")
     ] == [(7, 8, "profiling.jsonl.gz")]
-    manifest = {
-        "shards": [
-            {"path": "step-capture/seed7/c8/profiling.jsonl.gz", "sha256": "0" * 64}
-        ]
-    }
-    (tmp_path / "step-capture" / "manifest-run.json").write_text(json.dumps(manifest))
+    manifest_path = tmp_path / "step-capture" / "manifest-run.json"
+    relative = "step-capture/seed7/c8/profiling.jsonl.gz"
+    manifest_path.write_text(
+        json.dumps({"shards": [{"path": relative, "sha256": "0" * 64}]})
+    )
     with pytest.raises(ValueError, match="checksum mismatch"):
         scorer.shards(tmp_path, {7}, "profiling")
-    manifest["shards"][0]["sha256"] = scorer.sha256_file(held)
-    (tmp_path / "step-capture" / "manifest-run.json").write_text(json.dumps(manifest))
+    manifest_path.write_text(
+        json.dumps({"shards": [{"path": relative, "sha256": scorer.sha256_file(held)}]})
+    )
     assert len(scorer.shards(tmp_path, {7}, "profiling")) == 1
+    # An envelope manifest names shards under the configuration root; the tail identifies them.
+    envelope = {
+        "artifacts": [
+            {
+                "artifact_id": relative,
+                "path": "data/fpm/m/" + relative,
+                "sha256": "1" * 64,
+            }
+        ]
+    }
+    (tmp_path / "aisim-manifest.json").write_text(json.dumps(envelope))
+    with pytest.raises(ValueError, match="Manifests disagree"):
+        scorer.shards(tmp_path, {7}, "profiling")
+    (tmp_path / "aisim-manifest.json").unlink()
+    write_shard(tmp_path, 7, 16, "profiling", [fpm(decode=1, decode_kv=3)])
+    with pytest.raises(ValueError, match="not listed in any manifest"):
+        scorer.shards(tmp_path, {7}, "profiling")
     with pytest.raises(ValueError, match="No profiling shards"):
         scorer.shards(tmp_path, {99}, "profiling")
 
 
-def test_score_command_reports_phases_bins_and_gates(tmp_path, monkeypatch):
+def test_score_command_reports_phases_bins_gates_and_guards_merging(
+    tmp_path, monkeypatch
+):
     records = (
         [fpm(decode=2, decode_kv=50, wall_ms=10.0)] * 40
         + [fpm(prefill=1, tokens=2000, kv=0, wall_ms=10.0)] * 31
@@ -188,26 +241,23 @@ def test_score_command_reports_phases_bins_and_gates(tmp_path, monkeypatch):
     estimator = Ratio(1.08)
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator)
     out = tmp_path / "result.json"
-    code = scorer.main(
-        [
-            "score",
-            "--shards",
-            str(tmp_path),
-            "--timing-config",
-            str(config),
-            "--cell",
-            "cell-a",
-            "--gate",
-            "decode=5",
-            "--gate",
-            "prefill=10",
-            "--out",
-            str(out),
-            "--pairs-out",
-            str(tmp_path / "pairs.jsonl.gz"),
-        ]
+    base = ["score", "--shards", str(tmp_path), "--timing-config", str(config)]
+    gates = ["--gate", "decode=5", "--gate", "prefill=10"]
+    assert (
+        scorer.main(
+            [
+                *base,
+                *gates,
+                "--cell",
+                "cell-a",
+                "--out",
+                str(out),
+                "--pairs-out",
+                str(tmp_path / "p.gz"),
+            ]
+        )
+        == 0
     )
-    assert code == 0
     result = json.loads(out.read_text())
     assert result["seeds"] == [7] and set(result["phases"]) == {"prefill", "decode"}
     assert result["phases"]["decode"]["verdict"] == "fail" and result["phases"][
@@ -221,24 +271,96 @@ def test_score_command_reports_phases_bins_and_gates(tmp_path, monkeypatch):
     assert (
         estimator.queries[0]["scheduled_requests"]["num_decode_requests"] == 8
     )  # width nextn + 1 = 4
-    with gzip.open(tmp_path / "pairs.jsonl.gz", "rt") as stream:
+    with gzip.open(tmp_path / "p.gz", "rt") as stream:
         assert sum(1 for _ in stream) == 71
-    merged = tmp_path / "merged.json"
+
+    second, diagnostic, merged = (
+        tmp_path / "second.json",
+        tmp_path / "diagnostic.json",
+        tmp_path / "merged.json",
+    )
+    scorer.main([*base, "--cell", "cell-b", "--out", str(second)])
+    scorer.main([*base, "--cell", "cell-c", "--seeds", "42", "--out", str(diagnostic)])
     scorer.main(
         [
             "merge",
             "--result",
             str(out),
             "--result",
-            str(out),
+            str(second),
             "--label",
             "sku",
             "--out",
             str(merged),
         ]
     )
-    pooled = json.loads(merged.read_text())["phases"]["decode"]
-    assert pooled["scored"] == 80 and pooled["mape"] == pytest.approx(8.0)
+    pooled = json.loads(merged.read_text())
+    assert pooled["seeds"] == [7] and pooled["phases"]["decode"]["scored"] == 80
+    assert pooled["phases"]["decode"]["mape"] == pytest.approx(8.0)
+    with pytest.raises(ValueError, match="Duplicate cell labels"):
+        scorer.main(
+            [
+                "merge",
+                "--result",
+                str(out),
+                "--result",
+                str(out),
+                "--label",
+                "x",
+                "--out",
+                str(merged),
+            ]
+        )
+    with pytest.raises(ValueError, match="different seeds"):
+        scorer.main(
+            [
+                "merge",
+                "--result",
+                str(out),
+                "--result",
+                str(diagnostic),
+                "--label",
+                "x",
+                "--out",
+                str(merged),
+            ]
+        )
+    with pytest.raises(ValueError, match="not held-out"):
+        scorer.main(
+            ["merge", "--result", str(diagnostic), "--label", "x", "--out", str(merged)]
+        )
+    scorer.main(
+        [
+            "merge",
+            "--result",
+            str(diagnostic),
+            "--label",
+            "x",
+            "--allow-diagnostic",
+            "--out",
+            str(merged),
+        ]
+    )
+
+
+def test_attention_data_parallel_configs_are_rejected_until_ranks_are_joined(
+    tmp_path, monkeypatch
+):
+    write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    config = tmp_path / "timing.json"
+    config.write_text(json.dumps({"nextn": 0, "attention_dp": 2}))
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+    command = [
+        "score",
+        "--shards",
+        str(tmp_path),
+        "--timing-config",
+        str(config),
+        "--cell",
+        "a",
+    ]
+    with pytest.raises(ValueError, match="attention_dp"):
+        scorer.main([*command, "--out", str(tmp_path / "r.json")])
 
 
 CLIENT_LOG = """\
@@ -248,39 +370,57 @@ CLIENT_LOG = """\
 """
 
 
-def test_builder_splits_warmup_and_profiling_by_client_window(tmp_path):
+def make_run(tmp_path, times):
     run = tmp_path / "run"
     (run / "s7").mkdir(parents=True)
     (run / "s7" / "benchmark.log").write_text(CLIENT_LOG)
     (run / "point.sh").write_text(
         "POINT_ID=447794\nSKU=h200\nTP=2\nEP=2\nGPUS=2\nCONC=8\n"
     )
-    windows = builder.client_windows(run / "s7" / "benchmark.log")
-    assert windows == (0.0, 1200.0, 3000.0)
-    times = [(-5.0, 1.0), (10.0, 1.0), (1500.0, 1.0), (2000.0, 0.0), (3001.0, 1.0)]
     with (run / "fpm.jsonl").open("w") as stream:
-        for index, (t, wall) in enumerate(times):
+        for index, (t, wall, busy) in enumerate(times):
+            record = fpm(decode=1 if busy else 0, decode_kv=2 if busy else 0) | {
+                "wall_time": wall
+            }
             stream.write(
-                json.dumps(
-                    {
-                        "sequence": index,
-                        "received_unix_s": t,
-                        "fpm": fpm(decode=1, decode_kv=2) | {"wall_time": wall},
-                    }
-                )
+                json.dumps({"sequence": index, "received_unix_s": t, "fpm": record})
                 + "\n"
             )
+    return run
+
+
+def test_builder_splits_windows_and_counts_what_it_does_not_keep(tmp_path):
+    # before the warm-up, warm-up, profiling, busy with no wall time, idle heartbeat, after the end
+    times = [
+        (-5.0, 1.0, True),
+        (10.0, 1.0, True),
+        (1500.0, 1.0, True),
+        (2000.0, 0.0, True),
+        (2100.0, 0.0, False),
+    ]
+    run = make_run(tmp_path, [*times, (3001.0, 1.0, True)])
+    assert builder.client_windows(run / "s7" / "benchmark.log") == (0.0, 1200.0, 3000.0)
     summary = builder.build(run, tmp_path / "out")
     assert {(s["window"], s["records"]) for s in summary["shards"]} == {
         ("warmup", 1),
-        ("profiling", 1),
+        ("profiling", 2),
     }
-    assert summary["idle_records_dropped"] == 1 and summary["conc"] == "8"
+    assert (
+        summary["idle_records_dropped"] == 1
+        and summary["busy_records_outside_windows"] == 2
+    )
+    assert summary["conc"] == "8"
     shard = tmp_path / "out" / "step-capture" / "seed7" / "c8" / "profiling.jsonl.gz"
-    assert shard.is_file() and len(scorer.read_shard(shard)) == 1
+    rows = scorer.score_window(Ratio(), scorer.read_shard(shard), 1, drop_shifted=False)
+    assert [r["status"] for r in rows] == [
+        "scored",
+        "invalid",
+    ]  # the zero wall time is reported, not hidden
+    with pytest.raises(FileExistsError):
+        builder.build(run, tmp_path / "out")
 
 
-def test_builder_rejects_a_run_without_a_finished_profiling_window(tmp_path):
+def test_builder_rejects_unusable_runs_with_clear_errors(tmp_path):
     (tmp_path / "s7").mkdir()
     (tmp_path / "s7" / "benchmark.log").write_text(
         "10:00:00.000 INFO Credit phase start: warmup\n"
@@ -289,3 +429,12 @@ def test_builder_rejects_a_run_without_a_finished_profiling_window(tmp_path):
     (tmp_path / "point.sh").write_text("CONC=1\n")
     with pytest.raises(ValueError, match="No finished AgentX profiling window"):
         builder.build(tmp_path, tmp_path / "out")
+    (tmp_path / "point.sh").write_text("SKU=h200\n")
+    with pytest.raises(ValueError, match="does not define CONC"):
+        builder.build(tmp_path, tmp_path / "out")
+    log = tmp_path / "bad.log"
+    log.write_text(
+        "Credit phase start: warmup\nCredit phase start: profiling\nPhaseRecordsStats(phase_name='profiling', start_ns=1, requests_end_ns=2)\n"
+    )
+    with pytest.raises(ValueError, match="HH:MM:SS"):
+        builder.client_windows(log)
