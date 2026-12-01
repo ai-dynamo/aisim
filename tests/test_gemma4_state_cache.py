@@ -296,9 +296,8 @@ def _fitted_gemma4_snapshot(root, *, max_kv_tokens):
         for shape in ((prefills, tokens, 0, 0), (0, 0, decodes, kv), (1, 32 * (1 + index % 6), decodes, kv)):
             # Synthetic wall times, linear in each scheduled quantity.
             wall_ms = 2.0 + 0.01 * shape[1] + 0.3 * shape[2] + 0.001 * shape[3]
-            iterations.append(
-                [{"version": 1, "wall_time": wall_ms / 1000.0, "scheduled_requests": dict(zip(names, shape))}]
-            )
+            scheduled = dict(zip(names, shape, strict=True))
+            iterations.append([{"version": 1, "wall_time": wall_ms / 1000.0, "scheduled_requests": scheduled}])
     model.tune_with_fpms(iterations)
     path = root / "gemma4-snapshot"
     model.save_state_snapshot(path, include_perf_db=False)
