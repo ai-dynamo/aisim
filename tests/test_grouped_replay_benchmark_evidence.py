@@ -22,6 +22,15 @@ EVIDENCE = Path(__file__).resolve().parents[1] / "benchmarks/evidence/grouped-pd
     [
         ("predictions.json.gz", "missing source", "prediction sources differ for short"),
         ("comparisons.json.gz", "invented intermediate value", "stage attribution differs for short"),
+        ("comparisons.json.gz", "wrong queue control digest", "queue control output digest differs for short"),
+        ("comparisons.json.gz", "missing queue control digest", "queue control output digest differs for short"),
+        ("comparisons.json.gz", "wrong decode-cold output", "diagnostic evidence differs for short"),
+        ("comparisons.json.gz", "missing decode-cold output", "diagnostic evidence differs for short"),
+        ("comparisons.json.gz", "long mask endpoint", "diagnostic evidence differs for pd"),
+        ("comparisons.json.gz", "long mask digest", "diagnostic evidence differs for pd"),
+        ("comparisons.json.gz", "long restoring mask", "diagnostic evidence differs for pd"),
+        ("comparisons.json.gz", "missing request endpoint", "diagnostic evidence differs for short"),
+        ("comparisons.json.gz", "wrong request endpoint", "diagnostic evidence differs for short"),
         ("cli-runs.json.gz", "wrong digest", "CLI output digests differ for pd"),
         ("cli-runs.json.gz", "missing repeat", "CLI output digests differ for pd"),
         ("cli-runs.json.gz", "missing suite", "matrix suites differ"),
@@ -44,6 +53,42 @@ def test_rehashed_evidence_must_still_match_the_recorded_runs(tmp_path, file, fa
         field = "committed_prefill_tokens"
         assert [stage["fields"][field] for stage in stages] == [[100, 114], [114, 98]]
         stages[0]["fields"][field][1] = stages[1]["fields"][field][0] = 110
+    elif fault.startswith("long "):
+        stages = data["pd"]["tight-coarse-on-async"]["stages"]
+        stage = next(stage for stage in stages if stage["cause"] == "destination_admission")
+        control = stage["control_masks"]["0"]
+        if fault == "long mask endpoint":
+            pair = control["different_from_prior"]["committed_prefill_tokens"]
+            assert pair == [42523860, 41919253]
+            pair[1] = 42019253
+        elif fault == "long mask digest":
+            control["output_sha256"] = stage["control_masks"]["1"]["output_sha256"]
+        else:
+            assert stage["restoring_mask"] == 1
+            stage["restoring_mask"] = 0
+    elif fault.endswith("request endpoint"):
+        stages = data["short"]["0.31.0 state_window both True True"]["stages"]
+        stage = next(stage for stage in stages if stage["cause"] == "resident_recurrent_state")
+        pair = stage["changed_requests"]["r10"]["decode_admit_ms"]
+        assert pair == [235.91230158730158, 236.41230158730158]
+        if fault == "missing request endpoint":
+            pair.pop()
+        else:
+            pair[1] = pair[0]
+    elif file == "comparisons.json.gz":
+        row = data["short"]["0.31.0 full_state_window both True False"]
+        stage = next(stage for stage in row["stages"] if stage["cause"] == "destination_waiting_queue")
+        assert stage["fields"]["committed_prefill_tokens"] == [200, 232]
+        if fault == "wrong queue control digest":
+            assert stage["queue_control_output_sha256"] == row["output_sha256"]["178c225c8"][0]
+            stage["queue_control_output_sha256"] = row["output_sha256"]["1fd677fe6"][0]
+        elif fault == "missing queue control digest":
+            del stage["queue_control_output_sha256"]
+        elif fault == "wrong decode-cold output":
+            assert stage["decode_cold_output"]["committed_prefill_tokens"] == 228
+            stage["decode_cold_output"]["committed_prefill_tokens"] = 232
+        else:
+            del stage["decode_cold_output"]
     elif fault == "missing suite":
         del data["pd"]
     elif fault == "null suite":
@@ -78,6 +123,23 @@ def test_short_matrix_verifies_without_separate_cli_runs():
     assert "short: 288 verified inputs, 1 run(s) per case and source" in result.stdout
 
 
+def test_long_admission_controls_reconstruct_measured_outputs():
+    verifier = runpy.run_path(str(EVIDENCE / "replay.py"))
+    read = verifier["read"]
+    name = "tight-coarse-on-async"
+    stages = read(EVIDENCE / "comparisons.json.gz")["pd"][name]["stages"]
+    stage = next(stage for stage in stages if stage["cause"] == "destination_admission")
+    predictions = read(EVIDENCE / "predictions.json.gz")["pd"]
+    prior, scheduled = (predictions[source][name] for source in ("0b17c18d4", "b9aa0cc1e"))
+    check = verifier["verify_admission_controls"]
+    check(stage, prior, scheduled, name)
+    with pytest.raises(ValueError, match="does not reproduce the source prediction"):
+        check(stage, prior, prior, name)
+    stage["control_masks"]["0"]["different_from_prior"]["committed_prefill_tokens"][0] += 1
+    with pytest.raises(ValueError, match="admission control 0 differs"):
+        check(stage, prior, scheduled, name)
+
+
 @pytest.mark.parametrize(
     ("suite", "name", "stage_index", "fault"),
     [
@@ -98,8 +160,9 @@ def test_recorded_stages_follow_adjacent_source_predictions(suite, name, stage_i
     row = read(EVIDENCE / "comparisons.json.gz")[suite][name]
     predictions = read(EVIDENCE / "predictions.json.gz")[suite]
     masks = read(EVIDENCE / "manifest.json")["controls"]["admission-and-prefix"]["short_restoring_masks"]
+    diagnostics = read(EVIDENCE / "controls/stage-diagnostics.json")["cases"][suite].get(name, {})
     check = verifier["verify_stages"]
-    check(suite, name, inputs[name], row, predictions, masks)
+    check(suite, name, inputs[name], row, predictions, masks, diagnostics)
     stages = row["stages"]
     if fault == "missing":
         stages.pop(stage_index)
@@ -111,7 +174,7 @@ def test_recorded_stages_follow_adjacent_source_predictions(suite, name, stage_i
         assert stages[stage_index]["restoring_mask"] == 1
         stages[stage_index]["restoring_mask"] = 5
     with pytest.raises(ValueError, match="stage attribution differs|restoring mask differs"):
-        check(suite, name, inputs[name], row, predictions, masks)
+        check(suite, name, inputs[name], row, predictions, masks, diagnostics)
 
 
 @pytest.mark.parametrize(

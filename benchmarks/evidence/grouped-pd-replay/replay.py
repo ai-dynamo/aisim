@@ -221,7 +221,20 @@ def verify_cli_run(run, expected, case):
                 raise ValueError(f"invalid CLI host metric {key} for {case}")
 
 
-def verify_stages(suite, name, payload, row, predictions, short_masks):
+def verify_admission_controls(stage, prior, scheduled, name):
+    controls = stage["control_masks"]
+    for mask, control in controls.items():
+        changes = control["different_from_prior"]
+        report = prior | {field: pair[1] for field, pair in changes.items()}
+        if digest(differences(prior, report)) != digest(changes) or digest(report) != control["output_sha256"]:
+            raise ValueError(f"admission control {mask} differs for pd {name}")
+    zero = controls["0"]["output_sha256"]
+    restored = controls[str(stage["restoring_mask"])]["output_sha256"]
+    if zero != digest(scheduled) or restored != digest(prior):
+        raise ValueError(f"admission control does not reproduce the source prediction for pd {name}")
+
+
+def verify_stages(suite, name, payload, row, predictions, short_masks, diagnostic_hashes):
     sources = STAGE_SOURCES[suite]
     if suite == "aggregate":
         warm = payload["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"]
@@ -264,8 +277,17 @@ def verify_stages(suite, name, payload, row, predictions, short_masks):
             type(stage.get("restoring_mask")) is not int or stage["restoring_mask"] != short_masks[name]
         ):
             raise ValueError(f"restoring mask differs for {suite} {name}")
+        if cause == "destination_waiting_queue" and stage.get("queue_control_output_sha256") != digest(
+            predictions[before][name]
+        ):
+            raise ValueError(f"queue control output digest differs for {suite} {name}")
+        details = {key: value for key, value in stage.items() if key not in {"cause", "fields"}}
+        if (digest(details) if details else None) != diagnostic_hashes.get(cause):
+            raise ValueError(f"diagnostic evidence differs for {suite} {name} {cause}")
+        if suite == "pd" and cause == "destination_admission":
+            verify_admission_controls(stage, predictions[before][name], predictions[after][name], name)
         index += 1
-    if index != len(stages):
+    if index != len(stages) or diagnostic_hashes.keys() - {stage["cause"] for stage in stages}:
         raise ValueError(error)
 
 
@@ -276,6 +298,7 @@ def verify(_args):
             raise ValueError(f"file digest differs for {name}")
     results = read(HERE / "predictions.json.gz")
     comparisons = read(HERE / "comparisons.json.gz")
+    diagnostics = read(HERE / "controls/stage-diagnostics.json")["cases"]
     runs = read(HERE / "cli-runs.json.gz")
     inputs = read(HERE / "inputs/configs.json.gz")
     inputs["short"] = read(HERE / "inputs/short.json.gz")
@@ -284,6 +307,7 @@ def verify(_args):
         STAGE_SOURCES.keys() != suites
         or inputs.keys() != suites
         or comparisons.keys() != suites
+        or diagnostics.keys() != suites
         or results.keys() != suites
         or runs.keys() != suites - {"short"}
     ):
@@ -294,7 +318,11 @@ def verify(_args):
         raise ValueError("unknown short restoring mask case")
     for suite, cases in inputs.items():
         matrix = manifest["matrices"][suite]
-        if len(cases) != matrix["cases"] or cases.keys() != comparisons[suite].keys():
+        if (
+            len(cases) != matrix["cases"]
+            or cases.keys() != comparisons[suite].keys()
+            or diagnostics[suite].keys() - cases.keys()
+        ):
             raise ValueError(f"inconsistent {suite} inventory")
         sources = set(matrix["sources"])
         if len(sources) != len(matrix["sources"]) or sources != results[suite].keys():
@@ -331,7 +359,7 @@ def verify(_args):
                     raise ValueError(f"output digest differs for {suite} {revision} {name}")
                 if suite != "short":
                     verify_cli_run(cli[name][revision], expected, f"{suite} {revision} {name}")
-            verify_stages(suite, name, payload, row, results[suite], short_masks)
+            verify_stages(suite, name, payload, row, results[suite], short_masks, diagnostics[suite].get(name, {}))
             for reference, revision in matrix["comparisons"].items():
                 fields = differences(results[suite][revision][name], results[suite][current][name])
                 if digest(fields) != digest(row[reference]):

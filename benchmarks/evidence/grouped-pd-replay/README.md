@@ -70,6 +70,8 @@ The CLI inputs preserve the YAML configurations as JSON objects and the three or
 
 ## Causes and controls
 
+The verifier checks each stage's diagnostic fields against the original control runs and request traces. The reference file records their source checksums. For each suite, case and stage, it gives the canonical JSON digest of all stage members except `cause` and `fields`. This covers the complete request-event pairs, control reports and restoring masks. For all 63 long P/D mask runs, the verifier applies the recorded field changes to the preceding prediction and checks the resulting report digest. Mask 0 must reproduce the scheduled prediction and the restoring mask must reproduce its predecessor. Each short queue-restoration digest must also match its preceding prediction. [Diagnostic references](controls/stage-diagnostics.json)
+
 A case's `stages` list names each transition relevant to that case. It records the actual before/after values for every field changed at that transition, including changes later offset by another stage.
 
 - **Input prefix reuse.** Clamp reused tokens to each request's original input length on readmission. Generated tokens could previously enter the numerator. In the six aggregate cases, the excluded count is 225 on 0.31.0 and 25 on 0.32.0/0.33.0, divided by 94,317,357 input tokens. The affected request ordinals and their previous and corrected counts accompany each case. Against the earlier aggregate base, sequence-length admission changes six cold predictions. Whole-sequence admission, full/partial prefix keys and generated-token reuse affect six warm predictions.

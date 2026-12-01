@@ -77,6 +77,7 @@
     "controls/destination-queue.patch": "b8b45dc8409a04526a5f6e58ce7eec0221143263a273003ab23bd9b146b47c72",
     "controls/historical-source.bundle": "6740c64fb90c4ead0bd46e4bb26cad8bc308848ee63c3d074b093898bdfa4842",
     "controls/sliding-window.patch": "1f2f9b38120f9f87ebc2a75ae9be15a7f191615f24eb5efb2c248e9724c89098",
+    "controls/stage-diagnostics.json": "f4552550b7a18a5b01abffcceb3f5ecaf73c77317c5bdf916f7181de141e9ccf",
     "inputs/checkpoint.json": "2f1ca5664cb5f96745232d1b1a51c901c567c08f5a7f677f89ec04b52cf89537",
     "inputs/cold.jsonl.gz": "36496edf369142f584a9a6bf4eb873edad4feb5788e76f0be1631fdc5842de32",
     "inputs/configs.json.gz": "5a7dcbbafdcbbad07bfd05dbdc4ed02d318abbfb9fc9fd1ff3179912611cd8c6",
