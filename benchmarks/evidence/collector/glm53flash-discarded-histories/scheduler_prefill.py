@@ -12,7 +12,25 @@ from pathlib import Path
 from types import SimpleNamespace
 
 VLLM_COMMIT = "4ba787ec9959e566d3b587a796dff07673324da5"
-SCHEDULER_SHA256 = "d76cc22257550972137df9c893505d0bd0f5d482374691e6eca4372772de501a"
+SCHEDULER_CACHE_SOURCES_SHA256 = "1193d987f2da51a13f74792c29831c2500c6c78572e5e2a5ad94a3c8affb4544"
+
+
+def verify_scheduler_sources(checkout):
+    v1 = checkout / "vllm/v1"
+    sources = [
+        *(v1 / "core").rglob("*.py"),
+        *(v1 / name for name in ("kv_cache_interface.py", "outputs.py", "request.py")),
+    ]
+    digest = hashlib.sha256()
+    for source in sorted(sources, key=lambda path: path.relative_to(checkout).as_posix()):
+        relative = source.relative_to(checkout)
+        name = ".".join(relative.with_suffix("").parts).removesuffix(".__init__")
+        module = sys.modules.get(name)
+        if module is not None and Path(module.__file__).resolve() != source.resolve():
+            raise ValueError(f"{name} was imported from outside the supplied vLLM sources")
+        digest.update(relative.as_posix().encode() + b"\0" + hashlib.sha256(source.read_bytes()).digest())
+    if digest.hexdigest() != SCHEDULER_CACHE_SOURCES_SHA256:
+        raise ValueError(f"expected the vLLM scheduler and cache sources at {VLLM_COMMIT}")
 
 
 def generate(checkout):
@@ -30,12 +48,6 @@ def generate(checkout):
     from vllm.v1.request import Request
     from vllm.v1.structured_output import StructuredOutputManager
 
-    implementation = checkout / "vllm/v1/core/sched/scheduler.py"
-    if (
-        Path(upstream.__file__).resolve() != implementation.resolve()
-        or hashlib.sha256(implementation.read_bytes()).hexdigest() != SCHEDULER_SHA256
-    ):
-        raise ValueError(f"expected the vLLM scheduler at {VLLM_COMMIT}")
     block, budget, max_len = 2176, 8192, 131072
     config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
@@ -87,7 +99,8 @@ def generate(checkout):
     )
     config.cache_config.num_gpu_blocks = pool.num_blocks
     scheduler = upstream.Scheduler(config, pool, StructuredOutputManager(config), block, hash_block_size=block)
-    assert scheduler.need_mamba_block_aligned_split and scheduler.mamba_has_prefill_checkpoint_blocks
+    if not (scheduler.need_mamba_block_aligned_split and scheduler.mamba_has_prefill_checkpoint_blocks):
+        raise ValueError("the control requires block-aligned Mamba prefill checkpoints")
     init_none_hash(sha256)
     hasher = get_request_block_hasher(block, sha256)
     sampling = SamplingParams(max_tokens=1, ignore_eos=True)
@@ -108,7 +121,8 @@ def generate(checkout):
         while scheduler.has_unfinished_requests():
             output = scheduler.schedule()
             ids = list(output.num_scheduled_tokens)
-            assert ids and len(chunks) < 10
+            if not ids or len(chunks) >= 10:
+                raise ValueError(f"the {name} control failed to finish within ten scheduler forwards")
             step, tokens = [], []
             for rid in ids:
                 request = requests[rid]
@@ -132,12 +146,16 @@ def generate(checkout):
     seeds, prompts = [4352, 4352], [4416, 4480]
     seed_chunks, _ = schedule("seed", seeds)
     # Force a cold retry after both seeds finished, so the observed read differs from the requested prefix.
-    assert scheduler.reset_prefix_cache()
+    if not scheduler.reset_prefix_cache():
+        raise ValueError("the scheduler failed to reset the seeded prefix cache")
     chunks, variances = schedule("prefill", prompts)
-    assert len(chunks) > 1 and any(len(step) > 1 for step in chunks)
+    if len(chunks) <= 1 or not any(len(step) > 1 for step in chunks):
+        raise ValueError("the cold prefill control requires multiple forwards and a shared dispatch")
+    verify_scheduler_sources(checkout)
     return {
-        "vllm_commit": VLLM_COMMIT,
-        "scheduler_sha256": SCHEDULER_SHA256,
+        "vllm_scheduler_cache_commit": VLLM_COMMIT,
+        "scheduler_sha256": hashlib.sha256(Path(upstream.__file__).read_bytes()).hexdigest(),
+        "scheduler_cache_sources_sha256": SCHEDULER_CACHE_SOURCES_SHA256,
         "block_size": block,
         "token_budget": budget,
         "prefix_cache_reset_after_seed": True,

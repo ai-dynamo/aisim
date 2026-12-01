@@ -24,12 +24,14 @@ A separate collector test uses Dynamo’s Welford measurements for the same 31 i
 
 A separate CPU control runs the vLLM scheduler at commit `4ba787ec9` with prefix caching, Mamba align mode, a 2,176-token block and an 8,192-token budget. It uses a text-only model configuration, full-attention and Mamba cache groups, and one synthetic output token per completed prompt. After seeding both prefixes, the control explicitly resets the prefix cache to exercise a cold retry. The first forward schedules 4,416 tokens of one prompt and 2,176 of the other. The second schedules the remaining 2,304. The collector regression reads those dispatches and seals a 52-column fixture row at 10.1 ms. The fixture supplies the latency. [Scheduler-generated input](scheduler-prefill.json) · [Control generator](scheduler_prefill.py) · [Publication test](test_histories.py)
 
-Set `vllm_python` to the Python executable in a vLLM 0.33.0 development environment. The recorded run used Python 3.12.12, CPU PyTorch 2.15.0 and Transformers 5.24.0 on macOS arm64. Set `vllm_checkout` to a checkout at the recorded commit. The generator checks the imported scheduler file against its recorded digest. Set `source_python` to the Python executable in the AISim development environment for the collector test.
+Set `vllm_python` to the Python executable in a vLLM 0.33.0 development environment. The recorded run used Python 3.12.12, CPU PyTorch 2.15.0 and Transformers 5.24.0 on macOS arm64. Set `vllm_checkout` to the checkout or source archive at the recorded commit. The generator verifies all Python sources in `vllm/v1/core` and the request, output and KV cache interfaces against the commit. It also verifies that the modules used by the control were imported from those files. Set `source_python` to the Python executable in the AISim development environment for the collector test.
 
 ```sh
 controls=benchmarks/evidence/collector/glm53flash-discarded-histories
 VLLM_TARGET_DEVICE=cpu VLLM_USE_V2_MODEL_RUNNER=0 "$vllm_python" -I "$controls/scheduler_prefill.py" "$vllm_checkout" scheduler-prefill.json
 cmp scheduler-prefill.json "$controls/scheduler-prefill.json"
+VLLM_TARGET_DEVICE=cpu VLLM_USE_V2_MODEL_RUNNER=0 "$vllm_python" -I -O "$controls/scheduler_prefill.py" "$vllm_checkout" scheduler-prefill-optimized.json
+cmp scheduler-prefill.json scheduler-prefill-optimized.json
 PYTHONPATH=python/aisim "$source_python" -m pytest "$controls/test_histories.py"
 ```
 

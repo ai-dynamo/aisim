@@ -1771,6 +1771,7 @@ def _glm_decode_slots_after(
     observed: dict | None,
     *,
     first_age: int,
+    read_slots: list[list[tuple[set[int], set[int]]]] | None = None,
 ) -> Counter[tuple[int, int]] | None:
     """Consume distinct first or second reads, retaining all possibilities allowed by the observations."""
     contexts: Counter[int] = Counter()
@@ -1799,6 +1800,19 @@ def _glm_decode_slots_after(
                 return None
         elif not _glm_variance_possible(lengths, count, variance, total=total):
             return None
+    if read_slots is not None:
+        # Every feasible histogram contains the lower counts. The remaining slots can use
+        # any context whose upper count exceeds its lower count.
+        choices = [{p} for p in lower.elements()] + [set(upper - lower)] * (count - lower.total())
+        read_slots.append(
+            [
+                (
+                    {p for p, age in available if age == 0 and p in group},
+                    {p for p, age in available if age == 1 and p + 1 in group},
+                )
+                for group in choices
+            ]
+        )
     # A first and a second decode can have the same context. Preserve either assignment
     # unless the recorded output forces consumption of that particular state.
     following = available.copy()
@@ -1820,6 +1834,21 @@ def _glm_decode_successors_fit(reads: list[tuple[int, dict | None]], population:
             return False
         available = following
     return True
+
+
+def _glm_decode_reads_have_partners(read_slots: list[list[tuple[set[int], set[int]]]]) -> bool:
+    """Every first read needs a distinct later second read of the same prompt length, and vice versa."""
+    partners: list[set[int]] = []
+    earlier: list[set[int]] = []
+    for step in read_slots:
+        for _, second in step:
+            candidates = {i for i, first in enumerate(earlier) if not first.isdisjoint(second)}
+            for i in candidates:
+                partners[i].add(len(partners))
+            partners.append(candidates)
+        earlier.extend(first for first, _ in step)
+    # Any real assignment pairs all slots. Anonymous overlapping contexts can admit other matchings.
+    return _glm_matched_slots(partners, range(len(partners))) == len(partners)
 
 
 def _glm_balanced_decode_extremes(count: int, observed: dict, low: int) -> tuple[int, int] | None:
@@ -2044,6 +2073,7 @@ def _glm_decode_steps_fit(
     prepared = 0
     available: Counter[tuple[int, int]] = Counter()
     reads = []
+    read_slots = [] if prompts[-1] - prompts[0] > 1 else None
     pure = {f["benchmark_sample"]["forward_index"] - offset: f["scheduled_requests"] for f in stage["fpms"]}
     for output, tokens in enumerate(counts):
         observed = pure.get(output)
@@ -2055,7 +2085,9 @@ def _glm_decode_steps_fit(
         consumed += count
         if count:
             reads.append((count, observed, ready))
-            following = _glm_decode_slots_after(available, population, count, observed, first_age=0)
+            following = _glm_decode_slots_after(
+                available, population, count, observed, first_age=0, read_slots=read_slots
+            )
             if following is None:
                 return False
             available = following
@@ -2065,10 +2097,10 @@ def _glm_decode_steps_fit(
                 available[end, 0] += n
     if not _glm_decode_successors_fit([(count, observed) for count, observed, _ in reads], population):
         return False
-    if prompts[-1] - prompts[0] <= 1:
+    if read_slots is None:
         low = prompts[0]
         return _glm_balanced_decode_reads_fit([(n, obs, ready[low], ready[low + 1]) for n, obs, ready in reads], low)
-    return _glm_unbalanced_decode_reads_fit(reads, prompts)
+    return _glm_decode_reads_have_partners(read_slots) and _glm_unbalanced_decode_reads_fit(reads, prompts)
 
 
 def _validate_glm_rejected_outputs(

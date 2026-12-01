@@ -1238,7 +1238,7 @@ def test_glm_unseeded_decode_checks_every_prompt_rotation(tmp_path, batch, chang
     )
 
 
-def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error):
+def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error, *, publish=False):
     cell = glm_cell("prefill")
     point = {
         **PREFILL_COLD,
@@ -1281,7 +1281,7 @@ def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error):
             dropped["scheduled_token_counts"].append(count)
         record["rejected_repetitions"] = [dropped]
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, error)
+    _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, error, publish=publish)
 
 
 @pytest.mark.parametrize("variance", [32 / 3, (32 / 3) * (1 - 1e-10), 1])
@@ -1330,7 +1330,7 @@ def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
         for _ in range(padding // 6):
             chunks.append([[0, 4]] * 6)
             variances.append(0)
-    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192] + extra, chunks, variances, error)
+    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192] + extra, chunks, variances, error, publish=padding == 0)
 
 
 def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
@@ -1990,6 +1990,50 @@ def test_discarded_decode_shares_earlier_mixed_reads_between_distinct_prompts(tm
 @pytest.mark.parametrize("eight_read_first", [False, True])
 def test_pure_decode_can_reuse_a_context_only_after_its_first_read(tmp_path, eight_read_first):
     _check_pure_decode_order(tmp_path, eight_read_first)
+
+
+@pytest.mark.parametrize("seventh_after_mixed", [False, True])
+@pytest.mark.parametrize("repeated_and_unrelated", [False, True])
+def test_discarded_decode_requires_distinct_earlier_reads_before_publication(
+    tmp_path, seventh_after_mixed, repeated_and_unrelated
+):
+    prompts = list(range(8, 77, 4))
+    unrelated = []
+    if repeated_and_unrelated:
+        prompts[1] = prompts[0]
+        unrelated = [100, 100]
+    contexts = [p + 1 for p in prompts + unrelated]
+    cell = glm_cell("decode")
+    point = {**DECODE_POINTS[1], "batch_size": len(contexts), "total_kv_read_tokens": sum(contexts)}
+    payload = glm_native_payload("decode", points=[point])
+    payload["input_provenance"]["decode_contexts_sha256"] = hashlib.sha256(
+        json.dumps([[len(contexts), sum(contexts), contexts]]).encode()
+    ).hexdigest()
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def prepare(record):
+        _set_glm_decode_contexts(record, payload, contexts, statistics.pvariance(contexts))
+        initial = prompts[:16] + unrelated
+        chunks = [[[0, p] for p in initial], [[0, prompts[16]]], [[0, prompts[17]]]]
+        # Six anonymous first reads happen in the first mixed forward. Even a measured
+        # first read of length 100 cannot precede a second read of a shorter request.
+        outputs = [sum(initial), prompts[16] + 6]
+        if unrelated:
+            outputs.extend([tuple(unrelated), tuple(p + 1 for p in unrelated)])
+        outputs.extend((p + 1,) for p in prompts[:6])
+        mixed, seventh = prompts[17] + 1, (prompts[6] + 1,)
+        outputs.extend([mixed, seventh] if seventh_after_mixed else [seventh, mixed])
+        outputs.extend([tuple(prompts[7:]), tuple(p + 1 for p in prompts[7:])])
+        measured = {
+            i: (sum(reads), statistics.pvariance(reads)) for i, reads in enumerate(outputs) if isinstance(reads, tuple)
+        }
+        counts = [len(reads) if isinstance(reads, tuple) else reads for reads in outputs]
+        _discard_decode_steps(record, chunks, counts, measured, f"recorded {len(measured)} native FPMs, expected 2")
+
+    _check_altered_repetition(
+        tmp_path, cell, payload, artifact, prepare, None if seventh_after_mixed else "decode", publish=True
+    )
 
 
 @pytest.mark.parametrize("eight_read_first", [False, True])
@@ -2852,7 +2896,7 @@ def test_glm_forwards_are_ordered_across_all_executed_points_of_one_rank(tmp_pat
         database.aggregate_cell(_glm_plan(), cell, tmp_path, expected_attempt_id=ATTEMPT_ID)
 
 
-def _check_altered_repetition(tmp_path, cell, payload, artifact, change, expected):
+def _check_altered_repetition(tmp_path, cell, payload, artifact, change, expected, *, publish=False):
     sidecar = artifact.with_suffix(".repetitions.jsonl")
     record = json.loads(sidecar.read_bytes())
     change(record)
@@ -2861,7 +2905,18 @@ def _check_altered_repetition(tmp_path, cell, payload, artifact, change, expecte
     payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
     artifact.write_text(json.dumps(payload))
     if expected is None:
-        assert len(database.aggregate_cell(_glm_plan(), cell, tmp_path, expected_attempt_id=ATTEMPT_ID)) == 1
+        plan = _glm_plan()
+        rows = database.aggregate_cell(plan, cell, tmp_path, expected_attempt_id=ATTEMPT_ID)
+        assert len(rows) == 1
+        if publish:
+            import pyarrow.parquet as pq
+
+            table, metadata, skipped = database.write_formal_database(plan, rows, systems_root=tmp_path / "systems")
+            assert not skipped and database.validate_formal_database_commit(
+                table, metadata, plan, required_cells=(cell,)
+            )
+            assert rows == pq.read_table(table).to_pylist()
+            assert len(rows[0]) == 52 and rows[0]["latency_ms"] == 10.1
     else:
         with pytest.raises(ValueError, match=expected):
             database.aggregate_cell(_glm_plan(), cell, tmp_path, expected_attempt_id=ATTEMPT_ID)
