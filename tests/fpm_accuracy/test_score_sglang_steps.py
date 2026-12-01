@@ -40,6 +40,11 @@ class Ratio:
         return self.ratio * 10.0
 
 
+def rounds(rows):
+    """The step rows, without the verify, draft and draft-extend parts of speculative rounds."""
+    return [r for r in rows if "parent_phase" not in r]
+
+
 def test_classify_names_each_phase_and_skips_idle():
     assert scorer.classify(fpm(prefill=1)) == "prefill"
     assert scorer.classify(fpm(decode=3)) == "decode"
@@ -97,7 +102,7 @@ def test_a_decode_step_recorded_at_another_verify_width_is_invalid_not_repriced(
         fpm(decode=2, decode_kv=8, spec_num_draft_tokens=6),
         fpm(prefill=1, tokens=64, spec_num_draft_tokens=6),
     ]
-    rows = scorer.score_window(Ratio(), records, 4, drop_shifted=False)
+    rows = rounds(scorer.score_window(Ratio(), records, 4, drop_shifted=False))
     assert [r["status"] for r in rows] == ["scored", "invalid", "scored"]
     assert "verify width 6" in rows[1]["reason"]
     plain = scorer.score_window(
@@ -115,12 +120,12 @@ def test_shifted_steps_are_dropped_by_the_target_category_of_their_own_mode():
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"eagle_draft": 0.002}),
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"target_verify": 0.01}),
     ]
-    rows = scorer.score_window(Ratio(), speculative, 4, drop_shifted=True)
+    rows = rounds(scorer.score_window(Ratio(), speculative, 4, drop_shifted=True))
     assert [r["status"] for r in rows] == ["dropped", "dropped", "scored"]
-    assert [
-        r["status"]
-        for r in scorer.score_window(Ratio(), speculative, 4, drop_shifted=False)
-    ] == ["scored"] * 3
+    unfiltered = rounds(
+        scorer.score_window(Ratio(), speculative, 4, drop_shifted=False)
+    )
+    assert [r["status"] for r in unfiltered] == ["scored"] * 3
     # A plain decode times under "decode" and a prefill under "extend": neither is a shifted step.
     plain = [
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"decode": 0.01}),
@@ -134,6 +139,86 @@ def test_shifted_steps_are_dropped_by_the_target_category_of_their_own_mode():
         fpm(prefill=1, tokens=64, device_time_s_by_category={"decode": 0.01}),
     ]
     assert scorer.shifted(misplaced, speculative=False) == [False, True, True]
+
+
+class WithParts(Ratio):
+    """An estimator that also breaks a decode query into named operations."""
+
+    def estimate_forward_pass_detailed(self, metrics):
+        names = {
+            "generation_qsa": 6.0,
+            "generation_moe": 2.0,
+            "draft_mtp_decode_qsa": 1.5,
+            "draft_mtp_extend_qsa": 0.5,
+        }
+        operations = [
+            {"name": n, "latency_ms": v, "source": "silicon"} for n, v in names.items()
+        ]
+        return {"max_rank": 0, "ranks": [{"operations": operations}]}
+
+
+def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
+    categories = {
+        "target_verify": 0.008,
+        "eagle_draft": 0.002,
+        "eagle_draft_extend": 0.0004,
+    }
+    record = fpm(
+        decode=2,
+        decode_kv=40,
+        spec_num_draft_tokens=4,
+        device_time_s_by_category=categories,
+    )
+    rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False)
+    parts = {r["phase"]: r for r in rows if "parent_phase" in r}
+    assert {p: parts[p]["status"] for p in parts} == {
+        "verify": "scored",
+        "draft": "scored",
+        "draft_extend": "scored",
+    }
+    assert (parts["verify"]["measured_ms"], parts["verify"]["predicted_ms"]) == (
+        pytest.approx(8.0),
+        8.0,
+    )
+    assert (parts["draft"]["measured_ms"], parts["draft"]["predicted_ms"]) == (
+        pytest.approx(2.0),
+        1.5,
+    )
+    assert parts["draft_extend"]["predicted_ms"] == 0.5
+    # No breakdown from the estimator, or no recorded category: the part is reported, not scored.
+    plain = {
+        r["phase"]: r
+        for r in scorer.score_window(Ratio(), [record], 4, drop_shifted=False)
+        if "parent_phase" in r
+    }
+    assert plain["verify"]["status"] == "unavailable"
+    assert plain["verify"]["reason"] == "prediction_unsupported:mtp_phase_breakdown"
+    bare = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4)
+    missing = [
+        r
+        for r in scorer.score_window(WithParts(), [bare], 4, drop_shifted=False)
+        if "parent_phase" in r
+    ]
+    assert {r["status"] for r in missing} == {"invalid"}
+    # A plain decode has no parts.
+    assert not [
+        r
+        for r in scorer.score_window(WithParts(), [record], 1, drop_shifted=False)
+        if "parent_phase" in r
+    ]
+    override = scorer.score_window(
+        WithParts(),
+        [record],
+        4,
+        drop_shifted=False,
+        phase_ops={"draft": "generation_moe"},
+    )
+    assert {r["phase"]: r["predicted_ms"] for r in override if "parent_phase" in r}[
+        "draft"
+    ] == 2.0
+    assert scorer.parse_phase_ops(["draft=x_.*"]) == {"draft": "x_.*"}
+    with pytest.raises(ValueError):
+        scorer.parse_phase_ops(["decode=x"])
 
 
 def test_summary_is_mape_with_standard_error_and_pools_exactly():
@@ -156,13 +241,20 @@ def test_summary_is_mape_with_standard_error_and_pools_exactly():
     assert pooled["mape"] == pytest.approx(mape) and pooled["se"] == pytest.approx(se)
 
 
-def test_verdict_needs_enough_scored_steps_and_a_threshold():
-    ok = {"mape": 4.9, "scored": 40}
+def test_a_phase_passes_up_to_its_gate_plus_one_point_and_reports_the_nominal_gate():
+    ok = {"mape": 5.9, "scored": 40}
     assert scorer.verdict(ok, 5.0, 30) == "pass"
-    assert scorer.verdict({"mape": 5.1, "scored": 40}, 5.0, 30) == "fail"
+    assert scorer.verdict({"mape": 6.1, "scored": 40}, 5.0, 30) == "fail"
     assert scorer.verdict({"mape": 1.0, "scored": 5}, 5.0, 30) == "pending evidence"
     assert scorer.verdict({"mape": None, "scored": 0}, 5.0, 1) == "pending evidence"
     assert scorer.verdict(ok, None, 30) == "measured, no threshold"
+    assert scorer.gate_fields(ok, 5.0) == {
+        "gate_percent": 5.0,
+        "pass_line_percent": 6.0,
+        "within_nominal_gate": False,
+    }
+    assert scorer.gate_fields({"mape": 4.0}, 5.0)["within_nominal_gate"] is True
+    assert scorer.gate_fields(ok, None)["pass_line_percent"] is None
     assert scorer.parse_gates(["decode=5", "prefill=10"]) == {
         "decode": 5.0,
         "prefill": 10.0,
@@ -259,7 +351,7 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(
         == 0
     )
     result = json.loads(out.read_text())
-    assert result["seeds"] == [7] and set(result["phases"]) == {"prefill", "decode"}
+    assert result["seeds"] == [7] and {"prefill", "decode"} <= set(result["phases"])
     assert result["phases"]["decode"]["verdict"] == "fail" and result["phases"][
         "decode"
     ]["mape"] == pytest.approx(8.0)
@@ -272,7 +364,9 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(
         estimator.queries[0]["scheduled_requests"]["num_decode_requests"] == 8
     )  # width nextn + 1 = 4
     with gzip.open(tmp_path / "p.gz", "rt") as stream:
-        assert sum(1 for _ in stream) == 71
+        assert (
+            sum(1 for _ in stream) == 71 + 3 * 40
+        )  # plus three round-part rows per decode step
 
     second, diagnostic, merged = (
         tmp_path / "second.json",

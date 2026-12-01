@@ -35,7 +35,16 @@ from scripts.e2e_accuracy.agentx_metrics import percentile, step_accumulator, st
 from scripts.release.package_identity import runtime_module
 
 SCHEMA = "aisim.sglang-step-accuracy/v1"
-PHASES = ("prefill", "decode", "mixed")
+PHASES = ("prefill", "decode", "mixed", "verify", "draft", "draft_extend")
+# The three parts of a speculative decode round, which SGLang records as one iteration: the device-time category
+# of the recording, and the pattern of the estimator's operation names that belong to it.
+MTP_PHASES = {
+    "verify": ("target_verify", r"generation_"),
+    "draft": ("eagle_draft", r"draft_.*_decode_"),
+    "draft_extend": ("eagle_draft_extend", r"draft_.*_extend_"),
+}
+# A phase passes up to its nominal gate plus this many points (owner decision for the Qwen3.8 campaign).
+PASS_MARGIN_POINTS = 1.0
 HELD_OUT_SEED = 7
 CALIBRATION_SEED = 42
 SHARD_PATH = re.compile(r"step-capture/seed(\d+)/c(\d+)/(warmup|profiling)\.jsonl\.gz$")
@@ -169,12 +178,13 @@ def spec_fields(fpm):
     }
 
 
-def score_window(estimator, records, width, *, drop_shifted):
+def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
     """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``.
 
     ``width`` is the verification width ``nextn + 1`` of the timing configuration. A decode or mixed step whose
     recorded ``spec_num_draft_tokens`` (when the capture carries it) differs from it was captured with other
     speculation than the model is configured for, so it is ``invalid`` instead of priced at the wrong width.
+    A scored speculative decode round adds one row per part (verify, draft, draft_extend).
     """
     flags = shifted(records, width > 1) if drop_shifted else [False] * len(records)
     rows = []
@@ -184,9 +194,13 @@ def score_window(estimator, records, width, *, drop_shifted):
             continue
         s = fpm["scheduled_requests"]
         measured = fpm["wall_time"] * 1e3
+        decoders = s["num_decode_requests"] * max(width, 1)
         row = {
             "index": index,
             "phase": phase,
+            "batch_size": s["num_prefill_requests"] + s["num_decode_requests"],
+            "num_tokens": s["sum_prefill_tokens"] + (decoders if phase != "mixed" else s["num_decode_requests"]),
+            "context_len": s["sum_prefill_kv_tokens"] + s["sum_decode_kv_tokens"],
             "prefill_requests": s["num_prefill_requests"],
             "prefill_tokens": s["sum_prefill_tokens"],
             "prefill_kv_tokens": s["sum_prefill_kv_tokens"],
@@ -213,6 +227,40 @@ def score_window(estimator, records, width, *, drop_shifted):
                 rows.append({**row, "status": "unavailable", "reason": f"estimate {predicted!r} is not positive"})
             else:
                 rows.append({**row, "status": "scored", "predicted_ms": predicted})
+                if phase == "decode" and width > 1:
+                    rows += round_parts(estimator, fpm, row, width, phase_ops)
+    return rows
+
+
+def round_parts(estimator, fpm, parent, width, phase_ops):
+    """Rows for the verify, draft and draft-extend parts of one scored speculative decode round.
+
+    Measured is the recording's device time of the part's category. Predicted is the sum of the estimator's
+    operations whose names match the part's pattern (``estimate_forward_pass_detailed``); an estimator without that
+    breakdown, or a breakdown with no matching operation, leaves the part ``unavailable``.
+    """
+    patterns = {phase: re.compile((phase_ops or {}).get(phase, default)) for phase, (_, default) in MTP_PHASES.items()}
+    categories = parent["categories"] or {}
+    try:
+        detail = estimator.estimate_forward_pass_detailed([query(fpm, width)])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+    except (AttributeError, KeyError, ValueError, RuntimeError, TypeError):
+        operations = None
+    rows = []
+    for phase, (category, _) in MTP_PHASES.items():
+        part = {**parent, "phase": phase, "predicted_ms": None, "parent_phase": "decode"}
+        if category not in categories:
+            rows.append({**part, "measured_ms": None, "status": "invalid", "reason": f"no {category} device time"})
+            continue
+        part["measured_ms"] = categories[category] * 1e3
+        matched = [o["latency_ms"] for o in operations or [] if patterns[phase].match(o["name"])]
+        if not matched:
+            reason = "prediction_unsupported:mtp_phase_breakdown"
+            rows.append({**part, "status": "unavailable", "reason": reason})
+        elif not (part["measured_ms"] > 0 and sum(matched) > 0):
+            rows.append({**part, "status": "invalid", "reason": "non-positive part time"})
+        else:
+            rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
     return rows
 
 
@@ -224,7 +272,7 @@ def _bin(value, edges):
 
 
 def bin_label(row):
-    if row["phase"] == "decode":
+    if row["phase"] in ("decode", "verify", "draft", "draft_extend"):
         return "decode_requests " + _bin(row["decode_requests"], DECODE_BINS)
     return "prefill_tokens " + _bin(row["prefill_tokens"], PREFILL_BINS)
 
@@ -289,13 +337,27 @@ def pool(summaries):
     return result
 
 
-def verdict(summary, threshold, min_steps):
-    """``pass`` or ``fail`` against ``threshold`` percent; ``pending evidence`` below ``min_steps`` scored steps."""
-    if threshold is None:
+def verdict(summary, gate, min_steps):
+    """``pass`` up to ``gate + PASS_MARGIN_POINTS`` percent, else ``fail``; ``pending evidence`` below ``min_steps``.
+
+    ``gate`` is the nominal threshold. The summary also records whether the MAPE is within the nominal gate itself.
+    """
+    if gate is None:
         return "measured, no threshold"
     if summary["mape"] is None or summary["scored"] < min_steps:
         return "pending evidence"
-    return "pass" if summary["mape"] <= threshold else "fail"
+    return "pass" if summary["mape"] <= gate + PASS_MARGIN_POINTS else "fail"
+
+
+def gate_fields(summary, gate):
+    """Nominal gate, pass line and whether the MAPE meets the nominal gate itself."""
+    if gate is None:
+        return {"gate_percent": None, "pass_line_percent": None, "within_nominal_gate": None}
+    return {
+        "gate_percent": gate,
+        "pass_line_percent": gate + PASS_MARGIN_POINTS,
+        "within_nominal_gate": None if summary["mape"] is None else summary["mape"] <= gate,
+    }
 
 
 def parse_gates(values):
@@ -308,6 +370,17 @@ def parse_gates(values):
     return gates
 
 
+def parse_phase_ops(values):
+    """``phase=regex`` overrides for the operation-name patterns of the speculative round parts."""
+    patterns = {}
+    for item in values or []:
+        phase, _, pattern = item.partition("=")
+        if phase not in MTP_PHASES or not pattern:
+            raise ValueError(f"--mtp-phase-ops expects <{'|'.join(MTP_PHASES)}>=<regex>, got {item!r}")
+        patterns[phase] = re.compile(pattern).pattern
+    return patterns
+
+
 def score(args):
     timing_config = json.loads(Path(args.timing_config).read_text())
     if int(timing_config.get("attention_dp") or 1) > 1:
@@ -315,6 +388,7 @@ def score(args):
     estimator = build_estimator(timing_config)
     width = int(timing_config.get("nextn") or 0) + 1
     gates = parse_gates(args.gate)
+    phase_ops = parse_phase_ops(args.mtp_phase_ops)
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (seed, conc, phase) -> rows
     pairs = []
@@ -325,8 +399,9 @@ def score(args):
             args.drop_shifted, any(r["scheduled_requests"].get("device_time_s_by_category") for r in records)
         )
         manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
-        for row in score_window(estimator, records, width, drop_shifted=drop):
-            row.update(seed=seed, conc=conc)
+        for row in score_window(estimator, records, width, drop_shifted=drop, phase_ops=phase_ops):
+            row.update(seed=seed, conc=conc, lanes=conc)
+            row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{row['phase']}"
             groups[(seed, conc, row["phase"])].append(row)
             pairs.append(row)
     cells = []
@@ -338,6 +413,7 @@ def score(args):
         if selected:
             by_phase[phase] = pool(selected)
             by_phase[phase]["verdict"] = verdict(by_phase[phase], gates.get(phase), args.min_steps)
+            by_phase[phase].update(gate_fields(by_phase[phase], gates.get(phase)))
     bins = defaultdict(list)
     for row in pairs:
         bins[(row["phase"], bin_label(row))].append(row)
@@ -389,6 +465,7 @@ def merge(args):
         if selected:
             pooled[phase] = pool(selected)
             pooled[phase]["verdict"] = verdict(pooled[phase], gates.get(phase), args.min_steps)
+            pooled[phase].update(gate_fields(pooled[phase], gates.get(phase)))
             pooled[phase]["cells"] = [r["label"] for r in results if phase in r["phases"]]
     out = {
         "schema": SCHEMA,
@@ -419,7 +496,16 @@ def main(argv=None):
     one.add_argument("--seeds", type=int, nargs="+", default=[HELD_OUT_SEED], help="seeds to score (default: held out)")
     one.add_argument("--window", choices=("profiling", "warmup"), default="profiling")
     one.add_argument("--drop-shifted", choices=("auto", "on", "off"), default="auto")
-    one.add_argument("--gate", action="append", help="phase=percent, for example decode=5; repeatable")
+    one.add_argument(
+        "--gate",
+        action="append",
+        help="nominal gate, phase=percent (pass line is gate + 1 point), for example decode=5",
+    )
+    one.add_argument(
+        "--mtp-phase-ops",
+        action="append",
+        help="phase=regex of the operation names priced as that part of a speculative round (repeatable)",
+    )
     one.add_argument("--min-steps", type=int, default=30, help="scored steps needed for a pass or fail")
     one.add_argument("--out", required=True, type=Path)
     one.add_argument("--pairs-out", type=Path, help="gzip JSONL with every step row")

@@ -221,8 +221,16 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
 - Scoring defaults to the held-out seed 7 profiling window; seed 42 is for diagnosis. Prefill, decode (a speculative
-  round is one recorded iteration) and mixed steps are scored separately, with MAPE, standard error `std / sqrt(n)`,
+  round is one recorded iteration), mixed steps, and the `verify`, `draft` and `draft_extend` parts of each scored
+  speculative round are scored separately, with MAPE, standard error `std / sqrt(n)`,
   signed bias, median and p90, and bins by batch size and prefill tokens. Idle heartbeats are not steps.
+- The parts of a speculative round are the recording's `target_verify`, `eagle_draft` and `eagle_draft_extend`
+  device time, against the sum of the estimator's operations (`estimate_forward_pass_detailed`) whose names match
+  `generation_`, `draft_.*_decode_` and `draft_.*_extend_` (override with `--mtp-phase-ops phase=regex`). An
+  estimator without that breakdown leaves the part `unavailable`.
+- Every step row carries its AISimLab step inputs (`phase`, `batch_size`, `num_tokens`, `context_len`, `lanes`,
+  `num_draft_tokens`, `accept_len`) and a unique `case_id` in `--pairs-out`.
+- `--gate` takes the nominal gate; a phase passes up to the gate plus one point, and the result keeps both.
 - Decode counters are packed by the verification width `nextn + 1` and prefill KV is the cached prefix, the
   operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
