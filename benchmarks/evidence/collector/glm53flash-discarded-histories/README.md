@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 The vLLM GLM-5.3-Flash collector records chunks and prompt-length variance for a discarded prefill. Several requests can share the same offsets. These controls test whether one set of requests can account for the recorded forwards before the collector publishes a timing row.
 
-| Control | Base `b7bd9b984` | Source `3cf0f2a7a` | Installed wheel `3cf0f2a7a` |
+| Control | Base `b7bd9b984` | Source `cfef679ed` | Installed wheel `cfef679ed` |
 | --- | ---: | ---: | ---: |
 | 75 request assignments allowed by the synthetic observations, rows published | 75 | 75 | 75 |
 | 37 impossible synthetic histories, rows published | 37 | 0 | 0 |
