@@ -247,6 +247,72 @@ def _ple_table_bytes(config: dict) -> int:
     return heads * int(config["ngram_vocab_size_base"]) * row
 
 
+# cgroup v2 unified mount, then the v1 memory controller mount.
+_CGROUP_MOUNTS = (
+    ("v2", "/sys/fs/cgroup", "memory.max", "memory.current", "inactive_file"),
+    ("v1", "/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file"),
+)
+_PROC_SELF_CGROUP = "/proc/self/cgroup"
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path) as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _own_cgroup_paths() -> dict[str, str]:
+    """This process's cgroup path per hierarchy: ``"v2"`` from the ``0::<path>`` line,
+    ``"v1"`` from the line whose controllers include ``memory``."""
+    paths: dict[str, str] = {}
+    for line in (_read_text(_PROC_SELF_CGROUP) or "").splitlines():
+        hierarchy, _, rest = line.partition(":")
+        controllers, _, path = rest.partition(":")
+        if hierarchy == "0" and controllers == "":
+            paths["v2"] = path
+        elif "memory" in controllers.split(","):
+            paths["v1"] = path
+    return paths
+
+
+def _cgroup_memory_headroom() -> float:
+    """Bytes this process's memory cgroups can still charge (a Slurm --mem limit), or
+    infinity when none limits it.
+
+    The limit can sit on any ancestor of the process's own cgroup (Slurm puts it on
+    the job or step cgroup), so every level from the process's cgroup up to the mount
+    root is read and the smallest ``limit - (usage - reclaimable page cache)`` wins. A
+    level without a limit (``max``, an unlimited v1 value, or no file) does not bound
+    it. Inside a container with its own cgroup namespace the path is ``/`` and only
+    the container root is read.
+    """
+    own = _own_cgroup_paths()
+    headroom = float("inf")
+    for version, mount, limit_name, usage_name, inactive_key in _CGROUP_MOUNTS:
+        path = own.get(version)
+        if path is None or not os.path.isdir(mount):
+            continue
+        level = os.path.normpath(os.path.join(mount, path.lstrip("/")))
+        while True:
+            limit, usage = _read_text(os.path.join(level, limit_name)), _read_text(os.path.join(level, usage_name))
+            if limit is not None and usage is not None and limit.strip().isdigit() and usage.strip().isdigit():
+                stat = _read_text(os.path.join(level, "memory.stat")) or ""
+                inactive = next(
+                    (int(v) for k, _, v in (line.partition(" ") for line in stat.splitlines()) if k == inactive_key),
+                    0,
+                )
+                charged = max(0, int(usage) - inactive)
+                # v1 reports "no limit" as a page-rounded huge value.
+                if int(limit) < 2**62:
+                    headroom = min(headroom, max(0.0, float(int(limit) - charged)))
+            if os.path.normpath(level) == os.path.normpath(mount):
+                break
+            level = os.path.dirname(level)
+    return headroom
+
+
 def _refuse_host_table(config: dict) -> None:
     """Refuse a full-table build the host cannot hold, before allocating it.
 
@@ -255,7 +321,7 @@ def _refuse_host_table(config: dict) -> None:
     (model_loader/weight_utils.py:1758-1776): about four table sizes at peak.
     """
     needed = 4 * _ple_table_bytes(config)
-    available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    available = min(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), _cgroup_memory_headroom())
     if needed > available:
         raise RuntimeError(
             f"{KERNEL_LIMIT}: does not fit: the full PLE table build needs ~{needed / 2**30:.1f} GiB of host "
@@ -1081,7 +1147,18 @@ def run_qwen38_module(
         layer_id, overrides = _ple_overrides(config, component)
         if component == "ple_gather":
             _refuse_host_table(config)
-        max_total_tokens = max(b * (x + 8) for (b, _p, x) in shapes) + 4096
+        # Every request takes whole 64-token compressed-QSA pages (qwen4_exp model
+        # override :89-96): a context point is one x-token request; a decode point
+        # is b requests with an ngram_size-token prompt plus the decoded token
+        # (_ple_batch_for).
+        prompt = int(config["ngram_size"])
+        max_total_tokens = max(
+            required_kv_alloc_tokens(1, x, 0, 64, is_prefill=True)
+            if is_prefill
+            else required_kv_alloc_tokens(b, prompt, 0, 64, is_prefill=False)
+            for (b, _p, x) in shapes
+        )
+        max_total_tokens += max(1024, max_total_tokens // 20)
         max_running_requests = max(b for (b, _p, _x) in shapes)
 
     print(

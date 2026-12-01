@@ -239,6 +239,69 @@ def test_the_full_ple_table_build_is_refused_before_allocation_when_the_host_can
     assert "load" not in timed
 
 
+def _cgroup_tree(tmp_path, levels):
+    """A cgroup v2 mount under tmp_path: {relative path: (memory.max, memory.current, inactive_file)}."""
+    mount = tmp_path / "cgroup"
+    for rel, (limit, usage, inactive) in levels.items():
+        level = mount / rel if rel else mount
+        level.mkdir(parents=True, exist_ok=True)
+        if limit is not None:
+            (level / "memory.max").write_text(f"{limit}\n")
+            (level / "memory.current").write_text(f"{usage}\n")
+            (level / "memory.stat").write_text(f"anon 1\ninactive_file {inactive}\n")
+    return mount
+
+
+def test_the_cgroup_headroom_is_the_tightest_ancestor_limit(monkeypatch, tmp_path):
+    mod = _import_module(monkeypatch)
+    gib = 2**30
+    # The Slurm job cgroup carries the --mem limit; the step leaf and the root carry none.
+    mount = _cgroup_tree(
+        tmp_path,
+        {
+            "": (None, None, None),
+            "system.slice/slurmstepd.scope/job_7": (80 * gib, 30 * gib, 14 * gib),
+            "system.slice/slurmstepd.scope/job_7/step_0": ("max", 20 * gib, 0),
+        },
+    )
+    (tmp_path / "self_cgroup").write_text("0::/system.slice/slurmstepd.scope/job_7/step_0\n")
+    monkeypatch.setattr(mod, "_CGROUP_MOUNTS", (("v2", str(mount), "memory.max", "memory.current", "inactive_file"),))
+    monkeypatch.setattr(mod, "_PROC_SELF_CGROUP", str(tmp_path / "self_cgroup"))
+    # 80 GiB limit - (30 GiB charged - 14 GiB reclaimable page cache).
+    assert mod._cgroup_memory_headroom() == 64 * gib
+    # A container with its own namespace sees "/" and an unlimited root.
+    (tmp_path / "self_cgroup").write_text("0::/\n")
+    assert mod._cgroup_memory_headroom() == float("inf")
+
+
+def test_the_full_table_refusal_honours_the_cgroup_memory_limit(monkeypatch):
+    mod, timed = _runner(monkeypatch)
+    page = 4096
+    # The node has 1 TiB free, but the job's cgroup has 64 GiB of headroom.
+    monkeypatch.setattr(mod.os, "sysconf", lambda name: page if name == "SC_PAGE_SIZE" else 2**40 // page)
+    monkeypatch.setattr(mod, "_cgroup_memory_headroom", lambda: 64 * 2**30)
+    with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): does not fit"):
+        mod.run_qwen38_module(
+            "ple_gather", "context", "target", 1, "none", "none", "float8_e4m3fn", FP8, [[1, 0, 16]], 0
+        )
+    assert "load" not in timed
+
+
+def test_ple_decode_pools_hold_one_compressed_qsa_page_per_request(monkeypatch):
+    mod, timed = _runner(monkeypatch)
+    table = types.SimpleNamespace(weight=types.SimpleNamespace(dtype="torch.float8_e4m3fn"))
+    ple = types.SimpleNamespace(ple_embedding=types.SimpleNamespace(ngram_embedding=table))
+    runner = types.SimpleNamespace(
+        model=types.SimpleNamespace(model=types.SimpleNamespace(layers=[types.SimpleNamespace(ple=ple)] * 4))
+    )
+    monkeypatch.setattr(mod, "load_model_runner", lambda *args, **kwargs: timed.update(load=(args, kwargs)) or runner)
+    monkeypatch.setattr(mod, "_run_ple_point", lambda *_args, **_kw: (1.0, None, "k", True))
+    mod.run_qwen38_module("ple", "generation", "target", 1, "none", "none", "float8_e4m3fn", FP8, [[128, 0, 1]], 0)
+    args, _kwargs = timed["load"]
+    # 128 requests, each an ngram_size-token prompt plus the decoded token in one 64-token page.
+    assert args[5] == 128 * 64 + 1024 and args[6] == 128
+
+
 @pytest.mark.parametrize(
     ("component", "dtypes"),
     [("qsa", ("none", "bfloat16", "none")), ("ple", ("bfloat16", "none", "float8_e4m3fn")), ("other", ("none",) * 3)],
