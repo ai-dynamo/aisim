@@ -412,6 +412,12 @@ class Qwen38FlashConfig(Qwen35Config):
     # Declared table dtype (``ple_embedding_dtype``); the model also applies
     # the checkpoint's quantization metadata (SGLang ``_ple_table_is_fp8``).
     ple_embedding_dtype: str = "bfloat16"
+    # PLE table placement: "pinned" (SGLang's default offload for a BF16 model
+    # on CUDA), "file", or "resident". Read from the ``ple_offload_embedding``
+    # / ``ple_offload_backend`` attributes SGLang writes onto the text config
+    # (model_runner_components/load_model_utils.py), so a deployment's
+    # override can be expressed in its config.
+    ple_placement: str = "pinned"
     mtp_num_hidden_layers: int = 0
 
 

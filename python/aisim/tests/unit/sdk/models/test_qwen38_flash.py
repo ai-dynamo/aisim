@@ -284,3 +284,25 @@ def test_canonical_sol_constructor_prices_prefill_and_decode(checkpoint, nextn):
         assert prefill > 0 and decode > 0
     finally:
         model.close()
+
+
+def test_ple_placement_follows_the_serving_config_attributes(checkpoint):
+    resident = build(checkpoint(text=_text_config(ple_offload_embedding=False), name="resident"), tp=4, ep=4)
+    pinned = build(checkpoint(name="pinned"), tp=4, ep=4)
+    (ple,) = _kinds(resident.context_ops, "Qwen38Ple")
+    assert ple["placement"] == "resident" and resident.ple_host_table_bytes() == 0
+    table = pinned.ple_host_table_bytes()
+    assert table == (320_001_536 // 4) * 160
+    assert resident.get_resident_weights_bytes() - pinned.get_resident_weights_bytes() == pytest.approx(table)
+    file_backed = build(checkpoint(text=_text_config(ple_offload_backend="file"), name="file"), tp=4, ep=4)
+    assert _kinds(file_backed.context_ops, "Qwen38Ple")[0]["placement"] == "file"
+    with pytest.raises(ValueError, match="ple_offload_backend"):
+        build(checkpoint(text=_text_config(ple_offload_backend="dram"), name="bad"), tp=4, ep=4)
+
+
+def test_bf16_state_from_config_reaches_gdn_ops(checkpoint):
+    model = build(checkpoint(text=_text_config(mamba_ssm_dtype="bfloat16")), tp=1)
+    gdn = [op for op in model.generation_ops if "GDN" in type(op).__name__]
+    assert gdn and {op._mamba_ssm_dtype for op in gdn} == {"bfloat16"}
+    # BF16 state halves the recurrent bytes: 36 x 48 x 128 x 128 x 2 B plus conv.
+    assert model._gdn_state_bytes_per_request() == 36 * (48 * 128 * 128 * 2 + (2 * 2048 + 6144) * 3 * 2)

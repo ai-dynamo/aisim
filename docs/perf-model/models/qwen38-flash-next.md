@@ -45,6 +45,20 @@ and prefetches the next PLE layer's rows on a side stream during the previous
 layer. AISim does not price that gather and keeps the table out of device
 weights (`ple_host_table_bytes()` reports the per-rank host bytes).
 
+## Deployment overrides
+
+AISim reads two serving choices from the text config, the way SGLang resolves
+them:
+
+| Serving flag | Config field AISim reads | Default |
+| --- | --- | --- |
+| `--ple-offload-embedding` / `--no-ple-offload-embedding`, `--ple-offload-backend` | `ple_offload_embedding` (`false` = resident table), `ple_offload_backend` (`pinned` or `file`) — SGLang writes both onto the text config at load | pinned |
+| `--mamba-ssm-dtype` | `mamba_ssm_dtype` (`text_config` first, then the root) | checkpoint value |
+
+To model a deployment that overrides them, for example BF16 SSM state on
+Blackwell or a resident PLE table, point `model` at a local copy of the
+checkpoint config with those fields set.
+
 ## MTP (NEXTN)
 
 With `nextn > 0` the generation graph adds the MTP head explicitly instead of
@@ -74,10 +88,10 @@ are resident.
 ## Limits
 
 - Text only; the vision tower contributes memory, not timing.
-- The serving `--mamba-ssm-dtype`, `--linear-attn-*-backend`,
-  `--ple-offload-embedding` and `--qsa-indexer-dtype` overrides are not yet
-  configuration fields: AISim uses the checkpoint's SSM dtype, the default
-  GDN kernels, pinned PLE placement and the BF16 indexer.
+- `--linear-attn-*-backend` and `--qsa-indexer-dtype` are not expressible:
+  AISim uses SGLang's default GDN kernels for the SSM dtype and the BF16
+  indexer. The deployment overrides above are config fields, not yet
+  canonical configuration fields.
 - QSA and GDN verification are priced as `nextn + 1` decode tokens per request;
   their shared-KV verify kernels have no width channel.
 - Accuracy has not been measured.

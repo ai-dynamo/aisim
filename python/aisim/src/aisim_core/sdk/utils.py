@@ -1939,6 +1939,15 @@ def _parse_hf_config_json(config: dict) -> dict:
             raise ValueError(
                 f"Qwen3.8-Flash-Next ple_layer_ids are one-based within [1, {layers}], got {ple_layer_ids}"
             )
+        offload = config.get("ple_offload_embedding")
+        if offload is None or offload is True:
+            ple_placement = str(config.get("ple_offload_backend") or "pinned")
+        elif offload is False:
+            ple_placement = "resident"
+        else:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean, got {offload!r}")
+        if ple_placement not in ("pinned", "file", "resident"):
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend must be pinned or file, got {ple_placement!r}")
         mtp_cfg = config.get("mtp") if isinstance(config.get("mtp"), dict) else {}
         mtp_layer_types = tuple(mtp_cfg.get("layer_types") or ())
         if mtp_layer_types and set(mtp_layer_types) != {"full_attention"}:
@@ -1980,6 +1989,7 @@ def _parse_hf_config_json(config: dict) -> dict:
             ngram_vocab_size_base=int(config.get("ngram_vocab_size_base", 20_000_000)),
             make_ngram_vocab_size_divisible_by=int(config.get("make_ngram_vocab_size_divisible_by", 128)),
             ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
+            ple_placement=ple_placement,
             mtp_num_hidden_layers=int(config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers") or 0),
         )
         if extra_params.hc_count < 2 or extra_params.hc_lowrank <= 0:

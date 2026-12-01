@@ -39,9 +39,6 @@ from aisim_core.sdk.models.helpers import quant_exclude_patterns
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 from aisim_core.sdk.utils import _get_language_quantization_config
 
-# SGLang defaults the PLE table to pinned host memory for a BF16 model on CUDA.
-DEFAULT_PLE_PLACEMENT = "pinned"
-
 # Qwen3.5 per-layer ops the Qwen3.8 layer does not run: its RMSNorms live in
 # the hyper-connections, and full attention is one QSA module.
 _REPLACED_SUFFIXES = (
@@ -186,7 +183,7 @@ class Qwen38FlashModel(Qwen35Model):
         kv = model_config.kvcache_quant_mode
         if kv not in (common.KVCacheQuantMode.bfloat16, common.KVCacheQuantMode.fp8):
             raise NotImplementedError("Qwen3.8-Flash-Next QSA KV cache must be BF16 or FP8")
-        self._ple_placement = DEFAULT_PLE_PLACEMENT
+        self._ple_placement = cfg.ple_placement
         self._qsa_indexer_dtype = "bfloat16"
         self._ple_dtype = _ple_table_dtype(cfg, self._qwen38_raw_config)
         self._mtp_moe_quant = _mtp_moe_quant_mode(self._qwen38_raw_config, model_config.moe_quant_mode)
