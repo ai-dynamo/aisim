@@ -2128,15 +2128,16 @@ def test_resume_refuses_a_glm_cell_with_an_unpublishable_median(tmp_path, status
 
 
 @pytest.mark.parametrize(
-    ("bad_samples", "bad_hash", "diagnostic"),
+    ("fault", "bad_hash", "diagnostic"),
     [
-        (True, False, "expected 10 saved raw samples"),
-        (False, True, "hash_block_size differs from the accepted deployment"),
-        (True, True, "hash_block_size differs from the accepted deployment"),
+        ("samples", False, "expected 10 saved raw samples"),
+        (None, True, "hash_block_size differs from the accepted deployment"),
+        ("samples", True, "hash_block_size differs from the accepted deployment"),
+        ("producer", True, "hash_block_size differs from the accepted deployment"),
     ],
 )
 def test_passed_glm_cell_with_invalid_measurement_can_start_a_new_attempt(
-    tmp_path, monkeypatch, bad_samples, bad_hash, diagnostic
+    tmp_path, monkeypatch, fault, bad_hash, diagnostic
 ):
     from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 
@@ -2164,8 +2165,10 @@ def test_passed_glm_cell_with_invalid_measurement_can_start_a_new_attempt(
     passed = json.loads(checkpoint_path.read_bytes())
     assert passed["smoke"]["status"] == "passed"
     record = json.loads(artifact.read_bytes())
-    if bad_samples:
+    if fault == "samples":
         record["results"][0]["fpms"][0]["benchmark_measurement"]["raw_fpms"].pop()
+    elif fault == "producer":
+        del record["producer"]["runtime_source_manifest_sha256"]
     if bad_hash:
         record["serving_config"].update(block_size=1088, hash_block_size=1088)
     artifact.write_text(json.dumps(record))

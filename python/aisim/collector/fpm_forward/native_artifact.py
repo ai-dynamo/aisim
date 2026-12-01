@@ -286,9 +286,25 @@ def _validate_execution_provenance(
             f"native execution identity cell expects execution mode {expected_mode!r}, found {mode!r}: {path}"
         )
     if mode == "native_graph_policy":
-        return _validate_glm_provenance(
-            cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
-        )
+        serving = payload.get("serving_config")
+        observed = serving.get("hash_block_size") if isinstance(serving, dict) else None
+        if (
+            expected_hash_block is not None
+            and type(observed) is int
+            and observed > 0
+            and observed != expected_hash_block
+        ):
+            mismatch = (
+                f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+                f"expected {expected_hash_block}, found {observed}: {path}"
+            )
+            # The deployment mismatch already invalidates the measurement. Keep any other evidence diagnostic with it.
+            try:
+                _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
+            except (OSError, TypeError, ValueError) as error:
+                raise _InvalidGlmMeasurement(f"{mismatch}. {error}") from error
+            raise _InvalidGlmMeasurement(mismatch)
+        return _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
     expected = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
     if payload.get("execution_identity") != expected:
         raise ValueError(f"native execution identity differs from the frozen V4.1 cell: {path}")
@@ -2563,7 +2579,6 @@ def _validate_glm_provenance(
     path: Path,
     *,
     producer_digests: dict[str, str] | None = None,
-    expected_hash_block: int | None = None,
 ) -> dict[str, Any]:
     """Require the evidence that the GLM-5.3-Flash vLLM producer writes beside its graph-timed measurements.
 
@@ -2694,12 +2709,6 @@ def _validate_glm_provenance(
         raise lacks("serving_config.block_size")
     if serving.get("need_mamba_block_aligned_split") is not True:
         raise lacks("serving_config.need_mamba_block_aligned_split")
-    hash_error = None
-    if expected_hash_block is not None and block != expected_hash_block:
-        hash_error = (
-            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
-            f"expected {expected_hash_block}, found {block}: {path}"
-        )
     # The producer record must be the one that the supported producer writes, field by field and with the same JSON
     # types. A field that the record lacks or adds is refused too.
     producer = payload.get("producer")
@@ -2767,9 +2776,7 @@ def _validate_glm_provenance(
                     context_limit=context_limit or MAX_CONTEXT,
                 )
             except ValueError as error:
-                raise _InvalidGlmMeasurement(f"{hash_error}. {error}" if hash_error else str(error)) from error
-    if hash_error:
-        raise _InvalidGlmMeasurement(hash_error)
+                raise _InvalidGlmMeasurement(str(error)) from error
     for row in payload["results"]:
         point = row["point"]
         if not _is_hex(row.get("repetition_evidence_sha256"), 64):
