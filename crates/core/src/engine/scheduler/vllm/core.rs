@@ -762,6 +762,8 @@ pub(crate) struct VllmCore {
     /// flight (V31 `sched:1194-1204`, `:3032-3036`, V32 `sched:1241-1251`,
     /// `:3088-3092`). Empty on every other rank.
     grouped_local_prefills: FxHashSet<Uuid>,
+    /// Prompt tokens executed by rows priced as decode in the current group pass.
+    pub(in crate::engine::scheduler) sampled_prompt_tokens: u64,
     #[cfg(test)]
     destination_reservation_attempts: usize,
     lifecycle_events: Vec<SchedulerLifecycleEvent>,
@@ -1281,6 +1283,7 @@ impl VllmCore {
             grouped_retry_inflight_need: 0,
             grouped_retry_published_epoch: 0,
             grouped_local_prefills: FxHashSet::default(),
+            sampled_prompt_tokens: 0,
             #[cfg(test)]
             destination_reservation_attempts: 0,
             lifecycle_events: Vec::new(),
@@ -1323,6 +1326,8 @@ impl VllmCore {
     pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
         self.wave_step = wave_step;
         self.attention_dp_size = dp_size;
+        // Idle siblings also participate in the shared completion boundary.
+        self.sampled_prompt_tokens = 0;
     }
 
     #[cfg(test)]
@@ -4163,12 +4168,16 @@ impl VllmCore {
         // scheduling. Keep already executed prefill, but only count surviving
         // decode work that actually produced an output token.
         let mut committed_requests = Vec::with_capacity(scheduled.len());
-        committed_requests.extend(
-            scheduled
-                .iter()
-                .filter(|(_, work)| work.prompt_tokens > 0)
-                .map(|(uuid, _)| *uuid),
-        );
+        let mut sampled_prompt_tokens = 0;
+        for (&uuid, work) in &scheduled {
+            if work.prompt_tokens > 0 {
+                committed_requests.push(uuid);
+                if work.decode_query {
+                    sampled_prompt_tokens += work.prompt_tokens as u64;
+                }
+            }
+        }
+        self.sampled_prompt_tokens = sampled_prompt_tokens;
         for signal in &output_signals {
             // Speculative bursts emit consecutive tokens for the same request.
             if signal.token_id.is_some()

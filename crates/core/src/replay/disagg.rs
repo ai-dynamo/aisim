@@ -2651,10 +2651,10 @@ where
         payload: WorkerCompletionPayload<Observation::Batch>,
     ) -> Result<()> {
         if let Some(fpm) = &payload.fpm {
-            self.collector
-                .on_completed_prefill_work(fpm.sum_prefill_tokens);
+            let prompt_tokens = fpm.sum_prefill_tokens + payload.sampled_prompt_tokens;
+            self.collector.on_completed_prefill_work(prompt_tokens);
             if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_prefill_work(fpm.sum_prefill_tokens);
+                telemetry.on_prefill_work(prompt_tokens);
             }
         }
         match payload.stage {

@@ -1149,7 +1149,7 @@ fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_publ
         .unwrap()
         .run()
         .unwrap();
-    assert_eq!(report.committed_prefill_tokens, 999);
+    assert_eq!(report.committed_prefill_tokens, 1000);
     assert_eq!(report.request_counts.completed_requests, 1);
     assert_eq!(report.request_counts.total_output_tokens, 4);
     // A handoff is complete when its request carries every lifecycle
@@ -1400,7 +1400,7 @@ fn grouped_pd_accepts_equal_tensor_parallel_sizes() {
                 .unwrap();
             assert_eq!(report.request_counts.completed_requests, 1);
             assert_eq!(report.request_counts.total_output_tokens, 4);
-            assert_eq!(report.committed_prefill_tokens, 999);
+            assert_eq!(report.committed_prefill_tokens, 1000);
         }
     }
 }
@@ -1997,6 +1997,84 @@ fn small_grouped_pd_spec(
         rank["max_model_len"] = max_model_len.into();
     }
     spec
+}
+
+#[test]
+fn grouped_prompt_work_counts_the_final_prompt_token_only_after_the_destination_pass() {
+    for mamba in [true, false] {
+        let mut spec = small_grouped_pd_spec(vec![request("cold", 0.0, 1000, 4)], 300, None);
+        let rank = &mut spec.engine["rank"];
+        rank["max_model_len"] = 1008.into();
+        rank["max_num_batched_tokens"] = 128.into();
+        rank["block_size"] = 16.into();
+        if !mamba {
+            rank["kv_cache_groups"].as_array_mut().unwrap().pop();
+        }
+        // Mamba leaves one token to the destination. Without Mamba the source executes
+        // the entire prompt, and the destination computes its last token a second time.
+        let source = if mamba { 999 } else { 1000 };
+        for (cutoff, expected_work, outputs) in [
+            (Some(79.99), 896, 0),
+            (Some(80.01), source, 0),
+            (None, source + 1, 4),
+        ] {
+            spec.max_sim_time_ms = cutoff;
+            let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(
+                report.committed_prefill_tokens, expected_work,
+                "Mamba {mamba}, cutoff {cutoff:?}"
+            );
+            assert_eq!(report.request_counts.total_output_tokens, outputs);
+        }
+    }
+}
+
+#[test]
+fn grouped_sampled_pass_commits_all_recomputed_prompt_tokens_at_completion() {
+    // The sources compute 40 + 38 tokens. The first two destination passes each
+    // recompute one. After preemption the next sampled pass recomputes 41 at once.
+    let mut first = request("first", 0.0, 41, 24);
+    first.input_token_ids = Some((0..41).collect());
+    let mut second = request("second", 0.0, 39, 12);
+    second.input_token_ids = Some((10_000..10_039).collect());
+    let mut spec = small_grouped_pd_spec(vec![first, second], 8, None);
+    let ReplayTopology::Disaggregated {
+        handoff_latency_ms, ..
+    } = &mut spec.topology
+    else {
+        unreachable!()
+    };
+    *handoff_latency_ms = 7.5;
+    let rank = &mut spec.engine["rank"];
+    rank["max_model_len"] = 66.into();
+    rank["max_num_batched_tokens"] = 48.into();
+    rank["block_size"] = 16.into();
+    rank["async_scheduling"] = true.into();
+    rank["kv_transfer_timing_mode"] = "destination_missing".into();
+    rank["kv_transfer_bandwidth"] = 0.into();
+    spec.engine["prefill"] = serde_json::json!({"rank": spec.engine["rank"].clone()});
+    spec.engine["prefill"]["rank"]["kv_cache_capacity_bytes"] = 10_000.into();
+    for (cutoff, prompt_tokens) in [
+        (Some(65.51), 80),
+        (Some(67.49), 80),
+        (Some(67.51), 121),
+        (None, 121),
+    ] {
+        spec.max_sim_time_ms = cutoff;
+        let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(report.committed_prefill_tokens, prompt_tokens, "{cutoff:?}");
+        if cutoff.is_none() {
+            assert_eq!(report.request_counts.total_output_tokens, 36);
+            assert_eq!(record(&report, "second").readmission_count, 1);
+            assert_eq!(record(&report, "second").terminal_time_ms, 85.5);
+        }
+    }
 }
 
 #[test]
