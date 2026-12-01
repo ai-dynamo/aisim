@@ -4359,4 +4359,5 @@ def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phas
     if bad_hash:
         assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
     if fault:
-        assert "repetition_evidence" in str(error.value)
+        diagnostic = "repetition_evidence" if fault == "sidecar" else "per-request lengths"
+        assert diagnostic in str(error.value)

@@ -138,7 +138,7 @@ class BranchSampler(Protocol):
 def _bind_scheduler_domain(domains, parallel, selection):
     """Project scheduler coordinates onto the selected deployment's domain."""
     for name, values in domains.get(parallel, {}).items():
-        value = selection[name]
+        value = selection.setdefault(name, values[0])
         if value not in values:
             index = bisect_left(values, value)
             choices = values[max(0, index - 1) : min(len(values), index + 1)]

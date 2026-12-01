@@ -816,17 +816,28 @@ impl Worker {
         Ok(())
     }
 
-    fn packed_backend_hashes(&self) -> BTreeSet<Cow<'_, str>> {
+    fn hashes_for_packed_peer(&self) -> BTreeSet<Cow<'_, str>> {
         if let Some(hash) = &self.packed_backend_hash {
             return BTreeSet::from([Cow::Borrowed(hash.as_str())]);
         }
         if self.unphased_backend_sets.is_empty() {
             return BTreeSet::from([Cow::Owned(self.backends.join(","))]);
         }
-        self.unphased_backend_sets
+        let mut hashes: BTreeSet<_> = self
+            .unphased_backend_sets
             .iter()
             .map(|names| Cow::Owned(names.join(",")))
-            .collect()
+            .collect();
+        // The old unphased summary does not bind these workers to the peer's
+        // GPU layout. A worker using a layer-outer layout hashes its first backend.
+        if layout::possible_gpu(self) & layout::LAYER_FIRST != 0 {
+            hashes.extend(
+                self.backends
+                    .iter()
+                    .map(|name| Cow::Borrowed(name.as_str())),
+            );
+        }
+        hashes
     }
 
     fn legacy_union_can_hash_to(&self, hash: &str) -> bool {
@@ -910,8 +921,8 @@ impl Worker {
                 || self.packed_backend_hash.is_some()
                 || peer.packed_backend_hash.is_some())
         {
-            let local = self.packed_backend_hashes();
-            let remote = peer.packed_backend_hashes();
+            let local = self.hashes_for_packed_peer();
+            let remote = peer.hashes_for_packed_peer();
             local.is_disjoint(&remote)
                 && !remote
                     .iter()

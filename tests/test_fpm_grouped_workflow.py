@@ -2977,7 +2977,7 @@ def test_grouped_push_compares_possible_backend_hashes(version, packed_role):
 def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version):
     from aisim import _runtime
 
-    def requirement(change=None, *, layout="BLHNC", compact=False):
+    def requirement(change=None, *, layout="BLHNC", compact=False, runtime_version=version):
         pair = []
         for phase, extra in (("prefill", "FLASHINFER"), ("decode", "TRITON_ATTN")):
             common = {
@@ -2987,7 +2987,7 @@ def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version
                 "bundle_sha256": "a" * 64,
                 "phase": phase,
                 "dp_rank": 0,
-                "runtime": {"version": version},
+                "runtime": {"version": runtime_version},
                 "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
             }
             sibling = {**common, "tp_rank": 0, "cache": {"kv_cache_layout": layout}}
@@ -3004,14 +3004,16 @@ def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version
             pair.append(_runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto")))
         return pair[0].requirement(pair[1])
 
+    for other_version in ("0.33.1", version + ".different"):
+        with pytest.raises(ValueError, match="vllm_version conflicts"):
+            requirement({"runtime": {"version": other_version}, "tp_rank": None})
     for compact in (False, True):
         assert "attention_backend" in requirement(compact=compact)
         assert requirement(layout="LBNHC", compact=compact) is None
         assert "attention_backend" in requirement({"tp_rank": None}, compact=compact)
+        assert requirement({"tp_rank": None}, compact=compact, runtime_version="0.30.0") is None
         for unrelated in (
             {"attempt_id": "other", "tp_rank": None},
-            {"runtime": {"version": "0.33.1"}, "tp_rank": None},
-            {"runtime": {"version": version + ".different"}, "tp_rank": None},
             {"attempt_id": "other"},
             {"phase": None},
             {"dp_rank": None},
