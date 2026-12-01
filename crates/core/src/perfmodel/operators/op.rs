@@ -601,6 +601,12 @@ impl Op {
         }
     }
 
+    /// The eager prefill host floor, which the context walker combines with
+    /// the other context ops instead of adding.
+    pub fn is_prefill_host_floor(&self) -> bool {
+        matches!(self, Op::Qwen38PrefillHost(_))
+    }
+
     /// True if this op's name matches Python's mix-step filter for the
     /// context-attention bucket. Python uses literal string equality on
     /// `"context_attention"` — that's the LLAMA / MOE attention op name.
@@ -613,12 +619,6 @@ impl Op {
     /// GLM-5.3-Flash attention ops carry per-layer names (`attention_N`), so
     /// they are classified by their explicit phase instead (see
     /// [`Self::is_glm53_attention`]).
-    /// The eager prefill host floor, which the context walker combines with
-    /// the other context ops instead of adding.
-    pub fn is_prefill_host_floor(&self) -> bool {
-        matches!(self, Op::Qwen38PrefillHost(_))
-    }
-
     pub fn is_context_attention(&self) -> bool {
         self.is_glm53_attention(true)
             || self.is_qwen38_qsa(true)

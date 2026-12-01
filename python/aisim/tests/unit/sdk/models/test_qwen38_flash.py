@@ -15,6 +15,8 @@ from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel,
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.qwen38_flash import Qwen38FlashModel, ple_table_rows
+from aisim_core.sdk.perf_database import get_database_view
+from aisim_core.sdk.rust_engine_step import estimate_mixed_step_breakdown_with_rust
 
 pytestmark = pytest.mark.unit
 
@@ -302,7 +304,7 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     path = checkpoint()
     model = build(path, tp=tp, nextn=3)
     assert json.loads(model.context_ops[-1]._spec_json()) == {
-        "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": tp}
+        "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": tp, "moe_ep_size": 1}
     }
     plain = build(checkpoint(name="plain"), tp=tp, nextn=0)
     assert not any(op._name == "context_host_launch" for op in plain.context_ops)
@@ -343,6 +345,19 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
         assert estimator.estimate_forward_pass_time_ms([step]) == pytest.approx(step_ms)
     finally:
         estimator.close()
+    # The agg estimator composes a prefill-only step as a mixed step with no decode:
+    # it pays the same floor; a step with decode work does not.
+    database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
+    mixed = {
+        gen: estimate_mixed_step_breakdown_with_rust(
+            model, database, ctx_tokens=64, gen_tokens=gen, isl=64, osl=2, prefix=0
+        )
+        for gen in (0, 2)
+    }
+    floor = {gen: m["per_op_latency_ms"]["context_host_launch"] for gen, m in mixed.items()}
+    assert floor[2] == 0.0
+    gpu = mixed[0]["latency_ms"] - floor[0]
+    assert floor[0] == pytest.approx(max(gpu, host_ms) + 0.19 * min(gpu, host_ms) - gpu)
 
 
 def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):

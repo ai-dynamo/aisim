@@ -2675,8 +2675,9 @@ impl Engine {
                 continue;
             }
             if op.is_prefill_host_floor() {
-                // A mixed step prices no eager-prefill host floor (Qwen3.8 MTP
-                // never schedules one; see `Qwen38PrefillHostOp`).
+                // A step with decode work prices no eager-prefill host floor
+                // (Qwen3.8 MTP never mixes; see `Qwen38PrefillHostOp`); a step
+                // without adds its share after the passes.
                 on_op(
                     MixedPass::SharedNonAttention,
                     op,
@@ -2764,6 +2765,38 @@ impl Engine {
                 )?;
                 decode_attention += result.latency_ms;
                 on_op(MixedPass::DecodeAttention, op, result);
+            }
+        }
+
+        // A step with no decode work is a prefill (the agg estimator composes its
+        // prefill steps here): it pays the eager-prefill host floor as a static
+        // prefill does, at the per-request new tokens of this chunk. Pass 1
+        // folded 0 for the floor; its share now adds to the same name.
+        if gen_tokens == 0 && ctx_tokens > 0 {
+            if let Some(floor) = self
+                .context_ops
+                .iter()
+                .find(|op| op.is_prefill_host_floor())
+            {
+                let tokens = ctx_tokens.min(isl.saturating_sub(prefix)).max(1);
+                let host = query_context_op(
+                    floor,
+                    &self.db,
+                    1,
+                    tokens,
+                    0,
+                    seq_imbalance_correction_scale,
+                    None,
+                )?
+                .latency_ms;
+                let gpu = shared_non_attention + context_attention;
+                let share = crate::operators::qwen38::floored_prefill_ms(gpu, host) - gpu;
+                shared_non_attention += share;
+                on_op(
+                    MixedPass::SharedNonAttention,
+                    floor,
+                    PerformanceResult::new(share, crate::operators::Source::Empirical),
+                );
             }
         }
 

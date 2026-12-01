@@ -987,6 +987,7 @@ pub(crate) mod tests {
             OpSpec::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
                 name: "context_host_launch".into(),
                 tp_size: 4,
+                moe_ep_size: 4,
             }),
         ];
 

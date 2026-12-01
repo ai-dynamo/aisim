@@ -664,14 +664,19 @@ impl Qwen38HcOp {
 /// do not price it.
 ///
 /// No row for the system and TP size, another backend or another version: no
-/// floor (`H = 0`, the step stays `G`). Under SOL the floor is 0.
+/// floor (`H = 0`, the step stays `G`). Under SOL the floor is 0. The launch
+/// count switches at [`PREFILL_LONG_TOKENS`] new tokens per request; the
+/// calibration ran single-request, prefix-free forwards, so that unit is not
+/// separated from the step's total tokens.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Qwen38PrefillHostOp {
     pub name: String,
-    /// Tensor-parallel size of the deployment (the launch count and the host
-    /// time per launch both depend on it).
+    /// Tensor- and expert-parallel sizes of the deployment (the launch count
+    /// and the host time per launch both depend on them; attention DP is 1
+    /// for this model).
     pub tp_size: u32,
+    pub moe_ep_size: u32,
 }
 
 /// Share of the shorter of host and GPU time that does not overlap the longer:
@@ -683,8 +688,8 @@ pub const PREFILL_HOST_OVERLAP: f64 = 0.19;
 /// Per-request new tokens from which a forward runs the long launch count.
 const PREFILL_LONG_TOKENS: u32 = 128;
 
-/// `(system, tp_size, launches below PREFILL_LONG_TOKENS, launches at or above
-/// it, host us per launch)`. Launches: CUDA launch API calls per prefill
+/// `(system, tp_size, moe_ep_size, launches below PREFILL_LONG_TOKENS,
+/// launches at or above it, host us per launch)`. Launches: CUDA launch API calls per prefill
 /// forward in nsys (exactly constant within a shape). Host us per launch: the
 /// median wall of host-bound B=1 prefill forwards (FPM device timer, 32-512
 /// tokens, SGLang v0.5.23 release image, AgentX-free idle server) divided by
@@ -692,14 +697,14 @@ const PREFILL_LONG_TOKENS: u32 = 128;
 /// (all nine shapes, rank 0 waits in collectives); GB300 TP1 2501126, TP4/EP4
 /// 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278 (both upper bounds: GPU busy
 /// is near half of the wall).
-const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, f64); 7] = [
-    ("b200_sxm", 1, 1511, 1695, 20.7),
-    ("b300_sxm", 1, 1575, 1759, 23.9),
-    ("b300_sxm", 4, 1660, 1844, 26.7),
-    ("gb300", 1, 1539, 1723, 34.5),
-    ("gb300", 4, 1663, 1847, 37.3),
-    ("h200_sxm", 2, 1469, 1469, 25.75),
-    ("h200_sxm", 4, 1469, 1469, 28.6),
+const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 7] = [
+    ("b200_sxm", 1, 1, 1511, 1695, 20.7),
+    ("b300_sxm", 1, 1, 1575, 1759, 23.9),
+    ("b300_sxm", 4, 4, 1660, 1844, 26.7),
+    ("gb300", 1, 1, 1539, 1723, 34.5),
+    ("gb300", 4, 4, 1663, 1847, 37.3),
+    ("h200_sxm", 2, 2, 1469, 1469, 25.75),
+    ("h200_sxm", 4, 4, 1469, 1469, 28.6),
 ];
 
 impl Qwen38PrefillHostOp {
@@ -710,8 +715,10 @@ impl Qwen38PrefillHostOp {
         }
         PREFILL_LAUNCH_COST
             .iter()
-            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
-            .map_or(0.0, |&(_, _, short, long, us)| {
+            .find(|(system, tp, ep, ..)| {
+                *system == db.system && *tp == self.tp_size && *ep == self.moe_ep_size
+            })
+            .map_or(0.0, |&(_, _, _, short, long, us)| {
                 let launches = if tokens < PREFILL_LONG_TOKENS {
                     short
                 } else {
@@ -906,6 +913,7 @@ pub(crate) mod tests {
         Qwen38PrefillHostOp {
             name: "context_host_launch".into(),
             tp_size,
+            moe_ep_size: 1,
         }
     }
 
@@ -916,8 +924,11 @@ pub(crate) mod tests {
         assert!((host(1).host_ms(&db, 32) - 1511.0 * 0.0207).abs() < 1e-9);
         assert!((host(1).host_ms(&db, 128) - 1695.0 * 0.0207).abs() < 1e-9);
         assert_eq!(host(1).query(&db, 4096).unwrap().source, Source::Empirical);
-        // No row for B200 TP2: no floor.
+        // No row for B200 TP2, nor for TP1 with another expert-parallel size.
         assert_eq!(host(2).host_ms(&db, 4096), 0.0);
+        let mut ep2 = host(1);
+        ep2.moe_ep_size = 2;
+        assert_eq!(ep2.host_ms(&db, 4096), 0.0);
         // Under SOL the floor is 0.
         let sol = b200_db("0.5.23")
             .1

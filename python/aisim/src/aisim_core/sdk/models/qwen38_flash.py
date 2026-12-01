@@ -473,7 +473,12 @@ class Qwen38FlashModel(Qwen35Model):
             # this floor with the GPU time of the ops above; it must stay last. Its
             # launch counts and host time per launch were measured with MTP on
             # (Rust ``Qwen38PrefillHostOp``).
-            floor = _native("Qwen38PrefillHost", name="context_host_launch", tp_size=self.config.tp_size)
+            floor = _native(
+                "Qwen38PrefillHost",
+                name="context_host_launch",
+                tp_size=self.config.tp_size,
+                moe_ep_size=self.config.moe_ep_size,
+            )
             self.context_ops.append(floor)
 
     def _build_generation_ops(self) -> None:
