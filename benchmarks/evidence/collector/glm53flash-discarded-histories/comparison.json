@@ -1,10 +1,10 @@
 {
   "base_commit": "b7bd9b9849589a302c4945b20847b3ea4b186d2a",
-  "reviewed_commit": "ee012435a56a2aa04eb5bb712bee8113613568bc",
+  "reviewed_commit": "df4726c2bbd00ba5ef716791cfc6ddfcdf0bcd35",
   "dynamo_runtime_scheduler_commit": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
   "source_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
-  "source_validator_sha256": "0ce51d3a852a55cf8317d660ff051afeaba91ae937951e247219f680d4a000e8",
-  "release_wheel_sha256": "98b306f8ec3409bc60a177d2430b95d451bba9a556b92dcdcf33c357b586f0ba",
+  "source_validator_sha256": "152eac9b426cbf40888b619dcb4c3af55c286e44de84d305f38a0a9c8466727f",
+  "release_wheel_sha256": "92de80fc63ad20f23d5b935d9dc0b633fd94117985113dad5278e88eafdd0595",
   "scenarios": {
     "parked-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,16],[0,16]],[[0,96],[0,96]],[[16,16],[16,16]],[[32,64],[32,64]],[[96,32],[96,64],[96,96],[96,224]]]},
     "split-and-rejoin-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,32],[0,32]],[[32,16]],[[32,32]],[[0,96],[0,96]],[[48,48],[64,32]],[[96,32],[96,64],[96,96],[96,224]]]},
@@ -662,6 +662,9 @@
   "base_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
   "base_validator_sha256": "32534db3168cb9253ba60084dd032139a62ffca8d70e73c5e00f898f4bb3c3b7",
   "outcomes": {
+    "reject-60385649559a": {
+      "reject": "GLM rejected prefill variances cannot match one chunk history per request"
+    },
     "reject-704f71b1085e": {
       "reject": "native GLM-5.3-Flash result lacks valid producer.runtime_source_manifest_sha256: expected '8255d36806bfbcd757d0265eb507b2d8e3267a348acaafcba3be0226cfeebb10', found 'e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454'"
     },
@@ -673,6 +676,11 @@
       "latency_ms": 10.1,
       "row_sha256": "12b9c1dce585fd23be841bf3174436462c3acc9ce2d05859c7af3cafc8d39e84"
     },
+    "row-269461c4eb22": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "269461c4eb220660643f1608ffae18cd084b54552d9cd8e30f2c86964434e13c"
+    },
     "row-51d7f55b7b4c": {
       "columns": 52,
       "latency_ms": 10.1,
@@ -683,17 +691,205 @@
       "latency_ms": 10.1,
       "row_sha256": "583436e07ae134db0eb5a5707ea9660e90da847c1abf633239f439c68d358952"
     },
+    "row-679e1acbbce1": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "679e1acbbce16226308d6f6071a69a53bc9115aa4458b09864e6ae4223a52a39"
+    },
+    "row-7579b6373788": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "7579b6373788339370a5382902016bc8798b520b254d664a8efc21994e934d79"
+    },
+    "row-7f65be5f7a5e": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "7f65be5f7a5e62c13d8e50e5d1561b109bb0556bbeaf94babd61ffb3013e02b7"
+    },
     "row-8b30deb160e6": {
       "columns": 52,
       "latency_ms": 10.1,
       "row_sha256": "8b30deb160e6c9b7c7e5d0b8b1b98dce5ac30c1a52bc9b2a7cdd158cc1caf7fa"
     },
+    "row-b4df98b67067": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "b4df98b67067ba4dce6e4e7921522728a522b67b8c73f8d9c3cff14c96e5a946"
+    },
     "row-c14a413571c3": {
       "columns": 52,
       "latency_ms": 10.1,
       "row_sha256": "c14a413571c36832666e97d0685dbc7fcf611ecc481971dd492000918708f9c1"
+    },
+    "row-dc363c495dd1": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "dc363c495dd1187c1165bef765f2cdf45b9866e1b0f94aafe17c0a489a265773"
+    },
+    "row-e4e5c5443565": {
+      "columns": 52,
+      "latency_ms": 10.1,
+      "row_sha256": "e4e5c5443565e77c65d562a503d70d79f10b3e6244bb3fb3a5426e8383493dc2"
     }
   },
   "base_native_source_sha256": "d0a84677d54af47661929cfa4946f02c0c8dbd3dc2e48df0258912c47cc3ccab",
-  "source_native_source_sha256": "c5526d45839e60c799da0d7e0cc5d608ba854c95798555f85a73ebba19966ee4"
+  "source_native_source_sha256": "c5526d45839e60c799da0d7e0cc5d608ba854c95798555f85a73ebba19966ee4",
+  "golden_diff": {
+    "reference_commit": "0ed82d42863ffacd403ddc99c1c844bc97e9b1ec",
+    "public_commit": "8cdaa03d9f851b2900287b14359d9304d492863e",
+    "original_cases": 112,
+    "changed_cases": [],
+    "review_cases": [
+      {
+        "id": "distinct-requests-4096",
+        "expected": "reject",
+        "explanation": "The fourth dispatch consumes the 64-token member of the first pair. The fifth must pair its 96-token member with 192, giving population variance 2,304.",
+        "reference": "reject-60385649559a",
+        "public": "reject-60385649559a",
+        "base": "row-679e1acbbce1",
+        "source": "reject-60385649559a",
+        "wheel": "reject-60385649559a"
+      },
+      {
+        "id": "distinct-requests-2304",
+        "expected": "accept",
+        "explanation": "The fourth dispatch consumes the 64-token member of the first pair. The fifth must pair its 96-token member with 192, giving population variance 2,304.",
+        "reference": "row-679e1acbbce1",
+        "public": "row-679e1acbbce1",
+        "base": "row-679e1acbbce1",
+        "source": "row-679e1acbbce1",
+        "wheel": "row-679e1acbbce1"
+      },
+      {
+        "id": "single-slot-256-256",
+        "expected": "reject",
+        "explanation": "For two prompt lengths, variance 256 requires a difference of 32. A 64-token request finishes in the first dispatch and a 96-token request finishes in the next. The survivor cannot be both 96 and 64.",
+        "reference": "row-b4df98b67067",
+        "public": "reject-71741eaa7b22",
+        "base": "row-b4df98b67067",
+        "source": "reject-71741eaa7b22",
+        "wheel": "reject-71741eaa7b22"
+      },
+      {
+        "id": "single-slot-256-0",
+        "expected": "accept",
+        "explanation": "For two prompt lengths, variance 256 requires a difference of 32. A 64-token request finishes in the first dispatch and a 96-token request finishes in the next. The survivor cannot be both 96 and 64.",
+        "reference": "row-b4df98b67067",
+        "public": "row-b4df98b67067",
+        "base": "row-b4df98b67067",
+        "source": "row-b4df98b67067",
+        "wheel": "row-b4df98b67067"
+      },
+      {
+        "id": "single-slot-0-256",
+        "expected": "accept",
+        "explanation": "For two prompt lengths, variance 256 requires a difference of 32. A 64-token request finishes in the first dispatch and a 96-token request finishes in the next. The survivor cannot be both 96 and 64.",
+        "reference": "row-b4df98b67067",
+        "public": "row-b4df98b67067",
+        "base": "row-b4df98b67067",
+        "source": "row-b4df98b67067",
+        "wheel": "row-b4df98b67067"
+      },
+      {
+        "id": "later-160-256-256",
+        "expected": "reject",
+        "explanation": "The extra 160-token request reaches offset 64 after the measured pair. It cannot supply the survivor of the first dispatch. Setting the second variance to zero lets its 96-token survivor continue.",
+        "reference": "row-7579b6373788",
+        "public": "row-7579b6373788",
+        "base": "row-7579b6373788",
+        "source": "reject-71741eaa7b22",
+        "wheel": "reject-71741eaa7b22"
+      },
+      {
+        "id": "later-160-256-0",
+        "expected": "accept",
+        "explanation": "The extra 160-token request reaches offset 64 after the measured pair. It cannot supply the survivor of the first dispatch. Setting the second variance to zero lets its 96-token survivor continue.",
+        "reference": "row-7579b6373788",
+        "public": "row-7579b6373788",
+        "base": "row-7579b6373788",
+        "source": "row-7579b6373788",
+        "wheel": "row-7579b6373788"
+      },
+      {
+        "id": "repeated-split-256",
+        "expected": "reject",
+        "explanation": "The same two requests split at offset 8. The branch ending at 64 or 160 must be 64 because neither 128 nor 192 is available for its partner. The surviving 96 then meets a completed 96, giving zero variance.",
+        "reference": "row-269461c4eb22",
+        "public": "row-269461c4eb22",
+        "base": "row-269461c4eb22",
+        "source": "reject-60385649559a",
+        "wheel": "reject-60385649559a"
+      },
+      {
+        "id": "repeated-split-zero",
+        "expected": "accept",
+        "explanation": "The same two requests split at offset 8. The branch ending at 64 or 160 must be 64 because neither 128 nor 192 is available for its partner. The surviving 96 then meets a completed 96, giving zero variance.",
+        "reference": "row-269461c4eb22",
+        "public": "row-269461c4eb22",
+        "base": "row-269461c4eb22",
+        "source": "row-269461c4eb22",
+        "wheel": "row-269461c4eb22"
+      },
+      {
+        "id": "linked-middle-256",
+        "expected": "reject",
+        "explanation": "The first and third dispatches each pair a live request with a completed 96. A variance of 256 forces each live request to be 64 because 128 is unavailable. The middle pair must then have zero variance.",
+        "reference": "row-dc363c495dd1",
+        "public": "row-dc363c495dd1",
+        "base": "row-dc363c495dd1",
+        "source": "reject-60385649559a",
+        "wheel": "reject-60385649559a"
+      },
+      {
+        "id": "linked-middle-zero",
+        "expected": "accept",
+        "explanation": "The first and third dispatches each pair a live request with a completed 96. A variance of 256 forces each live request to be 64 because 128 is unavailable. The middle pair must then have zero variance.",
+        "reference": "row-dc363c495dd1",
+        "public": "row-dc363c495dd1",
+        "base": "row-dc363c495dd1",
+        "source": "row-dc363c495dd1",
+        "wheel": "row-dc363c495dd1"
+      },
+      {
+        "id": "three-pairs-256",
+        "expected": "reject",
+        "explanation": "The three pairs measure X/Y, Y/Z and Z/X. Three integers cannot be 32 apart in every pair. With one equal pair, lengths 64 and 96 give a valid assignment.",
+        "reference": "row-e4e5c5443565",
+        "public": "row-e4e5c5443565",
+        "base": "row-e4e5c5443565",
+        "source": "reject-60385649559a",
+        "wheel": "reject-60385649559a"
+      },
+      {
+        "id": "three-pairs-zero",
+        "expected": "accept",
+        "explanation": "The three pairs measure X/Y, Y/Z and Z/X. Three integers cannot be 32 apart in every pair. With one equal pair, lengths 64 and 96 give a valid assignment.",
+        "reference": "row-e4e5c5443565",
+        "public": "row-e4e5c5443565",
+        "base": "row-e4e5c5443565",
+        "source": "row-e4e5c5443565",
+        "wheel": "row-e4e5c5443565"
+      },
+      {
+        "id": "third-copy-missing",
+        "expected": "reject",
+        "explanation": "Zero variance around all three different request pairs requires three distinct prompts of the same length. Two copies of each length cannot supply them. Three 64-token copies give six labelled arrangements.",
+        "reference": "row-e4e5c5443565",
+        "public": "row-e4e5c5443565",
+        "base": "row-e4e5c5443565",
+        "source": "reject-60385649559a",
+        "wheel": "reject-60385649559a"
+      },
+      {
+        "id": "third-copy-present",
+        "expected": "accept",
+        "explanation": "Zero variance around all three different request pairs requires three distinct prompts of the same length. Two copies of each length cannot supply them. Three 64-token copies give six labelled arrangements.",
+        "reference": "row-7f65be5f7a5e",
+        "public": "row-7f65be5f7a5e",
+        "base": "row-7f65be5f7a5e",
+        "source": "row-7f65be5f7a5e",
+        "wheel": "row-7f65be5f7a5e"
+      }
+    ]
+  }
 }
