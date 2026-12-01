@@ -1341,6 +1341,44 @@ def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
     _check_discarded_cold_prefill(tmp_path, prompts, chunks, [256, 256], None)
 
 
+@pytest.mark.parametrize(
+    ("short", "mixed", "valid"), [(15, False, False), (14, False, True), (14, True, False), (15, True, True)]
+)
+@pytest.mark.parametrize("bridges", [False, True])
+def test_discarded_prefill_disjoint_pairs_share_the_recorded_prompt_counts(tmp_path, short, mixed, valid, bridges):
+    prompts = [160] * short + [192] * (30 - short)
+    starts = [start for start in range(12, 132, 8) for _ in range(2)]
+    ends = [start + 4 for start in starts]
+    total_variance = statistics.pvariance(prompts)
+    chunks = [[[0, start] for start in starts]]
+    variances = [total_variance]
+    if bridges:
+        # One short and one long request also meet before and after their respective pairs.
+        for slot in (0, 29):
+            chunks[0][slot][1] -= 4
+        chunks.append([[starts[slot] - 4, 4] for slot in (0, 29)])
+        variances.append(256)
+    # No pair can reach another pair's start. A mixed pair consumes one of each length;
+    # each remaining zero-variance pair needs two copies of the same length.
+    for i in range(0, len(starts), 2):
+        chunks.append([[starts[i], 4]] * 2)
+        variances.append(256 if mixed and i == 14 else 0)
+    if bridges:
+        chunks.append([[ends[slot], 4] for slot in (0, 29)])
+        variances.append(256)
+        for slot in (0, 29):
+            ends[slot] += 4
+    chunks.extend([[[end, 144 - end] for end in ends], [[144, prompt - 144] for prompt in prompts]])
+    _check_discarded_cold_prefill(
+        tmp_path,
+        prompts,
+        chunks,
+        [*variances, total_variance, total_variance],
+        None if valid else "one chunk history per request",
+        publish=valid,
+    )
+
+
 @pytest.mark.parametrize("padding", [0, 16])
 @pytest.mark.parametrize(
     ("first_variance", "variance", "error"), [(256, 256, "variance"), (256, 0, None), (0, 256, None)]

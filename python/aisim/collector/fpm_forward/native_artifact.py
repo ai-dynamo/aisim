@@ -1339,6 +1339,97 @@ def _glm_common_lengths(groups: set[tuple[int, ...]]) -> Counter[int]:
     return common
 
 
+def _glm_disjoint_prefill_groups_fit(population: Counter[int], candidates: list[set[tuple[int, ...]]]) -> bool:
+    if any(not options for options in candidates):
+        return False
+    fixed = Counter(p for options in candidates if len(options) == 1 for p in next(iter(options)))
+    if not fixed <= population:
+        return False
+    alternatives = [options for options in candidates if len(options) > 1]
+    if not alternatives:
+        return True
+    available = population - fixed
+    uniform: dict[int, list[set[int]]] = {}
+    for options in alternatives:
+        size = len(next(iter(options)))
+        if all(group.count(group[0]) == size for group in options):
+            uniform.setdefault(size, []).append({group[0] for group in options})
+    for size, choices in uniform.items():
+        # Each same-length group needs a whole bundle of copies, including when many lengths are eligible.
+        bundles = [p for p, n in available.items() for _ in range(n // size)]
+        if _glm_matched_slots(choices, bundles) < len(choices):
+            return False
+        if len(choices) == len(alternatives):
+            return True
+
+    # Small alternatives are checked first so a measured pair still constrains larger batches.
+    remaining = {tuple(available.elements())}
+    for options in sorted(alternatives, key=len):
+        if len(remaining) * len(options) > math.comb(MAX_BATCH, 2):
+            break
+        following = set()
+        for group in options:
+            used = Counter(group)
+            for unused in remaining:
+                supply = Counter(unused)
+                if used <= supply:
+                    following.add(tuple((supply - used).elements()))
+        if not following:
+            return False
+        remaining = following
+    return True
+
+
+def _glm_disjoint_prefill_forwards_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    initial: Counter[int],
+    population: Counter[int],
+    groups: Callable[[int], set[tuple[int, ...]] | None],
+) -> bool:
+    limit = math.comb(MAX_BATCH, 2)
+    batch = population.total()
+    waiting = initial.copy()
+    reached: dict[int, int] = {}
+    selections = {0}
+    for i, (chunks, _, _) in enumerate(steps):
+        # A request can recur only along later chunks that reach its next start. Read all starts
+        # before adding arrivals, and forget predecessors when the last request at an offset leaves.
+        predecessors = [reached.get(start, 0) for start, _ in chunks]
+        waiting.subtract(start for start, _ in chunks)
+        for start, _ in chunks:
+            if not waiting[start]:
+                reached.pop(start, None)
+        if 1 < len(chunks) < batch:
+            forward = 1 << i
+            overlaps = functools.reduce(int.__or__, predecessors)
+            # Keep either the earlier measurements or this one with all earlier forwards that it
+            # cannot share a request with. Every retained set is pairwise disjoint.
+            following = {(chosen & ~overlaps) | forward for chosen in selections}
+            following.update(chosen for chosen in selections if chosen & overlaps)
+            if len(following) > limit:
+                # Larger sets constrain more forwards. Dropping alternatives only weakens this check.
+                following = set(sorted(following, key=lambda mask: (mask.bit_count(), mask), reverse=True)[:limit])
+            selections = following
+            predecessors = [mask | forward for mask in predecessors]
+        for (start, size), mask in zip(chunks, predecessors, strict=True):
+            end = start + size
+            reached[end] = reached.get(end, 0) | mask
+            waiting[end] += 1
+
+    for chosen in selections:
+        if chosen.bit_count() < 2:
+            continue
+        candidates = []
+        while chosen:
+            bit = chosen & -chosen
+            if (options := groups(bit.bit_length() - 1)) is not None:
+                candidates.append(options)
+            chosen ^= bit
+        if not _glm_disjoint_prefill_groups_fit(population, candidates):
+            return False
+    return True
+
+
 def _glm_project_prefill_groups(
     groups: set[tuple[int, ...]], covered: list[set[int]], other: list[set[int]]
 ) -> set[tuple[int, ...]] | None:
@@ -1677,6 +1768,9 @@ def _glm_linked_prefill_lengths_fit(
     @functools.lru_cache(maxsize=MAX_BATCH)
     def groups(i: int) -> set[tuple[int, ...]] | None:
         return _glm_measured_prefill_groups(population, [lengths[r] for r in slots[i]], steps[i][2])[1]
+
+    if not _glm_disjoint_prefill_forwards_fit(steps, initial, population, groups):
+        return False
 
     occupied: list[Counter[int]] = [Counter() for _ in steps]
     for request, choices in enumerate(lengths):
@@ -2196,25 +2290,7 @@ def _glm_prefill_partitions_fit(
                 candidates.append(options)
             else:
                 return False
-        if not required <= population:
-            return False
-
-        # Small alternatives are checked first so a unique pair still constrains larger batches.
-        remaining = {tuple(prompts)}
-        for options in sorted(candidates, key=len):
-            if len(remaining) * len(options) > math.comb(MAX_BATCH, 2):
-                break
-            following = set()
-            for group in options:
-                used = Counter(group)
-                for unused in remaining:
-                    available = Counter(unused)
-                    if used <= available:
-                        following.add(tuple((available - used).elements()))
-            if not following:
-                return False
-            remaining = following
-        return True
+        return required <= population and _glm_disjoint_prefill_groups_fit(population, candidates)
 
     starts: dict[int, list[tuple[int, int]]] = {}
     ends: dict[int, list[tuple[int, int]]] = {}

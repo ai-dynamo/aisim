@@ -231,8 +231,12 @@ this producer. The cell selects these rules, not the artifact:
   must fit the lengths measured across all chunks in that forward.
   Requests waiting for a continuation and requests in the same forward must
   fit distinct copies of the permitted prompt lengths whenever their lifetimes
-  overlap. Larger anonymous
-  histories that satisfy these checks and variance bounds can remain ambiguous.
+  overlap. The reader also tracks up to 496 sets of measured partial forwards
+  that no request could have visited twice. Each set draws on distinct prompt
+  copies. For example, each zero-variance pair needs two requests with the
+  same prompt length. A later forward that can reuse a request can measure
+  its length again. Larger anonymous histories that satisfy these checks and
+  variance bounds can remain ambiguous.
   The variance must also be compatible with integer token lengths and their
   common spacing, within the producer's floating-point tolerance.
   A request can decode after its prompt completes and advances by one token
