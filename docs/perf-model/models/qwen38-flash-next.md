@@ -68,6 +68,13 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
 - one draft extend of the MTP layer (input fusion, hyper-connections, a QSA
   layer that runs the indexer, the MoE block) at the verify width, with LM-head
   logits for one token per request;
+- the 26 framework kernels of the draft-extend CUDA graph that no module
+  table covers (the capture of the extend's QSA top-k rows that the draft
+  decodes reuse, the logits row gathers and softcap, copies), each at the
+  system's `mem_empirical_constant_latency`. That constant prices these
+  graph-replayed kernels about 20 us high per round on B200 and GB300 TP1.
+  At `nextn` 1 there are no draft decodes and SGLang skips the 18 top-k
+  capture kernels, so 8 remain (not measured);
 - `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reuses
   the target top-k and skips the indexer (role `mtp_draft`).
 

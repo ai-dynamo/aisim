@@ -237,6 +237,56 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
     assert any(op._name == "draft_mtp_prefill_qsa" for op in model.context_ops)
 
 
+@pytest.mark.parametrize(("nextn", "kernels"), [(3, 26), (1, 8)])
+@pytest.mark.parametrize(("database_mode", "per_kernel_ms"), [("HYBRID", 3e-3), ("SOL", 0.0)])
+def test_draft_extend_prices_its_graph_framework_kernels(checkpoint, nextn, kernels, database_mode, per_kernel_ms):
+    """The draft extend graph's framework kernels are memory ops of no payload: each
+    costs the system's constant latency (3 us in b200_sxm.yaml) at every batch, and
+    nothing under SOL. Only the decode-round draft extend runs them, and without
+    draft decodes (nextn 1) SGLang skips the 18 that capture the top-k rows."""
+    path = checkpoint()
+    model = build(path, tp=2, nextn=nextn)
+    (glue,) = [s for s in _kinds(model.generation_ops, "Elementwise") if s["name"] == "draft_mtp_extend_glue"]
+    assert glue["scale_factor"] == kernels
+    assert glue["bytes_per_token"] == 0
+    assert not any("glue" in op._name for op in model.context_ops)
+    assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=2, nextn=0).generation_ops)
+    config = ForwardPassPerfModelConfig(
+        model=path,
+        system="b200_sxm",
+        backend="sglang",
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        nextn=nextn,
+        database_mode=database_mode,
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        for batch in (1, 8):
+            step = {
+                "version": 1,
+                "scheduled_requests": {
+                    "num_prefill_requests": 0,
+                    "sum_prefill_tokens": 0,
+                    "var_prefill_length": 0.0,
+                    "sum_prefill_kv_tokens": 0,
+                    "num_decode_requests": (nextn + 1) * batch,
+                    "sum_decode_kv_tokens": (nextn + 1) * batch * 4096,
+                    "var_decode_kv_tokens": 0.0,
+                },
+            }
+            detail = estimator.estimate_forward_pass_detailed([step])
+            operations = detail["ranks"][detail["max_rank"]]["operations"]
+            (latency,) = [o["latency_ms"] for o in operations if o["name"] == "draft_mtp_extend_glue"]
+            assert latency == pytest.approx(kernels * per_kernel_ms)
+    finally:
+        estimator.close()
+
+
 def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):
     text = _text_config(ple_embedding_dtype="float8_e4m3fn")
     model = build(checkpoint(quant=NVFP4_RADIX_QUANT, text=text), tp=1, nextn=3)
