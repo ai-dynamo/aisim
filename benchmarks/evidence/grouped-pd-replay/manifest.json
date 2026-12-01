@@ -185,6 +185,7 @@
   "portable_forward_fixture": {
     "kimi_config": "python/aisim/src/aisim_core/model_configs/moonshotai--Kimi-K3_config.json",
     "kimi_config_sha256": "9710e121a58d03ac92c8d6da287a19541994319afbbe6d6202af001ffd379213",
+    "normalized_timing_sha256": "1fd1876a8d0d2bb2d0e4b3f8f59444904f2e1a156646f1e7a7d5975eb0f6831d",
     "rows_per_version": 272,
     "system_file": "python/aisim/src/aisim_core/systems/h200_sxm.yaml",
     "system_sha256": "1d7359c1a6615efb6c09bb0edcac05fd35ba0a3743a9908e041c4a6c1ec3909d",

@@ -159,6 +159,23 @@ def test_recompressed_workload_matches_the_recorded_bytes(tmp_path, filename, ed
         (b"[]\n", 1, 32, "must be a JSON object"),
         (b"{\n", 1, 32, "invalid Mooncake request"),
         (b"\xff\n", 1, 32, "invalid Mooncake request"),
+        (b"\x1c\n", 0, 32, "invalid Mooncake request"),
+        (b'{"timestamp":NaN,"input_length":1,"output_length":7,"hash_ids":[0]}\n', 1, 32, "invalid Mooncake request"),
+        (
+            b'{"timestamp":Infinity,"input_length":1,"output_length":7,"hash_ids":[0]}\n',
+            1,
+            32,
+            "invalid Mooncake request",
+        ),
+        (
+            b'{"timestamp":-Infinity,"input_length":1,"output_length":7,"hash_ids":[0]}\n',
+            1,
+            32,
+            "invalid Mooncake request",
+        ),
+        (b'{"timestamp":1e400}\n', 1, 32, "invalid Mooncake request"),
+        (b'{"timestamp":' + b"9" * 400 + b"}\n", 1, 32, "invalid Mooncake request"),
+        (b'{"timestamp":1e-400,"input_length":1,"output_length":7,"hash_ids":[0]}\n', 1, 32, None),
         (b" \n", 32, 0, "does not contain any Mooncake requests"),
     ],
 )
@@ -282,6 +299,41 @@ def test_verify_checks_the_number_of_archived_forward_timings(tmp_path, refresh_
     result = verify_copy(copied)
     assert result.returncode == 1
     assert "forward timing row count differs" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("recompress", None),
+        ("null row", "invalid archived forward timing record"),
+        ("changed latency", "normalized forward timing data differs"),
+        ("changed timing metadata", "normalized forward timing data differs"),
+    ],
+)
+def test_verify_checks_the_normalized_forward_timing_data(tmp_path, change, error):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    filename = "inputs/forward-timings.json.gz"
+    path = copied / filename
+    timings = json.loads(gzip.decompress(path.read_bytes()))
+    if change == "null row":
+        timings["rows"][-1] = None
+    elif change == "changed latency":
+        timings["rows"][0]["latency_ms"] += 1
+    elif change == "changed timing metadata":
+        timings["metadata"]["schema_version"] += 1
+    path.write_bytes(gzip.compress(json.dumps(timings, indent=2).encode(), mtime=1))
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["hashes"][filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = verify_copy(copied)
+    if error:
+        assert result.returncode == 1
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
 
 
 def test_short_matrix_verifies_without_separate_cli_runs():

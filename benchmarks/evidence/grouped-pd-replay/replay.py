@@ -59,6 +59,19 @@ def verify_checkout_inputs(checkout, fixture):
             raise ValueError(f"{name} differs from the archived input")
 
 
+def read_forward_timings(fixture):
+    timings = read(HERE / "inputs/forward-timings.json.gz")
+    rows = timings["rows"]
+    counts = (timings["metadata"].get("row_count"), fixture.get("rows_per_version"))
+    if not isinstance(rows, list) or any(type(count) is not int or count != len(rows) for count in counts):
+        raise ValueError("forward timing row count differs from the recorded fixture")
+    if not all(isinstance(row, dict) for row in rows):
+        raise ValueError("invalid archived forward timing record")
+    if digest(timings) != fixture.get("normalized_timing_sha256"):
+        raise ValueError("normalized forward timing data differs from the archived tables")
+    return timings
+
+
 def prepare(root, checkout):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -75,7 +88,7 @@ def prepare(root, checkout):
     system = root / "systems"
     system.mkdir(exist_ok=True)
     shutil.copyfile(checkout / fixture["system_file"], system / "h200_sxm.yaml")
-    timings = read(HERE / "inputs/forward-timings.json.gz")
+    timings = read_forward_timings(fixture)
     for version in ("0.31.0", "0.32.0", "0.33.0"):
         folder = system / "data/h200_sxm/vllm" / version
         folder.mkdir(parents=True, exist_ok=True)
@@ -300,6 +313,13 @@ def verify_stages(suite, name, payload, row, predictions, short_masks, diagnosti
         raise ValueError(error)
 
 
+def finite_json_number(token):
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number {token}")
+    return number
+
+
 def verify_workload_inputs(manifest):
     traces = manifest.get("traces")
     if not isinstance(traces, dict) or traces.keys() != set(TRACE_NAMES):
@@ -321,10 +341,16 @@ def verify_workload_inputs(manifest):
                 checksum.update(raw)
                 try:
                     line = raw.decode("utf-8")
-                    if not line.strip():
+                    # Rust's Unicode whitespace rule retains the ASCII information separators.
+                    if not line.strip() and not any("\x1c" <= char <= "\x1f" for char in line):
                         continue
-                    row = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    row = json.loads(
+                        line,
+                        parse_int=finite_json_number,
+                        parse_float=finite_json_number,
+                        parse_constant=finite_json_number,
+                    )
+                except ValueError as exc:
                     raise ValueError(f"invalid Mooncake request in {filename} at line {number}: {exc}") from exc
                 if not isinstance(row, dict):
                     raise ValueError(f"Mooncake request in {filename} at line {number} must be a JSON object")
@@ -339,11 +365,7 @@ def verify_workload_inputs(manifest):
     with gzip.open(HERE / "inputs/short.json.gz", "rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != manifest.get("native_short_input_sha256"):
             raise ValueError("uncompressed workload digest differs for the short inputs")
-    timings = read(HERE / "inputs/forward-timings.json.gz")
-    rows = timings["rows"]
-    counts = (timings["metadata"].get("row_count"), manifest["portable_forward_fixture"].get("rows_per_version"))
-    if not isinstance(rows, list) or any(type(count) is not int or count != len(rows) for count in counts):
-        raise ValueError("forward timing row count differs from the recorded fixture")
+    read_forward_timings(manifest["portable_forward_fixture"])
 
 
 def verify(args):
