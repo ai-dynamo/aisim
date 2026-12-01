@@ -79,14 +79,43 @@ def timing_config_pin(timing_config):
     return _digest(config)
 
 
-def check_op_revision(timing_config, op_revision):
-    """Refuse an operation-data revision that the timing configuration's systems path (a data cache directory named
-    after the dataset commit) contradicts. A configuration that names no revision cannot be checked."""
+def check_op_revision(timing_config, op_revision, dataset_revisions=None):
+    """Refuse an operation-data revision that the result contradicts.
+
+    Two sources can name the data the estimator read: the timing configuration's systems path (a data cache directory
+    named after the dataset commit) and the revisions the scorer recorded from the data pin (``dataset_revisions``,
+    keyed by category: ``op-latency``). A pin can replace the paths, so both are checked. A result with neither (an
+    explicit path that names no revision, no pin) cannot be checked: its ``op`` pin is asserted by the producer.
+    """
     named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
     if named and op_revision not in named:
         raise ValueError(
             f"The pinned operation data {op_revision} differs from the data the result read: {sorted(named)}"
         )
+    resolved = (dataset_revisions or {}).get("op-latency")
+    if resolved is not None and resolved != op_revision:
+        raise ValueError(
+            f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
+        )
+
+
+def check_identity(timing_config, identity):
+    """Refuse a result whose timing configuration declares other hardware or parallelism than the published cell.
+
+    ``identity`` is the manifest's identity (the truth side). The record pairs it with predictions made from the
+    timing configuration, so the system and the tensor and expert parallel sizes must agree where both name them. The
+    model is not compared: a configuration may name a local checkpoint directory, which the record pins by its
+    ``config.json`` instead.
+    """
+    aggregated = (identity.get("parallelism") or {}).get("aggregated") or {}
+    pairs = (
+        ("system", timing_config.get("system"), identity.get("hardware")),
+        ("tp", timing_config.get("tp"), aggregated.get("tp")),
+        ("ep", timing_config.get("moe_ep_size"), aggregated.get("ep")),
+    )
+    mismatched = [f"{name}: configuration {a!r}, published {b!r}" for name, a, b in pairs if a and b and a != b]
+    if mismatched:
+        raise ValueError("The timing configuration does not describe the published cell: " + "; ".join(mismatched))
 
 
 def op_latency_pin(pin_bytes):
@@ -182,6 +211,13 @@ def build_record(
     a pricing shortcut of the evaluated op model.
     """
     work = Path(work)
+    if not (
+        isinstance(manifest.get("artifacts"), list) and manifest.get("identity") and manifest.get("configuration_id")
+    ):
+        raise ValueError(
+            "--manifest must be the aisim-manifest.json of the published configuration (artifacts, identity and "
+            "configuration_id), not the shard builder's step-capture/manifest-<run>.json"
+        )
     if not allow_diagnostic and (result["seeds"] != [7] or result["window"] != "profiling"):
         raise ValueError(
             f"Only held-out results (seed 7, profiling window) become records; got seeds {result['seeds']}, "
@@ -211,7 +247,8 @@ def build_record(
         raise ValueError(f"The result did not score {unscored[:3]}, which the manifest lists for its seeds and window")
     timing_config = result["inputs"]["timing_config"]
     op_pin, op_revision = op_latency_pin(op_latency_pin_bytes)
-    check_op_revision(timing_config, op_revision)
+    check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
+    check_identity(timing_config, manifest["identity"])
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
         raise ValueError("no scoreable forward-pass cases in the scorer rows")
@@ -232,7 +269,12 @@ def build_record(
     truth_artifact = truth_artifact.model_copy(update={"path": f"truth/{truth_artifact.sha256}.parquet"})
     identity = Identity.model_validate(manifest["identity"])
     gates = result.get("gates_percent") or {}
-    accept = [r["accept_length"] for r in rows if r["level"] == "forward" and r.get("accept_length") is not None]
+    in_truth = {case_id for case_id, _, _ in truth}
+    accept = [
+        r["accept_length"]
+        for r in rows
+        if r["level"] == "forward" and r["case_id"] in in_truth and r.get("accept_length") is not None
+    ]
     cases = [(c, t, p) for (c, _, t), (_, p) in zip(truth, per_case, strict=True)]
     scored = compute_results(cases, exclusions)
     assumptions = [

@@ -35,7 +35,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from scripts.e2e_accuracy.agentx_learned import op_level_query
+from scripts.e2e_accuracy.agentx_learned import LEARNED, op_level_query
 from scripts.e2e_accuracy.agentx_metrics import percentile, step_accumulator, step_summary
 from scripts.release.package_identity import runtime_module
 
@@ -107,14 +107,28 @@ def shifted(records, speculative):
     return flags
 
 
-def query(fpm, width):
-    """The operation-level query convention for one recorded step; see ``agentx_learned.op_level_query``.
+def needs_prefix_lengths(fpm):
+    """Whether a step with prefill requests lacks the per-request cached prefixes (``past_kv_lengths``).
+
+    SGLang hook captures total prefix plus fresh tokens in ``sum_prefill_kv_tokens``; the operation-level query needs
+    the cached prefix only, which only ``past_kv_lengths`` gives. Without it the step cannot be priced correctly.
+    """
+    s = fpm["scheduled_requests"]
+    past = s.get("past_kv_lengths")
+    return s["num_prefill_requests"] > 0 and not (isinstance(past, list) and len(past) >= s["num_prefill_requests"])
+
+
+def query(fpm, width, op_level=True):
+    """The query for one recorded step: the operation-level convention (see ``agentx_learned.op_level_query``), or the
+    capture as recorded for an estimator that reads it so (``op_level`` false, the learned FPM).
 
     A pure decode packs its requests by the verification width. SGLang degrades the running requests of a mixed
     step to a plain one-token decode (``ScheduleBatch.mix_with_running``), so a mixed step keeps its decode counters
     unpacked and reads the prefill KV as the cached prefix of the prefill requests, which come first in the
     per-request lists.
     """
+    if not op_level:
+        return fpm
     if classify(fpm) != "mixed":
         return op_level_query(fpm, width)
     source = fpm["scheduled_requests"]
@@ -248,7 +262,7 @@ def spec_fields(fpm):
     }
 
 
-def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, skip=None):
+def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, skip=None, op_level=True):
     """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``.
 
     ``width`` is the verification width ``nextn + 1`` of the timing configuration. A decode or mixed step whose
@@ -258,6 +272,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
     the iteration row is at ``level`` ``iteration`` (the recorded ``wall_time``, which E2E latency is made of), and a
     scored prefill or decode iteration adds one ``forward`` row per forward pass it holds (see ``FORWARDS``).
     ``skip`` holds, per record, a reason to drop it as an event-perturbed step (see ``skip_reasons``), or ``None``.
+    A step with prefill requests and no ``past_kv_lengths`` is ``invalid`` for an operation-level estimator
+    (``op_level``): its cached prefix is unknown, so it would be priced with fresh tokens as cached KV.
     """
     skip = skip or [None] * len(records)
     flags = shifted(records, width > 1) if drop_shifted else [False] * len(records)
@@ -295,9 +311,11 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
             outcome = ("invalid", "wall_time is missing or not positive")
         elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
             outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
+        elif op_level and needs_prefix_lengths(fpm):
+            outcome = ("invalid", "prefill step without past_kv_lengths: its cached prefix is unknown")
         else:
             try:
-                predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width)])
+                predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width, op_level)])
             except (ValueError, RuntimeError) as error:
                 outcome = ("unavailable", f"{type(error).__name__}: {error}"[:200])
             else:
@@ -308,7 +326,7 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         status, reason = outcome
         rows.append({**row, "status": status, **({"reason": reason} if reason else {})})
         if width > 1 and phase in FORWARDS:
-            rows += forward_rows(estimator, fpm, row, width, phase_ops, outcome)
+            rows += forward_rows(estimator, fpm, row, width, phase_ops, outcome, op_level)
     return rows
 
 
@@ -323,27 +341,33 @@ def forward_tokens(phase, iteration, width):
     return iteration["num_tokens"]
 
 
-def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored", None)):
+def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored", None), op_level=True):
     """Rows for the forward passes of one speculative iteration, one per ``FORWARDS`` entry of its kind.
 
     Measured is the recording's device time of the forward's category. Predicted is the sum of the estimator's
     operations whose names match the forward's pattern; an estimator without that breakdown, or a breakdown with no
     matching operation, leaves the forward ``unavailable``. So does an iteration with an operation that matches none
     of its kind's patterns (its time would be missing from every forward pass) or more than one (it would be counted
-    in several), beyond ``ASSIGNMENT_TOLERANCE`` of the estimate. An iteration that was not scored
-    (``outcome`` is its status and reason) passes both on, so its forward passes are counted as dropped, invalid or
-    unavailable, never omitted.
+    in several), beyond ``ASSIGNMENT_TOLERANCE`` of the estimate. An estimator without the breakdown
+    (``AttributeError``) is ``prediction_unsupported``; one whose breakdown raises ``ValueError`` or ``RuntimeError``
+    after the iteration priced is a ``prediction_error`` carrying the message; a breakdown of another shape
+    (``KeyError``, ``TypeError``) is a bug and propagates. A forward pass without a usable measurement is ``invalid``
+    in every path (the writer drops those from the truth table), unless its iteration was ``dropped``. An iteration
+    that was not scored (``outcome`` is its status and reason) passes both on, so its forward passes are counted as
+    dropped, invalid or unavailable, never omitted.
     """
     overrides = phase_ops or {}
     categories = iteration["categories"] or {}
     status, reason = outcome
-    operations = None
+    operations = breakdown_error = None
     if status == "scored":
         try:
-            detail = estimator.estimate_forward_pass_detailed([query(fpm, width)])
+            detail = estimator.estimate_forward_pass_detailed([query(fpm, width, op_level)])
             operations = detail["ranks"][detail["max_rank"]]["operations"]
-        except (AttributeError, KeyError, ValueError, RuntimeError, TypeError):
-            operations = None
+        except AttributeError:
+            operations = None  # an estimator without the breakdown: unsupported, not an error
+        except (ValueError, RuntimeError) as error:
+            breakdown_error = f"{type(error).__name__}: {error}"[:200]
     patterns = {
         phase: re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
         for phase, _, default in FORWARDS[iteration["kind"]]
@@ -366,20 +390,24 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
         }
         measured = categories[category] * 1e3 if category in categories else None
         part["measured_ms"] = measured
-        if status != "scored":
+        if status == "dropped":
             rows.append({**part, "status": status, "reason": reason})
         elif measured is None:
             rows.append({**part, "status": "invalid", "reason": f"no {category} device time"})
+        elif not (math.isfinite(measured) and measured > 0):
+            rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
+        elif status != "scored":
+            rows.append({**part, "status": status, "reason": reason})
         else:
             matched = [o["latency_ms"] for o in operations or [] if patterns[phase].match(o["name"])]
-            if not matched:
+            if breakdown_error:
+                rows.append({**part, "status": "unavailable", "reason": breakdown_error})
+            elif not matched:
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:mtp_phase_breakdown"})
             elif ambiguous > ASSIGNMENT_TOLERANCE * total:
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:ambiguous_operations"})
             elif unassigned > ASSIGNMENT_TOLERANCE * total:
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:unassigned_operations"})
-            elif not measured > 0:
-                rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
             elif not sum(matched) > 0:
                 rows.append({**part, "status": "unavailable", "reason": "estimate is not positive"})
             else:
@@ -532,30 +560,42 @@ def parse_phase_ops(values):
     return patterns
 
 
+def forward_phases(width):
+    """The forward-level phases a configuration produces: per forward pass with speculation, else per iteration."""
+    return ("prefill", "verify", "draft", "draft_extend") if width > 1 else ("prefill", "decode", "mixed")
+
+
 def score(args):
     timing_config = json.loads(Path(args.timing_config).read_text())
-    if int(timing_config.get("attention_dp") or 1) > 1:
+    if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
     estimator = build_estimator(timing_config)
     width = int(timing_config.get("nextn") or 0) + 1
+    # the learned FPM reads captures as recorded; operation-level timing reads replay's query convention
+    op_level = timing_config.get("estimation_mode") != LEARNED
     gates = parse_gates(args.gate)
-    if width > 1 and "decode" in gates:
+    unproducible = sorted(set(gates) - set(forward_phases(width)))
+    if unproducible:
         raise ValueError(
-            "With speculation the forward-level phases are prefill, verify, draft and draft_extend; "
-            "a decode gate would judge nothing. Gate those phases instead."
+            f"With nextn={width - 1} the forward-level phases are {', '.join(forward_phases(width))}; a "
+            f"{' and a '.join(f'{p} gate' for p in unproducible)} would judge nothing. Gate those phases instead."
         )
     phase_ops = parse_phase_ops(args.mtp_phase_ops)
     intervals = load_intervals(args.exclude_intervals) if args.exclude_intervals else []
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
-    manifest_hashes = {}
+    manifest_hashes, drop_modes = {}, {}
     for seed, conc, path in shards(args.shards, seeds, args.window):
         records = read_shard(path)
         skip = skip_reasons(read_shard_times(path), intervals) if intervals else None
         drop = {"on": True, "off": False}.get(args.drop_shifted, any(categories_of(r) for r in records))
         manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
-        for row in score_window(estimator, records, width, drop_shifted=drop, phase_ops=phase_ops, skip=skip):
+        drop_modes[path.relative_to(args.shards).as_posix()] = drop
+        rows = score_window(
+            estimator, records, width, drop_shifted=drop, phase_ops=phase_ops, skip=skip, op_level=op_level
+        )
+        for row in rows:
             row.update(seed=seed, conc=conc, lanes=conc, window=args.window)
             name = row["phase"] if row["level"] == "forward" else f"iteration_{row['phase']}"
             row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{name}"
@@ -589,6 +629,7 @@ def score(args):
             "timing_config": timing_config,
             "phase_ops": phase_ops,
             "exclude_intervals": intervals,
+            "drop_shifted": drop_modes,
         },
         "runtime": {
             "estimator": type(estimator).__name__,
@@ -637,6 +678,15 @@ def merge(args):
                 raise ValueError(
                     f"{path} was scored in both {owner[digest]} and {r['label']}; pooling would count it twice"
                 )
+    if not args.allow_diagnostic:
+        # cells that define a phase differently or select steps differently must not be pooled into one number
+        definitions = {json.dumps(r["inputs"].get("phase_ops") or {}, sort_keys=True) for r in results}
+        modes = {mode for r in results for mode in (r["inputs"].get("drop_shifted") or {None: None}).values()}
+        if len(definitions) > 1 or len(modes) > 1:
+            raise ValueError(
+                "Merge inputs define the forward-pass phases (--mtp-phase-ops) or drop shifted steps "
+                "(--drop-shifted) differently; pooling needs --allow-diagnostic"
+            )
     settings = {(tuple(r["seeds"]), r["window"]) for r in results}
     if len(settings) != 1:
         raise ValueError(f"Merge inputs scored different seeds or windows: {sorted(settings)}")

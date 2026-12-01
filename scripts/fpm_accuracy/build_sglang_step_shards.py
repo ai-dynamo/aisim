@@ -10,7 +10,10 @@ heartbeats (no scheduled work) are dropped and counted, as are busy records outs
 with a non-positive ``wall_time`` is kept so the scorer reports it as invalid. Each record keeps the recorder's
 receive time. A shard is never overwritten: write each run to its own ``--out``.
 
-``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256.
+``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256, and
+every window of every tier with its record count (``windows``, a warm-up window may hold none). A tier whose client
+log has no finished profiling window, two directories for one seed and concurrency, and a profiling window without a
+busy record are errors, so a manifest never hides a missing tier.
 """
 
 import argparse
@@ -60,26 +63,35 @@ def run_identity(run):
 
 
 def tiers(run, identity):
-    """``{(seed, conc): windows}`` of the finished client logs of a run.
+    """``{(seed, conc): windows}`` of the client logs of a run; every tier directory must hold a finished log.
 
     Tier directories are ``c<conc>-s<seed>``. A directory ``s<seed>`` (an earlier layout, one tier per seed) takes its
-    concurrency from ``point.sh``.
+    concurrency from ``point.sh``. A log without a finished profiling window (a crashed or still running tier) and two
+    directories for one seed and concurrency (``c08-s7`` and ``c8-s7``) are errors: the shards and manifest would
+    otherwise look complete while one tier is missing.
     """
     found = {}
     for log in sorted(run.glob("c*-s*/benchmark.log")):
         match = re.fullmatch(r"c(\d+)-s(\d+)", log.parent.name)
-        windows = client_windows(log) if match else None
-        if windows is not None:
-            found[(int(match.group(2)), int(match.group(1)))] = windows
+        if match is None:
+            continue
+        windows = client_windows(log)
+        if windows is None:
+            raise ValueError(f"No finished AgentX profiling window in {log}")
+        key = (int(match.group(2)), int(match.group(1)))
+        if key in found:
+            raise ValueError(f"{run} has two tier directories for seed {key[0]} at concurrency {key[1]}")
+        found[key] = windows
     for log in sorted(run.glob("s[0-9]*/benchmark.log")):
         if identity["conc"] is None:
             raise ValueError(f"{run}/point.sh does not define CONC")
         windows = client_windows(log)
-        if windows is not None:
-            key = (int(log.parent.name[1:]), int(identity["conc"]))
-            if key in found:
-                raise ValueError(f"{run} has two tier directories for seed {key[0]} at concurrency {key[1]}")
-            found[key] = windows
+        if windows is None:
+            raise ValueError(f"No finished AgentX profiling window in {log}")
+        key = (int(log.parent.name[1:]), int(identity["conc"]))
+        if key in found:
+            raise ValueError(f"{run} has two tier directories for seed {key[0]} at concurrency {key[1]}")
+        found[key] = windows
     return found
 
 
@@ -129,9 +141,14 @@ def build(run, out):
                 handles[key] = stack.enter_context(gzip.open(path, "wt"))
             handles[key].write(line)
             counts[key] = counts.get(key, 0) + 1
+    windows = []
     for start, end, seed, conc, name in spans:
         path = shard_path(out, seed, conc, name)
-        if (seed, conc, name) in counts:
+        records = counts.get((seed, conc, name), 0)
+        windows.append({"seed": seed, "concurrency": conc, "window": name, "records": records})
+        if name == "profiling" and not records:
+            raise ValueError(f"The profiling window of seed {seed} at concurrency {conc} holds no busy record in {run}")
+        if records:
             entries.append(
                 {
                     "path": path.relative_to(out).as_posix(),
@@ -149,6 +166,7 @@ def build(run, out):
         **identity,
         "idle_records_dropped": idle,
         "busy_records_outside_windows": outside,
+        "windows": windows,
         "shards": entries,
     }
 

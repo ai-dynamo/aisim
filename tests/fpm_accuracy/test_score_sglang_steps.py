@@ -13,6 +13,9 @@ import scripts.fpm_accuracy.score_sglang_steps as scorer
 
 
 def fpm(*, prefill=0, decode=0, wall_ms=10.0, tokens=0, kv=0, decode_kv=0, **extra):
+    """A recorded step; a prefill carries its per-request cached prefixes (``past_kv_lengths``) like a hook capture."""
+    if prefill and "past_kv_lengths" not in extra:
+        extra["past_kv_lengths"] = [0] * prefill
     scheduled = {
         "num_prefill_requests": prefill,
         "sum_prefill_tokens": tokens,
@@ -776,3 +779,158 @@ def test_the_client_window_survives_midnight_between_the_phase_lines(tmp_path):
     )
     warmup_start, start, end = builder.client_windows(log)
     assert (start - warmup_start, end - start) == (1200.0, 1800.0)  # 23:50 -> 00:10 is 20 minutes, not -23 h 40
+
+
+def score_cell(tmp_path, monkeypatch, name, records, config, *extra, estimator=None):
+    """Score ``records`` as one held-out cell under ``tmp_path / name``; returns the result path."""
+    root = tmp_path / name
+    write_shard(root, 7, 8, "profiling", records)
+    timing = root / "timing.json"
+    timing.write_text(json.dumps(config))
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator or Ratio())
+    out = root / "result.json"
+    scorer.main(
+        ["score", "--shards", str(root), "--timing-config", str(timing), "--cell", name, *extra, "--out", str(out)]
+    )
+    return out
+
+
+def test_a_prefill_without_its_cached_prefixes_is_invalid_and_never_priced():
+    no_prefixes = fpm(prefill=1, tokens=64, kv=64, past_kv_lengths=None)
+    mixed = fpm(prefill=1, decode=2, tokens=64, kv=64, decode_kv=20, past_kv_lengths=None)
+    short = fpm(prefill=2, tokens=64, kv=64, past_kv_lengths=[0])  # one prefix for two requests
+    ok = [fpm(decode=1, decode_kv=3), fpm(prefill=1, tokens=64, kv=64)]
+    estimator = Ratio()
+    rows = scorer.score_window(estimator, [no_prefixes, mixed, short, *ok], 1, drop_shifted=False)
+    assert [r["status"] for r in rows] == ["invalid", "invalid", "invalid", "scored", "scored"]
+    assert "past_kv_lengths" in rows[0]["reason"]
+    assert len(estimator.queries) == 2  # the three steps without prefixes never reached the estimator
+    # an estimator that reads the capture as recorded (the learned FPM) gets it unchanged
+    learned = Ratio()
+    (row,) = scorer.score_window(learned, [no_prefixes], 1, drop_shifted=False, op_level=False)
+    assert row["status"] == "scored" and learned.queries == [no_prefixes]
+
+
+def test_a_learned_estimator_is_asked_with_the_capture_as_recorded(tmp_path, monkeypatch):
+    estimator = Ratio()
+    records = [fpm(prefill=1, tokens=64, kv=70, past_kv_lengths=[6])] * 3
+    config = {"nextn": 0, "estimation_mode": "fpm_learned"}
+    score_cell(tmp_path, monkeypatch, "learned", records, config, estimator=estimator)
+    assert estimator.queries[0]["scheduled_requests"]["past_kv_lengths"] == [6]
+    assert estimator.queries[0]["scheduled_requests"]["sum_prefill_kv_tokens"] == 70
+    operation = Ratio()
+    score_cell(tmp_path, monkeypatch, "operation", records, {"nextn": 0}, estimator=operation)
+    assert "past_kv_lengths" not in operation.queries[0]["scheduled_requests"]
+    assert operation.queries[0]["scheduled_requests"]["sum_prefill_kv_tokens"] == 6  # the cached prefix only
+
+
+@pytest.mark.parametrize("key", ["attention_dp", "attention_dp_size"])
+def test_attention_data_parallel_is_rejected_under_either_spelling(tmp_path, monkeypatch, key):
+    with pytest.raises(ValueError, match="attention_dp"):
+        score_cell(tmp_path, monkeypatch, "dp", [fpm(decode=1, decode_kv=3)], {"nextn": 0, key: 2})
+    score_cell(tmp_path, monkeypatch, "dp1", [fpm(decode=1, decode_kv=3)], {"nextn": 0, key: 1})
+
+
+def test_a_gate_on_a_phase_the_configuration_cannot_produce_is_refused(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3)]
+    with pytest.raises(ValueError, match="mixed gate"):
+        score_cell(tmp_path, monkeypatch, "spec", records, {"nextn": 3}, "--gate", "mixed=10")
+    with pytest.raises(ValueError, match="draft gate and a verify gate"):
+        score_cell(tmp_path, monkeypatch, "plain", records, {"nextn": 0}, "--gate", "verify=5", "--gate", "draft=5")
+    out = score_cell(tmp_path, monkeypatch, "ok", records, {"nextn": 3}, "--gate", "verify=5", "--gate", "prefill=10")
+    assert set(json.loads(out.read_text())["gates_percent"]) == {"verify", "prefill"}
+
+
+def test_cells_that_define_phases_or_drop_steps_differently_are_not_pooled(tmp_path, monkeypatch):
+    def result(name, wall_ms, *extra):
+        records = [fpm(decode=1, decode_kv=3, wall_ms=wall_ms)] * 40
+        return score_cell(tmp_path, monkeypatch, name, records, {"nextn": 0}, *extra)
+
+    a, b = result("a", 10.0), result("b", 11.0)
+    shifted_off = result("c", 12.0, "--drop-shifted", "off")
+    shifted_on = result("d", 13.0, "--drop-shifted", "on")
+    patterned = result("e", 14.0, "--mtp-phase-ops", "decode:draft=draft_x_")
+    assert set(json.loads(a.read_text())["inputs"]["drop_shifted"].values()) == {False}
+    merged = tmp_path / "merged.json"
+
+    def merge(*results, allow=False):
+        args = [arg for r in results for arg in ("--result", str(r))]
+        scorer.main(["merge", *args, "--label", "m", "--out", str(merged), *(["--allow-diagnostic"] if allow else [])])
+
+    merge(a, b)  # the same settings pool
+    for other in (shifted_on, patterned):
+        with pytest.raises(ValueError, match="differently"):
+            merge(a, other)
+        merge(a, other, allow=True)
+    with pytest.raises(ValueError, match="differently"):
+        merge(shifted_off, shifted_on)
+    merge(a, shifted_off)  # without step categories 'auto' also resolves to off
+
+
+def forward_round(**extra):
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004, **extra}
+    return fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+
+
+def test_a_failing_breakdown_is_an_error_with_its_message_and_a_bug_in_its_shape_propagates():
+    class Failing(WithParts):
+        def estimate_forward_pass_detailed(self, metrics):
+            raise RuntimeError("no silicon data for the draft")
+
+    rows = scorer.score_window(Failing(), [forward_round()], 4, drop_shifted=False)
+    parts = [r for r in rows if "iteration_phase" in r]
+    assert {r["status"] for r in parts} == {"unavailable"}
+    assert all(r["reason"] == "RuntimeError: no silicon data for the draft" for r in parts)
+
+    class Reshaped(WithParts):
+        def estimate_forward_pass_detailed(self, metrics):
+            return {"ranks": []}
+
+    with pytest.raises(KeyError):
+        scorer.score_window(Reshaped(), [forward_round()], 4, drop_shifted=False)
+
+
+def test_a_forward_pass_without_a_usable_measurement_is_invalid_whatever_the_iteration_outcome():
+    class Refusing(WithParts):
+        def estimate_forward_pass_time_ms(self, metrics):
+            raise ValueError("no silicon data")
+
+    record = forward_round(eagle_draft=0.0)
+    del record["scheduled_requests"]["device_time_s_by_category"]["eagle_draft_extend"]
+    for estimator in (WithParts(), Refusing()):  # the iteration is scored or unavailable
+        rows = scorer.score_window(estimator, [record], 4, drop_shifted=False)
+        parts = {r["phase"]: r for r in rows if "iteration_phase" in r}
+        assert (parts["draft"]["status"], parts["draft"]["reason"]) == ("invalid", "non-positive forward time")
+        assert parts["draft_extend"]["status"] == "invalid" and parts["verify"]["status"] != "invalid"
+    # a record dropped as shifted or event-perturbed stays dropped
+    dropped = scorer.score_window(WithParts(), [record], 4, drop_shifted=False, skip=["late kernel load"])
+    assert {r["status"] for r in dropped if "iteration_phase" in r} == {"dropped"}
+
+
+def test_the_builder_refuses_a_tier_without_a_finished_window_and_duplicate_tier_directories(tmp_path):
+    finished, unfinished = CLIENT_LOG, "10:00:00.000 INFO Credit phase start: warmup\n"
+    for layout, logs, match in (
+        ("crashed", {"c8-s7": finished, "c16-s7": unfinished}, "No finished AgentX profiling window .*c16-s7"),
+        ("legacy", {"c8-s7": finished, "s9": unfinished}, "No finished AgentX profiling window .*s9"),
+        ("zeros", {"c08-s7": finished, "c8-s7": finished}, "two tier directories for seed 7 at concurrency 8"),
+    ):
+        run = tmp_path / layout
+        for name, text in logs.items():
+            (run / name).mkdir(parents=True)
+            (run / name / "benchmark.log").write_text(text)
+        (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+        (run / "fpm.jsonl").write_text("")
+        with pytest.raises(ValueError, match=match):
+            builder.build(run, tmp_path / f"out-{layout}")
+
+
+def test_the_builder_lists_every_window_and_refuses_an_empty_profiling_window(tmp_path):
+    run = make_run(tmp_path, [(1500.0, 1.0, True)])  # profiling only: the warm-up window holds no record
+    with pytest.raises(ValueError, match="profiling window of seed 7 at concurrency 8 holds no busy record"):
+        builder.build(make_run(tmp_path / "empty", [(10.0, 1.0, True)]), tmp_path / "out-empty")
+    summary = builder.build(run, tmp_path / "out")
+    assert summary["windows"] == [
+        {"seed": 7, "concurrency": 8, "window": "warmup", "records": 0},
+        {"seed": 7, "concurrency": 8, "window": "profiling", "records": 1},
+    ]
+    assert [s["window"] for s in summary["shards"]] == ["profiling"]

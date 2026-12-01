@@ -260,3 +260,97 @@ def test_a_result_that_skipped_a_listed_held_out_shard_is_not_a_record(tmp_path)
         writer.build_record(
             ROWS, RESULT, {**MANIFEST, "artifacts": listed}, work=tmp_path, **KWARGS
         )  # c16 never scored
+
+
+def test_the_measured_accept_length_averages_only_the_steps_in_the_truth_table(tmp_path):
+    rows = [*ROWS, row(5, "verify", 7.0, 7.0, status="dropped", reason="shifted", accept=9.0)]
+    record, _ = writer.build_record(rows, RESULT, MANIFEST, work=tmp_path, **KWARGS)
+    assert {a.name: a.value for a in record.assumptions}["measured_accept_len_mean"] == pytest.approx(2.3)
+
+
+def test_the_op_revision_must_also_match_the_data_the_estimator_resolved(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    other = "cd" * 20
+    pinned = {**RESULT, "runtime": {"estimator": "X", "dataset_revisions": {"op-latency": SHA, "fpm": other}}}
+    writer.build_record(ROWS, pinned, MANIFEST, **kwargs)  # only the operation tables are compared
+    swapped = {**RESULT, "runtime": {"estimator": "X", "dataset_revisions": {"op-latency": other}}}
+    with pytest.raises(ValueError, match="differs from the data the estimator resolved"):
+        writer.build_record(ROWS, swapped, MANIFEST, **kwargs)
+    writer.build_record(ROWS, {**RESULT, "runtime": {"dataset_revisions": {}}}, MANIFEST, **kwargs)  # asserted pin
+
+
+def test_the_timing_configuration_must_describe_the_published_cell(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def result(**timing):
+        inputs = {**RESULT["inputs"], "timing_config": {**RESULT["inputs"]["timing_config"], **timing}}
+        return {**RESULT, "inputs": inputs}
+
+    writer.build_record(ROWS, result(system="h200_sxm", tp=2, moe_ep_size=2), MANIFEST, **kwargs)
+    writer.build_record(ROWS, result(system="h200_sxm", tp=2, moe_ep_size=None), MANIFEST, **kwargs)  # not named
+    for wrong in ({"system": "b200_sxm"}, {"tp": 4}, {"moe_ep_size": 4}):
+        with pytest.raises(ValueError, match="does not describe the published cell"):
+            writer.build_record(ROWS, result(**wrong), MANIFEST, **kwargs)
+
+
+def test_the_builder_manifest_is_not_the_publication_manifest(tmp_path):
+    builder_manifest = {"schema": "aisim.sglang-step-shards/v1", "shards": [{"path": "p", "sha256": "2" * 64}]}
+    with pytest.raises(ValueError, match="aisim-manifest.json of the published configuration"):
+        writer.build_record(ROWS, RESULT, builder_manifest, work=tmp_path, **KWARGS)
+
+
+def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
+    """The writer reads what the scorer writes: its ``--pairs-out`` rows and result, with the manifest hashes."""
+    scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
+
+    class Estimator:
+        def estimate_forward_pass_time_ms(self, metrics):
+            return 10.0
+
+        def estimate_forward_pass_detailed(self, metrics):
+            names = {
+                "generation_qsa": 6.0,
+                "generation_moe": 2.0,
+                "draft_mtp_decode_qsa": 1.5,
+                "draft_mtp_extend_qsa": 0.5,
+            }
+            operations = [{"name": n, "latency_ms": v, "source": "silicon"} for n, v in names.items()]
+            return {"max_rank": 0, "ranks": [{"operations": operations}]}
+
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    scheduled = {
+        "num_prefill_requests": 0,
+        "sum_prefill_tokens": 0,
+        "var_prefill_length": 0.0,
+        "sum_prefill_kv_tokens": 0,
+        "num_decode_requests": 2,
+        "sum_decode_kv_tokens": 40,
+        "var_decode_kv_tokens": 0.0,
+        "spec_num_draft_tokens": 4,
+        "spec_accept_lengths": [2.0, 3.0],
+    }
+    shard = tmp_path / "step-capture" / "seed7" / "c8" / "profiling.jsonl.gz"
+    shard.parent.mkdir(parents=True)
+    with gzip.open(shard, "wt") as stream:
+        for index in range(3):
+            fpm = {"wall_time": 0.011, "scheduled_requests": {**scheduled, "device_time_s_by_category": categories}}
+            stream.write(json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": fpm}) + "\n")
+    timing = tmp_path / "timing.json"
+    timing.write_text(json.dumps({"nextn": 3, "system": "h200_sxm", "tp": 2, "moe_ep_size": 2}))
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Estimator())
+    pairs, out = tmp_path / "pairs.jsonl.gz", tmp_path / "result.json"
+    command = ["score", "--shards", str(tmp_path), "--timing-config", str(timing), "--cell", "cell"]
+    scorer.main([*command, "--out", str(out), "--pairs-out", str(pairs), "--gate", "verify=5"])
+    result = json.loads(out.read_text())
+    manifest = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}]}
+    record, _ = writer.build_record(
+        writer.read_pairs(pairs),
+        result,
+        manifest,
+        work=tmp_path / "work",
+        pairs_sha256=scorer.sha256_file(pairs),
+        **KWARGS,
+    )
+    assert (record.results.n_total, record.results.n_scored) == (9, 9)  # three forward passes of each of three rounds
+    assumptions = {a.name: a.value for a in record.assumptions}
+    assert assumptions["measured_accept_len_mean"] == pytest.approx(2.5) and assumptions["truth_drops"] == {}
