@@ -813,9 +813,54 @@ def test_record_cli_rejects_a_non_empty_output(tmp_path):
 
     out = tmp_path / "fpm.jsonl"
     out.write_bytes(b"{}\n")
-    with pytest.raises(SystemExit):
-        cli.main(["record", "--endpoint", "ipc:///nonexistent", "--output", str(out), "--duration", "0"])
+    import signal
+
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(SystemExit):
+            cli.main(["record", "--endpoint", "ipc:///nonexistent", "--output", str(out), "--duration", "0"])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
     assert out.read_bytes() == b"{}\n"
+
+
+def test_record_cli_writes_an_incomplete_summary_when_the_final_flush_fails(tmp_path, monkeypatch):
+    import json
+    import signal
+
+    import msgspec
+
+    from aisim_core.fpm_hooks import __main__ as cli
+    from aisim_core.fpm_hooks import _record
+
+    class FlushFails:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            raise OSError("flush failed")
+
+        def write(self, data):
+            return len(data)
+
+    monkeypatch.setattr(
+        _record, "_zmq_frames", lambda *_: iter([((0).to_bytes(8, "big"), msgspec.msgpack.encode({"wall_time": 0.01}))])
+    )
+    out = tmp_path / "fpm.jsonl"
+    real_open = type(out).open
+    monkeypatch.setattr(
+        type(out), "open", lambda self, *a, **k: FlushFails() if self == out else real_open(self, *a, **k)
+    )
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(OSError, match="flush failed"):
+            cli.main(["record", "--endpoint", "ipc:///x", "--output", str(out)])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    summary = json.loads((tmp_path / "fpm.jsonl.summary.json").read_text())
+    assert summary["complete"] is False and "flush failed" in summary["error"]
 
 
 def test_record_cli_writes_an_incomplete_summary_when_capture_fails(tmp_path, monkeypatch):

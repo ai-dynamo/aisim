@@ -131,11 +131,11 @@ def main(argv: list[str]) -> int:
     started = time.time()
     summary: dict[str, Any] = {}
     failure: BaseException | None = None
-    with args.output.open("ab", buffering=1 << 20) as out:
-        try:
+    try:
+        with args.output.open("ab", buffering=1 << 20) as out:
             record_frames(_zmq_frames(args.endpoint, lambda: stopping, deadline), out, summary=summary)
-        except Exception as error:  # recorded in the sidecar, then re-raised below
-            failure = error
+    except Exception as error:  # recorded in the sidecar (including a failed final flush), then re-raised below
+        failure = error
     summary["complete"] = failure is None
     if failure is not None:
         summary["error"] = repr(failure)
