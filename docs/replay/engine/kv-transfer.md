@@ -131,6 +131,9 @@ absent from the physical list. A separate single-layer class still contributes
 an observed name. Older compact profiles omitted group layer counts.
 An external worker can also declare its selected NIXL names directly. Replay checks
 that declaration against the physical observations of the same TP and DP worker.
+On 0.31 the recorded classes also constrain how often the declared names can
+occur in the packed handshake. If two classes supply a retained name and an
+unknown name, their sorted order must agree across all routes on that TP rank.
 On all three releases, a physical cache-group list alone can omit a cacheless attention layer.
 That layer can supply the first backend for Pull or layer-outer Push, or another
 name in the packed Push handshake.

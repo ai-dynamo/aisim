@@ -3152,7 +3152,7 @@ def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
 def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_cells(version, compact):
     from aisim import _runtime
 
-    def cell(phase, workers, layout):
+    def cell(phase, workers, layout, *, classes=None):
         artifacts = []
         for dp, (name, group_sizes) in enumerate(workers):
             config = {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}}
@@ -3169,7 +3169,7 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
             if group_sizes:
                 groups = [
                     {
-                        "backend_class": f"ext.Class{i}",
+                        "backend_class": classes[i] if classes else f"ext.Class{i}",
                         "kv_cache_group_id": 0,
                         "layer_names": [f"{i}.{j}" for j in range(n)],
                     }
@@ -3221,6 +3221,47 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
     declared = cell("prefill", [("TRITON_ATTN", [])], "BLHNC")
     peer = observe("decode", [cell("decode", [("TRITON_ATTN", [1])], "BLHNC")])
     assert (observe("prefill", [physical, declared]).requirement(peer) is None) == (version != "0.31.0")
+
+    def fits(phase, cells, peer_phase, other):
+        worker = observe(phase, cells)
+        peer = observe(peer_phase, [other])
+        return (worker.requirement(peer) if phase == "prefill" else peer.requirement(worker)) is None
+
+    for phase, peer_phase in (("prefill", "decode"), ("decode", "prefill")):
+        one = cell(phase, [("FLASH_ATTN", [2])], "BLHNC")
+        selected = cell(phase, [("TRITON_ATTN", [])], "BLHNC")
+        uncertain = cell(phase, [("FLASH_ATTN", [2, 2])], "BLHNC", classes=["ext.shared.Class"] * 2)
+        for count in (1, 2, 3):
+            other = cell(peer_phase, [("TRITON_ATTN", [1] * count)], "BLHNC")
+            for cells in ([one, selected], [selected, one]):
+                assert fits(phase, cells, peer_phase, other) == (count == 1 or version != "0.31.0")
+            assert fits(phase, [selected, uncertain], peer_phase, other) == (count <= 2 or version != "0.31.0")
+
+        # Two singletons select A. Only the multi-layer class can supply the declared A,A.
+        physical = cell(phase, [("A", [2, 1, 1])], "BLHNC")
+        selected = cell(phase, [(["A", "A,A"], [])], "BLHNC")
+        if version == "0.31.0":
+            for literal, allowed in (("A,A,A,A", True), ("A,A,A,A,A", False)):
+                peer = cell(peer_phase, [(literal, [1])], "BLHNC")
+                assert fits(phase, [selected, physical, selected], peer_phase, peer) == allowed
+
+        for known, direct, allowed in (
+            ("Z,B", "Z,B,A", False),
+            ("Z,B", "Z,B,ZZ", True),
+            ("ZZ", "ZZ,Z", False),
+            ("ZZ", "ZZ,ZZZ", True),
+            ("B,Z", "ZZ,B,Z", False),
+            ("B,Z", "A,B,Z", True),
+        ):
+            partial = cell(phase, [([known, "M"], [2, 1])], "BLHNC")
+            peer = cell(peer_phase, [(direct, [])], "BLHNC")
+            assert fits(phase, [partial], peer_phase, peer) == allowed
+
+        # These workers each record one end of a sorted two-class registration.
+        for first, longer, allowed in (("Z", "Z,A", False), ("A", "A,Z", True)):
+            a = observe(phase, [cell(phase, [(first, [2, 1]), (longer, [2, 1])], "BLHNC")], 2)
+            b = observe(peer_phase, [cell(peer_phase, [("M", [2, 1])], "BLHNC")])
+            assert ((a.requirement(b) if phase == "prefill" else b.requirement(a)) is None) == allowed
 
     # Each singleton class supplies one end. No shared packed wire has three distinct ends.
     prefill = observe("prefill", [cell("prefill", [("FLASH_ATTN", [2, 1]), ("FLASHINFER", [2, 1])], "BLHNC")], 2)

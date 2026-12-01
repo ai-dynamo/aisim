@@ -567,6 +567,9 @@ pub(crate) struct Worker {
     backend_class_groups: Option<backend_names::ClassGroups>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_selected_names: Option<backend_names::SelectedNames>,
+    // Concrete 0.31 wires when physical groups limit which declared names can repeat.
+    #[serde(skip)]
+    declared_class_wires: Option<std::sync::Arc<[String]>>,
     // An external worker may directly declare its selected NIXL backend names.
     // The standard observer reports physical cache groups and can omit cacheless layers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -867,23 +870,12 @@ impl Worker {
     }
 
     fn combine_backend_names(&mut self, other: &Self) -> Result<(), AicError> {
-        // A physical group and a direct selection describe different facts about
-        // this worker. Check the literal selected names before comparing peer wires.
-        let direct = |w: &Self| w.backend_name_source == Some(BackendNameSource::Declared);
-        let (declared, physical) = if direct(self) {
-            (&*self, other)
-        } else {
-            (other, &*self)
-        };
-        if direct(declared) && !direct(physical) && declared.recorded_backend_sets.len() == 1 {
-            let names = declared.recorded_backend_sets.first().unwrap();
-            if physical
-                .physical_selection()
-                .is_some_and(|p| !p.permits_declaration(names, declared.backend_class_count))
-            {
-                return Err(conflict("attention_backend"));
-            }
-            if direct(other) {
+        // The directly selected names take precedence over a cache group's display
+        // names. Bind their class counts after collecting all cells for this worker.
+        let declared = |w: &Self| w.backend_name_source == Some(BackendNameSource::Declared);
+        let selected = if declared(self) { &*self } else { other };
+        if declared(self) != declared(other) && selected.recorded_backend_sets.len() == 1 {
+            if declared(other) {
                 self.recorded_backend_sets
                     .clone_from(&other.recorded_backend_sets);
                 self.backends.clone_from(&other.backends);
@@ -928,6 +920,75 @@ impl Worker {
             self.backends.retain(|name| other.backends.contains(name));
             if self.backends.is_empty() {
                 return Err(conflict("attention_backend"));
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_declared_classes(&mut self, observations: &[&Self]) -> Result<(), AicError> {
+        if observations.len() < 2
+            || self.backend_name_source != Some(BackendNameSource::Declared)
+            || self.recorded_backend_sets.len() != 1
+        {
+            return Ok(());
+        }
+        let names = self.recorded_backend_sets.first().unwrap();
+        let mut minimum = names.len();
+        let mut maximum = usize::MAX;
+        let mut limits = BTreeMap::new();
+        for observation in observations {
+            if let Some(p) = observation.physical_selection() {
+                minimum = minimum.max(p.classes.0);
+                maximum = maximum.min(p.classes.1);
+                // Every declared name occurs at least once. Count the extra 0.31
+                // classes selecting names absent from this physical observation.
+                let missing: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| p.names.binary_search(n).is_err())
+                    .map(|(i, _)| i)
+                    .collect();
+                if names.len() - missing.len() < p.selected.minimum_observed
+                    || missing.len() > p.selected.maximum_unobserved
+                {
+                    return Err(conflict("attention_backend"));
+                }
+                if missing.len() == names.len() {
+                    maximum = maximum.min(p.selected.maximum_unobserved);
+                } else if !missing.is_empty() {
+                    let extra = p.selected.maximum_unobserved - missing.len();
+                    let limit = limits.entry(missing).or_insert(extra);
+                    *limit = (*limit).min(extra);
+                }
+            } else if observation.backend_name_source == Some(BackendNameSource::Declared)
+                && let Some(n) = observation.backend_class_count
+            {
+                minimum = minimum.max(n.count);
+                maximum = maximum.min(n.upper_bound.unwrap_or(usize::MAX));
+            }
+        }
+        if minimum > maximum {
+            return Err(conflict("attention_backend"));
+        }
+        if maximum != usize::MAX || minimum > names.len() {
+            let classes = backend_names::ClassCount {
+                count: minimum,
+                complete: true,
+                upper_bound: (maximum != usize::MAX).then_some(maximum),
+            };
+            self.backend_class_count = Some(classes);
+            limits.retain(|_, extra| *extra < maximum - names.len());
+            if !limits.is_empty() {
+                self.declared_class_wires = classes
+                    .possible_wires(names, &limits, &mut 65_536)
+                    .map(Into::into);
+                if self
+                    .declared_class_wires
+                    .as_deref()
+                    .is_some_and(<[_]>::is_empty)
+                {
+                    return Err(conflict("attention_backend"));
+                }
             }
         }
         Ok(())
@@ -1061,6 +1122,19 @@ impl Worker {
         use backend_names::Key;
         if !self.selected_names_known(rule) {
             return Vec::new();
+        }
+        if rule == BackendNameRule::DistinctClasses
+            && let Some(wires) = &self.declared_class_wires
+        {
+            return wires
+                .iter()
+                .map(|wire| Key {
+                    names: std::slice::from_ref(wire),
+                    exact: true,
+                    minimum_names: None,
+                    classes: None,
+                })
+                .collect();
         }
         let classes = |names: usize, minimum: usize| {
             (rule == BackendNameRule::DistinctClasses).then(|| {
@@ -2684,25 +2758,22 @@ impl NixlIdentity {
         // Only repeated observations of the same measured worker constrain one another. A
         // historical record without DP coordinates can identify its worker on a DP=1 row.
         let single_dp = phase_width.is_some() && phase_width == tp_size;
-        let mut by_rank = BTreeMap::new();
-        // Check each physical inventory against the same declaration, whichever
-        // order the cells arrived in. Keep the original per-cell packed evidence below.
-        let workers = [true, false].into_iter().flat_map(|declared| {
-            identity.workers.iter().filter(move |w| {
-                (w.backend_name_source == Some(BackendNameSource::Declared)) == declared
-            })
-        });
-        for worker in workers {
+        let mut observations = BTreeMap::<_, Vec<_>>::new();
+        for worker in &identity.workers {
             if let Some(key) = worker.coordinate(single_dp) {
-                match by_rank.entry(key) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(worker.clone());
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut slot) => {
-                        slot.get_mut().combine(worker)?
-                    }
-                }
+                observations.entry(key).or_default().push(worker);
             }
+        }
+        let mut by_rank = BTreeMap::new();
+        for (key, mut records) in observations {
+            // Keep the declaration across missing or differently ordered physical cells.
+            records.sort_by_key(|w| w.backend_name_source != Some(BackendNameSource::Declared));
+            let mut combined = records[0].clone();
+            for worker in &records[1..] {
+                combined.combine(worker)?;
+            }
+            combined.bind_declared_classes(&records)?;
+            by_rank.insert(key, combined);
         }
         for worker in identity
             .workers
@@ -2717,16 +2788,23 @@ impl NixlIdentity {
                 let groups = worker.backend_class_groups;
                 let selected = worker.backend_selected_names;
                 let name_source = worker.backend_name_source;
-                let had_names = !worker.backends.is_empty();
+                // Direct cells share the bound class count. Retain the original
+                // physical evidence as well, including when allocation bounds
+                // are too large to enumerate every possible wire.
+                let keep_separate = !worker.backends.is_empty()
+                    && (name_source != Some(BackendNameSource::Declared)
+                        || recorded.len() != 1
+                        || matched.backend_name_source != Some(BackendNameSource::Declared));
                 worker.clone_from(matched);
-                if had_names {
+                if keep_separate {
                     worker.recorded_backend_sets = recorded;
                     worker.backend_class_count = classes;
                     worker.backend_class_groups = groups;
                     worker.backend_selected_names = selected;
                     worker.backend_name_source = name_source;
+                    worker.declared_class_wires = None;
+                    worker.packed_backends = packed;
                 }
-                worker.packed_backends = packed;
             }
         }
         Ok(identity)

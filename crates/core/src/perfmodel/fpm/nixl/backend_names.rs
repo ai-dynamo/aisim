@@ -33,6 +33,66 @@ impl ClassCount {
     pub fn exact(self) -> bool {
         self.upper_bound == Some(self.count)
     }
+
+    /// Enumerate only bounded class allocations. Each limit counts extra classes
+    /// whose declared names were absent from the same physical observation.
+    pub fn possible_wires(
+        self,
+        names: &[String],
+        limits: &BTreeMap<Vec<usize>, usize>,
+        budget: &mut usize,
+    ) -> Option<Vec<String>> {
+        let maximum = self.upper_bound?;
+        if names.is_empty() || maximum.saturating_sub(self.count) >= 256 {
+            return None;
+        }
+        let mut remaining = *budget;
+        let mut wires = Vec::new();
+        for count in self.count..=maximum {
+            let extra = count.checked_sub(names.len())?;
+            if extra > remaining {
+                return None;
+            }
+            let mut assignments = vec![0; extra];
+            loop {
+                remaining = remaining.checked_sub(1 + limits.len().saturating_mul(extra))?;
+                if limits.iter().all(|(ids, &limit)| {
+                    assignments
+                        .iter()
+                        .filter(|id| ids.binary_search(id).is_ok())
+                        .count()
+                        <= limit
+                }) {
+                    let mut ids = assignments.iter().peekable();
+                    let mut wire = String::new();
+                    for (i, name) in names.iter().enumerate() {
+                        let mut copies = 1;
+                        while ids.next_if_eq(&&i).is_some() {
+                            copies += 1;
+                        }
+                        for _ in 0..copies {
+                            remaining = remaining.checked_sub(name.len() + 1)?;
+                            if !wire.is_empty() {
+                                wire.push(',');
+                            }
+                            wire.push_str(name);
+                        }
+                    }
+                    wires.push(wire);
+                }
+                let Some(i) = assignments.iter().rposition(|&j| j + 1 < names.len()) else {
+                    break;
+                };
+                if wires.len() >= 256 {
+                    return None;
+                }
+                let next = assignments[i] + 1;
+                assignments[i..].fill(next);
+            }
+        }
+        *budget = remaining;
+        Some(wires)
+    }
 }
 
 /// All static layers are represented. The observer retains the display-name union
@@ -59,30 +119,65 @@ pub(super) struct PhysicalSelection<'a> {
 }
 
 impl PhysicalSelection<'_> {
-    pub fn permits_declaration(&self, names: &[String], count: Option<ClassCount>) -> bool {
-        let observed = names
-            .iter()
-            .filter(|name| self.names.binary_search(name).is_ok())
-            .count();
-        let minimum = self
-            .classes
-            .0
-            .max(names.len())
-            .max(count.map_or(0, |c| c.count));
-        let mut maximum = self
-            .classes
-            .1
-            .min(count.and_then(|c| c.upper_bound).unwrap_or(usize::MAX));
-        if observed == 0 {
-            maximum = maximum.min(self.selected.maximum_unobserved);
-        }
-        observed >= self.selected.minimum_observed
-            && names.len() - observed <= self.selected.maximum_unobserved
-            && minimum <= maximum
-    }
-
     fn requires_observed_end(&self) -> bool {
         self.selected.minimum_observed > 0 && self.selected.maximum_unobserved <= 1
+    }
+
+    /// With at most two classes, the part beside a retained end is one literal
+    /// name. Its lexical order must agree with the ends fixed by the other workers.
+    fn permits_sorted_ends(&self, first: &str, last: &str, budget: &mut usize) -> Option<bool> {
+        if self.classes.1 > 2 || !self.requires_observed_end() {
+            return Some(true);
+        }
+        for name in self.names {
+            *budget = budget.checked_sub(name.len() + first.len() + last.len() + 1)?;
+            if extend_end(first, name, true).is_some() {
+                let rest = first
+                    .strip_prefix(name)
+                    .and_then(|tail| tail.strip_prefix(','));
+                // When the other name starts inside a longer measured prefix,
+                // appending more components cannot change an earlier differing byte.
+                if rest.is_none_or(|start| {
+                    start >= name.as_str()
+                        || name
+                            .strip_prefix(start)
+                            .and_then(|tail| tail.bytes().next())
+                            .is_some_and(|byte| byte <= b',')
+                }) {
+                    return Some(true);
+                }
+            }
+            if extend_end(last, name, false).is_none() {
+                continue;
+            }
+            if first.is_empty()
+                || first < name.as_str()
+                    && name
+                        .strip_prefix(first)
+                        .is_none_or(|tail| tail.as_bytes()[0] >= b',')
+            {
+                return Some(true);
+            }
+            // Extending the prefix would exceed this suffix. The preceding
+            // name must end at or inside the prefix, with both ends still intact.
+            for cut in first
+                .match_indices(',')
+                .map(|(i, _)| i)
+                .chain(std::iter::once(first.len()))
+            {
+                let other = &first[..cut];
+                *budget = budget.checked_sub(cut + name.len() + 1)?;
+                if !other.is_empty() && other <= name.as_str() {
+                    let wire = format!("{other},{name}");
+                    if extend_end(first, &wire, true) == Some(wire.as_str())
+                        && extend_end(last, &wire, false) == Some(wire.as_str())
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
     }
 }
 
@@ -354,41 +449,10 @@ impl Key<'_> {
         if self.classes.is_none() {
             return self.case_wires(budget);
         }
-        let classes = self.classes.filter(|c| c.exact() && !self.fixed())?;
-        let extra = classes.count.checked_sub(self.names.len())?;
-        if !self.exact || extra > *budget || self.names.is_empty() {
-            return None;
-        }
-        let mut assignments = vec![0; extra];
-        let mut wires = Vec::new();
-        let mut remaining = *budget;
-        loop {
-            let mut ids = assignments.iter().peekable();
-            let mut wire = String::new();
-            for (i, name) in self.names.iter().enumerate() {
-                let mut copies = 1;
-                while ids.next_if_eq(&&i).is_some() {
-                    copies += 1;
-                }
-                for _ in 0..copies {
-                    remaining = remaining.checked_sub(name.len() + 1)?;
-                    if !wire.is_empty() {
-                        wire.push(',');
-                    }
-                    wire.push_str(name);
-                }
-            }
-            wires.push(wire);
-            let Some(i) = assignments.iter().rposition(|&j| j + 1 < self.names.len()) else {
-                *budget = remaining;
-                return Some(wires);
-            };
-            if wires.len() == 256 {
-                return None;
-            }
-            let next = assignments[i] + 1;
-            assignments[i..].fill(next);
-        }
+        let classes = self
+            .classes
+            .filter(|c| self.exact && c.exact() && !self.fixed())?;
+        classes.possible_wires(self.names, &BTreeMap::new(), budget)
     }
 
     fn wire_names(&self) -> impl Iterator<Item = &str> {
@@ -431,6 +495,13 @@ impl Key<'_> {
                 n.split(',').next() == first.split(',').next()
                     || n.rsplit(',').next() == last.rsplit(',').next()
             })
+        {
+            return false;
+        }
+        if self.exact
+            && self.minimum_names.is_none()
+            && let (Some(first), Some(last)) = (self.names.first(), self.names.last())
+            && physical.permits_sorted_ends(first, last, &mut 65_536) == Some(false)
         {
             return false;
         }
@@ -658,25 +729,26 @@ impl Key<'_> {
     }
 }
 
+fn extend_end<'a>(end: &'a str, name: &'a str, first: bool) -> Option<&'a str> {
+    let (short, long) = if end.len() < name.len() {
+        (end, name)
+    } else {
+        (name, end)
+    };
+    (short.is_empty()
+        || short == long
+        || if first {
+            long.strip_prefix(short).is_some_and(|s| s.starts_with(','))
+        } else {
+            long.strip_suffix(short).is_some_and(|s| s.ends_with(','))
+        })
+    .then_some(long)
+}
+
 /// With at most one unobserved name, at least one selected physical name must
 /// begin or end the wire. Retain the longest required prefix and suffix across
 /// these workers. Nested literals such as "A" and "A,B" can occupy the same end.
 fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSelection>) -> bool {
-    fn extend<'a>(end: &'a str, name: &'a str, first: bool) -> Option<&'a str> {
-        let (short, long) = if end.len() < name.len() {
-            (end, name)
-        } else {
-            (name, end)
-        };
-        (short.is_empty()
-            || short == long
-            || if first {
-                long.strip_prefix(short).is_some_and(|s| s.starts_with(','))
-            } else {
-                long.strip_suffix(short).is_some_and(|s| s.ends_with(','))
-            })
-        .then_some(long)
-    }
     let mut required: Vec<_> = inventories
         .iter()
         .filter(|p| p.requires_observed_end())
@@ -690,9 +762,10 @@ fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSel
     let mut fixed = ("", "");
     for key in keys.iter().filter(|k| k.exact && k.minimum_names.is_none()) {
         if let (Some(first), Some(last)) = (key.names.first(), key.names.last()) {
-            let (Some(prefix), Some(suffix)) =
-                (extend(fixed.0, first, true), extend(fixed.1, last, false))
-            else {
+            let (Some(prefix), Some(suffix)) = (
+                extend_end(fixed.0, first, true),
+                extend_end(fixed.1, last, false),
+            ) else {
                 return false;
             };
             fixed = (prefix, suffix);
@@ -700,7 +773,7 @@ fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSel
     }
     let mut ends = BTreeSet::from([fixed]);
     let mut budget = 65_536usize;
-    for physical in required {
+    for physical in &required {
         let mut next = BTreeSet::new();
         for (first, last) in ends {
             for name in physical.names {
@@ -708,10 +781,10 @@ fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSel
                     return true;
                 };
                 budget = left;
-                if let Some(prefix) = extend(first, name, true) {
+                if let Some(prefix) = extend_end(first, name, true) {
                     next.insert((prefix, last));
                 }
-                if let Some(suffix) = extend(last, name, false) {
+                if let Some(suffix) = extend_end(last, name, false) {
                     next.insert((first, suffix));
                 }
             }
@@ -721,7 +794,12 @@ fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSel
         }
         ends = next;
     }
-    true
+    ends.into_iter().any(|(first, last)| {
+        required.iter().all(|p| {
+            p.permits_sorted_ends(first, last, &mut budget)
+                .unwrap_or(true)
+        })
+    })
 }
 
 /// All peers on this TP rank must select the same packed wire.
