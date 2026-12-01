@@ -604,7 +604,8 @@ that cannot hold one request of `max_model_len` tokens.
 When `request_occupancy_tokens` is supplied, the result also includes
 `request_occupancy_cache_bytes`. KV-relative synthetic loads use this native
 footprint while retaining the actual scheduler settings and context for resource
-admission. Observed linear pools retain their recorded capacity even when timing
+admission. Prefill uses a chunk up to its scheduled-token budget. Decode and
+aggregated occupancy use a one-token step. Observed linear pools retain their recorded capacity even when timing
 coverage is smaller; uncovered queries report timing errors.
 
 Runtime memory uses `kv_cache_bytes` directly and returns

@@ -645,7 +645,7 @@ pub struct FpmCacheBudgetRequest {
     pub max_batch_size: u32,
     #[serde(default)]
     pub context_length: Option<u64>,
-    /// Optional logical request length for steady, one-token decode occupancy.
+    /// Optional logical request length for prefill-chunk or steady decode occupancy.
     /// Scheduler limits and context_length still control resource admission.
     #[serde(default)]
     pub request_occupancy_tokens: Option<u64>,
@@ -712,7 +712,12 @@ impl ForwardPassPerfModelConfig {
                 "context_length must be positive and within the FPM profile context bound",
             ));
         }
-        resources.estimate_budget(request, requested_context)
+        let occupancy_chunk = if resolved.worker_type == ForwardPassWorkerType::Prefill {
+            request.max_num_tokens
+        } else {
+            1
+        };
+        resources.estimate_budget(request, requested_context, occupancy_chunk)
     }
 
     pub fn fpm_resources(&self) -> Result<Option<FpmResourceConfig>, AicError> {
@@ -893,6 +898,7 @@ impl FpmResourceConfig {
         &self,
         request: &FpmCacheBudgetRequest,
         context: u64,
+        occupancy_chunk: u32,
     ) -> Result<FpmCacheBudget, AicError> {
         self.validate()?;
         if self.cache_layout == FpmCacheLayout::Unmodeled {
@@ -1049,7 +1055,7 @@ impl FpmResourceConfig {
                         "request_occupancy_tokens must be positive and within context_length",
                     ));
                 }
-                footprint(tokens, 1, false)
+                footprint(tokens, occupancy_chunk, false)
             })
             .transpose()?;
         Ok(FpmCacheBudget {
@@ -1216,7 +1222,7 @@ mod tests {
         });
         let mut request = request();
         request.cuda_graph_reserved_bytes = 0;
-        let budget = resources.estimate_budget(&request, 16).unwrap();
+        let budget = resources.estimate_budget(&request, 16, 1).unwrap();
         assert_eq!(budget.total_kv_size_bytes, 640);
         assert_eq!(budget.total_kv_size_tokens, None);
         assert_eq!(budget.request_peak_cache_bytes, 832);
@@ -1333,7 +1339,7 @@ mod tests {
         let mut query = request();
         query.cuda_graph_reserved_bytes = 0;
         query.tolerance_fraction = None;
-        let budget = resources.estimate_budget(&query, 4096).unwrap();
+        let budget = resources.estimate_budget(&query, 4096, 1).unwrap();
         // The recorded usable pool is 600 bytes at 10 bytes/token. SD has
         // already affected that observation; neither draft depth nor TP is a
         // second capacity multiplier or memory deduction.
@@ -1341,7 +1347,7 @@ mod tests {
         assert_eq!(budget.total_kv_size_tokens, Some(60));
         assert_eq!(budget.memory_breakdown, None);
         query.cuda_graph_reserved_bytes = 20;
-        assert!(resources.estimate_budget(&query, 4096).is_err());
+        assert!(resources.estimate_budget(&query, 4096, 1).is_err());
     }
 
     #[test]
@@ -1365,7 +1371,7 @@ mod tests {
         );
         assert!(
             resources
-                .estimate_budget(&request(), 4096)
+                .estimate_budget(&request(), 4096, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("unmodeled")
@@ -1513,7 +1519,7 @@ mod tests {
         );
         assert!(
             pending
-                .estimate_budget(&request(), 4096)
+                .estimate_budget(&request(), 4096, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("pending runtime profiling")
@@ -1526,7 +1532,7 @@ mod tests {
         runtime.validate().unwrap();
         let mut q = request();
         q.cuda_graph_reserved_bytes = 0;
-        let grouped = runtime.estimate_budget(&q, 4096).unwrap();
+        let grouped = runtime.estimate_budget(&q, 4096, 1).unwrap();
         assert_eq!(grouped.total_kv_size_bytes, 600);
         assert_eq!(grouped.total_kv_size_tokens, None);
         assert_eq!(grouped.memory_breakdown, None);
@@ -1538,7 +1544,7 @@ mod tests {
         runtime.cache_groups.clear();
         runtime.kv_bytes_per_token = Some(10);
         q.total_gpu_capacity_bytes = 2000;
-        let linear = runtime.estimate_budget(&q, 4096).unwrap();
+        let linear = runtime.estimate_budget(&q, 4096, 1).unwrap();
         // Runtime recorded 600 bytes: a larger device does not double capacity.
         // Ten bytes/token gives 60 raw tokens and 54 with a 10% margin.
         assert_eq!(linear.total_kv_size_bytes, 600);
@@ -1561,18 +1567,18 @@ mod tests {
         let mut q = request();
         q.cuda_graph_reserved_bytes = 0;
         q.request_occupancy_tokens = Some(1152);
-        let budget = runtime.estimate_budget(&q, 4096).unwrap();
+        let budget = runtime.estimate_budget(&q, 4096, 1).unwrap();
         // A 32-token retained window can straddle three 16-token pages.
         // The peak counts vLLM's startup count with two batches of 128 tokens:
         // cdiv(min(31 + 256, 4096), 16) + 1 = 19 pages. Each page is 160 bytes.
         assert_eq!(budget.request_occupancy_cache_bytes, Some(480));
         assert_eq!(budget.request_peak_cache_bytes, 3040);
         q.max_num_tokens = 1;
-        assert!(runtime.estimate_budget(&q, 4096).is_err());
+        assert!(runtime.estimate_budget(&q, 4096, 1).is_err());
         q.max_num_tokens = 128;
-        assert!(runtime.estimate_budget(&q, 8192).is_err());
+        assert!(runtime.estimate_budget(&q, 8192, 1).is_err());
         q.request_occupancy_tokens = Some(4097);
-        assert!(runtime.estimate_budget(&q, 4096).is_err());
+        assert!(runtime.estimate_budget(&q, 4096, 1).is_err());
     }
 
     #[test]
@@ -1606,9 +1612,9 @@ mod tests {
                 ..q.clone()
             },
         ] {
-            assert!(runtime.estimate_budget(&changed, 4096).is_err());
+            assert!(runtime.estimate_budget(&changed, 4096, 1).is_err());
         }
-        assert!(runtime.estimate_budget(&q, 4097).is_err());
+        assert!(runtime.estimate_budget(&q, 4097, 1).is_err());
         let mut mixed = runtime.clone();
         mixed.weights_bytes = Some(0);
         assert!(mixed.validate().is_err());
@@ -1799,7 +1805,7 @@ mod tests {
 
     #[test]
     fn cache_budget_keeps_byte_tolerance_without_inventing_token_capacity() {
-        let result = resources().estimate_budget(&request(), 4096).unwrap();
+        let result = resources().estimate_budget(&request(), 4096, 1).unwrap();
         // 80% of 1000, minus 100+20+30+50 non-KV and 20 graph bytes.
         assert_eq!(result.total_kv_size_bytes, 580);
         assert_eq!(
@@ -1855,25 +1861,25 @@ mod tests {
         for fraction in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
             let mut q = request();
             q.memory_fraction_value = fraction;
-            assert!(r.estimate_budget(&q, 4096).is_err());
+            assert!(r.estimate_budget(&q, 4096, 1).is_err());
         }
         for tolerance in [f64::NAN, -0.1, 1.0] {
             let mut q = request();
             q.tolerance_fraction = Some(tolerance);
-            assert!(r.estimate_budget(&q, 4096).is_err());
+            assert!(r.estimate_budget(&q, 4096, 1).is_err());
         }
         let mut q = request();
         q.max_batch_size = 9;
-        assert!(r.estimate_budget(&q, 4096).is_err());
+        assert!(r.estimate_budget(&q, 4096, 1).is_err());
         q = request();
         q.total_gpu_capacity_bytes = 0;
-        assert!(r.estimate_budget(&q, 4096).is_err());
+        assert!(r.estimate_budget(&q, 4096, 1).is_err());
         q = request();
         q.memory_fraction_value = 0.1;
-        assert!(r.estimate_budget(&q, 4096).is_err());
+        assert!(r.estimate_budget(&q, 4096, 1).is_err());
         q = request();
         q.cuda_graph_reserved_bytes = MAX_EXACT_BYTES;
-        assert!(r.estimate_budget(&q, 4096).is_err());
+        assert!(r.estimate_budget(&q, 4096, 1).is_err());
     }
 
     #[test]
@@ -2077,7 +2083,7 @@ mod tests {
         let mut query = request();
         query.max_num_tokens = 8_192;
         query.request_occupancy_tokens = Some(8_192);
-        let budget = grouped.estimate_budget(&query, 8_192).unwrap();
+        let budget = grouped.estimate_budget(&query, 8_192, 1).unwrap();
         assert_eq!(budget.request_peak_cache_bytes, 117_406_080);
         assert_eq!(budget.request_occupancy_cache_bytes, Some(117_406_080));
     }
@@ -2149,7 +2155,7 @@ mod tests {
             query.max_num_tokens = 8_192;
             query.cuda_graph_reserved_bytes = 0;
             query.request_occupancy_tokens = occupancy;
-            let budget = resources.estimate_budget(&query, 8_192).unwrap();
+            let budget = resources.estimate_budget(&query, 8_192, 1).unwrap();
             (
                 budget.request_peak_cache_bytes,
                 budget.request_occupancy_cache_bytes,
