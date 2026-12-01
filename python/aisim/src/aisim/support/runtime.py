@@ -707,6 +707,11 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             }
             if metadata != finalized["runtime_probe"]["model_metadata"]:
                 raise ValueError("finalized model metadata changed; a compatible fresh probe is required")
+        elif finalized is not None and finalized.get("observation_provenance") == "source_references_v2":
+            from aisim import _runtime
+
+            # The native reader verifies each formal cell and its bound worker digest before exposing the dtype.
+            _runtime.observed_model_dtype(request.profile_deployment().resources.runtime_memory.provenance)
         return None
     from collector.fpm_forward.runtime_instrumentation import read_json
     from collector.fpm_forward.runtime_observations import validate_observations

@@ -415,4 +415,6 @@ def test_custom_v033_worker_may_package_the_stock_observer_without_using_its_raw
     assert "raw_cache_config" not in worker
     assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
     result["resources"]["runtime_memory"]["provenance"] = json.dumps(result["provenance"])
-    _merge_resources([result["resources"]], {}, source_references=True)
+    saved = _merge_resources([result["resources"]], {}, source_references=True)
+    for phase in ("prefill", "decode"):
+        _runtime.GroupedPdObservation(phase, (saved["runtime_memory"]["provenance"], None, "auto"))

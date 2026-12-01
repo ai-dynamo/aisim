@@ -6027,6 +6027,65 @@ def test_live_v033_observer_requires_its_complete_raw_allocation_plan(tmp_path, 
         _runtime.nixl_worker_observations(json.dumps([worker]), None)
 
 
+@pytest.mark.parametrize("stock", [True, False], ids=["stock", "custom"])
+def test_v033_mamba_view_gap_in_indexed_raw_and_compact_observations(tmp_path, stock):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    if stock:
+        campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    else:
+        path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+        attempt = json.loads(path.read_text())["configurations"]["tp2"]["active_attempt_id"]
+        campaign = (path, "tp2", launches["tp2"], attempt)
+
+    path, label, _, _ = campaign
+    result = _import(campaign)
+    resources, provenance = result["resources"], result["provenance"]
+
+    def select(payload):
+        _runtime.GroupedPdObservation(
+            "prefill",
+            (payload["runtime_memory"]["provenance"], None, "auto"),
+            groups=json.dumps(payload["cache_groups"]),
+        )
+
+    select(resources)
+    select(_merge_resources([resources], {}, source_references=True))
+    artifact = next(item for item in provenance["artifacts"] if item["evidence"]["kind"] == "worker")
+    worker = artifact["evidence"]
+    group = next(g for g in worker["cache"]["groups"] if len((g.get("state") or {}).get("shapes", [])) == 2)
+    name = group["layer_names"][-1]
+    first, second = worker["cache"]["layer_tensors"][name]
+    first_bytes, second_bytes = (math.prod(v["shape"][1:]) * v["element_size_bytes"] for v in (first, second))
+    assert second["storage_offset_bytes"] == first["storage_offset_bytes"] + first_bytes
+    page = (group.get("layer_specs") or {}).get(name, {}).get("page_size_bytes", group["spec_page_size_bytes"])
+    assert first_bytes + second_bytes + 4 <= page
+    second["storage_offset_bytes"] += 4
+
+    index = json.loads(path.read_text())
+    refs = index["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
+    ref = next(ref for ref in refs if ref["path"] == artifact["path"])
+    source = path.parent / ref["path"]
+    source.write_text(json.dumps(worker))
+    ref["sha256"] = artifact["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    path.write_text(json.dumps(index))
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+
+    with pytest.raises(ValueError, match="state tensors"):
+        _import(campaign)
+    if stock:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            select(resources)
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+    else:
+        # A custom recorder may store disjoint states with its own padding.
+        select(resources)
+        select(_merge_resources([resources], {}, source_references=True))
+
+
 def test_import_accepts_the_live_glm53flash_record_of_vllm_0330(tmp_path):
     campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
     result = _import(campaign)

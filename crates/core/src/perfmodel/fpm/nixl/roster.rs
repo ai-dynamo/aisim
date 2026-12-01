@@ -1275,25 +1275,27 @@ fn same_stock_groups(left: &[Value], right: &[Value], across_phases: bool) -> bo
         })
 }
 
+// An envelope binds a single capture. A bare array can contain multiple attempts.
+pub(super) fn capture(record: &Value, single_capture: bool) -> Option<(&str, &str, &str)> {
+    if single_capture {
+        return None;
+    }
+    Some((
+        record["configuration"].as_str()?,
+        record["attempt_id"].as_str()?,
+        record["bundle_sha256"].as_str()?,
+    ))
+}
+
 fn check_stock_cache_plans<'a>(
     records: impl Iterator<Item = &'a Value> + Clone,
     single_capture: bool,
 ) -> Result<(), AicError> {
-    // A source envelope binds one collection; the bare array can project workers from several attempts.
-    let capture = |r: &'a Value| {
-        if single_capture {
-            return None;
-        }
-        r["configuration"]
-            .as_str()
-            .zip(r["attempt_id"].as_str())
-            .zip(r["bundle_sha256"].as_str())
-    };
     let pool = |r: &'a Value| {
         r["phase"]
             .as_str()
             .zip(r["dp_rank"].as_u64())
-            .map(|key| (capture(r), key))
+            .map(|key| (capture(r, single_capture), key))
     };
     let mut schedulers = BTreeMap::new();
     for record in records
@@ -1343,7 +1345,7 @@ fn check_stock_cache_plans<'a>(
             Some("decode") => ("decode", "prefill"),
             _ => continue,
         };
-        let capture = capture(record);
+        let capture = capture(record, single_capture);
         let matches = match phase_groups.insert((capture, phase), groups) {
             Some(previous) => same_stock_groups(previous, groups, false),
             None => {

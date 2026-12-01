@@ -1314,8 +1314,16 @@ impl UniformAttention {
                 None
             }
         };
+        let num_kv_heads = self.heads.num_kv_heads.and_then(local);
+        if self.heads.num_kv_heads.is_some() && num_kv_heads.is_none() {
+            // This exact count can neither shard nor replicate on these ranks.
+            return Some(HeadGeometry {
+                possible_heads: Some(BTreeSet::new()),
+                ..Default::default()
+            });
+        }
         Some(HeadGeometry {
-            num_kv_heads: self.heads.num_kv_heads.and_then(local),
+            num_kv_heads,
             possible_heads: self.heads.possible_heads.as_ref().map(|values| {
                 values
                     .iter()
