@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -18,37 +19,32 @@ const MLA: &str = "vllm.v1.kv_cache_interface.MLAAttentionSpec";
 // SHA-256 of the collector's NIXL_TRANSFER_SOURCE_HASHES, as sorted compact JSON.
 const SOURCE_DIGEST: &str = "163b1582ab2e20200794774cd48560982952a9768fdd05119150117cfc252281";
 
-/// Every measured warm worker constrains an explicitly declared shared vector.
-/// Two distinct measurements suffice to disprove every such declaration.
-pub(super) fn observed<'a>(
-    records: impl Iterator<Item = &'a Value>,
-) -> Result<Vec<Vec<u64>>, super::AicError> {
-    let mut first = None;
-    for rank in records.filter(|r| r["kind"] == "worker") {
-        let cache = &rank["cache"];
-        let groups = cache["groups"].as_array();
-        if rank["runtime"]["version"] != "0.33.0"
-            || !groups.is_some_and(|g| g.iter().any(|group| group.get("layer_specs").is_some()))
-        {
-            continue;
-        }
-        if cache["prefix_caching"]["enable_prefix_caching"].as_bool() != Some(true) {
-            continue;
-        }
-        let Some(widths) = groups
-            .and_then(|groups| worker(cache, groups))
-            .transpose()?
-        else {
-            continue;
-        };
-        if let Some(saved) = first.take()
-            && saved != widths
-        {
-            return Ok(vec![saved, widths]);
-        }
-        first = Some(widths);
+/// A missing observation leaves a declaration open. An audited split can disprove every declaration.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Evidence {
+    Measured(Vec<u64>),
+    Contradictory,
+}
+
+impl Evidence {
+    pub(super) fn matches(&self, groups: &[Value]) -> bool {
+        matches!(self, Self::Measured(widths) if groups.len() == widths.len()
+            && groups.iter().zip(widths).all(|(group, &width)| group["transfer_bytes_per_block"].as_u64() == Some(width)))
     }
-    Ok(first.into_iter().collect())
+}
+
+pub(super) fn observed(rank: &Value) -> Option<Evidence> {
+    let cache = &rank["cache"];
+    let groups = cache["groups"].as_array()?;
+    if rank["kind"] != "worker"
+        || rank["runtime"]["version"] != "0.33.0"
+        || !groups.iter().any(|g| g.get("layer_specs").is_some())
+        || cache["prefix_caching"]["enable_prefix_caching"].as_bool() != Some(true)
+    {
+        return None;
+    }
+    worker(cache, groups)
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {
@@ -66,7 +62,7 @@ struct Region {
     ring: bool,
 }
 
-fn worker(cache: &Value, groups: &[Value]) -> Option<Result<Vec<u64>, super::AicError>> {
+fn worker(cache: &Value, groups: &[Value]) -> Option<Evidence> {
     let split = &cache["nixl_transfer"];
     if split["conv_state_layout"] != "DS" || split.get("error").is_some() {
         return None;
@@ -129,9 +125,7 @@ fn worker(cache: &Value, groups: &[Value]) -> Option<Result<Vec<u64>, super::Aic
     if conv_shape.is_some_and(|v| v != conv)
         || state_bytes.is_some_and(|v| v != &serde_json::json!(sizes))
     {
-        return Some(Err(super::conflict(
-            "nixl_transfer state dimensions or bytes",
-        )));
+        return Some(Evidence::Contradictory);
     }
     if conv_shape.is_none() || state_bytes.is_none() {
         return None;
@@ -169,12 +163,14 @@ fn worker(cache: &Value, groups: &[Value]) -> Option<Result<Vec<u64>, super::Aic
     let mla = regions
         .values()
         .try_fold(0u64, |s, r| s.checked_add(r.bytes))?;
-    Some(Ok(classes
-        .into_iter()
-        .map(|class| match class {
-            MAMBA => mamba,
-            RING => ring,
-            _ => mla,
-        })
-        .collect()))
+    Some(Evidence::Measured(
+        classes
+            .into_iter()
+            .map(|class| match class {
+                MAMBA => mamba,
+                RING => ring,
+                _ => mla,
+            })
+            .collect(),
+    ))
 }

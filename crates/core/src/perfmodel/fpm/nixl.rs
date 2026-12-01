@@ -564,6 +564,8 @@ impl TransferMetadata {
 pub(crate) struct Worker {
     #[serde(flatten)]
     metadata: TransferMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_widths: Option<transfer_widths::Evidence>,
     tp_rank: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dp_rank: Option<u64>,
@@ -1431,9 +1433,6 @@ pub(crate) struct NixlIdentity {
     pub(crate) disable_hma: Option<String>,
     pub(crate) measured_mamba: bool,
     pub(crate) recorded_groups: Option<Vec<Value>>,
-    // A measured warm worker can rule out a declared transfer size even if another lacks one.
-    pub(crate) raw_transfer_widths: Vec<Vec<u64>>,
-    pub(crate) contradictory_transfer_widths: bool,
     pub(crate) complete_pp1_groups: bool,
     pub(crate) rank_page_size: Option<u64>,
     pub(crate) recorded_memory: Value,
@@ -1617,6 +1616,9 @@ impl NixlIdentity {
         }
         for row in records.filter(|r| r["kind"] != "scheduler") {
             let mut worker = Worker::observed(row, architecture)?;
+            if source.is_some() && !previous_layouts {
+                worker.transfer_widths = transfer_widths::observed(row);
+            }
             let engine = engine(row);
             let measured = runtime_version(row).or_else(|| formal_version(row));
             let executor = engine.and_then(|id| versions.get(&id)?.as_deref());
@@ -2170,12 +2172,6 @@ impl NixlIdentity {
                 roster::check_measured_workers(artifacts.iter().map(|a| &a["evidence"]))?;
             }
             let mut phase_groups: BTreeMap<Option<&str>, Self> = BTreeMap::new();
-            if identified {
-                match transfer_widths::observed(artifacts.iter().map(|a| &a["evidence"])) {
-                    Ok(widths) => self.raw_transfer_widths.extend(widths),
-                    Err(_) => self.contradictory_transfer_widths = true,
-                }
-            }
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
                 if rank["kind"].as_str() == Some("worker") {
@@ -2459,14 +2455,11 @@ impl NixlIdentity {
         // Before the transfer writer existed, saved profiles omitted every width even for
         // measurable DS records. Once a profile declares bytes, it must match the whole vector.
         if groups.iter().any(|g| !g[FIELD].is_null())
-            && (self.contradictory_transfer_widths
-                || self.raw_transfer_widths.iter().any(|widths| {
-                    groups.len() != widths.len()
-                        || groups
-                            .iter()
-                            .zip(widths)
-                            .any(|(g, &n)| g[FIELD].as_u64() != Some(n))
-                }))
+            && self
+                .workers
+                .iter()
+                .filter_map(|worker| worker.transfer_widths.as_ref())
+                .any(|widths| !widths.matches(groups))
         {
             return Err(conflict(FIELD));
         }
