@@ -119,9 +119,12 @@ registration. The worker hashes the first backend name for a layer-outer cache. 
 vLLM 0.31 takes one name per distinct attention class. Versions 0.32 and 0.33
 take each distinct name once. Replay checks the 0.31 class count when the recorded
 static attention layers match the initialized cache groups and FastPrefill is disabled.
-For a 0.31 packed Push, an external worker can also declare its selected NIXL names
-directly. A physical cache-group list alone can omit cacheless attention layers,
-so it leaves the packed handshake unresolved.
+The observer stores a class's module and qualified name as one dotted string.
+When repeated strings admit more than one class identity, replay retains the possible counts.
+An external worker can also declare its selected NIXL names directly. On all three
+releases, a physical cache-group list alone can omit a cacheless attention layer.
+That layer can supply the first backend for Pull or layer-outer Push, or another
+name in the packed Push handshake.
 The worker sorts the case-sensitive names and joins them with unescaped commas.
 For example, `["A", "B,C"]` and `["A,B", "C"]` both
 produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different

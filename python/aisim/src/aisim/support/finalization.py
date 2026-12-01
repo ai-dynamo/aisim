@@ -200,6 +200,7 @@ def _merge_resources(
     source_references: bool = False,
     observation_format: str = "source_references_v2",
     old_projection: bool = False,
+    include_coverage: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -289,6 +290,7 @@ def _merge_resources(
                     kv_cache_bytes=resources.runtime_memory.kv_cache_bytes,
                     cache_groups=observation["cache_groups"],
                     old_projection=old_projection,
+                    include_coverage=include_coverage,
                 )
             evidence["artifacts"] = [
                 {
@@ -349,20 +351,20 @@ def _finalized_resources(
         # A source imported before the later cache group fields existed keeps them out of its finalized groups and of
         # the cell observations that its provenance records.
         observations = [as_saved_resources(probe["observed_resources"], item) for item in observations]
-    old_projection = (
-        saved_manifest is not None
-        and observation_format == "source_references_v2"
-        and all(
-            _old_worker_projection(json.loads(cell["runtime_memory"]["provenance"]).get("worker_observations"))
+    saved_workers = []
+    if saved_manifest is not None and observation_format == "source_references_v2":
+        saved_workers = [
+            json.loads(cell["runtime_memory"]["provenance"]).get("worker_observations")
             for cell in saved_manifest["cell_observations"]
-        )
-    )
+        ]
     merged = _merge_resources(
         observations,
         manifest,
         source_references=source_references,
         observation_format=observation_format,
-        old_projection=old_projection,
+        old_projection=bool(saved_workers) and all(_old_worker_projection(rows) for rows in saved_workers),
+        include_coverage=not saved_workers
+        or not all(_old_worker_projection(rows, ("backend_name_source",)) for rows in saved_workers),
     )
     if source.profile_deployment().resources.cache_layout != "linear" or probe is None:
         return merged, merged

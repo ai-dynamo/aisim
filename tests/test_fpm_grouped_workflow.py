@@ -3062,6 +3062,37 @@ def test_grouped_push_every_dp_peer_at_a_tp_rank_needs_a_common_first_backend(fo
         assert "attention_backend" in observe("prefill", ["Fast", "Foreign"]).requirement(d)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_identified_dp_workers_need_a_common_backend_without_capacity_metadata(compact):
+    from aisim import _runtime
+
+    def observe(phase, backend_sets):
+        workers = [
+            {
+                "kind": "worker",
+                "phase": phase,
+                "tp_rank": 0,
+                "dp_rank": dp,
+                "runtime": {"version": "0.33.0"},
+                "attention_backend": names,
+                "cache": {"kv_cache_layout": "LBHNC"},
+                "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            }
+            for dp, names in enumerate(backend_sets)
+        ]
+        entry = {"artifacts": [{"evidence": row} for row in workers]}
+        if compact:
+            entry = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(entry)))}
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps(entry), None, "auto"), ("bf16", None, None, len(workers)), 1
+        )
+
+    # Every pair shares a possible first name. All three must select the same one.
+    prefill = observe("prefill", [["A", "B"], ["A", "C"]])
+    assert "attention_backend" in prefill.requirement(observe("decode", [["B", "C"]]))
+    assert prefill.requirement(observe("decode", [["A", "C"]])) is None
+
+
 def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
     from aisim import _runtime
 
@@ -3103,6 +3134,11 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
         cacheless=False,
         version_at="worker",
         old_count=None,
+        source=None,
+        projected_count_only=False,
+        nested=False,
+        connector="NixlPushConnector",
+        layout="BLHNC",
     ):
         worker = {
             "kind": "worker",
@@ -3114,10 +3150,10 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
             "tp_rank": 0,
             "runtime": {"version": version},
             "attention_backend": names,
-            "cache": {"kv_cache_layout": "BLHNC"},
+            "cache": {"kv_cache_layout": layout},
             "resolved_config": {
                 "cache_config": {"kv_sharing_fast_prefill": fast},
-                "kv_transfer_config": {"kv_connector": "NixlPushConnector"},
+                "kv_transfer_config": {"kv_connector": connector},
             },
         }
         if classes:
@@ -3137,7 +3173,12 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
             }
             if cacheless:
                 worker["resolved_config"]["compilation_config"]["static_forward_context"]["encoder"] = {}
+        if nested:
+            worker["cache"]["attention_groups"] = worker.pop("attention_groups")
+            worker["cache"]["attention_backends"] = worker.pop("attention_backend")
         data = {"artifacts": [{"evidence": worker}]}
+        if source is not None:
+            data["source"] = source
         row = None
         if version_at == "entry":
             data["runtime"] = worker.pop("runtime")
@@ -3147,6 +3188,9 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
                 row = ("bf16", version.split("+")[0], version, 1)
         if compact:
             rows = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            if projected_count_only:
+                rows[0]["backend_class_count"].pop("upper_bound")
+                rows[0].pop("backend_name_source", None)
             if old_count is not None:
                 rows[0]["backend_class_count"] = {"count": old_count, "complete": False}
                 rows = json.loads(
@@ -3183,18 +3227,41 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
     # A cacheless Triton layer can give both physical rosters the same selected names.
     visible = ("prefill", "FLASH_ATTN", ["Flash", "Flash"])
     mixed = ("decode", ["FLASH_ATTN", "TRITON_ATTN"], ["Flash", "Triton"])
-    assert (observe(*visible, static=False).requirement(observe(*mixed, static=False)) is None) == version.startswith(
-        "0.31."
-    )
+    assert observe(*visible, static=False).requirement(observe(*mixed, static=False)) is None
     assert "attention_backend" in observe(*visible).requirement(observe(*mixed))
+    assert observe(*visible, static=False, nested=True).requirement(observe(*mixed, static=False, nested=True)) is None
+    assert "attention_backend" in observe(*visible, nested=True).requirement(observe(*mixed, nested=True))
+    for connector in ("NixlPushConnector", "NixlPullConnector"):
+        for nested in (False, True):
+            # The same cacheless attention can register first on both workers.
+            options = {"layout": "LBHNC", "connector": connector, "nested": nested}
+            other = ("decode", "TRITON_ATTN", ["Triton"])
+            assert (
+                observe(*visible, static=False, **options).requirement(observe(*other, static=False, **options)) is None
+            )
+            assert "attention_backend" in observe(*visible, **options).requirement(observe(*other, **options))
     # A custom input can directly declare the NIXL names without a GPU group inventory.
     declared = observe("prefill", "FLASH_ATTN", [], static=False)
     assert "attention_backend" in declared.requirement(observe("decode", mixed[1], [], static=False))
+
+    for source in ("runtime_observations", "vllm_initialized_cache"):
+        # An unindexed physical observation can omit its groups but retain its origin.
+        partial = observe("prefill", "FLASH_ATTN", [], static=False, source=source)
+        assert partial.requirement(observe("decode", mixed[1], [], static=False, source=source)) is None
+        assert "attention_backend" in observe(*visible, source=source).requirement(observe(*mixed, source=source))
 
     one = observe("prefill", "X", ["A"])
     two = observe("decode", "X", ["C", "D"])
     assert (one.requirement(two) is not None) == version.startswith("0.31.")
     assert observe("prefill", "X", []).requirement(two) is None
+    # The exporter joins module and qualname with a dot. A repeated nested
+    # path can identify two distinct classes, but cannot identify three here.
+    ambiguous = observe("prefill", "X", ["variants.Flash", "variants.Flash"])
+    assert ambiguous.requirement(two) is None
+    assert (ambiguous.requirement(observe("decode", "X", ["A", "B", "C"])) is not None) == version.startswith("0.31.")
+    if compact and version.startswith("0.31."):
+        old = observe("prefill", "X", ["A"], projected_count_only=True)
+        assert old.requirement(two) is None
 
 
 @pytest.mark.parametrize("form", ["raw", "compact", "historical", "legacy-list"])
@@ -3223,6 +3290,7 @@ def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(fo
             assert rows[0]["recorded_backend_sets"] == [sorted(set(names))]
             if form == "historical":
                 rows[0].pop("recorded_backend_sets")
+                rows[0].pop("backend_name_source", None)
                 # Reopening and projecting a former summary cannot restore its spelling.
                 rows = json.loads(
                     _runtime.nixl_worker_observations(json.dumps({"worker_observations": rows, "artifacts": []}))
@@ -3298,17 +3366,22 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
             assert requirement(names, peer) is None
         for names in (["A", "B", "C"], ["C", "D"]):
             assert "attention_backend" in requirement(names, peer)
+    # The v1 physical capture wrote only these two fields, even for a model with cacheless attention.
+    old = {"runtime_settings": {}, "worker_attention_backends": [["A"]]}
+    old_rows = json.loads(_runtime.nixl_worker_observations(json.dumps({"artifacts": [], **old})))
+    for peer in (old, {"worker_observations": old_rows}):
+        assert requirement(["A", "B"], peer) is None
     # Older projections could flatten the two workers into one anonymous list. Their
     # bytes also represent one unlabelled worker that actually saw all three backends.
     historical = {
         key: value
         for key, value in compact[0].items()
-        if key not in ("unphased_backend_sets", "recorded_backend_sets", "packed_backend_names_complete")
+        if key not in ("unphased_backend_sets", "recorded_backend_sets", "backend_name_source")
     }
     peer = {"worker_observations": [historical]}
     for names in (["A", "B"], ["A", "C"], ["A", "B", "C"], ["A,B", "C"]):
         assert requirement(names, peer) is None
-    assert (requirement(["A", "D"], peer) is None) == (version == "0.31.0")
+    assert requirement(["A", "D"], peer) is None
 
     def historical_pair(left, right):
         def archive(names):

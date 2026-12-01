@@ -2810,7 +2810,7 @@ pub(super) fn handoff_backends_fit(
     rosters: &[&[Worker]],
     slots: usize,
     checked: Option<super::TransferMode>,
-    by_class: bool,
+    rule: super::BackendNameRule,
 ) -> bool {
     let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
     if checked.is_none() {
@@ -2837,11 +2837,10 @@ pub(super) fn handoff_backends_fit(
             }
         }
         if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
-            let keys = w.packed_keys(by_class);
-            if layouts & super::layout::LAYER_FIRST == 0
-                && let [key] = keys.as_slice()
+            let keys = w.packed_keys(rule);
+            if let [key] = keys.as_slice()
                 && key.exact
-                && key.classes.is_some_and(|classes| classes.complete)
+                && key.classes.is_some()
                 && let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0))
             {
                 complete.entry(rank).or_default().insert(*key);
@@ -2849,12 +2848,14 @@ pub(super) fn handoff_backends_fit(
             packed.extend(keys);
         }
     }
-    if !complete
-        .values()
-        .all(super::backend_names::common_class_wire)
-    {
-        return false;
-    }
+    // An unknown layout may still hash its first backend. Rule out only the
+    // packed choice at ranks whose measured workers have no common packed wire.
+    let no_packed_wire: BTreeSet<_> = complete
+        .into_iter()
+        .filter_map(|(rank, keys)| {
+            (!super::backend_names::common_class_wire(&keys)).then_some(rank)
+        })
+        .collect();
     // Pairwise overlap does not guarantee one hash for three or more DP peers.
     // Use every concrete wire of a bounded case or class inventory as a candidate.
     let mut words = BTreeSet::new();
@@ -2883,15 +2884,23 @@ pub(super) fn handoff_backends_fit(
             if !w.backends.is_empty() {
                 let layouts = hash_layouts(w);
                 if layouts & super::layout::LAYER_FIRST != 0 {
+                    let observed = w.selected_names_known(rule);
+                    if !observed {
+                        names.push("first:unknown".to_owned());
+                    }
                     names.extend(
                         first
                             .iter()
-                            .filter(|n| w.could_be_first(n))
+                            .filter(|n| !observed || w.could_be_first(n))
                             .map(|n| format!("first:{n}")),
                     );
                 }
-                if layouts & super::layout::BLOCK_FIRST != 0 {
-                    let own = w.packed_keys(by_class);
+                if layouts & super::layout::BLOCK_FIRST != 0
+                    && w.tp_rank
+                        .or_else(|| (slots == 1).then_some(0))
+                        .is_none_or(|rank| !no_packed_wire.contains(&rank))
+                {
+                    let own = w.packed_keys(rule);
                     // Without a complete inventory all packed hashes remain possible.
                     if own.is_empty() {
                         names.push("packed:unknown".to_owned());
@@ -2907,9 +2916,10 @@ pub(super) fn handoff_backends_fit(
                                     || own.iter().any(|a| {
                                         (!a.exact || k.exact)
                                             && (!(a.fixed() || expanded.contains(a)) || k.fixed())
-                                            && (!a.classes.is_some_and(|n| n.complete)
+                                            && (!a.classes.is_some_and(|n| n.upper_bound.is_some())
                                                 || k.fixed()
-                                                || k.classes.is_some_and(|n| n.complete))
+                                                || k.classes
+                                                    .is_some_and(|n| n.upper_bound.is_some()))
                                             && a.overlaps(k)
                                     })
                             })
@@ -3032,7 +3042,7 @@ pub(super) fn backends_fit(
             }
             if !can_pair(a, b, |x, y| {
                 (x.tp_rank.is_none() || y.tp_rank.is_none() || x.tp_rank == y.tp_rank)
-                    && !x.excludes_first(y, false)
+                    && !x.excludes_first(y, false, super::BackendNameRule::Unspecified)
             }) {
                 return false;
             }
@@ -3134,6 +3144,7 @@ mod tests {
             backend_class_count: count.map(|count| super::super::backend_names::ClassCount {
                 count,
                 complete: true,
+                upper_bound: Some(count),
             }),
             ..Worker::with_backends(&json!(names))
         };
@@ -3142,7 +3153,7 @@ mod tests {
                 &[left, right],
                 1,
                 Some(super::super::TransferMode::Push),
-                true,
+                super::super::BackendNameRule::DistinctClasses,
             )
         };
         let two = worker(0, &["A", "B"], Some(3));
@@ -3194,7 +3205,17 @@ mod tests {
                 std::slice::from_ref(right)
             ));
         }
-        assert!(!fits(&[a, b], &[c]));
+        let mut ambiguous_peer = c.clone();
+        ambiguous_peer.gpu_cache_layout = None;
+        let prefill = [a, b];
+        assert!(!fits(&prefill, &[c]));
+        assert!(!fits(&prefill, std::slice::from_ref(&ambiguous_peer)));
+        assert!(fits(&prefill[..1], std::slice::from_ref(&ambiguous_peer)));
+        let unknown_layouts = prefill.map(|mut w| {
+            w.gpu_cache_layout = None;
+            w
+        });
+        assert!(fits(&unknown_layouts, &[ambiguous_peer]));
     }
 
     #[test]

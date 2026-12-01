@@ -30,6 +30,46 @@ const FINALIZATION: &str = "aisimulate-onboarding-finalization/v1";
 const PROBE_FAMILY: &str = "aisimulate-onboarding-runtime-probe/";
 const UNIFORM_SPEC: &str = "vllm.v1.kv_cache_interface.UniformTypeKVCacheSpecs";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackendNameRule {
+    Unspecified,
+    DistinctClasses,
+    DistinctNames,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackendNameSource {
+    Declared,
+    StaticContext,
+}
+
+fn physical_observation(entry: &Value) -> bool {
+    matches!(
+        entry["source"].as_str(),
+        Some("runtime_observations" | "vllm_initialized_cache")
+    )
+}
+
+// The v1 settings writer saved physical names alongside these two filtered
+// configuration sections, without an outer source label or worker coordinates.
+fn v1_backend_settings(entry: &Value) -> bool {
+    entry["runtime_settings"]
+        .as_object()
+        .is_some_and(|settings| {
+            settings.iter().all(|(section, values)| {
+                let keys: &[&str] = match section.as_str() {
+                    "model_config" => &["model", "dtype"],
+                    "cache_config" => &["cache_dtype"],
+                    _ => return false,
+                };
+                values
+                    .as_object()
+                    .is_some_and(|v| v.keys().all(|k| keys.contains(&k.as_str())))
+            })
+        })
+}
+
 fn conflict(field: &str) -> AicError {
     AicError::InvalidEngineConfig(format!(
         "grouped {field} conflicts with observed runtime settings"
@@ -525,8 +565,8 @@ pub(crate) struct Worker {
     backend_class_count: Option<backend_names::ClassCount>,
     // An external worker may directly declare its selected NIXL backend names.
     // The standard observer reports physical cache groups and can omit cacheless layers.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    packed_backend_names_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_name_source: Option<BackendNameSource>,
     #[serde(skip)]
     first_backend_names: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -742,7 +782,11 @@ impl Worker {
                         .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
                         .and_then(Value::as_bool)
                         == Some(false)),
-            ..Self::with_backends(&rank["attention_backend"])
+            ..Self::with_backends(
+                rank.get("attention_backend")
+                    .filter(|name| !name.is_null())
+                    .unwrap_or(&rank["cache"]["attention_backends"]),
+            )
         };
         if worker.is_bare_backend_list() {
             // Fresh raw evidence identifies this as one worker, even without its coordinates.
@@ -763,7 +807,7 @@ impl Worker {
                     backends: self.backends.clone(),
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
                     backend_class_count: self.backend_class_count,
-                    packed_backend_names_complete: self.packed_backend_names_complete,
+                    backend_name_source: self.backend_name_source,
                     first_backend_names: self.first_backend_names.clone(),
                     ..Self::default()
                 }
@@ -880,8 +924,17 @@ impl Worker {
         )
     }
 
-    fn excludes_first(&self, peer: &Self, checked: bool) -> bool {
+    fn selected_names_known(&self, rule: BackendNameRule) -> bool {
+        rule == BackendNameRule::Unspecified
+            || self.backend_name_source.is_some()
+            || self.backend_class_count.is_some_and(|n| n.complete)
+    }
+
+    fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
         if checked {
+            if !self.selected_names_known(rule) || !peer.selected_names_known(rule) {
+                return false;
+            }
             if let Some(first) = &self.first_backend_names {
                 return !first.iter().any(|name| peer.could_be_first(name));
             }
@@ -897,20 +950,18 @@ impl Worker {
                 .any(|name| peer.backends.contains(name))
     }
 
-    fn packed_keys(&self, by_class: bool) -> Vec<backend_names::Key<'_>> {
+    fn packed_keys(&self, rule: BackendNameRule) -> Vec<backend_names::Key<'_>> {
         use backend_names::Key;
-        if by_class
-            && !self.packed_backend_names_complete
-            && !self.backend_class_count.is_some_and(|n| n.complete)
-        {
+        if !self.selected_names_known(rule) {
             return Vec::new();
         }
         let classes = |min| {
-            by_class.then(|| {
+            (rule == BackendNameRule::DistinctClasses).then(|| {
                 self.backend_class_count
                     .unwrap_or(backend_names::ClassCount {
                         count: min,
                         complete: false,
+                        upper_bound: None,
                     })
             })
         };
@@ -967,12 +1018,12 @@ impl Worker {
         keys
     }
 
-    fn excludes_packed(&self, peer: &Self, by_class: bool) -> bool {
+    fn excludes_packed(&self, peer: &Self, rule: BackendNameRule) -> bool {
         if self.backends.is_empty() || peer.backends.is_empty() {
             return false;
         }
-        let local = self.packed_keys(by_class);
-        let remote = peer.packed_keys(by_class);
+        let local = self.packed_keys(rule);
+        let remote = peer.packed_keys(rule);
         !local.is_empty()
             && !remote.is_empty()
             && !local
@@ -1314,16 +1365,33 @@ impl NixlIdentity {
                     .or(observed_version);
                 // Selected runtime memory may supply the release after this projection.
                 // Retain complete class evidence until its version-specific rule is selected.
-                if installed
-                    .or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
-                    .is_none_or(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0")
-                    && let Some(names) = worker.recorded_backend_sets.first()
-                {
-                    worker.backend_class_count = backend_names::ClassCount::observed(row, names);
-                    worker.packed_backend_names_complete = source.is_none()
+                if let Some(names) = worker.recorded_backend_sets.first() {
+                    let inventory = backend_names::ClassCount::observed(row, names);
+                    // A standalone name declaration supplies the selected NIXL names. The
+                    // physical observers retained cache groups, even in unindexed archives.
+                    worker.backend_name_source = if inventory.is_some() {
+                        Some(BackendNameSource::StaticContext)
+                    } else if !envelope.is_some_and(physical_observation)
+                        && !physical_observation(row)
+                        && row["schema_version"] != roster::INDEXED_SCHEMA
+                        && row["schema_name"] != "aisimulate_fpm_runtime_memory"
+                        && row["raw_cache_config"].is_null()
                         && row["attention_groups"].is_null()
-                        && row["raw_cache_config"].is_null();
-                    worker.runtime_version = installed.map(str::to_owned);
+                        && row["cache"]["groups"].is_null()
+                        && row["cache"]["attention_groups"].is_null()
+                        && row["cache"]["attention_backends"].is_null()
+                    {
+                        Some(BackendNameSource::Declared)
+                    } else {
+                        None
+                    };
+                    if installed
+                        .or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
+                        .is_none_or(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0")
+                    {
+                        worker.backend_class_count = inventory;
+                        worker.runtime_version = installed.map(str::to_owned);
+                    }
                 }
                 if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
                     worker.gpu_cache_layout = Some(layout.clone());
@@ -1634,8 +1702,13 @@ impl NixlIdentity {
                         "invalid grouped worker observation: {e}"
                     ))
                 })?;
+                if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
+                    return Err(roster::invalid());
+                }
                 if let Some(n) = worker.backend_class_count
                     && (worker.recorded_backend_sets.len() != 1
+                        || n.upper_bound
+                            .is_some_and(|max| !n.complete || max < n.count)
                         || worker
                             .recorded_backend_sets
                             .first()
@@ -1733,11 +1806,10 @@ impl NixlIdentity {
                     sets.insert(recorded);
                 }
                 let mut worker = Worker::with_backend_sets(sets, true);
-                worker.packed_backend_names_complete = !worker.backends.is_empty()
-                    && !matches!(
-                        entry["source"].as_str(),
-                        Some("runtime_observations" | "vllm_initialized_cache")
-                    );
+                worker.backend_name_source = (!worker.backends.is_empty()
+                    && !physical_observation(entry)
+                    && !v1_backend_settings(entry))
+                .then_some(BackendNameSource::Declared);
                 self.workers.push(worker);
             }
         }
@@ -2454,13 +2526,13 @@ impl NixlIdentity {
                     .then(|| worker.backends.clone());
                 let recorded = std::mem::take(&mut worker.recorded_backend_sets);
                 let classes = worker.backend_class_count;
-                let complete_names = worker.packed_backend_names_complete;
+                let name_source = worker.backend_name_source;
                 let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
                 if had_names {
                     worker.recorded_backend_sets = recorded;
                     worker.backend_class_count = classes;
-                    worker.packed_backend_names_complete = complete_names;
+                    worker.backend_name_source = name_source;
                 }
                 worker.packed_backends = packed;
             }
@@ -2975,22 +3047,27 @@ impl NixlIdentity {
             }
             TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
         });
-        let by_class = self
+        let rule = match self
             .version
             .as_deref()
             .or(decode.version.as_deref())
             .or(self.modeled_version.as_deref())
             .or(decode.modeled_version.as_deref())
-            .is_some_and(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0");
+            .map(FpmRuntimeMemoryConfig::modeled_release)
+        {
+            Some("0.31.0") => BackendNameRule::DistinctClasses,
+            Some("0.32.0" | "0.33.0") => BackendNameRule::DistinctNames,
+            _ => BackendNameRule::Unspecified,
+        };
         let excludes_backend = |p: &Worker, d: &Worker| {
             if checked != Some(TransferMode::Push) {
-                return p.excludes_first(d, checked == Some(TransferMode::Pull));
+                return p.excludes_first(d, checked == Some(TransferMode::Pull), rule);
             }
             let only_mla = p.single_head_mla && d.single_head_mla;
             let common = layout::push_gpu(p, only_mla) & layout::push_gpu(d, only_mla);
             common != 0
-                && (common & layout::LAYER_FIRST == 0 || p.excludes_first(d, true))
-                && (common & layout::BLOCK_FIRST == 0 || p.excludes_packed(d, by_class))
+                && (common & layout::LAYER_FIRST == 0 || p.excludes_first(d, true, rule))
+                && (common & layout::BLOCK_FIRST == 0 || p.excludes_packed(d, rule))
         };
         if incompatible(&excludes_backend) {
             return Some((
@@ -3045,6 +3122,36 @@ impl NixlIdentity {
                 "decode engines".into(),
             ));
         }
+        if let Some(tp) = tp
+            && checked.is_some()
+        {
+            // A missing sibling or capacity row cannot change an identified worker's TP slot.
+            // Only complete rosters below may constrain placement of anonymous workers.
+            let mut known = BTreeMap::<_, Vec<_>>::new();
+            for (role, workers) in [("prefill", &self.workers), ("decode", &decode.workers)] {
+                for worker in workers {
+                    if worker.phase.as_deref() == Some(role)
+                        && worker.dp_rank.is_some()
+                        && !worker.backends.is_empty()
+                        && let Some(rank) = worker.tp_rank.filter(|r| *r < tp)
+                    {
+                        known
+                            .entry(rank)
+                            .or_default()
+                            .push(std::slice::from_ref(worker));
+                    }
+                }
+            }
+            if known.values().any(|workers| {
+                workers.len() > 1 && !roster::handoff_backends_fit(workers, 1, checked, rule)
+            }) {
+                return Some((
+                    "attention_backend",
+                    "prefill workers".into(),
+                    "decode workers".into(),
+                ));
+            }
+        }
         if let Some(tp) = tp.filter(|_| !(self.rosters.is_empty() && decode.rosters.is_empty())) {
             for slot in 0..tp {
                 let at_slot =
@@ -3067,7 +3174,7 @@ impl NixlIdentity {
                 .chain(&decode.rosters)
                 .map(Vec::as_slice)
                 .collect();
-            if !roster::handoff_backends_fit(&rosters, tp as usize, checked, by_class) {
+            if !roster::handoff_backends_fit(&rosters, tp as usize, checked, rule) {
                 return Some((
                     "attention_backend",
                     "prefill workers".into(),

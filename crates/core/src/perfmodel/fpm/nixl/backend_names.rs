@@ -19,11 +19,21 @@ pub(super) fn folded<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String>
 /// Cacheless attention layers are absent from the GPU cache groups.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(super) struct ClassCount {
+    // Distinct class paths and distinct display names both bound the count below.
     pub count: usize,
+    // Older records already distinguished complete static coverage from partial GPU groups.
     pub complete: bool,
+    // The preceding compact writer retained only distinct dotted class paths.
+    // With no group strings left, that count has no verified upper bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_bound: Option<usize>,
 }
 
 impl ClassCount {
+    pub fn exact(self) -> bool {
+        self.upper_bound == Some(self.count)
+    }
+
     pub fn observed(rank: &Value, names: &[String]) -> Option<Self> {
         if names.is_empty()
             || rank
@@ -35,14 +45,24 @@ impl ClassCount {
         let context = rank
             .pointer("/resolved_config/compilation_config/static_forward_context")?
             .as_object()?;
-        let groups = rank["attention_groups"].as_array()?;
+        // The observer initially stores these fields inside cache, then moves them
+        // to top-level for its indexed record. Either form can retain the full roster.
+        let nested = &rank["cache"]["attention_groups"];
+        let top = &rank["attention_groups"];
+        let nested_names = &rank["cache"]["attention_backends"];
+        if !nested.is_null() && !top.is_null() && nested != top
+            || !nested_names.is_null() && super::Worker::names(nested_names) != names
+        {
+            return None;
+        }
+        let groups = top.as_array().or_else(|| nested.as_array())?;
         let mut layers = BTreeMap::new();
-        let mut classes = BTreeSet::new();
+        let mut classes = BTreeMap::<_, usize>::new();
+        let mut unidentified = 0;
         for group in groups {
-            let class = group["backend_class"].as_str()?;
             let id = group["kv_cache_group_id"].as_u64()?;
             let group_layers = group["layer_names"].as_array()?;
-            if !class.contains('.') || group_layers.is_empty() {
+            if group_layers.is_empty() {
                 return None;
             }
             for layer in group_layers {
@@ -51,10 +71,11 @@ impl ClassCount {
                     return None;
                 }
             }
-            classes.insert(class);
-        }
-        if classes.len() < names.len() {
-            return None;
+            if let Some(class) = group["backend_class"].as_str().filter(|s| s.contains('.')) {
+                *classes.entry(class).or_default() += 1;
+            } else {
+                unidentified += 1;
+            }
         }
         for path in ["/cache/groups", "/raw_cache_config/groups"] {
             if let Some(groups) = rank.pointer(path) {
@@ -71,13 +92,22 @@ impl ClassCount {
                 }
             }
         }
-        // A cacheless layer can supply another class and an unrecorded name.
-        // Only a complete static inventory proves the hash's class multiplicity.
-        (context.len() == layers.len() && layers.keys().all(|name| context.contains_key(*name)))
-            .then_some(Self {
-                count: classes.len(),
-                complete: true,
-            })
+        if context.len() != layers.len() || layers.keys().any(|name| !context.contains_key(*name)) {
+            return None;
+        }
+        // The worker keys classes by (module, qualname). The observer joined those two
+        // strings with a dot, so repeated paths can hide different importable classes.
+        let count = classes.len().max(names.len());
+        let upper = unidentified
+            + classes
+                .into_iter()
+                .map(|(path, groups)| groups.min(path.bytes().filter(|&c| c == b'.').count()))
+                .sum::<usize>();
+        (count <= upper).then_some(Self {
+            count,
+            complete: true,
+            upper_bound: Some(upper),
+        })
     }
 }
 
@@ -94,9 +124,9 @@ pub(super) struct Key<'a> {
 impl Key<'_> {
     pub fn fixed(&self) -> bool {
         self.exact
-            && self.classes.is_none_or(|n| {
-                n.complete && (n.count == self.names.len() || self.names.len() == 1)
-            })
+            && self
+                .classes
+                .is_none_or(|n| n.exact() && (n.count == self.names.len() || self.names.len() == 1))
     }
 
     /// Small former compact lists still have a finite set of possible original
@@ -166,7 +196,7 @@ impl Key<'_> {
         if self.classes.is_none() {
             return self.case_wires(budget);
         }
-        let classes = self.classes.filter(|c| c.complete && !self.fixed())?;
+        let classes = self.classes.filter(|c| c.exact() && !self.fixed())?;
         let extra = classes.count.checked_sub(self.names.len())?;
         if !self.exact || extra > *budget || self.names.is_empty() {
             return None;
@@ -257,7 +287,7 @@ impl Key<'_> {
             let max = if a.fixed() {
                 Some(a.classes.map_or(a.names.len(), |n| n.count))
             } else {
-                a.classes.filter(|n| n.complete).map(|n| n.count)
+                a.classes.and_then(|n| n.upper_bound)
             };
             let min = b
                 .classes
@@ -301,7 +331,20 @@ pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
         .iter()
         .all(|key| key.names.iter().all(|n| !n.contains(',')))
     {
-        return false;
+        let first = keys.first().unwrap();
+        let minimum = keys
+            .iter()
+            .map(|key| key.classes.unwrap().count)
+            .max()
+            .unwrap();
+        return keys.iter().all(|key| {
+            key.names == first.names
+                && key
+                    .classes
+                    .unwrap()
+                    .upper_bound
+                    .is_none_or(|max| minimum <= max)
+        });
     }
     let mut budget = 65_536usize;
     let mut inventories = Vec::new();
@@ -314,7 +357,7 @@ pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
             budget = left;
             names.push(name.split(',').collect::<Vec<_>>());
         }
-        inventories.push((names, key.classes.unwrap().count));
+        inventories.push((names, key.classes.unwrap()));
     }
     // Each position records the name, its next component, and the number of
     // classes consumed including this name. Equal positions share all suffixes.
@@ -334,7 +377,7 @@ pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
             return true;
         }
         let mut common = BTreeMap::<_, Vec<Vec<_>>>::new();
-        for (w, (states, (names, count))) in workers.iter().zip(&inventories).enumerate() {
+        for (w, (states, (names, bounds))) in workers.iter().zip(&inventories).enumerate() {
             let mut next = BTreeMap::<_, Vec<_>>::new();
             for &(i, part, used) in states {
                 let Some(left) = budget.checked_sub(1) else {
@@ -347,12 +390,22 @@ pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
                 if part + 1 < name.len() {
                     positions.push((i, part + 1, used));
                 } else {
-                    if count - used > names.len() - i - 1 {
-                        positions.push((i, 0, used + 1));
+                    // An older observation only bounded the count below. Once that
+                    // minimum is met, further repeats have identical continuations.
+                    let next_count = if bounds.upper_bound.is_some() {
+                        used.saturating_add(1)
+                    } else {
+                        used.saturating_add(1).min(bounds.count)
+                    };
+                    if bounds
+                        .upper_bound
+                        .is_none_or(|max| max - used > names.len() - i - 1)
+                    {
+                        positions.push((i, 0, next_count));
                     }
                     if i + 1 < names.len() {
-                        positions.push((i + 1, 0, used + 1));
-                    } else if used == *count {
+                        positions.push((i + 1, 0, next_count));
+                    } else if used >= bounds.count {
                         positions.push((names.len(), 0, used));
                     }
                 }
@@ -399,8 +452,7 @@ fn component_counts_fit(left: &Key, right: &Key) -> bool {
         let mut bounds = BTreeMap::new();
         for name in key.names {
             let copies = match key.classes {
-                Some(c) if c.complete => c.count,
-                Some(_) => usize::MAX,
+                Some(c) => c.upper_bound.unwrap_or(usize::MAX),
                 None if key.exact => 1,
                 None => {
                     let letters = name.bytes().filter(u8::is_ascii_alphabetic).count();
@@ -653,7 +705,8 @@ fn possible_join(left: &Key, right: &Key) -> bool {
         let start = current.wire.len() + usize::from(!current.wire.is_empty());
         if keys[i]
             .classes
-            .is_some_and(|n| n.complete && current.count >= n.count)
+            .and_then(|n| n.upper_bound)
+            .is_some_and(|maximum| current.count >= maximum)
             || keys[1 - i].fixed() && start >= peer.wire.len()
         {
             continue;

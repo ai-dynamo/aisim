@@ -401,12 +401,13 @@ _LATER_WORKER_FIELDS = (
     "runtime_version",
     "backend_class_count",
     "packed_backend_names_complete",
+    "backend_name_source",
 )
 
 
-def _old_worker_projection(rows: list[dict[str, Any]]) -> bool:
+def _old_worker_projection(rows: list[dict[str, Any]], fields: tuple[str, ...] = _LATER_WORKER_FIELDS) -> bool:
     return isinstance(rows, list) and all(
-        isinstance(row, dict) and not any(key in row for key in _LATER_WORKER_FIELDS) for row in rows
+        isinstance(row, dict) and not any(key in row for key in fields) for row in rows
     )
 
 
@@ -418,6 +419,7 @@ def _worker_observations(
     kv_cache_bytes: int | None = None,
     cache_groups: list[dict[str, Any]] | None = None,
     old_projection: bool = False,
+    include_coverage: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -445,6 +447,13 @@ def _worker_observations(
         for worker in workers:
             for key in _LATER_WORKER_FIELDS:
                 worker.pop(key, None)
+    elif not include_coverage:
+        # The next writer retained exact spelling but had no source for the selected
+        # names and no upper bound for dotted class identities.
+        for worker in workers:
+            worker.pop("backend_name_source", None)
+            if classes := worker.get("backend_class_count"):
+                classes.pop("upper_bound", None)
     return workers
 
 
@@ -492,7 +501,12 @@ def _probe_sources(index: Path, evidence: dict[str, Any], digests: dict[Path, st
 
 
 def _observed_transfer_settings(
-    evidence: dict[str, Any], *, schema: str, inventory: dict[str, Any], old_projection: bool = False
+    evidence: dict[str, Any],
+    *,
+    schema: str,
+    inventory: dict[str, Any],
+    old_projection: bool = False,
+    include_coverage: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -518,6 +532,7 @@ def _observed_transfer_settings(
             kv_cache_bytes=inventory["observed_resources"]["runtime_memory"]["kv_cache_bytes"],
             cache_groups=inventory["observed_resources"]["cache_groups"],
             old_projection=old_projection,
+            include_coverage=include_coverage,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -766,11 +781,13 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             manifest["source_artifacts"], key=_json
         ) != sorted(_probe_sources(index, result["provenance"], covered), key=_json):
             raise ValueError("runtime probe provenance differs from its immutable source artifacts")
+        workers = saved.get("worker_observations", [])
         fresh = _observed_transfer_settings(
             result["provenance"],
             schema=manifest["schema_version"],
             inventory=manifest,
-            old_projection=_old_worker_projection(saved.get("worker_observations", [])),
+            old_projection=_old_worker_projection(workers),
+            include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
         )
         if "worker_observations" in saved and "worker_observations" in fresh:
             for sample in (saved, fresh):
