@@ -1546,18 +1546,21 @@ fn decode_side_hit_floors_to_the_least_common_multiple_of_every_group_block() {
 }
 
 #[test]
-fn decode_side_full_hit_leaves_the_state_groups_without_a_hit() {
-    // A local prefix that reaches the loaded tokens loads nothing in vLLM
-    // (nixl/pull_scheduler.py:59-65). Replay still moves the state then.
+fn decode_side_full_hit_pins_its_local_state_without_a_remote_read() {
     let groups = [attention("full", 16, None), state("s", 16, true, false)];
     let coordinator = with_limits(rules(&groups, 16));
     let mut kv = kv_pool(&groups, 16);
     let pool = kv.block_pool_mut().unwrap();
     seed_many(pool, 0, 16, &[16, 32, 48, 64]);
-    seed(pool, key(1, 16, 64));
-    let hit = coordinator.find_destination_hit(pool, &lease(65, 16), 65, 64);
-    assert_eq!(hit.tokens, 64);
-    assert_eq!(hit.per_group[1], GroupHitBlocks::None);
+    let state_key = key(1, 16, 64);
+    seed(pool, state_key);
+    let (hit, matched, no_read) = coordinator.lookup_destination(pool, &lease(65, 16), 65, 64);
+    assert_eq!((hit.tokens, matched, no_read), (64, 64, true));
+    // Mamba skips 63 / 16 = 3 blocks. The fourth holds the state at 64.
+    assert_eq!(hit.per_group[1], GroupHitBlocks::State(Some(state_key)));
+    let mut blocks = coordinator.new_lease();
+    coordinator.pin_hit(pool, &mut blocks, &hit).unwrap();
+    assert!(state_lease(&blocks, 1).hit.is_some());
 }
 
 #[test]

@@ -1782,14 +1782,12 @@ sub-block matching without an explicit full-state scratch count.
   remote read. The decode worker resumes at the prefix every group can reuse
   and computes the remaining prompt tokens. For a 65-token prompt with
   attention cached through 64 and state through 32, decode computes 33 tokens.
-  For a remote load, decode keeps the cached full-attention blocks of its
-  local hit and takes new blocks for the rest. While no request holds the cached hit block of a
-  state group, both tests also count it, as in vLLM. The decode worker does
-  not hold that block: the state and the blocks of the other groups arrive
-  with the transfer. If the hit covers all transferred tokens, the two tests
-  count no state hit block. Otherwise, the decode worker drops a state hit
-  block that ends past the hit and does not count it, as vLLM does where it
-  truncates the hit.
+  With no remote read, decode holds the matching local state, including a
+  state inside a physical page. A state published by another request becomes
+  usable at the next scheduler step. During a remote load the fixed state
+  arrives with the transfer. Both admission tests count a retained lagging
+  state while no request holds it. A state hit past the block-aligned local
+  prefix is discarded before admission.
 
   The known differences above also apply to prefill and decode workers with
   prefix caching. A decode worker also differs from vLLM in these ways:
@@ -1797,10 +1795,8 @@ sub-block matching without an explicit full-state scratch count.
   - When the local hit covers the transferred tokens, a vLLM Pull connector
     can notify the source without reading any remote blocks. In
     `destination_missing` mode replay charges zero payload time for that hit.
-    A complete matching prefix still uses a destination reservation whose
-    held full-attention prefix rounds down to a scheduler-block boundary. A request can
-    therefore wait for destination capacity even though its transfer costs
-    zero time. See [KV transfer](kv-transfer.md).
+    A complete matching prefix still requires a destination reservation and
+    enough free capacity for the first decode pass. See [KV transfer](kv-transfer.md).
   - vLLM keeps the cached hit blocks of a sliding-window or `convolution`
     group inside the window. Replay takes new blocks there, so its block
     count there is equal or higher.

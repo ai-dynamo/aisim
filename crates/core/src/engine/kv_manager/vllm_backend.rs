@@ -589,8 +589,8 @@ pub(crate) struct DestinationReservation {
 /// The blocks that a grouped cache charges a destination for its loaded
 /// tokens.
 struct GroupedDestinationBlocks {
-    /// Every group's blocks. In block mode its `block_lease` holds the pinned
-    /// attention hit and the fresh blocks.
+    /// Every group's blocks, including the pinned local hit and fresh pages
+    /// in block mode.
     lease: GroupedLease,
     /// The hit behind a block-mode reservation, stored on the request lease
     /// at activation for its first allocation.
@@ -2242,20 +2242,20 @@ impl VllmKvManager {
                 let reuse = matches!(mode, super::DestinationReservationMode::ReuseResidentPrefix)
                     && self.enable_prefix_caching
                     && sequence.enable_prefix_caching();
-                let (hit, matched_tokens, reconciled) = if reuse {
-                    let (hit, matched, reconciled) =
+                let (hit, matched_tokens, no_read) = if reuse {
+                    let (hit, matched, no_read) =
                         coordinator.lookup_destination(pool, lease, prompt, transfer);
                     *lookup = Some(crate::engine::PrefixCacheLookupCounts {
                         query_count: 1,
                         queried_tokens: prompt as u64,
                         matched_tokens: matched as u64,
                     });
-                    (hit, matched, reconciled)
+                    (hit, matched, no_read)
                 } else {
                     (coordinator.empty_hit(), 0, false)
                 };
-                // A divergent local hit can avoid the pull while leaving prompt work for decode.
-                let loaded = if reconciled { matched_tokens } else { transfer };
+                // A local resume may leave part of the prompt for decode.
+                let loaded = if no_read { matched_tokens } else { transfer };
                 let free = pool.capacity_blocks() - pool.active_blocks();
                 let state_copy = coordinator.destination_state_copy_blocks(lease, prompt, loaded);
                 // Both admission checks and the physical load use the transferred position.
@@ -2312,14 +2312,7 @@ impl VllmKvManager {
                     (coordinator.remaining_blocks(&block_lease, prompt, loaded, prompt)
                         + state_copy) as u64;
                 grouped_lease.block_lease = Some(block_lease);
-                (
-                    grouped_lease,
-                    Some(hit),
-                    hit_blocks,
-                    loaded,
-                    reconciled
-                        || matched_tokens >= transfer && coordinator.full_attention_is_cacheable(),
-                )
+                (grouped_lease, Some(hit), hit_blocks, loaded, no_read)
             }
             None => {
                 let free = grouped.capacity_bytes() - grouped.used_bytes();

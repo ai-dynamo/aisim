@@ -2223,55 +2223,67 @@ fn grouped_destination_waits_for_room_for_its_whole_prompt() {
 }
 
 #[test]
-fn grouped_destination_retries_when_an_activation_publishes_its_hit() {
-    // Two identical prompts of 81 tokens on a decode pool of 11 pages in
-    // block mode. A prefill rank without prefix caching and with room for
-    // both ends both prefills at 10 ms, so both loads arrive then. The first
-    // load takes 5 attention blocks and 1 state block. The second needs 7
-    // free pages for its whole prompt without a hit and finds 5, so it
-    // waits. The first load activates after the 1 ms handoff, at 11 ms, and
-    // publishes its 5 attention blocks. The second prompt then hits them and
-    // needs 1 attention block and 1 state block, so it is reserved at 11 ms,
-    // not when the first request finishes at 27 ms (11 ms and 8 decode passes
-    // of 2 ms).
-    let prompt: Vec<u32> = (0..81).collect();
-    let requests = ["first", "second"].map(|id| {
+fn grouped_destination_retries_when_the_matching_prefix_becomes_usable() {
+    // Both 81-token prompts reach the destination at 10 ms. The first
+    // load publishes five attention pages through token 80. Without a
+    // state group the queued repeat can reserve immediately. With Mamba,
+    // the new state becomes usable one scheduler step later (v0.31
+    // single_type_kv_cache_manager.py:1726–1734, 2044–2045).
+    let repeats = ["first", "second"].map(|id| {
         let mut request = request(id, 0.0, 81, 8);
-        request.input_token_ids = Some(prompt.clone());
+        request.input_token_ids = Some((0..81).collect());
         request
     });
-    let mut spec = small_grouped_pd_spec(requests.to_vec(), 11, Some(144));
-    let mut prefill = spec.engine["rank"].clone();
-    prefill["enable_prefix_caching"] = false.into();
-    prefill["prefix_match_unit"] = serde_json::Value::Null;
-    prefill["kv_cache_capacity_bytes"] = (64 * 100).into();
-    spec.engine["prefill"] = serde_json::json!({ "rank": prefill });
-    let mut missing = spec.clone();
-    missing.engine["rank"]["kv_transfer_bandwidth"] = 0.0001.into();
-    missing.engine["rank"]["kv_transfer_timing_mode"] = "destination_missing".into();
-    missing.engine["prefill"]["rank"]["kv_transfer_bandwidth"] = 0.0001.into();
-    missing.engine["prefill"]["rank"]["kv_transfer_timing_mode"] = "destination_missing".into();
-    let measured = Replayer::new(missing, ReplayEngineFactory::new())
-        .unwrap()
-        .run()
-        .unwrap();
-    let cold = record(&measured, "first");
-    let hit = record(&measured, "second");
-    let cold_reservation = cold.destination_reserved_ms.unwrap();
-    let cold_activation = cold.destination_activated_ms.unwrap();
-    assert!(cold_activation > cold_reservation + 1.0);
-    assert_eq!(hit.destination_reserved_ms, Some(cold_activation));
-    assert_eq!(hit.destination_activated_ms, hit.destination_reserved_ms);
-    let report = Replayer::new(spec, ReplayEngineFactory::new())
-        .unwrap()
-        .run()
-        .unwrap();
-    assert_eq!(report.request_counts.completed_requests, 2);
-    let (first, second) = (record(&report, "first"), record(&report, "second"));
-    assert_eq!(second.source_held_ms, Some(10.0));
-    assert_eq!(first.destination_activated_ms, Some(11.0));
-    assert_eq!(first.terminal_time_ms, 27.0);
-    assert_eq!(second.destination_reserved_ms, Some(11.0));
+    for with_state in [false, true] {
+        let mut spec = small_grouped_pd_spec(
+            repeats.to_vec(),
+            if with_state { 11 } else { 10 },
+            Some(144),
+        );
+        if !with_state {
+            spec.engine["rank"]["kv_cache_groups"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        }
+        let mut prefill = spec.engine["rank"].clone();
+        prefill["enable_prefix_caching"] = false.into();
+        prefill["prefix_match_unit"] = serde_json::Value::Null;
+        prefill["kv_cache_capacity_bytes"] = 6400.into();
+        spec.engine["prefill"] = serde_json::json!({ "rank": prefill });
+        for measured in [false, true] {
+            let mut replay = spec.clone();
+            if measured {
+                for rank in ["/rank", "/prefill/rank"] {
+                    let rank = replay.engine.pointer_mut(rank).unwrap();
+                    rank["kv_transfer_bandwidth"] = 0.0001.into();
+                    rank["kv_transfer_timing_mode"] = "destination_missing".into();
+                }
+            }
+            let report = Replayer::new(replay, ReplayEngineFactory::new())
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(report.request_counts.completed_requests, 2);
+            let first = record(&report, "first");
+            let repeat = record(&report, "second");
+            // Mamba backs the physical load off to 80: five attention pages
+            // plus one state page. Attention alone transfers all 81 in six pages.
+            let cold_delay = if measured { 6.0 } else { 1.0 };
+            let activation = 10.0 + cold_delay;
+            let repeat_reservation = activation + if with_state { 2.0 } else { 0.0 };
+            assert_eq!(first.destination_reserved_ms, Some(10.0));
+            assert_eq!(first.destination_activated_ms, Some(activation));
+            assert_eq!(first.terminal_time_ms, activation + 16.0);
+            assert_eq!(repeat.source_held_ms, Some(10.0));
+            assert_eq!(repeat.destination_reserved_ms, Some(repeat_reservation));
+            assert_eq!(
+                repeat.destination_activated_ms,
+                Some(repeat_reservation + if measured && with_state { 0.0 } else { 1.0 })
+            );
+            assert_eq!(repeat.decode_reused_input_tokens, Some(80));
+        }
+    }
 }
 
 #[test]
