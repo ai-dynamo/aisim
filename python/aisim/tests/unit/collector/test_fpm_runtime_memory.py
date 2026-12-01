@@ -1086,6 +1086,79 @@ def test_new_versions_observe_and_finalize_layer_strided_memory(tmp_path, monkey
     assert resolved["runtime_memory"]["kv_cache_bytes"] == 88 * 128
 
 
+@pytest.mark.parametrize(
+    "connector,layout,enabled,incompatible",
+    [
+        ("NixlPushConnector", "BLHNC", None, True),
+        ("NixlPushConnector", "BLHNC", True, True),
+        ("NixlPushConnector", "BLHNC", False, False),
+        ("NixlPushConnector", "BLHNC", 0, False),
+        ("NixlPushConnector", "BLHNC", "false", True),
+        ("NixlPushConnector", "LBNHC", True, False),
+        ("NixlPullConnector", "BLHNC", True, False),
+    ],
+)
+def test_detached_packed_push_compares_all_recorded_attention_backends(connector, layout, enabled, incompatible):
+    from aisim import _runtime
+
+    def observed(phase, backends):
+        worker = {
+            "kind": "worker",
+            "phase": phase,
+            "attention_backend": backends,
+            "cache": {"kv_cache_layout": layout},
+            "resolved_config": {
+                "kv_transfer_config": {
+                    "kv_connector": connector,
+                    "kv_buffer_device": "cuda",
+                    "kv_connector_extra_config": {} if enabled is None else {"enforce_handshake_compat": enabled},
+                }
+            },
+        }
+        return _runtime.GroupedPdObservation(phase, (json.dumps({"artifacts": [{"evidence": worker}]}), None, "auto"))
+
+    prefill = observed("prefill", ["FLASH_ATTN", "FLASHINFER"])
+    assert prefill.requirement(observed("decode", ["FLASHINFER", "FLASH_ATTN"])) is None
+    reason = prefill.requirement(observed("decode", ["FLASH_ATTN", "OTHER"]))
+    assert ("attention_backend" in (reason or "")) == incompatible
+
+
+def test_detached_grouped_model_uses_only_its_digest_bound_checkpoint(tmp_path):
+    from aisim import _runtime
+
+    checkpoint = tmp_path / "config.json"
+    checkpoint.write_text(
+        json.dumps({"model_type": "qwen2_vl", "text_config": {"num_attention_heads": 8, "hidden_size": 512}})
+    )
+    source = {
+        "launch": {
+            "model_config": {"path": str(checkpoint), "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest()}
+        },
+        "runtime_settings": {"model_config": {"hf_overrides": {}}},
+    }
+    captured = (json.dumps(source), None, "auto")
+    _runtime.GroupedPdObservation("prefill", captured)
+    checkpoint.write_text("{}")
+    with pytest.raises(ValueError, match="checkpoint config digest"):
+        _runtime.GroupedPdObservation("prefill", captured)
+    # A complete saved HF config without class-changing overrides provides the effective geometry itself.
+    saved = json.loads(captured[0])
+    saved["runtime_settings"]["model_config"].update(
+        trust_remote_code=False,
+        hf_config={
+            "model_type": "qwen2_vl",
+            "text_config": {"model_type": "qwen2", "num_attention_heads": 8, "hidden_size": 512},
+        },
+    )
+    known = _runtime.GroupedPdObservation("prefill", (json.dumps(saved), None, "auto"))
+    for head_size in (64, 128):
+        peer = {"runtime_settings": {"model_config": {"model_arch_config": {"head_size": head_size}}}}
+        decode = _runtime.GroupedPdObservation("decode", (json.dumps(peer), None, "auto"))
+        assert ("head_size" in (known.requirement(decode) or "")) == (head_size != 64)
+    checkpoint.unlink()
+    _runtime.GroupedPdObservation("prefill", captured)
+
+
 def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_roster(tmp_path, monkeypatch):
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
@@ -1105,6 +1178,10 @@ def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_r
     captured = (json.dumps(saved), None, "auto")
     recorded = ("bfloat16", "0.32.0", None, 4)
     assert _runtime.grouped_observation_requirement(captured, captured, recorded, recorded, 2) is None
+    # Keep the receipt and its digest intact, changing only the caller's selected deployment.
+    other_version = ("bfloat16", "0.33.0", None, 4)
+    with pytest.raises(ValueError, match="vllm_version"):
+        _runtime.GroupedPdObservation("decode", captured, other_version, 2)
     wrong_width = ("bfloat16", "0.32.0", None, 2)
     with pytest.raises(ValueError, match="worker roster"):
         _runtime.grouped_observation_requirement(captured, captured, wrong_width, wrong_width, 2)

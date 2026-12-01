@@ -1,0 +1,818 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub(super) fn folded<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    names
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// On 0.31 NIXL takes one name per distinct static attention class. The GPU
+/// runner uses the same layer getter unless FastPrefill substitutes a wrapper.
+/// Cacheless attention layers are absent from the GPU cache groups.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct ClassCount {
+    // Distinct class paths and distinct display names both bound the count below.
+    pub count: usize,
+    // Older records already distinguished complete static coverage from partial GPU groups.
+    pub complete: bool,
+    // The preceding compact writer retained only distinct dotted class paths.
+    // With no group strings left, that count has no verified upper bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_bound: Option<usize>,
+}
+
+impl ClassCount {
+    pub fn exact(self) -> bool {
+        self.upper_bound == Some(self.count)
+    }
+
+    pub fn observed(rank: &Value, names: &[String]) -> Option<Self> {
+        if names.is_empty()
+            || rank
+                .pointer("/resolved_config/cache_config/kv_sharing_fast_prefill")?
+                .as_bool()?
+        {
+            return None;
+        }
+        let context = rank
+            .pointer("/resolved_config/compilation_config/static_forward_context")?
+            .as_object()?;
+        // The observer initially stores these fields inside cache, then moves them
+        // to top-level for its indexed record. Either form can retain the full roster.
+        let nested = &rank["cache"]["attention_groups"];
+        let top = &rank["attention_groups"];
+        let nested_names = &rank["cache"]["attention_backends"];
+        if !nested.is_null() && !top.is_null() && nested != top
+            || !nested_names.is_null() && super::Worker::names(nested_names) != names
+        {
+            return None;
+        }
+        let groups = top.as_array().or_else(|| nested.as_array())?;
+        let mut layers = BTreeMap::new();
+        let mut classes = BTreeMap::<_, usize>::new();
+        let mut unidentified = 0;
+        for group in groups {
+            let id = group["kv_cache_group_id"].as_u64()?;
+            let group_layers = group["layer_names"].as_array()?;
+            if group_layers.is_empty() {
+                return None;
+            }
+            for layer in group_layers {
+                let layer = layer.as_str().filter(|s| super::known(s))?;
+                if layers.insert(layer, id).is_some() {
+                    return None;
+                }
+            }
+            if let Some(class) = group["backend_class"].as_str().filter(|s| s.contains('.')) {
+                *classes.entry(class).or_default() += 1;
+            } else {
+                unidentified += 1;
+            }
+        }
+        for path in ["/cache/groups", "/raw_cache_config/groups"] {
+            if let Some(groups) = rank.pointer(path) {
+                let mut physical = BTreeMap::new();
+                for (id, group) in groups.as_array()?.iter().enumerate() {
+                    for layer in group["layer_names"].as_array()? {
+                        if physical.insert(layer.as_str()?, id as u64).is_some() {
+                            return None;
+                        }
+                    }
+                }
+                if physical != layers {
+                    return None;
+                }
+            }
+        }
+        if context.len() != layers.len() || layers.keys().any(|name| !context.contains_key(*name)) {
+            return None;
+        }
+        // The worker keys classes by (module, qualname). The observer joined those two
+        // strings with a dot, so repeated paths can hide different importable classes.
+        let count = classes.len().max(names.len());
+        let upper = unidentified
+            + classes
+                .into_iter()
+                .map(|(path, groups)| groups.min(path.bytes().filter(|&c| c == b'.').count()))
+                .sum::<usize>();
+        (count <= upper).then_some(Self {
+            count,
+            complete: true,
+            upper_bound: Some(upper),
+        })
+    }
+}
+
+/// The oldest anonymous projection retained only the union of several workers' folded names.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Key<'a> {
+    pub names: &'a [String],
+    pub exact: bool,
+    pub subset: bool,
+    // None uses the distinct-name rule of 0.32 and 0.33.
+    pub classes: Option<ClassCount>,
+}
+
+impl Key<'_> {
+    pub fn fixed(&self) -> bool {
+        self.exact
+            && self
+                .classes
+                .is_none_or(|n| n.exact() && (n.count == self.names.len() || self.names.len() == 1))
+    }
+
+    /// Small former compact lists still have a finite set of possible original
+    /// strings. Every mandatory folded name contributed at least one spelling.
+    fn case_wires(&self, budget: &mut usize) -> Option<Vec<String>> {
+        if self.exact || self.subset || self.classes.is_some() {
+            return None;
+        }
+        if self.names.iter().map(|n| n.len() + 1).sum::<usize>() > *budget {
+            return None;
+        }
+        let mut possibilities = 1usize;
+        let mut spellings = Vec::new();
+        for name in self.names {
+            let letters = name.bytes().filter(u8::is_ascii_alphabetic).count();
+            // Four letters alone admit 65,535 nonempty subsets of spellings.
+            if letters >= 4 || name.len() > *budget {
+                return None;
+            }
+            let variants = 1usize << letters;
+            possibilities = possibilities.checked_mul((1 << variants) - 1)?;
+            if possibilities > 256 {
+                return None;
+            }
+            let mut group = vec![name.to_ascii_lowercase().into_bytes()];
+            for i in 0..name.len() {
+                if name.as_bytes()[i].is_ascii_alphabetic() {
+                    for id in 0..group.len() {
+                        let mut variant = group[id].clone();
+                        variant[i].make_ascii_uppercase();
+                        group.push(variant);
+                    }
+                }
+            }
+            spellings.push(
+                group
+                    .into_iter()
+                    .map(|v| String::from_utf8(v).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut remaining = *budget;
+        let mut wires = Vec::with_capacity(possibilities);
+        for mut choice in 0..possibilities {
+            let mut names = Vec::new();
+            for group in &spellings {
+                let members = (1 << group.len()) - 1;
+                let mask = (choice % members) + 1;
+                choice /= members;
+                for (i, name) in group.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        remaining = remaining.checked_sub(name.len() + 1)?;
+                        names.push(name.as_str());
+                    }
+                }
+            }
+            names.sort_unstable();
+            wires.push(names.join(","));
+        }
+        *budget = remaining;
+        Some(wires)
+    }
+
+    /// Enumerate assignments of extra classes to the observed names when the
+    /// complete count is known. Keep bulky or incomplete captures symbolic.
+    pub fn possible_wires(&self, budget: &mut usize) -> Option<Vec<String>> {
+        if self.classes.is_none() {
+            return self.case_wires(budget);
+        }
+        let classes = self.classes.filter(|c| c.exact() && !self.fixed())?;
+        let extra = classes.count.checked_sub(self.names.len())?;
+        if !self.exact || extra > *budget || self.names.is_empty() {
+            return None;
+        }
+        let mut assignments = vec![0; extra];
+        let mut wires = Vec::new();
+        let mut remaining = *budget;
+        loop {
+            let mut ids = assignments.iter().peekable();
+            let mut wire = String::new();
+            for (i, name) in self.names.iter().enumerate() {
+                let mut copies = 1;
+                while ids.next_if_eq(&&i).is_some() {
+                    copies += 1;
+                }
+                for _ in 0..copies {
+                    remaining = remaining.checked_sub(name.len() + 1)?;
+                    if !wire.is_empty() {
+                        wire.push(',');
+                    }
+                    wire.push_str(name);
+                }
+            }
+            wires.push(wire);
+            let Some(i) = assignments.iter().rposition(|&j| j + 1 < self.names.len()) else {
+                *budget = remaining;
+                return Some(wires);
+            };
+            if wires.len() == 256 {
+                return None;
+            }
+            let next = assignments[i] + 1;
+            assignments[i..].fill(next);
+        }
+    }
+
+    fn wire_names(&self) -> impl Iterator<Item = &str> {
+        let count = self.classes.map_or(self.names.len(), |n| n.count);
+        self.names.iter().cycle().take(count).map(String::as_str)
+    }
+
+    fn wire_bytes(&self) -> impl Iterator<Item = u8> {
+        self.wire_names()
+            .flat_map(|n| n.bytes().chain(std::iter::once(b',')))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.fixed() && other.fixed() {
+            // Compare joined bytes, since display names can themselves contain commas.
+            if let ([a], [b]) = (self.names, other.names) {
+                let length = |k: &Self| {
+                    (k.names[0].len() as u128 + 1) * k.classes.map_or(1, |n| n.count) as u128
+                };
+                // Repeated strings of equal length match exactly when their periods commute.
+                return length(self) == length(other) && format!("{a},{b}") == format!("{b},{a}");
+            }
+            return self.wire_bytes().eq(other.wire_bytes());
+        }
+        let case_known = self.exact && other.exact;
+        let components = |names: &[String]| {
+            names
+                .iter()
+                .flat_map(|n| {
+                    n.split(',').map(|s| {
+                        if case_known {
+                            s.to_owned()
+                        } else {
+                            s.to_ascii_lowercase()
+                        }
+                    })
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let a = components(self.names);
+        let b = components(other.names);
+        // Membership of each comma-delimited component survives case folding.
+        let possible = match (self.subset, other.subset) {
+            (true, true) => !a.is_disjoint(&b),
+            (true, false) => b.is_subset(&a),
+            (false, true) => a.is_subset(&b),
+            (false, false) => a == b,
+        };
+        if !possible {
+            return false;
+        }
+        let same_count_possible = |a: &Self, b: &Self| {
+            // Only an exact wire or a verified complete class inventory sets an upper bound.
+            let max = if a.fixed() {
+                Some(a.classes.map_or(a.names.len(), |n| n.count))
+            } else {
+                a.classes.and_then(|n| n.upper_bound)
+            };
+            let min = b
+                .classes
+                .map_or(if b.subset { 1 } else { b.names.len() }, |n| n.count);
+            max.is_none_or(|upper| upper >= min)
+        };
+        if !self
+            .names
+            .iter()
+            .chain(other.names)
+            .any(|n| n.contains(','))
+        {
+            return same_count_possible(self, other) && same_count_possible(other, self);
+        }
+        if self.names == other.names
+            && same_count_possible(self, other)
+            && same_count_possible(other, self)
+            || self.subset && other.subset && self.names.iter().any(|n| other.names.contains(n))
+        {
+            return true;
+        }
+        if !component_counts_fit(self, other) || !compatible_ends(self, other) {
+            return false;
+        }
+        if let Some(equal) = historical_wires_overlap(self, other) {
+            return equal;
+        }
+        possible_join(self, other)
+    }
+}
+
+/// Complete 0.31 inventories can encode many sorted wires when several classes
+/// share a name. Advance all of them over the same comma-delimited components;
+/// each name must occur once and only the remaining classes can repeat it.
+pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
+    if keys.len() < 2 {
+        return true;
+    }
+    // Without embedded commas the wire uniquely determines its names and class count.
+    if keys
+        .iter()
+        .all(|key| key.names.iter().all(|n| !n.contains(',')))
+    {
+        let first = keys.first().unwrap();
+        let minimum = keys
+            .iter()
+            .map(|key| key.classes.unwrap().count)
+            .max()
+            .unwrap();
+        return keys.iter().all(|key| {
+            key.names == first.names
+                && key
+                    .classes
+                    .unwrap()
+                    .upper_bound
+                    .is_none_or(|max| minimum <= max)
+        });
+    }
+    let mut budget = 65_536usize;
+    let mut inventories = Vec::new();
+    for key in keys {
+        let mut names = Vec::new();
+        for name in key.names {
+            let Some(left) = budget.checked_sub(name.len() + 1) else {
+                return true;
+            };
+            budget = left;
+            names.push(name.split(',').collect::<Vec<_>>());
+        }
+        inventories.push((names, key.classes.unwrap()));
+    }
+    // Each position records the name, its next component, and the number of
+    // classes consumed including this name. Equal positions share all suffixes.
+    let mut pending = vec![vec![vec![(0usize, 0usize, 1usize)]; keys.len()]];
+    let mut visited = BTreeSet::new();
+    while let Some(workers) = pending.pop() {
+        // Different common prefixes can leave every worker at the same positions.
+        // Those prefixes have exactly the same possible continuations.
+        if !visited.insert(workers.clone()) {
+            continue;
+        }
+        if workers
+            .iter()
+            .zip(&inventories)
+            .all(|(states, (names, _))| states.iter().any(|&(name, _, _)| name == names.len()))
+        {
+            return true;
+        }
+        let mut common = BTreeMap::<_, Vec<Vec<_>>>::new();
+        for (w, (states, (names, bounds))) in workers.iter().zip(&inventories).enumerate() {
+            let mut next = BTreeMap::<_, Vec<_>>::new();
+            for &(i, part, used) in states {
+                let Some(left) = budget.checked_sub(1) else {
+                    // Large ambiguous archives keep their possible common wire.
+                    return true;
+                };
+                budget = left;
+                let Some(name) = names.get(i) else { continue };
+                let positions = next.entry(name[part]).or_default();
+                if part + 1 < name.len() {
+                    positions.push((i, part + 1, used));
+                } else {
+                    // An older observation only bounded the count below. Once that
+                    // minimum is met, further repeats have identical continuations.
+                    let next_count = if bounds.upper_bound.is_some() {
+                        used.saturating_add(1)
+                    } else {
+                        used.saturating_add(1).min(bounds.count)
+                    };
+                    if bounds
+                        .upper_bound
+                        .is_none_or(|max| max - used > names.len() - i - 1)
+                    {
+                        positions.push((i, 0, next_count));
+                    }
+                    if i + 1 < names.len() {
+                        positions.push((i + 1, 0, next_count));
+                    } else if used >= bounds.count {
+                        positions.push((names.len(), 0, used));
+                    }
+                }
+            }
+            for positions in next.values_mut() {
+                positions.sort_unstable();
+                positions.dedup();
+            }
+            if w == 0 {
+                common.extend(next.into_iter().map(|(part, states)| (part, vec![states])));
+            } else {
+                common.retain(|part, workers| {
+                    next.remove(part).is_some_and(|states| {
+                        workers.push(states);
+                        true
+                    })
+                });
+            }
+            if common.is_empty() {
+                break;
+            }
+        }
+        pending.extend(common.into_values());
+    }
+    false
+}
+
+fn historical_wires_overlap(left: &Key, right: &Key) -> Option<bool> {
+    if left.exact || right.exact {
+        return None;
+    }
+    let mut budget = 65_536;
+    let a = left.case_wires(&mut budget)?;
+    let mut b = right.case_wires(&mut budget)?;
+    b.sort_unstable();
+    Some(a.iter().any(|wire| b.binary_search(wire).is_ok()))
+}
+
+// Each required name contributes its comma-delimited components at least once.
+// With deduplication by display name, a folded name has at most two spellings
+// per ASCII letter. Bounds on a component survive unrelated names in the wire.
+fn component_counts_fit(left: &Key, right: &Key) -> bool {
+    fn bounds(key: &Key) -> BTreeMap<String, (usize, usize)> {
+        let mut bounds = BTreeMap::new();
+        for name in key.names {
+            let copies = match key.classes {
+                Some(c) => c.upper_bound.unwrap_or(usize::MAX),
+                None if key.exact => 1,
+                None => {
+                    let letters = name.bytes().filter(u8::is_ascii_alphabetic).count();
+                    1usize
+                        .checked_shl(letters.min(usize::BITS as usize) as u32)
+                        .unwrap_or(usize::MAX)
+                }
+            };
+            for part in name.split(',') {
+                let (min, max) = bounds
+                    .entry(part.to_ascii_lowercase())
+                    .or_insert((0usize, 0usize));
+                *min += usize::from(!key.subset);
+                *max = max.saturating_add(copies);
+            }
+        }
+        bounds
+    }
+    let a = bounds(left);
+    let b = bounds(right);
+    let fits = |(part, (min, _)): (&String, &(usize, usize)),
+                other: &BTreeMap<String, (usize, usize)>| {
+        *min <= other.get(part).map_or(0, |(_, max)| *max)
+    };
+    a.iter().all(|entry| fits(entry, &b)) && b.iter().all(|entry| fits(entry, &a))
+}
+
+// Within an independent set of components, a singleton can contribute only
+// entire repeats of the same sequence. All names here are mandatory and folded.
+fn permits_single_name(one: &[&str], other: &[&str]) -> bool {
+    let [atom] = one else { return true };
+    let pattern: Vec<_> = atom.split(',').collect();
+    if pattern.len() == 1 {
+        return true;
+    }
+    let words: Vec<Vec<_>> = other.iter().map(|n| n.split(',').collect()).collect();
+    // The search below visits each (starting offset, component) at most once
+    // per name. Leave larger uncertain projections to the other linear checks.
+    if pattern
+        .len()
+        .saturating_mul(words.iter().map(Vec::len).sum())
+        > 8192
+    {
+        return true;
+    }
+    let mut forward = vec![Vec::new(); pattern.len()];
+    let mut reverse = forward.clone();
+    let mut offsets = Vec::new();
+    for word in words {
+        let mut starts = Vec::new();
+        for start in 0..pattern.len() {
+            if word
+                .iter()
+                .enumerate()
+                .all(|(i, part)| *part == pattern[(start + i) % pattern.len()])
+            {
+                let end = (start + word.len()) % pattern.len();
+                forward[start].push(end);
+                reverse[end].push(start);
+                starts.push((start, end));
+            }
+        }
+        if starts.is_empty() {
+            return false;
+        }
+        offsets.push(starts);
+    }
+    fn reachable(graph: &[Vec<usize>]) -> Vec<bool> {
+        let mut seen = vec![false; graph.len()];
+        seen[0] = true;
+        let mut pending = vec![0];
+        while let Some(node) = pending.pop() {
+            for &next in &graph[node] {
+                if !seen[next] {
+                    seen[next] = true;
+                    pending.push(next);
+                }
+            }
+        }
+        seen
+    }
+    // Every mandatory name must occur on a walk from the start of the
+    // singleton to another complete repetition. Its casing and order may be lost.
+    let from_start = reachable(&forward);
+    let to_start = reachable(&reverse);
+    offsets.iter().all(|edges| {
+        edges
+            .iter()
+            .any(|&(start, end)| from_start[start] && to_start[end])
+    })
+}
+
+// Removing an independent set of comma-delimited components from either wire
+// preserves the order of everything else. Each remaining mandatory component
+// group must have a possible common first and last word, however names were cased.
+fn compatible_ends(left: &Key, right: &Key) -> bool {
+    let lowercase = |k: &Key| {
+        k.names
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let a = lowercase(left);
+    let b = lowercase(right);
+    fn ends(names: &[String], first: bool) -> BTreeSet<&str> {
+        names
+            .iter()
+            .map(|n| {
+                let mut parts = n.split(',');
+                if first {
+                    parts.next().unwrap()
+                } else {
+                    parts.next_back().unwrap()
+                }
+            })
+            .collect()
+    }
+    let first = &ends(&a, true) & &ends(&b, true);
+    let last = &ends(&a, false) & &ends(&b, false);
+    if first.is_empty() || last.is_empty() {
+        return false;
+    }
+    if left.subset || right.subset {
+        return true;
+    }
+    let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut names = [BTreeMap::new(), BTreeMap::new()];
+    for (index, workers) in names.iter_mut().zip([&a, &b]) {
+        for name in workers {
+            let mut parts = name.split(',');
+            let head = parts.next().unwrap();
+            index
+                .entry(head)
+                .or_insert_with(Vec::new)
+                .push(name.as_str());
+            links.entry(head).or_default();
+            for part in parts {
+                links.entry(head).or_default().push(part);
+                links.entry(part).or_default().push(head);
+            }
+        }
+    }
+    let mut differing = [Vec::new(), Vec::new()];
+    while let Some((word, mut pending)) = links.pop_first() {
+        let mut has_first = first.contains(word);
+        let mut has_last = last.contains(word);
+        let mut component = vec![word];
+        while let Some(next) = pending.pop() {
+            if let Some(mut neighbors) = links.remove(next) {
+                pending.append(&mut neighbors);
+                has_first |= first.contains(next);
+                has_last |= last.contains(next);
+                component.push(next);
+            }
+        }
+        let [left, right] = names.each_mut().map(|index| {
+            component
+                .iter()
+                .filter_map(|word| index.remove(word))
+                .flatten()
+                .collect::<Vec<_>>()
+        });
+        if !has_first
+            || !has_last
+            || !permits_single_name(&left, &right)
+            || !permits_single_name(&right, &left)
+        {
+            return false;
+        }
+        if left != right {
+            differing[0].extend(left.into_iter().map(str::to_owned));
+            differing[1].extend(right.into_iter().map(str::to_owned));
+        }
+    }
+    if !left.exact
+        && !right.exact
+        && !differing[0].is_empty()
+        && (differing[0].len() < a.len() || differing[1].len() < b.len())
+    {
+        // Deleting disjoint complete names preserves the relative order and
+        // spelling of all remaining components in a possible shared wire.
+        let [a, b] = &differing;
+        let reduced_left = Key { names: a, ..*left };
+        let reduced_right = Key { names: b, ..*right };
+        if historical_wires_overlap(&reduced_left, &reduced_right) == Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Default)]
+struct Prefix {
+    wire: String,
+    last: usize,
+    used: u64,
+    count: usize,
+}
+
+impl Prefix {
+    fn complete(&self, key: &Key) -> bool {
+        !self.wire.is_empty()
+            && (key.fixed() || key.subset || self.used.count_ones() as usize == key.names.len())
+            && key.classes.is_none_or(|n| self.count >= n.count)
+    }
+}
+
+// Walk both partitions of the same wire string, extending only its shorter prefix.
+// Against an exact peer the substrings give the original spelling and sort order.
+// Two lossy peers can only exclude an order when the smallest case spelling of one
+// name already sorts after the largest spelling of the next. Case and multiplicity
+// were both lost. Keep the match inconclusive when the bounded exclusions run out.
+fn possible_join(left: &Key, right: &Key) -> bool {
+    let keys = [left, right];
+    const MAX_WIRE: usize = 4096;
+    if keys.iter().any(|k| {
+        (!k.fixed() && k.names.len() > 64)
+            || k.classes.is_some_and(|n| {
+                n.count > MAX_WIRE
+                    || k.names.len() == 1 && n.count.saturating_mul(k.names[0].len() + 1) > MAX_WIRE
+            })
+            || k.names.iter().map(String::len).sum::<usize>() + k.names.len() > MAX_WIRE
+    }) {
+        return true;
+    }
+    let fixed = |k: &Key| {
+        if k.fixed() {
+            Prefix {
+                wire: k.wire_names().collect::<Vec<_>>().join(","),
+                count: k.classes.map_or(k.names.len(), |n| n.count),
+                ..Default::default()
+            }
+        } else {
+            Prefix::default()
+        }
+    };
+    let mut pending = VecDeque::from([[fixed(left), fixed(right)]]);
+    let mut steps = 0;
+    while let Some(parts) = pending.pop_front() {
+        if parts[0].wire == parts[1].wire && parts.iter().zip(keys).all(|(p, k)| p.complete(k)) {
+            return true;
+        }
+        let i = if left.fixed() || !right.fixed() && parts[1].wire.len() < parts[0].wire.len() {
+            1
+        } else {
+            0
+        };
+        let current = &parts[i];
+        let peer = &parts[1 - i];
+        let start = current.wire.len() + usize::from(!current.wire.is_empty());
+        if keys[i]
+            .classes
+            .and_then(|n| n.upper_bound)
+            .is_some_and(|maximum| current.count >= maximum)
+            || keys[1 - i].fixed() && start >= peer.wire.len()
+        {
+            continue;
+        }
+        for (id, name) in keys[i].names.iter().enumerate() {
+            steps += 1;
+            if steps > 8192 {
+                return true;
+            }
+            let fixed_peer = keys[1 - i].fixed();
+            let case_known = keys.iter().all(|k| k.exact);
+            let folded;
+            let candidate = if fixed_peer {
+                let Some(actual) = peer.wire.get(start..start + name.len()).filter(|s| {
+                    if keys[i].exact {
+                        *s == name
+                    } else {
+                        s.eq_ignore_ascii_case(name)
+                    }
+                }) else {
+                    continue;
+                };
+                actual
+            } else if case_known {
+                name
+            } else {
+                folded = name.to_ascii_lowercase();
+                &folded
+            };
+            if !current.wire.is_empty() {
+                let last = &current.wire[current.last..];
+                let increasing = if fixed_peer || case_known {
+                    last.cmp(candidate)
+                } else {
+                    last.to_ascii_uppercase().as_str().cmp(candidate)
+                };
+                if increasing.is_gt() || increasing.is_eq() && keys[i].classes.is_none() {
+                    continue;
+                }
+            }
+            let mut next = current.clone();
+            if start != 0 {
+                next.wire.push(',')
+            }
+            next.last = start;
+            next.wire.push_str(candidate);
+            next.used |= 1 << id;
+            next.count += 1;
+            let (short, long) = if next.wire.len() <= peer.wire.len() {
+                (&next.wire, &peer.wire)
+            } else {
+                (&peer.wire, &next.wire)
+            };
+            if !short.is_empty()
+                && !(short == long
+                    || long
+                        .strip_prefix(short)
+                        .is_some_and(|tail| tail.starts_with(',')))
+            {
+                continue;
+            }
+            if next.wire.len() > MAX_WIRE || pending.len() >= 256 {
+                return true;
+            }
+            let mut pair = parts.clone();
+            pair[i] = next;
+            pending.push_back(pair);
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_historical_compounds_keep_mandatory_component_order() {
+        let mut left: Vec<_> = (0..64).map(|i| format!("q{i:02}")).collect();
+        left.push("shared,custom".into());
+        let mut right = left.clone();
+        left.push("kv,index".into());
+        right.push("index,kv".into());
+        left.sort();
+        right.sort();
+        let old = |names| Key {
+            names,
+            exact: false,
+            subset: false,
+            classes: None,
+        };
+        assert!(!old(&left).overlaps(&old(&right)));
+        assert!(old(&left).overlaps(&old(&left)));
+    }
+
+    #[test]
+    fn a_long_name_can_remain_ambiguous_after_the_original_case_was_lost() {
+        let suffix = "z".repeat(50_000);
+        let left = [format!("{suffix},v"), "u".into()];
+        let right = [format!("u,{suffix}"), "v".into()];
+        let key = |names| Key {
+            names,
+            exact: false,
+            subset: false,
+            classes: None,
+        };
+        assert!(key(&left).overlaps(&key(&right)));
+    }
+}

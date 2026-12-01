@@ -160,7 +160,7 @@ def _finalize_args(case, target, *, include_report=True):
     ]
 
 
-@pytest.mark.parametrize("mutation", ["stale_report", "forged_status"])
+@pytest.mark.parametrize("mutation", ["stale_report", "forged_status", "worker_digest"])
 def test_checkpoint_acceptance_verifies_quality_without_prior_runtime_probe(assessed_collection, tmp_path, mutation):
     case = assessed_collection
     _assess(case, "failed" if mutation == "forged_status" else "passed")
@@ -172,6 +172,10 @@ def test_checkpoint_acceptance_verifies_quality_without_prior_runtime_probe(asse
     assert "runtime_probe" not in manifest
     if mutation == "stale_report":
         case["report"].write_text(case["report"].read_text() + "\n")
+    elif mutation == "worker_digest":
+        assert manifest["observation_provenance"] == "source_references_v2"
+        manifest["worker_observation_digests"][0] = "0" * 64
+        payload["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]["provenance"] = json.dumps(manifest)
     else:
         manifest["collection_quality"]["status"] = "passed"
         payload["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]["provenance"] = json.dumps(manifest)

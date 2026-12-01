@@ -9,6 +9,7 @@
 //! <https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5>
 //! See THIRD_PARTY_NOTICES.md for upstream paths and the Apache-2.0 license.
 
+mod backend_names;
 mod heads;
 mod layout;
 mod registry;
@@ -29,6 +30,46 @@ const FINALIZATION: &str = "aisimulate-onboarding-finalization/v1";
 const PROBE_FAMILY: &str = "aisimulate-onboarding-runtime-probe/";
 const UNIFORM_SPEC: &str = "vllm.v1.kv_cache_interface.UniformTypeKVCacheSpecs";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackendNameRule {
+    Unspecified,
+    DistinctClasses,
+    DistinctNames,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackendNameSource {
+    Declared,
+    StaticContext,
+}
+
+fn physical_observation(entry: &Value) -> bool {
+    matches!(
+        entry["source"].as_str(),
+        Some("runtime_observations" | "vllm_initialized_cache")
+    )
+}
+
+// The v1 settings writer saved physical names alongside these two filtered
+// configuration sections, without an outer source label or worker coordinates.
+fn v1_backend_settings(entry: &Value) -> bool {
+    entry["runtime_settings"]
+        .as_object()
+        .is_some_and(|settings| {
+            settings.iter().all(|(section, values)| {
+                let keys: &[&str] = match section.as_str() {
+                    "model_config" => &["model", "dtype"],
+                    "cache_config" => &["cache_dtype"],
+                    _ => return false,
+                };
+                values
+                    .as_object()
+                    .is_some_and(|v| v.keys().all(|k| keys.contains(&k.as_str())))
+            })
+        })
+}
+
 fn conflict(field: &str) -> AicError {
     AicError::InvalidEngineConfig(format!(
         "grouped {field} conflicts with observed runtime settings"
@@ -37,6 +78,83 @@ fn conflict(field: &str) -> AicError {
 
 fn known(value: &str) -> bool {
     !value.trim().is_empty() && !value.eq_ignore_ascii_case("unknown")
+}
+
+fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError> {
+    let text = provenance.unwrap_or_default();
+    let json = text
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text);
+    match serde_json::from_str(json) {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if text
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .starts_with(['{', '[']) =>
+        {
+            Err(AicError::InvalidEngineConfig(format!(
+                "invalid structured runtime memory provenance: {error}"
+            )))
+        }
+        Err(_) => Ok(None), // Archived provenance may be free text.
+    }
+}
+
+/// Match the importer’s Kubernetes mount and revision-bound Hugging Face snapshot aliases.
+fn matches_launched_model(actual: &str, public: &str, launch: &Value) -> bool {
+    use std::path::{Component, Path};
+
+    if let Some(cache) = launch
+        .pointer("/deployment/model_cache")
+        .and_then(Value::as_str)
+        && !cache.is_empty()
+    {
+        let parts: Vec<_> = cache.split(':').collect();
+        if launch
+            .pointer("/deployment/executor")
+            .and_then(Value::as_str)
+            != Some("kubernetes")
+            || parts[0].is_empty()
+        {
+            return false;
+        }
+        match parts.as_slice() {
+            [_] | [_, ""] | [_, "", ""] => {}
+            [_, mount, subpath] if !mount.is_empty() && !subpath.is_empty() => {
+                let relative = Path::new(subpath);
+                return !relative.is_absolute()
+                    && !relative.components().any(|c| c == Component::ParentDir)
+                    && Path::new(actual) == Path::new(mount).join(relative);
+            }
+            _ => return false,
+        }
+    }
+    if actual == public {
+        return true;
+    }
+    let Some(revision) = launch
+        .pointer("/identity/model_revision")
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let valid_name = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    let path = Path::new(actual);
+    let repo = format!("models--{}", public.replace('/', "--"));
+    public.split('/').count() <= 2
+        && public.split('/').all(valid_name)
+        && !public.contains("--")
+        && !public.contains("..")
+        && revision.len() == 40
+        && revision.bytes().all(|c| c.is_ascii_hexdigit())
+        && path.is_absolute()
+        && !path.components().any(|c| c == Component::ParentDir)
+        && path.ends_with(Path::new(&repo).join("snapshots").join(revision))
 }
 
 fn record(slot: &mut Option<String>, value: Option<&str>, field: &str) -> Result<(), AicError> {
@@ -116,6 +234,8 @@ impl TransferMode {
 pub(crate) struct TransferMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_mode: Option<TransferMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enforce_handshake_compat: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     num_hidden_layers: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +324,17 @@ impl TransferMetadata {
             && text.fields["is_heterogeneous"] != true;
         let mut facts = Self {
             transfer_mode: TransferMode::configured(config),
+            // vLLM tests the JSON option directly in Python's `if enforce_compat_hash`.
+            enforce_handshake_compat: config
+                .pointer("/kv_transfer_config/kv_connector_extra_config/enforce_handshake_compat")
+                .map(|value| match value {
+                    Value::Null => false,
+                    Value::Bool(value) => *value,
+                    Value::Number(number) => number.as_f64() != Some(0.0),
+                    Value::String(value) => !value.is_empty(),
+                    Value::Array(value) => !value.is_empty(),
+                    Value::Object(value) => !value.is_empty(),
+                }),
             num_hidden_layers: resolved["total_num_hidden_layers"]
                 .as_u64()
                 .or(configured_layers)
@@ -315,6 +446,11 @@ impl TransferMetadata {
 
     fn merge(&mut self, other: &Self) -> Result<(), AicError> {
         merge_observed(
+            &mut self.enforce_handshake_compat,
+            other.enforce_handshake_compat,
+            "enforce_handshake_compat",
+        )?;
+        merge_observed(
             &mut self.transfer_mode,
             other.transfer_mode,
             "transfer_mode",
@@ -421,11 +557,32 @@ pub(crate) struct Worker {
     #[serde(skip_serializing_if = "Option::is_none")]
     dp_rank: Option<u64>,
     phase: Option<String>,
+    // The old compact format lowercased these names. Keep them for configured backend selectors.
     backends: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    recorded_backend_sets: BTreeSet<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_class_count: Option<backend_names::ClassCount>,
+    // An external worker may directly declare its selected NIXL backend names.
+    // The standard observer reports physical cache groups and can omit cacheless layers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_name_source: Option<BackendNameSource>,
+    #[serde(skip)]
+    first_backend_names: Option<BTreeSet<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_version: Option<String>,
+    // A repeated worker can narrow the possible first backend without changing its recorded packed hash.
+    #[serde(skip)]
+    packed_backends: Option<Vec<String>>,
+    // Older summaries can omit the phase boundaries between several workers' backend lists.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unphased_backend_sets: BTreeSet<Vec<String>>,
+    // An old anonymous projection can contain only the union, with the worker boundaries lost.
+    #[serde(skip)]
+    unphased_backend_union: bool,
     kv_cache_layout: Option<Layouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_cache_layout: Option<Layouts>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     host_buffer: Option<bool>,
     use_mla: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -449,11 +606,39 @@ impl Worker {
             else {
                 return Vec::new();
             };
-            names.push(name.to_ascii_lowercase());
+            names.push(name.to_owned());
         }
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    fn with_backend_sets(sets: BTreeSet<Vec<String>>, unphased: bool) -> Self {
+        let first: BTreeSet<_> = sets.iter().flatten().cloned().collect();
+        let backends: Vec<_> = backend_names::folded(first.iter());
+        let unphased_backend_sets = if unphased && first.len() > 1 {
+            sets.iter()
+                .map(|s| backend_names::folded(s.iter()))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        Self {
+            backends,
+            recorded_backend_sets: sets,
+            first_backend_names: (!first.is_empty()).then_some(first),
+            unphased_backend_sets,
+            ..Default::default()
+        }
+    }
+
+    fn with_backends(value: &Value) -> Self {
+        let names = Self::names(value);
+        if names.is_empty() {
+            Self::default()
+        } else {
+            Self::with_backend_sets(BTreeSet::from([names]), false)
+        }
     }
 
     fn observed(rank: &Value, architecture: Option<&str>) -> Result<Self, AicError> {
@@ -481,7 +666,8 @@ impl Worker {
         let host = config
             .pointer("/kv_transfer_config/kv_buffer_device")
             .and_then(Value::as_str)
-            == Some("cpu");
+            .filter(|device| known(device))
+            .map(|device| device == "cpu");
         let raw_groups = rank["raw_cache_config"]["groups"].as_array();
         let mla_groups = groups.is_some_and(|groups| {
             !groups.is_empty()
@@ -536,7 +722,7 @@ impl Worker {
             layout::nemotron_state_regions(
                 rank,
                 g,
-                host,
+                host != Some(false),
                 metadata.registered_layers.as_ref(),
                 &mut metadata.measured_state_layers,
             )
@@ -559,18 +745,18 @@ impl Worker {
             return Err(conflict("kv_cache_layout"));
         }
         let layout = named.or(physical);
-        Ok(Self {
+        let mut worker = Self {
             metadata,
             tp_rank: rank["tp_rank"].as_u64(),
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
-            backends: Self::names(&rank["attention_backend"]),
             gpu_cache_layout: layout.clone(),
-            host_buffer: Some(host),
-            kv_cache_layout: if host && use_mla != Some(true) {
+            host_buffer: host,
+            kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
                 layout.and_then(|v| {
-                    // Unknown MLA status also permits the unchanged GPU layout.
-                    let permute = if use_mla.is_none() && permute == Some(true) {
+                    // An unknown buffer device or MLA status also permits the unchanged GPU layout.
+                    let permute = if (use_mla.is_none() || host.is_none()) && permute == Some(true)
+                    {
                         None
                     } else {
                         permute
@@ -596,7 +782,35 @@ impl Worker {
                         .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
                         .and_then(Value::as_bool)
                         == Some(false)),
-        })
+            ..Self::with_backends(
+                rank.get("attention_backend")
+                    .filter(|name| !name.is_null())
+                    .unwrap_or(&rank["cache"]["attention_backends"]),
+            )
+        };
+        if worker.is_bare_backend_list() {
+            // Fresh raw evidence identifies this as one worker, even without its coordinates.
+            worker.unphased_backend_sets.insert(worker.backends.clone());
+        }
+        Ok(worker)
+    }
+
+    fn is_bare_backend_list(&self) -> bool {
+        self.first_backend_names
+            .as_ref()
+            .map_or(self.backends.len(), BTreeSet::len)
+            > 1
+            && self.phase.is_none()
+            && self.tp_rank.is_none()
+            && self
+                == &Self {
+                    backends: self.backends.clone(),
+                    recorded_backend_sets: self.recorded_backend_sets.clone(),
+                    backend_class_count: self.backend_class_count,
+                    backend_name_source: self.backend_name_source,
+                    first_backend_names: self.first_backend_names.clone(),
+                    ..Self::default()
+                }
     }
 
     fn named_layout(rank: &Value) -> Result<Option<Layouts>, AicError> {
@@ -648,13 +862,37 @@ impl Worker {
 
     fn combine(&mut self, other: &Self) -> Result<(), AicError> {
         self.metadata.merge(&other.metadata)?;
+        if other.has_backend_inventory() && other.recorded_backend_sets.len() == 1 {
+            if self.has_backend_inventory() && self.recorded_backend_sets.len() == 1 {
+                if self.recorded_backend_sets != other.recorded_backend_sets {
+                    return Err(conflict("attention_backend"));
+                }
+            } else {
+                // Keep the first complete declaration across repeats with missing names.
+                self.recorded_backend_sets
+                    .clone_from(&other.recorded_backend_sets);
+                self.backend_name_source = other.backend_name_source;
+                self.backend_class_count = other.backend_class_count;
+            }
+        }
+        if let Some(first) = &mut self.first_backend_names {
+            first.retain(|name| other.could_be_first(name));
+        } else if let Some(first) = &other.first_backend_names {
+            self.first_backend_names = Some(
+                first
+                    .iter()
+                    .filter(|n| self.could_be_first(n))
+                    .cloned()
+                    .collect(),
+            );
+        }
         if self.backends.is_empty() {
             self.backends.clone_from(&other.backends);
-        } else if !other.backends.is_empty() && self.backends != other.backends {
-            // These are all initialized backend names, not alternative
-            // selections. An intersection would erase conflicting evidence
-            // before the packed-Push connector compares the complete set.
-            return Err(conflict("attention_backend"));
+        } else if !other.backends.is_empty() {
+            self.backends.retain(|name| other.backends.contains(name));
+            if self.backends.is_empty() {
+                return Err(conflict("attention_backend"));
+            }
         }
         for (ours, theirs) in [
             (&mut self.kv_cache_layout, &other.kv_cache_layout),
@@ -663,14 +901,7 @@ impl Worker {
             if let Some(theirs) = theirs {
                 *ours = Some(match ours {
                     None => theirs.clone(),
-                    Some(ours) => Layouts::from_names(
-                        ours.names()
-                            .iter()
-                            .filter(|n| theirs.names().contains(n))
-                            .cloned()
-                            .collect(),
-                    )
-                    .ok_or_else(|| conflict("kv_cache_layout"))?,
+                    Some(ours) => ours.intersect(theirs)?,
                 });
             }
         }
@@ -696,15 +927,127 @@ impl Worker {
         Ok(())
     }
 
-    fn excludes_backend(&self, peer: &Self) -> bool {
-        // The probe sorts mixed layers, losing vLLM's first registered backend. Disjoint names
-        // exclude both a common first backend and the packed connector's sorted, joined name.
+    fn could_be_first(&self, name: &str) -> bool {
+        self.first_backend_names.as_ref().map_or_else(
+            || {
+                self.backends.is_empty()
+                    || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
+            },
+            |first| first.contains(name),
+        )
+    }
+
+    fn has_backend_inventory(&self) -> bool {
+        self.backend_name_source.is_some() || self.backend_class_count.is_some_and(|n| n.complete)
+    }
+
+    fn selected_names_known(&self, rule: BackendNameRule) -> bool {
+        rule == BackendNameRule::Unspecified || self.has_backend_inventory()
+    }
+
+    fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
+        if checked {
+            if !self.selected_names_known(rule) || !peer.selected_names_known(rule) {
+                return false;
+            }
+            if let Some(first) = &self.first_backend_names {
+                return !first.iter().any(|name| peer.could_be_first(name));
+            }
+            if let Some(first) = &peer.first_backend_names {
+                return !first.iter().any(|name| self.could_be_first(name));
+            }
+        }
         !self.backends.is_empty()
             && !peer.backends.is_empty()
             && !self
                 .backends
                 .iter()
                 .any(|name| peer.backends.contains(name))
+    }
+
+    fn packed_keys(&self, rule: BackendNameRule) -> Vec<backend_names::Key<'_>> {
+        use backend_names::Key;
+        if !self.selected_names_known(rule) {
+            return Vec::new();
+        }
+        let classes = |min| {
+            (rule == BackendNameRule::DistinctClasses).then(|| {
+                self.backend_class_count
+                    .unwrap_or(backend_names::ClassCount {
+                        count: min,
+                        complete: false,
+                        upper_bound: None,
+                    })
+            })
+        };
+        let exact = !self.recorded_backend_sets.is_empty();
+        let sets = if exact {
+            &self.recorded_backend_sets
+        } else {
+            &self.unphased_backend_sets
+        };
+        let mut keys = if sets.is_empty() {
+            vec![Key {
+                names: self.packed_backends.as_ref().unwrap_or(&self.backends),
+                exact: false,
+                subset: self.unphased_backend_union,
+                classes: classes(if self.unphased_backend_union {
+                    1
+                } else {
+                    self.packed_backends
+                        .as_ref()
+                        .unwrap_or(&self.backends)
+                        .len()
+                }),
+            }]
+        } else {
+            sets.iter()
+                .map(|names| Key {
+                    names,
+                    exact,
+                    subset: false,
+                    classes: classes(names.len()),
+                })
+                .collect()
+        };
+        // An unidentified historical peer could use a layer-outer layout and hash its first backend.
+        if !self.unphased_backend_sets.is_empty()
+            && layout::possible_gpu(self) & layout::LAYER_FIRST != 0
+        {
+            if let Some(first) = &self.first_backend_names {
+                keys.extend(first.iter().map(|n| Key {
+                    names: std::slice::from_ref(n),
+                    classes: None,
+                    exact: true,
+                    subset: false,
+                }));
+            } else {
+                keys.extend(self.backends.iter().map(|n| Key {
+                    names: std::slice::from_ref(n),
+                    classes: None,
+                    exact: false,
+                    subset: false,
+                }));
+            }
+        }
+        keys
+    }
+
+    fn excludes_packed(&self, peer: &Self, rule: BackendNameRule) -> bool {
+        if self.backends.is_empty() || peer.backends.is_empty() {
+            return false;
+        }
+        let local = self.packed_keys(rule);
+        let remote = peer.packed_keys(rule);
+        !local.is_empty()
+            && !remote.is_empty()
+            && !local
+                .iter()
+                .any(|key| remote.iter().any(|other| key.overlaps(other)))
+    }
+
+    fn has_layout(&self) -> bool {
+        self.gpu_cache_layout.is_some() || self.kv_cache_layout.is_some()
     }
 
     fn accepts_layout(
@@ -745,12 +1088,107 @@ enum Capture {
     BoundReferences,
 }
 
+type CaptureLabels<'a> = [Option<&'a str>; 3];
+
+fn merge_capture_labels<'a>(
+    mut labels: CaptureLabels<'a>,
+    other: CaptureLabels<'a>,
+) -> Option<CaptureLabels<'a>> {
+    for (label, other) in labels.iter_mut().zip(other) {
+        if label.zip(other).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
+        *label = label.or(other);
+    }
+    Some(labels)
+}
+
+fn proper_capture_subsets(id: CaptureLabels<'_>) -> impl Iterator<Item = CaptureLabels<'_>> {
+    (0..7)
+        .map(move |mask| std::array::from_fn(|i| if mask & (1 << i) != 0 { id[i] } else { None }))
+        .filter(move |subset| *subset != id)
+}
+
+#[derive(Default)]
+struct SchedulerLayouts<'a> {
+    captures: BTreeSet<CaptureLabels<'a>>,
+    layouts: BTreeMap<CaptureLabels<'a>, Layouts>,
+}
+
+impl<'a> SchedulerLayouts<'a> {
+    fn retain_distinct_captures(&mut self) {
+        // Drop the proper subsets of each observed identity. A row missing some
+        // of those three labels does not, by itself, establish another capture.
+        for id in self.captures.iter().copied().collect::<Vec<_>>() {
+            for subset in proper_capture_subsets(id) {
+                self.captures.remove(&subset);
+            }
+        }
+    }
+
+    fn refinements(&self, id: CaptureLabels<'a>) -> impl Iterator<Item = CaptureLabels<'a>> {
+        self.captures
+            .iter()
+            .filter_map(move |&other| merge_capture_labels(id, other))
+            .filter(move |merged| *merged != id)
+    }
+
+    fn record(&mut self, id: CaptureLabels<'a>, layout: Layouts) -> Result<(), AicError> {
+        // Complete labels select their capture directly. A partial scheduler can describe
+        // only one capture, so every compatible record must agree on the missing labels.
+        let id = if !id.contains(&None) {
+            Some(id)
+        } else {
+            self.refinements(id).try_fold(id, merge_capture_labels)
+        };
+        if let Some(id) = id
+            && let Some(previous) = self.layouts.insert(id, layout.clone())
+            && previous != layout
+        {
+            return Err(conflict("kv_cache_layout"));
+        }
+        Ok(())
+    }
+
+    fn layout(&self, id: CaptureLabels<'a>) -> Option<&Layouts> {
+        if let Some(layout) = self.layouts.get(&id) {
+            return Some(layout);
+        }
+        if self.layouts.is_empty() {
+            return None;
+        }
+        if id.contains(&None) {
+            // An unidentified worker inherits a layout only when every possible capture
+            // independently supplies it. Each refinement fills at least one missing label.
+            let mut candidates = self.refinements(id);
+            if let Some(candidate) = candidates.next() {
+                let layout = self.layout(candidate)?;
+                return candidates
+                    .all(|candidate| self.layout(candidate) == Some(layout))
+                    .then_some(layout);
+            }
+        }
+        if self.captures.is_empty() || self.captures.contains(&id) {
+            return None;
+        }
+        // Combining two partial records can yield a more specific identity than either
+        // writer recorded. Its scheduler can still be bound to a subset of those labels.
+        let mut recorded =
+            proper_capture_subsets(id).filter_map(|subset| self.layouts.get(&subset));
+        let layout = recorded.next()?;
+        recorded.all(|other| other == layout).then_some(layout)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NixlIdentity {
     pub(crate) metadata: TransferMetadata,
     pub model: Option<String>,
+    // A bound launch can name the same checkpoint by its public ID and its worker-side path.
+    pub(crate) model_aliases: BTreeSet<String>,
     pub architecture: Option<String>,
     pub kv_cache_dtype: Option<String>,
+    pub(crate) physical_kv_dtype: Option<String>,
     pub attention_backend: Option<String>,
     pub model_dtype: Option<String>,
     pub version: Option<String>,
@@ -758,7 +1196,7 @@ pub(crate) struct NixlIdentity {
     pub(crate) disable_hma: Option<String>,
     pub(crate) measured_mamba: bool,
     pub(crate) recorded_groups: Option<Vec<Value>>,
-    // Each complete raw observation may establish the connector's per-group byte counts.
+    // A measured warm worker can rule out a declared transfer size even if another lacks one.
     pub(crate) raw_transfer_widths: Vec<Vec<u64>>,
     pub(crate) complete_pp1_groups: bool,
     pub(crate) rank_page_size: Option<u64>,
@@ -828,43 +1266,158 @@ impl NixlIdentity {
         roster::check_measured_workers(records.iter())?;
         Ok(serde_json::json!(Self::project_workers(
             records.iter(),
-            architecture
+            architecture,
+            None,
+            None,
         )?))
     }
 
     fn project_workers<'a>(
         records: impl Iterator<Item = &'a Value> + Clone,
         architecture: Option<&str>,
+        envelope: Option<&'a Value>,
+        observed_version: Option<&str>,
     ) -> Result<Vec<Worker>, AicError> {
-        let mut schedulers = BTreeMap::new();
+        let source = envelope.filter(|entry| roster::identified_source(entry));
+        let field = |row: &'a Value, key: &str| {
+            row[key]
+                .as_str()
+                .or_else(|| source?[key].as_str())
+                .filter(|s| known(s))
+        };
+        let capture = |row: &'a Value| {
+            ["configuration", "attempt_id", "bundle_sha256"].map(|key| field(row, key))
+        };
+        let pool = |row: &'a Value| (row["phase"].as_str(), row["dp_rank"].as_u64());
+        let mut pools: BTreeMap<_, SchedulerLayouts> = BTreeMap::new();
+        if records.clone().any(|row| capture(row).contains(&None)) {
+            for row in records.clone() {
+                pools
+                    .entry(pool(row))
+                    .or_default()
+                    .captures
+                    .insert(capture(row));
+            }
+            for schedulers in pools.values_mut() {
+                schedulers.retain_distinct_captures();
+            }
+        }
         for row in records.clone().filter(|r| r["kind"] == "scheduler") {
             if let Some(layout) = Worker::named_layout(row)? {
-                let pool = (row["phase"].as_str(), row["dp_rank"].as_u64());
-                if schedulers
-                    .insert(pool, layout.clone())
-                    .is_some_and(|old| old != layout)
+                pools
+                    .entry(pool(row))
+                    .or_default()
+                    .record(capture(row), layout)?;
+            }
+        }
+        let engine = |row: &'a Value| {
+            let runtime = &row["runtime"];
+            if !matches!(row["phase"].as_str(), Some("prefill" | "decode"))
+                || !(row["tp_rank"].is_null() || row["tp_rank"].is_u64())
+                || ["framework", "name"]
+                    .iter()
+                    .any(|key| runtime[key].as_str().is_some_and(|name| name != "vllm"))
+            {
+                return None;
+            }
+            Some((
+                field(row, "configuration")?,
+                field(row, "attempt_id")?,
+                field(row, "bundle_sha256")?,
+                row["phase"].as_str()?,
+                row["dp_rank"].as_u64()?,
+            ))
+        };
+        let mut broadcasts = BTreeMap::<_, Layouts>::new();
+        let mut workers = Vec::new();
+        let mut versions = BTreeMap::new();
+        for row in records.filter(|r| r["kind"] != "scheduler") {
+            let mut worker = Worker::observed(row, architecture)?;
+            let engine = engine(row);
+            let installed = row["runtime"]["version"].as_str().filter(|s| known(s));
+            if let (Some(id), Some(version)) = (engine, installed) {
+                record(
+                    versions.entry(id).or_default(),
+                    Some(version),
+                    "vllm_version",
+                )?;
+                worker.runtime_version = Some(version.to_owned());
+            }
+            if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
+                if worker
+                    .gpu_cache_layout
+                    .as_ref()
+                    .is_some_and(|gpu| !gpu.names().contains(&layout.names()[0]))
                 {
                     return Err(conflict("kv_cache_layout"));
                 }
+                worker.gpu_cache_layout = Some(layout.clone());
             }
+            // Stock EngineCore broadcasts one GPU layout to every TP worker in its executor.
+            // A different phase, DP engine or capture cannot supply that fact.
+            let version = installed
+                .or(row["backend_version"].as_str())
+                .or_else(|| source?["runtime"]["version"].as_str())
+                .or_else(|| source?["backend_version"].as_str());
+            let key = engine.zip(version.filter(|v| {
+                matches!(
+                    FpmRuntimeMemoryConfig::modeled_release(v),
+                    "0.31.0" | "0.32.0" | "0.33.0"
+                )
+            }));
+            if let (Some(key), Some(layout)) = (key, &worker.gpu_cache_layout) {
+                let saved = broadcasts.entry(key).or_insert_with(|| layout.clone());
+                if saved != layout {
+                    *saved = saved.intersect(layout)?;
+                }
+            }
+            workers.push((key, engine, row, worker));
         }
-        records
-            .filter(|r| r["kind"] != "scheduler")
-            .map(|row| {
-                let mut worker = Worker::observed(row, architecture)?;
-                if let Some(layout) = schedulers.get(&(row["phase"].as_str(), worker.dp_rank)) {
-                    if worker
-                        .gpu_cache_layout
-                        .as_ref()
-                        .is_some_and(|gpu| !gpu.names().contains(&layout.names()[0]))
+        Ok(workers
+            .into_iter()
+            .map(|(key, engine, row, mut worker)| {
+                // The installed release can be recorded once for the source or the TP executor.
+                let installed = row["runtime"]["version"]
+                    .as_str()
+                    .filter(|s| known(s))
+                    .or_else(|| engine.and_then(|id| versions.get(&id)?.as_deref()))
+                    .or(observed_version);
+                // Selected runtime memory may supply the release after this projection.
+                // Retain complete class evidence until its version-specific rule is selected.
+                if let Some(names) = worker.recorded_backend_sets.first() {
+                    let inventory = backend_names::ClassCount::observed(row, names);
+                    // A standalone name declaration supplies the selected NIXL names. The
+                    // physical observers retained cache groups, even in unindexed archives.
+                    worker.backend_name_source = if inventory.is_some() {
+                        Some(BackendNameSource::StaticContext)
+                    } else if !envelope.is_some_and(physical_observation)
+                        && !physical_observation(row)
+                        && row["schema_version"] != roster::INDEXED_SCHEMA
+                        && row["schema_name"] != "aisimulate_fpm_runtime_memory"
+                        && row["raw_cache_config"].is_null()
+                        && row["attention_groups"].is_null()
+                        && row["cache"]["groups"].is_null()
+                        && row["cache"]["attention_groups"].is_null()
+                        && row["cache"]["attention_backends"].is_null()
                     {
-                        return Err(conflict("kv_cache_layout"));
+                        Some(BackendNameSource::Declared)
+                    } else {
+                        None
+                    };
+                    if installed
+                        .or_else(|| row["backend_version"].as_str().filter(|s| known(s)))
+                        .is_none_or(|v| FpmRuntimeMemoryConfig::modeled_release(v) == "0.31.0")
+                    {
+                        worker.backend_class_count = inventory;
+                        worker.runtime_version = installed.map(str::to_owned);
                     }
+                }
+                if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
-                Ok(worker)
+                worker
             })
-            .collect()
+            .collect())
     }
 
     pub(crate) fn bound_cell_digests(digests: Vec<String>) -> Result<Vec<String>, AicError> {
@@ -881,13 +1434,71 @@ impl NixlIdentity {
         roster::digest(entry, Some(source), inventory, draft, cell)
     }
 
-    fn settings(&mut self, config: &Value) -> Result<(), AicError> {
-        record(
-            &mut self.model,
+    fn record_model(&mut self, actual: Option<&str>, launch: &Value) -> Result<(), AicError> {
+        let actual = actual.filter(|s| known(s));
+        let Some(public) = launch
+            .pointer("/identity/model")
+            .and_then(Value::as_str)
+            .filter(|s| known(s))
+        else {
+            if actual.is_none_or(|s| !self.model_aliases.contains(s)) {
+                record(&mut self.model, actual, "model")?;
+            }
+            return Ok(());
+        };
+        if actual.is_some_and(|s| !matches_launched_model(s, public, launch))
+            || self.model.as_deref().is_some_and(|prior| {
+                prior != public
+                    && (!self.model_aliases.is_empty()
+                        || !matches_launched_model(prior, public, launch))
+            })
+        {
+            return Err(conflict("model"));
+        }
+        // A compact probe can precede the cell that binds its initialized path.
+        if self.model.as_deref() != Some(public) {
+            if let Some(prior) = self.model.take() {
+                self.model_aliases.insert(prior);
+            }
+            self.model = Some(public.to_owned());
+        }
+        self.model_aliases.insert(public.to_owned());
+        if let Some(actual) = actual {
+            self.model_aliases.insert(actual.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accepts_declared_model(&self, declared: &str) -> bool {
+        self.model.as_deref().is_none_or(|actual| {
+            declared == actual
+                || self.model_aliases.contains(declared)
+                || self.model_aliases.is_empty()
+                    && (std::path::Path::new(declared).is_absolute()
+                        || std::path::Path::new(actual).is_absolute())
+        })
+    }
+
+    pub(crate) fn check_declared_model(&self, declared: Option<&str>) -> Result<(), AicError> {
+        if let (Some(declared), Some(actual)) = (declared, self.model.as_deref())
+            && ![declared, actual]
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case("auto") || id.eq_ignore_ascii_case("unknown"))
+            && !self.accepts_declared_model(declared)
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "grouped timing model ({declared}) must match the observed model ({actual})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {
+        self.record_model(
             config
                 .pointer("/model_config/model")
                 .and_then(Value::as_str),
-            "model",
+            &source["launch"],
         )?;
         record(
             &mut self.kv_cache_dtype,
@@ -896,10 +1507,11 @@ impl NixlIdentity {
                 .and_then(Value::as_str),
             "kv_cache_dtype",
         )?;
-        let dtype = config
-            .pointer("/model_config/dtype")
-            .and_then(Value::as_str)
-            .and_then(FpmRuntimeMemoryConfig::normalize_model_dtype);
+        let dtype = FpmRuntimeMemoryConfig::observed_model_dtype(
+            config
+                .pointer("/model_config/dtype")
+                .and_then(Value::as_str),
+        )?;
         record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
         let hma = config
             .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
@@ -912,7 +1524,7 @@ impl NixlIdentity {
     }
 
     fn common_settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {
-        self.settings(config)?;
+        self.settings(config, source)?;
         let configured = TransferMetadata::configured(
             config,
             config["model_config"]["use_mla"].as_bool(),
@@ -923,15 +1535,41 @@ impl NixlIdentity {
     }
 
     fn memory(&mut self, data: &Value) -> Result<(), AicError> {
-        let dtype = data["model_dtype"]
-            .as_str()
-            .and_then(FpmRuntimeMemoryConfig::normalize_model_dtype);
+        let value = &data["model_dtype"];
+        if !value.is_null() && !value.is_string() {
+            return Err(conflict("model_dtype"));
+        }
+        let dtype = FpmRuntimeMemoryConfig::initialized_model_dtype(value.as_str())?;
         record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
         record(
             &mut self.version,
             data["runtime_framework_version"].as_str(),
             "vllm_version",
         )
+    }
+
+    fn checked_backend_sets(worker: &Worker) -> Result<BTreeSet<String>, AicError> {
+        let sets = &worker.recorded_backend_sets;
+        let first: BTreeSet<_> = sets.iter().flatten().cloned().collect();
+        if sets.iter().any(|set| {
+            set.is_empty()
+                || set.windows(2).any(|p| p[0] >= p[1])
+                || set
+                    .iter()
+                    .any(|n| !known(n) || n.eq_ignore_ascii_case("auto"))
+        }) || backend_names::folded(first.iter()) != worker.backends
+            || if worker.unphased_backend_sets.is_empty() {
+                sets.len() != 1 && worker.backends.len() > 1
+            } else {
+                sets.iter()
+                    .map(|s| backend_names::folded(s.iter()))
+                    .collect::<BTreeSet<_>>()
+                    != worker.unphased_backend_sets
+            }
+        {
+            return Err(roster::invalid());
+        }
+        Ok(first)
     }
 
     fn observation(
@@ -1062,7 +1700,7 @@ impl NixlIdentity {
                         "incomplete grouped worker observation".into(),
                     ));
                 }
-                if capture == Capture::BoundReferences && !worker["host_buffer"].is_boolean() {
+                if capture == Capture::BoundReferences && worker.get("host_buffer").is_none() {
                     return Err(roster::invalid());
                 }
                 for field in ["kv_cache_layout", "gpu_cache_layout"] {
@@ -1083,6 +1721,53 @@ impl NixlIdentity {
                         "invalid grouped worker observation: {e}"
                     ))
                 })?;
+                if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
+                    return Err(roster::invalid());
+                }
+                if let Some(n) = worker.backend_class_count
+                    && (worker.recorded_backend_sets.len() != 1
+                        || n.upper_bound
+                            .is_some_and(|max| !n.complete || max < n.count)
+                        || worker
+                            .recorded_backend_sets
+                            .first()
+                            .is_none_or(|names| names.is_empty() || n.count < names.len())
+                        || worker.runtime_version.as_deref().is_some_and(|v| {
+                            FpmRuntimeMemoryConfig::modeled_release(v) != "0.31.0"
+                        }))
+                {
+                    return Err(roster::invalid());
+                }
+                worker.backend_class_count = worker.backend_class_count.filter(|n| n.complete);
+                worker.backends.sort_unstable();
+                worker.backends.dedup();
+                worker.unphased_backend_union =
+                    worker.recorded_backend_sets.is_empty() && worker.is_bare_backend_list();
+                if !worker.recorded_backend_sets.is_empty() {
+                    let recorded = Self::checked_backend_sets(&worker)?;
+                    worker.first_backend_names = Some(recorded);
+                }
+                record(
+                    &mut self.version,
+                    worker.runtime_version.as_deref(),
+                    "vllm_version",
+                )?;
+                if !worker.unphased_backend_sets.is_empty()
+                    && (worker.phase.is_some()
+                        || worker.tp_rank.is_some()
+                        || worker.dp_rank.is_some()
+                        || worker.unphased_backend_sets.iter().any(|names| {
+                            names.is_empty() || names.windows(2).any(|pair| pair[0] >= pair[1])
+                        })
+                        || worker
+                            .unphased_backend_sets
+                            .iter()
+                            .flatten()
+                            .collect::<BTreeSet<_>>()
+                            != worker.backends.iter().collect())
+                {
+                    return Err(roster::invalid());
+                }
                 worker.metadata.uniform_attention = worker
                     .metadata
                     .uniform_attention
@@ -1107,8 +1792,7 @@ impl NixlIdentity {
                 self.workers
                     .extend(names.iter().enumerate().map(|(i, name)| Worker {
                         phase: Some(if i < prefill { "prefill" } else { "decode" }.to_owned()),
-                        backends: Worker::names(name),
-                        ..Default::default()
+                        ..Worker::with_backends(name)
                     }));
             } else if let Some(width) = v1_phase_width.and_then(|n| usize::try_from(n).ok()) {
                 if width == 0
@@ -1125,28 +1809,27 @@ impl NixlIdentity {
                         Worker {
                             phase: (names.len() > width)
                                 .then(|| if i < width { "prefill" } else { "decode" }.to_owned()),
-                            backends: Worker::names(name),
-                            ..Default::default()
+                            ..Worker::with_backends(name)
                         }
                     }));
             } else {
                 // Without phase boundaries a worker may belong to another phase. Only an
                 // exclusion shared by all possible workers is definitive.
-                let mut possibilities = Vec::new();
+                let mut sets = BTreeSet::new();
                 for name in names {
                     let recorded = Worker::names(name);
                     if recorded.is_empty() {
-                        possibilities.clear();
+                        sets.clear();
                         break;
                     }
-                    possibilities.extend(recorded);
+                    sets.insert(recorded);
                 }
-                possibilities.sort_unstable();
-                possibilities.dedup();
-                self.workers.push(Worker {
-                    backends: possibilities,
-                    ..Default::default()
-                });
+                let mut worker = Worker::with_backend_sets(sets, true);
+                worker.backend_name_source = (!worker.backends.is_empty()
+                    && !physical_observation(entry)
+                    && !v1_backend_settings(entry))
+                .then_some(BackendNameSource::Declared);
+                self.workers.push(worker);
             }
         }
         if let Some(artifacts) = entry["artifacts"].as_array() {
@@ -1155,16 +1838,15 @@ impl NixlIdentity {
                 roster::check_measured_workers(artifacts.iter().map(|a| &a["evidence"]))?;
             }
             let mut phase_groups: BTreeMap<Option<&str>, Self> = BTreeMap::new();
-            if identified
-                && let Some(widths) =
-                    transfer_widths::observed(artifacts.iter().map(|a| &a["evidence"]))
-            {
-                self.raw_transfer_widths.extend(widths);
+            if identified {
+                self.raw_transfer_widths.extend(transfer_widths::observed(
+                    artifacts.iter().map(|a| &a["evidence"]),
+                ));
             }
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
                 if rank["kind"].as_str() == Some("worker") {
-                    self.settings(&rank["resolved_config"])?;
+                    self.settings(&rank["resolved_config"], entry)?;
                     if roster::identified_source(entry) {
                         phase_groups
                             .entry(rank["phase"].as_str())
@@ -1224,6 +1906,8 @@ impl NixlIdentity {
                     .map(|a| &a["evidence"])
                     .filter(|r| matches!(r["kind"].as_str(), Some("worker" | "scheduler"))),
                 self.architecture.as_deref(),
+                Some(entry),
+                self.version.as_deref(),
             )?);
         }
         let count = self.workers.len() - start;
@@ -1320,6 +2004,14 @@ impl NixlIdentity {
         let Some(groups) = cache["groups"].as_array() else {
             return Ok(());
         };
+        if groups.iter().any(|group| {
+            group
+                .get("extra_retained_tokens")
+                .is_some_and(|count| !count.is_null() && count.as_u64() != Some(0))
+                || !group["attention_chunk_size"].is_null()
+        }) {
+            return Err(conflict("unsupported extra/chunk cache retention"));
+        }
         let mut names = BTreeSet::new();
         for layer in groups
             .iter()
@@ -1593,9 +2285,7 @@ impl NixlIdentity {
                         ranks.iter().map(|r| r["phase"].as_str()),
                     )?;
                 }
-                if let Some(nested) = memory["provenance"].as_str()
-                    && let Ok(direct) = serde_json::from_str(nested)
-                {
+                if let Some(direct) = parse_provenance(memory["provenance"].as_str())? {
                     self.probe(&direct, selected_phase)?;
                 }
             }
@@ -1638,17 +2328,11 @@ impl NixlIdentity {
             phase_width,
             tp_size,
             architecture: architecture.map(str::to_owned),
-            model_dtype: recorded_dtype.and_then(FpmRuntimeMemoryConfig::normalize_model_dtype),
+            model_dtype: FpmRuntimeMemoryConfig::initialized_model_dtype(recorded_dtype)?,
             ..Self::default()
         };
-        let evidence = match serde_json::from_str::<Value>(provenance) {
-            Ok(value) => value,
-            Err(error) if provenance.trim_start().starts_with(['{', '[']) => {
-                return Err(AicError::InvalidEngineConfig(format!(
-                    "invalid structured runtime memory provenance: {error}"
-                )));
-            }
-            Err(_) => return Ok(identity),
+        let Some(evidence) = parse_provenance(Some(provenance))? else {
+            return Ok(identity);
         };
         identity.probe(&evidence, selected_phase)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
@@ -1706,10 +2390,7 @@ impl NixlIdentity {
             for cell in cells {
                 let memory = &cell["runtime_memory"];
                 identity.memory(memory)?;
-                let nested = memory["provenance"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str(s).ok());
-                let nested: Value = nested.unwrap_or_default();
+                let nested = parse_provenance(memory["provenance"].as_str())?.unwrap_or_default();
                 if capture != Capture::Full
                     && (!roster::identified_source(&nested)
                         || nested["runtime_settings"]
@@ -1860,7 +2541,19 @@ impl NixlIdentity {
             .chain(identity.rosters.iter_mut().flatten())
         {
             if let Some(matched) = worker.coordinate(single_dp).and_then(|k| by_rank.get(&k)) {
+                let packed = (!worker.backends.is_empty() && worker.backends != matched.backends)
+                    .then(|| worker.backends.clone());
+                let recorded = std::mem::take(&mut worker.recorded_backend_sets);
+                let classes = worker.backend_class_count;
+                let name_source = worker.backend_name_source;
+                let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
+                if had_names {
+                    worker.recorded_backend_sets = recorded;
+                    worker.backend_class_count = classes;
+                    worker.backend_name_source = name_source;
+                }
+                worker.packed_backends = packed;
             }
         }
         Ok(identity)
@@ -2134,21 +2827,23 @@ impl NixlIdentity {
         self.modeled_version = modeled_version.filter(|s| known(s)).map(str::to_owned);
         record(&mut self.version, recorded_version, "vllm_version")?;
         self.check_version(recorded_version, prefix_caching)?;
-        if let (Some(raw), Some(label)) = (
-            self.kv_cache_dtype.as_deref(),
-            precision.filter(|s| known(s) && *s != "auto"),
-        ) {
-            let physical = if raw == "auto" {
-                self.model_dtype.as_deref()
+        let physical = |value: &str| {
+            if value.trim().eq_ignore_ascii_case("auto") {
+                self.model_dtype.as_deref().and_then(canonical_cache_dtype)
             } else {
-                Some(raw)
-            };
-            if physical
-                .is_some_and(|value| canonical_cache_dtype(value) != canonical_cache_dtype(label))
-            {
-                return Err(conflict("kv_cache_dtype"));
+                canonical_cache_dtype(value)
             }
+        };
+        let observed = self.kv_cache_dtype.as_deref().and_then(physical);
+        let declared = precision.filter(|s| known(s)).and_then(physical);
+        if observed
+            .as_ref()
+            .zip(declared.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(conflict("kv_cache_dtype"));
         }
+        self.physical_kv_dtype = observed.or(declared);
         Ok(())
     }
 
@@ -2273,8 +2968,19 @@ impl NixlIdentity {
                 }
             }
         }
+        if let (Some(a), Some(b)) = (&self.model, &decode.model)
+            && a != b
+            && !(self.model_aliases.is_empty() && decode.model_aliases.contains(a)
+                || decode.model_aliases.is_empty() && self.model_aliases.contains(b))
+        {
+            return Some(("model", a.clone(), b.clone()));
+        }
         for (field, a, b) in [
-            ("model", &self.model, &decode.model),
+            (
+                "kv_cache_dtype",
+                &self.physical_kv_dtype,
+                &decode.physical_kv_dtype,
+            ),
             (
                 "kv_cache_dtype",
                 &self.kv_cache_dtype,
@@ -2313,6 +3019,47 @@ impl NixlIdentity {
                 ));
             }
         }
+        let mode = self
+            .metadata
+            .transfer_mode
+            .or(decode.metadata.transfer_mode);
+        if mode != Some(TransferMode::Push) {
+            return self.worker_mismatch(decode, mode, layout::ALL);
+        }
+        let workers = self.workers.iter().chain(&decode.workers);
+        let only_mla = workers
+            .clone()
+            .filter(|w| w.has_layout())
+            .all(|w| w.single_head_mla);
+        let common = workers.fold(layout::ALL, |domain, w| {
+            domain & layout::push_gpu(w, only_mla)
+        });
+        // Every route must work under the same physical order and its corresponding hash.
+        let mut mismatch = None;
+        for class in [layout::LAYER_FIRST, layout::BLOCK_FIRST] {
+            let layouts = common & class;
+            if layouts != 0 {
+                let conflict = self.worker_mismatch(decode, mode, layouts)?;
+                if mismatch.is_none() || conflict.0 == "attention_backend" {
+                    mismatch = Some(conflict);
+                }
+            }
+        }
+        Some(mismatch.unwrap_or_else(|| {
+            (
+                "kv_cache_layout",
+                "prefill workers".into(),
+                "decode workers".into(),
+            )
+        }))
+    }
+
+    fn worker_mismatch(
+        &self,
+        decode: &Self,
+        mode: Option<TransferMode>,
+        layouts: u8,
+    ) -> Option<(&'static str, String, String)> {
         // Equal-TP transfer maps rank i to rank i. For old summaries with no coordinates,
         // a conflict still follows when an observed worker cannot match any peer, in either direction.
         fn has_no_peer(
@@ -2346,40 +3093,46 @@ impl NixlIdentity {
             }) || has_no_peer(&self.workers, &decode.workers, test)
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
-        let push = self
-            .metadata
-            .transfer_mode
-            .or(decode.metadata.transfer_mode)
-            == Some(TransferMode::Push);
-        let packed_push = if push {
-            // Resolve the physical domain first: one peer can disambiguate a
-            // measured domain spanning packed and unpacked layouts on the other.
-            let workers = self.workers.iter().chain(&decode.workers);
-            let observed =
-                |w: &&Worker| w.gpu_cache_layout.is_some() || w.kv_cache_layout.is_some();
-            let observed_layout = workers.clone().any(|w| observed(&w));
-            let only_mla = workers.clone().filter(observed).all(|w| w.single_head_mla);
-            let common_gpu =
-                workers.fold(u8::MAX, |domain, w| domain & layout::push_gpu(w, only_mla));
-            let packed = layout::push_packed(common_gpu);
-            if common_gpu == 0 || observed_layout && packed.is_none() {
-                return Some((
-                    "kv_cache_layout",
-                    "prefill workers (incompatible or ambiguous Push physical layout)".into(),
-                    "decode workers".into(),
-                ));
+        let push = mode == Some(TransferMode::Push);
+        // Push receives on prefill and also handshakes on decode before sending
+        // its registration. Pull receives on decode and always hashes the first backend.
+        let checked = mode.filter(|m| match m {
+            TransferMode::Push => {
+                self.metadata.enforce_handshake_compat != Some(false)
+                    || decode.metadata.enforce_handshake_compat != Some(false)
             }
-            observed_layout && packed == Some(true)
-        } else {
-            false
+            TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
+        });
+        let rule = match self
+            .version
+            .as_deref()
+            .or(decode.version.as_deref())
+            .or(self.modeled_version.as_deref())
+            .or(decode.modeled_version.as_deref())
+            .map(FpmRuntimeMemoryConfig::modeled_release)
+        {
+            Some("0.31.0") => BackendNameRule::DistinctClasses,
+            Some("0.32.0" | "0.33.0") => BackendNameRule::DistinctNames,
+            _ => BackendNameRule::Unspecified,
         };
-        if incompatible(&|p, d| {
-            if packed_push && !p.backends.is_empty() && !d.backends.is_empty() {
-                p.backends != d.backends
-            } else {
-                p.excludes_backend(d)
+        let tp = self
+            .tp_size
+            .filter(|t| Some(*t) == decode.tp_size && *t > 0);
+        let excludes_backend = |p: &Worker, d: &Worker| {
+            if checked != Some(TransferMode::Push) {
+                return p.excludes_first(d, checked == Some(TransferMode::Pull), rule);
             }
-        }) {
+            // Without a bound topology or layout on either observation, a measurement
+            // from an unrelated worker cannot determine this pair's handshake.
+            let orders = if tp.is_none() && !p.has_layout() && !d.has_layout() {
+                layout::ALL
+            } else {
+                layouts
+            };
+            (orders & layout::LAYER_FIRST == 0 || p.excludes_first(d, true, rule))
+                && (orders & layout::BLOCK_FIRST == 0 || p.excludes_packed(d, rule))
+        };
+        if incompatible(&excludes_backend) {
             return Some((
                 "attention_backend",
                 "prefill workers".into(),
@@ -2400,7 +3153,7 @@ impl NixlIdentity {
                     .contains(&Some("false"));
         let excludes = |p: &Worker, d: &Worker| {
             if push {
-                d.excludes_layout(p, version, no_repack)
+                !layout::routable(&[d], &[p], version, no_repack, layouts)
             } else {
                 p.excludes_layout(d, version, no_repack)
             }
@@ -2412,17 +3165,57 @@ impl NixlIdentity {
                 "decode workers".into(),
             ));
         }
-        let tp = self
-            .tp_size
-            .filter(|t| Some(*t) == decode.tp_size && *t > 0);
         if tp.is_some()
-            && !layout::engines_routable(&remote.engines, &local.engines, version, no_repack)
+            && !layout::engines_routable(
+                &remote.engines,
+                &local.engines,
+                version,
+                no_repack,
+                layouts,
+            )
         {
             return Some((
                 "kv_cache_layout",
                 "prefill engines".into(),
                 "decode engines".into(),
             ));
+        }
+        let hash_layouts = checked.map(|m| {
+            if m == TransferMode::Pull {
+                layout::LAYER_FIRST
+            } else {
+                layouts
+            }
+        });
+        if let Some(tp) = tp
+            && checked.is_some()
+        {
+            // A missing sibling or capacity row cannot change an identified worker's TP slot.
+            // Only complete rosters below may constrain placement of anonymous workers.
+            let mut known = BTreeMap::<_, Vec<_>>::new();
+            for (role, workers) in [("prefill", &self.workers), ("decode", &decode.workers)] {
+                for worker in workers {
+                    if worker.phase.as_deref() == Some(role)
+                        && worker.dp_rank.is_some()
+                        && !worker.backends.is_empty()
+                        && let Some(rank) = worker.tp_rank.filter(|r| *r < tp)
+                    {
+                        known
+                            .entry(rank)
+                            .or_default()
+                            .push(std::slice::from_ref(worker));
+                    }
+                }
+            }
+            if known.values().any(|workers| {
+                workers.len() > 1 && !roster::handoff_backends_fit(workers, 1, hash_layouts, rule)
+            }) {
+                return Some((
+                    "attention_backend",
+                    "prefill workers".into(),
+                    "decode workers".into(),
+                ));
+            }
         }
         if let Some(tp) = tp.filter(|_| !(self.rosters.is_empty() && decode.rosters.is_empty())) {
             for slot in 0..tp {
@@ -2432,7 +3225,9 @@ impl NixlIdentity {
                 let d: Vec<_> = local.workers.iter().filter(at_slot).collect();
                 // A missing prefill observation leaves one freely chosen, immutable layout.
                 // A missing decode observation also leaves the MLA exemption possible.
-                if (p.len() > 1 || d.len() > 1) && !layout::routable(&p, &d, version, no_repack) {
+                if (p.len() > 1 || d.len() > 1)
+                    && !layout::routable(&p, &d, version, no_repack, layouts)
+                {
                     return Some((
                         "kv_cache_layout",
                         "prefill workers".into(),
@@ -2446,9 +3241,7 @@ impl NixlIdentity {
                 .chain(&decode.rosters)
                 .map(Vec::as_slice)
                 .collect();
-            if !roster::backends_fit(&rosters, tp as usize, |worker, slot| {
-                worker.tp_rank.is_none_or(|rank| rank == slot as u64)
-            }) {
+            if !roster::handoff_backends_fit(&rosters, tp as usize, hash_layouts, rule) {
                 return Some((
                     "attention_backend",
                     "prefill workers".into(),
@@ -2465,7 +3258,7 @@ impl NixlIdentity {
                 }
                 let compatible = |a: &Worker, b: &Worker| {
                     (a.tp_rank.is_none() || b.tp_rank.is_none() || a.tp_rank == b.tp_rank)
-                        && !a.excludes_backend(b)
+                        && !excludes_backend(a, b)
                 };
                 if !roster::can_pair(p, d, |a, b| compatible(a, b) && !excludes(a, b)) {
                     let field = if roster::can_pair(p, d, compatible) {
@@ -2510,6 +3303,43 @@ mod tests {
     fn artifacts(names: &[Value], phase: &str) -> Value {
         json!({"artifacts": names.iter().enumerate().map(|(i,n)|
             json!({"evidence":{"kind":"worker","phase":phase,"tp_rank":i,"attention_backend":n}})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn packed_push_compares_concrete_backend_sets_in_the_handshake_hash() {
+        let identity = |layout: &str, backends: &[&str], mode| {
+            let worker = Worker {
+                kv_cache_layout: Layouts::named(layout),
+                backends: backends.iter().map(|s| (*s).to_owned()).collect(),
+                ..Default::default()
+            };
+            NixlIdentity {
+                metadata: TransferMetadata {
+                    transfer_mode: Some(mode),
+                    ..Default::default()
+                },
+                workers: vec![worker],
+                ..Default::default()
+            }
+        };
+        for (layout, mode, reject) in [
+            ("BLHNC", TransferMode::Push, true),
+            ("LBNHC", TransferMode::Push, false),
+            ("BLHNC", TransferMode::Pull, false),
+        ] {
+            let mut prefill = identity(layout, &["flash_attn", "flashinfer"], mode);
+            let same = identity(layout, &["flash_attn", "flashinfer"], mode);
+            let mut overlapping = identity(layout, &["flash_attn", "other"], mode);
+            assert!(prefill.mismatch(&same).is_none());
+            assert_eq!(
+                prefill.mismatch(&overlapping).map(|r| r.0),
+                reject.then_some("attention_backend")
+            );
+            prefill.metadata.enforce_handshake_compat = Some(false);
+            assert_eq!(prefill.mismatch(&overlapping).is_some(), reject);
+            overlapping.metadata.enforce_handshake_compat = Some(false);
+            assert!(prefill.mismatch(&overlapping).is_none());
+        }
     }
 
     #[test]
@@ -2587,13 +3417,94 @@ mod tests {
                 .mismatch(&identity(vec!["a", "b"], vec!["BLHNC"]))
                 .is_none()
         );
-        // Two measured domains still spanning packed and unpacked orders
-        // cannot establish which connector handshake applies.
-        assert_eq!(prefill.mismatch(&prefill).unwrap().0, "kv_cache_layout");
+        // Both peers can choose the same measured order and its handshake.
+        assert!(prefill.mismatch(&prefill).is_none());
+        assert_eq!(
+            prefill
+                .mismatch(&identity(vec!["c"], vec!["BLHNC", "LBHNC"]))
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
         // A resolved unpacked layout retains its shared-backend behavior.
         assert!(
             prefill
                 .mismatch(&identity(vec!["a", "c"], vec!["LBHNC"]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn push_ranks_need_one_order_that_matches_every_handshake() {
+        let identity = |phase: &str, ranks: &[&[&str]], version| {
+            let workers: Vec<_> = ranks.iter().enumerate().map(|(tp, names)| json!({
+                "phase":phase, "dp_rank":0, "tp_rank":tp, "backends":Worker::with_backends(&json!(names)).backends,
+                "backend_name_source":"declared", "recorded_backend_sets":[names],
+                "gpu_cache_layout":["BLHNC","LBHNC"], "kv_cache_layout":null,
+                "use_mla":false, "permit_permute":false, "requires_hma":false
+            })).collect();
+            let evidence = json!({"worker_observations":workers, "runtime_settings":{
+                "kv_transfer_config":{"kv_connector":"NixlPushConnector"}
+            }});
+            let tp = Some(ranks.len() as u64);
+            let mut id = NixlIdentity::observed(None, &evidence.to_string(), tp, tp, None).unwrap();
+            id.select(phase, None, None, Some(version), None, false)
+                .unwrap();
+            id
+        };
+        for version in ["0.31.0", "0.32.0", "0.33.0"] {
+            // The first rank shares a first name only. The second shares a packed
+            // comma-joined key only. Both ranks belong to the same TP executor.
+            let p: &[&[&str]] = &[&["A", "B"], &["A,B", "C"]];
+            let d: &[&[&str]] = &[&["A", "C"], &["A", "B,C"]];
+            for (left, right) in [(&p[..1], &d[..1]), (&p[1..], &d[1..]), (p, p)] {
+                assert!(
+                    identity("prefill", left, version)
+                        .mismatch(&identity("decode", right, version))
+                        .is_none()
+                );
+            }
+            assert_eq!(
+                identity("prefill", p, version)
+                    .mismatch(&identity("decode", d, version))
+                    .unwrap()
+                    .0,
+                "attention_backend"
+            );
+        }
+    }
+
+    #[test]
+    fn push_uses_the_same_order_for_registration_and_backend_hashing() {
+        let worker = |names: &[&str], host, registered| Worker {
+            gpu_cache_layout: Layouts::from_names(["BLHNC", "LBNHC"].map(str::to_owned).to_vec()),
+            kv_cache_layout: Layouts::from_names(["BLHNC", registered].map(str::to_owned).to_vec()),
+            use_mla: Some(false),
+            host_buffer: Some(host),
+            permit_permute: Some(host),
+            ..Worker::with_backends(&json!(names))
+        };
+        let identity = |worker| NixlIdentity {
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Push),
+                ..Default::default()
+            },
+            workers: vec![worker],
+            ..Default::default()
+        };
+        // Only BLHNC can register matching buffers. The other GPU order registers
+        // LBHNC on the prefill host and LBNHC on the decode device.
+        let p = identity(worker(&["A", "B"], true, "LBHNC"));
+        assert!(
+            p.mismatch(&identity(worker(&["A", "B"], false, "LBNHC")))
+                .is_none()
+        );
+        assert!(
+            p.mismatch(&identity(worker(&["A", "C"], false, "LBNHC")))
+                .is_some()
+        );
+        assert!(
+            p.mismatch(&identity(worker(&["A", "C"], true, "LBHNC")))
                 .is_none()
         );
     }
@@ -2723,6 +3634,9 @@ mod tests {
         let first = cell("prefill", 0, json!(["a", "b"]));
         let second = cell("prefill", 0, json!(["b", "c"]));
         assert!(read(vec![first.clone(), second.clone()]).is_err());
+        let missing = cell("prefill", 0, Value::Null);
+        assert!(read(vec![missing, first.clone(), second.clone()]).is_err());
+        assert!(read(vec![first.clone(), cell("prefill", 0, json!(["A", "b"]))]).is_err());
         assert!(read(vec![first.clone(), cell("prefill", 0, json!(["b", "a"]))]).is_ok());
         assert!(read(vec![first.clone(), cell("prefill", 0, Value::Null)]).is_ok());
         assert!(
@@ -2735,6 +3649,50 @@ mod tests {
         );
         assert!(read(vec![first.clone(), cell("prefill", 1, json!("c"))]).is_ok());
         assert!(read(vec![first, cell("decode", 0, json!("c"))]).is_ok());
+    }
+
+    #[test]
+    fn packed_push_compares_original_observations_in_the_shared_gpu_layout() {
+        let identities = |phase: &str, layouts: Value, names: &[Value], enforce: bool| {
+            let workers: Vec<_> = names.iter().map(|names| json!({
+                "phase":phase,"tp_rank":0,"dp_rank":0,"backends":names,"gpu_cache_layout":layouts,
+                "kv_cache_layout":null,"use_mla":null,"permit_permute":null,"requires_hma":false
+            })).collect();
+            let evidence = json!({"runtime_settings":{"kv_transfer_config":{"kv_connector":"NixlPushConnector",
+                "kv_connector_extra_config":{"enforce_handshake_compat":enforce}}}, "worker_observations":workers});
+            observe(evidence, phase)
+        };
+        let mixed = json!(["BLHNC", "LBHNC"]);
+        let packed = json!("BLHNC");
+        let layer = json!("LBHNC");
+        let a = json!(["a", "b"]);
+        let b = json!(["b", "c"]);
+        let only = json!(["b"]);
+        for (source, target, enforce, matches) in [
+            (mixed.clone(), packed.clone(), true, false),
+            (mixed.clone(), mixed.clone(), true, true),
+            (layer.clone(), layer.clone(), true, true),
+            (packed.clone(), packed.clone(), true, false),
+            (packed.clone(), packed.clone(), false, true),
+        ] {
+            let p = identities("prefill", source.clone(), &[a.clone(), b.clone()], enforce);
+            let d = identities(
+                "decode",
+                target.clone(),
+                std::slice::from_ref(&only),
+                enforce,
+            );
+            assert_eq!(
+                p.mismatch(&d).map(|m| m.0),
+                (!matches).then_some("attention_backend")
+            );
+            let p = identities("prefill", source, std::slice::from_ref(&a), enforce);
+            let d = identities("decode", target, &[json!(["a", "c"])], enforce);
+            assert_eq!(
+                p.mismatch(&d).map(|m| m.0),
+                (!matches).then_some("attention_backend")
+            );
+        }
     }
 
     #[test]
@@ -3074,6 +4032,138 @@ mod tests {
             corrupt["artifacts"][0]["evidence"]["resolved_config"][section][key] = json!(value);
             assert!(NixlIdentity::observed(None, &corrupt.to_string(), None, None, None).is_err());
         }
+    }
+
+    #[test]
+    fn model_bindings_accept_only_the_verified_aliases_in_both_receipt_orders() {
+        let path = "/mnt/checkpoint";
+        let launch = |model| {
+            json!({"identity":{"model":model},
+            "deployment":{"executor":"kubernetes","model_cache":"cache:/mnt:checkpoint"}})
+        };
+        let sparse = |actual| {
+            let mut id = NixlIdentity::default();
+            id.record_model(Some(actual), &Value::Null).unwrap();
+            id
+        };
+        for bound_first in [false, true] {
+            let mut bound = NixlIdentity::default();
+            if !bound_first {
+                bound.record_model(Some(path), &Value::Null).unwrap();
+            }
+            bound.record_model(Some(path), &launch("org/A")).unwrap();
+            bound.record_model(Some(path), &Value::Null).unwrap();
+            assert!(bound.accepts_declared_model("org/A") && bound.accepts_declared_model(path));
+            assert!(!bound.accepts_declared_model("/mnt/other"));
+            for name in [path, "org/A"] {
+                let peer = sparse(name);
+                assert!(bound.mismatch(&peer).is_none() && peer.mismatch(&bound).is_none());
+            }
+            assert_eq!(bound.mismatch(&sparse("/mnt/other")).unwrap().0, "model");
+            let mut different = NixlIdentity::default();
+            different
+                .record_model(Some(path), &launch("org/B"))
+                .unwrap();
+            assert_eq!(bound.mismatch(&different).unwrap().0, "model");
+            assert!(bound.record_model(Some(path), &launch("org/B")).is_err());
+        }
+    }
+
+    #[test]
+    fn grouped_observation_rejects_truncated_json_and_accepts_archived_text() {
+        let read = |provenance| NixlIdentity::observed(None, provenance, None, None, None);
+        assert!(read("Archived worker memory log").is_ok());
+        assert!(read("").is_ok());
+        for broken in [
+            "  {\"schema_version\":\"aisimulate-onboarding-runtime-probe/v2\",",
+            "[{",
+            "\u{00a0}{}",
+            "\u{feff}\u{feff}{}",
+        ] {
+            assert!(
+                read(broken)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("structured runtime memory provenance")
+            );
+        }
+    }
+
+    #[test]
+    fn one_sided_kv_precision_checks_the_peer_runtime() {
+        let raw = json!({"runtime_settings":{"model_config":{"dtype":"torch.bfloat16"},"cache_config":{"cache_dtype":"auto"}}});
+        for (phase, peer) in [("prefill", "decode"), ("decode", "prefill")] {
+            let mut observed = observe(raw.clone(), peer);
+            observed
+                .select(peer, None, None, None, None, false)
+                .unwrap();
+            for (dtype, matching) in [("fp8", false), ("bf16", true)] {
+                let mut declared = NixlIdentity::default();
+                declared
+                    .select(phase, None, Some(dtype), None, None, false)
+                    .unwrap();
+                assert_eq!(declared.mismatch(&observed).is_none(), matching);
+                assert_eq!(observed.mismatch(&declared).is_none(), matching);
+            }
+        }
+    }
+
+    #[test]
+    fn bare_array_keeps_each_attempts_scheduler_layout() {
+        let mut records = Vec::new();
+        for (attempt, layout) in [("one", Some("NHD")), ("two", Some("HND")), ("three", None)] {
+            let row = json!({"configuration":"tp1", "attempt_id":attempt, "bundle_sha256":"bundle", "phase":"prefill", "dp_rank":0});
+            if let Some(layout) = layout {
+                let mut scheduler = row.clone();
+                scheduler["kind"] = json!("scheduler");
+                scheduler["cache"] = json!({"kv_cache_layout":layout});
+                records.push(scheduler);
+            }
+            let mut worker = row;
+            worker["kind"] = json!("worker");
+            records.push(worker);
+        }
+        let workers = NixlIdentity::compact_workers(&records, None).unwrap();
+        assert_eq!(workers[0]["gpu_cache_layout"], json!("LBNHC"));
+        assert_eq!(workers[1]["gpu_cache_layout"], json!("LBHNC"));
+        assert!(workers[2]["gpu_cache_layout"].is_null());
+        records[2]["attempt_id"] = json!("one");
+        assert!(NixlIdentity::compact_workers(&records, None).is_err());
+    }
+
+    #[test]
+    fn bare_array_preserves_known_capture_identity_fields() {
+        let scheduler = json!({"kind":"scheduler","phase":"prefill","dp_rank":0,"cache":{"kv_cache_layout":"HND"}});
+        let worker = json!({"kind":"worker","phase":"prefill","dp_rank":0});
+        let fields = ["configuration", "attempt_id", "bundle_sha256"];
+        for conflicting in fields {
+            for missing in fields.into_iter().filter(|field| field != &conflicting) {
+                let mut rows = [scheduler.clone(), worker.clone(), worker.clone()];
+                for row in &mut rows {
+                    for field in fields.into_iter().filter(|field| field != &missing) {
+                        row[field] = json!("one");
+                    }
+                }
+                rows[2][conflicting] = json!("two");
+                let layouts = NixlIdentity::compact_workers(&rows, None).unwrap();
+                assert_eq!(layouts[0]["gpu_cache_layout"], "LBHNC");
+                assert!(
+                    layouts[1]["gpu_cache_layout"].is_null(),
+                    "{conflicting}, missing {missing}"
+                );
+                // A missing label on just one side supplies no contradictory identity.
+                rows[2].as_object_mut().unwrap().remove(conflicting);
+                assert_eq!(
+                    NixlIdentity::compact_workers(&rows, None).unwrap()[1]["gpu_cache_layout"],
+                    "LBHNC"
+                );
+            }
+        }
+        assert_eq!(
+            NixlIdentity::compact_workers(&[scheduler, worker], None).unwrap()[0]["gpu_cache_layout"],
+            "LBHNC"
+        );
     }
 
     #[test]
@@ -3765,7 +4855,14 @@ mod tests {
             .uniform_attention.unwrap().rank_heads(2, arch).unwrap();
         assert_eq!((local.num_kv_heads, local.head_size), (Some(4), Some(64)));
         std::fs::write(&path, r#"{"model_type":"qwen2"}"#).unwrap();
-        assert_eq!(project(json!({"head_dim":128})).model_heads.head_size, None);
+        let needed = settings(json!({"head_dim":128}));
+        let error = TransferMetadata::configured(&needed, Some(false), arch, &source)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("checkpoint config digest"));
+        let saved = json!({"model_config":{"hf_config":{"model_type":"qwen2","head_dim":96},"hf_overrides":{}}});
+        let geometry = TransferMetadata::configured(&saved, Some(false), arch, &source).unwrap();
+        assert_eq!(geometry.model_heads.head_size, Some(96));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(project(json!({"head_dim":128})).model_heads.head_size, None);
 
@@ -3822,6 +4919,30 @@ mod tests {
                 .head_size,
             Some(64)
         );
+    }
+
+    #[test]
+    fn digest_bound_checkpoint_requires_a_json_object() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let model = json!({"hf_overrides":{}});
+        for bytes in [b"{truncated".as_slice(), b"[]"] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut source = json!({"launch":{"model_config":{"path":path,"sha256":format!("{:x}",Sha256::digest(bytes))}}});
+            assert!(heads::checkpoint(&model, &source, None).unwrap().is_err());
+            source["launch"]["model_config"]["sha256"] = json!("0".repeat(64));
+            assert!(
+                heads::checkpoint(&model, &source, None)
+                    .unwrap()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("digest")
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert!(heads::checkpoint(&model, &source, None).is_none());
+        }
     }
 
     #[test]
@@ -4004,6 +5125,28 @@ mod tests {
                     112,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn exact_kv_head_count_must_shard_or_replicate_on_the_selected_tp() {
+        for (heads, valid) in [
+            (json!(3), false),
+            (json!(4), true),
+            (json!(1), true),
+            (Value::Null, true),
+        ] {
+            let mut role = NixlIdentity {
+                architecture: Some("LlamaForCausalLM".into()),
+                tp_size: Some(2),
+                metadata: serde_json::from_value(json!({"uniform_attention":{
+                    "architecture":"LlamaForCausalLM","ordered_architecture":true,"num_kv_heads":heads,"head_size":64
+                }})).unwrap(), ..Default::default()
+            };
+            assert_eq!(
+                role.select("decode", None, None, None, None, false).is_ok(),
+                valid
+            );
         }
     }
 
@@ -4744,6 +5887,25 @@ mod tests {
     }
 
     #[test]
+    fn omitted_transfer_device_can_merge_with_a_cpu_worker() {
+        let mut record = json!({"kind":"worker","phase":"decode","dp_rank":0,"tp_rank":0,
+            "resolved_config":{"cache_config":{"kv_cache_layout":"NHD"},"kv_transfer_config":{"enable_permute_local_kv":true}}});
+        let mut unobserved = Worker::observed(&record, None).unwrap();
+        assert_eq!(unobserved.host_buffer, None);
+        assert_eq!(
+            serde_json::to_value(&unobserved).unwrap()["host_buffer"],
+            Value::Null
+        );
+        record["resolved_config"]["kv_transfer_config"]["kv_buffer_device"] = json!("cpu");
+        let cpu = Worker::observed(&record, None).unwrap();
+        unobserved.combine(&cpu).unwrap();
+        assert_eq!(unobserved.host_buffer, Some(true));
+        record["resolved_config"]["kv_transfer_config"]["kv_buffer_device"] = json!("cuda");
+        let mut gpu = Worker::observed(&record, None).unwrap();
+        assert!(gpu.combine(&cpu).is_err());
+    }
+
+    #[test]
     fn grouped_workers_preserve_their_initialized_layout_and_buffer_restrictions() {
         let wrap = |name| {
             json!({"kind":"state","spec_type":"vllm.v1.kv_cache_interface.UniformTypeKVCacheSpecs",
@@ -4845,21 +6007,42 @@ mod tests {
 
     #[test]
     fn original_compact_cells_keep_initialized_layout_and_mamba_requirements() {
-        let compact = |layout: &str, groups: Value| {
-            let entry = json!({
+        let captured = |layout: &str, groups: Value, transfer: Value| {
+            let mut entry = json!({
                 "source":"vllm_initialized_cache", "observer_schema_version":"v1",
                 "runtime_settings":{"cache_config":{"kv_cache_layout":layout},"model_config":{"use_mla":false}},
                 "artifacts":(["worker","scheduler"].map(|p| json!({"path":p,"sha256":"0".repeat(64)}))),
                 "rank_capacities":[{"dp_rank":0,"tp_rank":0}]
             });
+            if !transfer.is_null() {
+                entry["runtime_settings"]["kv_transfer_config"] = transfer;
+            }
             json!({"observation_provenance":"source_references","cell_observations":[{
                 "cache_groups":groups, "runtime_memory":{"provenance":entry.to_string()}
             }]})
         };
+        let compact = |layout: &str, groups: Value| {
+            captured(layout, groups, json!({"kv_buffer_device":"cuda"}))
+        };
+        let unknown = |layout| observe(captured(layout, json!([]), Value::Null), "prefill");
         let left = observe(compact("LBNHC", json!([])), "prefill");
         let right = observe(compact("LBHNC", json!([])), "decode");
         assert_eq!(left.mismatch(&right).unwrap().0, "kv_cache_layout");
         assert!(left.mismatch(&left).is_none());
+        // Only the LBNHC -> LBHNC permutation can explain this pair when the buffer is unknown.
+        assert!(unknown("LBNHC").mismatch(&right).is_none());
+        assert_eq!(
+            unknown("BLHNC").mismatch(&right).unwrap().0,
+            "kv_cache_layout"
+        );
+        let no_permutation = observe(
+            captured("LBNHC", json!([]), json!({"enable_permute_local_kv":false})),
+            "prefill",
+        );
+        assert_eq!(
+            no_permutation.mismatch(&right).unwrap().0,
+            "kv_cache_layout"
+        );
         let disabled = observe(
             json!({"runtime_settings":{"scheduler_config":{
                 "disable_hybrid_kv_cache_manager":true
@@ -4947,19 +6130,22 @@ mod tests {
                 &[&native],
                 &[&receiver],
                 Some(version),
-                false
+                false,
+                layout::ALL
             ));
             assert!(layout::routable(
                 &[&converted],
                 &[&receiver],
                 Some(version),
-                false
+                false,
+                layout::ALL
             ));
             assert!(!layout::routable(
                 &[&native, &converted],
                 &[&receiver],
                 Some(version),
-                false
+                false,
+                layout::ALL
             ));
         }
         let a = local("BLHNC");
@@ -4968,31 +6154,47 @@ mod tests {
             use_mla: Some(true),
             ..b.clone()
         };
-        assert!(!layout::routable(&[], &[&a, &b], Some("0.32.0"), false));
-        assert!(layout::routable(&[&a, &b], &[], Some("0.32.0"), false));
+        assert!(!layout::routable(
+            &[],
+            &[&a, &b],
+            Some("0.32.0"),
+            false,
+            layout::ALL
+        ));
+        assert!(layout::routable(
+            &[&a, &b],
+            &[],
+            Some("0.32.0"),
+            false,
+            layout::ALL
+        ));
         assert!(!layout::routable(
             &[&p, &p],
             &[&a, &b],
             Some("0.32.0"),
-            false
+            false,
+            layout::ALL
         ));
         assert!(!layout::routable(
             &[&a, &b],
             &[&p, &p],
             Some("0.32.0"),
-            false
+            false,
+            layout::ALL
         ));
         assert!(layout::routable(
             &[&p, &p],
             &[&a, &mla],
             Some("0.32.0"),
-            false
+            false,
+            layout::ALL
         ));
         assert!(layout::routable(
             &[&p, &p],
             &[&a, &p],
             Some("0.32.0"),
-            false
+            false,
+            layout::ALL
         ));
         let remote = local("LBHNC");
         let permuted = local("LBNHC");
@@ -5000,13 +6202,15 @@ mod tests {
             &[&remote, &permuted],
             &[&permuted, &permuted],
             Some("0.32.0"),
-            false
+            false,
+            layout::ALL
         ));
         assert!(!layout::routable(
             &[&remote, &permuted],
             &[&remote, &permuted],
             Some("0.32.0"),
-            false
+            false,
+            layout::ALL
         ));
     }
 

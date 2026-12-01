@@ -223,6 +223,9 @@ impl StateGroup {
         let crossing = target.div_ceil(self.block) > covered.div_ceil(self.block);
         let partial_hit = local_hit.is_some_and(|hit| !hit.is_multiple_of(self.block));
         let write = match lease {
+            // A no-read reservation pins the aligned state at target. The
+            // first forward will allocate its working block when it advances.
+            Some(_) if local_hit == Some(target) && !partial_hit => StateWrite::Keep,
             Some(lease) => lease
                 .blocks
                 .write(computed > 0 && crossing, target > computed),

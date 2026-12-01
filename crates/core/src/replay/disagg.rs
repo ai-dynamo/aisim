@@ -723,8 +723,6 @@ impl DisaggFlowState {
                     handoff_id,
                     request_id,
                     transferable_prompt_tokens,
-                    full_local_hit,
-                    retained_window_bytes,
                 } => {
                     let uuid = self.uuid_for_handoff(handoff_id)?;
                     if uuid != request_id {
@@ -745,8 +743,6 @@ impl DisaggFlowState {
                         HandoffFact::DestinationReserved {
                             handoff_id,
                             transferable_prompt_tokens,
-                            full_local_hit,
-                            retained_window_bytes,
                         },
                         now_ms,
                         collector,
@@ -2655,10 +2651,10 @@ where
         payload: WorkerCompletionPayload<Observation::Batch>,
     ) -> Result<()> {
         if let Some(fpm) = &payload.fpm {
-            self.collector
-                .on_completed_prefill_work(fpm.sum_prefill_tokens);
+            let prompt_tokens = fpm.sum_prefill_tokens + payload.sampled_prompt_tokens;
+            self.collector.on_completed_prefill_work(prompt_tokens);
             if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_prefill_work(fpm.sum_prefill_tokens);
+                telemetry.on_prefill_work(prompt_tokens);
             }
         }
         match payload.stage {

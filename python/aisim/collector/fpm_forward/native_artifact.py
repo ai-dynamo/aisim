@@ -56,7 +56,7 @@ PRODUCER_RECEIPT_FILENAME = "producer-receipt.json"
 
 
 class _InvalidGlmMeasurement(ValueError):
-    """The retained GLM measurement contradicts its raw evidence."""
+    """The retained GLM measurement contradicts its raw evidence or the accepted deployment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,9 +285,25 @@ def _validate_execution_provenance(
             f"native execution identity cell expects execution mode {expected_mode!r}, found {mode!r}: {path}"
         )
     if mode == "native_graph_policy":
-        return _validate_glm_provenance(
-            cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
-        )
+        serving = payload.get("serving_config")
+        observed = serving.get("hash_block_size") if isinstance(serving, dict) else None
+        if (
+            expected_hash_block is not None
+            and type(observed) is int
+            and observed > 0
+            and observed != expected_hash_block
+        ):
+            mismatch = (
+                f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+                f"expected {expected_hash_block}, found {observed}: {path}"
+            )
+            # The deployment mismatch already invalidates the measurement. Keep any other evidence diagnostic with it.
+            try:
+                _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
+            except (OSError, TypeError, ValueError) as error:
+                raise _InvalidGlmMeasurement(f"{mismatch}. {error}") from error
+            raise _InvalidGlmMeasurement(mismatch)
+        return _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
     expected = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
     if payload.get("execution_identity") != expected:
         raise ValueError(f"native execution identity differs from the frozen V4.1 cell: {path}")
@@ -1558,7 +1574,6 @@ def _validate_glm_provenance(
     path: Path,
     *,
     producer_digests: dict[str, str] | None = None,
-    expected_hash_block: int | None = None,
 ) -> dict[str, Any]:
     """Require the evidence that the GLM-5.3-Flash vLLM producer writes beside its graph-timed measurements.
 
@@ -1757,11 +1772,6 @@ def _validate_glm_provenance(
                 )
             except ValueError as error:
                 raise _InvalidGlmMeasurement(str(error)) from error
-    if expected_hash_block is not None and block != expected_hash_block:
-        raise ValueError(
-            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
-            f"expected {expected_hash_block}, found {block}: {path}"
-        )
     for row in payload["results"]:
         point = row["point"]
         if not _is_hex(row.get("repetition_evidence_sha256"), 64):
@@ -2228,13 +2238,14 @@ def validate_native_collection(
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
     )
-    producer_digests = (
-        _producer_receipt(cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id)
-        if _glm_contract(cell)
-        else None
-    )
-    memory = deployment.resources.runtime_memory if deployment is not None else None
-    expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
+    producer_digests = None
+    expected_hash_block = None
+    if _glm_contract(cell):
+        producer_digests = _producer_receipt(
+            cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id
+        )
+        memory = deployment.resources.runtime_memory if deployment is not None else None
+        expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None

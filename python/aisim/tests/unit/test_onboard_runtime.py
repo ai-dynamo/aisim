@@ -435,6 +435,84 @@ def test_measured_worker_checks_its_record_identity(tmp_path, field, value):
         _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
 
 
+@pytest.mark.parametrize("discriminator", ["configuration", "attempt_id", "bundle_sha256"])
+@pytest.mark.parametrize("schedulers_first", [True, False])
+def test_detached_scheduler_layout_requires_an_identifiable_capture(discriminator, schedulers_first):
+    from aisim import _runtime
+
+    origin = {"configuration": "cfg", "attempt_id": "a", "bundle_sha256": "1" * 64}
+    other = {**origin, discriminator: "2" * 64}
+    partial = {key: value for key, value in origin.items() if key != discriminator}
+    worker = {"phase": "decode", "dp_rank": 0, "kind": "worker"}
+    scheduler = {**worker, "kind": "scheduler", "cache": {"kv_cache_layout": "HND"}}
+
+    def layouts(workers, schedulers, *, bound=False):
+        rows = schedulers + workers if schedulers_first else workers + schedulers[::-1]
+        records = {"artifacts": [{"evidence": row} for row in rows]} if bound else rows
+        projected = json.loads(_runtime.nixl_worker_observations(json.dumps(records)))
+        return [row.get("gpu_cache_layout") for row in projected]
+
+    workers = [{**worker, **origin}, {**worker, **other}]
+    ambiguous = {**scheduler, **partial}
+    identified = {**scheduler, **other, "cache": {"kv_cache_layout": "NHD"}}
+    assert layouts(workers, [ambiguous]) == [None, None]
+    assert layouts(workers, [ambiguous, identified]) == [None, "LBNHC"]
+    assert layouts([workers[0], {**workers[1], "cache": identified["cache"]}], [ambiguous]) == [None, "LBNHC"]
+    assert layouts(workers[:1], [ambiguous]) == ["LBHNC"]
+    assert layouts(workers[:1], [ambiguous], bound=True) == ["LBHNC"]
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        layouts(workers[1:], [ambiguous, identified])
+
+    # The third worker can belong to either capture. Only their common layout is established.
+    workers.append({**worker, **partial})
+    assert layouts(workers, [identified]) == [None, "LBNHC", None]
+    assert layouts(workers, [{**scheduler, **origin}, identified]) == ["LBHNC", "LBNHC", None]
+    assert layouts(workers, [{**scheduler, **origin}, {**scheduler, **other}]) == ["LBHNC"] * 3
+
+
+def test_detached_partial_rows_reuse_their_identified_captures():
+    from aisim import _runtime
+
+    worker = {"kind": "worker", "phase": "decode", "dp_rank": 0}
+    scheduler = {**worker, "kind": "scheduler"}
+    workers = [{**worker, "configuration": name, "attempt_id": name, "bundle_sha256": name * 64} for name in "abc"] + [
+        {**worker, "attempt_id": "b"}
+    ]
+    schedulers = [
+        {**scheduler, "configuration": "a", "cache": {"kv_cache_layout": "NHD"}},
+        {**scheduler, "bundle_sha256": "b" * 64, "cache": {"kv_cache_layout": "HND"}},
+        {**scheduler, "phase": "prefill", "configuration": "c", "cache": {"kv_cache_layout": "HND"}},
+        {**scheduler, "dp_rank": 1, "configuration": "c", "cache": {"kv_cache_layout": "NHD"}},
+    ]
+    for rows in [workers + schedulers, schedulers[::-1] + workers]:
+        projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+        assert [row.get("gpu_cache_layout") for row in projected] == ["LBNHC", "LBHNC", None, "LBHNC"]
+
+
+@pytest.mark.parametrize("bundle", [None, "d" * 64])
+def test_partial_worker_keeps_a_layout_independently_recorded_for_every_possible_capture(bundle):
+    from aisim import _runtime
+
+    common = {"kind": "worker", "phase": "decode", "dp_rank": 0, "bundle_sha256": bundle}
+    a = {**common, "configuration": "A", "attempt_id": "X", "tp_rank": 0}
+    b = {**common, "configuration": "B", "tp_rank": 0}
+    worker = {**common, "attempt_id": "X", "tp_rank": 1}
+    for left, right, expected in (
+        ("HND", "HND", "LBHNC"),
+        ("HND", "NHD", None),
+        ("HND", None, None),
+        (None, "HND", None),
+    ):
+        schedulers = [
+            {**row, "kind": "scheduler", "cache": {"kv_cache_layout": layout}}
+            for row, layout in ((a, left), (b, right))
+            if layout
+        ]
+        for rows in ([a, b, worker, *schedulers], [*schedulers, a, b, worker]):
+            projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+            assert projected[2].get("gpu_cache_layout") == expected
+
+
 def test_single_role_worker_capture_retains_its_role_after_compaction(tmp_path):
     from collector.fpm_forward.runtime_observations import validate_observations
 
@@ -947,6 +1025,36 @@ def _imported(
     state = _load(checkpoint)
     request = SupportRequest.model_validate(state.configurations["tp2"].draft_request)
     return checkpoint, index, request, result["configurations"]["tp2"]
+
+
+def test_public_worker_model_and_its_snapshot_alias_survive_finalization(tmp_path, capsys):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import runtime_probe_manifest
+
+    name = "example/model"
+    checkpoint, index, launch = _campaign(tmp_path, model=name)
+    snapshot = f"/worker/cache/models--example--model/snapshots/{launch['identity']['model_revision']}"
+    _mutate(index, lambda row: row["resolved_config"]["model_config"].update(model=snapshot))
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    request = SupportRequest.from_yaml(result["request"])
+    probe = runtime_probe_manifest(request)
+    assert probe["nixl_observation"]["runtime_settings"]["model_config"]["model"] == snapshot
+    assert "launch" not in probe["nixl_observation"]
+    evidence = validate_observations(index, {"tp2": launch})["tp2"]
+    assert evidence["status"] == "complete", evidence["diagnostics"]
+    assert evidence["provenance"]["launch"]["identity"]["model"] == name
+    resources = evidence["resources"]
+    receipts = [json.dumps(probe), resources["runtime_memory"]["provenance"]]
+    for compact in (False, True):
+        combined = _merge_resources([resources], {"runtime_probe": probe}, source_references=compact)
+        receipts.append(combined["runtime_memory"]["provenance"])
+    for phase in ("prefill", "decode"):
+        for receipt in receipts:
+            _runtime.GroupedPdObservation(phase, (receipt, None, "auto"))
 
 
 @pytest.mark.parametrize(
@@ -1763,6 +1871,36 @@ def test_plan_admits_a_glm_capacity_only_from_the_startup_count(tmp_path, capsys
         plan = json.loads((tmp_path / "collection" / "support-plan.json").read_text())
         assert plan["resources"]["request_peak_cache_bytes"] == 495 * 13_516_800
         assert plan["resources"]["total_kv_size_bytes"] == 495 * 13_516_800
+
+
+def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
+    from aisim.support.plan import check_plan
+
+    # b7bd9b9849589a302c4945b20847b3ea4b186d2a emitted this request, plan and six files.
+    # Rebind its absolute output directory and the checksums of files containing that path.
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/grouped-warm-state"
+    collection = tmp_path / "collection"
+    shutil.copytree(fixture, tmp_path, dirs_exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    old = b"/archived-aisim/collection"
+    new = str(collection).encode()
+    manifest = collection / "support-plan.json"
+    plan = json.loads(manifest.read_bytes().replace(old, new))
+    assert plan["resources"]["request_peak_cache_bytes"] == 1_792
+    for relative, digest in plan["generated_files_sha256"].items():
+        path = collection / relative
+        data = path.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == digest
+        data = data.replace(old, new)
+        path.write_bytes(data)
+        plan["generated_files_sha256"][relative] = hashlib.sha256(data).hexdigest()
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    request = SupportRequest.from_yaml(collection / "request.yaml")
+    check_plan(request, collection)
+    pilot = collection / "predict/pilot.yaml"
+    pilot.write_bytes(pilot.read_bytes() + b"# edited\n")
+    with pytest.raises(ValueError, match="modified"):
+        check_plan(request, collection)
 
 
 def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
@@ -3514,6 +3652,27 @@ def test_capacity_revision_requires_acceptance_and_exact_formal_observations(tmp
         finalize(original, root, tmp_path / "superseded", memory_config=memory_config)
 
 
+def test_legacy_cell_without_selected_hash_block_still_binds_measured_glm_size(tmp_path, capsys):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import verify_runtime_profile
+
+    _, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    observed = verify_runtime_profile(request)["resources"]
+    selected = dict(observed["runtime_memory"])
+    assert selected["hash_block_size_tokens"] > 0
+    archive = {}
+    _merge_resources([observed], archive, source_references=True, observation_format="source_references")
+    (cell,) = archive["cell_observations"]
+    assert cell["runtime_memory"].pop("hash_block_size_tokens") == selected["hash_block_size_tokens"]
+    evidence = (json.dumps(archive), None, "auto")
+    selected.pop("provenance")
+    _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+    selected["hash_block_size_tokens"] *= 2
+    with pytest.raises(ValueError, match="hash_block_size_tokens"):
+        _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+
+
 def test_runtime_import_and_compact_finalization_bind_initialized_transfer_evidence(tmp_path, capsys):
     from aisim.support.finalization import _merge_resources
     from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile
@@ -3657,7 +3816,7 @@ def test_runtime_import_and_compact_finalization_bind_initialized_transfer_evide
                 with pytest.raises(ValueError, match="worker roster"):
                     _runtime.observed_model_dtype(json.dumps(saved))
             memory["provenance"] = "{"
-            with pytest.raises(ValueError, match="worker roster"):
+            with pytest.raises(ValueError, match="invalid structured runtime memory provenance"):
                 _runtime.observed_model_dtype(json.dumps(saved))
             continue
         assert all(set(artifact) == {"kind", "path", "sha256"} for artifact in compact["artifacts"])
@@ -3787,6 +3946,11 @@ def test_large_runtime_provenance_reaches_supervised_recommendation_and_keeps_so
     child["provenance"] = json.dumps(compact)
     reordered.profile_deployment().resources.runtime_memory.provenance = json.dumps(reordered_manifest)
     assert verify_runtime_profile(reordered) is None
+    # Keep the original source as the final occurrence, which an ordinary JSON reader would select.
+    child["provenance"] = '{"source":"different",' + child["provenance"].lstrip()[1:]
+    reordered.profile_deployment().resources.runtime_memory.provenance = json.dumps(reordered_manifest)
+    with pytest.raises(ValueError, match="duplicate config JSON key: source"):
+        verify_runtime_profile(reordered)
 
     for key, path_key in (("source_artifacts", "path"), ("formal_data", "relative_path")):
         edited = json.loads(json.dumps(manifest))
@@ -4367,6 +4531,54 @@ def _finalized(tmp_path, capsys, request, root):
 
     finalize(request, root, target)
     return SupportRequest.from_yaml(target / "request.yaml")
+
+
+def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(tmp_path, capsys, monkeypatch):
+    from aisim.support import runtime
+
+    project = runtime._worker_observations
+    with monkeypatch.context() as old:
+        old.setattr(runtime, "_worker_observations", lambda *a, **kw: project(*a, **{**kw, "old_projection": True}))
+        _, draft, _, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
+        final = _finalized(tmp_path, capsys, draft, root)
+    assert runtime.verify_runtime_profile(draft)["status"] == "complete"
+    assert runtime.verify_runtime_profile(final) is None
+    manifest = runtime.runtime_probe_manifest(draft)
+    rows = manifest["nixl_observation"]["worker_observations"]
+    assert all("recorded_backend_sets" not in row and "runtime_version" not in row for row in rows)
+    rows[0]["backends"] = ["altered"]
+    draft.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+    with pytest.raises(ValueError, match="saved NIXL settings differ"):
+        runtime.verify_runtime_profile(draft)
+
+
+def test_identified_detached_workers_retain_their_installed_version():
+    from aisim import _runtime
+
+    worker = {
+        "kind": "worker",
+        "phase": "prefill",
+        "dp_rank": 0,
+        "configuration": "tp2",
+        "attempt_id": "run",
+        "bundle_sha256": "b" * 64,
+        "runtime": {"name": "vllm", "version": "0.33.1"},
+    }
+    sibling = {**worker, "tp_rank": 1}
+
+    def project(*rows):
+        return json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+
+    with pytest.raises(ValueError, match="vllm_version conflicts"):
+        project(worker, {**sibling, "runtime": {"name": "vllm", "version": "0.33.0"}})
+    rows = project(worker, sibling)
+    assert [r["runtime_version"] for r in rows] == ["0.33.1", "0.33.1"]
+    evidence = (json.dumps({"worker_observations": rows}), None, "auto")
+    with pytest.raises(ValueError, match="observed vllm_version"):
+        _runtime.GroupedPdObservation("prefill", evidence, ("bf16", "0.33.0", None, 2), 2)
+    for r in (worker, sibling):
+        del r["attempt_id"]
+    assert all("runtime_version" not in r for r in project(worker, sibling))
 
 
 def test_a_finalized_profile_without_the_group_marks_verifies(tmp_path, capsys, monkeypatch):

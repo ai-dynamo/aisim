@@ -495,6 +495,40 @@ fn grouped_prefix_tail_key_on_a_full_block_reaches_the_livelock_of_a_hit_above_t
 }
 
 #[test]
+fn aggregated_grouped_mixed_width_window_keeps_its_in_flight_pages() {
+    use serde_json::json;
+    let mut requests = Vec::new();
+    for (index, id) in ["a", "b"].into_iter().enumerate() {
+        let mut r = request(id, index as f64, 23, 5);
+        let base = (index as u32 + 1) * 100_000;
+        r.input_token_ids = Some((0..8).chain(base..base + 15).collect());
+        requests.push(r);
+    }
+    let mut spec = aggregated_spec(Backend::Vllm, 1, 0.0, requests);
+    let rank = &mut spec.engine["rank"];
+    rank["enable_prefix_caching"] = json!(true);
+    rank["prefix_match_unit"] = json!(4);
+    rank["max_num_seqs"] = json!(3);
+    rank["max_num_batched_tokens"] = json!(7);
+    rank["async_scheduling"] = json!(true);
+    rank["vllm_version"] = json!("0.33.0");
+    rank["max_model_len"] = json!(39);
+    rank["kv_cache_capacity_bytes"] = json!(16 * 64);
+    rank["kv_cache_groups"] = json!([
+        {"name":"full","kind":"attention","num_layers":1,"block_size_tokens":16,"page_size_bytes":64,"prefix_cacheable":true},
+        {"name":"window","kind":"attention","num_layers":1,"block_size_tokens":4,"page_size_bytes":64,"sliding_window":16,"prefix_cacheable":true},
+        {"name":"state","kind":"state","num_layers":1,"block_size_tokens":16,"page_size_bytes":64,"blocks_per_request":1,"prefix_cacheable":true,"prefill_checkpoint_blocks":0}
+    ]);
+    let report = run_within_60_s(spec);
+    assert_eq!(report.committed_prefill_tokens, 46);
+    assert_eq!(
+        [record(&report, "a"), record(&report, "b")]
+            .map(|r| (r.terminal_time_ms, r.readmission_count)),
+        [(68.0, 0), (136.0, 0)]
+    );
+}
+
+#[test]
 fn aggregated_grouped_request_completes_at_the_startup_count_with_async_scheduling() {
     // Six attention blocks, a ring and two working blocks for each of four
     // state groups give the startup count of 15 at max_model_len 13,056
@@ -620,6 +654,16 @@ fn grouped_prefix_request_preempted_after_output_tokens_resumes_on_its_own_block
                 report.request_counts.completed_requests, 2,
                 "{version} pool {pages}"
             );
+            assert!(
+                report.prefix_cache_reused_ratio <= 1.0,
+                "{version} pool {pages}"
+            );
+            for row in &report.per_request {
+                assert!(
+                    row.reused_input_tokens <= row.input_length,
+                    "{version} pool {pages}"
+                );
+            }
         }
     }
 }
@@ -1119,18 +1163,18 @@ fn grouped_prefix_request_that_preempts_itself_after_its_output_tokens_fill_a_bl
                 [0, 2],
                 "{case}"
             );
-            // The largest hit of S is the one of life 3.
-            assert_eq!(record(&report, "s").reused_input_tokens, 2176, "{case}");
+            // Life 3 reuses a 2,176-token block, including six generated tokens.
+            assert_eq!(record(&report, "s").reused_input_tokens, 2170, "{case}");
         }
     }
 }
 
 #[test]
-fn grouped_prefill_rank_holds_its_source_and_reports_block_unit_timing() {
+fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_public_protocol() {
     // Both roles pass the configuration gate, so the replay runs. The prefill
     // rank holds its source after 999 of the 1,000 prompt tokens, because
-    // vLLM leaves the last one to the decode rank, which computes it in its
-    // first pass. The prompt is committed once, split across the two ranks.
+    // vLLM leaves the last one to the decode rank. Its first sampled
+    // query is recorded and priced as decode.
     let spec = disaggregated_grouped_spec(vec![request("grouped", 0.0, 1000, 4)]);
     let rank = serde_json::from_value::<ReplayEngineConfig>(spec.engine.clone())
         .unwrap()
@@ -1219,12 +1263,11 @@ fn grouped_prefill_rank_holds_its_source_and_reports_block_unit_timing() {
     // The 999 tokens fill one full-attention block of 13,045,120 bytes. The
     // state bytes are one block of each state group, 52,120,960 bytes. Their
     // sum is the 65,166,080 bytes that the live run measured for this prompt.
-    assert_eq!(timing.full_prompt_tokens, 1);
-    assert_eq!(timing.kv_bytes_per_token, Some(13_045_120));
-    assert_eq!(timing.state_bytes, 52_120_960);
-    assert_eq!(13_045_120 + timing.state_bytes, 65_166_080);
-    // The decode rank reserves every group for the 999 loaded tokens and
-    // reports the one full-attention block it lacks in the same unit.
+    assert_eq!(timing.full_prompt_tokens, 65_166_080);
+    assert_eq!(timing.kv_bytes_per_token, Some(1));
+    assert_eq!(timing.state_bytes, 0);
+    // Old adapter code forwards the footprint through the two-field fact.
+    use aisim_core::replay::HandoffFact;
     let destination = Command::ReserveDestination {
         handoff_id,
         request,
@@ -1238,12 +1281,28 @@ fn grouped_prefill_rank_holds_its_source_and_reports_block_unit_timing() {
         .iter()
         .find_map(|event| match event {
             LifecycleEvent::DestinationReserved {
+                handoff_id,
+                request_id,
                 transferable_prompt_tokens,
-                ..
-            } => Some(*transferable_prompt_tokens),
+            } => {
+                assert_eq!(*request_id, Uuid::from_u128(1));
+                let fact = HandoffFact::DestinationReserved {
+                    handoff_id: *handoff_id,
+                    transferable_prompt_tokens: *transferable_prompt_tokens,
+                };
+                let HandoffFact::DestinationReserved {
+                    handoff_id: held,
+                    transferable_prompt_tokens,
+                } = fact
+                else {
+                    unreachable!()
+                };
+                assert_eq!(held, *handoff_id);
+                Some(transferable_prompt_tokens)
+            }
             _ => None,
         });
-    assert_eq!(units, Some(1));
+    assert_eq!(units, Some(65_166_080));
 }
 
 #[test]
@@ -1574,6 +1633,55 @@ fn linear_pd_accepts_unequal_tensor_parallel_sizes() {
         assert_eq!(report.request_counts.completed_requests, 1);
         assert_eq!(report.request_counts.total_output_tokens, 4);
         assert_eq!(report.committed_prefill_tokens, 32);
+    }
+}
+
+#[test]
+fn handoff_conformance_uses_the_same_grouped_block_geometry_on_both_roles() {
+    use aisim_core::replay::{DirectRequest, run_engine_handoff_conformance};
+
+    let mut spec = disaggregated_grouped_spec(vec![request("window", 0.0, 24, 2)]);
+    let rank = &mut spec.engine["rank"];
+    rank["block_size"] = 16.into();
+    rank["kv_cache_groups"] = serde_json::json!([{
+        "name":"full","kind":"attention","num_layers":1,"block_size_tokens":16,
+        "page_size_bytes":64,"transfer_bytes_per_block":64,"prefix_cacheable":true
+    }]);
+    rank["kv_cache_capacity_bytes"] = 2048.into();
+    rank["kv_transfer_timing_mode"] = "destination_missing".into();
+    let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(report.request_counts.completed_requests, 1);
+    assert_eq!(report.request_counts.total_output_tokens, 2);
+
+    let direct = DirectRequest {
+        uuid: Some(Uuid::from_u128(42)),
+        tokens: (0..24).collect(),
+        max_output_tokens: 2,
+        arrival_timestamp_ms: Some(0.0),
+        ..Default::default()
+    };
+    for (block, expected) in [
+        // This Dynamo conformance fixture requires KV Stored events on activation.
+        (
+            16,
+            "kv_cache_groups currently do not support KV event or token-ID emission",
+        ),
+        (
+            8,
+            "kv_cache_groups must be identical on the prefill and decode roles",
+        ),
+    ] {
+        let mut decode = spec.engine["rank"].clone();
+        decode["kv_cache_groups"][0]["block_size_tokens"] = block.into();
+        spec.engine["decode"] = serde_json::json!({"rank":decode});
+        let config = serde_json::from_value(spec.engine.clone()).unwrap();
+        let err =
+            run_engine_handoff_conformance(config, ReplayEngineFactory::new(), direct.clone())
+                .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
     }
 }
 
@@ -1926,6 +2034,96 @@ fn small_grouped_pd_spec(
 }
 
 #[test]
+fn grouped_prompt_work_counts_the_final_prompt_token_only_after_the_destination_pass() {
+    for mamba in [true, false] {
+        let mut spec = small_grouped_pd_spec(vec![request("cold", 0.0, 1000, 4)], 300, None);
+        let rank = &mut spec.engine["rank"];
+        rank["max_model_len"] = 1008.into();
+        rank["max_num_batched_tokens"] = 128.into();
+        rank["block_size"] = 16.into();
+        if !mamba {
+            rank["kv_cache_groups"].as_array_mut().unwrap().pop();
+        }
+        // Mamba leaves one token to the destination. Without Mamba the source executes
+        // the entire prompt, and the destination computes its last token a second time.
+        let source = if mamba { 999 } else { 1000 };
+        for (cutoff, expected_work, outputs) in [
+            (Some(79.99), 896, 0),
+            (Some(80.01), source, 0),
+            (None, source + 1, 4),
+        ] {
+            spec.max_sim_time_ms = cutoff;
+            let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(
+                report.committed_prefill_tokens, expected_work,
+                "Mamba {mamba}, cutoff {cutoff:?}"
+            );
+            assert_eq!(report.request_counts.total_output_tokens, outputs);
+        }
+    }
+}
+
+#[test]
+fn grouped_sampled_pass_commits_all_recomputed_prompt_tokens_at_completion() {
+    // The sources compute 40 + 38 tokens. The first two destination passes each
+    // recompute one. After preemption the next sampled pass recomputes the
+    // second request's 39 prompt tokens and its two previous outputs at once.
+    let mut first = request("first", 0.0, 41, 24);
+    first.input_token_ids = Some((0..41).collect());
+    let mut second = request("second", 0.0, 39, 12);
+    second.input_token_ids = Some((10_000..10_039).collect());
+    let mut spec = small_grouped_pd_spec(vec![first, second], 8, None);
+    let ReplayTopology::Disaggregated {
+        handoff_latency_ms, ..
+    } = &mut spec.topology
+    else {
+        unreachable!()
+    };
+    *handoff_latency_ms = 7.5;
+    let rank = &mut spec.engine["rank"];
+    rank["max_model_len"] = 66.into();
+    rank["max_num_batched_tokens"] = 48.into();
+    rank["block_size"] = 16.into();
+    rank["async_scheduling"] = true.into();
+    rank["kv_transfer_timing_mode"] = "destination_missing".into();
+    rank["kv_transfer_bandwidth"] = 0.into();
+    spec.engine["prefill"] = serde_json::json!({"rank": spec.engine["rank"].clone()});
+    spec.engine["prefill"]["rank"]["kv_cache_capacity_bytes"] = 10_000.into();
+    for (cutoff, prompt_tokens) in [
+        (Some(65.51), 80),
+        (Some(67.49), 80),
+        (Some(67.51), 121),
+        (None, 121),
+    ] {
+        spec.max_sim_time_ms = cutoff;
+        let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+            .unwrap()
+            .with_telemetry_capture(1.0)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(report.committed_prefill_tokens, prompt_tokens, "{cutoff:?}");
+        let observed_work: u64 = report
+            .telemetry
+            .as_ref()
+            .unwrap()
+            .samples
+            .iter()
+            .map(|row| row.sample.traffic.committed_prefill_tokens)
+            .sum();
+        assert_eq!(observed_work, prompt_tokens, "{cutoff:?}");
+        if cutoff.is_none() {
+            assert_eq!(report.request_counts.total_output_tokens, 36);
+            assert_eq!(record(&report, "second").readmission_count, 1);
+            assert_eq!(record(&report, "second").terminal_time_ms, 85.5);
+        }
+    }
+}
+
+#[test]
 fn grouped_prefill_tests_the_original_length_before_mamba_backoff() {
     let mut spec = small_grouped_pd_spec(
         vec![request("fits", 0.0, 7, 2), request("at-limit", 5.0, 8, 2)],
@@ -1949,6 +2147,76 @@ fn grouped_prefill_tests_the_original_length_before_mamba_backoff() {
         aisim_core::replay::ReplayTerminalStatus::Rejected
     );
     assert!(rejected.source_held_ms.is_none() && rejected.destination_reserved_ms.is_none());
+}
+
+#[test]
+fn grouped_cancellation_retry_waits_for_the_in_flight_pass_boundary() {
+    for in_flight in [true, false] {
+        let spec = small_grouped_pd_spec(Vec::new(), 6, None);
+        let mut rank = serde_json::from_value::<ReplayEngineConfig>(spec.engine)
+            .unwrap()
+            .rank;
+        rank.worker_type = WorkerType::Decode;
+        rank.kv_cache_groups.retain(|group| group.name != "state");
+        let mut engine = EngineFactory::new(rank)
+            .unwrap()
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let first = HandoffId::from(Uuid::from_u128(41));
+        let second = HandoffId::from(Uuid::from_u128(42));
+        let apply = |engine: &mut aisim_core::engine::Engine, command| {
+            engine
+                .apply_command_effects(SchedulerCommand::new(0, command), 0.0)
+                .unwrap()
+        };
+        apply(
+            &mut engine,
+            Command::ReserveDestination {
+                handoff_id: first,
+                request: handoff_request(51, 48),
+            },
+        );
+        let queued = apply(
+            &mut engine,
+            Command::ReserveDestination {
+                handoff_id: second,
+                request: handoff_request(52, 64),
+            },
+        );
+        assert!(queued.by_rank[0].effects.lifecycle_events.is_empty());
+        let pass = in_flight.then(|| {
+            apply(
+                &mut engine,
+                Command::ActivateDestination { handoff_id: first },
+            );
+            engine.execute_pass(0.0).unwrap().unwrap()
+        });
+        let canceled = apply(
+            &mut engine,
+            Command::CancelDestination { handoff_id: first },
+        );
+        let events = if let Some(pass) = pass {
+            assert!(canceled.by_rank[0].effects.lifecycle_events.is_empty());
+            engine
+                .complete_pass(pass.pass_id, pass.end_ms)
+                .unwrap()
+                .effects
+                .by_rank
+                .remove(0)
+                .effects
+                .lifecycle_events
+        } else {
+            canceled
+                .by_rank
+                .into_iter()
+                .next()
+                .unwrap()
+                .effects
+                .lifecycle_events
+        };
+        assert!(matches!(events.as_slice(),
+            [LifecycleEvent::DestinationReserved { handoff_id, .. }] if *handoff_id == second));
+    }
 }
 
 #[test]
@@ -2001,9 +2269,7 @@ fn grouped_destination_rejects_an_empty_prompt_before_reserving() {
             [LifecycleEvent::DestinationReserved {
                 handoff_id,
                 request_id,
-                transferable_prompt_tokens: 0,
-                full_local_hit: false,
-                retained_window_bytes: None,
+                transferable_prompt_tokens: 100,
             }]
         );
         assert_eq!(effects.metrics.kv_cache_used_bytes, Some(100));
@@ -2130,39 +2396,71 @@ fn grouped_destination_waits_for_room_for_its_whole_prompt() {
 }
 
 #[test]
-fn grouped_destination_retries_at_the_boundary_after_activation_publishes_its_hit() {
-    // Two identical prompts of 81 tokens on a decode pool of 11 pages in
-    // block mode. A prefill rank without prefix caching and with room for
-    // both ends both prefills at 10 ms, so both loads arrive then. The first
-    // load takes 5 attention blocks and 1 state block. The second needs 7
-    // free pages for its whole prompt without a hit and finds 5, so it
-    // waits. The first load activates after the 1 ms handoff, at 11 ms, and
-    // publishes its 5 attention blocks. The second prompt then hits them and
-    // needs 1 attention block and 1 state block. The first decode pass is
-    // already committed from 11 to 13 ms: admission must wait for its shared
-    // boundary at 13 ms, rather than waiting until the first finishes at 27 ms.
-    let prompt: Vec<u32> = (0..81).collect();
-    let requests = ["first", "second"].map(|id| {
+fn grouped_destination_retries_when_the_matching_prefix_becomes_usable() {
+    // Both 81-token prompts reach the destination at 10 ms. The first
+    // load publishes five attention pages through token 80. Without a
+    // state group the queued repeat can reserve immediately. With Mamba,
+    // the new state becomes usable one scheduler step later (v0.31
+    // single_type_kv_cache_manager.py:1726–1734, 2044–2045).
+    let repeats = ["first", "second"].map(|id| {
         let mut request = request(id, 0.0, 81, 8);
-        request.input_token_ids = Some(prompt.clone());
+        request.input_token_ids = Some((0..81).collect());
         request
     });
-    let mut spec = small_grouped_pd_spec(requests.to_vec(), 11, Some(144));
-    let mut prefill = spec.engine["rank"].clone();
-    prefill["enable_prefix_caching"] = false.into();
-    prefill["prefix_match_unit"] = serde_json::Value::Null;
-    prefill["kv_cache_capacity_bytes"] = (64 * 100).into();
-    spec.engine["prefill"] = serde_json::json!({ "rank": prefill });
-    let report = Replayer::new(spec, ReplayEngineFactory::new())
-        .unwrap()
-        .run()
-        .unwrap();
-    assert_eq!(report.request_counts.completed_requests, 2);
-    let (first, second) = (record(&report, "first"), record(&report, "second"));
-    assert_eq!(second.source_held_ms, Some(10.0));
-    assert_eq!(first.destination_activated_ms, Some(11.0));
-    assert_eq!(first.terminal_time_ms, 27.0);
-    assert_eq!(second.destination_reserved_ms, Some(13.0));
+    for with_state in [false, true] {
+        let mut spec = small_grouped_pd_spec(
+            repeats.to_vec(),
+            if with_state { 11 } else { 10 },
+            Some(144),
+        );
+        if !with_state {
+            spec.engine["rank"]["kv_cache_groups"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        }
+        let mut prefill = spec.engine["rank"].clone();
+        prefill["enable_prefix_caching"] = false.into();
+        prefill["prefix_match_unit"] = serde_json::Value::Null;
+        prefill["kv_cache_capacity_bytes"] = 6400.into();
+        spec.engine["prefill"] = serde_json::json!({ "rank": prefill });
+        for measured in [false, true] {
+            let mut replay = spec.clone();
+            if measured {
+                for rank in ["/rank", "/prefill/rank"] {
+                    let rank = replay.engine.pointer_mut(rank).unwrap();
+                    rank["kv_transfer_bandwidth"] = 0.0001.into();
+                    rank["kv_transfer_timing_mode"] = "destination_missing".into();
+                }
+            }
+            let report = Replayer::new(replay, ReplayEngineFactory::new())
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(report.request_counts.completed_requests, 2);
+            let first = record(&report, "first");
+            let repeat = record(&report, "second");
+            // Mamba backs the physical load off to 80: five attention pages
+            // plus one state page. Attention alone transfers all 81 in six pages.
+            let cold_delay = if measured { 6.0 } else { 1.0 };
+            let activation = 10.0 + cold_delay;
+            let repeat_reservation = activation + if with_state { 2.0 } else { 0.0 };
+            assert_eq!(first.destination_reserved_ms, Some(10.0));
+            assert_eq!(first.destination_activated_ms, Some(activation));
+            assert_eq!(first.terminal_time_ms, activation + 16.0);
+            assert_eq!(repeat.source_held_ms, Some(10.0));
+            assert_eq!(repeat.destination_reserved_ms, Some(repeat_reservation));
+            // A zero-byte pull can activate at the reservation timestamp.
+            // The one-ms fixed or partial-page transfer finishes during the
+            // next two-ms pass, so its activation applies at the boundary.
+            let activation_delay = if measured && with_state { 0.0 } else { 2.0 };
+            assert_eq!(
+                repeat.destination_activated_ms,
+                Some(repeat_reservation + activation_delay)
+            );
+            assert_eq!(repeat.decode_reused_input_tokens, Some(80));
+        }
+    }
 }
 
 #[test]
@@ -2801,10 +3099,10 @@ fn grouped_decode_rank_waits_for_blocks_when_a_preempted_request_hits_its_own_bl
     );
     // One readmission at 51 ms with no hit, then the wait for blocks until
     // the pass at 183 ms: 2 readmissions, 183 + 5 passes of 2 ms, and the
-    // last admission hits the 16 cached tokens.
+    // last admission hits 16 cached tokens, of which 14 belong to the prompt.
     assert_eq!(decode_admissions(h14), [45.0, 51.0, 183.0]);
     assert_eq!((h14.terminal_time_ms, h14.readmission_count), (193.0, 2));
-    assert_eq!(h14.decode_reused_input_tokens, Some(16));
+    assert_eq!(h14.decode_reused_input_tokens, Some(14));
     assert_eq!(
         [h84, h90].map(|record| (record.terminal_time_ms, record.readmission_count)),
         [(181.0, 0), (187.0, 1)]

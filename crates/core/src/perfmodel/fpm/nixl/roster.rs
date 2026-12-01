@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use num_bigint::BigUint;
+use num_integer::Integer;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -155,7 +157,31 @@ fn measured_rank_capacity(
         "kv_cache_bytes",
     )?;
     let (mut count, mut free) = *pool;
-    let reserved = pool_field("reserved_blocks", &[row, scheduler])?;
+    let mut reserved = pool_field("reserved_blocks", &[row, scheduler])?;
+    let mut last_reserved_id = None;
+    if let Some(ids) = scheduler.get("permanent_reserved_block_ids") {
+        let mut blocks = BTreeSet::new();
+        for id in ids.as_array().ok_or_else(capacity_conflict)? {
+            let id = id.as_u64().ok_or_else(capacity_conflict)?;
+            if !blocks.insert(id) {
+                return Err(capacity_conflict());
+            }
+        }
+        let hybrid = worker["groups"]
+            .as_array()
+            .is_some_and(|groups| groups.iter().any(|g| g.get("layer_specs").is_some()));
+        if blocks.is_empty()
+            || hybrid && blocks.len() != 1
+            || scheduler
+                .get("null_block_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| !blocks.contains(&id))
+        {
+            return Err(capacity_conflict());
+        }
+        last_reserved_id = blocks.last().copied();
+        super::merge_observed(&mut reserved, Some(blocks.len() as u64), "kv_cache_bytes")?;
+    }
     let mut allocated = pool_field("allocated_cache_bytes", &[row, worker])?;
     let mut page = recorded_page;
     super::merge_observed(
@@ -262,6 +288,7 @@ fn measured_rank_capacity(
     if pool_field("pool_count", &[scheduler])?.is_some_and(|n| n != 1)
         || pool_field("watermark_blocks", &[scheduler])?.is_some_and(|n| n != 0)
         || null.zip(count).is_some_and(|(id, n)| id >= n)
+        || last_reserved_id.zip(count).is_some_and(|(id, n)| id >= n)
         || reserved == Some(0)
         || count
             .zip(free)
@@ -269,25 +296,6 @@ fn measured_rank_capacity(
             .is_some_and(|((n, f), r)| n - f != r)
     {
         return Err(capacity_conflict());
-    }
-    if let Some(ids) = scheduler.get("permanent_reserved_block_ids") {
-        let mut blocks = BTreeSet::new();
-        for id in ids.as_array().ok_or_else(capacity_conflict)? {
-            let id = id.as_u64().ok_or_else(capacity_conflict)?;
-            if !blocks.insert(id) || count.is_some_and(|n| id >= n) {
-                return Err(capacity_conflict());
-            }
-        }
-        let hybrid = worker["groups"]
-            .as_array()
-            .is_some_and(|groups| groups.iter().any(|g| g.get("layer_specs").is_some()));
-        if blocks.is_empty()
-            || hybrid && blocks.len() != 1
-            || reserved.is_some_and(|r| r != blocks.len() as u64)
-            || null.is_some_and(|id| !blocks.contains(&id))
-        {
-            return Err(capacity_conflict());
-        }
     }
     // A sparse row can still bound the usable allocation. At least the null block is
     // reserved. Use its measured page size when that survived the original writer.
@@ -850,6 +858,49 @@ fn check_tensor_blocks(
             let mut mapping = None;
             let mut intervals = Vec::new();
             let spec = &group["layer_specs"][name];
+            let indexer = match (
+                group["layer_classes"][name].as_str(),
+                spec["spec_type"].as_str(),
+                spec["cache_role"].as_str(),
+            ) {
+                (
+                    Some("vllm.model_executor.layers.attention.mla_attention.MLAAttention"),
+                    Some("vllm.v1.kv_cache_interface.MLAAttentionSpec"),
+                    Some("SPARSE"),
+                )
+                | (
+                    Some(
+                        "vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache"
+                        | "vllm.models.glm5next.common.attention.Glm5NextIndexerCache",
+                    ),
+                    Some("vllm.v1.kv_cache_interface.MLAAttentionSpec"),
+                    Some("INDEXER"),
+                ) => Some(1),
+                (
+                    Some("vllm.models.glm5next.common.attention.Glm5NextTailCache"),
+                    Some("vllm.v1.kv_cache_interface.CircularBufferSpec"),
+                    _,
+                ) => Some(2),
+                _ => None,
+            };
+            if stock_layers && let Some(heads) = indexer {
+                // The stock binder squeezes [B, H, N, C] only for a single head.
+                let [view] = views else {
+                    return Err(capacity_conflict());
+                };
+                let shape = view["shape"].as_array().ok_or_else(capacity_conflict)?;
+                let states = match shape.as_slice() {
+                    [_, n, _] if heads == 1 => n,
+                    [_, h, n, _] if heads == 2 && h.as_u64() == Some(2) => n,
+                    _ => return Err(capacity_conflict()),
+                };
+                let states = super::positive(states).ok_or_else(capacity_conflict)?;
+                let kernel = super::positive(&view["kernel_block_size_tokens"])
+                    .ok_or_else(capacity_conflict)?;
+                if !kernel_states_match(&spec["tokens_per_state"], kernel, states) {
+                    return Err(capacity_conflict());
+                }
+            }
             if stock_layers {
                 if spec["spec_type"] == "vllm.v1.kv_cache_interface.MambaSpec" {
                     stock_mamba_views(&group["state"], views, start)
@@ -888,6 +939,18 @@ fn check_tensor_blocks(
                     if !offset.is_multiple_of(width) {
                         return Err(capacity_conflict());
                     }
+                    if !hybrid && view.get("stride_bytes").is_some() {
+                        let mut dimensions =
+                            tensor_dimensions(view).ok_or_else(capacity_conflict)?;
+                        let span = checked_tensor_span(&mut dimensions, width)
+                            .ok_or_else(capacity_conflict)?;
+                        if u128::from(offset)
+                            .checked_add(span)
+                            .is_none_or(|end| end > u128::from(storages[storage]))
+                        {
+                            return Err(capacity_conflict());
+                        }
+                    }
                 }
                 if view["storage_id"] != storage
                     || if hybrid {
@@ -911,13 +974,16 @@ fn check_tensor_blocks(
                         .ok_or_else(capacity_conflict)?;
                     let mamba = spec["spec_type"] == "vllm.v1.kv_cache_interface.MambaSpec";
                     if axis != 0
+                        || spec
+                            .get("tokens_per_state")
+                            .is_some_and(|value| !recorded_token_state(value))
                         || mapping
                             .replace((kernel, spacing))
                             .is_some_and(|old| old != (kernel, spacing))
                         || mamba && (group_kernel != block || kernel != block || spacing != 0)
                         || !mamba
-                            && spec["tokens_per_state"].as_u64().unwrap_or(1) <= 1
                             && (kernel != group_kernel || spacing != 0)
+                            && !kernel_states_match(&spec["tokens_per_state"], 1, 0)
                     {
                         return Err(capacity_conflict());
                     }
@@ -1014,9 +1080,76 @@ fn stock_raw_writer(record: &Value) -> bool {
         )
 }
 
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+// The observer writes an integer or str(Fraction), including an integral fraction as text.
+fn recorded_token_state(value: &Value) -> bool {
+    if value.is_i64() || value.is_u64() {
+        return true;
+    }
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let (numerator, denominator) = text
+        .split_once('/')
+        .map_or((text, None), |(n, d)| (n, Some(d)));
+    let magnitude = numerator.strip_prefix('-').unwrap_or(numerator);
+    let positive_decimal = |digits: &str| {
+        !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|c| c.is_ascii_digit())
+    };
+    if !positive_decimal(magnitude) {
+        return text == "0";
+    }
+    let Some(denominator) = denominator else {
+        return true;
+    };
+    if denominator == "1" || !positive_decimal(denominator) {
+        return false;
+    }
+    let n = BigUint::parse_bytes(magnitude.as_bytes(), 10).expect("checked decimal numerator");
+    let d = BigUint::parse_bytes(denominator.as_bytes(), 10).expect("checked decimal denominator");
+    n.gcd(&d) == BigUint::from(1u8)
+}
+
+// vLLM 0.33 KVCacheSpec::get_num_kernel_states gives floor(kernel / tokens_per_state)
+// for a positive ratio and one state for any nonpositive ratio.
+fn kernel_states_match(tokens: &Value, kernel: u64, states: u64) -> bool {
+    if let Some(n) = tokens.as_u64() {
+        return kernel.checked_div(n).unwrap_or(1) == states;
+    }
+    let Some(text) = tokens.as_str() else {
+        return tokens.is_i64() && states == 1;
+    };
+    if text == "0" || text.starts_with('-') {
+        return states == 1;
+    }
+    let Some((num, den)) = text.split_once('/') else {
+        // A canonical positive integer too large for u64 exceeds every recorded kernel.
+        return text
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| kernel.checked_div(n))
+            .unwrap_or(0)
+            == states;
+    };
+    let (Some(num), Some(den)) = (
+        BigUint::parse_bytes(num.as_bytes(), 10),
+        BigUint::parse_bytes(den.as_bytes(), 10),
+    ) else {
+        return false;
+    };
+    let scaled = den * kernel;
+    let lower = &num * states;
+    lower <= scaled && scaled < lower + num
+}
+
 fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value, worker: bool) -> bool {
     // The hybrid importer accepts a recorded fractional token state as a string.
-    if spec["tokens_per_state"].is_null() || super::positive(&spec["page_size_bytes"]).is_none() {
+    if !recorded_token_state(&spec["tokens_per_state"])
+        || super::positive(&spec["page_size_bytes"]).is_none()
+    {
         return false;
     }
     let (kind, window) = match spec["spec_type"]
@@ -1146,7 +1279,7 @@ fn stock_group_spec_matches(raw: &Value, group: &Value, worker: bool) -> bool {
         .iter()
         .all(|&k| raw[k] == group[k])
         && (!(window || raw.get("extra_retained_tokens").is_some())
-            || raw["extra_retained_tokens"].is_u64()
+            || raw["extra_retained_tokens"].as_u64() == Some(0)
                 && raw["extra_retained_tokens"] == group["extra_retained_tokens"])
 }
 
@@ -1257,25 +1390,27 @@ fn same_stock_groups(left: &[Value], right: &[Value], across_phases: bool) -> bo
         })
 }
 
+// An envelope binds a single capture. A bare array can contain multiple attempts.
+pub(super) fn capture(record: &Value, single_capture: bool) -> Option<(&str, &str, &str)> {
+    if single_capture {
+        return None;
+    }
+    Some((
+        record["configuration"].as_str()?,
+        record["attempt_id"].as_str()?,
+        record["bundle_sha256"].as_str()?,
+    ))
+}
+
 fn check_stock_cache_plans<'a>(
     records: impl Iterator<Item = &'a Value> + Clone,
     single_capture: bool,
 ) -> Result<(), AicError> {
-    // A source envelope binds one collection; the bare array can project workers from several attempts.
-    let capture = |r: &'a Value| {
-        if single_capture {
-            return None;
-        }
-        r["configuration"]
-            .as_str()
-            .zip(r["attempt_id"].as_str())
-            .zip(r["bundle_sha256"].as_str())
-    };
     let pool = |r: &'a Value| {
         r["phase"]
             .as_str()
             .zip(r["dp_rank"].as_u64())
-            .map(|key| (capture(r), key))
+            .map(|key| (capture(r, single_capture), key))
     };
     let mut schedulers = BTreeMap::new();
     for record in records
@@ -1325,7 +1460,7 @@ fn check_stock_cache_plans<'a>(
             Some("decode") => ("decode", "prefill"),
             _ => continue,
         };
-        let capture = capture(record);
+        let capture = capture(record, single_capture);
         let matches = match phase_groups.insert((capture, phase), groups) {
             Some(previous) => same_stock_groups(previous, groups, false),
             None => {
@@ -1340,6 +1475,10 @@ fn check_stock_cache_plans<'a>(
         }
     }
     Ok(())
+}
+
+fn shared_owners(names: &[Value]) -> Option<BTreeSet<&str>> {
+    names.iter().map(Value::as_str).collect()
 }
 
 fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> {
@@ -1361,35 +1500,51 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
         let bound = cache["tensor_allocations"]
             .as_array()
             .ok_or_else(capacity_conflict)?;
-        // A layer-strided writer can project only the scalar fields of its bound allocations.
-        // Older shared-slot writers omit layer lists from both plans.
-        if complete_plan
+        let layered = complete_plan
             || groups.iter().any(|g| g.get("layer_specs").is_some())
-            || bound.iter().chain(rows).any(|a| a.get("layers").is_some())
-        {
-            let fields = ["offset", "layer_stride", "block_stride", "size"];
-            let compatible = |raw: &Value, bound: &Value| {
-                raw.is_object()
-                    && raw.get("shared_by").is_none()
-                    && match raw.get("layers") {
-                        Some(layers) => layers.is_array() && layers == &bound["layers"],
-                        None => !complete_plan,
-                    }
-                    && fields.iter().all(|&key| match raw.get(key) {
-                        Some(value) => value.is_u64() && value == &bound[key],
-                        None => !complete_plan,
-                    })
-            };
-            // A custom writer may reorder or partially project the rows, so try a one-to-one assignment.
-            if rows.len() != bound.len()
+            || bound.iter().chain(rows).any(|a| a.get("layers").is_some());
+        let (owner, other) = if layered {
+            ("layers", "shared_by")
+        } else {
+            ("shared_by", "layers")
+        };
+        let fields = ["offset", "layer_stride", "block_stride", "size"];
+        let compatible = |raw: &Value, bound: &Value| {
+            raw.is_object()
+                && raw.get(other).is_none()
+                && match raw.get(owner) {
+                    Some(names) => match (names.as_array(), bound[owner].as_array()) {
+                        (Some(raw), Some(saved)) if !raw.is_empty() && raw.len() == saved.len() => {
+                            if layered {
+                                raw == saved
+                            } else {
+                                // shared_by names alias the same page and have no physical layer position.
+                                shared_owners(raw).is_some_and(|aliases| {
+                                    aliases.len() == raw.len()
+                                        && shared_owners(saved).as_ref() == Some(&aliases)
+                                })
+                            }
+                        }
+                        _ => false,
+                    },
+                    None => !complete_plan && fields.iter().any(|key| raw.get(key).is_some()),
+                }
+                && fields.iter().all(|&key| match raw.get(key) {
+                    Some(value) => value.is_u64() && value == &bound[key],
+                    None => !complete_plan,
+                })
+        };
+        // Custom writers may reorder allocations or omit names and project scalar geometry.
+        // Original shared-slot observers could emit an empty raw plan.
+        if (layered || !rows.is_empty())
+            && (rows.len() != bound.len()
                 || (!rows
                     .iter()
                     .zip(bound)
                     .all(|(raw, bound)| compatible(raw, bound))
-                    && !can_pair(rows, bound, compatible))
-            {
-                return Err(capacity_conflict());
-            }
+                    && !can_pair(rows, bound, compatible)))
+        {
+            return Err(capacity_conflict());
         }
     }
     let hardware = pool_field("total_memory_bytes", &[&record["hardware"]])?;
@@ -1762,9 +1917,6 @@ pub(super) fn bound_phases(
 }
 
 fn check_scheduler_hash(record: &Value) -> Result<(), AicError> {
-    fn gcd(a: u64, b: u64) -> u64 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
     let invalid = || super::conflict("hash_block_size_tokens");
     let cache = &record["cache"];
     let settings = &record["resolved_config"]["cache_config"];
@@ -2073,10 +2225,7 @@ pub(super) fn selected_memory(evidence: &Value) -> Result<Value, AicError> {
         let recorded = memory["kv_cache_bytes"].as_u64();
         // The released draft writers strip raw provenance from observed_resources. If an
         // archive also carries it, validate that measurement before applying a user override.
-        if let Some(direct) = memory["provenance"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        {
+        if let Some(direct) = super::parse_provenance(memory["provenance"].as_str())? {
             let measured = selected_memory(&direct)?;
             for (key, value) in measured.as_object().into_iter().flatten() {
                 if !matches!(key.as_str(), "kv_cache_bytes" | "kv_cache_bytes_limit") {
@@ -2656,6 +2805,138 @@ pub(super) fn workers_fit(rosters: &[&[Worker]]) -> bool {
     }
 }
 
+/// All DP routes at one TP rank must admit the same checked handshake hash.
+pub(super) fn handoff_backends_fit(
+    rosters: &[&[Worker]],
+    slots: usize,
+    hash_layouts: Option<u8>,
+    rule: super::BackendNameRule,
+) -> bool {
+    let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
+    let Some(layouts) = hash_layouts else {
+        return backends_fit(rosters, slots, at_slot);
+    };
+    let workers = rosters.iter().flat_map(|r| r.iter());
+    let mut first = BTreeSet::new();
+    let mut packed = BTreeSet::new();
+    let mut complete = BTreeMap::<_, BTreeSet<_>>::new();
+    for w in workers {
+        if layouts & super::layout::LAYER_FIRST != 0 {
+            if let Some(observed) = &w.first_backend_names {
+                first.extend(observed.iter());
+            } else {
+                first.extend(&w.backends);
+            }
+        }
+        if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
+            let keys = w.packed_keys(rule);
+            if let [key] = keys.as_slice()
+                && key.exact
+                && key.classes.is_some()
+                && let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0))
+            {
+                complete.entry(rank).or_default().insert(*key);
+            }
+            packed.extend(keys);
+        }
+    }
+    // An unknown layout may still hash its first backend. Rule out only the
+    // packed choice at ranks whose measured workers have no common packed wire.
+    let no_packed_wire: BTreeSet<_> = complete
+        .into_iter()
+        .filter_map(|(rank, keys)| {
+            (!super::backend_names::common_class_wire(&keys)).then_some(rank)
+        })
+        .collect();
+    // Pairwise overlap does not guarantee one hash for three or more DP peers.
+    // Use every concrete wire of a bounded case or class inventory as a candidate.
+    let mut words = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
+    let mut budget = 65_536;
+    packed.retain(|key| {
+        if let Some(wires) = key.possible_wires(&mut budget) {
+            words.extend(wires);
+            expanded.insert(*key);
+            false
+        } else {
+            true
+        }
+    });
+    packed.extend(words.iter().map(|word| super::backend_names::Key {
+        names: std::slice::from_ref(word),
+        exact: true,
+        subset: false,
+        classes: None,
+    }));
+    let mut choices = Vec::new();
+    for roster in rosters {
+        let mut row = Vec::new();
+        for w in *roster {
+            let mut names = Vec::new();
+            if !w.backends.is_empty() {
+                if layouts & super::layout::LAYER_FIRST != 0 {
+                    let observed = w.selected_names_known(rule);
+                    if !observed {
+                        names.push("first:unknown".to_owned());
+                    }
+                    names.extend(
+                        first
+                            .iter()
+                            .filter(|n| !observed || w.could_be_first(n))
+                            .map(|n| format!("first:{n}")),
+                    );
+                }
+                if layouts & super::layout::BLOCK_FIRST != 0
+                    && w.tp_rank
+                        .or_else(|| (slots == 1).then_some(0))
+                        .is_none_or(|rank| !no_packed_wire.contains(&rank))
+                {
+                    let own = w.packed_keys(rule);
+                    // Without a complete inventory all packed hashes remain possible.
+                    if own.is_empty() {
+                        names.push("packed:unknown".to_owned());
+                    }
+                    // A lossy candidate can stand for several incompatible exact strings.
+                    // Only workers lacking an exact spelling can share that anonymous candidate.
+                    names.extend(
+                        packed
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, k)| {
+                                own.is_empty()
+                                    || own.iter().any(|a| {
+                                        (!a.exact || k.exact)
+                                            && (!(a.fixed() || expanded.contains(a)) || k.fixed())
+                                            && (!a.classes.is_some_and(|n| n.upper_bound.is_some())
+                                                || k.fixed()
+                                                || k.classes
+                                                    .is_some_and(|n| n.upper_bound.is_some()))
+                                            && a.overlaps(k)
+                                    })
+                            })
+                            .map(|(i, _)| format!("packed:{i}")),
+                    );
+                }
+                if names.is_empty() {
+                    return false;
+                }
+            }
+            row.push(Worker {
+                backends: names,
+                tp_rank: w.tp_rank,
+                dp_rank: w.dp_rank,
+                ..Default::default()
+            });
+        }
+        choices.push(row);
+    }
+    backends_fit(
+        &choices.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        slots,
+        at_slot,
+    )
+}
+
 /// Each slot needs one possible initialized backend. On one deployment a slot is a physical
 /// TP/DP worker. Across a handoff it is a TP rank shared by every routable DP peer.
 pub(super) fn backends_fit(
@@ -2752,7 +3033,7 @@ pub(super) fn backends_fit(
             }
             if !can_pair(a, b, |x, y| {
                 (x.tp_rank.is_none() || y.tp_rank.is_none() || x.tp_rank == y.tp_rank)
-                    && !x.excludes_backend(y)
+                    && !x.excludes_first(y, false, super::BackendNameRule::Unspecified)
             }) {
                 return false;
             }
@@ -2844,6 +3125,104 @@ pub(super) fn backends_fit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_dp_worker_must_admit_one_packed_wire_for_the_tp_rank() {
+        let worker = |dp, names: &[&str], count: Option<usize>| Worker {
+            tp_rank: Some(0),
+            dp_rank: Some(dp),
+            gpu_cache_layout: super::super::Layouts::named("BLHNC"),
+            backend_class_count: count.map(|count| super::super::backend_names::ClassCount {
+                count,
+                complete: true,
+                upper_bound: Some(count),
+            }),
+            ..Worker::with_backends(&json!(names))
+        };
+        let fits = |left: &[Worker], right: &[Worker]| {
+            handoff_backends_fit(
+                &[left, right],
+                1,
+                Some(
+                    left.iter()
+                        .chain(right)
+                        .fold(super::super::layout::ALL, |orders, w| {
+                            orders & super::super::layout::possible_gpu(w)
+                        }),
+                ),
+                super::super::BackendNameRule::DistinctClasses,
+            )
+        };
+        let two = worker(0, &["A", "B"], Some(3));
+        let three = worker(1, &["A", "B"], Some(4));
+        let unknown = worker(0, &["A", "B"], None);
+        assert!(fits(
+            std::slice::from_ref(&two),
+            std::slice::from_ref(&unknown)
+        ));
+        assert!(!fits(&[two, three], &[unknown]));
+        // Each pair can pick an assignment, but the three have no common joined key.
+        let a = worker(0, &["A", "A,a"], Some(4));
+        let b = worker(1, &["A,a", "A,A"], Some(3));
+        let c = worker(0, &["A", "a", "A,A"], Some(4));
+        for (left, right) in [(&a, &b), (&b, &c), (&a, &c)] {
+            assert!(fits(
+                std::slice::from_ref(left),
+                std::slice::from_ref(right)
+            ));
+        }
+        assert!(!fits(&[a, b], &[c]));
+
+        // These complete class counts each admit thousands of assignments.
+        // The remote can match either prefix, but only one wire on the same TP rank.
+        let left = worker(0, &["A,B", "C", "D", "E", "F", "G", "H"], Some(14));
+        let other = worker(1, &["A,A,B", "C", "D", "E", "F", "G", "H"], Some(13));
+        let peer = [worker(
+            0,
+            &["A", "B", "C", "D", "E", "F", "G", "H"],
+            Some(15),
+        )];
+        assert!(fits(std::slice::from_ref(&left), &peer));
+        assert!(fits(std::slice::from_ref(&other), &peer));
+        assert!(!fits(&[left, other], &peer));
+
+        // Every pair has a common wire. Different placements of repeated prefix
+        // names leave the same remaining class counts on all three workers.
+        let with_prefix = |dp, names: &[&str], count| {
+            let mut observed = vec!["00", "01", "02", "03", "04", "05", "06", "07"];
+            observed.extend(names);
+            worker(dp, &observed, Some(count))
+        };
+        let a = with_prefix(0, &["A", "B,B"], 16);
+        let b = with_prefix(1, &["A", "B", "A,A"], 17);
+        let c = with_prefix(0, &["A", "B", "A,A"], 19);
+        for (left, right) in [(&a, &b), (&b, &c), (&a, &c)] {
+            assert!(fits(
+                std::slice::from_ref(left),
+                std::slice::from_ref(right)
+            ));
+        }
+        let mut ambiguous_peer = c.clone();
+        ambiguous_peer.gpu_cache_layout = None;
+        let prefill = [a, b];
+        assert!(!fits(&prefill, &[c]));
+        assert!(!fits(&prefill, std::slice::from_ref(&ambiguous_peer)));
+        assert!(fits(&prefill[..1], std::slice::from_ref(&ambiguous_peer)));
+        let unknown_layouts = prefill.map(|mut w| {
+            w.gpu_cache_layout = None;
+            w
+        });
+        assert!(fits(&unknown_layouts, &[ambiguous_peer]));
+    }
+
+    #[test]
+    fn sparse_kernel_states_use_the_entire_numeric_wire_range() {
+        let maximum = serde_json::json!(u64::MAX);
+        assert!(recorded_token_state(&maximum));
+        assert!(kernel_states_match(&maximum, u64::MAX, 1));
+        assert!(!kernel_states_match(&maximum, 2176, 2176));
+        assert!(kernel_states_match(&serde_json::json!(i64::MIN), 2176, 1));
+    }
 
     #[test]
     fn finalized_pool_keeps_its_captured_scheduler_and_context_limits() {
@@ -3025,6 +3404,16 @@ mod tests {
             "reserved_blocks":2,"null_block_id":0,"permanent_reserved_block_ids":[0,1]}}}]});
         evidence["rank_capacities"][0]["tp_rank"] = json!(0);
         assert_eq!(rank_capacity(&evidence).unwrap(), Some(3136));
+        let mut sparse = evidence.clone();
+        let pool = sparse["artifacts"][0]["evidence"]["cache"]
+            .as_object_mut()
+            .unwrap();
+        pool.remove("reserved_blocks");
+        pool.remove("initial_free_blocks");
+        assert_eq!(rank_capacity(&sparse).unwrap(), Some(3136));
+        sparse["rank_capacities"] = json!([sizes(99)]);
+        assert!(rank_capacity(&sparse).is_err());
+
         for (field, bad) in [
             ("available_cache_bytes", 3199),
             ("initial_free_blocks", 100),
@@ -3067,6 +3456,21 @@ mod tests {
             None,
         )
         .unwrap();
+        for (offset, valid) in [(92, true), (94, false)] {
+            let mut shaped = shared.clone();
+            shaped["tensor_allocations"][0]["offset"] = json!(offset);
+            shaped["layer_tensors"]["a"]["storage_offset_bytes"] = json!(offset);
+            shaped["layer_tensors"]["a"]["element_size_bytes"] = json!(2);
+            assert_eq!(
+                check_tensor_blocks(
+                    &json!({"cache":shaped}),
+                    &[json!({"block_size_tokens":8,"layer_names":["a"]})],
+                    None
+                )
+                .is_ok(),
+                valid
+            );
+        }
         for (path, value) in [
             ("/layer_tensors", json!({})),
             ("/tensor_allocations/0/size", json!(4800)),

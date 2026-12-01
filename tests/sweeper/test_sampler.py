@@ -132,8 +132,8 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
     decoders = {}
     _add_integer_parameters(space.root, vz, branch, decoders)
     parameter = space.get(name)
-    assert parameter.scale_type == vz.ScaleType.LOG
     if exact:
+        assert parameter.scale_type == vz.ScaleType.LOG
         assert parameter.type == vz.ParameterType.DISCRETE
         expected = [*range(64, top + 1), measured]
         assert parameter.feasible_values == expected
@@ -143,14 +143,13 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
     else:
         # Vizier enumerates the entire physical span for INTEGER parameters in its converters.
         assert parameter.type == vz.ParameterType.DOUBLE
-        assert parameter.bounds == (64, measured)
-        assert [decoders[name](value) for value in (64, top, top + 1, (top + measured) / 2, measured - 1)] == [
-            64,
-            top,
-            top,
-            top,
-            measured,
-        ]
+        assert parameter.bounds == (0.0, 1.0)
+        assert decoders[name](0.0) == 64
+        assert decoders[name](1.0) == measured
+        samples = [decoders[name](i / 1000) for i in range(1001)]
+        assert samples == sorted(samples)
+        assert all(64 <= n <= top or n == measured for n in samples)
+        assert len([n for n in samples if n in (top, measured)]) < 25
     assert _union_scheduler_ranges([range(64, 100), range(64, 129)]) == (64, 128)
 
 
@@ -677,6 +676,26 @@ def test_smallest_first_visits_gpu_counts_in_ascending_order():
     sampler = SmallestFirstBranchSampler(_replica_branch(8, 1, 4, 2), seed=7)
     first_pass = [suggestion.parallel_config.total_gpus for suggestion in sampler.suggest(4)]
     assert first_pass == [1, 2, 4, 8]
+
+
+def test_min_gpus_visits_every_measured_domain_in_order_across_batches():
+    branch = _replica_branch(4, 2, 1, 3)
+    four, two, one, three = branch.parallel_configs
+    branch = replace(
+        branch,
+        scheduler_domains=(
+            ((four, two), {"agg_max_num_seqs": (128, 256)}),
+            ((one, three), {"agg_max_num_seqs": (64, 128)}),
+        ),
+    )
+    sampler = make_branch_sampler(branch, study_id="ordered", seed=3)
+    proposals = sampler.suggest(1) + sampler.suggest(2) + sampler.suggest(5)
+    assert [row.parallel_config.total_gpus for row in proposals] == [1, 2, 3, 4] * 2
+    assert sampler.exhausted
+    sampler.retry(proposals[0])
+    sampler.retry(proposals[3])
+    sampler.observe(proposals[1], {"objective": -2})
+    assert [row.parallel_config.total_gpus for row in sampler.suggest(2)] == [1]
 
 
 def test_smallest_first_drops_larger_shapes_after_a_qualifying_one():

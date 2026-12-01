@@ -135,10 +135,10 @@ class BranchSampler(Protocol):
     def observe_infeasible(self, suggestion: Suggestion, reason: str) -> None: ...
 
 
-def _bind_scheduler_domain(branch, parallel, selection):
+def _bind_scheduler_domain(domains, parallel, selection):
     """Project scheduler coordinates onto the selected deployment's domain."""
-    for name, values in branch.scheduler_domains.get(parallel, {}).items():
-        value = selection[name]
+    for name, values in domains.get(parallel, {}).items():
+        value = selection.setdefault(name, values[0])
         if value not in values:
             index = bisect_left(values, value)
             choices = values[max(0, index - 1) : min(len(values), index + 1)]
@@ -169,11 +169,13 @@ def _add_integer_parameters(root, vz, branch, decoders):
         elif len(bounds) <= _MAX_DISCRETE_UNION_SIZE:
             root.add_discrete_param(knob, feasible_values=list(bounds), scale_type=scale)
         else:
-            # Vizier enumerates every coordinate in an integer range. A continuous
-            # physical coordinate can project onto large unions without expanding them.
-            minimum, maximum = bounds[0], bounds[-1]
-            root.add_float_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
-            decoders[knob] = lambda value, domain=bounds: domain[domain.nearest_index(float(value))]
+            # Vizier enumerates integer ranges. A unit interval represents the feasible
+            # integer bins without giving the two endpoints of a gap any of its mass.
+            root.add_float_param(knob, min_value=0.0, max_value=1.0, default_value=0.0)
+            logarithmic = knob in branch.log_integer_ranges
+            decoders[knob] = lambda value, domain=bounds, log=logarithmic: domain[
+                domain.index_at_fraction(float(value), log)
+            ]
 
 
 def _vizier_modules() -> tuple[Any, Any]:
@@ -219,6 +221,9 @@ class VizierBranchSampler:
             clients.environment_variables.servicer_use_sql_ram()
 
         self.branch = branch
+        self._scheduler_domains = {
+            config: options for configs, options in branch.scheduler_domains for config in configs
+        }
         self._objectives = objectives or [(_METRIC, True)]
         self._decoders: dict[str, Callable[[Any], Any]] = {}
         self._constants: dict[str, Any] = {}
@@ -335,7 +340,7 @@ class VizierBranchSampler:
                 parallel_config, projection, infeasible_reason = _project_parallel(
                     self._parallel_projector, params, selection["backend"]
                 )
-            _bind_scheduler_domain(self.branch, parallel_config, selection)
+            _bind_scheduler_domain(self._scheduler_domains, parallel_config, selection)
             suggestions.append(
                 Suggestion(
                     selection=selection,
@@ -410,6 +415,28 @@ class RandomBranchSampler:
 
     def __init__(self, branch: BranchSpace, *, seed: int) -> None:
         self.branch = branch
+        self._retries: deque[Suggestion] = deque()
+        self._retry_turn = True
+        self._stalled = False
+        self._arms = self._make_arms(branch, seed)
+
+    def _domain_arms(self, branch: BranchSpace, seed: int) -> deque:
+        # Interleave each topology's joint scheduler domains without duplicating ordinary knob tuples.
+        domains = deque(
+            RandomBranchSampler(arm, seed=(seed + int(arm_id[:8], 16)) % (2**31 - 1))._arms
+            for arm_id, arm in _expand_conditional_arms(branch)
+        )
+        pairs = []
+        while domains:
+            domain = domains.popleft()
+            pairs.append(domain.popleft())
+            if domain:
+                domains.append(domain)
+        return deque(pairs)
+
+    def _make_arms(self, branch: BranchSpace, seed: int) -> deque:
+        if branch.scheduler_domains:
+            return self._domain_arms(branch, seed)
         self._rng = random.Random(seed)
         self._projector = ParallelConfigProjector(branch)
         self._parallel_pinned = len(branch.parallel_configs) == 1 and not branch.parallel_independent_choices
@@ -445,38 +472,21 @@ class RandomBranchSampler:
         self._rng.shuffle(pairs)
         if branch.prefer_smallest:
             pairs.sort(key=lambda pair: pair[1].total_gpus)
-        self._arm_domains = {}
-        arms = []
-        for backend, config in pairs:
-            allowed = branch.scheduler_domains.get(config, {})
-            domains = (
-                [
-                    (name, allowed.get(name, values), len(allowed.get(name, values)), logarithmic)
-                    for name, values, _, logarithmic in self._domains
-                ]
-                if allowed
-                else self._domains
-            )
-            self._arm_domains[config] = domains
-            arms.append((backend, config, _UnseenIndices(math.prod(d[2] for d in domains)), set()))
-        self._arms = deque(arms)
-        self._retries: deque[Suggestion] = deque()
-        self._retry_turn = True
-        self._stalled = False
+        return deque((backend, config, _UnseenIndices(size), set(), self._draw) for backend, config in pairs)
 
     @property
     def exhausted(self) -> bool:
         return not self._arms and not self._retries and not self._stalled
 
-    def _weighted_index(self, domains=None) -> int:
+    def _weighted_index(self) -> int:
         index = 0
-        for _, values, size, logarithmic in self._domains if domains is None else domains:
-            if logarithmic and size > 1:
+        for _, values, size, logarithmic in self._domains:
+            if logarithmic and isinstance(values, IntegerRangeUnion):
+                digit = values.index_at_fraction(self._rng.random(), True)
+            elif logarithmic and size > 1:
                 sampled = math.exp(self._rng.uniform(math.log(values[0]), math.log(values[-1])))
                 if isinstance(values, range):
                     digit = max(0, min(size - 1, round(sampled) - values.start))
-                elif isinstance(values, IntegerRangeUnion):
-                    digit = values.nearest_index(sampled)
                 else:
                     digit = min(range(size), key=lambda i: abs(float(values[i]) - sampled))
             else:
@@ -484,9 +494,9 @@ class RandomBranchSampler:
             index = index * size + digit
         return index
 
-    def _selection(self, backend: str, index: int, domains=None) -> dict[str, Any]:
+    def _selection(self, backend: str, index: int) -> dict[str, Any]:
         selection = {"deployment_mode": self.branch.deployment_mode, "backend": backend}
-        for name, values, size, _ in reversed(self._domains if domains is None else domains):
+        for name, values, size, _ in reversed(self._domains):
             index, digit = divmod(index, size)
             selection[name] = values[digit]
         for name, (minimum, maximum) in self.branch.float_ranges.items():
@@ -497,6 +507,36 @@ class RandomBranchSampler:
             else:
                 selection[name] = self._rng.uniform(minimum, maximum)
         return selection
+
+    def _draw(self, backend, parallel, pool, seen) -> Suggestion | None:
+        if self._continuous:
+            for _ in range(64):
+                selection = self._selection(backend, self._weighted_index())
+                key = canonical_json(selection)
+                if key not in seen:
+                    seen.add(key)
+                    break
+            else:
+                return None
+        else:
+            index = None
+            if self._weighted:
+                for _ in range(32):
+                    index = pool.take(self._rng, self._weighted_index())
+                    if index is not None:
+                        break
+            if index is None:
+                # Near exhaustion, a sparse uniform draw guarantees progress.
+                index = pool.take(self._rng)
+            if index is None:
+                return None
+            selection = self._selection(backend, index)
+        return Suggestion(
+            selection=selection,
+            parallel_config=parallel,
+            handle=None,
+            projection=None if self._parallel_pinned else self._projector.for_config(parallel),
+        )
 
     def suggest(self, count: int) -> list[Suggestion]:
         if count <= 0:
@@ -510,41 +550,16 @@ class RandomBranchSampler:
         else:
             self._retry_turn = True
         while self._arms and len(suggestions) < count:
-            backend, parallel, pool, seen = self._arms.popleft()
-            domains = self._arm_domains[parallel]
-            if self._continuous:
-                for _ in range(64):
-                    selection = self._selection(backend, self._weighted_index(domains), domains)
-                    key = canonical_json(selection)
-                    if key not in seen:
-                        seen.add(key)
-                        break
-                else:
-                    self._stalled = True
-                    continue
-            else:
-                index = None
-                if self._weighted:
-                    for _ in range(32):
-                        index = pool.take(self._rng, self._weighted_index(domains))
-                        if index is not None:
-                            break
-                if index is None:
-                    # Near exhaustion, a sparse uniform draw guarantees progress.
-                    index = pool.take(self._rng)
-                if index is None:
-                    continue
-                selection = self._selection(backend, index, domains)
-            suggestions.append(
-                Suggestion(
-                    selection=selection,
-                    parallel_config=parallel,
-                    handle=None,
-                    projection=None if self._parallel_pinned else self._projector.for_config(parallel),
-                )
-            )
-            if self._continuous or pool.remaining:
-                self._arms.append((backend, parallel, pool, seen))
+            arm = self._arms.popleft()
+            backend, parallel, pool, seen, draw = arm
+            suggestion = draw(backend, parallel, pool, seen)
+            if suggestion is None:
+                # A continuous arm can run out of distinct draws before its pool is exhausted.
+                self._stalled |= bool(pool.remaining)
+                continue
+            suggestions.append(suggestion)
+            if pool.remaining:
+                self._arms.append(arm)
         while self._retries and len(suggestions) < count:
             suggestions.append(self._retries.popleft())
         return suggestions
@@ -583,13 +598,17 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
     topology alone needs more than ``n`` GPUs cannot improve the result and is
     no longer suggested or retried. The topology count is a lower bound: other
     choices, such as an encoder pool, can only add GPUs. The bound comes from the
-    observed objective (``-used_gpus``), and samplers built for the conditional
-    arms of one branch share it.
+    observed objective (``-used_gpus``) across all conditional arms of the branch.
     """
 
     def __init__(self, branch: BranchSpace, *, seed: int, bound: _QualifyingBound | None = None) -> None:
         super().__init__(replace(branch, prefer_smallest=True), seed=seed)
         self._bound = bound if bound is not None else _QualifyingBound()
+
+    def _make_arms(self, branch: BranchSpace, seed: int) -> deque:
+        if not (branch.scheduler_domains or branch.conditional_dimensions):
+            return super()._make_arms(branch, seed)
+        return deque(sorted(self._domain_arms(branch, seed), key=lambda arm: arm[1].total_gpus))
 
     @property
     def best_gpus(self) -> int | None:
@@ -657,6 +676,9 @@ class SeededBayesianBranchSampler:
         from vizier._src.algorithms.designers import gp_ucb_pe
 
         self.branch = branch
+        self._scheduler_domains = {
+            config: options for configs, options in branch.scheduler_domains for config in configs
+        }
         self._vz = vz
         self._vza = vza
         self._decoders: dict[str, Callable[[Any], Any]] = {}
@@ -771,7 +793,7 @@ class SeededBayesianBranchSampler:
                 parallel_config, projection, infeasible_reason = _project_parallel(
                     self._parallel_projector, params, selection["backend"]
                 )
-            _bind_scheduler_domain(self.branch, parallel_config, selection)
+            _bind_scheduler_domain(self._scheduler_domains, parallel_config, selection)
             suggestions.append(
                 Suggestion(
                     selection=selection,
@@ -820,6 +842,36 @@ def _conditional_arm_id(assignments: dict[str, Any]) -> str:
 
 def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace]]:
     """Expand conditional selectors into flat sampler-compatible branch arms."""
+
+    if branch.scheduler_domains:
+        arms = []
+        for index, (topologies, allowed) in enumerate(branch.scheduler_domains):
+            choices = dict(branch.knob_choices)
+            integers = dict(branch.integer_ranges)
+            floats = dict(branch.float_ranges)
+            supported = {config: branch.supported_backends[config] for config in topologies}
+            choices["backend"] = [
+                b for b in choices["backend"] if any(b in backends for backends in supported.values())
+            ]
+            for name, values in allowed.items():
+                if name in integers and len(values) > 1:
+                    integers[name] = (values[0], values[-1])
+                else:
+                    integers.pop(name, None)
+                    floats.pop(name, None)
+                    choices[name] = list(values)
+            scoped = replace(
+                branch,
+                parallel_configs=topologies,
+                supported_backends=supported,
+                knob_choices=choices,
+                float_ranges=floats,
+                integer_ranges=integers,
+                scheduler_domains=(),
+            )
+            for selector_id, arm in _expand_conditional_arms(scoped):
+                arms.append((_conditional_arm_id({"scheduler": index, "selectors": selector_id}), arm))
+        return arms
 
     selectors = tuple(dict.fromkeys(condition.selector for condition in branch.conditional_dimensions))
     arms: list[tuple[str, BranchSpace]] = []
@@ -946,13 +998,10 @@ def make_branch_sampler(
     """Construct the default (Vizier) sampler for a branch. ``objectives`` (name, maximize)
     pairs default to a single maximized ``"objective"``; pass >=2 for a Pareto study."""
 
-    # Conditional arms of one min_gpus branch share the smallest qualifying count.
-    bound = _QualifyingBound()
+    if branch.prefer_smallest:
+        return SmallestFirstBranchSampler(branch, seed=seed)
 
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
-        if flat_branch.prefer_smallest:
-            # min_gpus: ascending GPU-count search, whatever optimizer was requested.
-            return SmallestFirstBranchSampler(flat_branch, seed=flat_seed, bound=bound)
         if algorithm == "random":
             return RandomBranchSampler(flat_branch, seed=flat_seed)
         if algorithm == "bayesian":
@@ -969,7 +1018,7 @@ def make_branch_sampler(
             seed=flat_seed,
         )
 
-    if branch.conditional_dimensions:
+    if branch.conditional_dimensions or branch.scheduler_domains:
         return ConditionalBranchSampler(
             branch,
             sampler_factory=construct,

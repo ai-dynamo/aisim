@@ -580,8 +580,12 @@ mod tests {
     use crate::engine::HandoffId;
     use crate::engine::common::protocols::{EngineType, MockEngineArgs, SglangArgs, WorkerType};
 
-    fn core(engine_type: EngineType, worker_type: WorkerType, blocks: usize) -> EngineCore {
-        let args = MockEngineArgs::builder()
+    fn test_core_args(
+        engine_type: EngineType,
+        worker_type: WorkerType,
+        blocks: usize,
+    ) -> MockEngineArgs {
+        MockEngineArgs::builder()
             .engine_type(engine_type)
             .block_size(4)
             .num_gpu_blocks(blocks)
@@ -595,7 +599,11 @@ mod tests {
             }))
             .speedup_ratio(0.0)
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn core(engine_type: EngineType, worker_type: WorkerType, blocks: usize) -> EngineCore {
+        let args = test_core_args(engine_type, worker_type, blocks);
         match engine_type {
             EngineType::Vllm | EngineType::Trtllm => EngineCore::Vllm(VllmCore::new(args)),
             EngineType::Sglang => EngineCore::Sglang(SglangCore::new(args)),
@@ -1281,14 +1289,16 @@ mod tests {
 
     /// Step `rank` until it drains, starting at `now_ms`, and describe each
     /// pass by its end, admissions, outputs, events and metrics.
-    fn passes_to_the_end(rank: &mut EngineCore, mut now_ms: f64) -> Vec<String> {
+    fn passes_to_the_end(rank: &mut EngineCore, mut now_ms: f64) -> (Vec<String>, usize) {
         let mut passes = Vec::new();
+        let mut kv_event_count = 0;
         for _ in 0..32 {
             if rank.is_drained() {
-                return passes;
+                return (passes, kv_event_count);
             }
             let pass = rank.execute_hidden_pass(now_ms);
             now_ms = pass.end_ms;
+            kv_event_count += pass.kv_events.len();
             passes.push(format!(
                 "{} {:?} {:?} {:?} {:?} {:?} {:?}",
                 pass.end_ms,
@@ -1305,6 +1315,15 @@ mod tests {
 
     #[test]
     fn rank_refuses_kv_handoff_commands_of_the_opposite_role() {
+        let captured = |engine_type, role| {
+            let args = test_core_args(engine_type, role, 16);
+            match engine_type {
+                EngineType::Vllm | EngineType::Trtllm => {
+                    EngineCore::Vllm(VllmCore::new_with_kv_capture(args, 0))
+                }
+                EngineType::Sglang => EngineCore::Sglang(SglangCore::new_with_kv_capture(args, 0)),
+            }
+        };
         let cases = [
             (WorkerType::Decode, "SubmitHandoffPrefill"),
             (WorkerType::Decode, "ReleaseSource"),
@@ -1317,6 +1336,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
+            let mut observed_publication = false;
             for (case, (opposite, kind)) in cases.into_iter().enumerate() {
                 let id = 50_000 + 100 * engine as u128 + 10 * case as u128;
                 let handoff_id = HandoffId::from(Uuid::from_u128(id));
@@ -1344,7 +1364,7 @@ mod tests {
 
                 // The rank of the opposite role refuses the command and keeps
                 // nothing of it.
-                let mut rank = core(engine_type, opposite, 16);
+                let mut rank = captured(engine_type, opposite);
                 assert_eq!(refused(&mut rank), refusal, "{engine_type:?}");
                 assert_eq!(rank.num_requests(), 0, "{engine_type:?} {kind}");
                 assert!(rank.is_empty(), "{engine_type:?} {kind}");
@@ -1372,7 +1392,7 @@ mod tests {
                 assert_eq!(rank.num_requests(), 1, "{engine_type:?} {kind}");
                 // The request then runs to its end as on a rank that never
                 // got the refused command.
-                let mut untouched = core(engine_type, opposite, 16);
+                let mut untouched = captured(engine_type, opposite);
                 untouched.execute_hidden_pass(0.0);
                 untouched
                     .apply_command(SchedulerCommand::Submit(request(
@@ -1380,9 +1400,11 @@ mod tests {
                         (0..8).collect(),
                     )))
                     .unwrap();
+                let reference = passes_to_the_end(&mut untouched, pass.end_ms);
+                observed_publication |= reference.1 > 0;
                 assert_eq!(
                     passes_to_the_end(&mut rank, pass.end_ms),
-                    passes_to_the_end(&mut untouched, pass.end_ms),
+                    reference,
                     "{engine_type:?} {kind}"
                 );
 
@@ -1419,6 +1441,10 @@ mod tests {
                 assert_eq!(taken, expected, "{engine_type:?} {kind}");
             }
 
+            assert!(
+                observed_publication,
+                "{engine_type:?} must publish KV for a valid request"
+            );
             // A request cancel is no KV handoff command: a rank of either
             // role takes it.
             for worker_type in [WorkerType::Prefill, WorkerType::Decode] {

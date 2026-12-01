@@ -1061,6 +1061,48 @@ def _shared_stride_fixture(root, *, stride=8, offsets=(0, 32), storage_bytes=64,
     return path, launches
 
 
+@pytest.mark.parametrize("field", [None, "size", "offset", "block_stride", "duplicate_owner", "unknown_owner"])
+def test_shared_by_raw_allocations_bind_retained_geometry(tmp_path, field):
+    from aisim import _runtime
+
+    path, launches = _shared_stride_fixture(tmp_path)
+    original = validate_observations(path, launches)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            rows = [
+                {k: a[k] for k in ("shared_by", "size", "offset", "block_stride")}
+                for a in record["cache"]["tensor_allocations"]
+            ]
+            for row in rows:
+                row["shared_by"] = list(reversed(row["shared_by"]))
+            aliases = next(row["shared_by"] for row in rows if len(row["shared_by"]) > 1)
+            if field == "duplicate_owner":
+                aliases[0] = aliases[1]
+            elif field == "unknown_owner":
+                aliases[0] = "unowned-layer"
+            elif field:
+                rows[0][field] += 2
+            record.setdefault("raw_cache_config", {})["tensor_allocations"] = list(reversed(rows))
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"] == "complete") == (field is None), result["diagnostics"]
+    provenance = original["provenance"]
+    if "observations_index" in provenance:
+        provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    args = "decode", (json.dumps(provenance), None, "auto")
+    if field:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation(*args)
+    else:
+        _runtime.GroupedPdObservation(*args)
+
+
 @pytest.mark.parametrize(
     "stride,offsets,storage_bytes,independent,pool_page",
     [
@@ -2035,6 +2077,30 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         _merge_resources([resources], {}, source_references=True)
 
 
+def test_detached_window_retention_must_fit_the_selected_cache_group(tmp_path):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path)
+    original = validate_observations(path, launches)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+    source = original["provenance"]
+    for count in (None, 0, 32):
+        for artifact in source["artifacts"]:
+            record = artifact["evidence"]
+            for group in record["cache"]["groups"][:1] + record.get("raw_cache_config", {}).get("groups", [])[:1]:
+                group.update(spec_type=_V033_SPEC + "SlidingWindowSpec", sliding_window=32)
+                if count is None:
+                    group.pop("extra_retained_tokens", None)
+                else:
+                    group["extra_retained_tokens"] = count
+        captured = (json.dumps(source), None, "auto")
+        if count in (None, 0):
+            _runtime.GroupedPdObservation("decode", captured)
+        else:
+            with pytest.raises(ValueError, match="retention|kv_cache_bytes"):
+                _runtime.GroupedPdObservation("decode", captured)
+
+
 @pytest.mark.parametrize(
     "version,plan",
     [
@@ -2056,8 +2122,13 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         ("0.32.0", "scalar_only"),
         ("0.32.0", "scalar_extra"),
         ("0.32.0", "scalar_changed"),
+        ("0.32.0", "mixed"),
+        ("0.32.0", "mixed_reversed"),
+        ("0.32.0", "mixed_duplicate"),
+        ("0.32.0", "mixed_duplicate_reversed"),
         ("0.32.0", "scalar_device_resident"),
         ("0.32.0", "scalar_host_resident"),
+        ("0.32.0", "geometry_free"),
     ],
 )
 def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, version, plan):
@@ -2072,6 +2143,21 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
 
     if version == "0.32.0":
         path, launch = _strided_fixture(tmp_path, layout="LBHNC", groups=_TWO_GROUPS, block=32, kernel=16, heads=1)
+        if plan.startswith("mixed"):
+
+            def split_offsets(record):
+                if record["kind"] != "worker":
+                    return
+                cache = record["cache"]
+                width = cache["allocated_cache_bytes"]
+                cache["allocated_cache_bytes"] = cache["storages"][0]["size_bytes"] = 2 * width
+                cache["available_cache_bytes"] += width
+                for i, allocation in enumerate(cache["tensor_allocations"]):
+                    allocation.update(size=2 * width, offset=i * width)
+                    for name in allocation["layers"]:
+                        cache["layer_tensors"][name]["storage_offset_bytes"] += i * width
+
+            _mutate(path, split_offsets)
     else:
         path, launch = observation_fixture(tmp_path, layout="glm_tp4" if plan.startswith("mixed") else "mamba_hybrid")
     original = validate_observations(path, launch)["tp2"]
@@ -2108,6 +2194,8 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
                 flexible = {"block_stride": other["block_stride"], "offset": other["offset"]}
                 specific["offset"] = other["offset"]
             raw.extend([specific, flexible] if plan.endswith("reversed") else [flexible, specific])
+        elif plan == "geometry_free":
+            raw = [{} for _ in raw]
         elif plan == "scalar_extra":
             raw.append(raw[0])
         elif plan == "scalar_changed":
@@ -4108,7 +4196,11 @@ _SPEC_OF = {
         # A spec inside a uniform group (kv_cache_interface.py:1291-1298).
         ("kernel_view", "latent", None, False),
         ("glm_tp4", "mamba", None, False),
-        ("kernel_view", "latent", "1/4", True),
+        # floor(64 / (129/130)) remains 64, the state extent of this kernel view.
+        ("kernel_view", "latent", "129/130", True),
+        ("kernel_view", "latent", "garbage", False),
+        ("kernel_view", "latent", "1/0", False),
+        ("kernel_view", "latent", True, False),
         ("mamba_hybrid", "attention", "1/4", True),
     ],
 )
@@ -5993,6 +6085,65 @@ def test_live_v033_observer_requires_its_complete_raw_allocation_plan(tmp_path, 
         _runtime.nixl_worker_observations(json.dumps([worker]), None)
 
 
+@pytest.mark.parametrize("stock", [True, False], ids=["stock", "custom"])
+def test_v033_mamba_view_gap_in_indexed_raw_and_compact_observations(tmp_path, stock):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    if stock:
+        campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    else:
+        path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+        attempt = json.loads(path.read_text())["configurations"]["tp2"]["active_attempt_id"]
+        campaign = (path, "tp2", launches["tp2"], attempt)
+
+    path, label, _, _ = campaign
+    result = _import(campaign)
+    resources, provenance = result["resources"], result["provenance"]
+
+    def select(payload):
+        _runtime.GroupedPdObservation(
+            "prefill",
+            (payload["runtime_memory"]["provenance"], None, "auto"),
+            groups=json.dumps(payload["cache_groups"]),
+        )
+
+    select(resources)
+    select(_merge_resources([resources], {}, source_references=True))
+    artifact = next(item for item in provenance["artifacts"] if item["evidence"]["kind"] == "worker")
+    worker = artifact["evidence"]
+    group = next(g for g in worker["cache"]["groups"] if len((g.get("state") or {}).get("shapes", [])) == 2)
+    name = group["layer_names"][-1]
+    first, second = worker["cache"]["layer_tensors"][name]
+    first_bytes, second_bytes = (math.prod(v["shape"][1:]) * v["element_size_bytes"] for v in (first, second))
+    assert second["storage_offset_bytes"] == first["storage_offset_bytes"] + first_bytes
+    page = (group.get("layer_specs") or {}).get(name, {}).get("page_size_bytes", group["spec_page_size_bytes"])
+    assert first_bytes + second_bytes + 4 <= page
+    second["storage_offset_bytes"] += 4
+
+    index = json.loads(path.read_text())
+    refs = index["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
+    ref = next(ref for ref in refs if ref["path"] == artifact["path"])
+    source = path.parent / ref["path"]
+    source.write_text(json.dumps(worker))
+    ref["sha256"] = artifact["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    path.write_text(json.dumps(index))
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+
+    with pytest.raises(ValueError, match="state tensors"):
+        _import(campaign)
+    if stock:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            select(resources)
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+    else:
+        # A custom recorder may store disjoint states with its own padding.
+        select(resources)
+        select(_merge_resources([resources], {}, source_references=True))
+
+
 def test_import_accepts_the_live_glm53flash_record_of_vllm_0330(tmp_path):
     campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
     result = _import(campaign)
@@ -6375,7 +6526,11 @@ def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_
     # An unavailable split on one enabled rank leaves the entire observation without a
     # measured width. A standalone profile can still declare its own sizes.
     resources = result["resources"]
-    declared = [{**group, "transfer_bytes_per_block": 0} for group in resources["cache_groups"]]
+    declared = [
+        {**group, "transfer_bytes_per_block": width}
+        for group, width in zip(resources["cache_groups"], LIVE_TRANSFER_BYTES, strict=True)
+    ]
+    FpmResourceProfile.model_validate({**resources, "cache_groups": declared})
     _runtime.GroupedPdObservation(
         "prefill", (resources["runtime_memory"]["provenance"], None, "auto"), groups=json.dumps(declared)
     )
@@ -6703,6 +6858,48 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
                 _merge_resources([cell], {}, source_references=True)
 
 
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("peer", ["different", "unmeasured"])
+def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase, peer):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    resources = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+    )["resources"]
+    groups = resources["cache_groups"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    shift = _shift_group(3)
+
+    def change_peer(row):
+        if row["kind"] == "worker" and row["dp_rank"] == 1:
+            if peer == "different":
+                shift(row)
+            else:
+                row["cache"].pop("nixl_transfer", None)
+
+    _mutate(path, change_peer)
+    if peer == "unmeasured":
+        imported = runtime_observations.validate_observation_phase(
+            path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+        )["resources"]
+        assert all("transfer_bytes_per_block" not in group for group in imported["cache_groups"])
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    evidence = (json.dumps(provenance), None, "auto")
+    legacy = [{k: v for k, v in group.items() if k != "transfer_bytes_per_block"} for group in groups]
+    _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(legacy))
+    for widths in [LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]]:
+        declared = [{**group, "transfer_bytes_per_block": n} for group, n in zip(legacy, widths, strict=True)]
+        if peer == "unmeasured" and widths == LIVE_TRANSFER_BYTES:
+            _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
+        else:
+            with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
+
+
 def _stock_probe_record(observer, kind):
     fixture = FIXTURES / "glm53flash_vllm_0330_probe"
     record = json.loads(next(fixture.rglob(f"runtime-observation-{kind}-dp0*.json")).read_text())
@@ -7001,12 +7198,126 @@ def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observe
 
 
 @pytest.mark.parametrize(
+    "value,states,accepted",
+    [
+        (-(1 << 63), 1, True),
+        ((1 << 64) - 1, 2176, False),
+        (-(1 << 63) - 1, 2176, False),
+        (1 << 64, 2176, False),
+        (0, 1, True),
+        (-1, 1, True),
+        (-1, 2176, False),
+        (2, 2176, False),
+        (2, 1088, True),
+        ("2361183241434822606849/1180591620717411303427", 2176, False),
+        ("2361183241434822606849/1180591620717411303427", 1088, True),
+        ("-1180591620717411303425/1180591620717411303427", 2176, False),
+        ("0", 1, True),
+        ("-2", 1, True),
+        ("-1/3", 1, True),
+        ("9223372036854775809/9223372036854775811", 2176, True),
+        ("18446744073709551617/18446744073709551619", 2176, True),
+        ("-18446744073709551617", 1, True),
+        ("18446744073709551618/18446744073709551620", 2176, False),
+        ("0/3", 2176, False),
+        ("2/1", 2176, False),
+        ("-0", 2176, False),
+        ("+2", 2176, False),
+        ("02/3", 2176, False),
+        ("1e1000", 2176, False),
+        ("1/0", 2176, False),
+        (1.0, 2176, False),
+        (True, 2176, False),
+    ],
+)
+def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, states, accepted):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    index, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][4]
+            layer = next(
+                name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
+            )
+            group["layer_specs"][layer]["tokens_per_state"] = value
+            # The 512-byte rows can occupy the whole page or only its unpadded prefix.
+            record["cache"]["layer_tensors"][layer][0]["shape"][1] = states
+
+    _mutate(index, edit, configuration=label, derive=False)
+    if not accepted:
+        _check_rejected_stock_capture(campaign, resources, "sparse MLA kernel states|complete layer spec evidence")
+        return
+
+    resources = _import(campaign)["resources"]
+    _runtime.GroupedPdObservation("prefill", (resources["runtime_memory"]["provenance"], None, "auto"))
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+
+@pytest.mark.parametrize(
+    "value,states,accepted",
+    [
+        (1, 4, True),
+        ("18446744073709551617/18446744073709551619", 4, True),
+        ("2361183241434822606849/1180591620717411303427", 4, False),
+        ("2361183241434822606849/1180591620717411303427", 2, True),
+        (0, 4, False),
+        (0, 1, True),
+    ],
+)
+def test_tail_cache_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, states, accepted):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    index, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][5]
+            layer = group["layer_names"][2]
+            assert group["layer_classes"][layer] == "vllm.models.glm5next.common.attention.Glm5NextTailCache"
+            group["layer_specs"][layer]["tokens_per_state"] = value
+            shape = record["cache"]["layer_tensors"][layer][0]["shape"]
+            assert shape[1:3] == [2, 4]
+            shape[2] = states
+
+    _mutate(index, edit, configuration=label, derive=False)
+    if not accepted:
+        _check_rejected_stock_capture(campaign, resources, "tail-cache kernel states|complete layer spec evidence")
+        return
+    resources = _import(campaign)["resources"]
+    _runtime.GroupedPdObservation("prefill", (resources["runtime_memory"]["provenance"], None, "auto"))
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+
+def test_token_state_rejects_scientific_notation_before_numeric_conversion(monkeypatch):
+    from fractions import Fraction
+
+    def unexpected(*args):
+        pytest.fail("an exponent reached numeric conversion")
+
+    monkeypatch.setattr(Fraction, "__new__", unexpected)
+    monkeypatch.setattr(runtime_memory, "Decimal", unexpected, raising=False)
+    assert not runtime_memory._recorded_token_state("1e1000")
+    assert not runtime_memory._recorded_token_state("1/2e1000")
+
+
+@pytest.mark.parametrize(
     "kind,field",
     [
         ("worker", "groups"),
         ("scheduler", "num_prefill_checkpoint_blocks"),
         ("scheduler", "tokens_per_state"),
         ("scheduler", "dtype"),
+        ("worker", "invalid_token_state"),
     ],
 )
 def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, kind, field):
@@ -7030,6 +7341,12 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
         raw = record["raw_cache_config"]
         if field == "groups":
             del raw["groups"]
+        elif field == "invalid_token_state":
+            group = record["cache"]["groups"][4]
+            name = next(
+                name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
+            )
+            group["layer_specs"][name]["tokens_per_state"] = "garbage"
         elif field == "num_prefill_checkpoint_blocks":
             raw["groups"][0]["num_prefill_checkpoint_blocks"] = 0
         else:
@@ -7040,7 +7357,12 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
 
     _mutate(path, edit, configuration=label, derive=False)
     with pytest.raises(
-        ValueError, match="cache group geometry disagrees" if field in ("tokens_per_state", "dtype") else _RAW
+        ValueError,
+        match="layer spec evidence|raw cache group"
+        if field == "invalid_token_state"
+        else "cache group geometry disagrees"
+        if field in ("tokens_per_state", "dtype")
+        else _RAW,
     ):
         _import(campaign)
     provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()

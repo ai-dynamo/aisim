@@ -199,6 +199,8 @@ def _merge_resources(
     *,
     source_references: bool = False,
     observation_format: str = "source_references_v2",
+    old_projection: bool = False,
+    include_coverage: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -287,6 +289,8 @@ def _merge_resources(
                     checkpoint=staged if staged is not None and staged.is_file() else None,
                     kv_cache_bytes=resources.runtime_memory.kv_cache_bytes,
                     cache_groups=observation["cache_groups"],
+                    old_projection=old_projection,
+                    include_coverage=include_coverage,
                 )
             evidence["artifacts"] = [
                 {
@@ -332,6 +336,7 @@ def _finalized_resources(
     *,
     source_references: bool = False,
     observation_format: str = "source_references_v2",
+    saved_manifest: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The finalized resources in the source profile's cache layout, and the merged grouped measurements.
 
@@ -339,15 +344,27 @@ def _finalized_resources(
     profile that has runtime-probe evidence stays linear, so the merged groups are returned in the linear layout.
     Every other profile, such as a config-derived one, gets the merged grouped measurements, as before.
     """
-    from .runtime import as_saved_resources, runtime_probe_manifest
+    from .runtime import _old_worker_projection, as_saved_resources, runtime_probe_manifest
 
     probe = runtime_probe_manifest(source)
     if probe is not None:
         # A source imported before the later cache group fields existed keeps them out of its finalized groups and of
         # the cell observations that its provenance records.
         observations = [as_saved_resources(probe["observed_resources"], item) for item in observations]
+    saved_workers = []
+    if saved_manifest is not None and observation_format == "source_references_v2":
+        saved_workers = [
+            json.loads(cell["runtime_memory"]["provenance"]).get("worker_observations")
+            for cell in saved_manifest["cell_observations"]
+        ]
     merged = _merge_resources(
-        observations, manifest, source_references=source_references, observation_format=observation_format
+        observations,
+        manifest,
+        source_references=source_references,
+        observation_format=observation_format,
+        old_projection=bool(saved_workers) and all(_old_worker_projection(rows) for rows in saved_workers),
+        include_coverage=not saved_workers
+        or not all(_old_worker_projection(rows, ("backend_name_source",)) for rows in saved_workers),
     )
     if source.profile_deployment().resources.cache_layout != "linear" or probe is None:
         return merged, merged

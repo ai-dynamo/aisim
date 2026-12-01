@@ -18,6 +18,7 @@ import yaml
 from aisim.fpm_profile import FpmModelProfile
 
 from .config_profile import (
+    _unique_object,
     linear_block_bytes,
     linear_runtime_resources,
     load_model_config,
@@ -394,6 +395,22 @@ def _worker_attention_backends(evidence: dict[str, Any]) -> list:
     ]
 
 
+# The original v2 compact writer retained lowercase backend selectors and omitted the installed worker version.
+_LATER_WORKER_FIELDS = (
+    "recorded_backend_sets",
+    "runtime_version",
+    "backend_class_count",
+    "packed_backend_names_complete",
+    "backend_name_source",
+)
+
+
+def _old_worker_projection(rows: list[dict[str, Any]], fields: tuple[str, ...] = _LATER_WORKER_FIELDS) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and not any(key in row for key in fields) for row in rows
+    )
+
+
 def _worker_observations(
     evidence: dict[str, Any],
     architecture: str | None = None,
@@ -401,6 +418,8 @@ def _worker_observations(
     checkpoint: Path | None = None,
     kv_cache_bytes: int | None = None,
     cache_groups: list[dict[str, Any]] | None = None,
+    old_projection: bool = False,
+    include_coverage: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -416,7 +435,7 @@ def _worker_observations(
             launch = {**record["launch"], "model_config": {**reference, "path": str(checkpoint)}}
             record = {**record, "launch": launch}
         records.append({**item, "evidence": record})
-    return json.loads(
+    workers = json.loads(
         _runtime.nixl_worker_observations(
             json.dumps({**evidence, "artifacts": records}),
             architecture,
@@ -424,6 +443,18 @@ def _worker_observations(
             json.dumps(cache_groups) if cache_groups is not None else None,
         )
     )
+    if old_projection:
+        for worker in workers:
+            for key in _LATER_WORKER_FIELDS:
+                worker.pop(key, None)
+    elif not include_coverage:
+        # The next writer retained exact spelling but had no source for the selected
+        # names and no upper bound for dotted class identities.
+        for worker in workers:
+            worker.pop("backend_name_source", None)
+            if classes := worker.get("backend_class_count"):
+                classes.pop("upper_bound", None)
+    return workers
 
 
 def _worker_observation_digest(
@@ -469,7 +500,14 @@ def _probe_sources(index: Path, evidence: dict[str, Any], digests: dict[Path, st
     ]
 
 
-def _observed_transfer_settings(evidence: dict[str, Any], *, schema: str, inventory: dict[str, Any]) -> dict[str, Any]:
+def _observed_transfer_settings(
+    evidence: dict[str, Any],
+    *,
+    schema: str,
+    inventory: dict[str, Any],
+    old_projection: bool = False,
+    include_coverage: bool = True,
+) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
     sections = {"model_config": ("model", "dtype"), "cache_config": ("cache_dtype",)}
@@ -493,6 +531,8 @@ def _observed_transfer_settings(evidence: dict[str, Any], *, schema: str, invent
             checkpoint=staged if staged.is_file() else None,
             kv_cache_bytes=inventory["observed_resources"]["runtime_memory"]["kv_cache_bytes"],
             cache_groups=inventory["observed_resources"]["cache_groups"],
+            old_projection=old_projection,
+            include_coverage=include_coverage,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -607,9 +647,9 @@ def _ordered_runtime_evidence(value: Any) -> Any:
     for key, item in value.items():
         if key == "provenance" and "kv_cache_bytes" in value and isinstance(item, str):
             try:
-                result[key] = _json(_ordered_runtime_evidence(json.loads(item)))
+                result[key] = _json(_ordered_runtime_evidence(json.loads(item, object_pairs_hook=_unique_object)))
                 continue
-            except ValueError:
+            except json.JSONDecodeError:
                 pass
         item = _ordered_runtime_evidence(item)
         if isinstance(item, list) and key in (
@@ -694,6 +734,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 evidence,
                 source_references="observation_provenance" in finalized,
                 observation_format=finalized.get("observation_provenance", "source_references"),
+                saved_manifest=finalized,
             )
             actual = request.profile_deployment().resources.model_dump(mode="json")
             if _ordered_runtime_evidence(actual) != _ordered_runtime_evidence(expected):
@@ -706,6 +747,11 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             }
             if metadata != finalized["runtime_probe"]["model_metadata"]:
                 raise ValueError("finalized model metadata changed; a compatible fresh probe is required")
+        elif finalized is not None and finalized.get("observation_provenance") == "source_references_v2":
+            from aisim import _runtime
+
+            # The native reader verifies each formal cell and its bound worker digest before exposing the dtype.
+            _runtime.observed_model_dtype(request.profile_deployment().resources.runtime_memory.provenance)
         return None
     from collector.fpm_forward.runtime_instrumentation import read_json
     from collector.fpm_forward.runtime_observations import validate_observations
@@ -735,7 +781,14 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             manifest["source_artifacts"], key=_json
         ) != sorted(_probe_sources(index, result["provenance"], covered), key=_json):
             raise ValueError("runtime probe provenance differs from its immutable source artifacts")
-        fresh = _observed_transfer_settings(result["provenance"], schema=manifest["schema_version"], inventory=manifest)
+        workers = saved.get("worker_observations", [])
+        fresh = _observed_transfer_settings(
+            result["provenance"],
+            schema=manifest["schema_version"],
+            inventory=manifest,
+            old_projection=_old_worker_projection(workers),
+            include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
+        )
         if "worker_observations" in saved and "worker_observations" in fresh:
             for sample in (saved, fresh):
                 sample["worker_observations"].sort(key=_json)

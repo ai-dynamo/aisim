@@ -316,6 +316,22 @@ def test_importer_requires_observed_binding_for_new_context_and_keeps_legacy_unv
     assert "instrumentation" in str(changed["diagnostics"])
 
 
+def test_detached_v033_raw_writer_requires_the_adapter_digest():
+    from aisim import _runtime
+
+    from . import test_runtime_observations as captures
+
+    worker = captures._stock_probe_record("packaged", "worker")
+    del worker["raw_cache_config"]
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]))
+    binding = worker["instrumentation_binding"]
+    module = "instrumentation.vllm_033"
+    # The stock class and its imported hooks, observer and normalizer all remain in the receipt.
+    binding["files"]["instrumentation/vllm_033.py"] = binding["imports"][module]["sha256"] = "1" * 64
+    assert _runtime.nixl_worker_observations(json.dumps([worker]))
+
+
 @pytest.mark.parametrize("mode", ["unbound", "staged_only", "imported_utility", "replacement_adapter"])
 def test_custom_v033_worker_may_package_the_stock_observer_without_using_its_raw_writer(tmp_path, monkeypatch, mode):
     from collector.fpm_forward.runtime_instrumentation import runtime_binding
@@ -415,4 +431,6 @@ def test_custom_v033_worker_may_package_the_stock_observer_without_using_its_raw
     assert "raw_cache_config" not in worker
     assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
     result["resources"]["runtime_memory"]["provenance"] = json.dumps(result["provenance"])
-    _merge_resources([result["resources"]], {}, source_references=True)
+    saved = _merge_resources([result["resources"]], {}, source_references=True)
+    for phase in ("prefill", "decode"):
+        _runtime.GroupedPdObservation(phase, (saved["runtime_memory"]["provenance"], None, "auto"))

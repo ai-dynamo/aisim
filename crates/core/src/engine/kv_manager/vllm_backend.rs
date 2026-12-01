@@ -594,18 +594,14 @@ pub(crate) struct DestinationReservation {
 /// The blocks that a grouped cache charges a destination for its loaded
 /// tokens.
 struct GroupedDestinationBlocks {
-    /// Every group's blocks. In block mode its `block_lease` holds the pinned
-    /// attention hit and the fresh blocks.
+    /// Every group's blocks, including the pinned local hit and fresh pages
+    /// in block mode.
     lease: GroupedLease,
     /// The hit behind a block-mode reservation, stored on the request lease
     /// at activation for its first allocation.
     hit: Option<GroupedHit>,
-    /// The full-attention blocks that the transfer moves, the unit of its
-    /// handoff timing.
-    transfer_units: usize,
-    full_local_hit: bool,
-    local_resume: Option<usize>,
-    retained_window_bytes: u64,
+    /// The remote payload, including state and window bytes for a real read.
+    payload_bytes: usize,
 }
 
 impl DestinationReservation {
@@ -613,11 +609,21 @@ impl DestinationReservation {
         self.pool.fresh_source_reads()
     }
 
-    /// The transferable prompt of a linear cache in tokens, or the missing
-    /// full-attention blocks of a grouped cache, as its timing counts blocks.
+    #[cfg(test)]
+    pub(crate) fn fixed_transfer_bytes(
+        &self,
+        rules: &super::GroupedTransferRules,
+        tokens: usize,
+    ) -> u64 {
+        let hit = self.grouped.as_ref().and_then(|g| g.hit.as_ref());
+        rules.fixed_bytes_after_hits(tokens, hit)
+    }
+
+    /// The destination footprint in the source timing model's units:
+    /// tokens for a linear cache and bytes for a grouped cache.
     pub(crate) fn transferable_prompt_tokens(&self, block_size: usize) -> usize {
         if let Some(grouped) = &self.grouped {
-            return grouped.transfer_units;
+            return grouped.payload_bytes;
         }
         self.pool
             .fresh_len()
@@ -625,36 +631,13 @@ impl DestinationReservation {
             .saturating_mul(block_size)
     }
 
-    pub(crate) fn full_local_hit(&self) -> bool {
-        self.grouped
-            .as_ref()
-            .is_some_and(|load| load.full_local_hit)
-    }
-
     /// A complete local match includes its sub-block tail. A longer remote
     /// load replaces that tail, leaving only the block-aligned local prefix.
-    pub(crate) fn grouped_local_prefix_tokens(&self, loaded_tokens: usize) -> usize {
-        if let Some(resume) = self.grouped.as_ref().and_then(|load| load.local_resume) {
-            return resume;
-        }
-        if self.full_local_hit() {
-            return loaded_tokens;
-        }
+    pub(crate) fn grouped_local_prefix_tokens(&self) -> usize {
         self.grouped
             .as_ref()
             .and_then(|load| load.hit.as_ref())
             .map_or(0, |hit| hit.tokens)
-    }
-
-    pub(crate) fn local_resume(&self) -> Option<usize> {
-        self.grouped.as_ref().and_then(|load| load.local_resume)
-    }
-
-    pub(crate) fn retained_window_bytes(&self) -> Option<u64> {
-        self.grouped
-            .as_ref()
-            .map(|load| load.retained_window_bytes)
-            .filter(|bytes| *bytes > 0)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -875,6 +858,11 @@ impl VllmKvManager {
             limits,
         )
         .saturating_add(grouped.fixed_request_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grouped_mut(&mut self) -> &mut super::grouped::GroupedKvPool {
+        self.grouped.as_mut().expect("grouped test pool")
     }
 
     pub(crate) fn grouped(&self) -> Option<&GroupedKvPool> {
@@ -1160,11 +1148,6 @@ impl VllmKvManager {
         }
         self.step = self.step.checked_add(1).expect("scheduler step overflow");
         self.previous_pass_in_flight = false;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn grouped_mut(&mut self) -> &mut super::grouped::GroupedKvPool {
-        self.grouped.as_mut().expect("grouped test pool")
     }
 
     /// Tell the manager if the processed token count of this step leaves out
@@ -2266,140 +2249,128 @@ impl VllmKvManager {
         let prompt = sequence.num_input_tokens();
         let transfer = rules.transfer_tokens(prompt);
         let computed = rules.computed_after_load(prompt);
-        let full_blocks = rules.full_blocks(transfer);
-        let (lease, hit, transfer_units, full_local_hit, local_resume, retained_window_bytes) =
-            match &mut self.grouped_prefix {
-                Some(coordinator) => {
-                    let pool = grouped.block_pool_mut().expect("block mode");
-                    let reuse =
-                        matches!(mode, super::DestinationReservationMode::ReuseResidentPrefix)
-                            && self.enable_prefix_caching
-                            && sequence.enable_prefix_caching();
-                    let (hit, matched_tokens, local_resume) = if reuse {
-                        let (hit, matched, resume) =
-                            coordinator.lookup_destination(pool, lease, prompt, transfer);
-                        *lookup = Some(crate::engine::PrefixCacheLookupCounts {
-                            query_count: 1,
-                            queried_tokens: prompt as u64,
-                            matched_tokens: matched as u64,
-                        });
-                        (hit, matched, resume)
-                    } else {
-                        (coordinator.empty_hit(), 0, None)
-                    };
-                    let transfer = local_resume.unwrap_or(transfer);
-                    let retained_window_bytes = coordinator.retained_window_bytes(&hit);
-                    let free = pool.capacity_blocks() - pool.active_blocks();
-                    let state_copy =
-                        coordinator.destination_state_copy_blocks(lease, prompt, transfer);
-                    // Both admission checks and the physical load use the transferred position.
-                    // vLLM backs off one token for logits only after the load completes.
-                    if coordinator.destination_admission_blocks(pool, &hit, transfer, prompt) > free
-                        || (coordinator.destination_load_blocks(pool, &hit, transfer, prompt)
-                            as u64)
-                            .saturating_add(self.grouped_inflight_need)
-                            .saturating_add(local_prefill_need)
-                            .saturating_add(state_copy as u64)
-                            > free as u64
-                    {
-                        return VllmAcquire::CapacityExhausted;
-                    }
-                    let mut block_lease = coordinator.new_lease();
-                    if coordinator.pin_hit(pool, &mut block_lease, &hit).is_err() {
-                        return VllmAcquire::CapacityExhausted;
-                    }
-                    if !coordinator.allocate(
-                        pool,
-                        &mut block_lease,
-                        prompt,
-                        transfer,
-                        transfer,
-                        transfer,
-                        None,
-                    ) {
-                        // Undo the pin, so that the hit blocks return to the
-                        // inactive LRU.
-                        coordinator.release_request(pool, &mut block_lease);
-                        return VllmAcquire::CapacityExhausted;
-                    }
-                    // The decode rank pulls only the full-attention blocks that
-                    // it lacks (`nixl/pull_scheduler.py:149-156`). A transfer unit
-                    // is one block of every full-attention group, so the transfer
-                    // leaves a unit out only where every such group keeps its hit
-                    // block. A group that is not prefix-cacheable keeps none,
-                    // though a state hit can still give `hit.tokens`.
-                    let hit_blocks = rules.unit_block().map_or(0, |block| {
-                        coordinator.kept_full_attention_tokens(&hit) / block
+        let (mut lease, hit, local_full_blocks, no_read) = match &mut self.grouped_prefix {
+            Some(coordinator) => {
+                let pool = grouped.block_pool_mut().expect("block mode");
+                let reuse = matches!(mode, super::DestinationReservationMode::ReuseResidentPrefix)
+                    && self.enable_prefix_caching
+                    && sequence.enable_prefix_caching();
+                let (hit, matched_tokens, no_read) = if reuse {
+                    let (hit, matched, no_read) =
+                        coordinator.lookup_destination(pool, lease, prompt, transfer);
+                    *lookup = Some(crate::engine::PrefixCacheLookupCounts {
+                        query_count: 1,
+                        queried_tokens: prompt as u64,
+                        matched_tokens: matched as u64,
                     });
-                    let mut grouped_lease = GroupedLease::default();
-                    // What the load still needs for its whole prompt, as vLLM's
-                    // `_request_remaining_blocks` counts it (V31
-                    // `sched:3003-3017`, V32 `sched:3060-3076`), with the
-                    // admission cap of a window group (V31 `single:216-229`, V32
-                    // `single:213-226`). Grouped replay has no speculative tokens.
-                    // Activation publishes a loaded partial state before the
-                    // first pass, which then takes a block for its copy. vLLM
-                    // counts that block only once the load has finished (see
-                    // the comment of this function). Replay counts it from the
-                    // reservation on, a known difference from vLLM. Activation
-                    // counts the same need again.
-                    grouped_lease.first_pass_need =
-                        (coordinator.remaining_blocks(&block_lease, prompt, transfer, prompt)
-                            + state_copy) as u64;
-                    grouped_lease.block_lease = Some(block_lease);
-                    (
-                        grouped_lease,
-                        Some(hit),
-                        full_blocks.saturating_sub(hit_blocks),
-                        (local_resume.is_some() || matched_tokens >= transfer)
-                            && coordinator.full_attention_is_cacheable(),
-                        local_resume,
-                        retained_window_bytes,
-                    )
+                    (hit, matched, no_read)
+                } else {
+                    (coordinator.empty_hit(), 0, false)
+                };
+                // A local resume may leave part of the prompt for decode.
+                let loaded = if no_read { matched_tokens } else { transfer };
+                let free = pool.capacity_blocks() - pool.active_blocks();
+                let state_copy = coordinator.destination_state_copy_blocks(lease, prompt, loaded);
+                // Both admission checks and the physical load use the transferred position.
+                // vLLM backs off one token for logits only after the load completes.
+                if coordinator.destination_admission_blocks(pool, &hit, loaded, prompt) > free
+                    || (coordinator.destination_load_blocks(pool, &hit, loaded, prompt) as u64)
+                        .saturating_add(self.grouped_inflight_need)
+                        .saturating_add(local_prefill_need)
+                        .saturating_add(state_copy as u64)
+                        > free as u64
+                {
+                    return VllmAcquire::CapacityExhausted;
                 }
-                None => {
-                    let free = grouped.capacity_bytes() - grouped.used_bytes();
-                    let limits = self
-                        .grouped_limits
-                        .expect("the limits are set for every grouped rank");
-                    let Some(load_bytes) = grouped.required_bytes(transfer, transfer) else {
-                        return VllmAcquire::CapacityExhausted;
-                    };
-                    // A full load still recomputes the final prompt token. Its forward may
-                    // read one more page of each window than the load itself holds.
-                    let Some(forward_bytes) = grouped.required_bytes(computed, transfer) else {
-                        return VllmAcquire::CapacityExhausted;
-                    };
-                    let recompute_bytes = forward_bytes.saturating_sub(load_bytes);
-                    let prompt_bytes = destination_admission_bytes(
-                        grouped.groups(),
-                        grouped.fixed_request_bytes(),
-                        computed,
-                        prompt,
-                        limits,
-                    );
-                    if prompt_bytes.max(forward_bytes) > free
-                        || load_bytes
-                            .saturating_add(self.grouped_inflight_need)
-                            .saturating_add(local_prefill_need)
-                            > free
-                    {
-                        return VllmAcquire::CapacityExhausted;
-                    }
-                    let mut grouped_lease = None;
-                    if !grouped.allocate(&mut grouped_lease, transfer, transfer) {
-                        return VllmAcquire::CapacityExhausted;
-                    }
-                    let mut grouped_lease =
-                        grouped_lease.expect("a successful allocation sets the lease");
-                    // The same count in bytes, where a state group holds its
-                    // fixed blocks already.
-                    grouped_lease.first_pass_need =
-                        remaining_bytes(grouped.groups(), transfer, prompt, limits)
-                            .saturating_add(recompute_bytes);
-                    (grouped_lease, None, full_blocks, false, None, 0)
+                let mut block_lease = coordinator.new_lease();
+                if coordinator.pin_hit(pool, &mut block_lease, &hit).is_err() {
+                    return VllmAcquire::CapacityExhausted;
                 }
-            };
+                if !coordinator.allocate(
+                    pool,
+                    &mut block_lease,
+                    prompt,
+                    loaded,
+                    loaded,
+                    loaded,
+                    None,
+                ) {
+                    // Undo the pin, so that the hit blocks return to the
+                    // inactive LRU.
+                    coordinator.release_request(pool, &mut block_lease);
+                    return VllmAcquire::CapacityExhausted;
+                }
+                // The decode rank pulls only the full-attention blocks that
+                // it lacks (`nixl/pull_scheduler.py:149-156`). A transfer unit
+                // is one block of every full-attention group, so the transfer
+                // leaves a unit out only where every such group keeps its hit
+                // block. A group that is not prefix-cacheable keeps none,
+                // though a state hit can still give `hit.tokens`.
+                let hit_blocks = rules.unit_block().map_or(0, |block| {
+                    coordinator.kept_full_attention_tokens(&hit) / block
+                });
+                let mut grouped_lease = GroupedLease::default();
+                // What the load still needs for its whole prompt, as vLLM's
+                // `_request_remaining_blocks` counts it (V31
+                // `sched:3003-3017`, V32 `sched:3060-3076`), with the
+                // admission cap of a window group (V31 `single:216-229`, V32
+                // `single:213-226`). Grouped replay has no speculative tokens.
+                // Activation publishes a loaded partial state before the
+                // first pass, which then takes a block for its copy. vLLM
+                // counts that block only once the load has finished (see
+                // the comment of this function). Replay counts it from the
+                // reservation on, a known difference from vLLM. Activation
+                // counts the same need again.
+                grouped_lease.first_pass_need =
+                    (coordinator.remaining_blocks(&block_lease, prompt, loaded, prompt)
+                        + state_copy) as u64;
+                grouped_lease.block_lease = Some(block_lease);
+                (grouped_lease, Some(hit), hit_blocks, no_read)
+            }
+            None => {
+                let free = grouped.capacity_bytes() - grouped.used_bytes();
+                let limits = self
+                    .grouped_limits
+                    .expect("the limits are set for every grouped rank");
+                let Some(load_bytes) = grouped.required_bytes(transfer, transfer) else {
+                    return VllmAcquire::CapacityExhausted;
+                };
+                // A full load still recomputes the final prompt token. Its forward may
+                // read one more page of each window than the load itself holds.
+                let Some(forward_bytes) = grouped.required_bytes(computed, transfer) else {
+                    return VllmAcquire::CapacityExhausted;
+                };
+                let recompute_bytes = forward_bytes.saturating_sub(load_bytes);
+                let prompt_bytes = destination_admission_bytes(
+                    grouped.groups(),
+                    grouped.fixed_request_bytes(),
+                    computed,
+                    prompt,
+                    limits,
+                );
+                if prompt_bytes.max(forward_bytes) > free
+                    || load_bytes
+                        .saturating_add(self.grouped_inflight_need)
+                        .saturating_add(local_prefill_need)
+                        > free
+                {
+                    return VllmAcquire::CapacityExhausted;
+                }
+                let mut grouped_lease = None;
+                if !grouped.allocate(&mut grouped_lease, transfer, transfer) {
+                    return VllmAcquire::CapacityExhausted;
+                }
+                let mut grouped_lease =
+                    grouped_lease.expect("a successful allocation sets the lease");
+                // The same count in bytes, where a state group holds its
+                // fixed blocks already.
+                grouped_lease.first_pass_need =
+                    remaining_bytes(grouped.groups(), transfer, prompt, limits)
+                        .saturating_add(recompute_bytes);
+                (grouped_lease, None, 0, false)
+            }
+        };
+        lease.loaded_tokens = if no_read { 0 } else { transfer };
         self.grouped_inflight_need += lease.first_pass_need;
         let pool = self
             .pool
@@ -2413,11 +2384,17 @@ impl VllmKvManager {
             pool,
             grouped: Some(Box::new(GroupedDestinationBlocks {
                 lease,
+                payload_bytes: if no_read {
+                    0
+                } else {
+                    usize::try_from(rules.payload_bytes_after_hits(
+                        transfer,
+                        local_full_blocks,
+                        hit.as_ref(),
+                    ))
+                    .unwrap_or(usize::MAX)
+                },
                 hit,
-                transfer_units,
-                full_local_hit,
-                local_resume,
-                retained_window_bytes,
             })),
         })
     }
@@ -2735,26 +2712,16 @@ impl VllmKvManager {
         lease: &mut BlockRequestLease,
         blocks: GroupedDestinationBlocks,
     ) {
-        let rules = self
-            .grouped_transfer
-            .as_ref()
-            .expect("a grouped destination needs the transfer rules of a decode rank");
         let prompt = sequence.num_input_tokens();
+        // A remote read extends the retained hit. A local resume starts at the hit itself.
         let transfer = blocks
-            .local_resume
-            .unwrap_or_else(|| rules.transfer_tokens(prompt));
-        let mut grouped_lease = blocks.lease;
-        grouped_lease.loaded_tokens = if blocks.local_resume.is_some() {
-            0
-        } else {
-            transfer
-        };
-        lease.grouped = Some(grouped_lease);
+            .lease
+            .loaded_tokens
+            .max(blocks.hit.as_ref().map_or(0, |hit| hit.tokens));
+        lease.grouped = Some(blocks.lease);
         // Keep the loaded pages, including the last one of a full load. The
         // decode pass still schedules from the computed watermark.
-        lease.allocated_tokens = blocks
-            .local_resume
-            .unwrap_or_else(|| rules.computed_after_load(prompt));
+        lease.allocated_tokens = transfer.min(prompt.saturating_sub(1));
         if let (Some(grouped), Some(coordinator)) = (&mut self.grouped, &mut self.grouped_prefix) {
             let hit = blocks
                 .hit

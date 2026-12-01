@@ -890,8 +890,15 @@ fn grouped_prefill_source_rejects_an_empty_prompt_before_registering_the_hold() 
         // The rejected command must leave both IDs available, and a single
         // token still creates a valid source without backoff.
         let timing = hold_grouped_source(&mut core, handoff_id, 1631, 1);
-        assert_eq!(timing.full_prompt_tokens, 1);
-        assert!(timing.state_bytes > 0);
+        assert_eq!(
+            timing.full_prompt_tokens,
+            if version == "0.31.0" {
+                65_166_080
+            } else {
+                61_146_624
+            }
+        );
+        assert_eq!(timing.state_bytes, 0);
         core.apply_command(SchedulerCommand::ReleaseSource { handoff_id })
             .unwrap();
         assert!(core.is_drained());
@@ -1151,9 +1158,13 @@ fn grouped_prefill_source_truncates_one_token_and_prices_the_payload_in_blocks()
                 "N {prompt}"
             );
             let timing = held_timing(&mut core);
-            assert_eq!(timing.full_prompt_tokens, blocks, "N {prompt}");
-            assert_eq!(timing.kv_bytes_per_token, Some(block));
-            assert_eq!(timing.state_bytes, fixed);
+            assert_eq!(
+                timing.full_prompt_tokens,
+                blocks * block + fixed,
+                "N {prompt}"
+            );
+            assert_eq!(timing.kv_bytes_per_token, Some(1));
+            assert_eq!(timing.state_bytes, 0);
             assert!(
                 timing
                     .delay_ms(0)
@@ -1199,8 +1210,8 @@ fn grouped_prefill_without_state_layers_keeps_the_whole_prompt() {
     let handoff_id = HandoffId::new(Uuid::from_u128(1604));
     let timing = hold_grouped_source(&mut core, handoff_id, 1603, 130);
     assert_eq!(*captured.1.lock().unwrap(), vec![(1, 130, 0)]);
-    assert_eq!(timing.full_prompt_tokens, 3);
-    assert_eq!(timing.kv_bytes_per_token, Some(100));
+    assert_eq!(timing.full_prompt_tokens, 300);
+    assert_eq!(timing.kv_bytes_per_token, Some(1));
     assert_eq!(timing.state_bytes, 0);
     assert_eq!(core.mocker_metrics().kv_cache_used_bytes, Some(300));
     // Cancelling a held source frees it as a release does.
@@ -1269,9 +1280,9 @@ fn grouped_prefill_source_in_block_mode_frees_its_checkpoint_blocks_at_completio
         // The payload is that of byte mode, with the measured bytes of one block
         // of `version` and the fixed bytes computed from them. The checkpoint
         // block does not move.
-        assert_eq!(timing.full_prompt_tokens, 4);
-        assert_eq!(timing.kv_bytes_per_token, Some(21_978_496));
-        assert_eq!(timing.state_bytes, 39_168_128);
+        assert_eq!(timing.full_prompt_tokens, 4 * 21_978_496 + 39_168_128);
+        assert_eq!(timing.kv_bytes_per_token, Some(1));
+        assert_eq!(timing.state_bytes, 0);
         // Four attention blocks, the ring block and the running block of each
         // KDA group. The checkpoint blocks left at completion.
         assert_eq!(block_pool(&core).active_blocks(), 9);
@@ -1293,7 +1304,7 @@ fn grouped_prefill_source_in_block_mode_frees_its_checkpoint_blocks_at_completio
         // untruncated prompt of 6,529 tokens would put it at 6,528.
         let (mut core, chunks, timing) = hold(true, 6_529);
         assert_eq!(chunks, vec![(1, 6528, 0)]);
-        assert_eq!(timing.full_prompt_tokens, 3);
+        assert_eq!(timing.full_prompt_tokens, 3 * 21_978_496 + 39_168_128);
         // Three attention blocks, the ring block and the running block of each
         // KDA group.
         assert_eq!(block_pool(&core).active_blocks(), 8);
@@ -1340,7 +1351,10 @@ fn grouped_prefill_source_preempted_in_its_prefill_stays_truncated_once() {
             })
             .unwrap();
         }
-        assert_eq!(held_timing(&mut core).full_prompt_tokens, 3);
+        assert_eq!(
+            held_timing(&mut core).full_prompt_tokens,
+            3 * 21_978_496 + 39_168_128
+        );
         assert_eq!(core.mocker_metrics().vllm_preemptions_total, 1);
         // The preempted source restarts from 0 on the prompt that its submission
         // truncated, as vLLM's `_p_side_truncated` guard keeps a rescheduled
@@ -1352,7 +1366,10 @@ fn grouped_prefill_source_preempted_in_its_prefill_stays_truncated_once() {
         core.apply_command(SchedulerCommand::ReleaseSource { handoff_id: first })
             .unwrap();
         // 4,353 tokens take 3 attention blocks. A second truncation would give 2.
-        assert_eq!(held_timing(&mut core).full_prompt_tokens, 3);
+        assert_eq!(
+            held_timing(&mut core).full_prompt_tokens,
+            3 * 21_978_496 + 39_168_128
+        );
     }
 }
 
@@ -1364,7 +1381,7 @@ fn pd_request(id: u128, prompt: usize, output: usize) -> DirectRequest {
     }
 }
 
-/// Reserve a destination and return its transfer units, or `None` while it
+/// Reserve a destination and return its missing full-attention blocks, or `None` while it
 /// waits in `pending_destinations`.
 fn reserve_grouped(
     core: &mut VllmCore,
@@ -1384,18 +1401,37 @@ fn reserve_grouped(
         effects.result,
         SchedulerCommandResult::DestinationAccepted { .. }
     ));
-    reserved_units(&effects.lifecycle_events, handoff_id)
+    reserved_full_blocks(&effects.lifecycle_events, core, handoff_id)
 }
 
-fn reserved_units(events: &[SchedulerLifecycleEvent], handoff_id: HandoffId) -> Option<usize> {
-    events.iter().find_map(|event| match event {
+/// Most scheduler fixtures compare missing full-attention blocks. The public
+/// reservation reports bytes including any state/window read.
+fn reserved_full_blocks(
+    events: &[SchedulerLifecycleEvent],
+    core: &VllmCore,
+    handoff_id: HandoffId,
+) -> Option<usize> {
+    let bytes = events.iter().find_map(|event| match event {
         SchedulerLifecycleEvent::DestinationReserved {
             handoff_id: reserved,
             transferable_prompt_tokens,
             ..
-        } if *reserved == handoff_id => Some(*transferable_prompt_tokens),
+        } if *reserved == handoff_id => Some(*transferable_prompt_tokens as u64),
         _ => None,
-    })
+    })?;
+    if bytes == 0 {
+        return Some(0);
+    }
+    let rules = core.kv_manager.grouped_transfer().unwrap();
+    let attention_bytes = bytes - core.reserved_destination_fixed_bytes(handoff_id).unwrap();
+    let block = rules.bytes_per_full_block();
+    if block == 0 {
+        assert_eq!(attention_bytes, 0);
+        Some(0)
+    } else {
+        assert!(attention_bytes.is_multiple_of(block));
+        Some((attention_bytes / block) as usize)
+    }
 }
 
 fn activate(core: &mut VllmCore, handoff_id: HandoffId) {
@@ -1410,7 +1446,10 @@ fn step_pd(core: &mut VllmCore, trace: &mut TraceCollector, from_step: &mut usiz
     for output in &pass.output_signals {
         assert!(!output.rejected);
     }
-    pass.output_signals.len()
+    pass.output_signals
+        .iter()
+        .filter(|output| output.token_id.is_some())
+        .count()
 }
 
 /// Step until no request is owned by the scheduler state, with the pool never
@@ -1527,7 +1566,7 @@ fn grouped_prefill_source_takes_no_copy_of_a_state_published_at_its_end() {
             })
             .map(|(index, _)| index as u16)
             .collect();
-        if version == "0.32.0" {
+        if version != "0.31.0" {
             assert!(first.lifecycle_events.is_empty(), "{version} case {index}");
             let tail = 48 - core.args.prefix_match_unit.unwrap();
             for _ in 0..8 {
@@ -2110,6 +2149,15 @@ fn grouped_hybrid_destination_recomputes_the_last_prompt_token() {
                 pass.decode_acceptance.forwards
             ),
             (1, 1)
+        );
+        let fpm = pass.fpm.as_ref().unwrap();
+        assert_eq!(
+            (
+                fpm.num_prefill_requests,
+                fpm.sum_prefill_tokens,
+                fpm.num_decode_requests
+            ),
+            (0, 0, 1)
         );
         assert_eq!(pass.output_signals[0].uuid, id);
         // The transferred prompt arrived at a cold destination.
@@ -2799,7 +2847,7 @@ fn grouped_full_window_load_holds_the_pages_pulled_before_recomputing_the_last_t
             args.worker_type = WorkerType::Prefill;
             let mut source = VllmCore::new(args.clone());
             let timing = hold_grouped_source(&mut source, handoff, id.as_u128(), prompt);
-            assert_eq!(timing.state_bytes, pages * 100, "{version} {prompt}");
+            assert_eq!(timing.full_prompt_tokens, pages * 100, "{version} {prompt}");
 
             args.worker_type = WorkerType::Decode;
             for capacity in [2_000, pages * 100] {
@@ -2927,13 +2975,13 @@ fn grouped_destination_waits_in_fifo_while_the_pool_is_full() {
     assert_eq!(grouped_pool(&core).used_bytes(), 6 * GLM_PAGE);
     // The retry serves the third request from the freed blocks.
     let events = core.retry_pending_destinations();
-    assert_eq!(reserved_units(&events, third), Some(1));
+    assert_eq!(reserved_full_blocks(&events, &core, third), Some(1));
     assert_eq!(core.destination_block_count(third), 6);
     assert_eq!(grouped_pool(&core).used_bytes(), 12 * GLM_PAGE);
 }
 
 #[test]
-fn grouped_destination_in_block_mode_pins_the_attention_hit_and_moves_the_state() {
+fn grouped_destination_pins_local_state_and_loads_state_on_a_partial_hit() {
     for (version, checkpoint) in GLM_CORES {
         let mut core = block_mode_decode_core(128 * GLM_PAGE, version, checkpoint);
         let mut trace = TraceCollector::default();
@@ -2981,27 +3029,24 @@ fn grouped_destination_in_block_mode_pins_the_attention_hit_and_moves_the_state(
             "{version} {checkpoint}"
         );
 
-        // The same prompt again. The decode rank holds its one full block,
-        // so the hit covers every transferable token and no unit moves. vLLM
-        // then moves nothing at all, while the handoff timing still charges
-        // the fixed state bytes: a known difference that the measured run did
-        // not cover.
+        // The repeat has all 2,176 transferable tokens in its attention and
+        // KDA groups. The connector reads zero bytes.
         let second = HandoffId::new(Uuid::from_u128(1624));
         assert_eq!(
             reserve_grouped(&mut core, second, pd_request(1623, 2_177, 3)),
             Some(0),
             "{version} {checkpoint}"
         );
-        // The pinned attention block, a fresh ring block and four fresh
-        // state blocks. The cached KDA states are not the hit: the state
-        // arrives with the transfer.
+        // The reservation pins the attention page and all four state pages.
+        // Only the ring needs a fresh page before the first decode pass.
         assert_eq!(block_pool(&core).active_blocks(), 6);
-        assert!(
-            block_pool(&core)
-                .key_hit(0, hash)
-                .is_some_and(|hit| hit.is_active)
-        );
-        assert_eq!(block_pool(&core).inactive_cached_blocks(), 4);
+        for group in [0, 2, 3, 4, 5] {
+            assert!(
+                block_pool(&core).key_hit(group, hash).unwrap().is_active,
+                "{version} {checkpoint} group {group}"
+            );
+        }
+        assert_eq!(block_pool(&core).inactive_cached_blocks(), 0);
         activate(&mut core, second);
         let request = &core.state.requests[&Uuid::from_u128(1623)];
         assert_eq!(request.num_computed_tokens, 2_176);
@@ -3126,7 +3171,7 @@ fn grouped_destination_in_block_mode_waits_in_fifo_when_its_blocks_do_not_fit() 
         // FIFO with its hit pinned: no unit moves.
         assert_eq!(drain_pd(&mut core, &mut trace, &mut step, 11), 3);
         let events = core.retry_pending_destinations();
-        assert_eq!(reserved_units(&events, third), Some(0));
+        assert_eq!(reserved_full_blocks(&events, &core, third), Some(0));
         assert_eq!(block_pool(&core).active_blocks(), 6);
         assert!(
             block_pool(&core)
@@ -3150,6 +3195,156 @@ fn full_and_state_transfer_groups() -> Vec<FpmCacheGroup> {
     recurrent.prefix_cacheable = Some(true);
     recurrent.transfer_bytes_per_block = Some(100);
     vec![full, recurrent]
+}
+
+#[test]
+fn grouped_no_read_computes_the_suffix_after_a_divergent_local_hit() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        let mut groups = full_and_state_transfer_groups();
+        if version != "0.31.0" {
+            groups[1].prefill_checkpoint_blocks = Some(0);
+        }
+        for (state_at, prompt, resumed, prefill_tokens, no_read) in [
+            (32, 65, 32, &[32, 1][..], true),
+            (64, 65, 64, &[1][..], true),
+            (32, 113, 112, &[1][..], false),
+        ] {
+            let mut args = prefix_core(groups.clone(), 16000, 128, 16, version).args;
+            args.worker_type = WorkerType::Decode;
+            let mut core = VllmCore::new(args);
+            let mut trace = TraceCollector::default();
+            let mut step = 0;
+            // The first handoff retains its state at the selected end. The second
+            // extends attention through 96 and retains its new state at 96.
+            for (id, len) in [(10, state_at + 1), (11, 97)] {
+                let prior = HandoffId::new(Uuid::from_u128(id + 10));
+                assert!(reserve_grouped(&mut core, prior, pd_request(id, len, 1)).is_some());
+                activate(&mut core, prior);
+                drain_pd(&mut core, &mut trace, &mut step, 128);
+            }
+            let hash = |at| hash_of(&(0..97u32).collect::<Vec<_>>(), 16, at);
+            assert!(block_pool(&core).key_hit(0, hash(64)).is_some());
+            assert!(block_pool(&core).key_hit(1, hash(state_at)).is_some());
+            assert_eq!(
+                block_pool(&core).key_hit(1, hash(64)).is_some(),
+                state_at == 64
+            );
+            let handoff_id = HandoffId::new(Uuid::from_u128(12));
+            let effects = core
+                .apply_command_effects(
+                    SchedulerCommand::ReserveDestination {
+                        handoff_id,
+                        request: pd_request(13, prompt, 2),
+                    },
+                    true,
+                )
+                .unwrap();
+            assert!(matches!(effects.lifecycle_events.as_slice(),
+                [SchedulerLifecycleEvent::DestinationReserved { transferable_prompt_tokens, .. }]
+                if *transferable_prompt_tokens == if no_read { 0 } else { 200 }));
+            assert_eq!(
+                block_pool(&core)
+                    .key_hit(1, hash(state_at))
+                    .unwrap()
+                    .is_active,
+                no_read,
+                "{version} {state_at} {prompt}"
+            );
+            activate(&mut core, handoff_id);
+            let request = &core.state.requests[&Uuid::from_u128(13)];
+            assert_eq!(request.num_computed_tokens, resumed);
+            // Mamba's junction splits the divergent suffix at the attention hit.
+            // Only the pass that computes the final prompt token emits an output.
+            for (i, expected) in prefill_tokens.iter().enumerate() {
+                let pass = core.execute_pass(&mut trace, step as f64);
+                step += 1;
+                let metrics = pass.fpm.unwrap();
+                assert_eq!(
+                    metrics.sum_prefill_tokens + u64::from(metrics.num_decode_requests),
+                    *expected,
+                    "{version} {state_at} {prompt}"
+                );
+                assert_eq!(
+                    pass.output_signals.len(),
+                    usize::from(i + 1 == prefill_tokens.len())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_pending_destination_uses_the_state_published_by_the_previous_step() {
+    let mut args = prefix_core(full_and_state_transfer_groups(), 1_100, 128, 16, "0.31.0").args;
+    args.worker_type = WorkerType::Decode;
+    args.max_model_len = Some(144);
+    let mut core = VllmCore::new(args);
+    let first = HandoffId::new(Uuid::from_u128(40));
+    let next = HandoffId::new(Uuid::from_u128(41));
+    assert_eq!(
+        reserve_grouped(&mut core, first, pd_request(42, 81, 8)),
+        Some(5)
+    );
+    assert_eq!(
+        reserve_grouped(&mut core, next, pd_request(43, 81, 8)),
+        None
+    );
+    assert_eq!(core.destination_lookup.unwrap().matched_tokens, 0);
+    let activation = core
+        .apply_command_effects(
+            SchedulerCommand::ActivateDestination { handoff_id: first },
+            true,
+        )
+        .unwrap();
+    assert!(activation.lifecycle_events.is_empty());
+    let hash = hash_of(&(0..81u32).collect::<Vec<_>>(), 16, 80);
+    // Activation publishes all five attention pages and the state at 80.
+    // The state is resident but cannot serve another request in this step.
+    for group in [0, 1] {
+        assert!(block_pool(&core).key_hit(group, hash).unwrap().is_active);
+    }
+    assert_eq!(core.destination_lookup.unwrap().matched_tokens, 0);
+    let pass = core.execute_pass(&mut TraceCollector::default(), 16.0);
+    assert_eq!(pass.output_signals.len(), 1);
+    let events = core.retry_pending_destinations();
+    assert_eq!(core.destination_lookup.unwrap().matched_tokens, 80);
+    assert!(matches!(events.as_slice(),
+        [SchedulerLifecycleEvent::DestinationReserved { handoff_id, transferable_prompt_tokens: 0, .. }]
+        if *handoff_id == next));
+}
+
+#[test]
+fn grouped_capacity_changes_obey_the_pass_boundary_and_drain_fitting_fifo_heads() {
+    for allow_admission in [false, true] {
+        let mut core = pd_core(full_transfer_group(), 600, 64, WorkerType::Decode, None);
+        let held = HandoffId::new(Uuid::from_u128(20));
+        let first = HandoffId::new(Uuid::from_u128(21));
+        let second = HandoffId::new(Uuid::from_u128(22));
+        assert!(reserve_grouped(&mut core, held, pd_request(30, 64, 2)).is_some());
+        assert!(reserve_grouped(&mut core, first, pd_request(31, 64, 2)).is_none());
+        assert!(reserve_grouped(&mut core, second, pd_request(32, 16, 2)).is_none());
+        let effects = core
+            .apply_command_effects(
+                SchedulerCommand::CancelDestination { handoff_id: held },
+                allow_admission,
+            )
+            .unwrap();
+        let events = if allow_admission {
+            effects.lifecycle_events
+        } else {
+            assert!(effects.lifecycle_events.is_empty());
+            core.retry_pending_destinations()
+        };
+        let order: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                SchedulerLifecycleEvent::DestinationReserved { handoff_id, .. } => *handoff_id,
+                _ => panic!("unexpected lifecycle event"),
+            })
+            .collect();
+        assert_eq!(order, vec![first, second]);
+        assert!(core.retry_pending_destinations().is_empty());
+    }
 }
 
 #[test]
@@ -3193,7 +3388,8 @@ fn grouped_destination_reserves_one_pass_later_with_async_scheduling() {
             );
             let reserved = (1..4).find(|_| {
                 async_step(&mut core, &mut now);
-                reserved_units(&core.retry_pending_destinations(), handoff_id).is_some()
+                reserved_full_blocks(&core.retry_pending_destinations(), &core, handoff_id)
+                    .is_some()
             });
             assert_eq!(reserved, Some(reserving_pass), "{label}");
         }
@@ -3231,7 +3427,7 @@ fn grouped_destination_retries_when_a_pass_releases_a_state_block() {
     assert_eq!(step_pd(&mut core, &mut trace, &mut step), 1);
     assert_eq!(block_pool(&core).active_blocks(), 4);
     let events = core.retry_pending_destinations();
-    assert_eq!(reserved_units(&events, second), Some(2));
+    assert_eq!(reserved_full_blocks(&events, &core, second), Some(2));
     activate(&mut core, second);
     assert_eq!(drain_pd(&mut core, &mut trace, &mut step, 8), 4);
     assert!(core.is_drained());
@@ -3274,9 +3470,7 @@ fn grouped_destination_retries_when_a_pass_releases_the_cached_block_of_a_bounda
                 let mut now = 0.0;
                 let prompt: Vec<u32> = (5000..5033).collect();
                 submit_tokens(&mut core, 1, prompt.clone(), 1);
-                while !core.is_drained() {
-                    async_step(&mut core, &mut now);
-                }
+                drain_async(&mut core, &mut now, &label);
                 assert_eq!(block_pool(&core).inactive_cached_blocks(), 3, "{label}");
                 let mut tokens = prompt[..32].to_vec();
                 tokens.extend(6000..6010);
@@ -3297,7 +3491,7 @@ fn grouped_destination_retries_when_a_pass_releases_the_cached_block_of_a_bounda
                 assert_eq!(reserve_grouped(&mut core, load, request), None, "{label}");
                 let reserved = (1..7).find(|_| {
                     async_step(&mut core, &mut now);
-                    reserved_units(&core.retry_pending_destinations(), load).is_some()
+                    reserved_full_blocks(&core.retry_pending_destinations(), &core, load).is_some()
                 });
                 assert_eq!(reserved, Some(reserving_pass), "{label}");
             }
@@ -3423,7 +3617,7 @@ fn grouped_destination_retries_when_the_loads_in_flight_need_less() {
         assert_eq!(need(&core), 0, "{version}");
         // cdiv(23, 16) = 2 full-attention blocks less the 1 hit block.
         assert_eq!(
-            reserved_units(&core.retry_pending_destinations(), head),
+            reserved_full_blocks(&core.retry_pending_destinations(), &core, head),
             Some(1),
             "{version}"
         );
@@ -3500,7 +3694,7 @@ fn grouped_destination_retries_when_a_step_start_makes_a_state_key_a_hit() {
         // the loads in flight at 0. Only the published epoch of the coordinator
         // moves, and load 4 now fits, so the retry after this pass reserves it.
         assert_eq!(
-            reserved_units(&core.retry_pending_destinations(), head),
+            reserved_full_blocks(&core.retry_pending_destinations(), &core, head),
             Some(1)
         );
     }
@@ -3520,7 +3714,7 @@ fn grouped_destination_retries_when_a_pass_evicts_a_key() {
         // It reserves cdiv(70, 16) = 5 full-attention blocks less the 3 hit
         // blocks.
         assert_eq!(
-            reserved_units(&core.retry_pending_destinations(), head),
+            reserved_full_blocks(&core.retry_pending_destinations(), &core, head),
             Some(2),
             "{version}"
         );
@@ -3680,7 +3874,7 @@ fn grouped_destination_retries_when_a_pass_evicts_a_key_with_async_scheduling() 
         // the retry epoch, that retry skips it.
         // cdiv(70, 16) = 5 full-attention blocks less the 3 hit blocks.
         assert_eq!(
-            reserved_units(&core.retry_pending_destinations(), head),
+            reserved_full_blocks(&core.retry_pending_destinations(), &core, head),
             Some(2),
             "{version}"
         );
@@ -3719,7 +3913,10 @@ fn grouped_destination_keeps_the_first_pass_need_of_each_load() {
             true,
         )
         .unwrap();
-    assert_eq!(reserved_units(&effects.lifecycle_events, second), Some(2));
+    assert_eq!(
+        reserved_full_blocks(&effects.lifecycle_events, &core, second),
+        Some(2)
+    );
     assert_eq!(need(&core), 2);
     // A load that activates and is dropped before its first pass gives its
     // need back too.
@@ -3933,7 +4130,7 @@ fn grouped_destination_in_byte_mode_rejects_a_prompt_whose_first_pass_cannot_fit
             true,
         );
         reserved
-            .map(|effects| reserved_units(&effects.lifecycle_events, handoff_id))
+            .map(|effects| reserved_full_blocks(&effects.lifecycle_events, &core, handoff_id))
             .map_err(|error| error.to_string())
     };
     for capacity in [1_200, 1_300, 1_499] {
@@ -4020,7 +4217,7 @@ fn grouped_destination_in_byte_mode_waits_for_its_whole_prompt_with_no_load_in_f
     assert_eq!(reserve_grouped(&mut core, second, request), None);
     drain_pd(&mut core, &mut trace, &mut step, 4);
     let events = core.retry_pending_destinations();
-    assert_eq!(reserved_units(&events, second), Some(1));
+    assert_eq!(reserved_full_blocks(&events, &core, second), Some(1));
     activate(&mut core, second);
     drain_pd(&mut core, &mut trace, &mut step, 3);
     assert!(core.is_drained());
@@ -4110,7 +4307,7 @@ fn grouped_destination_in_byte_mode_retries_when_a_window_page_leaves() {
     assert_eq!(step_pd(&mut core, &mut trace, &mut step), 1);
     assert_eq!(grouped_pool(&core).active_blocks(), 2);
     let events = core.retry_pending_destinations();
-    assert_eq!(reserved_units(&events, second), Some(0));
+    assert_eq!(reserved_full_blocks(&events, &core, second), Some(0));
     activate(&mut core, second);
     drain_pd(&mut core, &mut trace, &mut step, 5);
     assert!(core.is_drained());
@@ -4191,20 +4388,12 @@ fn grouped_decode_rank_local_hit_inside_a_block_keeps_its_copy_sources() {
 
 #[test]
 fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source() {
-    // A decode rank with full-attention and state blocks of 16 tokens at a
-    // hash block of 4. A local request P leaves its blocks cached, with a
-    // full-attention key at 36 tokens, inside the third block. vLLM 0.31.0
-    // keys a prompt's partial tail at its last hash boundary and vLLM 0.32.0
-    // at the last one below its last token, so P has 36 tokens on 0.31.0 and
-    // 40 on 0.32.0. A load of P's first 36 tokens and one more transfers 36
-    // tokens and would hit all of them as a local request. Its local prefix
-    // is the full-attention hit cut to whole blocks, 32 tokens. So the first
-    // allocation of its reservation has no partial hit block to copy: it
-    // pins the two hit blocks, takes fresh blocks for the rest (one
-    // full-attention block and the running state block) and holds no copy
-    // source. Its activation holds none either. Its first pass takes one
-    // block for the copy of the state that the load published at 36 tokens,
-    // so the pass holds 5 blocks at its peak.
+    // The seed leaves a full-attention key at 36 inside its third 16-token
+    // block, and reusable state at 32. At prompt 37 the connector needs no
+    // remote data: the rank resumes at 32 and computes 4 + 1 tokens. At
+    // prompt 41 the remote prefix extends the local hit; the rank reloads
+    // the partial attention block and state and computes the final token.
+    // The initial reservation and activation acquire no partial copy source.
     for (version, cached) in [("0.31.0", 36), ("0.32.0", 40), ("0.33.0", 40)] {
         let mut groups = full_and_state_transfer_groups();
         if version != "0.31.0" {
@@ -4216,10 +4405,17 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
         let mut now = 0.0;
         let prefix: Vec<u32> = (5000..5000 + cached).collect();
         submit_tokens(&mut core, 1, prefix.clone(), 1);
-        while !core.is_drained() {
-            async_step(&mut core, &mut now);
-        }
-        for (prompt, reused) in [(37, 32), (41, 32)] {
+        drain_async(&mut core, &mut now, "seed prefix");
+        assert!(
+            block_pool(&core)
+                .key_hit(1, hash_of(&prefix, 4, 36))
+                .is_some()
+        );
+        // A local resume holds two attention pages and the state at 32. The
+        // longer remote load opens the third attention page before activation.
+        for (prompt, missing_blocks, scheduled, held) in
+            [(37, 0, &[4, 1][..], 3), (41, 1, &[1][..], 4)]
+        {
             let mut tokens = prefix[..36].to_vec();
             tokens.resize(prompt, prompt as u32);
             let handoff_id = HandoffId::new(Uuid::from_u128(prompt as u128));
@@ -4227,34 +4423,36 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
                 tokens,
                 ..pd_request(3000, prompt, 2)
             };
-            // Both reservations hold two local blocks. A complete attention hit
-            // rechecks state and resumes at 32; a transfer reloads the partial tail.
-            assert_eq!(reserve_grouped(&mut core, handoff_id, request), Some(1));
+            assert_eq!(
+                reserve_grouped(&mut core, handoff_id, request),
+                Some(missing_blocks)
+            );
             assert_eq!(core.kv_manager.grouped_copy_source_count(), 0, "{version}");
             activate(&mut core, handoff_id);
-            assert_eq!(block_pool(&core).active_blocks(), 4, "{version}");
+            let active_at_load = block_pool(&core).active_blocks();
             block_pool(&core).reset_peak_active_blocks();
-            let mut pass = async_step(&mut core, &mut now);
-            assert_eq!(pass.admissions[0].reused_input_tokens, reused, "{version}");
-            if prompt == 37 {
-                // Attention reaches 36, but the common state only 32. The
-                // local recomputation first stops at the old junction (36).
-                assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 4);
-                assert!(pass.output_signals.is_empty());
-                pass = async_step(&mut core, &mut now);
+            for (i, &tokens) in scheduled.iter().enumerate() {
+                let pass = async_step(&mut core, &mut now);
+                if i == 0 {
+                    assert_eq!(pass.admissions[0].reused_input_tokens, 32, "{version}");
+                }
+                let metrics = pass.fpm.unwrap();
+                assert_eq!(
+                    metrics.sum_prefill_tokens + u64::from(metrics.num_decode_requests),
+                    tokens,
+                    "{version}"
+                );
+                if i + 1 == scheduled.len() {
+                    assert_eq!(pass.output_signals.len(), 1);
+                    assert_eq!(pass.output_signals[0].cached_tokens, Some(32), "{version}");
+                } else {
+                    assert!(pass.output_signals.is_empty());
+                }
             }
-            assert_eq!(pass.output_signals.len(), 1, "{version}");
             assert_eq!(
-                pass.output_signals[0].cached_tokens,
-                Some(reused),
-                "{version}"
-            );
-            // Recomputing across the old junction holds an additional state
-            // copy; a remote load still only recomputes its final token.
-            assert_eq!(
-                block_pool(&core).peak_active_blocks(),
-                if prompt == 37 { 6 } else { 5 },
-                "{version}"
+                (active_at_load, block_pool(&core).peak_active_blocks()),
+                (held, 5),
+                "{version} {prompt}"
             );
             let next = async_step(&mut core, &mut now);
             assert_eq!(next.output_signals[0].cached_tokens, None, "{version}");
@@ -4371,7 +4569,7 @@ fn grouped_destination_keeps_room_for_the_copy_published_by_activation() {
                 let pass = async_step(&mut core, &mut now);
                 assert_eq!(pass.mocker_metrics.vllm_preemptions_total, 0, "{label}");
                 completed += pass.output_signals.iter().filter(|o| o.completed).count();
-                if reserved_units(&core.retry_pending_destinations(), b).is_some() {
+                if reserved_full_blocks(&core.retry_pending_destinations(), &core, b).is_some() {
                     assert!(!second_reserved, "{label}");
                     second_reserved = true;
                     activate(&mut core, b);
@@ -4552,6 +4750,54 @@ fn full_and_window_transfer_groups() -> Vec<FpmCacheGroup> {
     window.prefix_cacheable = Some(true);
     window.transfer_bytes_per_block = Some(100);
     vec![full, window]
+}
+
+#[test]
+fn grouped_destination_reservation_reports_only_missing_window_bytes() {
+    let mut full = group("full", 16, 64, None);
+    full.prefix_cacheable = Some(true);
+    full.transfer_bytes_per_block = Some(64);
+    let mut window = group("window", 16, 64, Some(33));
+    window.prefix_cacheable = Some(true);
+    window.transfer_bytes_per_block = Some(96);
+    for warm in [false, true] {
+        let mut args =
+            prefix_core(vec![full.clone(), window.clone()], 2048, 128, 16, "0.33.0").args;
+        args.worker_type = WorkerType::Decode;
+        let mut core = VllmCore::new(args);
+        if warm {
+            let id = HandoffId::new(Uuid::from_u128(9101));
+            reserve_grouped(&mut core, id, pd_request(9100, 33, 1)).unwrap();
+            activate(&mut core, id);
+            drain_pd(&mut core, &mut TraceCollector::default(), &mut 0, 5);
+        }
+        let id = HandoffId::new(Uuid::from_u128(9103));
+        let effects = core
+            .apply_command_effects(
+                SchedulerCommand::ReserveDestination {
+                    handoff_id: id,
+                    request: pd_request(9102, 49, 1),
+                },
+                true,
+            )
+            .unwrap();
+        let [
+            SchedulerLifecycleEvent::DestinationReserved {
+                transferable_prompt_tokens,
+                ..
+            },
+        ] = effects.lifecycle_events.as_slice()
+        else {
+            panic!("expected a grouped destination reservation");
+        };
+        let expected = if warm {
+            2 * 64 + 2 * 96
+        } else {
+            4 * 64 + 3 * 96
+        };
+        assert_eq!(*transferable_prompt_tokens, expected, "warm={warm}");
+        assert_eq!(block_pool(&core).active_blocks(), 7);
+    }
 }
 
 #[test]
@@ -4769,7 +5015,7 @@ fn grouped_destination_keeps_free_what_a_local_prefill_still_needs() {
         assert_eq!(reserve_grouped(&mut core, handoff_id, request), None);
         assert_eq!(drain_pd(&mut core, &mut trace, &mut step, 7), 1);
         assert_eq!(
-            reserved_units(&core.retry_pending_destinations(), handoff_id),
+            reserved_full_blocks(&core.retry_pending_destinations(), &core, handoff_id),
             Some(4)
         );
     }
@@ -4858,7 +5104,7 @@ fn grouped_destination_keeps_free_what_a_preempted_recompute_still_needs() {
     assert_eq!(reserve_grouped(&mut core, second, request), None);
     assert_eq!(drain_pd(&mut core, &mut trace, &mut step, 7), 2);
     assert_eq!(
-        reserved_units(&core.retry_pending_destinations(), second),
+        reserved_full_blocks(&core.retry_pending_destinations(), &core, second),
         Some(4)
     );
 }
@@ -4948,7 +5194,7 @@ fn grouped_destination_retries_when_the_local_prefills_need_less() {
     assert_eq!(grouped_pool(&core).used_bytes(), 700);
     assert_eq!(need(&core), 300);
     assert_eq!(
-        reserved_units(&core.retry_pending_destinations(), handoff_id),
+        reserved_full_blocks(&core.retry_pending_destinations(), &core, handoff_id),
         Some(3)
     );
 }
@@ -5010,7 +5256,7 @@ fn grouped_destination_in_block_mode_retries_when_the_local_prefills_need_less()
         assert_eq!(grouped_pool(&core).retry_epoch(), 0);
         assert_eq!(need(&core), 6);
         assert_eq!(
-            reserved_units(&core.retry_pending_destinations(), handoff_id),
+            reserved_full_blocks(&core.retry_pending_destinations(), &core, handoff_id),
             Some(1)
         );
     }
@@ -8804,7 +9050,18 @@ fn grouped_resumed_request_hits_the_block_that_its_output_tokens_filled() {
                     break;
                 }
             }
-            assert_eq!(admitted, Some((id, 64)), "{case}");
+            // The full 64-token hit serves scheduling; only 40 are input tokens in telemetry.
+            assert_eq!(
+                core.state.requests[&id]
+                    .sequence
+                    .lease
+                    .grouped_hit()
+                    .unwrap()
+                    .tokens,
+                64,
+                "{case}"
+            );
+            assert_eq!(admitted, Some((id, 40)), "{case}");
             drain_async_passes(&mut core, &mut now);
         }
     }
@@ -8830,10 +9087,14 @@ fn prefill_of(core: &mut VllmCore, now_ms: &mut f64, id: Uuid) -> (usize, usize,
         .unwrap()
         .junction_tokens;
     let mut ends = vec![core.state.requests[&id].num_computed_tokens];
-    while *ends.last().unwrap() < prompt {
+    for _ in 0..prompt {
+        if *ends.last().unwrap() >= prompt {
+            break;
+        }
         async_step(core, now_ms);
         ends.push(core.state.requests[&id].num_computed_tokens);
     }
+    assert!(*ends.last().unwrap() >= prompt);
     (reused, junction, ends)
 }
 
@@ -10287,6 +10548,49 @@ fn grouped_prefix_convolution_group_runs_as_vllms_sliding_window() {
     }
 }
 
+#[test]
+fn grouped_mixed_width_convolution_retires_pages_after_the_reading_pass_completes() {
+    let mut full = group("full", 64, 8, None);
+    let mut conv = group("conv", 16, 8, Some(16));
+    conv.kind = FpmCacheKind::Convolution;
+    let mut mamba = state("mamba", 8, 1);
+    mamba.block_size_tokens = 64;
+    mamba.prefill_checkpoint_blocks = Some(0);
+    for group in [&mut full, &mut conv, &mut mamba] {
+        group.prefix_cacheable = Some(true);
+    }
+    let mut third_pass_blocks = Vec::new();
+    for batches in [1, 2] {
+        let mut args = convolution_core("0.33.0", 64, 64, batches).args;
+        args.kv_cache_groups = vec![full.clone(), conv.clone(), mamba.clone()];
+        args.prefix_match_unit = Some(16);
+        let mut core = VllmCore::new(args);
+        let request = submit(&mut core, 1, 224, 2);
+        let mut now = 0.0;
+        let mut processed = Vec::new();
+        let mut active = Vec::new();
+        for _ in 0..3 {
+            async_step(&mut core, &mut now);
+            processed.push(recorded_processed(&core, request));
+            active.push(block_pool(&core).active_blocks());
+        }
+        third_pass_blocks.push(*active.last().unwrap());
+        // For the third pass, pages below (processed - 15) / 16 can retire.
+        // The previous 64-token pass is outstanding with two concurrent batches.
+        assert_eq!(
+            processed,
+            if batches == 2 {
+                [0, 0, 64]
+            } else {
+                [0, 64, 128]
+            },
+            "{batches} batches, active={active:?}"
+        );
+    }
+    // Four more 16-token convolution pages stay live for the outstanding 64-token pass.
+    assert_eq!(third_pass_blocks[1], third_pass_blocks[0] + 4);
+}
+
 /// An aligned hit uses one cached block per physical state slot. A linear
 /// state can span several slots, while grouped replay gives each its own group.
 #[test]
@@ -10433,7 +10737,7 @@ fn seed_destination_page(core: &mut VllmCore, group: u16, end: usize, tokens: &[
 #[test]
 fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
     for version in ["0.31.0", "0.32.0", "0.33.0"] {
-        for budget in [16, 128] {
+        for budget in [16, 64, 128] {
             let mut args = one_token_load_core(version, 16, 32, 1).args;
             args.max_num_batched_tokens = Some(budget);
             let mut core = VllmCore::new(args);
@@ -10458,30 +10762,40 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
             assert!(matches!(
                 effects.lifecycle_events.as_slice(),
                 [SchedulerLifecycleEvent::DestinationReserved {
-                    full_local_hit: true,
+                    transferable_prompt_tokens: 0,
                     ..
                 }]
             ));
             activate(&mut core, handoff_id);
             let request = &core.state.requests[&Uuid::from_u128(30000)];
             assert_eq!(
-                (request.num_computed_tokens, request.recompute_tokens),
+                (
+                    request.num_computed_tokens,
+                    request.sequence.len() - request.num_computed_tokens
+                ),
                 (32, 33)
             );
+            assert_eq!(request.sequence.lease.grouped_loaded_tokens(), 0);
             let mut trace = TraceCollector::default();
             let mut now = 0.0;
             let mut recomputed = 0;
-            for _ in 0..4 {
+            for pass_index in 0..8 {
                 let pass = core.execute_pass(&mut trace, now);
+                if pass_index == 0 && budget == 16 {
+                    assert_eq!(
+                        core.state.requests[&Uuid::from_u128(30000)].num_computed_tokens,
+                        48
+                    );
+                }
                 core.complete_engine_boundary(pass.end_ms);
                 now = pass.end_ms;
-                recomputed += pass.fpm.unwrap().sum_prefill_tokens;
+                recomputed += pass.fpm.unwrap().sum_prefill_tokens + core.sampled_prompt_tokens;
                 if core.is_drained() {
                     break;
                 }
             }
-            assert_eq!(recomputed, 33);
             assert!(core.is_drained());
+            assert_eq!(recomputed, 33);
             assert_eq!(block_pool(&core).active_blocks(), 0);
         }
     }
@@ -10529,13 +10843,12 @@ fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
                 .unwrap()
                 .lifecycle_events;
             // The uncached full-attention group forces a load at 64. Its
-            // 17-token window retains page 64, never the local page at 32.
+            // 17-token window retains page 64. Four pairs of full pages, one
+            // state page and one window page cross the connector at 100 bytes each.
             assert!(matches!(
                 events.as_slice(),
                 [SchedulerLifecycleEvent::DestinationReserved {
-                    transferable_prompt_tokens: 4,
-                    full_local_hit: false,
-                    retained_window_bytes: None,
+                    transferable_prompt_tokens: 1000,
                     ..
                 }]
             ));
@@ -10546,6 +10859,63 @@ fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
                 .unwrap();
             assert_eq!(block_pool(&core).active_blocks(), 0);
         }
+    }
+}
+
+#[test]
+fn grouped_window_credit_uses_the_final_remote_or_local_resume_position() {
+    for (uncached, window_end, bytes, computed) in [
+        (true, 32, 1000, 64),
+        (true, 64, 900, 64),
+        (false, 32, 0, 32),
+    ] {
+        let mut groups = full_and_state_transfer_groups();
+        groups[1].prefill_checkpoint_blocks = Some(0);
+        let mut window = group("window", 16, 100, Some(16));
+        window.prefix_cacheable = Some(true);
+        window.transfer_bytes_per_block = Some(100);
+        groups.push(window);
+        if uncached {
+            let mut full = groups[0].clone();
+            full.name = "uncached".into();
+            full.prefix_cacheable = Some(false);
+            groups.push(full);
+        }
+        let mut args = prefix_core(groups, 6400, 128, 16, "0.33.0").args;
+        args.worker_type = WorkerType::Decode;
+        let mut core = VllmCore::new(args);
+        let tokens: Vec<u32> = (0..65).collect();
+        for end in [16, 32, 48, 64] {
+            seed_destination_page(&mut core, 0, end, &tokens, 16);
+        }
+        seed_destination_page(&mut core, 1, 32, &tokens, 16);
+        seed_destination_page(&mut core, 2, window_end, &tokens, 16);
+        let handoff_id = HandoffId::new(Uuid::from_u128(30009));
+        let events = core
+            .apply_command_effects(
+                SchedulerCommand::ReserveDestination {
+                    handoff_id,
+                    request: DirectRequest {
+                        tokens,
+                        ..pd_request(30008, 65, 2)
+                    },
+                },
+                true,
+            )
+            .unwrap()
+            .lifecycle_events;
+        assert!(
+            matches!(events.as_slice(), [SchedulerLifecycleEvent::DestinationReserved {
+            transferable_prompt_tokens, .. }] if *transferable_prompt_tokens == bytes),
+            "{events:?}"
+        );
+        activate(&mut core, handoff_id);
+        let request = &core.state.requests[&Uuid::from_u128(30008)];
+        assert_eq!(request.num_computed_tokens, computed);
+        assert_eq!(
+            request.sequence.lease.grouped_loaded_tokens(),
+            if uncached { 64 } else { 0 }
+        );
     }
 }
 
@@ -10594,9 +10964,8 @@ fn grouped_destination_retains_only_overlapping_window_hits() {
         }
         assert!(
             matches!(events.as_slice(), [SchedulerLifecycleEvent::DestinationReserved {
-            transferable_prompt_tokens, retained_window_bytes, full_local_hit:false, ..
-        }] if *transferable_prompt_tokens == if warm {2} else {4}
-            && *retained_window_bytes == if warm {Some(100)} else {None})
+            transferable_prompt_tokens, ..
+        }] if *transferable_prompt_tokens == if warm {400} else {700})
         );
         core.apply_command(SchedulerCommand::CancelDestination { handoff_id })
             .unwrap();
@@ -10634,12 +11003,12 @@ fn grouped_mid_pass_destination_cancel_defers_admission_until_the_boundary() {
             assert!(events.is_empty());
             core.complete_engine_boundary(pass.end_ms);
             assert_eq!(
-                reserved_units(&core.retry_pending_destinations(), second),
+                reserved_full_blocks(&core.retry_pending_destinations(), &core, second),
                 Some(4)
             );
             assert!(core.retry_pending_destinations().is_empty());
         } else {
-            assert_eq!(reserved_units(&events, second), Some(4));
+            assert_eq!(reserved_full_blocks(&events, &core, second), Some(4));
         }
     }
 }

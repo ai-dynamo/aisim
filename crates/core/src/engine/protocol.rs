@@ -173,10 +173,8 @@ pub enum LifecycleEvent {
     DestinationReserved {
         handoff_id: HandoffId,
         request_id: Uuid,
+        /// Missing source timing units: tokens for linear caches, bytes for grouped caches.
         transferable_prompt_tokens: usize,
-        full_local_hit: bool,
-        /// Local window payload omitted from destination-missing transfers.
-        retained_window_bytes: Option<u64>,
     },
     /// A host-aware scheduler reached a scheduler-thread stage for one request.
     TtftMilestone {

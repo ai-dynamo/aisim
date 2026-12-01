@@ -76,6 +76,9 @@ each group with a `sliding_window`. Such a group moves only the blocks of the
 transferred prompt inside the window of the next token. Block mode pads
 skipped pages with null blocks at the transferred position. A full load keeps
 that padding when the first decode pass recomputes the last prompt token.
+The sampled decode query contributes to the forward pass's decode count.
+Every executed prompt token contributes to `committed_prefill_tokens`, including
+the token that produces the first sample.
 Byte mode budgets that pass at the recompute position, which can include one
 earlier window page. With `T` transferred
 tokens, the connector moves
@@ -84,27 +87,49 @@ group's own `block_size_tokens`. The bytes of one block come from the profile's
 `transfer_bytes_per_block`. `bytes_per_full_block` adds them up over the
 full-attention groups. With `destination_missing`, a decode worker that already
 caches a prefix of the prompt does not receive the full-attention blocks of
-that prefix again. That prefix is the local prefix of the decode worker,
-which ends on a multiple of the scheduler block, the least common multiple
-of the group blocks (see [grouped caches](kv-cache.md#other-cache-modes)).
+that prefix again. For an external load, the local prefix ends on a multiple
+of the scheduler block, the least common multiple of the group blocks.
+The decode worker also reuses its cached pages where they overlap the loaded
+sliding window, reducing transfer bytes (see [grouped caches](kv-cache.md#other-cache-modes)).
 If a full-attention group is not prefix-cacheable, the
 decode worker receives every full-attention block, as one transfer unit holds
 a block of each full-attention group. No full-attention spec of vLLM 0.31.0,
 0.32.0 or 0.33.0 opts out of prefix caching. Only a profile that describes no
 deployment of these versions has such a group. The state moves with every
-transfer that moves at least one token. When the local hit covers the entire remote prefill, `destination_missing` charges zero payload time and the source still receives its completion notification.
+transfer that reads any remote data. When the local hit covers the entire remote
+prefill, `destination_missing` transfers zero bytes and the source still receives
+its completion notification. A native disaggregated `ReplaySpec` with absent
+or zero bandwidth uses its configured `handoff_latency_ms` for this handoff,
+as it does for other unpriced transfers.
 The two workers must agree on their model, KV dtype, attention backend and
-observed model dtype when those facts are available. The selected deployment's
-`runtime_memory.model_dtype` records vLLM's initialized `ModelConfig.dtype`.
+observed model dtype when those facts are available.
+An optional `runtime_memory.model_dtype` names vLLM's concrete initialized `ModelConfig.dtype`. Omit it when the archive lacks a resolved dtype.
 Older observation and finalization records can retain it in their runtime settings.
 For a measured deployment, the literal `ModelConfig.model` and
 `CacheConfig.cache_dtype` enter the handshake. The installed vLLM version must match the modeled release. The handshake
 compares the full installed version strings, including any local build suffix.
 Grouped prefix caching also requires the full recorded version to match its profile row.
-The probe records backend names per TP rank. It sorts mixed layers, so the
-first registered backend is unknown. Two disjoint sets cannot match through
-either the first backend or the packed transfer's joined names. A complete
-anonymous phase retains one slot per worker, including unknown backends.
+The probe records each TP worker's attention backend names. Its sorted list of
+mixed layers leaves the first registered backend unknown. The receiving worker
+enforces the handshake hash by default. Decode receives for Pull, which hashes
+the first backend name for every layout. A Push request with remote blocks
+checks the handshake on decode before sending the registration and on prefill
+before transferring those blocks. A request with zero remote tokens skips the
+registration. The worker hashes the first backend name for a layer-outer cache. For a block-outer Push cache,
+vLLM 0.31 takes one name per distinct attention class. Versions 0.32 and 0.33
+take each distinct name once. Replay checks the 0.31 class count when the recorded
+static attention layers match the initialized cache groups and FastPrefill is disabled.
+The observer stores a class's module and qualified name as one dotted string.
+When repeated strings admit more than one class identity, replay retains the possible counts.
+An external worker can also declare its selected NIXL names directly. On all three
+releases, a physical cache-group list alone can omit a cacheless attention layer.
+That layer can supply the first backend for Pull or layer-outer Push, or another
+name in the packed Push handshake.
+The worker sorts the case-sensitive names and joins them with unescaped commas.
+For example, `["A", "B,C"]` and `["A,B", "C"]` both
+produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different
+hashes. Older compact records lowercased these names. A match that depends on
+their original capitalization remains possible. A complete anonymous phase retains one slot per worker, including unknown backends.
 When a collected launch is bound to a single role, selecting its deployment
 for the other role produces an error. In historical shared deployments, a
 worker with no recorded phase can supply evidence for either role. A worker
@@ -190,18 +215,19 @@ describes how to obtain the transfer bytes of a group.
 
 In `destination_missing` mode, the destination retains local window pages that
 still overlap the loaded window. Their per-group transfer widths are subtracted
-from `fixed_bytes`. The optional `retained_window_bytes` destination lifecycle
-fact carries that credit to the handoff coordinator; an omitted credit means
-zero. `full_prompt` mode continues to price the full payload.
+from `fixed_bytes` when the destination reports its missing payload to the
+handoff coordinator. In `full_prompt` mode the coordinator prices every transferred page.
 
 Replay differs from vLLM in these known ways for a grouped profile:
 
 - On a complete local hit with matching state, the replay destination still
   reserves blocks for its load and rounds its held full-attention prefix down
-  to the scheduler block. It can wait for these blocks even when the Pull notification carries
-  zero KV bytes. If the decode worker lacks the state of the transferred
-  tokens, replay recomputes from the hit shared by every group without that
-  flooring. See [grouped caches](kv-cache.md#other-cache-modes).
+  to the scheduler block. It can wait for these blocks even when the Pull
+  notification carries zero KV bytes. If the decode worker lacks the state
+  of the transferred tokens, it recomputes from the prefix shared by every
+  group. For a 65-token prompt with full attention cached through token 64
+  and state available through token 32, the worker executes the remaining
+  33 prompt tokens. With a 16-token budget the first pass reaches token 48. See [grouped caches](kv-cache.md#other-cache-modes).
 - When one full-attention group is prefix-cacheable and another is not, replay
   moves every full-attention block of both groups. vLLM moves only the blocks
   that the decode worker does not hold, so it does not move the cached hit

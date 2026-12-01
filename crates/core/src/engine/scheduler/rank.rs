@@ -140,6 +140,13 @@ impl SchedulerRank {
         }
     }
 
+    pub(crate) fn sampled_prompt_tokens(&self) -> u64 {
+        match &self.core {
+            EngineCore::Vllm(core) => core.sampled_prompt_tokens,
+            EngineCore::Sglang(_) => 0,
+        }
+    }
+
     /// Per-rank G2 only. Shared G2 is observed through its deployment registry.
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         match &self.core {
@@ -855,14 +862,10 @@ fn map_lifecycle(event: CoreLifecycle) -> LifecycleEvent {
             handoff_id,
             request_id,
             transferable_prompt_tokens,
-            full_local_hit,
-            retained_window_bytes,
         } => LifecycleEvent::DestinationReserved {
             handoff_id,
             request_id,
             transferable_prompt_tokens,
-            full_local_hit,
-            retained_window_bytes,
         },
         CoreLifecycle::TtftMilestone {
             request_id,

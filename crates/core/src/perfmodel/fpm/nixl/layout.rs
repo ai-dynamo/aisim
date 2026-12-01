@@ -55,6 +55,17 @@ impl Layouts {
         }
     }
 
+    pub(super) fn intersect(&self, other: &Self) -> Result<Self, AicError> {
+        Self::from_names(
+            self.names()
+                .iter()
+                .filter(|n| other.names().contains(n))
+                .cloned()
+                .collect(),
+        )
+        .ok_or_else(|| conflict("kv_cache_layout"))
+    }
+
     pub(super) fn host(self, permute: Option<bool>) -> Option<Self> {
         if !self.names().iter().any(|n| n == "LBNHC") {
             return Some(self);
@@ -73,7 +84,7 @@ impl Layouts {
 // Indices into LAYOUTS. Only these two orders participate in the NIXL permutation.
 const LBHNC: usize = 0;
 const LBNHC: usize = 1;
-const ALL: u8 = (1 << LAYOUTS.len()) - 1;
+pub(super) const ALL: u8 = (1 << LAYOUTS.len()) - 1;
 
 fn routes_fit(senders: &[u8], receivers: &[[u8; 6]]) -> bool {
     // NIXL's repack flag belongs to the decoder worker. Native and repacked inputs
@@ -100,11 +111,22 @@ pub(super) fn routable(
     decode: &[&Worker],
     version: Option<&str>,
     no_repack: bool,
+    layouts: u8,
 ) -> bool {
     let allowed = |w: &Worker| {
-        let choices = std::array::from_fn(|gpu| transfer(w, gpu, version, no_repack));
-        receive_options(&choices, ALL)
+        let choices = std::array::from_fn(|gpu| {
+            if layouts & (1 << gpu) != 0 {
+                transfer(w, gpu, version, no_repack)
+            } else {
+                [0; 6]
+            }
+        });
+        receive_options(&choices, layouts)
     };
+    if let ([sender], [receiver]) = (prefill, decode) {
+        let send = announced(&allowed(sender));
+        return allowed(receiver).iter().any(|receive| receive & send != 0);
+    }
     let senders = prefill
         .iter()
         .map(|w| announced(&allowed(w)))
@@ -188,28 +210,19 @@ pub(super) fn possible_gpu(worker: &Worker) -> u8 {
     })
 }
 
+pub(super) const LAYER_FIRST: u8 = 0b000111;
+pub(super) const BLOCK_FIRST: u8 = 0b111000;
+
 pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
     let layouts = possible_gpu(worker);
     if !single_head_mla {
         return layouts;
     }
     // The one latent KV head has no stride effect. Moving H preserves the order of L, B, N and C.
-    const LAYER_FIRST: u8 = 0b000111;
-    const BLOCK_FIRST: u8 = 0b111000;
     [LAYER_FIRST, BLOCK_FIRST]
         .into_iter()
         .filter(|class| class & layouts != 0)
         .fold(0, |all, class| all | class)
-}
-
-/// All feasible orders must agree on the packed connector's backend handshake.
-/// Singleton-head MLA equivalences stay inside either physical-order class.
-pub(super) fn push_packed(layouts: u8) -> Option<bool> {
-    match (layouts & 0b000111 != 0, layouts & 0b111000 != 0) {
-        (true, false) => Some(false),
-        (false, true) => Some(true),
-        _ => None,
-    }
 }
 
 #[derive(Default)]
@@ -270,13 +283,13 @@ pub(super) fn engines_routable(
     decode: &Deployment,
     version: Option<&str>,
     no_repack: bool,
+    layouts: u8,
 ) -> bool {
-    let observed = |w: &Worker| w.kv_cache_layout.is_some() || w.gpu_cache_layout.is_some();
     if ![prefill, decode].iter().any(|r| {
         r.engines
             .iter()
             .flat_map(|e| e.workers.values())
-            .any(observed)
+            .any(Worker::has_layout)
     }) {
         return true;
     }
@@ -300,7 +313,10 @@ pub(super) fn engines_routable(
         .copied()
         .collect();
     let unknown_worker = Worker::default();
-    let mut domains = engines.iter().map(|e| e.layouts).collect::<Vec<_>>();
+    let mut domains = engines
+        .iter()
+        .map(|e| e.layouts & layouts)
+        .collect::<Vec<_>>();
     // Cache the six hardware choices once, including the unknown choice at an unmeasured rank.
     let options: Vec<Vec<[[u8; 6]; 6]>> = ranks
         .into_iter()
@@ -654,7 +670,7 @@ pub(super) fn nemotron_owners(names: &BTreeSet<String>, suffix: &str) -> Option<
 pub(super) fn nemotron_state_regions(
     rank: &Value,
     groups: &[Value],
-    host: bool,
+    skip_gpu_addresses: bool,
     owners: Option<&BTreeSet<String>>,
     observed_layers: &mut BTreeSet<usize>,
 ) -> Option<LayerRegions> {
@@ -704,7 +720,7 @@ pub(super) fn nemotron_state_regions(
         return Some(exact);
     }
     let mut regions = LayerRegions::new(names.keys().copied().collect(), first_attention);
-    if host {
+    if skip_gpu_addresses {
         return Some(regions);
     }
     let cache = &rank["cache"];

@@ -647,7 +647,10 @@ def test_public_predict_uses_group_bytes_with_tp_and_dep(grouped_case, tmp_path,
 @pytest.mark.parametrize("dep", [False, True])
 def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     profile, root = grouped_case
-    raw = _prediction(_with_state_group(profile), root, dep=dep)
+    profile = _with_state_group(profile)
+    for deployment in profile["deployments"]:
+        deployment["resources"]["comm_overhead_bytes"] = 48
+    raw = _prediction(profile, root, dep=dep)
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
     diagnostics = {}
     lowered = materialize_aic_num_gpu_blocks(spec.backend_deployment.agg_engine_args, memory_diagnostics=diagnostics)
@@ -656,7 +659,7 @@ def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     groups = {group["name"]: group for group in lowered["kv_cache_groups"]}
     assert groups["state"] == {**_STATE_GROUP, "sliding_window": None}
     assert all("blocks_per_request" not in group for name, group in groups.items() if name != "state")
-    assert lowered["kv_cache_capacity_bytes"] == 3486
+    assert lowered["kv_cache_capacity_bytes"] == 3488
     # 2048 full-history + 784 sliding-window (cdiv(511 + 256, 16) + 1 = 49 pages of 16 bytes) + 528 convolution
     # (cdiv(3 + 256, 4) + 1 = 66 pages of 8 bytes) + 128 state bytes (2 blocks of 64). Each window term counts vLLM's
     # startup count with two batches of 128 tokens in flight.
@@ -671,7 +674,7 @@ def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     assert all(row["output_length"] == 4 for row in report["per_request"])
     assert report["fpm_query_coverage"]["status"] == "covered"
     memory = report["details"]["sections"]["memory"]["roles"]["aggregated"]
-    assert memory["total_kv_size_bytes"] == 3486
+    assert memory["total_kv_size_bytes"] == 3488
     assert memory["total_kv_size_tokens"] is None
 
 
@@ -998,8 +1001,9 @@ def test_grouped_kv_load_sizes_each_pd_role_by_its_bytes(grouped_case):
             sample, workload=workload, parallel_config=candidate, ratio=1.0, backend_version="0.31.0"
         )
         # Prefill holds the 1,152 input tokens. Decode has two more tokens on average.
-        # They open one additional full-attention block; the window footprints have the same bound.
-        assert result.role_request_cache_bytes == {"prefill": 1696, "decode": 1760}
+        # Prefill's 128-token chunk holds up to 41 window pages of 16 bytes and 34 convolution pages of 8.
+        # Decode holds 19 full pages, 33 window pages and two convolution pages for its one-token step.
+        assert result.role_request_cache_bytes == {"prefill": 1152 + 41 * 16 + 34 * 8, "decode": 1760}
         assert result.role_capacity_bytes == {
             "prefill": 3486 * candidate.prefill.shape.dp,
             "decode": 3486 * candidate.decode.shape.dp,
@@ -1026,6 +1030,7 @@ def test_grouped_kv_load_sizes_each_pd_role_with_its_own_context_length(grouped_
         resources = deployment["resources"]
         for name in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
             resources.pop(name)
+        next(group for group in resources["cache_groups"] if group["name"] == "window")["sliding_window"] = 128
         resources["max_batch_size"] = 4
         resources["runtime_memory"] = {
             "kv_cache_bytes": 3486,
@@ -1088,7 +1093,9 @@ def test_grouped_kv_load_sizes_each_pd_role_with_its_own_context_length(grouped_
         backend_version="0.31.0",
     )
     assert sized == {"prefill": (257, 256), "decode": (512, 320)}
-    assert set(result.role_request_cache_bytes) == {"prefill", "decode"}
+    # A 128-token window with 16-token pages takes 16 pages for a 128-token prefill chunk
+    # at 256 tokens, and 9 pages for decode's one-token step at 320 tokens.
+    assert result.role_request_cache_bytes == {"prefill": 4 * 64 + 16 * 16 + 34 * 8, "decode": 5 * 64 + 9 * 16 + 2 * 8}
 
 
 @pytest.mark.parametrize(
@@ -1798,8 +1805,8 @@ def test_grouped_pd_prediction_with_prefix_caching_on_both_ranks(grouped_case, t
     assert [row["decode_reused_input_tokens"] for row in rows] == [0, 512]
     # The first transfer moves 9 full-attention blocks, 9 window blocks and 1 state block, 64 bytes each: 1,216
     # bytes. The 512-token window skips 519 - 512 + 1 = 8 of the 519 tokens, less than a block, so all 9 window
-    # blocks lie inside it. The decode rank keeps the 8 full blocks that the first load cached, so the second moves
-    # 1 full block, 1 missing window block and 1 state block: 192 bytes. At 1 GB/s a byte takes 1e-6 ms.
+    # blocks lie inside it. The decode rank retains 8 full and 8 window blocks from the first load. The second
+    # moves one full block, one window block and the state block, totaling 192 bytes. At 1 GB/s a byte takes 1e-6 ms.
     delays = [row["destination_activated_ms"] - row["destination_reserved_ms"] for row in rows]
     assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(192e-6, abs=1e-9)]
 
@@ -2114,6 +2121,45 @@ def test_grouped_profile_without_a_valid_pair_skips_disagg(grouped_case):
         enumerate_branches(only_disagg, max_seq_len=2048)
 
 
+def test_unpinned_search_keeps_aggregate_without_grouped_transfer_sizes(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(original)
+    for deployment in profile["deployments"]:
+        for group in deployment["resources"]["cache_groups"]:
+            del group["transfer_bytes_per_block"]
+    raw = {
+        **_pd_search(profile, root),
+        "deployment_mode": ["disagg", "agg"],
+        "agg_max_num_batched_tokens": [128],
+        "agg_max_num_seqs": [4],
+        "agg_enable_prefix_caching": False,
+    }
+    workload = Workload(isl=1152, osl=4, concurrency=1, request_count=2)
+    config = SmartSearchConfig(search_space=raw, workload=workload)
+    with pytest.warns(UserWarning, match="disagg.*transfer_bytes_per_block"):
+        branches = enumerate_branches(config, max_seq_len=2048)
+    assert [branch.deployment_mode for branch in branches] == ["agg"]
+    pin = {"tp": 1, "attention_dp": 2, "moe_ep": 2}
+    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        SmartSearchConfig(
+            search_space={**raw, "parallel_configs_by_mode": {"disagg": [{"prefill": pin, "decode": pin}]}},
+            workload=workload,
+        )
+    malformed = _with_prefix_evidence(original)
+    for deployment in malformed["deployments"]:
+        deployment["resources"]["runtime_memory"]["provenance"] = json.dumps(
+            {"schema_version": "aisimulate-onboarding-runtime-probe/v99"}
+        )
+    with pytest.raises(ValueError, match="unsupported onboarding runtime probe version"):
+        SmartSearchConfig(search_space={**raw, "fpm_profile": malformed}, workload=workload)
+    raw["deployment_mode"] = ["disagg"]
+    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload), max_seq_len=2048)
+
+
 def test_grouped_pd_recommendation_enumerates_equal_tp_pairs(grouped_case):
     from aisim.recommend import recommendation_to_sweeper
     from aisim.sweeper.search_space import enumerate_branches
@@ -2341,6 +2387,36 @@ def test_direct_grouped_pd_prefix_policy_checks_each_role(grouped_case, pinned, 
     else:
         assert candidates() == [pair]
         assert candidates("prefill") == candidates("decode") == [rank]
+
+
+def test_cold_prefill_does_not_hide_invalid_warm_decode_budget(grouped_case):
+    profile, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(profile))
+    profile["architecture"] = "Glm5NextForConditionalGeneration"
+    shared = profile["deployments"][0]
+    prefill, decode = ({**deepcopy(shared), "worker_type": role} for role in ("prefill", "decode"))
+    profile["deployments"] = [prefill, decode]
+    prefill_memory = prefill["resources"]["runtime_memory"]
+    prefill_memory.update(enable_prefix_caching=False, mamba_cache_mode="none")
+    prefill_memory.pop("hash_block_size_tokens")
+    decode["resources"]["max_num_tokens"] = 130
+    with pytest.raises(ValueError, match="max_batched_tokens.*multiples of 4") as error:
+        parallel_configs_for(
+            profile["model"],
+            "h200_sxm",
+            backend="vllm",
+            backend_version="0.31.0",
+            deployment_mode="disagg",
+            gpu_budget=4,
+            max_seq_len=128,
+            max_num_tokens=128,
+            max_batch_size=4,
+            fpm_profile=profile,
+            systems_paths=[str(root)],
+            prefill_enable_prefix_caching=True,
+            decode_enable_prefix_caching=True,
+        )
+    assert "cold replay" not in str(error.value)
 
 
 @pytest.mark.parametrize("modes", [["agg", "disagg"], ["disagg", "agg"]])
@@ -2586,6 +2662,69 @@ def test_warm_grouped_pd_search_compares_transfer_peers_before_installed_build(
             candidates(flags)
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "text, archived, error",
+    [
+        ('{"schema_version":"aisimulate-onboarding-runtime-probe/v2"', True, "structured runtime memory provenance"),
+        ('{"schema_version":"aisimulate-onboarding-runtime-probe/v2"}', True, "missing its NIXL observation"),
+        (" \ufeff[", False, "structured runtime memory provenance"),
+        (' \ufeff{"runtime_settings":{"model_config":{"dtype":"torch.float16"}}}', False, "matching model_dtype"),
+        ('\ufeff{"runtime_settings":{"model_config":{"dtype":"torch.bfloat16"}}}', True, None),
+        ("historical worker memory log", True, None),
+    ],
+)
+def test_grouped_pd_runtime_provenance_reaches_predict_and_search(
+    grouped_case, tmp_path, capsys, role, text, archived, error
+):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    row = profile["deployments"][0]
+    profile["deployments"] = [row]
+    _write_timings(root, profile, version="0.31.0")
+    profile["deployments"] = [dict(deepcopy(row), worker_type=phase) for phase in ("prefill", "decode")]
+    for deployment in profile["deployments"]:
+        provenance = json.dumps({"runtime_settings": {"model_config": {"dtype": "torch.bfloat16"}}})
+        if deployment["worker_type"] == role:
+            provenance = text
+            if archived:
+                provenance = json.dumps(
+                    {
+                        "schema_version": "aisimulate-onboarding-finalization/v1",
+                        "cell_observations": [{"runtime_memory": {"provenance": text}}],
+                    }
+                )
+        deployment["resources"]["runtime_memory"]["provenance"] = provenance
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = 1024
+    raw["traffic"]["source"]["input_tokens"] = 128
+    path = tmp_path / "predict.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    output = tmp_path / "prediction"
+    args = ["predict", "-c", str(path), "--output-dir", str(output)]
+
+    def branches():
+        search = SmartSearchConfig(
+            search_space=_pd_search(profile, root), workload=Workload(isl=128, osl=2, request_count=2, concurrency=1)
+        )
+        return enumerate_branches(search, max_seq_len=1024)
+
+    if error:
+        with pytest.raises(SystemExit) as rejected:
+            cli.main(args)
+        assert rejected.value.code == 2
+        assert error in capsys.readouterr().err
+        with pytest.raises(ValueError, match=error):
+            branches()
+    else:
+        assert cli.main(args) == 0
+        assert json.loads((output / "prediction.json").read_text())["completed_requests"] == 2
+        assert branches()[0].parallel_configs
+
+
 @pytest.mark.parametrize("observed_role", ["prefill", "decode"])
 @pytest.mark.parametrize("finalized", [False, True])
 def test_grouped_pd_checks_dtype_when_only_one_role_has_runtime_memory(grouped_case, observed_role, finalized):
@@ -2655,6 +2794,619 @@ def test_grouped_pd_checks_dtype_when_only_one_role_has_runtime_memory(grouped_c
     assert single()
     with pytest.raises(ValueError, match="observed vllm_version.*cu130"):
         single(warm=True)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "identity",
+    [
+        "unbound_other",
+        "bound_other",
+        "mount",
+        "snapshot",
+        "legacy_named",
+        "legacy_absolute",
+    ],
+)
+def test_grouped_pd_binds_selected_model_to_either_worker(grouped_case, tmp_path, monkeypatch, role, identity):
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.config import SearchSpace
+    from aisim.sweeper.search_space import _fpm_parallel_configs
+
+    profile, root = grouped_case
+    monkeypatch.chdir(tmp_path)
+    model = str(tmp_path / "controller/model") if identity == "legacy_absolute" else "org/declared"
+    checkpoint = tmp_path / model
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_bytes((Path(profile["model"]) / "config.json").read_bytes())
+    profile["model"] = model
+    version = "0.32.0"
+    profile = _with_transfer_markers(_with_prefix_evidence(profile, version=version), version=version)
+    measured = profile["deployments"][0]
+    _write_timings(root, {**profile, "deployments": [measured]}, version=version)
+    profile["deployments"] = [dict(deepcopy(measured), worker_type=phase) for phase in ("prefill", "decode")]
+    worker = next(row for row in profile["deployments"] if row["worker_type"] == role)
+    actual = "org/other"
+    source = {}
+    if identity in ("legacy_named", "legacy_absolute"):
+        actual = "/old-worker-mount/model"
+    elif identity in ("mount", "bound_other"):
+        actual = "/cache/checkpoint"
+        source["launch"] = {
+            "identity": {"model": model if identity == "mount" else "org/other"},
+            "deployment": {
+                "executor": "kubernetes",
+                "model_cache": "models:/cache:checkpoint",
+            },
+        }
+    elif identity == "snapshot":
+        revision = "a" * 40
+        actual = f"/cache/models--org--declared/snapshots/{revision}"
+        source["launch"] = {"identity": {"model": model, "model_revision": revision}}
+    source["runtime_settings"] = {"model_config": {"model": actual}}
+    worker["resources"]["runtime_memory"]["provenance"] = json.dumps(source)
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = 1024
+    raw["traffic"]["source"]["input_tokens"] = 128
+    search = _pd_search(profile, root)
+    if identity in ("mount", "snapshot", "legacy_named", "legacy_absolute"):
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+        assert EngineReplayRunnerFactory().create(0).run(spec).metrics["completed_requests"] == 2
+        assert _fpm_parallel_configs(SearchSpace.model_validate(search), "disagg")
+    else:
+        with pytest.raises(ValueError, match="must match the observed model"):
+            CorePredictionConfig.model_validate(raw)
+        with pytest.raises(ValueError, match="must match the observed model"):
+            _fpm_parallel_configs(SearchSpace.model_validate(search), "disagg")
+
+
+@pytest.mark.parametrize("captured_role", ["prefill", "decode"])
+def test_grouped_checkpoint_uses_initialized_geometry_after_file_replacement(tmp_path, captured_role):
+    from aisim import _runtime
+
+    path = tmp_path / "config.json"
+    hf = {
+        "model_type": "qwen2_vl",
+        "auto_map": {},
+        "architectures": ["Qwen2VLForConditionalGeneration"],
+        "text_config": {"model_type": "qwen2", "num_attention_heads": 8, "hidden_size": 512, "num_key_value_heads": 8},
+    }
+    data = json.dumps(hf).encode()
+    reference = {"model_config": {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}}
+    resolved = {
+        "model_type": "qwen2_vl",
+        "architectures": hf["architectures"],
+        "head_size": 64,
+        "total_num_kv_heads": 8,
+        "total_num_hidden_layers": 1,
+    }
+
+    def requirement(model, width):
+        peer = {"model_arch_config": {"head_size": width}}
+        p, d = [
+            _runtime.GroupedPdObservation(
+                phase,
+                (
+                    json.dumps(
+                        {
+                            "runtime_settings": {"model_config": model if phase == captured_role else peer},
+                            "launch": reference if phase == captured_role else {},
+                        }
+                    ),
+                    None,
+                    "auto",
+                ),
+            )
+            for phase in ("prefill", "decode")
+        ]
+        return p.requirement(d)
+
+    for contents in (data, None, b"{}"):
+        if contents is None:
+            path.unlink()
+        else:
+            path.write_bytes(contents)
+        for model in (
+            {"hf_config": hf, "hf_overrides": {"model_type": "qwen2_vl"}, "trust_remote_code": False},
+            {"hf_config": hf, "hf_overrides": {"auto_map": {}}, "trust_remote_code": False},
+            {"hf_config": hf, "hf_overrides": {"auto_map": {}}},
+            {"model_arch_config": resolved, "hf_overrides": {}},
+        ):
+            assert requirement(model, 64) is None
+            assert "head_size" in requirement(model, 128)
+        if contents == b"{}":
+            trusted = {**hf, "auto_map": {"AutoConfig": "custom.Config"}}
+            with pytest.raises(ValueError, match="checkpoint config digest"):
+                requirement(
+                    {
+                        "hf_config": trusted,
+                        "hf_overrides": {"auto_map": trusted["auto_map"]},
+                        "trust_remote_code": True,
+                    },
+                    64,
+                )
+        sparse = {"hf_overrides": {}}
+        if contents == b"{}":
+            with pytest.raises(ValueError, match="checkpoint config digest"):
+                requirement(sparse, 64)
+        else:
+            assert requirement(sparse, 64) is None
+            mismatch = requirement(sparse, 128)
+            assert (mismatch is None) == (contents is None)
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("packed_role", ["prefill", "decode"])
+def test_grouped_push_compares_possible_backend_hashes(version, packed_role):
+    from aisim import _runtime
+
+    def requirement(peer_names, peer_layout=None, *, connector="NixlPushConnector", enforce=True):
+        pair = []
+        for phase in ("prefill", "decode"):
+            packed = phase == packed_role
+            transfer = {
+                "kv_connector": connector,
+                "kv_connector_extra_config": {"enforce_handshake_compat": enforce if phase == "prefill" else False},
+            }
+            worker = {
+                "kind": "worker",
+                "phase": phase,
+                "runtime": {"name": "vllm", "version": version},
+                "resolved_config": {"kv_transfer_config": transfer},
+            }
+            names = ["FLASHINFER", "FLASH_ATTN"] if packed else peer_names
+            layout = "BLHNC" if packed else peer_layout
+            if names is not None:
+                worker["attention_backend"] = names
+            if layout is not None:
+                worker["cache"] = {"kv_cache_layout": layout}
+            pair.append(
+                _runtime.GroupedPdObservation(phase, (json.dumps({"artifacts": [{"evidence": worker}]}), None, "auto"))
+            )
+        return pair[0].requirement(pair[1])
+
+    for different in (["FLASH_ATTN"], ["FLASH_ATTN", "TRITON_ATTN"]):
+        assert "attention_backend" in requirement(different)
+        assert requirement(different, enforce=False) is None
+        assert requirement(different, connector="NixlPullConnector") is None
+    assert requirement(["FLASH_ATTN", "FLASHINFER"]) is None
+    assert requirement(None) is None
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0", "0.33.0+cu130"])
+def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version):
+    from aisim import _runtime
+
+    def requirement(change=None, *, layout="BLHNC", compact=False, runtime_version=version):
+        pair = []
+        for phase, extra in (("prefill", "FLASHINFER"), ("decode", "TRITON_ATTN")):
+            common = {
+                "kind": "worker",
+                "configuration": "tp2",
+                "attempt_id": phase,
+                "bundle_sha256": "a" * 64,
+                "phase": phase,
+                "dp_rank": 0,
+                "runtime": {"version": runtime_version},
+                "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            }
+            sibling = {**common, "tp_rank": 0, "cache": {"kv_cache_layout": layout}}
+            target = {
+                **common,
+                "tp_rank": 1,
+                "attention_backend": ["FLASH_ATTN", extra],
+            }
+            if change:
+                sibling.update(change)
+            evidence = {"artifacts": [{"evidence": row} for row in (target, sibling)]}
+            if compact:
+                evidence = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))}
+            pair.append(_runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto")))
+        return pair[0].requirement(pair[1])
+
+    for other_version in ("0.33.1", version + ".different"):
+        with pytest.raises(ValueError, match="vllm_version conflicts"):
+            requirement({"runtime": {"version": other_version}, "tp_rank": None})
+    for compact in (False, True):
+        assert "attention_backend" in requirement(compact=compact)
+        assert requirement(layout="LBNHC", compact=compact) is None
+        assert "attention_backend" in requirement({"tp_rank": None}, compact=compact)
+        assert requirement({"tp_rank": None}, compact=compact, runtime_version="0.30.0") is None
+        for unrelated in (
+            {"attempt_id": "other", "tp_rank": None},
+            {"attempt_id": "other"},
+            {"phase": None},
+            {"dp_rank": None},
+            {"runtime": {}},
+        ):
+            assert requirement(unrelated, compact=compact) is None
+
+
+@pytest.mark.parametrize("form", ["raw", "compact", "historical"])
+def test_grouped_push_every_dp_peer_at_a_tp_rank_needs_a_common_first_backend(form):
+    from aisim import _runtime
+
+    def observe(phase, backends):
+        rows = [
+            {
+                "kind": "worker",
+                "phase": phase,
+                "tp_rank": 0,
+                "dp_rank": dp,
+                "attention_backend": names,
+                "cache": {"kv_cache_layout": "LBHNC"},
+                "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            }
+            for dp, names in enumerate(backends)
+        ]
+        data = {
+            "source": "runtime_observations",
+            "rank_capacities": [{"phase": phase} for _ in rows],
+            "artifacts": [{"evidence": r} for r in rows],
+        }
+        if form != "raw":
+            compact = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            if form == "historical":
+                for w in compact:
+                    w.pop("recorded_backend_sets", None)
+            del data["artifacts"]
+            data["worker_observations"] = compact
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps(data), None, "auto"), ("bf16", None, None, len(rows)), 1
+        )
+
+    for names in (None, ["Fast", "FAST"]):
+        d = observe("decode", [names])
+        assert (observe("prefill", ["Fast", "FAST"]).requirement(d) is None) == (form == "historical")
+        assert observe("prefill", ["Fast", "Fast"]).requirement(d) is None
+        assert "attention_backend" in observe("prefill", ["Fast", "Foreign"]).requirement(d)
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_identified_dp_workers_need_a_common_backend_without_capacity_metadata(compact):
+    from aisim import _runtime
+
+    def observe(phase, backend_sets):
+        workers = [
+            {
+                "kind": "worker",
+                "phase": phase,
+                "tp_rank": 0,
+                "dp_rank": dp,
+                "runtime": {"version": "0.33.0"},
+                "attention_backend": names,
+                "cache": {"kv_cache_layout": "LBHNC"},
+                "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            }
+            for dp, names in enumerate(backend_sets)
+        ]
+        entry = {"artifacts": [{"evidence": row} for row in workers]}
+        if compact:
+            entry = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(entry)))}
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps(entry), None, "auto"), ("bf16", None, None, len(workers)), 1
+        )
+
+    # Every pair shares a possible first name. All three must select the same one.
+    prefill = observe("prefill", [["A", "B"], ["A", "C"]])
+    assert "attention_backend" in prefill.requirement(observe("decode", [["B", "C"]]))
+    assert prefill.requirement(observe("decode", [["A", "C"]])) is None
+
+
+def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
+    from aisim import _runtime
+
+    def measured(phase, names):
+        worker = {
+            "kind": "worker",
+            "phase": phase,
+            "tp_rank": 0,
+            "dp_rank": 0,
+            "attention_backend": names,
+            "cache": {"kv_cache_layout": "BLHNC"},
+            "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+        }
+        evidence = {
+            "source": "runtime_observations",
+            "rank_capacities": [{"phase": phase}],
+            "artifacts": [{"evidence": worker}],
+        }
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"), ("bf16", None, None, 1), 1)
+
+    p = measured("prefill", ["Z", "a,b"])
+    assert p.requirement(measured("decode", ["Z,a", "b"])) is None
+    assert "attention_backend" in p.requirement(measured("decode", ["Z,a", "c"]))
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.31.0+local", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
+    from aisim import _runtime
+
+    def observe(
+        phase,
+        names,
+        classes,
+        *,
+        fast=False,
+        incomplete=False,
+        static=True,
+        cacheless=False,
+        version_at="worker",
+        old_count=None,
+        source=None,
+        projected_count_only=False,
+        nested=False,
+        connector="NixlPushConnector",
+        layout="BLHNC",
+    ):
+        worker = {
+            "kind": "worker",
+            "configuration": "tp1",
+            "attempt_id": "r1",
+            "bundle_sha256": "a" * 64,
+            "phase": phase,
+            "dp_rank": 0,
+            "tp_rank": 0,
+            "runtime": {"version": version},
+            "attention_backend": names,
+            "cache": {"kv_cache_layout": layout},
+            "resolved_config": {
+                "cache_config": {"kv_sharing_fast_prefill": fast},
+                "kv_transfer_config": {"kv_connector": connector},
+            },
+        }
+        if classes:
+            worker["attention_groups"] = [
+                {
+                    "backend_class": f"example.{cls}",
+                    "kv_cache_group_id": 0,
+                    "layer_names": [f"layer{i}"],
+                }
+                for i, cls in enumerate(classes)
+            ]
+        if incomplete:
+            worker["raw_cache_config"] = {"groups": [{"layer_names": ["layer0", "layer1", "missing"]}]}
+        if static:
+            worker["resolved_config"]["compilation_config"] = {
+                "static_forward_context": {f"layer{i}": {} for i in range(len(classes))}
+            }
+            if cacheless:
+                worker["resolved_config"]["compilation_config"]["static_forward_context"]["encoder"] = {}
+        if nested:
+            worker["cache"]["attention_groups"] = worker.pop("attention_groups")
+            worker["cache"]["attention_backends"] = worker.pop("attention_backend")
+        data = {"artifacts": [{"evidence": worker}]}
+        if source is not None:
+            data["source"] = source
+        row = None
+        if version_at == "entry":
+            data["runtime"] = worker.pop("runtime")
+        elif version_at in ("memory", "unmeasured"):
+            del worker["runtime"]
+            if version_at == "memory":
+                row = ("bf16", version.split("+")[0], version, 1)
+        if compact:
+            rows = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            if projected_count_only:
+                rows[0]["backend_class_count"].pop("upper_bound")
+                rows[0].pop("backend_name_source", None)
+            if old_count is not None:
+                rows[0]["backend_class_count"] = {"count": old_count, "complete": False}
+                rows = json.loads(
+                    _runtime.nixl_worker_observations(json.dumps({"artifacts": [], "worker_observations": rows}))
+                )
+                assert "backend_class_count" not in rows[0]
+            data = {"worker_observations": rows}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"), row)
+
+    prefill_args = ("prefill", ["INDEXER", "indexer"], ["A", "B"])
+    distinct = ("decode", "INDEXER,indexer", ["C", "D"])
+    # 0.31 hashes one name per static class. Later releases deduplicate the names.
+    for version_at in ("worker", "entry", "memory", "unmeasured"):
+        prefill = observe(*prefill_args, version_at=version_at)
+        decode = observe(*distinct, version_at=version_at)
+        assert (prefill.requirement(decode) is not None) == (version_at != "unmeasured" and version.startswith("0.31."))
+        same = observe("decode", "INDEXER,indexer", ["C", "C"], version_at=version_at)
+        assert prefill.requirement(same) is None
+
+    # Hidden cacheless layers can yield an equal handshake for these exact physical groups.
+    older = observe(*prefill_args, static=False)
+    assert older.requirement(observe(*distinct, static=False)) is None
+    if compact and version.startswith("0.31."):
+        assert older.requirement(observe(*distinct, static=False, old_count=2)) is None
+    prefill = observe(*prefill_args)
+    for unknown in [
+        observe(*distinct, fast=True),
+        observe(*distinct, incomplete=True),
+        observe(*distinct, cacheless=True),
+        observe("decode", "INDEXER,indexer", []),
+    ]:
+        assert prefill.requirement(unknown) is None
+
+    # A cacheless Triton layer can give both physical rosters the same selected names.
+    visible = ("prefill", "FLASH_ATTN", ["Flash", "Flash"])
+    mixed = ("decode", ["FLASH_ATTN", "TRITON_ATTN"], ["Flash", "Triton"])
+    assert observe(*visible, static=False).requirement(observe(*mixed, static=False)) is None
+    assert "attention_backend" in observe(*visible).requirement(observe(*mixed))
+    assert observe(*visible, static=False, nested=True).requirement(observe(*mixed, static=False, nested=True)) is None
+    assert "attention_backend" in observe(*visible, nested=True).requirement(observe(*mixed, nested=True))
+    for connector in ("NixlPushConnector", "NixlPullConnector"):
+        for nested in (False, True):
+            # The same cacheless attention can register first on both workers.
+            options = {"layout": "LBHNC", "connector": connector, "nested": nested}
+            other = ("decode", "TRITON_ATTN", ["Triton"])
+            assert (
+                observe(*visible, static=False, **options).requirement(observe(*other, static=False, **options)) is None
+            )
+            assert "attention_backend" in observe(*visible, **options).requirement(observe(*other, **options))
+    # A custom input can directly declare the NIXL names without a GPU group inventory.
+    declared = observe("prefill", "FLASH_ATTN", [], static=False)
+    assert "attention_backend" in declared.requirement(observe("decode", mixed[1], [], static=False))
+
+    for source in ("runtime_observations", "vllm_initialized_cache"):
+        # An unindexed physical observation can omit its groups but retain its origin.
+        partial = observe("prefill", "FLASH_ATTN", [], static=False, source=source)
+        assert partial.requirement(observe("decode", mixed[1], [], static=False, source=source)) is None
+        assert "attention_backend" in observe(*visible, source=source).requirement(observe(*mixed, source=source))
+
+    one = observe("prefill", "X", ["A"])
+    two = observe("decode", "X", ["C", "D"])
+    assert (one.requirement(two) is not None) == version.startswith("0.31.")
+    assert observe("prefill", "X", []).requirement(two) is None
+    # The exporter joins module and qualname with a dot. A repeated nested
+    # path can identify two distinct classes, but cannot identify three here.
+    ambiguous = observe("prefill", "X", ["variants.Flash", "variants.Flash"])
+    assert ambiguous.requirement(two) is None
+    assert (ambiguous.requirement(observe("decode", "X", ["A", "B", "C"])) is not None) == version.startswith("0.31.")
+    if compact and version.startswith("0.31."):
+        old = observe("prefill", "X", ["A"], projected_count_only=True)
+        assert old.requirement(two) is None
+
+
+@pytest.mark.parametrize("form", ["raw", "compact", "historical", "legacy-list"])
+def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(form):
+    from aisim import _runtime
+
+    def observed(
+        phase, names, layout="BLHNC", *, selector="auto", enforce=True, form=form, connector="NixlPushConnector"
+    ):
+        transfer = {
+            "kv_connector": connector,
+            "kv_connector_extra_config": {"enforce_handshake_compat": enforce},
+        }
+        worker = {
+            "kind": "worker",
+            "phase": phase,
+            "tp_rank": 0,
+            "dp_rank": 0,
+            "attention_backend": names,
+            "cache": {"kv_cache_layout": layout},
+            "resolved_config": {"kv_transfer_config": transfer},
+        }
+        data = {"artifacts": [{"evidence": worker}]}
+        if form in ("compact", "historical"):
+            rows = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            assert rows[0]["recorded_backend_sets"] == [sorted(set(names))]
+            if form == "historical":
+                rows[0].pop("recorded_backend_sets")
+                rows[0].pop("backend_name_source", None)
+                # Reopening and projecting a former summary cannot restore its spelling.
+                rows = json.loads(
+                    _runtime.nixl_worker_observations(json.dumps({"worker_observations": rows, "artifacts": []}))
+                )
+                assert "recorded_backend_sets" not in rows[0]
+            data = {"worker_observations": rows}
+        if form == "legacy-list":
+            data = {"worker_attention_backends": [names], "runtime_settings": {"kv_transfer_config": transfer}}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, selector))
+
+    def requirement(left, right, **kwargs):
+        return observed("prefill", left, **kwargs).requirement(observed("decode", right, **kwargs))
+
+    historical = form == "historical"
+    # The legacy-list format has no GPU layout of its own, so both peers may hash their first name.
+    assert (requirement(["Fast", "INDEXER"], ["FAST", "INDEXER"]) is None) == (historical or form == "legacy-list")
+    assert (requirement(["fast"], ["Fast"], selector="FAST") is None) == historical
+    assert requirement(["Fast"], ["Fast"], selector="fast") is None
+    assert requirement(["Fast"], ["FAST"], enforce=False) is None
+    assert (requirement(["Fast"], ["FAST"], layout="LBHNC") is None) == historical
+    assert requirement(["Z", "a,b"], ["Z,a", "b"]) is None
+    assert "attention_backend" in requirement(["Z", "a,b"], ["Z,a", "c"])
+    for layout in ("LBHNC", "BLHNC"):
+        for sender_enabled, receiver_enabled in [(True, True), (False, True), (True, False)]:
+            p = observed("prefill", ["Fast"], layout, connector="NixlPullConnector", enforce=sender_enabled)
+            d = observed("decode", ["FAST"], layout, connector="NixlPullConnector", enforce=receiver_enabled)
+            assert (p.requirement(d) is None) == (historical or not receiver_enabled)
+            p = observed("prefill", ["Fast"], layout, enforce=sender_enabled)
+            d = observed("decode", ["FAST"], layout, enforce=receiver_enabled)
+            assert (p.requirement(d) is None) == historical
+        # Pull always hashes its first backend, which may be the common one.
+        assert requirement(["Fast", "common"], ["FAST", "common"], layout=layout, connector="NixlPullConnector") is None
+    if historical:
+        for left, right in [(["a"], ["a", "a,a"]), (["kv,index"], ["index", "kv,index"])]:
+            for shared in ([], ["b"]):
+                assert "attention_backend" in requirement([*left, *shared], [*right, *shared])
+                assert "attention_backend" in requirement([*right, *shared], [*left, *shared])
+        assert "attention_backend" in requirement(["a,b"], ["a,b", "b,a"])
+        assert requirement(["a"], ["a,a"]) is None
+        shared = ["Shared,Custom"]
+        assert "attention_backend" in requirement([*shared, "Kv,Index"], [*shared, "Index,Kv"])
+        assert requirement([*shared, "Kv,Index"], [*shared, "KV,index"]) is None
+    # A known packed peer also tests the legacy list's original case and sort order.
+    left = observed("prefill", ["Z", "a,b"], form="raw")
+    assert left.requirement(observed("decode", ["Z,a", "b"])) is None
+    assert "attention_backend" in left.requirement(observed("decode", ["Z,a", "c"]))
+    mixed = observed("prefill", ["Fast", "INDEXER"], form="raw")
+    assert (mixed.requirement(observed("decode", ["FAST", "INDEXER"])) is None) == historical
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(version):
+    from aisim import _runtime
+
+    def observed(phase, data):
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"))
+
+    def requirement(names, peer):
+        worker = {
+            "kind": "worker",
+            "phase": "prefill",
+            "runtime": {"version": version},
+            "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            "cache": {"kv_cache_layout": "BLHNC"},
+            "attention_backend": names,
+        }
+        return observed("prefill", {"artifacts": [{"evidence": worker}]}).requirement(observed("decode", peer))
+
+    raw = {"artifacts": [], "worker_attention_backends": [["A", "B"], ["A", "C"]]}
+    compact = json.loads(_runtime.nixl_worker_observations(json.dumps(raw)))
+    for peer in (raw, {"worker_observations": compact}):
+        for names in (["A", "B"], ["A", "C"], ["A"]):
+            assert requirement(names, peer) is None
+        for names in (["A", "B", "C"], ["C", "D"]):
+            assert "attention_backend" in requirement(names, peer)
+    # The v1 physical capture wrote only these two fields, even for a model with cacheless attention.
+    old = {"runtime_settings": {}, "worker_attention_backends": [["A"]]}
+    old_rows = json.loads(_runtime.nixl_worker_observations(json.dumps({"artifacts": [], **old})))
+    for peer in (old, {"worker_observations": old_rows}):
+        assert requirement(["A", "B"], peer) is None
+    # Older projections could flatten the two workers into one anonymous list. Their
+    # bytes also represent one unlabelled worker that actually saw all three backends.
+    historical = {
+        key: value
+        for key, value in compact[0].items()
+        if key not in ("unphased_backend_sets", "recorded_backend_sets", "backend_name_source")
+    }
+    peer = {"worker_observations": [historical]}
+    for names in (["A", "B"], ["A", "C"], ["A", "B", "C"], ["A,B", "C"]):
+        assert requirement(names, peer) is None
+    assert requirement(["A", "D"], peer) is None
+
+    def historical_pair(left, right):
+        def archive(names):
+            return {"worker_observations": [{**historical, "backends": names}]}
+
+        local = {
+            **archive(left),
+            "runtime_settings": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+        }
+        return observed("prefill", local).requirement(observed("decode", archive(right)))
+
+    # Joining any sorted subset was possible before the historical writer flattened workers.
+    assert historical_pair(["a", "b,c", "x"], ["a,b", "c", "y"]) is None
+    assert historical_pair(["a", "b,c", "x"], ["a,b", "d", "y"]) is not None
+    assert historical_pair(["a", "x,b", "z"], ["a,x", "b,z"]) is None
+
+    worker = {"kind": "worker", "attention_backend": ["A", "B", "C"]}
+    captured = {"artifacts": [{"evidence": worker}]}
+    saved = json.loads(_runtime.nixl_worker_observations(json.dumps(captured)))
+    for peer in (captured, {"worker_observations": saved}):
+        assert requirement(["A", "B", "C"], peer) is None
+        assert "attention_backend" in requirement(["A", "B"], peer)
+    compact[0]["unphased_backend_sets"].append(["unobserved"])
+    with pytest.raises(ValueError):
+        observed("decode", {"worker_observations": compact})
 
 
 @pytest.mark.parametrize(
@@ -2872,6 +3624,9 @@ def test_grouped_search_intersects_each_captured_scheduler_domain(grouped_case, 
     raw = {
         **_pd_search(profile, root),
         "prefill_max_num_batched_tokens": [128, 256],
+        "prefill_gpu_memory_utilization": [0.8, 0.9],
+        "decode_gpu_memory_utilization": 0.7,
+        "engine_float_ranges": {"decode_gpu_memory_utilization": [0.7, 0.95]},
         "prefill_max_num_seqs": [2, 4],
         "decode_max_num_batched_tokens": [48, 96],
         "decode_max_num_seqs": [2, 4],
@@ -2889,9 +3644,16 @@ def test_grouped_search_intersects_each_captured_scheduler_domain(grouped_case, 
         ("prefill_max_num_seqs", 4),
         ("decode_max_num_batched_tokens", 96),
         ("decode_max_num_seqs", 8),
+        ("prefill_gpu_memory_utilization", 0.9),
+        ("decode_gpu_memory_utilization", 0.9),
     ]:
         assert branch.knob_choices[field] == [expected]
         assert field not in branch.integer_ranges
+    assert "decode_gpu_memory_utilization" not in branch.float_ranges
+    raw["prefill_gpu_memory_utilization"] = [0.8]
+    with pytest.raises(ValueError, match="prefill_gpu_memory_utilization=0.9"):
+        branches()
+    raw["prefill_gpu_memory_utilization"] = 0.9
     raw["prefill_max_num_batched_tokens"] = [64, 256]
     with pytest.raises(ValueError, match="prefill_max_num_batched_tokens=128"):
         branches()
@@ -2924,6 +3686,58 @@ def test_mixed_fpm_scheduler_domains_preserve_each_valid_shape(grouped_case, lin
         assert branch.knob_choices[f"{role}_max_num_batched_tokens"] == ([96, 128] if linear else [64, 96, 128])
 
 
+@pytest.mark.parametrize("integer_range", [False, True])
+def test_declared_grouped_window_keeps_only_scheduler_chunks_that_fit(grouped_case, integer_range):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.sample import unroll_sample
+    from aisim.sweeper.sampler import make_branch_sampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    profile, root = grouped_case
+    profile = _with_transfer_markers(profile)
+    profile["context_length"] = 1024
+    shared = profile["deployments"][0]
+    resources = shared["resources"]
+    resources["cache_groups"] = [
+        dict(resources["cache_groups"][0]),
+        dict(resources["cache_groups"][0], name="window", sliding_window=128),
+    ]
+    profile["deployments"] = [dict(deepcopy(shared), worker_type=role) for role in ("prefill", "decode")]
+    # floor(0.9 * 4,096) - 2,278 gives prefill 1,408 bytes. Decode has its own larger pool.
+    profile["deployments"][0]["resources"]["weights_bytes"] = 2178
+    # Both roles read the same timing table at this TP shape.
+    _write_timings(root, {**profile, "deployments": [shared]}, version="0.31.0", prefill_tokens=(64, 128))
+    search = {**_pd_search(profile, root), "prefill_max_num_batched_tokens": [64, 128]}
+    if integer_range:
+        search["engine_integer_log_ranges"] = {"prefill_max_num_batched_tokens": [64, 128]}
+    config = SmartSearchConfig(search_space=search, workload=Workload(isl=32, osl=3, concurrency=1, request_count=2))
+    (branch,) = enumerate_branches(config, max_seq_len=1024)
+    knob = "prefill_max_num_batched_tokens"
+    if integer_range:
+        assert branch.integer_ranges[knob] == (64, 96)
+    else:
+        assert branch.knob_choices[knob] == [64]
+    prediction = _pd_prediction(profile, root)
+    prediction["engine"]["context_length"] = 1024
+    prediction["engine"]["workers"]["prefill"]["scheduler"]["max_batched_tokens"] = 64
+    prediction["traffic"]["source"]["input_tokens"] = 32
+    native = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    rows = make_branch_sampler(branch, study_id="window-capacity", algorithm="random", seed=19).suggest(10)
+    assert rows
+    for row in rows:
+        tokens = row.selection["prefill_max_num_batched_tokens"]
+        assert 64 <= tokens < 128
+        sample = unroll_sample(
+            search_space=config.search_space, selection=row.selection, parallel_config=row.parallel_config
+        )
+        for role in ("prefill", "decode"):
+            sample[f"{role}_timing_model"] = getattr(native, f"{role}_engine_args")["timing_model"]
+        rank = build_backend_deployment(sample, backend_version="0.31.0").prefill_engine_args
+        assert rank["max_num_batched_tokens"] == tokens
+        assert rank["kv_cache_capacity_bytes"] == 1408
+
+
 @pytest.mark.parametrize("relative_load", [False, True], ids=["fixed", "kv-relative"])
 def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_case, relative_load):
     from unittest.mock import Mock
@@ -2931,6 +3745,7 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
     from aisim.runner import EngineReplayRunnerFactory
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim.sweeper.sampler import make_branch_sampler
     from aisim.sweeper.search import _materialize_one
     from aisim.sweeper.search_space import enumerate_branches
 
@@ -2960,19 +3775,26 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
     resolver = Mock(spec=ForwardPassEstimatorResolver)
     resolver.resolve_candidate.return_value = {}
 
+    sampler = make_branch_sampler(branch, study_id="measured-tuples", algorithm="random", seed=42)
+    rows = sampler.suggest(16)
+    assert {row.parallel_config.prefill.shape.tp for row in rows} == {1, 2}
+    for row in rows:
+        tokens, seqs = (96, 8) if row.parallel_config.prefill.shape.tp == 1 else (128, 4)
+        for role in ("prefill", "decode"):
+            assert (row.selection[f"{role}_max_num_batched_tokens"], row.selection[f"{role}_max_num_seqs"]) == (
+                tokens,
+                seqs,
+            )
+
     assert [name for name in branch.knob_choices if name in ranges] == list(ranges)
     assert ranges.keys() <= branch.log_discrete_choices
-    for candidate in {c.prefill.shape.tp: c for c in branch.parallel_configs}.values():
+    for row in {r.parallel_config.prefill.shape.tp: r for r in rows}.values():
+        candidate = row.parallel_config
         tokens, seqs = (96, 8) if candidate.prefill.shape.tp == 1 else (128, 4)
         for compatible in [True, False]:
-            selection = {"deployment_mode": "disagg", "backend": "vllm"}
-            for role in ("prefill", "decode"):
-                selection[f"{role}_max_num_batched_tokens"] = tokens
-                selection[f"{role}_max_num_seqs"] = seqs
+            selection = dict(row.selection)
             if not compatible:
                 selection["decode_max_num_seqs"] = 12 - seqs
-            if relative_load:
-                selection["kv_load_ratio"] = 0.5
             candidate_result, failure = _materialize_one(
                 selection,
                 candidate,
@@ -2996,7 +3818,7 @@ def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_ca
 
 def test_mixed_scheduler_log_range_excludes_budgets_unsupported_on_every_shape(grouped_case):
     from aisim.sweeper.config import SmartSearchConfig
-    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.sampler import make_branch_sampler
     from aisim.sweeper.search_space import enumerate_branches
 
     original, root = grouped_case
@@ -3011,7 +3833,10 @@ def test_mixed_scheduler_log_range_excludes_budgets_unsupported_on_every_shape(g
     config = SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=3, request_count=2, concurrency=1))
     (branch,) = enumerate_branches(config, max_seq_len=512)
     assert {pair.prefill.shape.tp for pair in branch.parallel_configs} == {1, 2}
-    suggestions = RandomBranchSampler(branch, seed=42).suggest(64)
+    suggestions = make_branch_sampler(branch, study_id="mixed", algorithm="random", seed=42).suggest(64)
+    for row in suggestions:
+        allowed = {64, 65} if row.parallel_config.prefill.shape.tp == 1 else {128}
+        assert all(row.selection[name] in allowed for name in fields)
     for name in fields:
         assert {row.selection[name] for row in suggestions} == {64, 65, 128}
         assert name in branch.log_integer_ranges
@@ -3123,6 +3948,8 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
 
     profile, root = grouped_case
     profile = _with_transfer_markers(_with_prefix_evidence(_with_state_group(profile)))
+    profile["context_length"] = 1024
+    _write_timings(root, profile, version="0.31.0")
     raw = {
         **_pd_search(profile, root),
         # A recommendation with a KV transfer lowers bytes_per_token "auto" into the search.
@@ -3146,6 +3973,12 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
         },
         parallel_config=DisaggParallelConfig(prefill=worker, decode=worker),
     )
+    prediction = _pd_prediction(profile, root)
+    prediction["engine"]["context_length"] = 1024
+    prediction["traffic"]["source"]["input_tokens"] = 128
+    native = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    for role in ("prefill", "decode"):
+        sample[f"{role}_timing_model"] = getattr(native, f"{role}_engine_args")["timing_model"]
     deployment = build_backend_deployment(sample, backend_version="0.31.0")
     defaults = {"prefill": True, "decode": False}
     for role, args in (("prefill", deployment.prefill_engine_args), ("decode", deployment.decode_engine_args)):
@@ -3155,11 +3988,20 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
         assert args["kv_transfer_timing_mode"] == "destination_missing"
         assert args["enable_prefix_caching"] is prefix_caching.get(role, defaults[role])
         # Cold and prefix-cached ranks keep explicit contexts or fall back to the profile's.
-        assert args["max_model_len"] == contexts.get(f"{role}_context_length", contexts.get("context_length", 2048))
+        assert args["max_model_len"] == contexts.get(f"{role}_context_length", contexts.get("context_length", 1024))
+        assert args["kv_cache_groups"]
         if args["enable_prefix_caching"]:
             assert args["prefix_match_unit"] == 64
         else:
             assert "prefix_match_unit" not in args
+
+    if not contexts:
+        archived = deepcopy(sample)
+        archived["fpm_profile"]["context_length"] = 2048
+        for role in ("prefill", "decode"):
+            archived[f"{role}_timing_model"]["config"]["fpm_profile"]["context_length"] = 2048
+        with pytest.raises(ValueError, match="context_length|max_model_len"):
+            build_backend_deployment(archived, backend_version="0.31.0")
 
 
 @reads_saved_config
@@ -3199,6 +4041,53 @@ def test_grouped_pd_recommendation_replays_every_candidate(
     exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
     assert exported.engine.kv_transfer.bandwidth_gb_per_second == 1.0
     assert exported.engine.workers.prefill.kv_cache.prefix_caching is prefix_caching
+
+
+@reads_saved_config
+@pytest.mark.parametrize(
+    "cheap_first, pinned_tp, expected", [(False, None, 2), (True, None, 2), (False, 1, 2), (False, 2, 4)]
+)
+def test_grouped_min_gpus_recommendation_tries_the_smallest_measured_domain_first(
+    grouped_case, tmp_path, monkeypatch, cheap_first, pinned_tp, expected
+):
+    from aisim.recommend import _run_recommendation
+
+    monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
+    original, root = grouped_case
+    profile = _with_transfer_markers(original)
+    profile["deployments"][1].update(dp=1, moe_ep=1)
+    profile["deployments"][1]["resources"]["max_num_tokens"] = 256
+    if cheap_first:
+        profile["deployments"].reverse()
+    _write_timings(root, profile, version="0.31.0", prefill_tokens=(16, 32, 64, 96, 128, 256))
+    raw = _pd_prediction(profile, root, bandwidth=1.0)
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = (
+            {"preset": "default"}
+            if pinned_tp is None
+            else {
+                "preset": False,
+                "replicas": 1,
+                "tensor": pinned_tp,
+                "pipeline": 1,
+                "attention_data": 1,
+                "moe_tensor": pinned_tp,
+                "moe_expert": 1,
+            }
+        )
+        worker["scheduler"] = {"max_sequences": 4, "max_batched_tokens": 128}
+        worker["kv_cache"]["prefix_caching"] = False
+    raw["engine"]["context_length"] = 512
+    raw["evaluation"] = {"sla": {"e2e_ms": 100_000.0}}
+    raw["optimization"] = {"target": "min_gpus", "constraints": {"max_candidate_gpus": 4}}
+    raw["traffic"]["source"].update(input_tokens=32, output_tokens=2)
+    raw["traffic"]["load"] = {"type": "concurrency", "concurrency": 1}
+    raw["optimizer"] = {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 5}
+    path = tmp_path / "min-gpus.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    assert cli.main(["recommend", "-c", str(path), "--output-dir", str(tmp_path / "out")]) == 0
+    (candidate,) = json.loads((tmp_path / "out/recommendation.json").read_text())["candidates"]
+    assert (candidate["status"], candidate["used_gpus"]) == ("feasible", expected)
 
 
 def _prefix_search(profile, root, version):
@@ -4375,6 +5264,8 @@ def test_grouped_plan_check_keeps_every_refusal_but_that_of_the_earlier_peak(
         with pytest.raises(ValueError, match="insufficient rank-local bytes for grouped cache peak allocation"):
             plan_module.check_plan(request, plan)
         return
+    with pytest.raises(ValueError, match="insufficient rank-local bytes for grouped cache peak allocation"):
+        plan_module.create_plan(request, tmp_path / "fresh-current-plan")
     plan_module.check_plan(request, plan)
 
     # A fault of a rendering after its pool test is not taken for the pool refusal.
@@ -5782,8 +6673,9 @@ def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
                 assert suggestion.selection[f"{role}_max_num_batched_tokens"] == tokens
                 assert suggestion.selection[f"{role}_max_num_seqs"] == sequences
             deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
-            assert deployment.prefill_engine_args["max_num_batched_tokens"] == tokens
-            assert deployment.decode_engine_args["max_num_seqs"] == sequences
+            for engine_args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+                assert engine_args["max_num_batched_tokens"] == tokens
+                assert engine_args["max_num_seqs"] == sequences
 
 
 def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):

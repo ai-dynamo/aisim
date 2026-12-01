@@ -37,6 +37,8 @@ dependencies = [
  "indicatif",
  "libc",
  "log",
+ "num-bigint",
+ "num-integer",
  "parquet",
  "pep440_rs",
  "pyo3",
