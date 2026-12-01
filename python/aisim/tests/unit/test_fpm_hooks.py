@@ -918,3 +918,46 @@ def test_record_cli_propagates_an_unwritable_output_and_marks_the_summary_incomp
             signal.signal(sig, handler)
     summary = json.loads((tmp_path / "fpm.jsonl.summary.json").read_text())
     assert summary["complete"] is False and summary["messages"] == 0 and "read-only" in summary["error"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "scheme"),
+    [
+        ("ipc:///private/dir/fpm.0", "ipc"),
+        ("tcp://10.23.4.5:5555", "tcp"),
+        ("tpc://10.23.4.5:5555", None),  # a misspelled transport is not a scheme
+        ("/some/dir/sock://host:5557", None),  # a path before the separator
+        ("collector-host://x", None),
+        ("no-scheme-here", None),
+    ],
+)
+def test_record_cli_sidecar_names_a_zeromq_transport_or_nothing_and_redacts_the_error(
+    tmp_path, monkeypatch, endpoint, scheme
+):
+    import json
+    import signal
+
+    from aisim_core.fpm_hooks import __main__ as cli
+    from aisim_core.fpm_hooks import _record
+
+    out = tmp_path / "fpm.jsonl"
+
+    def rejected(address, *_):
+        # pyzmq names the endpoint in the error of a rejected connect; a failed open names the output path
+        raise RuntimeError(f"Invalid argument (addr='{address}') while opening {out}")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(_record, "_zmq_frames", rejected)
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(RuntimeError):
+            cli.main(["record", "--endpoint", endpoint, "--output", str(out)])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    text = (tmp_path / "fpm.jsonl.summary.json").read_text()
+    summary = json.loads(text)
+    assert summary["endpoint_scheme"] == scheme and summary["output"] == "fpm.jsonl" and summary["complete"] is False
+    assert "<endpoint>" in summary["error"] and "<output>" in summary["error"]
+    for leaked in (str(tmp_path), "10.23.4.5", "/some/dir", "/private/dir", "collector-host", "no-scheme-here"):
+        assert leaked not in text

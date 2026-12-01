@@ -18,8 +18,9 @@ Decoding with the producer's typed ``ForwardPassMetrics`` would drop them
 Idle heartbeats are kept as published. Run one recorder per capture run and per output file, and
 split tiers afterwards by receive time. A summary with the message count and
 gaps between received sequence numbers is written to ``<output>.summary.json`` on exit.
-The fields the recorder chooses name the output file and the endpoint scheme only,
-never a path or an address.
+The fields the recorder chooses name the output file and the endpoint scheme (a ZeroMQ transport
+name, else null), not a path or an address. The ``error`` text of a failed run is the exception's
+``repr`` with the endpoint and the output path replaced.
 """
 
 from __future__ import annotations
@@ -34,6 +35,23 @@ from pathlib import Path
 from typing import IO, Any
 
 Frame = tuple[bytes, bytes]  # (sequence, payload)
+# The transports ZeroMQ accepts in an endpoint; anything else before ``://`` could be a path or a host name.
+ZMQ_TRANSPORTS = frozenset({"ipc", "tcp", "inproc", "pgm", "epgm", "udp", "vmci", "norm", "tipc"})
+
+
+def _redacted(text: str, endpoint: str, output: Path) -> str:
+    """``text`` with the endpoint and the output path (as given and resolved) replaced by placeholders.
+
+    pyzmq appends ``(addr='<endpoint>')`` to the error of a rejected endpoint, and a failed open names the path.
+    """
+    for value, label in (
+        (endpoint, "<endpoint>"),
+        (str(output.resolve()), "<output>"),
+        (str(output), "<output>"),
+    ):
+        if value:
+            text = text.replace(value, label)
+    return text
 
 
 def record_frames(
@@ -147,13 +165,13 @@ def main(argv: list[str]) -> int:
         failure = error
     summary["complete"] = failure is None
     if failure is not None:
-        summary["error"] = repr(failure)
+        summary["error"] = _redacted(repr(failure), args.endpoint, args.output)
     scheme, sep, _ = args.endpoint.partition("://")
     summary.update(
         {
             # Names, not locations: the sidecar travels with published captures, and an absolute path or an endpoint
-            # address would name the collection host.
-            "endpoint_scheme": scheme if sep else None,
+            # address would name the collection host. Only a ZeroMQ transport name is a scheme.
+            "endpoint_scheme": scheme if sep and scheme in ZMQ_TRANSPORTS else None,
             "output": args.output.name,
             "started_unix_s": started,
             "stopped_unix_s": time.time(),
