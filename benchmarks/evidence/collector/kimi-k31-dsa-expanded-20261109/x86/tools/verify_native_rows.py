@@ -98,13 +98,16 @@ for path in sorted(leaf.glob("*.parquet")):
                 latency_ms=result[0][1],
             )
         )
-expected = set()
+expected_identities = {}
 for op, cases in json.loads(args.plan.read_text()).items():
     phase = "context" if "context" in op else "generation"
     for item in cases:
-        seq, batch, heads, _kv, _compute, _gemm, _model, prefix = item["case"]
-        expected.add((phase, heads, batch, seq if phase == "context" else 1, prefix if phase == "context" else seq - 1))
-failed, errors = collect_failed_cases(args.raw_root, expected, seen)
+        seq, batch, heads, kv, compute, gemm, model, prefix = item["case"]
+        key = (phase, heads, batch, seq if phase == "context" else 1, prefix if phase == "context" else seq - 1)
+        require(key not in expected_identities, f"ambiguous planned consumer key: {key}")
+        expected_identities[key] = (model, kv, compute, gemm)
+failed, errors = collect_failed_cases(args.raw_root, expected_identities, seen)
+expected = set(expected_identities)
 require(
     seen | failed == expected,
     {

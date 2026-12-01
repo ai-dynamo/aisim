@@ -161,7 +161,9 @@ def build_collections(
 
             try:
                 require_kimi_k31_runtime(runtime_version, {entry.op})
-            except RuntimeError:
+            except RuntimeError as exc:
+                if logger:
+                    logger.warning(f"Skipping {backend_name}.{entry.op} — {exc}")
                 continue  # An implicit run must not admit a different native source build.
 
         module = resolve_module(entry, runtime_version)

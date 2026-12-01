@@ -13,18 +13,27 @@ def require(condition, message):
 
 
 def collect_failed_cases(raw_root, expected, seen):
-    """Reject mixed attempts rather than guessing which raw failure a row supersedes."""
+    """Match planned model/quant identities and reject mixed failure attempts.
+
+    ``expected`` maps consumer coordinates to (model, KV, compute, GEMM).
+    """
     failed = set()
     errors = []
     for path in sorted(raw_root.rglob("collection_summary_sglang.json")):
         for error in json.loads(path.read_text())["errors"]:
             if error.get("error_type") != "FullNodeCaseFailure":
                 continue
+            if error["module"] not in (
+                "sglang.kimi_k31_dsa_context_module",
+                "sglang.kimi_k31_dsa_generation_module",
+            ):
+                continue
             phase = "context" if "context" in error["module"] else "generation"
-            seq, batch, heads, _kv, _compute, _gemm, _model, prefix = ast.literal_eval(error["task_params"])
+            seq, batch, heads, kv, compute, gemm, model, prefix = ast.literal_eval(error["task_params"])
             key = (phase, heads, batch, seq if phase == "context" else 1, prefix if phase == "context" else seq - 1)
             if key not in expected:
                 continue
+            require((model, kv, compute, gemm) == expected[key], f"failure identity differs from planned case {key}")
             require(key not in failed and key not in seen, f"multiple attempts for {key}; use one reconciled raw root")
             failed.add(key)
             errors.append(error)

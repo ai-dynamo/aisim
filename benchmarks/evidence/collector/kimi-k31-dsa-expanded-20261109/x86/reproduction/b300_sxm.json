@@ -1,14 +1,14 @@
 {
   "system": "b300_sxm",
   "portable_merge_sha256": "00dab8f1b9b44f9874a38034670165321b317d990697b62d81c0778a085ac8e8",
-  "consumer_keys_sha256": "68a4c389f4457dd15aab01eededc750e9f2d52ccad2b75f099a95e872fcc9ee4",
+  "consumer_keys_sha256": "2a6412f2a882c480138a88a4e19a9186da9f5cdaf8e158f375dcfa66633121b1",
   "verifier_invocation": [
     "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/venv/bin/python",
     "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/tools/merge_formal_tables.py",
     "--output",
-    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/portable-final/b300_sxm",
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/remaining-portable-reproductions/b300_sxm",
     "--receipt",
-    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/portable-final/b300_sxm.json",
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/remaining-portable-reproductions/b300_sxm.json",
     "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b300_sxm/published-72",
     "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/b300_sxm/tp8"
   ],
@@ -44,5 +44,10 @@
       "path": "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/tools/merge_formal_tables.py"
     }
   },
-  "scope": "Current portable tool re-executed locally; raw measurement inputs unchanged. Historical execution is retained separately; no new GPU collection."
+  "scope": "Current portable tool re-executed locally; raw measurement inputs unchanged. Historical execution is retained separately; no new GPU collection.",
+  "previous_verification_source": {
+    "repository": "https://github.com/ai-dynamo/aisim",
+    "revision": "6cf5a25709a3b80b60e26be0d964caa79205dca8",
+    "path": "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/reproduction/b300_sxm.json"
+  }
 }

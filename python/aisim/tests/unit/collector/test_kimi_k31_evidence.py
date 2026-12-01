@@ -81,6 +81,7 @@ def test_portable_merge_validates_with_optimization(tmp_path, optimized, archite
 
 def test_raw_failure_accounting_rejects_mixed_attempts(tmp_path):
     key = ("context", 96, 1, 128, 0)
+    expected = {key: ("moonshotai/Kimi-K3.1-Pro", "fp8", "bfloat16", "bfloat16")}
     error = {
         "error_type": "FullNodeCaseFailure",
         "module": "sglang.kimi_k31_dsa_context_module",
@@ -88,15 +89,83 @@ def test_raw_failure_accounting_rejects_mixed_attempts(tmp_path):
         "timestamp": "2026-11-09T01:00:00",
     }
     (tmp_path / "collection_summary_sglang.json").write_text(json.dumps({"errors": [error]}))
-    failed, events = _keys().collect_failed_cases(tmp_path, {key}, set())
+    failed, events = _keys().collect_failed_cases(tmp_path, expected, set())
     assert failed == {key} and events == [error]
     with pytest.raises(ValueError, match="multiple attempts"):
-        _keys().collect_failed_cases(tmp_path, {key}, {key})
+        _keys().collect_failed_cases(tmp_path, expected, {key})
     second = tmp_path / "retry"
     second.mkdir()
     (second / "collection_summary_sglang.json").write_text(json.dumps({"errors": [error]}))
     with pytest.raises(ValueError, match="multiple attempts"):
-        _keys().collect_failed_cases(tmp_path, {key}, set())
+        _keys().collect_failed_cases(tmp_path, expected, set())
+
+
+@pytest.mark.parametrize("phase", ["context", "generation"])
+@pytest.mark.parametrize("field", ["model", "kv", "compute", "gemm"])
+def test_raw_failure_accounting_rejects_foreign_identity(tmp_path, phase, field):
+    identity = {"model": "moonshotai/Kimi-K3.1-Pro", "kv": "fp8", "compute": "bfloat16", "gemm": "bfloat16"}
+    key = (phase, 96, 1, 128 if phase == "context" else 1, 0 if phase == "context" else 127)
+    expected = {key: tuple(identity.values())}
+    identity[field] = "foreign"
+    error = {
+        "error_type": "FullNodeCaseFailure",
+        "module": f"sglang.kimi_k31_dsa_{phase}_module",
+        "task_params": str((128, 1, 96, identity["kv"], identity["compute"], identity["gemm"], identity["model"], 0)),
+    }
+    (tmp_path / "collection_summary_sglang.json").write_text(json.dumps({"errors": [error]}))
+    with pytest.raises(ValueError, match="failure identity differs from planned case"):
+        _keys().collect_failed_cases(tmp_path, expected, set())
+
+
+@pytest.mark.parametrize("field", [None, "model", "kv", "compute", "gemm"])
+@pytest.mark.parametrize("optimized", [False, True])
+def test_native_verifier_binds_failures_to_planned_identity(tmp_path, field, optimized):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    plan = json.loads((CAMPAIGN / "plans/b200_sxm-tp1.json").read_text())
+    case = [128, 2, 96, "fp8", "bfloat16", "bfloat16", "moonshotai/Kimi-K3.1-Pro", 0]
+    plan["kimi_k31_dsa_context_module"].append({"case": case})
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan))
+    observed = list(case)
+    if field:
+        observed[{"model": 6, "kv": 3, "compute": 4, "gemm": 5}[field]] = "foreign"
+    error = {
+        "error_type": "FullNodeCaseFailure",
+        "module": "sglang.kimi_k31_dsa_context_module",
+        "task_params": str(tuple(observed)),
+    }
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "collection_summary_sglang.json").write_text(json.dumps({"errors": [error]}))
+    evidence = tmp_path / "evidence"
+    result = subprocess.run(
+        [
+            sys.executable,
+            *(["-O"] if optimized else []),
+            str(CAMPAIGN / "x86/tools/verify_native_rows.py"),
+            "--source",
+            str(CAMPAIGN / "x86/original/b200_sxm/tp1"),
+            "--evidence",
+            str(evidence),
+            "--system-yaml",
+            str(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml"),
+            "--plan",
+            str(plan_path),
+            "--raw-root",
+            str(raw),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    report = evidence / "consumer-report.json"
+    if field:
+        assert result.returncode != 0 and "failure identity differs from planned case" in result.stderr, result.stderr
+        assert not report.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(report.read_text())["failed_events"] == [error]
 
 
 @pytest.mark.parametrize("optimized", [False, True])

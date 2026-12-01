@@ -243,23 +243,23 @@
     },
     {
       "path": "reproduction/b200_sxm.json",
-      "sha256": "1835b5f644b399c44b668fdb521abb8a9135118158e1ab496517a331388764c9",
-      "bytes": 2912
+      "sha256": "14707074d99befcb8bd56733fc085d699c2076c54499ab391ad3530e01438e80",
+      "bytes": 3211
     },
     {
       "path": "reproduction/b300_sxm.json",
-      "sha256": "c6a784f365ca4f66b8101ce177c1159ea374acd34f1b9b99073775138e4bdbb6",
-      "bytes": 2703
+      "sha256": "ccfde15bcbef1a009a17cb2f0c047dedacc4daba29859c987e932d780d851c08",
+      "bytes": 3002
     },
     {
       "path": "reproduction/h100_sxm.json",
-      "sha256": "92767647cfff6e59b9d0c98d7ee0927ec192f2d097c125588df00ac73b4e325c",
-      "bytes": 2912
+      "sha256": "a19253a10fd7e442cf418e400370168816f2a5bc840f727718fc34a078eadef6",
+      "bytes": 3211
     },
     {
       "path": "reproduction/h200_sxm.json",
-      "sha256": "886b08aa20fd9abbdd899b993b6b5378a159509fff13e0a5237448a1f9785884",
-      "bytes": 2912
+      "sha256": "1e6c35bd56442b821ae4b525a2b3446cb7934d4c91b23b7b60e43d6aebbb9990",
+      "bytes": 3211
     },
     {
       "path": "selected-cases.json",
@@ -638,8 +638,8 @@
     },
     {
       "path": "tools/verify_native_rows.py",
-      "sha256": "60a8a397a369f0650801f71af9aed17cea21e687b00ffc56cf76888307763e48",
-      "bytes": 5610
+      "sha256": "f27fcce28e54815110b6523ca19c2eba86f1a5bbd999f912980a06c2729bdc5c",
+      "bytes": 5805
     }
   ],
   "scope": "Original formal tables and sidecars, source/selection bindings, exact unions, and strict native lookup verification."
