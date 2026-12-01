@@ -510,8 +510,8 @@ def test_full_grid_repeat_of_a_glm_smoke_source_is_refused_before_a_launch(monke
 
 @pytest.mark.parametrize("mode", ["full_grid", "bounded"])
 def test_formal_glm_source_freezes_in_both_modes(monkeypatch, tmp_path, mode):
-    plan, _overrides = _probe_backed_glm_plan(tmp_path)
-    _staged, _receipts, saved = _staged_run(monkeypatch, tmp_path / "run", plan, smoke=False)
+    plan, overrides = _probe_backed_glm_plan(tmp_path)
+    _staged, _receipts, saved = _staged_run(monkeypatch, tmp_path / "run", plan, smoke=False, overrides=overrides)
     source = tmp_path / "run" / "artifacts" / plan.sha256[:16]
     checkpoint = tmp_path / "run" / "checkpoints" / "fpm_forward.json"
     assert all("smoke_manifest" not in entry for entry in saved["cells"].values())

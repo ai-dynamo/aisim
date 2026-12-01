@@ -3506,6 +3506,9 @@ def test_render_uses_frozen_model_config_without_resolving_model_path(tmp_path, 
         selected_ops={"dsa_context_module", "dsa_generation_module"},
         options=FPMCollectionOptions.from_args(args),
         model_config_path=str(config_dir),
+        # Pin the runtime as a cluster-only campaign would. Rendering frozen
+        # metadata must not depend on downloading operation timing tables.
+        collector_config={"aic_database_version": "0.27.0"},
     )
     assert plan.capability.model_config.source_kind == "explicit"
 
