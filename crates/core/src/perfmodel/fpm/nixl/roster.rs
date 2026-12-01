@@ -2814,6 +2814,34 @@ pub(super) fn handoff_backends_fit(
 ) -> bool {
     let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
     let Some(layouts) = hash_layouts else {
+        if rosters
+            .iter()
+            .flat_map(|r| r.iter())
+            .any(|w| !w.backends.is_empty() && !w.selected_names_known(rule))
+        {
+            let names: Vec<Vec<_>> = rosters
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|w| Worker {
+                            backends: if w.selected_names_known(rule) {
+                                w.backends.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            tp_rank: w.tp_rank,
+                            dp_rank: w.dp_rank,
+                            ..Default::default()
+                        })
+                        .collect()
+                })
+                .collect();
+            return backends_fit(
+                &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                slots,
+                at_slot,
+            );
+        }
         return backends_fit(rosters, slots, at_slot);
     };
     let workers = rosters.iter().flat_map(|r| r.iter());
@@ -2832,7 +2860,6 @@ pub(super) fn handoff_backends_fit(
             let keys = w.packed_keys(rule);
             if let [key] = keys.as_slice()
                 && key.exact
-                && key.classes.is_some()
                 && let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0))
             {
                 complete.entry(rank).or_default().insert(*key);
@@ -2845,7 +2872,7 @@ pub(super) fn handoff_backends_fit(
     let no_packed_wire: BTreeSet<_> = complete
         .into_iter()
         .filter_map(|(rank, keys)| {
-            (!super::backend_names::common_class_wire(&keys)).then_some(rank)
+            (!super::backend_names::common_packed_wire(&keys)).then_some(rank)
         })
         .collect();
     // Pairwise overlap does not guarantee one hash for three or more DP peers.
@@ -2865,7 +2892,7 @@ pub(super) fn handoff_backends_fit(
     packed.extend(words.iter().map(|word| super::backend_names::Key {
         names: std::slice::from_ref(word),
         exact: true,
-        subset: false,
+        minimum_names: None,
         classes: None,
     }));
     let mut choices = Vec::new();
@@ -3132,6 +3159,11 @@ mod tests {
             tp_rank: Some(0),
             dp_rank: Some(dp),
             gpu_cache_layout: super::super::Layouts::named("BLHNC"),
+            backend_class_groups: count.map(|count| super::super::backend_names::ClassGroups {
+                groups: count,
+                minimum: count,
+                maximum: count,
+            }),
             backend_class_count: count.map(|count| super::super::backend_names::ClassCount {
                 count,
                 complete: true,
@@ -3184,6 +3216,16 @@ mod tests {
         )];
         assert!(fits(std::slice::from_ref(&left), &peer));
         assert!(fits(std::slice::from_ref(&other), &peer));
+        // Former compacts lost the registration-to-name relation. Omitting the
+        // compound from both peers leaves single-component names and unequal counts.
+        let archived = |mut w: Worker| {
+            w.backend_class_groups = None;
+            w
+        };
+        assert!(!fits(
+            &[archived(left.clone()), archived(other.clone())],
+            &peer.clone().map(archived)
+        ));
         assert!(!fits(&[left, other], &peer));
 
         // Every pair has a common wire. Different placements of repeated prefix
@@ -3202,6 +3244,13 @@ mod tests {
                 std::slice::from_ref(right)
             ));
         }
+        // Both peers may omit the eight ordinary names in a detached old row.
+        // Twelve A components and eight B components then take 16/17/19 classes
+        // with respectively 4/0/0 "B,B" and 0/3/1 "A,A" registrations.
+        assert!(fits(
+            &[archived(a.clone()), archived(b.clone())],
+            &[archived(c.clone())]
+        ));
         let mut ambiguous_peer = c.clone();
         ambiguous_peer.gpu_cache_layout = None;
         let prefill = [a, b];

@@ -121,10 +121,17 @@ take each distinct name once. Replay checks the 0.31 class count when the record
 static attention layers match the initialized cache groups and FastPrefill is disabled.
 The observer stores a class's module and qualified name as one dotted string.
 When repeated strings admit more than one class identity, replay retains the possible counts.
+vLLM also keeps the last class registered under a repeated identity. Two initialized
+cache groups can therefore report different display names and contribute only one
+of them to the handshake. Replay retains both possibilities when the capture omits
+the registration order and per-group display names.
 An external worker can also declare its selected NIXL names directly. On all three
 releases, a physical cache-group list alone can omit a cacheless attention layer.
 That layer can supply the first backend for Pull or layer-outer Push, or another
 name in the packed Push handshake.
+Replay also requires complete backend evidence before rejecting disjoint names
+when hash checking is disabled. Explicit deployment selectors must still agree
+with their own captures and with each other.
 The worker sorts the case-sensitive names and joins them with unescaped commas.
 For example, `["A", "B,C"]` and `["A,B", "C"]` both
 produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different

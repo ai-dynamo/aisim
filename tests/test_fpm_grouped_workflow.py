@@ -3062,11 +3062,33 @@ def test_grouped_push_every_dp_peer_at_a_tp_rank_needs_a_common_first_backend(fo
         assert "attention_backend" in observe("prefill", ["Fast", "Foreign"]).requirement(d)
 
 
+@pytest.mark.parametrize("missing", ["attempt_id", "bundle_sha256"])
+def test_saved_worker_retains_its_own_installed_version_without_sibling_identity(missing):
+    from aisim import _runtime
+
+    shared = {
+        "kind": "worker",
+        "phase": "prefill",
+        "configuration": "tp2",
+        "attempt_id": "r1",
+        "bundle_sha256": "1" * 64,
+        "dp_rank": 0,
+    }
+    del shared[missing]
+    workers = [{**shared, "tp_rank": 0, "runtime": {"name": "vllm", "version": "0.33.1"}}, {**shared, "tp_rank": 1}]
+    rows = json.loads(_runtime.nixl_worker_observations(json.dumps({"artifacts": [{"evidence": w} for w in workers]})))
+    assert {w["tp_rank"]: w.get("runtime_version") for w in rows} == {0: "0.33.1", 1: None}
+    for row in rows:
+        row.pop("runtime_version", None)
+    old = json.loads(_runtime.nixl_worker_observations(json.dumps({"artifacts": [], "worker_observations": rows})))
+    assert all("runtime_version" not in w for w in old)
+
+
 @pytest.mark.parametrize("compact", [False, True])
 def test_identified_dp_workers_need_a_common_backend_without_capacity_metadata(compact):
     from aisim import _runtime
 
-    def observe(phase, backend_sets):
+    def observe(phase, backend_sets, *, record_tp=True, tp=1):
         workers = [
             {
                 "kind": "worker",
@@ -3080,17 +3102,24 @@ def test_identified_dp_workers_need_a_common_backend_without_capacity_metadata(c
             }
             for dp, names in enumerate(backend_sets)
         ]
+        if not record_tp:
+            for row in workers:
+                del row["tp_rank"]
         entry = {"artifacts": [{"evidence": row} for row in workers]}
         if compact:
             entry = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(entry)))}
         return _runtime.GroupedPdObservation(
-            phase, (json.dumps(entry), None, "auto"), ("bf16", None, None, len(workers)), 1
+            phase, (json.dumps(entry), None, "auto"), ("bf16", None, None, len(workers)), tp
         )
 
     # Every pair shares a possible first name. All three must select the same one.
     prefill = observe("prefill", [["A", "B"], ["A", "C"]])
     assert "attention_backend" in prefill.requirement(observe("decode", [["B", "C"]]))
     assert prefill.requirement(observe("decode", [["A", "C"]])) is None
+    for tp in (1, 2):
+        p = observe("prefill", [["A", "B"], ["A", "C"]], record_tp=False, tp=tp)
+        d = observe("decode", [["B", "C"]], record_tp=False, tp=tp)
+        assert (p.requirement(d) is not None) == (tp == 1)
 
 
 def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
@@ -3139,6 +3168,8 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
         nested=False,
         connector="NixlPushConnector",
         layout="BLHNC",
+        selector="auto",
+        enforce=True,
     ):
         worker = {
             "kind": "worker",
@@ -3153,7 +3184,10 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
             "cache": {"kv_cache_layout": layout},
             "resolved_config": {
                 "cache_config": {"kv_sharing_fast_prefill": fast},
-                "kv_transfer_config": {"kv_connector": connector},
+                "kv_transfer_config": {
+                    "kv_connector": connector,
+                    "kv_connector_extra_config": {"enforce_handshake_compat": enforce},
+                },
             },
         }
         if classes:
@@ -3191,6 +3225,7 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
             if projected_count_only:
                 rows[0]["backend_class_count"].pop("upper_bound")
                 rows[0].pop("backend_name_source", None)
+                rows[0].pop("backend_class_groups", None)
             if old_count is not None:
                 rows[0]["backend_class_count"] = {"count": old_count, "complete": False}
                 rows = json.loads(
@@ -3198,7 +3233,7 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
                 )
                 assert "backend_class_count" not in rows[0]
             data = {"worker_observations": rows}
-        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"), row)
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, selector), row)
 
     prefill_args = ("prefill", ["INDEXER", "indexer"], ["A", "B"])
     distinct = ("decode", "INDEXER,indexer", ["C", "D"])
@@ -3240,6 +3275,20 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
                 observe(*visible, static=False, **options).requirement(observe(*other, static=False, **options)) is None
             )
             assert "attention_backend" in observe(*visible, **options).requirement(observe(*other, **options))
+            selected = observe(*visible, **options, selector="FLASH_ATTN")
+            assert selected.requirement(observe(*other, static=False, **options)) is None
+            assert "attention_backend" in selected.requirement(observe(*other, **options))
+            assert "attention_backend" in selected.requirement(
+                observe(*other, static=False, **options, selector="TRITON_ATTN")
+            )
+            with pytest.raises(ValueError, match="attention_backend"):
+                observe(*visible, **options, selector="TRITON_ATTN")
+            selected = observe(*visible, **options, selector="FLASH_ATTN", enforce=False)
+            assert selected.requirement(observe(*other, static=False, **options, enforce=False)) is None
+            unselected = observe(*visible, **options, enforce=False)
+            assert unselected.requirement(observe(*other, static=False, **options, enforce=False)) is None
+            assert "attention_backend" in unselected.requirement(observe(*other, **options, enforce=False))
+            assert unselected.requirement(observe("decode", visible[1], visible[2], **options, enforce=False)) is None
     # A custom input can directly declare the NIXL names without a GPU group inventory.
     declared = observe("prefill", "FLASH_ATTN", [], static=False)
     assert "attention_backend" in declared.requirement(observe("decode", mixed[1], [], static=False))
@@ -3259,9 +3308,21 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
     ambiguous = observe("prefill", "X", ["variants.Flash", "variants.Flash"])
     assert ambiguous.requirement(two) is None
     assert (ambiguous.requirement(observe("decode", "X", ["A", "B", "C"])) is not None) == version.startswith("0.31.")
+    # Registration by (module, qualname) retains the last object, so either stock display name can survive.
+    aliases = observe("prefill", ["FLASH_ATTN", "TRITON_ATTN"], ["factory.Backend", "factory.Backend"])
+    for name in ("FLASH_ATTN", "TRITON_ATTN"):
+        assert aliases.requirement(observe("decode", name, ["Known"])) is None
+    assert "attention_backend" in aliases.requirement(observe("decode", "OTHER", ["Known"]))
+    mixed_aliases = observe("prefill", ["FLASH_ATTN", "TRITON_ATTN"], ["Wrapper", "Wrapper", "Triton"])
+    assert mixed_aliases.requirement(observe("decode", "TRITON_ATTN", ["KernelA", "KernelB"])) is None
+    assert (mixed_aliases.requirement(observe("decode", "TRITON_ATTN", ["KernelA"])) is not None) == version.startswith(
+        "0.31."
+    )
     if compact and version.startswith("0.31."):
         old = observe("prefill", "X", ["A"], projected_count_only=True)
         assert old.requirement(two) is None
+        old = observe("prefill", ["A", "B"], ["P", "Q"], projected_count_only=True)
+        assert "attention_backend" in old.requirement(observe("decode", "A", ["One"]))
 
 
 @pytest.mark.parametrize("form", ["raw", "compact", "historical", "legacy-list"])

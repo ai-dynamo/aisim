@@ -19,7 +19,7 @@ pub(super) fn folded<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String>
 /// Cacheless attention layers are absent from the GPU cache groups.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(super) struct ClassCount {
-    // Distinct class paths and distinct display names both bound the count below.
+    // The previous writer used the greater of the dotted class count and physical name count.
     pub count: usize,
     // Older records already distinguished complete static coverage from partial GPU groups.
     pub complete: bool,
@@ -33,7 +33,18 @@ impl ClassCount {
     pub fn exact(self) -> bool {
         self.upper_bound == Some(self.count)
     }
+}
 
+/// All static layers are represented. The observer retains the display-name union
+/// and dotted classes per GPU group, without assigning each name to a class.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct ClassGroups {
+    pub groups: usize,
+    pub minimum: usize,
+    pub maximum: usize,
+}
+
+impl ClassGroups {
     pub fn observed(rank: &Value, names: &[String]) -> Option<Self> {
         if names.is_empty()
             || rank
@@ -97,16 +108,27 @@ impl ClassCount {
         }
         // The worker keys classes by (module, qualname). The observer joined those two
         // strings with a dot, so repeated paths can hide different importable classes.
-        let count = classes.len().max(names.len());
+        let minimum = classes.len().max(1);
         let upper = unidentified
             + classes
                 .into_iter()
                 .map(|(path, groups)| groups.min(path.bytes().filter(|&c| c == b'.').count()))
                 .sum::<usize>();
-        (count <= upper).then_some(Self {
+        (names.len() <= groups.len() && minimum <= upper).then_some(Self {
+            groups: groups.len(),
+            minimum,
+            maximum: upper,
+        })
+    }
+
+    // Previous writers assumed that every reported display name survived the
+    // dictionary keyed by backend.full_cls_name(). Keep their projection reproducible.
+    pub fn former_count(self, names: usize) -> Option<ClassCount> {
+        let count = self.minimum.max(names);
+        (count <= self.maximum).then_some(ClassCount {
             count,
             complete: true,
-            upper_bound: Some(upper),
+            upper_bound: Some(self.maximum),
         })
     }
 }
@@ -116,7 +138,8 @@ impl ClassCount {
 pub(super) struct Key<'a> {
     pub names: &'a [String],
     pub exact: bool,
-    pub subset: bool,
+    // A former anonymous union or repeated physical class can lose display names.
+    pub minimum_names: Option<usize>,
     // None uses the distinct-name rule of 0.32 and 0.33.
     pub classes: Option<ClassCount>,
 }
@@ -124,6 +147,7 @@ pub(super) struct Key<'a> {
 impl Key<'_> {
     pub fn fixed(&self) -> bool {
         self.exact
+            && self.minimum_names.is_none()
             && self
                 .classes
                 .is_none_or(|n| n.exact() && (n.count == self.names.len() || self.names.len() == 1))
@@ -132,7 +156,7 @@ impl Key<'_> {
     /// Small former compact lists still have a finite set of possible original
     /// strings. Every mandatory folded name contributed at least one spelling.
     fn case_wires(&self, budget: &mut usize) -> Option<Vec<String>> {
-        if self.exact || self.subset || self.classes.is_some() {
+        if self.exact || self.minimum_names.is_some() || self.classes.is_some() {
             return None;
         }
         if self.names.iter().map(|n| n.len() + 1).sum::<usize>() > *budget {
@@ -193,6 +217,65 @@ impl Key<'_> {
     /// Enumerate assignments of extra classes to the observed names when the
     /// complete count is known. Keep bulky or incomplete captures symbolic.
     pub fn possible_wires(&self, budget: &mut usize) -> Option<Vec<String>> {
+        if let Some(minimum) = self.minimum_names {
+            if !self.exact
+                || self.names.len() > 8
+                || self.names.iter().map(|n| n.len() + 1).sum::<usize>() > *budget
+            {
+                return None;
+            }
+            let mut remaining = *budget;
+            let mut wires = BTreeSet::new();
+            for mask in 1usize..(1 << self.names.len()) {
+                if (mask.count_ones() as usize) < minimum {
+                    continue;
+                }
+                let names: Vec<_> = self
+                    .names
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, n)| n.clone())
+                    .collect();
+                let (min, max) = match self.classes {
+                    Some(c) => (c.count.max(names.len()), c.upper_bound?),
+                    None => (names.len(), names.len()),
+                };
+                if max.saturating_sub(min) >= 256 {
+                    return None;
+                }
+                for count in min..=max {
+                    let key = Key {
+                        names: &names,
+                        minimum_names: None,
+                        classes: self.classes.map(|c| ClassCount {
+                            count,
+                            upper_bound: Some(count),
+                            ..c
+                        }),
+                        ..*self
+                    };
+                    if key.fixed() {
+                        let mut wire = String::new();
+                        for name in key.wire_names() {
+                            remaining = remaining.checked_sub(name.len() + 1)?;
+                            if !wire.is_empty() {
+                                wire.push(',');
+                            }
+                            wire.push_str(name);
+                        }
+                        wires.insert(wire);
+                    } else {
+                        wires.extend(key.possible_wires(&mut remaining)?);
+                    }
+                    if wires.len() > 256 {
+                        return None;
+                    }
+                }
+            }
+            *budget = remaining;
+            return Some(wires.into_iter().collect());
+        }
         if self.classes.is_none() {
             return self.case_wires(budget);
         }
@@ -273,7 +356,7 @@ impl Key<'_> {
         let a = components(self.names);
         let b = components(other.names);
         // Membership of each comma-delimited component survives case folding.
-        let possible = match (self.subset, other.subset) {
+        let possible = match (self.minimum_names.is_some(), other.minimum_names.is_some()) {
             (true, true) => !a.is_disjoint(&b),
             (true, false) => b.is_subset(&a),
             (false, true) => a.is_subset(&b),
@@ -284,14 +367,14 @@ impl Key<'_> {
         }
         let same_count_possible = |a: &Self, b: &Self| {
             // Only an exact wire or a verified complete class inventory sets an upper bound.
-            let max = if a.fixed() {
+            let max = if a.fixed() || a.exact && a.classes.is_none() {
                 Some(a.classes.map_or(a.names.len(), |n| n.count))
             } else {
                 a.classes.and_then(|n| n.upper_bound)
             };
             let min = b
                 .classes
-                .map_or(if b.subset { 1 } else { b.names.len() }, |n| n.count);
+                .map_or(b.minimum_names.unwrap_or(b.names.len()), |n| n.count);
             max.is_none_or(|upper| upper >= min)
         };
         if !self
@@ -300,12 +383,21 @@ impl Key<'_> {
             .chain(other.names)
             .any(|n| n.contains(','))
         {
-            return same_count_possible(self, other) && same_count_possible(other, self);
+            return (!case_known
+                || a.intersection(&b).count()
+                    >= self
+                        .minimum_names
+                        .unwrap_or(self.names.len())
+                        .max(other.minimum_names.unwrap_or(other.names.len())))
+                && same_count_possible(self, other)
+                && same_count_possible(other, self);
         }
         if self.names == other.names
             && same_count_possible(self, other)
             && same_count_possible(other, self)
-            || self.subset && other.subset && self.names.iter().any(|n| other.names.contains(n))
+            || self.minimum_names.is_some()
+                && other.minimum_names.is_some()
+                && self.names.iter().any(|n| other.names.contains(n))
         {
             return true;
         }
@@ -319,10 +411,8 @@ impl Key<'_> {
     }
 }
 
-/// Complete 0.31 inventories can encode many sorted wires when several classes
-/// share a name. Advance all of them over the same comma-delimited components;
-/// each name must occur once and only the remaining classes can repeat it.
-pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
+/// All peers on this TP rank must select the same packed wire.
+pub(super) fn common_packed_wire(keys: &BTreeSet<Key>) -> bool {
     if keys.len() < 2 {
         return true;
     }
@@ -331,34 +421,96 @@ pub(super) fn common_class_wire(keys: &BTreeSet<Key>) -> bool {
         .iter()
         .all(|key| key.names.iter().all(|n| !n.contains(',')))
     {
-        let first = keys.first().unwrap();
-        let minimum = keys
+        let smallest = keys.iter().min_by_key(|key| key.names.len()).unwrap();
+        let common = smallest
+            .names
             .iter()
-            .map(|key| key.classes.unwrap().count)
+            .filter(|n| keys.iter().all(|key| key.names.binary_search(n).is_ok()))
+            .count();
+        let required = keys
+            .iter()
+            .map(|key| key.minimum_names.unwrap_or(key.names.len()))
             .max()
             .unwrap();
-        return keys.iter().all(|key| {
-            key.names == first.names
-                && key
-                    .classes
-                    .unwrap()
-                    .upper_bound
+        let minimum = keys
+            .iter()
+            .filter_map(|key| key.classes.map(|c| c.count))
+            .max()
+            .unwrap_or(0)
+            .max(required);
+        return common >= required
+            && keys.iter().all(|key| {
+                key.classes
+                    .and_then(|c| c.upper_bound)
                     .is_none_or(|max| minimum <= max)
-        });
+            });
     }
     let mut budget = 65_536usize;
-    let mut inventories = Vec::new();
-    for key in keys {
-        let mut names = Vec::new();
-        for name in key.names {
-            let Some(left) = budget.checked_sub(name.len() + 1) else {
-                return true;
-            };
-            budget = left;
-            names.push(name.split(',').collect::<Vec<_>>());
-        }
-        inventories.push((names, key.classes.unwrap()));
+    for name in keys.iter().flat_map(|key| key.names) {
+        let Some(left) = budget.checked_sub(name.len() + 1) else {
+            return true;
+        };
+        budget = left;
     }
+    // A standalone name outside every compound contributes one component per
+    // class on every peer. If the class counts cannot be equal, deleting all
+    // those components must leave a nonempty common wire.
+    let counts = || keys.iter().filter_map(|k| k.classes);
+    if let (Some(min), Some(max)) = (
+        counts().map(|c| c.count).max(),
+        counts().filter_map(|c| c.upper_bound).min(),
+    ) && min > max
+    {
+        let compound: BTreeSet<_> = keys
+            .iter()
+            .flat_map(|k| k.names)
+            .filter(|n| n.contains(','))
+            .flat_map(|n| n.split(','))
+            .collect();
+        let mut single: Option<&str> = None;
+        for key in keys {
+            let mut related = key
+                .names
+                .iter()
+                .filter(|n| n.contains(',') || compound.contains(n.as_str()));
+            let Some(name) = related.next() else {
+                return false;
+            };
+            if related.next().is_none() {
+                // Two single words have a common positive power exactly when
+                // concatenating them in either order gives the same sequence.
+                if let Some(other) = single
+                    && !name
+                        .split(',')
+                        .chain(other.split(','))
+                        .eq(other.split(',').chain(name.split(',')))
+                {
+                    return false;
+                }
+                single = Some(name);
+            }
+        }
+    }
+    // With embedded commas, compare all mandatory 0.31 inventories component by
+    // component. Other workers can still restrict the bounded concrete wires.
+    let keys: Vec<_> = keys
+        .iter()
+        .filter(|k| k.classes.is_some() && k.minimum_names.is_none())
+        .collect();
+    if keys.len() < 2 {
+        return true;
+    }
+    let inventories: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let names = key
+                .names
+                .iter()
+                .map(|n| n.split(',').collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            (names, key.classes.unwrap())
+        })
+        .collect();
     // Each position records the name, its next component, and the number of
     // classes consumed including this name. Equal positions share all suffixes.
     let mut pending = vec![vec![vec![(0usize, 0usize, 1usize)]; keys.len()]];
@@ -465,7 +617,7 @@ fn component_counts_fit(left: &Key, right: &Key) -> bool {
                 let (min, max) = bounds
                     .entry(part.to_ascii_lowercase())
                     .or_insert((0usize, 0usize));
-                *min += usize::from(!key.subset);
+                *min += usize::from(key.minimum_names.is_none());
                 *max = max.saturating_add(copies);
             }
         }
@@ -575,7 +727,7 @@ fn compatible_ends(left: &Key, right: &Key) -> bool {
     if first.is_empty() || last.is_empty() {
         return false;
     }
-    if left.subset || right.subset {
+    if left.minimum_names.is_some() || right.minimum_names.is_some() {
         return true;
     }
     let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -655,7 +807,8 @@ struct Prefix {
 impl Prefix {
     fn complete(&self, key: &Key) -> bool {
         !self.wire.is_empty()
-            && (key.fixed() || key.subset || self.used.count_ones() as usize == key.names.len())
+            && (key.fixed()
+                || self.used.count_ones() as usize >= key.minimum_names.unwrap_or(key.names.len()))
             && key.classes.is_none_or(|n| self.count >= n.count)
     }
 }
@@ -784,6 +937,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_display_names_must_share_one_wire_across_all_peers() {
+        let groups = [["A", "B"], ["A", "C"], ["B", "C"]].map(|pair| pair.map(str::to_owned));
+        let keys = groups.each_ref().map(|names| Key {
+            names,
+            exact: true,
+            minimum_names: Some(1),
+            classes: None,
+        });
+        assert!(
+            keys[0].overlaps(&keys[1]) && keys[0].overlaps(&keys[2]) && keys[1].overlaps(&keys[2])
+        );
+        assert!(!common_packed_wire(&BTreeSet::from(keys)));
+        assert!(common_packed_wire(&BTreeSet::from([keys[0], keys[1]])));
+    }
+
+    #[test]
     fn complete_historical_compounds_keep_mandatory_component_order() {
         let mut left: Vec<_> = (0..64).map(|i| format!("q{i:02}")).collect();
         left.push("shared,custom".into());
@@ -795,7 +964,7 @@ mod tests {
         let old = |names| Key {
             names,
             exact: false,
-            subset: false,
+            minimum_names: None,
             classes: None,
         };
         assert!(!old(&left).overlaps(&old(&right)));
@@ -810,7 +979,7 @@ mod tests {
         let key = |names| Key {
             names,
             exact: false,
-            subset: false,
+            minimum_names: None,
             classes: None,
         };
         assert!(key(&left).overlaps(&key(&right)));

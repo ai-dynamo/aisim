@@ -201,6 +201,7 @@ def _merge_resources(
     observation_format: str = "source_references_v2",
     old_projection: bool = False,
     include_coverage: bool = True,
+    include_class_groups: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -291,6 +292,7 @@ def _merge_resources(
                     cache_groups=observation["cache_groups"],
                     old_projection=old_projection,
                     include_coverage=include_coverage,
+                    include_class_groups=include_class_groups,
                 )
             evidence["artifacts"] = [
                 {
@@ -365,6 +367,8 @@ def _finalized_resources(
         old_projection=bool(saved_workers) and all(_old_worker_projection(rows) for rows in saved_workers),
         include_coverage=not saved_workers
         or not all(_old_worker_projection(rows, ("backend_name_source",)) for rows in saved_workers),
+        include_class_groups=not saved_workers
+        or not all(_old_worker_projection(rows, ("backend_class_groups",)) for rows in saved_workers),
     )
     if source.profile_deployment().resources.cache_layout != "linear" or probe is None:
         return merged, merged

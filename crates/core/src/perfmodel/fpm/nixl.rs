@@ -563,6 +563,8 @@ pub(crate) struct Worker {
     recorded_backend_sets: BTreeSet<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_class_count: Option<backend_names::ClassCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_class_groups: Option<backend_names::ClassGroups>,
     // An external worker may directly declare its selected NIXL backend names.
     // The standard observer reports physical cache groups and can omit cacheless layers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,6 +809,7 @@ impl Worker {
                     backends: self.backends.clone(),
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
                     backend_class_count: self.backend_class_count,
+                    backend_class_groups: self.backend_class_groups,
                     backend_name_source: self.backend_name_source,
                     first_backend_names: self.first_backend_names.clone(),
                     ..Self::default()
@@ -873,6 +876,7 @@ impl Worker {
                     .clone_from(&other.recorded_backend_sets);
                 self.backend_name_source = other.backend_name_source;
                 self.backend_class_count = other.backend_class_count;
+                self.backend_class_groups = other.backend_class_groups;
             }
         }
         if let Some(first) = &mut self.first_backend_names {
@@ -938,7 +942,9 @@ impl Worker {
     }
 
     fn has_backend_inventory(&self) -> bool {
-        self.backend_name_source.is_some() || self.backend_class_count.is_some_and(|n| n.complete)
+        self.backend_name_source.is_some()
+            || self.backend_class_groups.is_some()
+            || self.backend_class_count.is_some_and(|n| n.complete)
     }
 
     fn selected_names_known(&self, rule: BackendNameRule) -> bool {
@@ -946,10 +952,10 @@ impl Worker {
     }
 
     fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
+        if !self.selected_names_known(rule) || !peer.selected_names_known(rule) {
+            return false;
+        }
         if checked {
-            if !self.selected_names_known(rule) || !peer.selected_names_known(rule) {
-                return false;
-            }
             if let Some(first) = &self.first_backend_names {
                 return !first.iter().any(|name| peer.could_be_first(name));
             }
@@ -970,14 +976,29 @@ impl Worker {
         if !self.selected_names_known(rule) {
             return Vec::new();
         }
-        let classes = |min| {
+        let classes = |names: usize, minimum: usize| {
             (rule == BackendNameRule::DistinctClasses).then(|| {
-                self.backend_class_count
+                if let Some(g) = self.backend_class_groups {
+                    return backend_names::ClassCount {
+                        count: g.minimum.max(minimum),
+                        complete: true,
+                        upper_bound: Some(g.maximum),
+                    };
+                }
+                let mut n = self
+                    .backend_class_count
                     .unwrap_or(backend_names::ClassCount {
-                        count: min,
+                        count: minimum,
                         complete: false,
                         upper_bound: None,
-                    })
+                    });
+                // The writer that added an upper bound took the greater of the dotted
+                // class count and the physical name count. Earlier writers stored
+                // the distinct dotted class count itself as a verified lower bound.
+                if n.upper_bound.is_some() && n.count == names {
+                    n.count = minimum;
+                }
+                n
             })
         };
         let exact = !self.recorded_backend_sets.is_empty();
@@ -987,26 +1008,36 @@ impl Worker {
             &self.unphased_backend_sets
         };
         let mut keys = if sets.is_empty() {
+            let names = self.packed_backends.as_ref().unwrap_or(&self.backends);
+            let minimum = self.unphased_backend_union.then_some(1);
             vec![Key {
-                names: self.packed_backends.as_ref().unwrap_or(&self.backends),
+                names,
                 exact: false,
-                subset: self.unphased_backend_union,
-                classes: classes(if self.unphased_backend_union {
-                    1
-                } else {
-                    self.packed_backends
-                        .as_ref()
-                        .unwrap_or(&self.backends)
-                        .len()
-                }),
+                minimum_names: minimum,
+                classes: classes(names.len(), minimum.unwrap_or(names.len())),
             }]
         } else {
             sets.iter()
-                .map(|names| Key {
-                    names,
-                    exact,
-                    subset: false,
-                    classes: classes(names.len()),
+                .map(|names| {
+                    let selected = if rule == BackendNameRule::Unspecified
+                        || self.backend_name_source == Some(BackendNameSource::Declared)
+                    {
+                        names.len()
+                    } else if let Some(groups) = self.backend_class_groups {
+                        // Each overwritten physical class registration can remove at most one name.
+                        names
+                            .len()
+                            .saturating_sub(groups.groups - groups.minimum)
+                            .max(1)
+                    } else {
+                        1
+                    };
+                    Key {
+                        names,
+                        exact,
+                        minimum_names: (selected < names.len()).then_some(selected),
+                        classes: classes(names.len(), selected),
+                    }
                 })
                 .collect()
         };
@@ -1019,14 +1050,14 @@ impl Worker {
                     names: std::slice::from_ref(n),
                     classes: None,
                     exact: true,
-                    subset: false,
+                    minimum_names: None,
                 }));
             } else {
                 keys.extend(self.backends.iter().map(|n| Key {
                     names: std::slice::from_ref(n),
                     classes: None,
                     exact: false,
-                    subset: false,
+                    minimum_names: None,
                 }));
             }
         }
@@ -1207,6 +1238,7 @@ pub(crate) struct NixlIdentity {
     pub(crate) rosters: Vec<Vec<Worker>>,
     pub(crate) phase_width: Option<u64>,
     pub(crate) tp_size: Option<u64>,
+    pub(crate) recorded_tp_size: Option<u64>,
 }
 
 impl NixlIdentity {
@@ -1341,8 +1373,8 @@ impl NixlIdentity {
                     Some(version),
                     "vllm_version",
                 )?;
-                worker.runtime_version = Some(version.to_owned());
             }
+            worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
                     .gpu_cache_layout
@@ -1385,7 +1417,10 @@ impl NixlIdentity {
                 // Selected runtime memory may supply the release after this projection.
                 // Retain complete class evidence until its version-specific rule is selected.
                 if let Some(names) = worker.recorded_backend_sets.first() {
-                    let inventory = backend_names::ClassCount::observed(row, names);
+                    worker.backend_class_groups = backend_names::ClassGroups::observed(row, names);
+                    let inventory = worker
+                        .backend_class_groups
+                        .and_then(|g| g.former_count(names.len()));
                     // A standalone name declaration supplies the selected NIXL names. The
                     // physical observers retained cache groups, even in unindexed archives.
                     worker.backend_name_source = if inventory.is_some() {
@@ -1722,6 +1757,22 @@ impl NixlIdentity {
                     ))
                 })?;
                 if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
+                    return Err(roster::invalid());
+                }
+                if let Some(g) = worker.backend_class_groups
+                    && (g.minimum == 0
+                        || g.minimum > g.maximum
+                        || g.maximum > g.groups
+                        || worker.backend_name_source == Some(BackendNameSource::Declared)
+                        || worker.recorded_backend_sets.len() != 1
+                        || worker.recorded_backend_sets.first().is_none_or(|names| {
+                            names.is_empty()
+                                || names.len() > g.groups
+                                || worker
+                                    .backend_class_count
+                                    .is_some_and(|n| Some(n) != g.former_count(names.len()))
+                        }))
+                {
                     return Err(roster::invalid());
                 }
                 if let Some(n) = worker.backend_class_count
@@ -2334,6 +2385,13 @@ impl NixlIdentity {
         let Some(evidence) = parse_provenance(Some(provenance))? else {
             return Ok(identity);
         };
+        let launch_tp = positive(&evidence["launch"]["topology"]["tp"]);
+        let runtime_tp =
+            positive(&evidence["runtime_settings"]["parallel_config"]["tensor_parallel_size"]);
+        identity.recorded_tp_size = match (launch_tp, runtime_tp) {
+            (Some(a), Some(b)) if a != b => None,
+            (a, b) => a.or(b),
+        };
         identity.probe(&evidence, selected_phase)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
         let schema = evidence["schema_version"].as_str().unwrap_or_default();
@@ -2545,12 +2603,14 @@ impl NixlIdentity {
                     .then(|| worker.backends.clone());
                 let recorded = std::mem::take(&mut worker.recorded_backend_sets);
                 let classes = worker.backend_class_count;
+                let groups = worker.backend_class_groups;
                 let name_source = worker.backend_name_source;
                 let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
                 if had_names {
                     worker.recorded_backend_sets = recorded;
                     worker.backend_class_count = classes;
+                    worker.backend_class_groups = groups;
                     worker.backend_name_source = name_source;
                 }
                 worker.packed_backends = packed;
@@ -3005,20 +3065,6 @@ impl NixlIdentity {
                 return Some((field, a.clone(), b.clone()));
             }
         }
-        for (role, peer) in [(self, decode), (decode, self)] {
-            if let Some(name) = &role.attention_backend
-                && let Some(rank) = peer
-                    .workers
-                    .iter()
-                    .find(|w| !w.backends.is_empty() && !w.backends.contains(name))
-            {
-                return Some((
-                    "attention_backend",
-                    name.clone(),
-                    rank.backends.join(" or "),
-                ));
-            }
-        }
         let mode = self
             .metadata
             .transfer_mode
@@ -3052,6 +3098,23 @@ impl NixlIdentity {
                 "decode workers".into(),
             )
         }))
+    }
+
+    fn identified_tp_size(&self) -> Option<u64> {
+        if let Some(tp) = self.tp_size.or(self.recorded_tp_size) {
+            return Some(tp);
+        }
+        // The selected row can state only TP × DP. Coordinates prove the
+        // factors when their lower bounds already account for the entire row.
+        let width = self.phase_width?;
+        let (mut tp, mut dp) = (0, 0);
+        for worker in &self.workers {
+            if let (Some(_), Some(t), Some(d)) = (&worker.phase, worker.tp_rank, worker.dp_rank) {
+                tp = tp.max(t.checked_add(1)?);
+                dp = dp.max(d.checked_add(1)?);
+            }
+        }
+        (tp > 0 && tp.checked_mul(dp)? == width).then_some(tp)
     }
 
     fn worker_mismatch(
@@ -3115,12 +3178,35 @@ impl NixlIdentity {
             Some("0.32.0" | "0.33.0") => BackendNameRule::DistinctNames,
             _ => BackendNameRule::Unspecified,
         };
+        for (role, peer) in [(self, decode), (decode, self)] {
+            if let Some(name) = &role.attention_backend
+                && let Some(rank) = peer.workers.iter().find(|worker| {
+                    !worker.backends.is_empty()
+                        && (mode.is_none() || worker.selected_names_known(rule))
+                        && !worker.backends.contains(name)
+                })
+            {
+                return Some((
+                    "attention_backend",
+                    name.clone(),
+                    rank.backends.join(" or "),
+                ));
+            }
+        }
         let tp = self
-            .tp_size
-            .filter(|t| Some(*t) == decode.tp_size && *t > 0);
+            .identified_tp_size()
+            .filter(|t| Some(*t) == decode.identified_tp_size() && *t > 0);
         let excludes_backend = |p: &Worker, d: &Worker| {
             if checked != Some(TransferMode::Push) {
-                return p.excludes_first(d, checked == Some(TransferMode::Pull), rule);
+                return p.excludes_first(
+                    d,
+                    checked == Some(TransferMode::Pull),
+                    if mode.is_some() {
+                        rule
+                    } else {
+                        BackendNameRule::Unspecified
+                    },
+                );
             }
             // Without a bound topology or layout on either observation, a measurement
             // from an unrelated worker cannot determine this pair's handshake.
@@ -3198,7 +3284,10 @@ impl NixlIdentity {
                     if worker.phase.as_deref() == Some(role)
                         && worker.dp_rank.is_some()
                         && !worker.backends.is_empty()
-                        && let Some(rank) = worker.tp_rank.filter(|r| *r < tp)
+                        && let Some(rank) = worker
+                            .tp_rank
+                            .or_else(|| (tp == 1).then_some(0))
+                            .filter(|r| *r < tp)
                     {
                         known
                             .entry(rank)
@@ -3241,7 +3330,16 @@ impl NixlIdentity {
                 .chain(&decode.rosters)
                 .map(Vec::as_slice)
                 .collect();
-            if !roster::handoff_backends_fit(&rosters, tp as usize, hash_layouts, rule) {
+            if !roster::handoff_backends_fit(
+                &rosters,
+                tp as usize,
+                hash_layouts,
+                if mode.is_some() {
+                    rule
+                } else {
+                    BackendNameRule::Unspecified
+                },
+            ) {
                 return Some((
                     "attention_backend",
                     "prefill workers".into(),
@@ -3436,18 +3534,36 @@ mod tests {
 
     #[test]
     fn push_ranks_need_one_order_that_matches_every_handshake() {
-        let identity = |phase: &str, ranks: &[&[&str]], version| {
-            let workers: Vec<_> = ranks.iter().enumerate().map(|(tp, names)| json!({
+        let identity = |phase: &str,
+                        ranks: &[&[&str]],
+                        version,
+                        (width, tp_argument, source_tp): (bool, bool, bool),
+                        sibling_order| {
+            let mut workers: Vec<_> = ranks.iter().enumerate().map(|(tp, names)| json!({
                 "phase":phase, "dp_rank":0, "tp_rank":tp, "backends":Worker::with_backends(&json!(names)).backends,
                 "backend_name_source":"declared", "recorded_backend_sets":[names],
                 "gpu_cache_layout":["BLHNC","LBHNC"], "kv_cache_layout":null,
                 "use_mla":false, "permit_permute":false, "requires_hma":false
             })).collect();
-            let evidence = json!({"worker_observations":workers, "runtime_settings":{
+            if let Some(order) = sibling_order {
+                workers[0]["gpu_cache_layout"] = Value::Null;
+                workers[1]["gpu_cache_layout"] = Value::String(order);
+            }
+            let mut evidence = json!({"worker_observations":workers, "runtime_settings":{
                 "kv_transfer_config":{"kv_connector":"NixlPushConnector"}
             }});
-            let tp = Some(ranks.len() as u64);
-            let mut id = NixlIdentity::observed(None, &evidence.to_string(), tp, tp, None).unwrap();
+            let tp = ranks.len() as u64;
+            if source_tp {
+                evidence["launch"]["topology"]["tp"] = json!(tp);
+            }
+            let mut id = NixlIdentity::observed(
+                None,
+                &evidence.to_string(),
+                width.then_some(tp),
+                tp_argument.then_some(tp),
+                None,
+            )
+            .unwrap();
             id.select(phase, None, None, Some(version), None, false)
                 .unwrap();
             id
@@ -3459,18 +3575,30 @@ mod tests {
             let d: &[&[&str]] = &[&["A", "C"], &["A", "B,C"]];
             for (left, right) in [(&p[..1], &d[..1]), (&p[1..], &d[1..]), (p, p)] {
                 assert!(
-                    identity("prefill", left, version)
-                        .mismatch(&identity("decode", right, version))
+                    identity("prefill", left, version, (true, true, false), None)
+                        .mismatch(&identity(
+                            "decode",
+                            right,
+                            version,
+                            (true, true, false),
+                            None
+                        ))
                         .is_none()
                 );
             }
-            assert_eq!(
-                identity("prefill", p, version)
-                    .mismatch(&identity("decode", d, version))
-                    .unwrap()
-                    .0,
-                "attention_backend"
-            );
+            for topology in [
+                (true, true, false),
+                (true, false, false),
+                (false, false, true),
+            ] {
+                for order in [None, Some("BLHNC".to_owned()), Some("LBHNC".to_owned())] {
+                    let prefill = identity("prefill", p, version, topology, order.clone());
+                    let decode = identity("decode", d, version, topology, order.clone());
+                    assert_eq!(prefill.mismatch(&decode).unwrap().0, "attention_backend");
+                    let equal = identity("decode", p, version, topology, order);
+                    assert!(prefill.mismatch(&equal).is_none());
+                }
+            }
         }
     }
 

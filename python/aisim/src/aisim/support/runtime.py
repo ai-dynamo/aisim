@@ -400,6 +400,7 @@ _LATER_WORKER_FIELDS = (
     "recorded_backend_sets",
     "runtime_version",
     "backend_class_count",
+    "backend_class_groups",
     "packed_backend_names_complete",
     "backend_name_source",
 )
@@ -420,6 +421,7 @@ def _worker_observations(
     cache_groups: list[dict[str, Any]] | None = None,
     old_projection: bool = False,
     include_coverage: bool = True,
+    include_class_groups: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -454,6 +456,9 @@ def _worker_observations(
             worker.pop("backend_name_source", None)
             if classes := worker.get("backend_class_count"):
                 classes.pop("upper_bound", None)
+    if not include_class_groups:
+        for worker in workers:
+            worker.pop("backend_class_groups", None)
     return workers
 
 
@@ -507,6 +512,7 @@ def _observed_transfer_settings(
     inventory: dict[str, Any],
     old_projection: bool = False,
     include_coverage: bool = True,
+    include_class_groups: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -533,6 +539,7 @@ def _observed_transfer_settings(
             cache_groups=inventory["observed_resources"]["cache_groups"],
             old_projection=old_projection,
             include_coverage=include_coverage,
+            include_class_groups=include_class_groups,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -788,6 +795,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             inventory=manifest,
             old_projection=_old_worker_projection(workers),
             include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
+            include_class_groups=not _old_worker_projection(workers, ("backend_class_groups",)),
         )
         if "worker_observations" in saved and "worker_observations" in fresh:
             for sample in (saved, fresh):
