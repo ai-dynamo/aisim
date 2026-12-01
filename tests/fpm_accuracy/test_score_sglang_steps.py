@@ -42,7 +42,7 @@ class Ratio:
 
 def rounds(rows):
     """The step rows, without the verify, draft and draft-extend parts of speculative rounds."""
-    return [r for r in rows if "parent_phase" not in r]
+    return [r for r in rows if "iteration_phase" not in r]
 
 
 def test_classify_names_each_phase_and_skips_idle():
@@ -79,9 +79,7 @@ def test_every_outcome_is_counted_and_none_becomes_a_zero():
         fpm(decode=1, decode_kv=10, wall_ms=0.0),
         fpm(prefill=1, tokens=100),
     ]
-    estimator = Ratio(
-        1.2, refuse=lambda q: q["scheduled_requests"]["num_prefill_requests"] > 0
-    )
+    estimator = Ratio(1.2, refuse=lambda q: q["scheduled_requests"]["num_prefill_requests"] > 0)
     rows = scorer.score_window(estimator, records, 1, drop_shifted=False)
     assert [(r["phase"], r["status"]) for r in rows] == [
         ("decode", "scored"),
@@ -90,9 +88,7 @@ def test_every_outcome_is_counted_and_none_becomes_a_zero():
     ]
     assert rows[0]["predicted_ms"] == pytest.approx(12.0)
     assert rows[2]["reason"].startswith("ValueError")
-    zero = scorer.score_window(
-        Ratio(0.0), [fpm(decode=1, decode_kv=1)], 1, drop_shifted=False
-    )
+    zero = scorer.score_window(Ratio(0.0), [fpm(decode=1, decode_kv=1)], 1, drop_shifted=False)
     assert zero[0]["status"] == "unavailable"
 
 
@@ -122,18 +118,14 @@ def test_shifted_steps_are_dropped_by_the_target_category_of_their_own_mode():
     ]
     rows = rounds(scorer.score_window(Ratio(), speculative, 4, drop_shifted=True))
     assert [r["status"] for r in rows] == ["dropped", "dropped", "scored"]
-    unfiltered = rounds(
-        scorer.score_window(Ratio(), speculative, 4, drop_shifted=False)
-    )
+    unfiltered = rounds(scorer.score_window(Ratio(), speculative, 4, drop_shifted=False))
     assert [r["status"] for r in unfiltered] == ["scored"] * 3
     # A plain decode times under "decode" and a prefill under "extend": neither is a shifted step.
     plain = [
         fpm(decode=1, decode_kv=5, device_time_s_by_category={"decode": 0.01}),
         fpm(prefill=1, tokens=64, device_time_s_by_category={"extend": 0.01}),
     ]
-    assert [
-        r["status"] for r in scorer.score_window(Ratio(), plain, 1, drop_shifted=True)
-    ] == ["scored", "scored"]
+    assert [r["status"] for r in scorer.score_window(Ratio(), plain, 1, drop_shifted=True)] == ["scored", "scored"]
     misplaced = [
         *plain,
         fpm(prefill=1, tokens=64, device_time_s_by_category={"decode": 0.01}),
@@ -150,10 +142,11 @@ class WithParts(Ratio):
             "generation_moe": 2.0,
             "draft_mtp_decode_qsa": 1.5,
             "draft_mtp_extend_qsa": 0.5,
+            "context_qsa": 40.0,
+            "context_moe": 8.0,
+            "draft_mtp_prefill_qsa": 2.0,
         }
-        operations = [
-            {"name": n, "latency_ms": v, "source": "silicon"} for n, v in names.items()
-        ]
+        operations = [{"name": n, "latency_ms": v, "source": "silicon"} for n, v in names.items()]
         return {"max_rank": 0, "ranks": [{"operations": operations}]}
 
 
@@ -170,7 +163,8 @@ def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
         device_time_s_by_category=categories,
     )
     rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False)
-    parts = {r["phase"]: r for r in rows if "parent_phase" in r}
+    assert [(r["level"], r["phase"]) for r in rows if "iteration_phase" not in r] == [("iteration", "decode")]
+    parts = {r["phase"]: r for r in rows if "iteration_phase" in r}
     assert {p: parts[p]["status"] for p in parts} == {
         "verify": "scored",
         "draft": "scored",
@@ -187,38 +181,47 @@ def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
     assert parts["draft_extend"]["predicted_ms"] == 0.5
     # No breakdown from the estimator, or no recorded category: the part is reported, not scored.
     plain = {
-        r["phase"]: r
-        for r in scorer.score_window(Ratio(), [record], 4, drop_shifted=False)
-        if "parent_phase" in r
+        r["phase"]: r for r in scorer.score_window(Ratio(), [record], 4, drop_shifted=False) if "iteration_phase" in r
     }
     assert plain["verify"]["status"] == "unavailable"
     assert plain["verify"]["reason"] == "prediction_unsupported:mtp_phase_breakdown"
     bare = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4)
-    missing = [
-        r
-        for r in scorer.score_window(WithParts(), [bare], 4, drop_shifted=False)
-        if "parent_phase" in r
-    ]
+    missing = [r for r in scorer.score_window(WithParts(), [bare], 4, drop_shifted=False) if "iteration_phase" in r]
     assert {r["status"] for r in missing} == {"invalid"}
     # A plain decode has no parts.
-    assert not [
-        r
-        for r in scorer.score_window(WithParts(), [record], 1, drop_shifted=False)
-        if "parent_phase" in r
-    ]
+    assert not [r for r in scorer.score_window(WithParts(), [record], 1, drop_shifted=False) if "iteration_phase" in r]
     override = scorer.score_window(
         WithParts(),
         [record],
         4,
         drop_shifted=False,
-        phase_ops={"draft": "generation_moe"},
+        phase_ops={"decode:draft": "generation_moe"},
     )
-    assert {r["phase"]: r["predicted_ms"] for r in override if "parent_phase" in r}[
-        "draft"
-    ] == 2.0
-    assert scorer.parse_phase_ops(["draft=x_.*"]) == {"draft": "x_.*"}
+    assert {r["phase"]: r["predicted_ms"] for r in override if "iteration_phase" in r}["draft"] == 2.0
+    assert scorer.parse_phase_ops(["decode:draft=x_.*"]) == {"decode:draft": "x_.*"}
     with pytest.raises(ValueError):
-        scorer.parse_phase_ops(["decode=x"])
+        scorer.parse_phase_ops(["draft=x"])
+
+
+def test_a_speculative_prefill_iteration_has_an_extend_and_a_draft_extend_forward_pass():
+    categories = {"extend": 0.05, "eagle_draft_extend": 0.0025}
+    record = fpm(prefill=1, tokens=64, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+    rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False)
+    iteration = [r for r in rows if "iteration_phase" not in r]
+    assert [(r["level"], r["phase"], r["status"]) for r in iteration] == [("iteration", "prefill", "scored")]
+    forwards = {r["phase"]: r for r in rows if "iteration_phase" in r}
+    assert {p: (forwards[p]["level"], forwards[p]["iteration_phase"]) for p in forwards} == {
+        "prefill": ("forward", "prefill"),
+        "draft_extend": ("forward", "prefill"),
+    }
+    assert (forwards["prefill"]["measured_ms"], forwards["prefill"]["predicted_ms"]) == (pytest.approx(50.0), 48.0)
+    assert (forwards["draft_extend"]["measured_ms"], forwards["draft_extend"]["predicted_ms"]) == (
+        pytest.approx(2.5),
+        2.0,
+    )
+    # Without speculation one iteration is one forward pass.
+    (plain,) = scorer.score_window(WithParts(), [fpm(prefill=1, tokens=64)], 1, drop_shifted=False)
+    assert (plain["level"], plain["phase"]) == ("forward", "prefill")
 
 
 def test_summary_is_mape_with_standard_error_and_pools_exactly():
@@ -226,9 +229,7 @@ def test_summary_is_mape_with_standard_error_and_pools_exactly():
         {"status": "scored", "measured_ms": 10.0, "predicted_ms": p, "accept_length": a}
         for p, a in ((11.0, 2.0), (8.0, 3.0), (10.0, None), (13.0, 2.5))
     ]
-    one = scorer.summarize(
-        rows + [{"status": "unavailable", "measured_ms": 1.0, "predicted_ms": None}]
-    )
+    one = scorer.summarize(rows + [{"status": "unavailable", "measured_ms": 1.0, "predicted_ms": None}])
     errors = [10.0, 20.0, 0.0, 30.0]
     mape = sum(errors) / 4
     se = math.sqrt(sum((e - mape) ** 2 for e in errors) / 3 / 4)
@@ -268,12 +269,7 @@ def write_shard(root, seed, conc, window, records):
     path.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(path, "wt") as stream:
         for index, record in enumerate(records):
-            stream.write(
-                json.dumps(
-                    {"sequence": index, "received_unix_s": 100.0 + index, "fpm": record}
-                )
-                + "\n"
-            )
+            stream.write(json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": record}) + "\n")
     return path
 
 
@@ -281,19 +277,13 @@ def test_shards_filter_seed_and_window_and_verify_every_listed_hash(tmp_path):
     held = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     write_shard(tmp_path, 42, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     write_shard(tmp_path, 7, 8, "warmup", [fpm(decode=1, decode_kv=3)])
-    assert [
-        (s, c, p.name) for s, c, p in scorer.shards(tmp_path, {7}, "profiling")
-    ] == [(7, 8, "profiling.jsonl.gz")]
+    assert [(s, c, p.name) for s, c, p in scorer.shards(tmp_path, {7}, "profiling")] == [(7, 8, "profiling.jsonl.gz")]
     manifest_path = tmp_path / "step-capture" / "manifest-run.json"
     relative = "step-capture/seed7/c8/profiling.jsonl.gz"
-    manifest_path.write_text(
-        json.dumps({"shards": [{"path": relative, "sha256": "0" * 64}]})
-    )
+    manifest_path.write_text(json.dumps({"shards": [{"path": relative, "sha256": "0" * 64}]}))
     with pytest.raises(ValueError, match="checksum mismatch"):
         scorer.shards(tmp_path, {7}, "profiling")
-    manifest_path.write_text(
-        json.dumps({"shards": [{"path": relative, "sha256": scorer.sha256_file(held)}]})
-    )
+    manifest_path.write_text(json.dumps({"shards": [{"path": relative, "sha256": scorer.sha256_file(held)}]}))
     assert len(scorer.shards(tmp_path, {7}, "profiling")) == 1
     # An envelope manifest names shards under the configuration root; the tail identifies them.
     envelope = {
@@ -316,20 +306,16 @@ def test_shards_filter_seed_and_window_and_verify_every_listed_hash(tmp_path):
         scorer.shards(tmp_path, {99}, "profiling")
 
 
-def test_score_command_reports_phases_bins_gates_and_guards_merging(
-    tmp_path, monkeypatch
-):
+def test_score_command_reports_phases_bins_gates_and_guards_merging(tmp_path, monkeypatch):
     records = (
         [fpm(decode=2, decode_kv=50, wall_ms=10.0)] * 40
         + [fpm(prefill=1, tokens=2000, kv=0, wall_ms=10.0)] * 31
         + [fpm()]
     )
     write_shard(tmp_path, 7, 8, "profiling", records)
-    write_shard(
-        tmp_path, 42, 8, "profiling", [fpm(decode=2, decode_kv=50, wall_ms=100.0)]
-    )
+    write_shard(tmp_path, 42, 8, "profiling", [fpm(decode=2, decode_kv=50, wall_ms=100.0)])
     config = tmp_path / "timing.json"
-    config.write_text(json.dumps({"nextn": 3, "estimation_mode": "op_level"}))
+    config.write_text(json.dumps({"nextn": 0, "estimation_mode": "op_level"}))
     estimator = Ratio(1.08)
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator)
     out = tmp_path / "result.json"
@@ -352,21 +338,15 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(
     )
     result = json.loads(out.read_text())
     assert result["seeds"] == [7] and {"prefill", "decode"} <= set(result["phases"])
-    assert result["phases"]["decode"]["verdict"] == "fail" and result["phases"][
-        "decode"
-    ]["mape"] == pytest.approx(8.0)
+    assert result["phases"]["decode"]["verdict"] == "fail" and result["phases"]["decode"]["mape"] == pytest.approx(8.0)
     assert result["phases"]["prefill"]["verdict"] == "pass"
     assert {b["bin"] for b in result["bins"]} == {
         "decode_requests <=2",
         "prefill_tokens <=4096",
     }
-    assert (
-        estimator.queries[0]["scheduled_requests"]["num_decode_requests"] == 8
-    )  # width nextn + 1 = 4
+    assert estimator.queries[0]["scheduled_requests"]["num_decode_requests"] == 2  # width 1: not packed
     with gzip.open(tmp_path / "p.gz", "rt") as stream:
-        assert (
-            sum(1 for _ in stream) == 71 + 3 * 40
-        )  # plus three round-part rows per decode step
+        assert sum(1 for _ in stream) == 71
 
     second, diagnostic, merged = (
         tmp_path / "second.json",
@@ -420,9 +400,7 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(
             ]
         )
     with pytest.raises(ValueError, match="not held-out"):
-        scorer.main(
-            ["merge", "--result", str(diagnostic), "--label", "x", "--out", str(merged)]
-        )
+        scorer.main(["merge", "--result", str(diagnostic), "--label", "x", "--out", str(merged)])
     scorer.main(
         [
             "merge",
@@ -437,9 +415,7 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(
     )
 
 
-def test_attention_data_parallel_configs_are_rejected_until_ranks_are_joined(
-    tmp_path, monkeypatch
-):
+def test_attention_data_parallel_configs_are_rejected_until_ranks_are_joined(tmp_path, monkeypatch):
     write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     config = tmp_path / "timing.json"
     config.write_text(json.dumps({"nextn": 0, "attention_dp": 2}))
@@ -468,18 +444,11 @@ def make_run(tmp_path, times):
     run = tmp_path / "run"
     (run / "s7").mkdir(parents=True)
     (run / "s7" / "benchmark.log").write_text(CLIENT_LOG)
-    (run / "point.sh").write_text(
-        "POINT_ID=447794\nSKU=h200\nTP=2\nEP=2\nGPUS=2\nCONC=8\n"
-    )
+    (run / "point.sh").write_text("POINT_ID=447794\nSKU=h200\nTP=2\nEP=2\nGPUS=2\nCONC=8\n")
     with (run / "fpm.jsonl").open("w") as stream:
         for index, (t, wall, busy) in enumerate(times):
-            record = fpm(decode=1 if busy else 0, decode_kv=2 if busy else 0) | {
-                "wall_time": wall
-            }
-            stream.write(
-                json.dumps({"sequence": index, "received_unix_s": t, "fpm": record})
-                + "\n"
-            )
+            record = fpm(decode=1 if busy else 0, decode_kv=2 if busy else 0) | {"wall_time": wall}
+            stream.write(json.dumps({"sequence": index, "received_unix_s": t, "fpm": record}) + "\n")
     return run
 
 
@@ -499,10 +468,7 @@ def test_builder_splits_windows_and_counts_what_it_does_not_keep(tmp_path):
         ("warmup", 1),
         ("profiling", 2),
     }
-    assert (
-        summary["idle_records_dropped"] == 1
-        and summary["busy_records_outside_windows"] == 2
-    )
+    assert summary["idle_records_dropped"] == 1 and summary["busy_records_outside_windows"] == 2
     assert summary["conc"] == "8"
     shard = tmp_path / "out" / "step-capture" / "seed7" / "c8" / "profiling.jsonl.gz"
     rows = scorer.score_window(Ratio(), scorer.read_shard(shard), 1, drop_shifted=False)
@@ -516,9 +482,7 @@ def test_builder_splits_windows_and_counts_what_it_does_not_keep(tmp_path):
 
 def test_builder_rejects_unusable_runs_with_clear_errors(tmp_path):
     (tmp_path / "s7").mkdir()
-    (tmp_path / "s7" / "benchmark.log").write_text(
-        "10:00:00.000 INFO Credit phase start: warmup\n"
-    )
+    (tmp_path / "s7" / "benchmark.log").write_text("10:00:00.000 INFO Credit phase start: warmup\n")
     (tmp_path / "fpm.jsonl").write_text("")
     (tmp_path / "point.sh").write_text("CONC=1\n")
     with pytest.raises(ValueError, match="No finished AgentX profiling window"):
@@ -528,7 +492,8 @@ def test_builder_rejects_unusable_runs_with_clear_errors(tmp_path):
         builder.build(tmp_path, tmp_path / "out")
     log = tmp_path / "bad.log"
     log.write_text(
-        "Credit phase start: warmup\nCredit phase start: profiling\nPhaseRecordsStats(phase_name='profiling', start_ns=1, requests_end_ns=2)\n"
+        "Credit phase start: warmup\nCredit phase start: profiling\n"
+        "PhaseRecordsStats(phase_name='profiling', start_ns=1, requests_end_ns=2)\n"
     )
     with pytest.raises(ValueError, match="HH:MM:SS"):
         builder.client_windows(log)

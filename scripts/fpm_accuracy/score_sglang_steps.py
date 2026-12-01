@@ -36,12 +36,20 @@ from scripts.release.package_identity import runtime_module
 
 SCHEMA = "aisim.sglang-step-accuracy/v1"
 PHASES = ("prefill", "decode", "mixed", "verify", "draft", "draft_extend")
-# The three parts of a speculative decode round, which SGLang records as one iteration: the device-time category
-# of the recording, and the pattern of the estimator's operation names that belong to it.
-MTP_PHASES = {
-    "verify": ("target_verify", r"generation_"),
-    "draft": ("eagle_draft", r"draft_.*_decode_"),
-    "draft_extend": ("eagle_draft_extend", r"draft_.*_extend_"),
+# SGLang records one iteration per scheduler step. With speculation on, an iteration holds several forward passes.
+# The AISimLab step phases are per forward pass (EXTEND -> prefill, TARGET_VERIFY -> verify, the draft worker's decode
+# -> draft, DRAFT_EXTEND -> draft_extend): each is the recording's device time of one category against the
+# estimator's operations whose names match a pattern (``estimate_forward_pass_detailed``).
+FORWARDS = {
+    "decode": (
+        ("verify", "target_verify", r"generation_"),
+        ("draft", "eagle_draft", r"draft_.*_decode_"),
+        ("draft_extend", "eagle_draft_extend", r"draft_.*_extend_"),
+    ),
+    "prefill": (
+        ("prefill", "extend", r"context_"),
+        ("draft_extend", "eagle_draft_extend", r"draft_.*_prefill_"),
+    ),
 }
 # A phase passes up to its nominal gate plus this many points (owner decision for the Qwen3.8 campaign).
 PASS_MARGIN_POINTS = 1.0
@@ -184,7 +192,9 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
     ``width`` is the verification width ``nextn + 1`` of the timing configuration. A decode or mixed step whose
     recorded ``spec_num_draft_tokens`` (when the capture carries it) differs from it was captured with other
     speculation than the model is configured for, so it is ``invalid`` instead of priced at the wrong width.
-    A scored speculative decode round adds one row per part (verify, draft, draft_extend).
+    Without speculation each iteration is one forward pass and its row is at ``level`` ``forward``. With speculation
+    the iteration row is at ``level`` ``iteration`` (the recorded ``wall_time``, which E2E latency is made of), and a
+    scored prefill or decode iteration adds one ``forward`` row per forward pass it holds (see ``FORWARDS``).
     """
     flags = shifted(records, width > 1) if drop_shifted else [False] * len(records)
     rows = []
@@ -197,6 +207,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
         decoders = s["num_decode_requests"] * max(width, 1)
         row = {
             "index": index,
+            "level": "iteration" if width > 1 else "forward",
+            "kind": phase,
             "phase": phase,
             "batch_size": s["num_prefill_requests"] + s["num_decode_requests"],
             "num_tokens": s["sum_prefill_tokens"] + (decoders if phase != "mixed" else s["num_decode_requests"]),
@@ -227,38 +239,44 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
                 rows.append({**row, "status": "unavailable", "reason": f"estimate {predicted!r} is not positive"})
             else:
                 rows.append({**row, "status": "scored", "predicted_ms": predicted})
-                if phase == "decode" and width > 1:
-                    rows += round_parts(estimator, fpm, row, width, phase_ops)
+                if width > 1 and phase in FORWARDS:
+                    rows += forward_rows(estimator, fpm, row, width, phase_ops)
     return rows
 
 
-def round_parts(estimator, fpm, parent, width, phase_ops):
-    """Rows for the verify, draft and draft-extend parts of one scored speculative decode round.
+def forward_rows(estimator, fpm, iteration, width, phase_ops):
+    """Rows for the forward passes of one scored speculative iteration, one per ``FORWARDS`` entry of its kind.
 
-    Measured is the recording's device time of the part's category. Predicted is the sum of the estimator's
-    operations whose names match the part's pattern (``estimate_forward_pass_detailed``); an estimator without that
-    breakdown, or a breakdown with no matching operation, leaves the part ``unavailable``.
+    Measured is the recording's device time of the forward's category. Predicted is the sum of the estimator's
+    operations whose names match the forward's pattern; an estimator without that breakdown, or a breakdown with no
+    matching operation, leaves the forward ``unavailable``.
     """
-    patterns = {phase: re.compile((phase_ops or {}).get(phase, default)) for phase, (_, default) in MTP_PHASES.items()}
-    categories = parent["categories"] or {}
+    overrides = phase_ops or {}
+    categories = iteration["categories"] or {}
     try:
         detail = estimator.estimate_forward_pass_detailed([query(fpm, width)])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
     except (AttributeError, KeyError, ValueError, RuntimeError, TypeError):
         operations = None
     rows = []
-    for phase, (category, _) in MTP_PHASES.items():
-        part = {**parent, "phase": phase, "predicted_ms": None, "parent_phase": "decode"}
+    for phase, category, default in FORWARDS[iteration["kind"]]:
+        part = {
+            **iteration,
+            "level": "forward",
+            "phase": phase,
+            "predicted_ms": None,
+            "iteration_phase": iteration["kind"],
+        }
         if category not in categories:
             rows.append({**part, "measured_ms": None, "status": "invalid", "reason": f"no {category} device time"})
             continue
         part["measured_ms"] = categories[category] * 1e3
-        matched = [o["latency_ms"] for o in operations or [] if patterns[phase].match(o["name"])]
+        pattern = re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
+        matched = [o["latency_ms"] for o in operations or [] if pattern.match(o["name"])]
         if not matched:
-            reason = "prediction_unsupported:mtp_phase_breakdown"
-            rows.append({**part, "status": "unavailable", "reason": reason})
+            rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:mtp_phase_breakdown"})
         elif not (part["measured_ms"] > 0 and sum(matched) > 0):
-            rows.append({**part, "status": "invalid", "reason": "non-positive part time"})
+            rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
         else:
             rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
     return rows
@@ -272,7 +290,7 @@ def _bin(value, edges):
 
 
 def bin_label(row):
-    if row["phase"] in ("decode", "verify", "draft", "draft_extend"):
+    if row["kind"] == "decode":
         return "decode_requests " + _bin(row["decode_requests"], DECODE_BINS)
     return "prefill_tokens " + _bin(row["prefill_tokens"], PREFILL_BINS)
 
@@ -371,13 +389,14 @@ def parse_gates(values):
 
 
 def parse_phase_ops(values):
-    """``phase=regex`` overrides for the operation-name patterns of the speculative round parts."""
+    """``<iteration>:<phase>=regex`` overrides for the operation-name patterns of the forward passes."""
+    known = {f"{kind}:{phase}" for kind, entries in FORWARDS.items() for phase, _, _ in entries}
     patterns = {}
     for item in values or []:
-        phase, _, pattern = item.partition("=")
-        if phase not in MTP_PHASES or not pattern:
-            raise ValueError(f"--mtp-phase-ops expects <{'|'.join(MTP_PHASES)}>=<regex>, got {item!r}")
-        patterns[phase] = re.compile(pattern).pattern
+        key, _, pattern = item.partition("=")
+        if key not in known or not pattern:
+            raise ValueError(f"--mtp-phase-ops expects <{'|'.join(sorted(known))}>=<regex>, got {item!r}")
+        patterns[key] = re.compile(pattern).pattern
     return patterns
 
 
@@ -390,7 +409,7 @@ def score(args):
     gates = parse_gates(args.gate)
     phase_ops = parse_phase_ops(args.mtp_phase_ops)
     seeds = set(args.seeds)
-    groups = defaultdict(list)  # (seed, conc, phase) -> rows
+    groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
     manifest_hashes = {}
     for seed, conc, path in shards(args.shards, seeds, args.window):
@@ -401,22 +420,27 @@ def score(args):
         manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
         for row in score_window(estimator, records, width, drop_shifted=drop, phase_ops=phase_ops):
             row.update(seed=seed, conc=conc, lanes=conc)
-            row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{row['phase']}"
-            groups[(seed, conc, row["phase"])].append(row)
+            name = row["phase"] if row["level"] == "forward" else f"iteration_{row['phase']}"
+            row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{name}"
+            groups[(row["level"], seed, conc, row["phase"])].append(row)
             pairs.append(row)
     cells = []
-    for (seed, conc, phase), rows in sorted(groups.items()):
-        cells.append({"seed": seed, "conc": conc, "phase": phase, **summarize(rows)})
-    by_phase = {}
-    for phase in PHASES:
-        selected = [c for c in cells if c["phase"] == phase]
-        if selected:
-            by_phase[phase] = pool(selected)
-            by_phase[phase]["verdict"] = verdict(by_phase[phase], gates.get(phase), args.min_steps)
-            by_phase[phase].update(gate_fields(by_phase[phase], gates.get(phase)))
+    for (level, seed, conc, phase), rows in sorted(groups.items()):
+        cells.append({"level": level, "seed": seed, "conc": conc, "phase": phase, **summarize(rows)})
+
+    def by_level(level, judged):
+        out = {}
+        for phase in PHASES:
+            selected = [c for c in cells if c["level"] == level and c["phase"] == phase]
+            if selected:
+                out[phase] = pool(selected)
+                out[phase]["verdict"] = verdict(out[phase], gates.get(phase) if judged else None, args.min_steps)
+                out[phase].update(gate_fields(out[phase], gates.get(phase) if judged else None))
+        return out
+
     bins = defaultdict(list)
     for row in pairs:
-        bins[(row["phase"], bin_label(row))].append(row)
+        bins[(row["level"], row["phase"], bin_label(row))].append(row)
     result = {
         "schema": SCHEMA,
         "label": args.cell,
@@ -430,9 +454,10 @@ def score(args):
         },
         "gates_percent": gates,
         "min_steps": args.min_steps,
-        "phases": by_phase,
+        "phases": by_level("forward", True),
+        "iterations": by_level("iteration", False),
         "cells": cells,
-        "bins": [{"phase": p, "bin": b, **summarize(r)} for (p, b), r in sorted(bins.items())],
+        "bins": [{"level": lv, "phase": p, "bin": b, **summarize(r)} for (lv, p, b), r in sorted(bins.items())],
     }
     Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
     if args.pairs_out:
@@ -459,21 +484,27 @@ def merge(args):
     if (seeds != (HELD_OUT_SEED,) or window != "profiling") and not args.allow_diagnostic:
         raise ValueError(f"Merge inputs are not held-out profiling results (seeds {list(seeds)}, {window})")
     gates = parse_gates(args.gate)
-    pooled = {}
-    for phase in PHASES:
-        selected = [r["phases"][phase] for r in results if phase in r["phases"]]
-        if selected:
-            pooled[phase] = pool(selected)
-            pooled[phase]["verdict"] = verdict(pooled[phase], gates.get(phase), args.min_steps)
-            pooled[phase].update(gate_fields(pooled[phase], gates.get(phase)))
-            pooled[phase]["cells"] = [r["label"] for r in results if phase in r["phases"]]
+
+    def pooled_level(key, judged):
+        pooled = {}
+        for phase in PHASES:
+            selected = [r[key][phase] for r in results if phase in r.get(key, {})]
+            if selected:
+                pooled[phase] = pool(selected)
+                gate = gates.get(phase) if judged else None
+                pooled[phase]["verdict"] = verdict(pooled[phase], gate, args.min_steps)
+                pooled[phase].update(gate_fields(pooled[phase], gate))
+                pooled[phase]["cells"] = [r["label"] for r in results if phase in r.get(key, {})]
+        return pooled
+
     out = {
         "schema": SCHEMA,
         "label": args.label,
         "seeds": list(seeds),
         "window": window,
         "pooled_from": labels,
-        "phases": pooled,
+        "phases": pooled_level("phases", True),
+        "iterations": pooled_level("iterations", False),
     }
     Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
     return out
@@ -518,9 +549,11 @@ def main(argv=None):
     pooled.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     result = score(args) if args.command == "score" else merge(args)
-    for phase, item in result["phases"].items():
-        bias = item["signed_bias"] or 0
-        print(f"{result['label']:28} {phase:8} MAPE {_fmt(item):34} bias {bias:+.2f} %  {item['verdict']}")
+    for level in ("phases", "iterations"):
+        for phase, item in result[level].items():
+            bias = item["signed_bias"] or 0
+            name = phase if level == "phases" else f"iteration {phase}"
+            print(f"{result['label']:28} {name:18} MAPE {_fmt(item):34} bias {bias:+.2f} %  {item['verdict']}")
     return 0
 
 

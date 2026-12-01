@@ -224,10 +224,15 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   round is one recorded iteration), mixed steps, and the `verify`, `draft` and `draft_extend` parts of each scored
   speculative round are scored separately, with MAPE, standard error `std / sqrt(n)`,
   signed bias, median and p90, and bins by batch size and prefill tokens. Idle heartbeats are not steps.
-- The parts of a speculative round are the recording's `target_verify`, `eagle_draft` and `eagle_draft_extend`
-  device time, against the sum of the estimator's operations (`estimate_forward_pass_detailed`) whose names match
-  `generation_`, `draft_.*_decode_` and `draft_.*_extend_` (override with `--mtp-phase-ops phase=regex`). An
-  estimator without that breakdown leaves the part `unavailable`.
+- Phases are per forward pass, as AISimLab defines them. Without speculation an iteration is one forward pass
+  (`prefill`, `decode`, `mixed`). With speculation an iteration holds several, so the scorer reports two levels: the
+  `phases` (forward level) are `prefill` (the `extend` device-time category), `verify` (`target_verify`), `draft`
+  (`eagle_draft`) and `draft_extend` (`eagle_draft_extend`, from prefill and decode iterations), each against the
+  sum of the estimator's operations (`estimate_forward_pass_detailed`) whose names match `context_`,
+  `generation_`, `draft_.*_decode_` and `draft_.*_extend_` or `draft_.*_prefill_`; the `iterations` are the
+  recorded `wall_time` of whole prefill, decode and mixed iterations, which latency is made of, reported but not
+  gated. Override a pattern with `--mtp-phase-ops <prefill|decode>:<phase>=regex`; an estimator without the
+  breakdown leaves the forward pass `unavailable`.
 - Every step row carries its AISimLab step inputs (`phase`, `batch_size`, `num_tokens`, `context_len`, `lanes`,
   `num_draft_tokens`, `accept_len`) and a unique `case_id` in `--pairs-out`.
 - `--gate` takes the nominal gate; a phase passes up to the gate plus one point, and the result keeps both.
