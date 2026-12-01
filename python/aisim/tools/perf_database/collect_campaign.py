@@ -53,6 +53,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -347,6 +348,24 @@ def _native_plan_matches(directory: Path, shard: Shard, backend: str, sm: int | 
     )
 
 
+def _publish_native_plan(directory: Path, plan: Plan, shard: Shard) -> None:
+    path = directory / NATIVE_PLAN_FILENAME
+    if not path.exists():
+        with tempfile.TemporaryDirectory(dir=directory, prefix=f".{NATIVE_PLAN_FILENAME}.") as temporary:
+            staging = Path(temporary) / NATIVE_PLAN_FILENAME
+            with staging.open("w") as stream:
+                json.dump(_native_plan_identity(plan, shard), stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish complete bytes without replacing a competing writer's identity.
+            try:
+                os.link(staging, path)
+            except FileExistsError:
+                pass
+    if not _native_plan_matches(directory, shard, plan.backend, plan.sm):
+        raise SystemExit(f"{shard.key}: native shard plan mismatch or missing identity; use a new output directory")
+
+
 def _validate_native_journal_namespace(directory: Path, shard: Shard, backend: str) -> None:
     """Common journals use absolute paths, unlike native per-case receipts."""
     from collector.helper import PERF_TRANSACTION_FILENAME, SIDECAR_TRANSACTION_FILENAME
@@ -425,10 +444,7 @@ def run_shard(
         _validate_native_journal_namespace(d, shard, plan.backend)
         if shard_state(root, shard, plan.backend, sm=plan.sm) == "plan-mismatch":
             raise SystemExit(f"{shard.key}: native shard plan mismatch or missing identity; use a new output directory")
-        identity_path = d / NATIVE_PLAN_FILENAME
-        if not identity_path.exists():
-            with identity_path.open("x") as stream:
-                json.dump(_native_plan_identity(plan, shard), stream, sort_keys=True)
+        _publish_native_plan(d, plan, shard)
     name = f"{'f' if mode == 'finalize' else 'c'}_{plan.backend}_{shard.op}_{shard.name}"
     cmd = docker_argv(
         plan,

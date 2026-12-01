@@ -610,6 +610,88 @@ def test_native_shard_done_requires_its_phase_table(tmp_path, monkeypatch, publi
     assert (out / ".ckpt").is_dir()
 
 
+@pytest.mark.parametrize("interruption", ["write", "publish"])
+def test_native_plan_interruption_leaves_campaign_retryable(tmp_path, monkeypatch, interruption):
+    from types import SimpleNamespace
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", model_path="moonshotai/Kimi-K3.1-Pro")
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    identity_path = out / c.NATIVE_PLAN_FILENAME
+
+    def interrupt_write(_identity, stream, **_kwargs):
+        stream.write('{"backend":')
+        raise InterruptedError("interrupted identity write")
+
+    def interrupt_publish(*_args):
+        raise InterruptedError("interrupted identity publication")
+
+    with monkeypatch.context() as patch:
+        if interruption == "write":
+            patch.setattr(c.json, "dump", interrupt_write)
+        else:
+            patch.setattr(c.os, "link", interrupt_publish)
+        patch.setattr(c.subprocess, "run", lambda *_a, **_k: pytest.fail("launched before identity publication"))
+        with pytest.raises(InterruptedError, match="interrupted identity"):
+            c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40)
+
+    assert not identity_path.exists()
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "pending"
+    # A hard stop can also leave staging behind; it must not poison retries.
+    abandoned = out / f".{c.NATIVE_PLAN_FILENAME}.abandoned"
+    abandoned.mkdir()
+    (abandoned / c.NATIVE_PLAN_FILENAME).write_text('{"backend":')
+
+    def launch(*_args, **_kwargs):
+        assert json.loads(identity_path.read_text()) == c._native_plan_identity(plan, shard)
+        _publish_native_table(out, "generation", plan, shard)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(c, "image_digest", lambda _: "sha256:test")
+    monkeypatch.setattr(c.subprocess, "run", launch)
+    assert c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40) == 0
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "finalized"
+    assert (out / "DONE").exists()
+
+
+@pytest.mark.parametrize("matching", [False, True])
+def test_native_plan_publication_never_overwrites_concurrent_identity(tmp_path, monkeypatch, matching):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", model_path="moonshotai/Kimi-K3.1-Pro")
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    identity_path = out / c.NATIVE_PLAN_FILENAME
+    concurrent = json.dumps(c._native_plan_identity(plan if matching else replace(plan, sm=90), shard))
+    link = c.os.link
+
+    def concurrent_publish(source, destination):
+        identity_path.write_text(concurrent)
+        link(source, destination)
+
+    monkeypatch.setattr(c.os, "link", concurrent_publish)
+    monkeypatch.setattr(c, "image_digest", lambda _: "sha256:test")
+    launches = []
+
+    def launch(*_args, **_kwargs):
+        launches.append(True)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(c.subprocess, "run", launch)
+    if matching:
+        assert (
+            c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40) == 1
+        )
+    else:
+        with pytest.raises(SystemExit, match="native shard plan mismatch"):
+            c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40)
+    assert identity_path.read_text() == concurrent
+    assert bool(launches) == matching
+
+
 @pytest.mark.parametrize("phase", ["context", "generation"])
 @pytest.mark.parametrize("version_kind", ["stock", "without-local", "different-local"])
 @pytest.mark.parametrize("runtime_location", ["document", "collection"])
