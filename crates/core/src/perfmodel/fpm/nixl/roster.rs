@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use num_bigint::BigUint;
+use num_integer::Integer;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -1047,23 +1049,25 @@ fn recorded_token_state(value: &Value) -> bool {
     let Some(text) = value.as_str() else {
         return false;
     };
-    let (n, d) = text
+    let (numerator, denominator) = text
         .split_once('/')
         .map_or((text, None), |(n, d)| (n, Some(d)));
-    let Some(numerator) = n.parse::<i64>().ok().filter(|v| v.to_string() == n) else {
-        return false;
+    let magnitude = numerator.strip_prefix('-').unwrap_or(numerator);
+    let positive_decimal = |digits: &str| {
+        !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|c| c.is_ascii_digit())
     };
-    let Some(denominator) = d else {
+    if !positive_decimal(magnitude) {
+        return text == "0";
+    }
+    let Some(denominator) = denominator else {
         return true;
     };
-    let Some(divisor) = denominator
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v > 1 && v.to_string() == denominator)
-    else {
+    if denominator == "1" || !positive_decimal(denominator) {
         return false;
-    };
-    gcd(numerator.unsigned_abs(), divisor) == 1
+    }
+    let n = BigUint::parse_bytes(magnitude.as_bytes(), 10).expect("checked decimal numerator");
+    let d = BigUint::parse_bytes(denominator.as_bytes(), 10).expect("checked decimal denominator");
+    n.gcd(&d) == BigUint::from(1u8)
 }
 
 fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value, worker: bool) -> bool {

@@ -11,7 +11,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from fractions import Fraction
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -561,13 +561,19 @@ def _scheduler_copy(group: dict[str, Any]) -> dict[str, Any]:
 
 def _recorded_token_state(value: object) -> bool:
     if type(value) is int:
-        return True
+        # JSON numbers in detached archives retain signed 64-bit or unsigned 64-bit integers.
+        return -(1 << 63) <= value < 1 << 64
     if not isinstance(value, str):
         return False
-    try:
-        return str(Fraction(value)) == value
-    except (ValueError, ZeroDivisionError):
+    # The observer writes str(Fraction), never a decimal or an exponent. Check its grammar
+    # before conversion so the work is bounded by the digits actually present in the archive.
+    match = re.fullmatch(r"(0|-?[1-9][0-9]*)(?:/([1-9][0-9]*))?", value)
+    if match is None:
         return False
+    numerator, denominator = match.groups()
+    if denominator is None:
+        return True
+    return numerator != "0" and denominator != "1" and math.gcd(int(Decimal(numerator)), int(Decimal(denominator))) == 1
 
 
 def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list[str]:

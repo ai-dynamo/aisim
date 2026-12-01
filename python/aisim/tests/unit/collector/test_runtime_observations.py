@@ -7197,6 +7197,76 @@ def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observe
 
 
 @pytest.mark.parametrize(
+    "value,accepted",
+    [
+        (0, True),
+        (-1, True),
+        ("0", True),
+        ("-2", True),
+        ("-1/3", True),
+        ("9223372036854775809/9223372036854775811", True),
+        ("18446744073709551617/18446744073709551619", True),
+        ("-18446744073709551617", True),
+        ("18446744073709551618/18446744073709551620", False),
+        ("0/3", False),
+        ("2/1", False),
+        ("-0", False),
+        ("+2", False),
+        ("02/3", False),
+        ("1e1000", False),
+        ("1/0", False),
+        (1.0, False),
+        (True, False),
+    ],
+)
+def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, accepted):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    index, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    resources = validate_observations(index, launches)["tp2"]["resources"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][4]
+            layer = next(
+                name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
+            )
+            group["layer_specs"][layer]["tokens_per_state"] = value
+
+    _mutate(index, edit)
+    result = validate_observations(index, launches)["tp2"]
+    assert result["status"] == ("complete" if accepted else "incomplete"), result["diagnostics"]
+    provenance["observations_index"]["sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (index.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+    if accepted:
+        _runtime.GroupedPdObservation("decode", (saved, None, "auto"))
+        compact = _merge_resources([resources], {}, source_references=True)
+        _runtime.GroupedPdObservation("decode", (compact["runtime_memory"]["provenance"], None, "auto"))
+    else:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (saved, None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+
+
+def test_token_state_rejects_scientific_notation_before_numeric_conversion(monkeypatch):
+    from fractions import Fraction
+
+    def unexpected(*args):
+        pytest.fail("an exponent reached numeric conversion")
+
+    monkeypatch.setattr(Fraction, "__new__", unexpected)
+    monkeypatch.setattr(runtime_memory, "Decimal", unexpected, raising=False)
+    assert not runtime_memory._recorded_token_state("1e1000")
+    assert not runtime_memory._recorded_token_state("1/2e1000")
+
+
+@pytest.mark.parametrize(
     "kind,field",
     [
         ("worker", "groups"),
