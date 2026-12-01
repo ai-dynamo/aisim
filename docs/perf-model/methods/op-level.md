@@ -33,6 +33,21 @@ Data-source inheritance and empirical transfer are different. A row inherited
 from an approved measured donor is still collected data. An estimated
 cross-shape or cross-precision transfer must retain its transfer provenance.
 
+### Graph-replayed framework kernels
+
+Some small framework kernels run inside a replayed CUDA graph and no module
+table covers them, such as index copies and the logit softcap of SGLang's
+Qwen3.8-Flash-Next draft extend. A model prices them as one `ElementWise` op
+with `graph_kernel=True` and no payload (`dim_in` and `dim_out` 0). Its
+`scale_factor` is the number of kernels. Each kernel costs the system's
+`gpu.graph_kernel_latency`, whatever the batch.
+
+| System field | Unit | Meaning |
+| --- | --- | --- |
+| `gpu.graph_kernel_latency` | seconds | Time of one small kernel in a replayed CUDA graph, graph-node gap included. It is measured per GPU by timing a CUDA graph of small framework kernels. Unset falls back to `gpu.mem_empirical_constant_latency`. |
+
+These ops are tagged `empirical` and cost 0 under `SOL` and `SOL_FULL`.
+
 ### Context-attention measurement boundaries
 
 TRT-LLM `torch_flow` context-attention rows produced by `1.3.0rc20`,

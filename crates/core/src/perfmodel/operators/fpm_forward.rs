@@ -2012,6 +2012,7 @@ mod tests {
             bytes_per_token: 4096.0,
             scale_num_tokens: 1,
             seq_split: 0,
+            graph_kernel: false,
         })];
         let high = sol_op.query_totals(&db, &[16.0, 4096.0, 16384.0]).unwrap();
         assert!(
@@ -2048,6 +2049,7 @@ mod tests {
             bytes_per_token: 4096.0,
             scale_num_tokens: 1,
             seq_split: 0,
+            graph_kernel: false,
         })];
 
         // The real replay asks for (B=1, P=8066, KV=1). Its nearest raw-KV

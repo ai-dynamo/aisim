@@ -42,6 +42,12 @@ pub struct GpuSpec {
     /// Constant latency added to memory-bound ops (seconds).
     #[serde(default)]
     pub mem_empirical_constant_latency: f64,
+    /// Time one small framework kernel takes inside a replayed CUDA graph,
+    /// graph-node gap included (seconds), measured per GPU by timing a CUDA
+    /// graph of small framework kernels. Prices elementwise ops marked
+    /// `graph_kernel`. `None` falls back to `mem_empirical_constant_latency`.
+    #[serde(default)]
+    pub graph_kernel_latency: Option<f64>,
     /// HBM capacity in bytes.
     #[serde(default)]
     pub mem_capacity: Option<u64>,
@@ -308,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn graph_kernel_latency_is_optional_seconds() {
+        let yaml = |extra: &str| {
+            format!(
+                "data_dir: data\ngpu:\n  mem_bw: 1.0\n  mem_empirical_constant_latency: 3.0e-6\n{extra}\
+                 node:\n  num_gpus_per_node: 8\n  inter_node_bw: 1.0\n  intra_node_bw: 1.0\n"
+            )
+        };
+        let absent: SystemSpec = serde_yaml::from_str(&yaml("")).unwrap();
+        assert_eq!(absent.gpu.graph_kernel_latency, None);
+        let measured: SystemSpec =
+            serde_yaml::from_str(&yaml("  graph_kernel_latency: 2.2e-6\n")).unwrap();
+        assert_eq!(measured.gpu.graph_kernel_latency, Some(2.2e-6));
+        assert_eq!(measured.gpu.mem_empirical_constant_latency, 3.0e-6);
+    }
+
+    #[test]
     fn parse_gb200_rack_tier() {
         let spec = SystemSpec::load(&systems_root().join("gb200.yaml"))
             .expect("gb200.yaml parse must succeed");
@@ -330,6 +352,7 @@ mod tests {
                 mem_bw: 1.0,
                 mem_bw_empirical_scaling_factor: 1.0,
                 mem_empirical_constant_latency: 0.0,
+                graph_kernel_latency: None,
                 mem_capacity: None,
                 bfloat16_tc_flops: None,
                 int8_tc_flops: None,
@@ -370,6 +393,7 @@ mod tests {
                 mem_bw: 1.0,
                 mem_bw_empirical_scaling_factor: 1.0,
                 mem_empirical_constant_latency: 0.0,
+                graph_kernel_latency: None,
                 mem_capacity: None,
                 bfloat16_tc_flops: None,
                 int8_tc_flops: None,

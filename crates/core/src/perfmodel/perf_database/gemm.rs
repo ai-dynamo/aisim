@@ -1419,6 +1419,7 @@ mod tests {
                 mem_bw: 1.0,
                 mem_bw_empirical_scaling_factor: 1.0,
                 mem_empirical_constant_latency: 0.0,
+                graph_kernel_latency: None,
                 mem_capacity: None,
                 bfloat16_tc_flops: Some(1000.0),
                 int8_tc_flops: Some(30.0),

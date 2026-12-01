@@ -573,7 +573,9 @@ impl PyEmbedding {
 /// Element-wise memory op. The wire carries the derived
 /// `bytes_per_token = 2 * (dim_in + dim_out)` (bf16 in + out), exactly the
 /// retired `_to_opspec` derivation; `empirical_bw_scaling_factor` is
-/// accepted and dropped.
+/// accepted and dropped. `graph_kernel=True` makes `scale_factor` a count of
+/// framework kernels replayed in a CUDA graph, priced at the system's
+/// graph-kernel latency; it needs `dim_in == dim_out == 0`.
 #[pyclass(extends = PyOperation, subclass, name = "ElementWise", module = "aisim_core._native")]
 pub struct PyElementWise;
 
@@ -588,7 +590,7 @@ impl PyElementWise {
     const _ENGINE_QUERY_SHAPE: &'static str = "tokens";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, dim_in, dim_out, empirical_bw_scaling_factor=0.8, *, seq_split=1, scale_num_tokens=1))]
+    #[pyo3(signature = (name, scale_factor, dim_in, dim_out, empirical_bw_scaling_factor=0.8, *, seq_split=1, scale_num_tokens=1, graph_kernel=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -598,9 +600,10 @@ impl PyElementWise {
         empirical_bw_scaling_factor: f64,
         seq_split: u32,
         scale_num_tokens: u32,
+        graph_kernel: bool,
     ) -> PyResult<PyClassInitializer<Self>> {
         let _ = empirical_bw_scaling_factor;
-        let inner = Op::Elementwise(ElementwiseOp {
+        let op = ElementwiseOp {
             name,
             scale_factor,
             bytes_per_token: (dim_in * 2 + dim_out * 2) as f64,
@@ -611,7 +614,15 @@ impl PyElementWise {
                 scale_num_tokens
             },
             seq_split,
-        });
+            graph_kernel,
+        };
+        if graph_kernel && (dim_in != 0 || dim_out != 0) {
+            return Err(PyValueError::new_err(format!(
+                "ElementWise '{}' is a graph kernel and must have dim_in and dim_out 0, got {dim_in} and {dim_out}",
+                op.name
+            )));
+        }
+        let inner = Op::Elementwise(op);
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyElementWise))
     }
 
@@ -628,7 +639,13 @@ impl PyElementWise {
         let kwargs = PyDict::new(py);
         kwargs.set_item("seq_split", o.seq_split)?;
         kwargs.set_item("scale_num_tokens", o.scale_num_tokens)?;
+        kwargs.set_item("graph_kernel", o.graph_kernel)?;
         Ok((args, kwargs))
+    }
+
+    #[getter(_graph_kernel)]
+    fn graph_kernel(slf: PyRef<'_, Self>) -> PyResult<bool> {
+        Ok(slf.as_super().elementwise()?.graph_kernel)
     }
 
     #[getter(_scale_num_tokens)]

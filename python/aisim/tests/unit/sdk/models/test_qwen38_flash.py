@@ -7,6 +7,7 @@ vendored; these tests write a synthetic config with the published geometry.
 """
 
 import json
+import pickle
 from collections import Counter
 
 import pytest
@@ -15,6 +16,7 @@ from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel,
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.qwen38_flash import Qwen38FlashModel, ple_table_rows
+from aisim_core.sdk.operations import ElementWise
 
 pytestmark = pytest.mark.unit
 
@@ -240,15 +242,18 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
 @pytest.mark.parametrize(("nextn", "kernels"), [(3, 26), (1, 8)])
 @pytest.mark.parametrize(("database_mode", "per_kernel_ms"), [("HYBRID", 3e-3), ("SOL", 0.0)])
 def test_draft_extend_prices_its_graph_framework_kernels(checkpoint, nextn, kernels, database_mode, per_kernel_ms):
-    """The draft extend graph's framework kernels are memory ops of no payload: each
-    costs the system's constant latency (3 us in b200_sxm.yaml) at every batch, and
-    nothing under SOL. Only the decode-round draft extend runs them, and without
-    draft decodes (nextn 1) SGLang skips the 18 that capture the top-k rows."""
+    """The draft extend graph's framework kernels are graph kernels of no payload: each
+    costs the system's graph-kernel latency at every batch, and nothing under SOL.
+    b200_sxm.yaml does not record that latency yet, so each falls back to the 3 us
+    memory-op constant, the price these kernels had before. Only the decode-round
+    draft extend runs them, and without draft decodes (nextn 1) SGLang skips the 18
+    that capture the top-k rows."""
     path = checkpoint()
     model = build(path, tp=2, nextn=nextn)
     (glue,) = [s for s in _kinds(model.generation_ops, "Elementwise") if s["name"] == "draft_mtp_extend_glue"]
     assert glue["scale_factor"] == kernels
     assert glue["bytes_per_token"] == 0
+    assert glue["graph_kernel"] is True
     assert not any("glue" in op._name for op in model.context_ops)
     assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=2, nextn=0).generation_ops)
     config = ForwardPassPerfModelConfig(
@@ -285,6 +290,22 @@ def test_draft_extend_prices_its_graph_framework_kernels(checkpoint, nextn, kern
             assert latency == pytest.approx(kernels * per_kernel_ms)
     finally:
         estimator.close()
+
+
+def test_graph_kernel_flag_round_trips_and_rejects_a_payload(checkpoint):
+    model = build(checkpoint(), tp=2, nextn=3)
+    (glue,) = [op for op in model.generation_ops if op._name == "draft_mtp_extend_glue"]
+    restored = pickle.loads(pickle.dumps(glue))
+    assert type(restored) is type(glue)
+    assert restored._graph_kernel is True
+    assert restored._spec_json() == glue._spec_json()
+    # Ordinary element-wise ops keep their wire form: no graph_kernel key.
+    norm = ElementWise("norm", 1, 4, 4, 0.8)
+    assert norm._graph_kernel is False
+    assert "graph_kernel" not in json.loads(norm._spec_json())["Elementwise"]
+    assert pickle.loads(pickle.dumps(norm))._spec_json() == norm._spec_json()
+    with pytest.raises(ValueError, match="dim_in and dim_out 0"):
+        ElementWise("glue", 26, 4, 0, graph_kernel=True)
 
 
 def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):

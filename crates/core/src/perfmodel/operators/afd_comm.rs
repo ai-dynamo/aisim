@@ -625,6 +625,7 @@ impl AfdCombineOp {
             bytes_per_token: 2.0 * total_bytes.div_ceil(2) as f64,
             scale_num_tokens: 1,
             seq_split: 1,
+            graph_kernel: false,
         };
         let result = twin.query(db, 1)?;
         Ok(PerformanceResult::with_energy(
@@ -1074,6 +1075,7 @@ mod tests {
             bytes_per_token: 2_867_200.0,
             scale_num_tokens: 1,
             seq_split: 1,
+            graph_kernel: false,
         };
         let twin_result = expected_twin.query(&db, 1).expect("twin query");
         assert!(

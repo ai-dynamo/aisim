@@ -139,7 +139,9 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   tail-appended `linear_attention_backend` (a positional bincode op-layout
 //   change; the serde default covers JSON only) and `EngineConfig` the
 //   engine-wide SGLang `linear_attention_prefill_backend` and
-//   `linear_attention_decode_backend` selectors for identity.
+//   `linear_attention_decode_backend` selectors for identity. It also gives
+//   `ElementwiseOp` a tail-appended `graph_kernel` flag, always carried by
+//   bincode and omitted from JSON when false.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
 
 /// Static engine identity and setup information carried by an

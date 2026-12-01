@@ -58,9 +58,12 @@ from aisim_core.sdk.utils import _get_language_quantization_config
 # with the graph-node gap before it, the set takes 55-60 us per replay on B200 and
 # GB300 TP1 and 60-75 us on B300 and H200 (aisim-data-internal
 # 639a307567bb5e1b35693815f83b8425c25cbf98,
-# evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys). They are priced at
-# the system's per-kernel ``mem_empirical_constant_latency`` (3 us): about 78 us, so 20 us high
-# on B200 and GB300 TP1 and close where the graph runs more glue kernels.
+# evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys), about 2.1-2.4 us
+# per kernel. Each is priced at the system's ``graph_kernel_latency`` (a replayed
+# graph kernel, node gap included, measured per GPU). Until a
+# system YAML records it, the price falls back to ``mem_empirical_constant_latency``
+# (3 us): about 78 us, so 20 us high on B200 and GB300 TP1 and close where the
+# graph runs more glue kernels.
 _DRAFT_EXTEND_GLUE_KERNELS = 26
 _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 
@@ -435,11 +438,11 @@ class Qwen38FlashModel(Qwen35Model):
             # Logits only for each request's last accepted token.
             draft.append(self._token_scaled(op, 1, width) if op._name.endswith("_logits_gemm") else op)
         # The graph's framework kernels (see _DRAFT_EXTEND_GLUE_KERNELS): launch-bound,
-        # so each is one memory op of no payload, the system's constant latency.
+        # so each costs the system's graph-kernel latency, whatever the batch.
         glue = (
             _DRAFT_EXTEND_GLUE_KERNELS if nextn > 1 else _DRAFT_EXTEND_GLUE_KERNELS - _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS
         )
-        draft.append(ops.ElementWise("draft_mtp_extend_glue", glue, 0, 0))
+        draft.append(ops.ElementWise("draft_mtp_extend_glue", glue, 0, 0, graph_kernel=True))
         if nextn > 1:
             decode = self._mtp_layer_ops("draft_mtp_decode", context=False, role="mtp_draft", count=nextn - 1)
             draft.extend(self._token_scaled(op, 1, width) for op in decode)

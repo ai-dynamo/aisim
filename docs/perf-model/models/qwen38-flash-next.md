@@ -71,10 +71,13 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
 - the 26 framework kernels of the draft-extend CUDA graph that no module
   table covers (the capture of the extend's QSA top-k rows that the draft
   decodes reuse, the logits row gathers and softcap, copies), each at the
-  system's `mem_empirical_constant_latency`. That constant prices these
-  graph-replayed kernels about 20 us high per round on B200 and GB300 TP1.
-  At `nextn` 1 there are no draft decodes and SGLang skips the 18 top-k
-  capture kernels, so 8 remain (not measured);
+  system's
+  [`gpu.graph_kernel_latency`](../methods/op-level.md#graph-replayed-framework-kernels).
+  nsys shows about 2.1-2.4 us per kernel, graph-node gap included. No shipped
+  system records this latency yet, so each kernel costs the 3 us
+  `mem_empirical_constant_latency`, about 20 us high per round on B200 and
+  GB300 TP1. At `nextn` 1 there are no draft decodes and SGLang skips the 18
+  top-k capture kernels, so 8 remain (not measured);
 - `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reuses
   the target top-k and skips the indexer (role `mtp_draft`).
 

@@ -4505,6 +4505,7 @@ pub(crate) mod tests {
                 bytes_per_token: 8192.0,
                 scale_num_tokens: 1,
                 seq_split: 1,
+                graph_kernel: false,
             }),
             Op::Gemm(GemmOp {
                 name: "qkv_gemm".into(),
@@ -4544,6 +4545,7 @@ pub(crate) mod tests {
                 bytes_per_token: 8192.0,
                 scale_num_tokens: 1,
                 seq_split: 1,
+                graph_kernel: false,
             }),
             Op::GenerationAttention(GenerationAttentionOp {
                 name: "generation_attention".into(),
@@ -4623,6 +4625,7 @@ pub(crate) mod tests {
                 bytes_per_token: 8192.0,
                 scale_num_tokens: 1,
                 seq_split: 1,
+                graph_kernel: false,
             })
         };
         let mut engine = fixture_engine_config(None);
@@ -5753,6 +5756,7 @@ pub(crate) mod tests {
                 bytes_per_token: 8192.0,
                 scale_num_tokens: 1,
                 seq_split: 1,
+                graph_kernel: false,
             })
         };
         let stage = |is_context, bounded| {

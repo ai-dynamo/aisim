@@ -1046,6 +1046,7 @@ pub(crate) mod energy_test_fixtures {
                 mem_bw: 7.7e12,
                 mem_bw_empirical_scaling_factor: 0.92,
                 mem_empirical_constant_latency: 2e-6,
+                graph_kernel_latency: None,
                 mem_capacity: None,
                 bfloat16_tc_flops: Some(2.25e15),
                 int8_tc_flops: Some(4.5e15),

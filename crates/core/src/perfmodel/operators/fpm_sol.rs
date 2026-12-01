@@ -116,7 +116,11 @@ pub(crate) fn op_sol_latency_ms(
         )),
         Op::Gemm(o) => Ok(gemm_sol(o, spec, x)),
         Op::Embedding(o) => Ok(embedding_sol(o, spec, x)),
-        Op::Elementwise(o) => Ok(elementwise_sol(o, spec, x)),
+        Op::Elementwise(o) => {
+            // A graph-kernel op has no payload, so its SOL time is 0.
+            o.validate()?;
+            Ok(elementwise_sol(o, spec, x))
+        }
         Op::ContextAttention(o) => Ok(context_attention_sol(o, spec, batch, s, prefix)),
         Op::GenerationAttention(o) => Ok(generation_attention_sol(o, spec, batch, s)),
         Op::Dsv41Attention(o) => Ok(o.sol(spec, batch, s, prefix)?.latency_ms),
@@ -866,6 +870,7 @@ mod tests {
             bytes_per_token: 8192.0,
             scale_num_tokens: 1,
             seq_split: 1,
+            graph_kernel: false,
         };
         // Elementwise FLOORS first (Python `x //= scale_num_tokens` fires
         // even at divisor 1): 10.5 -> 10 tokens — the OPPOSITE rounding
@@ -1101,6 +1106,7 @@ mod tests {
                 bytes_per_token: bpt,
                 scale_num_tokens: 1,
                 seq_split: 1,
+                graph_kernel: false,
             })
         };
         let overlap = Op::Overlap(crate::operators::OverlapOp::new(

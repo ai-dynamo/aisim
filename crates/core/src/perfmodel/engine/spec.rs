@@ -312,6 +312,7 @@ pub(crate) mod tests {
             bytes_per_token: 8192.0,
             scale_num_tokens: 1,
             seq_split: 1,
+            graph_kernel: false,
         }
     }
 
