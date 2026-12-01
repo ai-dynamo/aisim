@@ -1,10 +1,10 @@
 {
   "base_commit": "b7bd9b9849589a302c4945b20847b3ea4b186d2a",
-  "reviewed_commit": "0ed82d42863ffacd403ddc99c1c844bc97e9b1ec",
+  "reviewed_commit": "332b03d5d76808136a0d164fa04ff055e5501cee",
   "dynamo_runtime_scheduler_commit": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
   "source_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
-  "source_validator_sha256": "0a6bb362d30a35e71eb5a04ca869f0df19d276084d26ec078cb3397f92e1a72e",
-  "release_wheel_sha256": "42d5f6b5759633dd801f189406a327cb8e19d976a4152dc85681ba6fd071e256",
+  "source_validator_sha256": "0ce51d3a852a55cf8317d660ff051afeaba91ae937951e247219f680d4a000e8",
+  "release_wheel_sha256": "85d4c64dfde31f63d12e0e5c2e9564833009dd5c5da9b33a9af9e8d2bc2638a8",
   "scenarios": {
     "parked-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,16],[0,16]],[[0,96],[0,96]],[[16,16],[16,16]],[[32,64],[32,64]],[[96,32],[96,64],[96,96],[96,224]]]},
     "split-and-rejoin-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,32],[0,32]],[[32,16]],[[32,32]],[[0,96],[0,96]],[[48,48],[64,32]],[[96,32],[96,64],[96,96],[96,224]]]},
@@ -187,7 +187,13 @@
           "real_seed_port_source": "ai-dynamo/dynamo@99dae1f53e5a0534c274223ff9daa97f0b1fc2ea instrumented_scheduler._bench_realseed_*",
           "runtime_scheduler_revision": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
           "runtime_source_manifest_sha256": "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
-        }
+        },
+        "gpu_count": 4,
+        "gpu_seconds": null,
+        "gpu_type": "NVIDIA GB300",
+        "gpu_wall_seconds": null,
+        "slurm_allocation_sha256": "bebc8871f21506707b5fdc384cfa9a6710bf954efd8e5e96edf4c2bf81455421",
+        "slurm_job_id": "1936972"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -272,7 +278,13 @@
           "real_seed_port_source": "ai-dynamo/dynamo@99dae1f53e5a0534c274223ff9daa97f0b1fc2ea instrumented_scheduler._bench_realseed_*",
           "runtime_scheduler_revision": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
           "runtime_source_manifest_sha256": "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
-        }
+        },
+        "gpu_count": 4,
+        "gpu_seconds": null,
+        "gpu_type": "NVIDIA GB300",
+        "gpu_wall_seconds": null,
+        "slurm_allocation_sha256": "8765959b0bd28034de1bbf221664d474ab9fabb6a3f8d92227e57fc39aed17db",
+        "slurm_job_id": "1838739"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -350,7 +362,13 @@
           "real_seed_port_source": "ai-dynamo/dynamo@99dae1f53e5a0534c274223ff9daa97f0b1fc2ea instrumented_scheduler._bench_realseed_*",
           "runtime_scheduler_revision": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
           "runtime_source_manifest_sha256": "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
-        }
+        },
+        "gpu_count": 4,
+        "gpu_seconds": null,
+        "gpu_type": "NVIDIA GB300",
+        "gpu_wall_seconds": null,
+        "slurm_allocation_sha256": "8765959b0bd28034de1bbf221664d474ab9fabb6a3f8d92227e57fc39aed17db",
+        "slurm_job_id": "1838739"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -435,7 +453,13 @@
           "real_seed_port_source": "ai-dynamo/dynamo@99dae1f53e5a0534c274223ff9daa97f0b1fc2ea instrumented_scheduler._bench_realseed_*",
           "runtime_scheduler_revision": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
           "runtime_source_manifest_sha256": "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
-        }
+        },
+        "gpu_count": 4,
+        "gpu_seconds": null,
+        "gpu_type": "NVIDIA GB300",
+        "gpu_wall_seconds": null,
+        "slurm_allocation_sha256": "bebc8871f21506707b5fdc384cfa9a6710bf954efd8e5e96edf4c2bf81455421",
+        "slurm_job_id": "1936972"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -513,7 +537,13 @@
           "real_seed_port_source": "ai-dynamo/dynamo@99dae1f53e5a0534c274223ff9daa97f0b1fc2ea instrumented_scheduler._bench_realseed_*",
           "runtime_scheduler_revision": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
           "runtime_source_manifest_sha256": "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
-        }
+        },
+        "gpu_count": 4,
+        "gpu_seconds": null,
+        "gpu_type": "NVIDIA GB300",
+        "gpu_wall_seconds": null,
+        "slurm_allocation_sha256": "699719e153ade704437a7590d7df746d1e7ede67000465367a603a24c894baca",
+        "slurm_job_id": "1936467"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -591,7 +621,13 @@
           "real_seed_port_source": "ai-dynamo/dynamo@99dae1f53e5a0534c274223ff9daa97f0b1fc2ea instrumented_scheduler._bench_realseed_*",
           "runtime_scheduler_revision": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
           "runtime_source_manifest_sha256": "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
-        }
+        },
+        "gpu_count": 4,
+        "gpu_seconds": null,
+        "gpu_type": "NVIDIA GB300",
+        "gpu_wall_seconds": null,
+        "slurm_allocation_sha256": "699719e153ade704437a7590d7df746d1e7ede67000465367a603a24c894baca",
+        "slurm_job_id": "1936467"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -659,5 +695,5 @@
     }
   },
   "base_native_source_sha256": "d0a84677d54af47661929cfa4946f02c0c8dbd3dc2e48df0258912c47cc3ccab",
-  "source_native_source_sha256": "9ce839dee77351461f165932179e8a46964ac667a5dd45547bef1b25050831f6"
+  "source_native_source_sha256": "c5526d45839e60c799da0d7e0cc5d608ba854c95798555f85a73ebba19966ee4"
 }

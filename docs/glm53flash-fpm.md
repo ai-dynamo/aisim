@@ -214,6 +214,11 @@ this producer. The cell selects these rules, not the artifact:
   Scheduled decode variance uses their KV context lengths at that step.
   For discarded prefill forwards, terminal chunks and their earlier
   continuations constrain which full prompts contributed to each variance.
+  When later forwards schedule the next chunks of requests from the same
+  earlier forward, the combined count of those chunks for each prompt
+  length cannot exceed the number of requests of that length in the earlier
+  forward. An unfinished request can continue again from its new offset. See
+  [test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward](../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py#L1300).
   At any offset the chunks covering that token need distinct requests.
   The reader uses each whole forward's variance to constrain the lengths of
   those requests, including when other chunks in the forward cover different

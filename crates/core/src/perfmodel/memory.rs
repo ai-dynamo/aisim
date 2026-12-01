@@ -687,6 +687,19 @@ mod tests {
                 req.cuda_graph_reserved_bytes
             );
 
+            req.engine.parallel.tp_size = 4;
+            req.engine.parallel.dcp_size = Some(2);
+            req.engine.kv_block_size = Some(64);
+            let explicit = estimate_kwargs(py, &req)?;
+            assert_eq!(explicit.get_item("dcp_size")?.unwrap().extract::<u32>()?, 2);
+            assert_eq!(
+                explicit
+                    .get_item("scheduler_block_size")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                64
+            );
+
             let breakdown = PyDict::new(py);
             breakdown.set_item("weights_bytes", 100_u64)?;
             breakdown.set_item("activations_bytes", 20_u64)?;

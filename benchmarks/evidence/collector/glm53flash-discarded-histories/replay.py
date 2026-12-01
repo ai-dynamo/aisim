@@ -15,6 +15,7 @@ import sys
 from copy import deepcopy
 from dataclasses import fields
 from importlib.metadata import distribution
+from importlib.util import cache_from_source
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -167,6 +168,31 @@ def publish(root, fixtures, database, template, case, output):
     }
 
 
+def archive_gpu_allocation(cell_dir, run_dir):
+    cell_allocation = cell_dir / "slurm-cpu-allocation.json"
+    job_id = json.loads(cell_allocation.read_bytes()).get("job_id") if cell_allocation.is_file() else None
+    gpu_count = allocation_sha = None
+    if job_id is not None:
+        allocation = run_dir.parent / "logs" / f"{run_dir.name}-smoke-{job_id}" / "allocation.txt"
+        if allocation.is_file():
+            raw = allocation.read_bytes()
+            fields = dict(word.split("=", 1) for word in raw.decode().split() if "=" in word)
+            if fields.get("JobId") != job_id:
+                raise ValueError("Slurm allocation differs from the archived cell's job ID")
+            allocation_sha = digest(raw)
+            for resource in fields.get("AllocTRES", "").split(","):
+                if resource.startswith("gres/gpu="):
+                    gpu_count = int(resource.removeprefix("gres/gpu="))
+    return {
+        "slurm_job_id": job_id,
+        "slurm_allocation_sha256": allocation_sha,
+        "gpu_count": gpu_count,
+        # The snapshots were taken while the jobs were running. Each job spans two cells.
+        "gpu_wall_seconds": None,
+        "gpu_seconds": None,
+    }
+
+
 def archive_provenance(path, plan, producer):
     from collector.fpm_forward.planner import GlmProducerDigests
 
@@ -189,6 +215,7 @@ def archive_provenance(path, plan, producer):
 
     workers = {}
     effective = set()
+    gpu_types = set()
     for observation in sorted(path.parent.glob("runtime-observation-worker-*.json")):
         raw = observation.read_bytes()
         worker = json.loads(raw)
@@ -199,6 +226,7 @@ def archive_provenance(path, plan, producer):
         rank = tuple(worker[k] for k in ("dp_rank", "tp_rank", "pp_rank"))
         assert rank not in workers
         workers[rank] = digest(raw)
+        gpu_types.add(worker.get("hardware", {}).get("device_name"))
         effective.add(
             (
                 worker["identity"]["model_revision"],
@@ -256,6 +284,8 @@ def archive_provenance(path, plan, producer):
         "observed_attention_backends": list(attention_backends),
         "worker_sha256": {f"dp{dp}-tp{tp}-pp{pp}": sha for (dp, tp, pp), sha in sorted(workers.items())},
         "cell_wall_seconds": attempt["cell_total_s"],
+        "gpu_type": gpu_types.pop() if len(gpu_types) == 1 else None,
+        **archive_gpu_allocation(cell_dir, path.parents[7].parent),
         "collector_phase_seconds": attempt["collector_phase_seconds"],
         "engine_phase_seconds": {k: v for k, v in attempt["engine_phase_seconds"].items() if k.endswith("_s")},
     }
@@ -365,6 +395,8 @@ def run_provenance(package, database, validator, *, installed, wheel_file):
         records = {str(entry): entry for entry in distribution("aisim").files or ()}
     for member, module in modules.items():
         path = Path(module.__file__).resolve()
+        if member.endswith(".py") and getattr(module, "__cached__", None) != cache_from_source(module.__file__):
+            raise ValueError(f"loaded {member} predates the replay's private bytecode cache")
         if installed:
             entry = records.get(member)
             if entry is None or entry.hash is None or entry.locate().resolve() != path:
@@ -428,6 +460,13 @@ def check_provenance(manifest, label, run, *, assemble=False):
         raise ValueError("the recorded release wheel SHA-256 requires a matching --wheel-file in the installed run")
 
 
+def check_case_outcome(label, case, result):
+    expected = {"accept": "row_sha256", "reject": "reject"}[case["expected"]]
+    outcome = result.keys() & {"row_sha256", "reject"}
+    if label != "base" and outcome != {expected}:
+        raise ValueError(f"{label} case {case['id']} expected {case['expected']}, observed {result}")
+
+
 def assemble(manifest, files, output):
     """Regenerate recorded outcomes from independent base, source and installed-wheel runs."""
     runs = {
@@ -451,7 +490,9 @@ def assemble(manifest, files, output):
         assert run["archives"].keys() == {ref["rank_sha256"] for ref in manifest["archives"]}
     for case in manifest["cases"]:
         for label, run in runs.items():
-            case[label] = reference(run["cases"][case["id"]])
+            result = run["cases"][case["id"]]
+            check_case_outcome(label, case, result)
+            case[label] = reference(result)
     for archive in manifest["archives"]:
         archive["aggregate_cell"] = {}
         # Every role reads the same sealed rank and sidecar. Their benchmark IDs, phases and
@@ -526,6 +567,18 @@ def main():
             parser.error("--assemble needs --output")
         assemble(inputs, args.assemble, args.output)
         return
+    # A timestamp-valid .pyc can contain different code from the .py whose hash we report.
+    # Import from source even when the caller has configured a shared bytecode cache.
+    with TemporaryDirectory() as cache:
+        previous = sys.pycache_prefix
+        sys.pycache_prefix = cache
+        try:
+            record_replay(args, inputs)
+        finally:
+            sys.pycache_prefix = previous
+
+
+def record_replay(args, inputs):
     package = args.checkout.resolve() / "python/aisim"
     if not args.installed:
         sys.path[:0] = [str(package / "src"), str(package)]
@@ -543,6 +596,7 @@ def main():
         == (package / "tests/unit/collector/test_fpm_glm53flash_native_collection.py").resolve()
     )
     result["cases"] = {}
+    label = args.compare or ("wheel" if args.installed else "source")
     for scene_id, scene in inputs["scenarios"].items():
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -550,6 +604,7 @@ def main():
             for index, case in enumerate(c for c in inputs["cases"] if c["scenario"] == scene_id):
                 assert oracle(scene, case["prefill_length_variances"]) == (case["expected"] == "accept"), case["id"]
                 actual = publish(root, fixtures, database, template, case, root / f"output-{index}")
+                check_case_outcome(label, case, actual)
                 result["cases"][case["id"]] = actual
                 if args.compare:
                     assert actual == inputs["outcomes"][case[args.compare]], (case["id"], actual)

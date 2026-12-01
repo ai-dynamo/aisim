@@ -1366,6 +1366,46 @@ def test_discarded_prefill_continues_only_requests_still_open_in_the_earlier_for
 
 
 @pytest.mark.parametrize(
+    ("first", "second", "first_end", "later_end", "valid"),
+    [
+        (256, 256, 64, None, False),
+        (256, 0, 64, None, True),
+        (0, 256, 64, None, True),
+        (256, 256, 64, 96, True),
+        (256, 256, 64, 160, False),
+        (256, 0, 64, 160, True),
+        (0, 256, 64, 160, True),
+        (256, 256, 48, 160, False),
+        (256, 0, 48, 160, True),
+    ],
+)
+def test_discarded_prefill_reserves_completed_lengths_in_a_shared_origin(
+    tmp_path, first, second, first_end, later_end, valid
+):
+    # A variance of 256 requires lengths 64 and 96 in each pair. To supply the second pair's
+    # 64 at offset 16, the first pair's other chunk must be able to reach 96.
+    extra = [100, 104, 108, 112, 116, 120, 124, 132]
+    prompts = [64, 64, 96, 96, *extra]
+    final = [64, 64 if later_end == 96 else 96, *extra]
+    # Interchangeable starts at 32 exhaust the bounded exact search.
+    chunks = [[[0, first_end], [0, 16]], [[16, 16], [0, 96]], *([[[0, 32]]] * (1 + len(extra)))]
+    chunks.append([[32, p - 32] for p in final])
+    variances = [first, second, *([0] * (1 + len(extra))), statistics.pvariance(final)]
+    if later_end == 160:
+        prompts.append(160)
+        chunks.append([[0, first_end]])
+        variances.append(0)
+        if first_end < 64:
+            # Both original requests must continue. Only the peer at 48 can take this path to 64.
+            chunks.append([[first_end, 64 - first_end]])
+            variances.append(0)
+    if later_end is not None:
+        chunks.append([[first_end, later_end - first_end]])
+        variances.append(0)
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
+
+
+@pytest.mark.parametrize(
     ("population", "variance", "error"),
     [
         ("full", 1280, None),
@@ -1534,12 +1574,22 @@ def test_glm_discarded_prefill_variance_uses_whole_prompt_lengths(tmp_path, popu
 def test_discarded_prefill_matches_pairs_from_both_origins_in_one_forward():
     # Each origin can supply a pair of fours or eights. Three fours cannot supply both pairs.
     choices = [{4, 8}] * 4
-    parents = [{0}, {0}, {1}, {1}]
+    route = ({0, 1}, [{4, 8}, {4, 8}, {12, 16}], [])
+    parents = [{0: route}, {0: route}, {1: route}, {1: route}]
     earlier = {(4, 4, 12), (8, 8, 16)}
     previous = {0: earlier, 1: earlier}
     fits = native_artifact._glm_prefill_origins_fit
     assert fits({(4, 4, 8, 8)}, choices, parents, previous)
     assert not fits({(4, 4, 4, 8)}, choices, parents, previous)
+
+
+@pytest.mark.parametrize(("shared", "valid"), [((4, 8), False), ((4, 12), True), ((8, 12), True)])
+def test_shared_prefill_chunks_leave_a_reachable_length_for_their_earlier_peer(shared, valid):
+    # The first two chunks continue together. Their sibling must have used either the four or the eight.
+    choices = [{4, 8, 12}] * 2
+    origin = [*choices, {4, 8}]
+    parents = [{0: ({0, 1}, origin, [])}] * 2
+    assert native_artifact._glm_prefill_origins_fit({shared}, choices, parents, {0: {(4, 8, 12)}}) is valid
 
 
 @pytest.mark.parametrize("vary_order", [False, True])
@@ -2734,6 +2784,12 @@ def test_glm_final_attempt_respects_the_producer_retry_limit(tmp_path, monkeypat
     _glm_producer_shape(tmp_path)("decode", payload)
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
     rejected_count = load_producer(monkeypatch).MAX_REJECTED_REPETITIONS + int(over_limit)
+    if records_rejections and over_limit:
+        monkeypatch.setattr(
+            native_artifact,
+            "_validate_glm_rejected_outputs",
+            lambda *args: pytest.fail("searched an oversized history"),
+        )
 
     def add_rejections(record):
         for accepted in record["repetitions"]:

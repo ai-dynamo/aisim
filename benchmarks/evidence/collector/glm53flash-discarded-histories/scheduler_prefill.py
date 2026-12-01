@@ -9,34 +9,54 @@ import json
 import statistics
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 VLLM_COMMIT = "4ba787ec9959e566d3b587a796dff07673324da5"
 SCHEDULER_CACHE_SOURCES_SHA256 = "1193d987f2da51a13f74792c29831c2500c6c78572e5e2a5ad94a3c8affb4544"
 
 
-def verify_scheduler_sources(checkout):
+def snapshot_scheduler_sources(checkout, snapshot):
     v1 = checkout / "vllm/v1"
     sources = [
         *(v1 / "core").rglob("*.py"),
         *(v1 / name for name in ("kv_cache_interface.py", "outputs.py", "request.py")),
     ]
     digest = hashlib.sha256()
+    pinned = {}
     for source in sorted(sources, key=lambda path: path.relative_to(checkout).as_posix()):
         relative = source.relative_to(checkout)
         name = ".".join(relative.with_suffix("").parts).removesuffix(".__init__")
-        module = sys.modules.get(name)
-        if module is not None and Path(module.__file__).resolve() != source.resolve():
-            raise ValueError(f"{name} was imported from outside the supplied vLLM sources")
-        digest.update(relative.as_posix().encode() + b"\0" + hashlib.sha256(source.read_bytes()).digest())
+        content = source.read_bytes()
+        digest.update(relative.as_posix().encode() + b"\0" + hashlib.sha256(content).digest())
+        target = snapshot / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        pinned[name] = target
     if digest.hexdigest() != SCHEDULER_CACHE_SOURCES_SHA256:
         raise ValueError(f"expected the vLLM scheduler and cache sources at {VLLM_COMMIT}")
+    return pinned
 
 
 def generate(checkout):
-    import torch
-
     sys.path.insert(0, str(checkout.resolve()))
+    with TemporaryDirectory() as temp:
+        snapshot = Path(temp).resolve()
+        pinned = snapshot_scheduler_sources(checkout, snapshot)
+        import vllm.v1
+
+        if loaded := pinned.keys() & sys.modules.keys():
+            raise ValueError(f"{min(loaded)} was imported from outside the verified vLLM snapshot")
+        # The regular package supplies its other modules and compiled extensions from the checkout.
+        vllm.v1.__path__.insert(0, str(snapshot / "vllm/v1"))
+        try:
+            return run_scheduler(pinned)
+        finally:
+            vllm.v1.__path__.pop(0)
+
+
+def run_scheduler(pinned):
+    import torch
     from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, VllmConfig
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256
@@ -151,7 +171,10 @@ def generate(checkout):
     chunks, variances = schedule("prefill", prompts)
     if len(chunks) <= 1 or not any(len(step) > 1 for step in chunks):
         raise ValueError("the cold prefill control requires multiple forwards and a shared dispatch")
-    verify_scheduler_sources(checkout)
+    for name, source in pinned.items():
+        module = sys.modules.get(name)
+        if module is not None and Path(module.__file__).resolve() != source:
+            raise ValueError(f"{name} was imported from outside the verified vLLM snapshot")
     return {
         "vllm_scheduler_cache_commit": VLLM_COMMIT,
         "scheduler_sha256": hashlib.sha256(Path(upstream.__file__).read_bytes()).hexdigest(),

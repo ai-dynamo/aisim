@@ -1342,29 +1342,28 @@ def _glm_continuing_prefill_variances_fit(
     initial: Counter[int],
     measured: Callable[[int], tuple[Counter[int], set[tuple[int, ...]] | None]],
 ) -> bool:
-    @functools.lru_cache(maxsize=MAX_BATCH)
-    def still_open(step: int) -> set[tuple[int, ...]] | None:
-        groups = measured(step)[1]
-        if groups is None:
-            return None
-        chunks, choices, _ = steps[step]
-        completed = Counter(
-            start + size for (start, size), possible in zip(chunks, choices, strict=True) if possible == {start + size}
-        )
-        if not completed:
-            return groups
-        # These slots must finish in this forward. Reserve their copies before
-        # matching any later continuation, even when it is the only shared slot.
-        return {tuple((Counter(group) - completed).elements()) for group in groups}
-
     waiting = initial.copy()
     remaining = Counter(start for chunks, _, _ in steps for start, _ in chunks)
     # Keep only earlier forwards that every request waiting at an offset is known to have taken.
-    earlier: dict[int, set[int]] = {}
+    # For each such forward retain the chunk slots that could have reached this offset.
+    earlier: dict[int, dict[int, set[int]]] = {}
     ranges: dict[int, tuple[float, float]] = {}
+    survivors: dict[int, tuple[list[set[int]], set[tuple[int, ...]]]] = {}
+
+    def continuing_groups(i: int) -> set[tuple[int, ...]] | None:
+        return survivors[i][1] if i in survivors else measured(i)[1]
+
     for index, (chunks, choices, variance) in enumerate(steps):
-        parents = [earlier.get(start, set()) for start, _ in chunks]
-        same = {i for i in set.intersection(*parents) if len(steps[i][0]) == len(chunks)}
+        remaining.subtract(start for start, _ in chunks)
+        ends = [start + width for start, width in chunks]
+        # A chunk can finish at another request's continuation offset. Reserve only lengths
+        # forced by its reachable prompts or by too few later starts for all arrivals to continue.
+        finished = Counter(end for end, lengths in zip(ends, choices, strict=True) if lengths == {end})
+        for end, count in Counter(ends).items():
+            if count > remaining[end]:
+                finished[end] = max(finished[end], count - remaining[end])
+        parents = [earlier.get(start, {}) for start, _ in chunks]
+        same = {i for i in set(parents[0]).intersection(*parents[1:]) if len(steps[i][0]) == len(chunks)}
         if same:
             low = min(variance, *(ranges[i][0] for i in same))
             high = max(variance, *(ranges[i][1] for i in same))
@@ -1373,23 +1372,34 @@ def _glm_continuing_prefill_variances_fit(
                 return False
             for i in same:
                 ranges[i] = low, high
+            if finished:
+                ranges[index] = low, high
         else:
             ranges[index] = variance, variance
 
-        origins = set.union(*parents) - same
+        origins = set().union(*parents) - same
         if origins:
             _, current = measured(index)
             if current is not None:
-                previous = {i: groups for i in origins if (groups := still_open(i)) is not None}
-                if not _glm_prefill_origins_fit(current, choices, parents, previous):
+                previous = {i: groups for i in origins if (groups := continuing_groups(i)) is not None}
+                origins_for_chunk = [
+                    {
+                        i: (slots, steps[i][1], survivors[i][0] if i in survivors else [])
+                        for i, slots in route.items()
+                        if i in previous
+                    }
+                    for route in parents
+                ]
+                if not _glm_prefill_origins_fit(current, choices, origins_for_chunk, previous):
                     return False
 
         waiting.subtract(start for start, _ in chunks)
-        remaining.subtract(start for start, _ in chunks)
-        for (start, n), origins in zip(chunks, parents, strict=True):
-            end = start + n
-            lineage = origins if same else origins | {index}
-            earlier[end] = earlier.get(end, set()) & lineage if waiting[end] else lineage
+        for slot, (end, route) in enumerate(zip(ends, parents, strict=True)):
+            lineage = route if same and not finished else {**route, index: {slot}}
+            if waiting[end]:
+                old = earlier.get(end, {})
+                lineage = {i: old[i] | lineage[i] for i in old.keys() & lineage.keys()}
+            earlier[end] = lineage
             waiting[end] += 1
         earlier = {end: sources for end, sources in earlier.items() if waiting[end] and remaining[end] and sources}
 
@@ -1399,6 +1409,14 @@ def _glm_continuing_prefill_variances_fit(
         for end, sources in earlier.items():
             for i in sources:
                 offsets.setdefault(i, []).append(end)
+        if finished and index in offsets and (groups := measured(index)[1]) is not None:
+            reserved = [
+                {j for j, end in enumerate(ends) if end == p and p in choices[j]} for p in sorted(finished.elements())
+            ]
+            survivors[index] = (
+                reserved,
+                {tuple((counts - finished).elements()) for counts in map(Counter, groups) if finished <= counts},
+            )
         peers = {}
         for i, live in offsets.items():
             peers.setdefault((tuple(live), len(steps[i][0])), []).append(i)
@@ -1407,34 +1425,82 @@ def _glm_continuing_prefill_variances_fit(
             if len(candidates) > 1:
                 observed = {}
                 for i in candidates:
-                    groups = measured(i)[1]
-                    lengths = None if groups is None else (frozenset(groups), frozenset(still_open(i) or ()))
-                    representative = observed.setdefault(lengths, i)
+                    groups = continuing_groups(i)
+                    lengths = None if groups is None else frozenset(groups)
+                    # Equal-length slots may be reordered between forwards. Compare the choices
+                    # and live destinations of each slot without assigning request identities.
+                    live = offsets[i]
+                    reserved = survivors[i][0] if i in survivors else []
+                    slots = Counter(
+                        (
+                            frozenset(choice),
+                            tuple(end for end in live if j in earlier[end][i]),
+                            tuple(k for k, allowed in enumerate(reserved) if j in allowed),
+                        )
+                        for j, choice in enumerate(steps[i][1])
+                    )
+                    representative = observed.setdefault((lengths, frozenset(slots.items())), i)
                     if representative != i:
                         low, high = ranges[representative]
                         ranges[representative] = min(low, ranges[i][0]), max(high, ranges[i][1])
                         redundant.add(i)
         if redundant:
             for sources in earlier.values():
-                sources.difference_update(redundant)
+                for i in sources.keys() & redundant:
+                    del sources[i]
     return True
+
+
+def _glm_prefill_origin_matcher(
+    groups: list[Counter[int]],
+    origin: list[set[int]],
+    reserved: list[set[int]],
+    routes: list[set[int]],
+) -> Callable[[tuple[int, ...]], bool]:
+    """Can the shared lengths and their earlier peers occupy distinct slots in one measured group?"""
+    slots = range(len(origin))
+    restricted = bool(reserved) or (
+        any(len(route) < len(slots) for route in routes) and any(c != origin[0] for c in origin)
+    )
+    by_length = {p: {j for j in slots if p in origin[j]} for p in set.union(*origin)} if restricted else {}
+    budget = math.comb(MAX_BATCH, 2)
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def fits(selected: tuple[int, ...]) -> bool:
+        nonlocal budget
+        shared = Counter(selected)
+        for group in groups:
+            if shared <= group:
+                if not restricted or not budget:
+                    return True
+                budget -= 1
+                # Mark the copies used by the continuations. The other measured lengths and
+                # the guaranteed completions must still fit in the unoccupied origin slots.
+                assigned = [route & by_length[p] for route, p in zip(routes, selected, strict=True)]
+                other = [by_length[p] for p in (group - shared).elements()]
+                if _glm_matched_slots(assigned + other + reserved, slots) == len(slots):
+                    return True
+        return False
+
+    return fits
 
 
 def _glm_prefill_origins_fit(
     current: set[tuple[int, ...]],
     choices: list[set[int]],
-    parents: list[set[int]],
+    parents: list[dict[int, tuple[set[int], list[set[int]], list[set[int]]]]],
     previous: dict[int, set[tuple[int, ...]]],
 ) -> bool:
     """Each continuing chunk keeps one prompt length across all the earlier forwards it must have taken."""
     limit = math.comb(MAX_BATCH, 2)
     constraints = []
     eligible = choices.copy()
+    current_lengths = {p for group in current for p in group}
     for origin, groups in previous.items():
         slots = [i for i, sources in enumerate(parents) if origin in sources]
-        shared = [choices[i] for i in slots]
+        covered = [choices[i] for i in slots]
         other = [group for group, sources in zip(choices, parents, strict=True) if origin not in sources]
-        selected = _glm_project_prefill_groups(current, shared, other)
+        selected = _glm_project_prefill_groups(current, covered, other)
         prior = list(map(Counter, groups))
         if (
             selected is not None
@@ -1442,10 +1508,17 @@ def _glm_prefill_origins_fit(
             and not any(Counter(part) <= whole for whole in prior for part in selected)
         ):
             return False
-        constraints.append((slots, prior))
+        routes = [parents[i][origin][0] for i in slots]
+        _, origin_choices, reserved = parents[slots[0]][origin]
+        fits = _glm_prefill_origin_matcher(prior, origin_choices, reserved, routes)
+        constraints.append((slots, fits))
         allowed = {p for group in groups for p in group}
-        for i in slots:
-            eligible[i] = eligible[i] & allowed
+        for i, route in zip(slots, routes, strict=True):
+            reachable = set().union(*(origin_choices[j] for j in route))
+            eligible[i] = eligible[i] & allowed & reachable & current_lengths
+        if len(slots) == 1:
+            (i,) = slots
+            eligible[i] = {p for p in eligible[i] if fits((p,))}
     if not constraints:
         return True
 
@@ -1463,11 +1536,7 @@ def _glm_prefill_origins_fit(
                 return True  # Larger anonymous assignments remain ambiguous.
             if Counter(assignment) != lengths:
                 continue
-            for slots, prior in constraints:
-                shared_lengths = Counter(assignment[i] for i in slots)
-                if not any(shared_lengths <= earlier for earlier in prior):
-                    break
-            else:
+            if all(fits(tuple(assignment[i] for i in slots)) for slots, fits in constraints):
                 return True
     return False
 
@@ -2455,6 +2524,10 @@ def _validate_glm_repetitions(
     rejected = record.get("rejected_repetitions", [])
     if not isinstance(rejected, list) or any(not isinstance(attempt, dict) for attempt in rejected):
         raise ValueError(f"{error}: invalid rejected repetitions: {path}")
+    if len(rejected) > _GLM_MAX_REJECTED_REPETITIONS:
+        raise ValueError(
+            f"{error}: exceeds the producer limit of {_GLM_MAX_REJECTED_REPETITIONS} rejected repetitions: {path}"
+        )
     discarded_forwards = {}
     for attempt in rejected:
         if not isinstance(attempt.get("rejection_reason"), str) or not attempt["rejection_reason"].strip():

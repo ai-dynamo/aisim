@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 The vLLM GLM-5.3-Flash collector records chunks and prompt-length variance for a discarded prefill. Several requests can share the same offsets. These controls test whether one set of requests can account for the recorded forwards before the collector publishes a timing row.
 
-| Control | Base `b7bd9b984` | Source `0ed82d428` | Installed wheel `0ed82d428` |
+| Control | Base `b7bd9b984` | Source `332b03d5d` | Installed wheel `332b03d5d` |
 | --- | ---: | ---: | ---: |
 | 75 request assignments allowed by the synthetic observations, rows published | 75 | 75 | 75 |
 | 37 impossible synthetic histories, rows published | 37 | 0 | 0 |
@@ -24,7 +24,7 @@ A separate collector test uses Dynamo’s Welford measurements for the same 31 i
 
 A separate CPU control runs the vLLM scheduler at commit `4ba787ec9` with prefix caching, Mamba align mode, a 2,176-token block and an 8,192-token budget. It uses a text-only model configuration, full-attention and Mamba cache groups, and one synthetic output token per completed prompt. After seeding both prefixes, the control explicitly resets the prefix cache to exercise a cold retry. The first forward schedules 4,416 tokens of one prompt and 2,176 of the other. The second schedules the remaining 2,304. The collector regression reads those dispatches and seals a 52-column fixture row at 10.1 ms. The fixture supplies the latency. [Scheduler-generated input](scheduler-prefill.json) · [Control generator](scheduler_prefill.py) · [Publication test](test_histories.py)
 
-Set `vllm_python` to the Python executable in a vLLM 0.33.0 development environment. The recorded run used Python 3.12.12, CPU PyTorch 2.15.0 and Transformers 5.24.0 on macOS arm64. Set `vllm_checkout` to the checkout or source archive at the recorded commit. The generator verifies all Python sources in `vllm/v1/core` and the request, output and KV cache interfaces against the commit. It also verifies that the modules used by the control were imported from those files. Set `source_python` to the Python executable in the AISim development environment for the collector test.
+Set `vllm_python` to the Python executable in a vLLM 0.33.0 development environment. The recorded run used Python 3.12.12, CPU PyTorch 2.15.0 and Transformers 5.24.0 on macOS arm64. Set `vllm_checkout` to the checkout or source archive at the recorded commit. The generator copies the Python sources in `vllm/v1/core` and the request, output and KV cache interfaces to a fresh temporary directory. It verifies their digest before import and checks that the control loaded those modules from the verified copy. Set `source_python` to the Python executable in the AISim development environment for the collector test.
 
 ```sh
 controls=benchmarks/evidence/collector/glm53flash-discarded-histories
@@ -52,7 +52,7 @@ runner=benchmarks/evidence/collector/glm53flash-discarded-histories/replay.py
 "$base_python" "$runner" --checkout "$base_checkout" --compare base --output base.json
 ```
 
-The source run loads the validator, database writer and native extension from the selected checkout. It compares the extension’s build-time inventory with the workspace and crate manifests, build script and every file under `crates/core/src`. The installed run verifies that both Python modules and the extension belong to the installed AISim distribution and match its `RECORD` hashes. Each comparison checks the run mode, both Python module hashes and the native source inventory digest. The inventory digest identifies the same source across independent builds on different platforms. Omit `--compare` when collecting results for another revision.
+The source run loads the validator, database writer and native extension from the selected checkout. It compares the extension’s build-time inventory with the workspace and crate manifests, build script and every file under `crates/core/src`. The installed run verifies that both Python modules and the extension belong to the installed AISim distribution and match its `RECORD` hashes. Each comparison checks the run mode, both Python module hashes and the native source inventory digest. The inventory digest identifies the same source across independent builds on different platforms. Omit `--compare` when collecting results for another revision. Source and wheel runs must produce the expected outcome for each case. Use `--compare base` to record the historical baseline.
 
 The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Each result file records `mode`, `validator_sha256`, `database_sha256` and `native_source_sha256`.
 
@@ -62,7 +62,7 @@ The file records both SHA-256 digests for every original rank and repetition sid
 
 The archived plans name GB300. The ranks report GLM-5.3-Flash, vLLM 0.33.0, Dynamo 1.7.0.dev20261109, FP8 weights and KV cache, BF16 model dtype, TP4, PP1, DP1 and prefill/decode CP1. Expert parallelism was disabled. The measured times cover the scheduler’s whole-forward wall interval on DP rank 0. The configured bounds were 8,192 scheduled tokens and 256 requests. The launch requested automatic attention selection. All four TP workers in every capture reported `DEEPSEEK_V32_INDEXER`, `FLASHINFER_MLA_SPARSE`, `GDN_ATTN` and `KPOOL_TAIL`. Each rank entry links the original collection revision, plan, command record and four worker observations by digest or commit. The observations report model revision `04c4e9e95c5da8862dced7e5056455116f83a7e0` and vLLM build `4ba787ec9959e566d3b587a796dff07673324da5`. The Slurm command requested the `vllm-openai-v0.33.0-arm64-e3481489.sqsh` image, 16 CPUs per task and core binding.
 
-The comparison records per-cell elapsed seconds, collector phase times, and the engine’s measured inference seconds from each run manifest. Time spent in model launch, seeding, warmup and teardown was not measured separately. GPU allocation start and release times are unknown.
+The comparison records per-cell elapsed seconds, collector phase times, and the engine’s measured inference seconds from each run manifest. Time spent in model launch, seeding, warmup and teardown was not measured separately. The cell’s Slurm job ID links to a running allocation snapshot. Slurm’s `AllocTRES` records four reserved GPUs for each of the three jobs. Worker observations identify the devices as NVIDIA GB300. Each job covered two cells. The release time is unavailable, so each archive records `gpu_wall_seconds` and `gpu_seconds` as null.
 
 Each run used synthetic tokens with seed 53 and prefix caching enabled. Each of the three prefill files contains single-request points with (new, cached) lengths of (64, 0), (64, 2,176) and (4,352, 2,176). The first two points use 64-token piecewise graph captures. The third uses eager execution. Each decode file contains full graph captures of sizes 1 and 2 with total KV reads of 4,096 and 8,192 tokens. Each point recorded five warmups and ten measurements. The upper median uses measurements 2 through 10. The six discarded attempts contribute zero timing samples.
 
