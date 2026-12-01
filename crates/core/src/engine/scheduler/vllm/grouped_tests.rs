@@ -2973,7 +2973,7 @@ fn grouped_destination_waits_in_fifo_while_the_pool_is_full() {
 }
 
 #[test]
-fn grouped_destination_in_block_mode_pins_the_attention_hit_and_moves_the_state() {
+fn grouped_destination_pins_local_state_and_loads_state_on_a_partial_hit() {
     for (version, checkpoint) in GLM_CORES {
         let mut core = block_mode_decode_core(128 * GLM_PAGE, version, checkpoint);
         let mut trace = TraceCollector::default();
@@ -3021,27 +3021,24 @@ fn grouped_destination_in_block_mode_pins_the_attention_hit_and_moves_the_state(
             "{version} {checkpoint}"
         );
 
-        // The same prompt again. The decode rank holds its one full block,
-        // so the hit covers every transferable token and no unit moves. vLLM
-        // then moves nothing at all, while the handoff timing still charges
-        // the fixed state bytes: a known difference that the measured run did
-        // not cover.
+        // The repeat has all 2,176 transferable tokens in its attention and
+        // KDA groups. The connector reads zero bytes.
         let second = HandoffId::new(Uuid::from_u128(1624));
         assert_eq!(
             reserve_grouped(&mut core, second, pd_request(1623, 2_177, 3)),
             Some(0),
             "{version} {checkpoint}"
         );
-        // The pinned attention block, a fresh ring block and four fresh
-        // state blocks. The cached KDA states are not the hit: the state
-        // arrives with the transfer.
+        // The reservation pins the attention page and all four state pages.
+        // Only the ring needs a fresh page before the first decode pass.
         assert_eq!(block_pool(&core).active_blocks(), 6);
-        assert!(
-            block_pool(&core)
-                .key_hit(0, hash)
-                .is_some_and(|hit| hit.is_active)
-        );
-        assert_eq!(block_pool(&core).inactive_cached_blocks(), 4);
+        for group in [0, 2, 3, 4, 5] {
+            assert!(
+                block_pool(&core).key_hit(group, hash).unwrap().is_active,
+                "{version} {checkpoint} group {group}"
+            );
+        }
+        assert_eq!(block_pool(&core).inactive_cached_blocks(), 0);
         activate(&mut core, second);
         let request = &core.state.requests[&Uuid::from_u128(1623)];
         assert_eq!(request.num_computed_tokens, 2_176);

@@ -2277,9 +2277,13 @@ fn grouped_destination_retries_when_the_matching_prefix_becomes_usable() {
             assert_eq!(first.terminal_time_ms, activation + 16.0);
             assert_eq!(repeat.source_held_ms, Some(10.0));
             assert_eq!(repeat.destination_reserved_ms, Some(repeat_reservation));
+            // A zero-byte pull can activate at the reservation timestamp.
+            // The one-ms fixed or partial-page transfer finishes during the
+            // next two-ms pass, so its activation applies at the boundary.
+            let activation_delay = if measured && with_state { 0.0 } else { 2.0 };
             assert_eq!(
                 repeat.destination_activated_ms,
-                Some(repeat_reservation + if measured && with_state { 0.0 } else { 1.0 })
+                Some(repeat_reservation + activation_delay)
             );
             assert_eq!(repeat.decode_reused_input_tokens, Some(80));
         }
