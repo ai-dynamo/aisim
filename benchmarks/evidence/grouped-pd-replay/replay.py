@@ -1,0 +1,255 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Replay the archived grouped-cache fixtures against a source checkout."""
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WALL = {"wall_time_ms", "processed_tokens_per_s", "processed_output_tokens_per_s"}
+
+
+def read(path):
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as stream:
+            return json.load(stream)
+    return json.loads(path.read_bytes())
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def stable(report, checkpoint):
+    result = {k: v for k, v in report.items() if k not in WALL | {"per_request", "request_records"}}
+    # CLI reports retain the path used to select the synthetic model in provenance.
+    for binding in result.get("prediction_provenance", {}).values():
+        if isinstance(binding, dict) and binding.get("data_identity", {}).get("model") == str(checkpoint):
+            binding["data_identity"]["model"] = "@checkpoint"
+    return result
+
+
+def prepare(root, checkout):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("warm", "cold", "kimi"):
+        with gzip.open(HERE / f"inputs/{name}.jsonl.gz", "rb") as src, (root / f"{name}.jsonl").open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+    checkpoint = root / "checkpoint"
+    checkpoint.mkdir(exist_ok=True)
+    shutil.copyfile(HERE / "inputs/checkpoint.json", checkpoint / "config.json")
+    system = root / "systems"
+    system.mkdir(exist_ok=True)
+    hardware = checkout / "python/aisim/src/aisim_core/systems/h200_sxm.yaml"
+    fixture = read(HERE / "manifest.json")["portable_forward_fixture"]
+    if hashlib.sha256(hardware.read_bytes()).hexdigest() != fixture["system_sha256"]:
+        raise ValueError("H200 system configuration differs from the archived input")
+    kimi = checkout / fixture["kimi_config"]
+    if hashlib.sha256(kimi.read_bytes()).hexdigest() != fixture["kimi_config_sha256"]:
+        raise ValueError("Kimi architecture configuration differs from the archived input")
+    shutil.copyfile(hardware, system / "h200_sxm.yaml")
+    timings = read(HERE / "inputs/forward-timings.json.gz")
+    for version in ("0.31.0", "0.32.0", "0.33.0"):
+        folder = system / "data/h200_sxm/vllm" / version
+        folder.mkdir(parents=True, exist_ok=True)
+        rows = [dict(row, backend_version=version, model_path=str(checkpoint)) for row in timings["rows"]]
+        table = folder / "fpm_forward_perf.parquet"
+        pq.write_table(pa.Table.from_pylist(rows), table)
+        metadata = dict(
+            timings["metadata"], backend_version=version, parquet_sha256=hashlib.sha256(table.read_bytes()).hexdigest()
+        )
+        table.with_suffix(".metadata.json").write_text(json.dumps(metadata))
+
+
+def substitute(value, root):
+    if isinstance(value, dict):
+        return {k: substitute(v, root) for k, v in value.items()}
+    if isinstance(value, list):
+        return [substitute(v, root) for v in value]
+    if isinstance(value, str) and value.startswith("@"):
+        return str(root / value[1:])
+    return value
+
+
+def differences(before, after):
+    if before.keys() != after.keys():
+        raise ValueError("different metric names in the two predictions")
+    return {key: [before[key], after[key]] for key in sorted(before) if before[key] != after[key]}
+
+
+def run(args):
+    from aisim import _runtime
+
+    checkout = args.checkout.resolve()
+    source = checkout / "python/aisim/src"
+    if not Path(_runtime.__file__).resolve().is_relative_to(source):
+        raise ValueError(f"build the selected checkout first and set PYTHONPATH={source}")
+    work = args.out.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    inputs = work / "inputs"
+    configs = read(HERE / "inputs/configs.json.gz")
+    configs["short"] = read(HERE / "inputs/short.json.gz")
+    if args.suite != "short":
+        prepare(inputs, checkout)
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(source),
+        HF_HUB_OFFLINE="1",
+        AISIM_DATA_OFFLINE="1",
+        AIC_ALLOW_UNLISTED_VERSIONS="1",
+        AISIM_DATA_CACHE=str(work / "empty-cache"),
+        AICONFIGURATOR_SYSTEMS_PATH=str(source / "aisim_core/systems"),
+    )
+    env.pop("AISIM_OP_LATENCY_LOCAL", None)
+    cases = configs[args.suite]
+    if args.control and args.suite != "short":
+        raise ValueError("request controls require the short suite")
+    if args.case:
+        cases = {name: cases[name] for name in args.case}
+    expected = read(HERE / "predictions.json.gz")[args.suite][args.expect] if args.expect else None
+    summaries = {}
+    native = Path(_runtime.__file__).resolve()
+    receipt = {
+        "checkout": subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip(),
+        "tree": subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD^{tree}"], text=True).strip(),
+        "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
+        "python": sys.version.split()[0],
+        "source_changes": subprocess.check_output(["git", "-C", checkout, "diff", "HEAD", "--stat"], text=True),
+        "control": args.control,
+        "control_environment": {
+            k: os.environ[k]
+            for k in ("AISIM_DIAGNOSTIC_REVERT", "AISIM_DIAGNOSTIC_DROP_WINDOW_HITS")
+            if k in os.environ
+        },
+        "cases": {},
+    }
+    for name, config in cases.items():
+        reports = []
+        if args.suite == "short":
+            ranks = config["spec"]["engine"]
+            if args.control == "decode-cold":
+                ranks["decode"]["rank"]["enable_prefix_caching"] = False
+                ranks["decode"]["rank"].pop("prefix_match_unit", None)
+            if args.control == "full-prompt":
+                for role in ("prefill", "decode"):
+                    ranks[role]["rank"]["kv_transfer_timing_mode"] = "full_prompt"
+            result = json.loads(_runtime.run_replay_json(json.dumps(config)))
+            reports.append(stable(result, inputs / "checkpoint"))
+        else:
+            config_path = work / f"{name}.json"
+            config_path.write_text(json.dumps(substitute(config, inputs)))
+            for repeat in (1, 2):
+                out = work / f"{name}-{repeat}"
+                with (work / f"{name}-{repeat}.log").open("w") as log:
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "aisim",
+                            "predict",
+                            "--stack",
+                            "engine",
+                            "-c",
+                            config_path,
+                            "--output-dir",
+                            out,
+                        ],
+                        cwd=work,
+                        env=env,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                    )
+                reports.append(stable(read(out / "prediction.json"), inputs / "checkpoint"))
+        if any(result != reports[0] for result in reports):
+            raise ValueError(f"repeated predictions differ for {name}")
+        if expected is not None and reports[0] != expected[name]:
+            raise ValueError(f"{name} differs from {args.expect}: {differences(expected[name], reports[0])}")
+        receipt["cases"][name] = {"input_sha256": digest(config), "output_sha256": [digest(item) for item in reports]}
+        summaries[name] = reports[0]
+        print(name, digest(reports[0]), flush=True)
+    (work / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    (work / "predictions.json").write_text(json.dumps(summaries, sort_keys=True, allow_nan=False) + "\n")
+
+
+def compare(args):
+    before, after = read(args.before), read(args.after)
+    if before.keys() != after.keys():
+        raise ValueError("comparison inputs contain different cases")
+    changes = {name: differences(before[name], after[name]) for name in sorted(before)}
+    args.out.write_text(json.dumps(changes, indent=2, allow_nan=False) + "\n")
+    print(f"{sum(bool(row) for row in changes.values())} of {len(changes)} cases changed")
+
+
+def verify(_args):
+    manifest = read(HERE / "manifest.json")
+    for name, expected in manifest["hashes"].items():
+        if hashlib.sha256((HERE / name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"file digest differs for {name}")
+    results = read(HERE / "predictions.json.gz")
+    comparisons = read(HERE / "comparisons.json.gz")
+    inputs = read(HERE / "inputs/configs.json.gz")
+    inputs["short"] = read(HERE / "inputs/short.json.gz")
+    current = manifest["implementation"][:9]
+    for suite, cases in inputs.items():
+        matrix = manifest["matrices"][suite]
+        if len(cases) != matrix["cases"] or cases.keys() != comparisons[suite].keys():
+            raise ValueError(f"inconsistent {suite} inventory")
+        for name, payload in cases.items():
+            row = comparisons[suite][name]
+            if digest(payload) != row["input_sha256"]:
+                raise ValueError(f"input digest differs for {name}")
+            for revision, predictions in results[suite].items():
+                if row["output_sha256"][revision] != [digest(predictions[name])] * matrix["repeats"]:
+                    raise ValueError(f"output digest differs for {suite} {revision} {name}")
+            first = matrix["comparisons"].get("different_from_base", matrix["comparisons"]["different_from_archived"])
+            accumulated = dict(results[suite][first][name])
+            for stage in row["stages"]:
+                for field, (old, new) in stage["fields"].items():
+                    if accumulated[field] != old:
+                        raise ValueError(f"broken stage attribution for {suite} {name} {field}")
+                    accumulated[field] = new
+            if accumulated != results[suite][current][name]:
+                raise ValueError(f"incomplete stage attribution for {suite} {name}")
+            for reference, revision in matrix["comparisons"].items():
+                if differences(results[suite][revision][name], results[suite][current][name]) != row[reference]:
+                    raise ValueError(f"field values differ for {suite} {reference} {name}")
+        print(f"{suite}: {len(cases)} verified inputs, {matrix['repeats']} run(s) per case and source")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "verify", help="check the committed file, input, output and field-level comparisons"
+    ).set_defaults(function=verify)
+    execute = commands.add_parser("run", help="run a matrix using this interpreter's selected native extension")
+    execute.set_defaults(function=run)
+    execute.add_argument("--checkout", required=True, type=Path)
+    execute.add_argument("--suite", choices=["pd", "aggregate", "short"], required=True)
+    execute.add_argument("--out", required=True, type=Path, help="new output directory")
+    execute.add_argument("--case", action="append", help="run only this matrix key (repeatable)")
+    execute.add_argument("--expect", help="check every retained result against this revision key in manifest.json")
+    execute.add_argument("--control", choices=["decode-cold", "full-prompt"], help="alter only this input setting")
+    diff = commands.add_parser("compare", help="emit every changed field and its before/after values")
+    diff.set_defaults(function=compare)
+    diff.add_argument("before", type=Path)
+    diff.add_argument("after", type=Path)
+    diff.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    args.function(args)
+
+
+if __name__ == "__main__":
+    main()
