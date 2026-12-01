@@ -238,16 +238,25 @@ def test_the_full_ple_table_build_is_refused_before_allocation_when_the_host_can
     assert "load" not in timed
 
 
-def _cgroup_tree(tmp_path, levels):
-    """A cgroup v2 mount under tmp_path: {relative path: (memory.max, memory.current, page cache)}."""
+_V2_STAT_KEYS = ("file", "shmem", "file_dirty", "file_writeback")
+
+
+def _cgroup_tree(tmp_path, levels, stat=None):
+    """A cgroup v2 mount under tmp_path: {relative path: (memory.max, memory.current, clean page cache)}.
+
+    Each limited level's page cache also holds 1 GiB of shared memory, 1 GiB dirty
+    and 1 GiB under writeback, none of it reclaimable; ``stat`` replaces the
+    memory.stat text."""
     mount = tmp_path / "cgroup"
-    for rel, (limit, usage, inactive) in levels.items():
+    for rel, (limit, usage, clean) in levels.items():
         level = mount / rel if rel else mount
         level.mkdir(parents=True, exist_ok=True)
         if limit is not None:
             (level / "memory.max").write_text(f"{limit}\n")
             (level / "memory.current").write_text(f"{usage}\n")
-            (level / "memory.stat").write_text(f"anon 1\nfile {inactive + 2**30}\nshmem {2**30}\n")
+            gib = 2**30
+            text = stat or f"anon 1\nfile {clean + 3 * gib}\nshmem {gib}\nfile_dirty {gib}\nfile_writeback {gib}\n"
+            (level / "memory.stat").write_text(text)
     return mount
 
 
@@ -264,13 +273,37 @@ def test_the_cgroup_headroom_is_the_tightest_ancestor_limit(monkeypatch, tmp_pat
         },
     )
     (tmp_path / "self_cgroup").write_text("0::/system.slice/slurmstepd.scope/job_7/step_0\n")
-    monkeypatch.setattr(mod, "_CGROUP_MOUNTS", (("v2", str(mount), "memory.max", "memory.current", ("file", "shmem")),))
+    monkeypatch.setattr(mod, "_CGROUP_MOUNTS", (("v2", str(mount), "memory.max", "memory.current", _V2_STAT_KEYS),))
     monkeypatch.setattr(mod, "_PROC_SELF_CGROUP", str(tmp_path / "self_cgroup"))
-    # 80 GiB limit - (30 GiB charged - (15 GiB page cache - 1 GiB shared memory)).
+    # 80 GiB limit - (30 GiB charged - (17 GiB page cache - 1 GiB shared memory
+    # - 1 GiB dirty - 1 GiB writeback)).
     assert mod._cgroup_memory_headroom() == 64 * gib
     # A container with its own namespace sees "/" and an unlimited root.
     (tmp_path / "self_cgroup").write_text("0::/\n")
     assert mod._cgroup_memory_headroom() == float("inf")
+
+
+def test_a_cgroup_stat_without_shared_memory_discounts_no_page_cache(monkeypatch, tmp_path):
+    mod = _import_module(monkeypatch)
+    gib = 2**30
+    # An old v1 kernel reports no total_shmem: tmpfs could hide in total_cache.
+    mount = _cgroup_tree(tmp_path, {"": (80 * gib, 30 * gib, 0)}, stat=f"total_cache {20 * gib}\n")
+    (tmp_path / "self_cgroup").write_text("0::/\n")
+    monkeypatch.setattr(
+        mod,
+        "_CGROUP_MOUNTS",
+        (
+            (
+                "v2",
+                str(mount),
+                "memory.max",
+                "memory.current",
+                ("total_cache", "total_shmem", "total_dirty", "total_writeback"),
+            ),
+        ),
+    )
+    monkeypatch.setattr(mod, "_PROC_SELF_CGROUP", str(tmp_path / "self_cgroup"))
+    assert mod._cgroup_memory_headroom() == 50 * gib
 
 
 def test_the_full_table_refusal_honours_the_cgroup_memory_limit(monkeypatch):

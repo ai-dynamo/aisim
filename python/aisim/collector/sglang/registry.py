@@ -337,7 +337,9 @@ REGISTRY: list[OpEntry] = [
     # Qwen3.8-Flash-Next QSA attention and PLE modules (models/qwen4_exp.py
     # @v0.5.23), one qwen38_module_perf table keyed by component. Targeted GPU
     # smokes: QSA context/decode on SM90 (H200) and SM100 (B200), PLE context and
-    # decode on SM100.
+    # decode on SM100. Not yet run to completion: PLE on SM90 since the
+    # forward-context and decode-pool fixes, and ple_gather (the full-table
+    # build) on any GPU; their failures are recorded, not predicted.
     OpEntry(
         op="qwen38_module",
         module="collector.sglang.collect_qwen38_module",
