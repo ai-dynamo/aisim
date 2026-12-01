@@ -1756,7 +1756,8 @@ def grouped_prefix_caching_requirements(
     if any(group.prefix_cacheable is None for group in groups):
         raise ValueError(
             "grouped FPM cache prefix caching requires every cache group to declare prefix_cacheable; "
-            "set prefix_cacheable (true or false) on each cache group of the profile"
+            "set prefix_cacheable (true or false) on each cache group of a hand-made profile, or import the runtime "
+            "probe again for a profile that was imported before the import wrote this field"
         )
     # The Rust rule table has no rule for a convolution group.
     if any(group.kind == "convolution" for group in groups):
@@ -1846,8 +1847,6 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                 raise ValueError(
                     "mtp speculation with host_offload requires vllm, prefix_caching=true, and no g3_offload"
                 )
-            if role == "aggregated" and cache.host_offload.scope != "dp_rank_local":
-                raise ValueError("mtp speculation with host_offload requires scope=dp_rank_local on workers.aggregated")
             if role != "aggregated" and cache.kvcr is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
