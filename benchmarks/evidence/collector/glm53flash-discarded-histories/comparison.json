@@ -1,10 +1,10 @@
 {
   "base_commit": "b7bd9b9849589a302c4945b20847b3ea4b186d2a",
-  "reviewed_commit": "096914a8f13c1c6c2030c693557b9e6c6a73e3a9",
+  "reviewed_commit": "49ce9f22d74ca3e905453f82fce1b95f2d683b1b",
   "producer_commit": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
   "source_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
-  "source_validator_sha256": "df000713233802a6633003fdf860ff567d0af44c11287bfbc5c19bf3cf055f80",
-  "release_wheel_sha256": "a84fe2747217da7ee7bcd269ecd61688a06cacb5765811b70b57270dcbba1fe1",
+  "source_validator_sha256": "97c6c7800297a27a5b505cb5e1587ccaaf6a2af8360e2b646ec24b42861ac6de",
+  "release_wheel_sha256": "23173ff776bebfcdcb18b7c89be453dfebe54667b6d02247e147b91d695dd0aa",
   "scenarios": {
     "parked-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,16],[0,16]],[[0,96],[0,96]],[[16,16],[16,16]],[[32,64],[32,64]],[[96,32],[96,64],[96,96],[96,224]]]},
     "split-and-rejoin-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,32],[0,32]],[[32,16]],[[32,32]],[[0,96],[0,96]],[[48,48],[64,32]],[[96,32],[96,64],[96,96],[96,224]]]},
@@ -176,7 +176,10 @@
           "inference_s": 0.21134144000097876,
           "kvwarm_warmup_s": null,
           "seeding_s": null
-        }
+        },
+        "collector_provenance_sha256": "5be1a0b166bd5d56fc088410064d3fdc3acb0e49cf56d80830d6d2bc81cfa2a4",
+        "runtime_probe_context_sha256": "40ab64804331394d8a519930a7dae684874c199d0e6b527a9f96d0bf3b7d148e",
+        "dynamo_version": "1.7.0.dev20261109"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -250,7 +253,10 @@
           "inference_s": 0.014533343999573844,
           "kvwarm_warmup_s": null,
           "seeding_s": null
-        }
+        },
+        "collector_provenance_sha256": "155e0d506e3c7ea066ef3a08bb4744142153250e53dd26aaa1ec4d4f7db97557",
+        "runtime_probe_context_sha256": "a0f8a4000597264658413ea28df4874d891b8c4215ec5a796706e69c035fd6b7",
+        "dynamo_version": "1.7.0.dev20261109"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -317,7 +323,10 @@
           "inference_s": 0.2101418879992707,
           "kvwarm_warmup_s": null,
           "seeding_s": null
-        }
+        },
+        "collector_provenance_sha256": "310e222b4bd2942a5bffe50f51e95097c1bb5d7a47f20a0e1ae7c483e4096020",
+        "runtime_probe_context_sha256": "583c80a21cdb9793c218746c42e6fdebcecd96ac3970f4141d27522fe4895230",
+        "dynamo_version": "1.7.0.dev20261109"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -391,7 +400,10 @@
           "inference_s": 0.014853663997200783,
           "kvwarm_warmup_s": null,
           "seeding_s": null
-        }
+        },
+        "collector_provenance_sha256": "a9d98a55644b8cf5cda54ab5f4841a3596c2e48261004cf29a0e93a84497ca11",
+        "runtime_probe_context_sha256": "a0d251ffd6a97972f021c1d2dd950d31fb2398f34042a173d01e6454688d7264",
+        "dynamo_version": "1.7.0.dev20261109"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -458,7 +470,10 @@
           "inference_s": 0.014613823965191841,
           "kvwarm_warmup_s": null,
           "seeding_s": null
-        }
+        },
+        "collector_provenance_sha256": "7dd87c121eb9e18d38e2116abb6462ef01e5706e7eef1e9991fbd6da9a1f4aa7",
+        "runtime_probe_context_sha256": "7b71fb70bc16969297147229119fef9f27c910b8403f6eaedb6d526bd4c7e396",
+        "dynamo_version": "1.7.0.dev20261109"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -525,7 +540,10 @@
           "inference_s": 0.20552787196356803,
           "kvwarm_warmup_s": null,
           "seeding_s": null
-        }
+        },
+        "collector_provenance_sha256": "eee5f24665ae37ad4fa0c8fb51daab0ea3cb52bc89da3ea8ff688efbedb75625",
+        "runtime_probe_context_sha256": "23e7064cff32bb85bacde8c961f83c73d9392d2862eedc95c51f61f43e17f61a",
+        "dynamo_version": "1.7.0.dev20261109"
       },
       "aggregate_cell": {
         "base": "reject-704f71b1085e",
@@ -591,5 +609,7 @@
       "latency_ms": 10.1,
       "row_sha256": "c14a413571c36832666e97d0685dbc7fcf611ecc481971dd492000918708f9c1"
     }
-  }
+  },
+  "base_native_source_sha256": "d0a84677d54af47661929cfa4946f02c0c8dbd3dc2e48df0258912c47cc3ccab",
+  "source_native_source_sha256": "9ce839dee77351461f165932179e8a46964ac667a5dd45547bef1b25050831f6"
 }
