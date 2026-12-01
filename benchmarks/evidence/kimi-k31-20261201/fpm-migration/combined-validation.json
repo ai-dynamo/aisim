@@ -1,0 +1,28 @@
+{
+  "base": "d3cb6256c506d660621df2f6eaebf90164c9d2a8",
+  "indexed_configurations": 1373,
+  "retained_source_mappings": 3217,
+  "new_campaign_mappings": 18,
+  "merged_source_mappings": 3235,
+  "public": {
+    "repo": "ai-dynamo/aisim-data",
+    "profile": "public",
+    "validator_fingerprint": "b5f145d8fe21fbe331be2a72a74651721a9bb2214e9ef9dafecb6f01af396194",
+    "ok": true,
+    "files": 83,
+    "configurations": 7,
+    "eval_records": 0,
+    "findings": []
+  },
+  "names": {
+    "ok": true,
+    "source": {
+      "path": "combined-candidate"
+    },
+    "manifests": 7,
+    "dataset_catalog_checked": true,
+    "categories_without_offline_checker": [],
+    "findings": []
+  },
+  "catalog_size_findings": []
+}

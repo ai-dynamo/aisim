@@ -1,0 +1,53 @@
+{
+  "source_head_before_evidence": "cbf9b2787",
+  "environment": {
+    "python": "3.12.16",
+    "pytest": "9.1.1",
+    "pydantic": "2.13.5",
+    "pyarrow": "26.0.1",
+    "ruff": "0.14.1",
+    "native": "macOS ARM debug extension; not performance evidence"
+  },
+  "data": {
+    "passed": 420,
+    "files": [
+      "test_fpm_library.py",
+      "test_redaction_scan.py",
+      "test_data_hygiene.py"
+    ],
+    "note": "Library schema 6 and 7 native loads, rejection boundaries and publication disclosure checks."
+  },
+  "collector": {
+    "passed_initial": 1741,
+    "failed_initial": 1,
+    "targeted_rerun_passed": 1,
+    "files": [
+      "test_runtime_adapter.py",
+      "test_runtime_observations.py",
+      "test_fpm_runtime_memory.py",
+      "test_fpm_runtime_probe.py",
+      "test_fpm_runner.py"
+    ]
+  },
+  "sdk": {
+    "passed_initial": 668,
+    "failed_initial": 1,
+    "targeted_rerun_passed": 1,
+    "files": [
+      "test_fpm_profile.py",
+      "test_utils.py"
+    ]
+  },
+  "rerun_reason": "Local offline fixture lacked accepted B200 vLLM 0.24.0 data. Downloaded 36 SHA-verified baseline artifacts from unified dataset main d3cb6256c506d660621df2f6eaebf90164c9d2a8, set native SDK systems paths and reran both failing nodes successfully without code changes.",
+  "static": [
+    "pinned Ruff check and format",
+    "generated schema snapshots --check",
+    "packaged legal files mirror",
+    "git diff --check"
+  ],
+  "limits": [
+    "Local results are author-reported, not current-head hosted Full CI.",
+    "No GPU collection or serving-accuracy qualification.",
+    "Prefill heldout p95 APE 23.3388% exceeds 20% acceptance; development tier retained."
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "findings": [],
+  "gaps": [
+    {
+      "rule_id": "U004-node-layout",
+      "missing": [
+        "gpus_per_node"
+      ],
+      "rule_set_version": "parallelism-rules/v1"
+    },
+    {
+      "rule_id": "U005-expert-divisibility",
+      "missing": [
+        "num_experts"
+      ],
+      "rule_set_version": "parallelism-rules/v1"
+    },
+    {
+      "rule_id": "U006-head-divisibility",
+      "missing": [
+        "heads"
+      ],
+      "rule_set_version": "parallelism-rules/v1"
+    },
+    {
+      "rule_id": "U007-boolean-numeric-agreement",
+      "missing": [
+        "attention_dp_enabled"
+      ],
+      "rule_set_version": "parallelism-rules/v1"
+    },
+    {
+      "rule_id": "F-vllm-heads",
+      "missing": [
+        "heads"
+      ],
+      "rule_set_version": "parallelism-rules/v1"
+    }
+  ],
+  "rule_set_version": "parallelism-rules/v1",
+  "blocks_import": false,
+  "blocks_qualification": false
+}

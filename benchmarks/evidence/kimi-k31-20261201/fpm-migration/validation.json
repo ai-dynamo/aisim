@@ -1,0 +1,45 @@
+{
+  "configuration_id": "cfg-fb9c6b9c852c80ebad6aee49e7b91f7bcbeb70c44f72bd9a1bfb851783e05fd1",
+  "manifest": "data/fpm/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/aisim-manifest.json",
+  "fpm_findings": [],
+  "public": {
+    "repo": "ai-dynamo/aisim-data",
+    "profile": "public",
+    "validator_fingerprint": "b5f145d8fe21fbe331be2a72a74651721a9bb2214e9ef9dafecb6f01af396194",
+    "ok": true,
+    "files": 54,
+    "configurations": 1,
+    "eval_records": 0,
+    "findings": []
+  },
+  "catalog_size": "SizeReport(total_bytes=263983, shard_bytes={'catalog/systems.parquet': 1780, 'catalog/op-latency/a100_pcie.parquet': 6151, 'catalog/op-latency/a100_sxm.parquet': 6149, 'catalog/op-latency/a30.parquet': 6123, 'catalog/op-latency/b200_sxm.parquet': 6148, 'catalog/op-latency/b300_sxm.parquet': 6146, 'catalog/op-latency/b60.parquet': 6123, 'catalog/op-latency/gb200.parquet': 6134, 'catalog/op-latency/gb300.parquet': 6136, 'catalog/op-latency/h100_pcie.parquet': 6154, 'catalog/op-latency/h100_sxm.parquet': 6150, 'catalog/op-latency/h200_sxm.parquet': 6149, 'catalog/op-latency/l4.parquet': 6118, 'catalog/op-latency/l40s.parquet': 6128, 'catalog/op-latency/rtx_pro_6000_server.parquet': 6205, 'catalog/fpm/a100_pcie.parquet': 6296, 'catalog/fpm/a100_sxm.parquet': 6294, 'catalog/fpm/a30.parquet': 6268, 'catalog/fpm/b200_sxm.parquet': 6293, 'catalog/fpm/b300_sxm.parquet': 6291, 'catalog/fpm/b60.parquet': 6268, 'catalog/fpm/gb200.parquet': 6279, 'catalog/fpm/gb300.parquet': 6382, 'catalog/fpm/h100_pcie.parquet': 6299, 'catalog/fpm/h100_sxm.parquet': 6295, 'catalog/fpm/h200_sxm.parquet': 6294, 'catalog/fpm/l4.parquet': 6263, 'catalog/fpm/l40s.parquet': 6273, 'catalog/fpm/rtx_pro_6000_server.parquet': 6350, 'catalog/e2e/a100_pcie.parquet': 6296, 'catalog/e2e/a100_sxm.parquet': 6294, 'catalog/e2e/a30.parquet': 6268, 'catalog/e2e/b200_sxm.parquet': 6293, 'catalog/e2e/b300_sxm.parquet': 6291, 'catalog/e2e/b60.parquet': 6268, 'catalog/e2e/gb200.parquet': 6279, 'catalog/e2e/gb300.parquet': 6281, 'catalog/e2e/h100_pcie.parquet': 6299, 'catalog/e2e/h100_sxm.parquet': 6295, 'catalog/e2e/h200_sxm.parquet': 6294, 'catalog/e2e/l4.parquet': 6263, 'catalog/e2e/l40s.parquet': 6273, 'catalog/e2e/rtx_pro_6000_server.parquet': 6350}, findings=())",
+  "payload_hashes_unchanged": [
+    {
+      "source_repository": "nvidia/aisimulate-fpm-dataset",
+      "source_revision": "119491a88016c024b324760a9ec1e7015c5eb952",
+      "source_path": "data/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/fpm_forward_perf.parquet",
+      "destination_path": "data/fpm/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/fpm_forward_perf.parquet",
+      "sha256": "4258842e6a4286ea3e46e6a9f9dae7d930783cfefb6c5e3c613da05603436735",
+      "bytes": 18046,
+      "transformation": "none"
+    },
+    {
+      "source_repository": "nvidia/aisimulate-fpm-dataset",
+      "source_revision": "119491a88016c024b324760a9ec1e7015c5eb952",
+      "source_path": "data/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/provenance/sources/prefill/fpm_forward_perf.parquet",
+      "destination_path": "data/fpm/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/provenance/sources/prefill/fpm_forward_perf.parquet",
+      "sha256": "9166b4542e765a8ac02e4732e6e2e59b3bca31c06192c54bad60470e6bc4bedf",
+      "bytes": 16917,
+      "transformation": "none"
+    },
+    {
+      "source_repository": "nvidia/aisimulate-fpm-dataset",
+      "source_revision": "119491a88016c024b324760a9ec1e7015c5eb952",
+      "source_path": "data/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/provenance/sources/decode/fpm_forward_perf.parquet",
+      "destination_path": "data/fpm/moonshotai--Kimi-K3.1-Pro/gb300/vllm/0.1.dev24216-g266e88c05/tp8-dcp1/fpm/provenance/sources/decode/fpm_forward_perf.parquet",
+      "sha256": "a18135056fcfb88e552ad55797c055904d960efe6ad77910f3e86d177163a5f1",
+      "bytes": 17408,
+      "transformation": "none"
+    }
+  ]
+}
