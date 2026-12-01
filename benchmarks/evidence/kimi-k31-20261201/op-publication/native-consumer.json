@@ -1,0 +1,54 @@
+{
+  "verified_rows": 576,
+  "systems": [
+    {
+      "system": "h200_sxm",
+      "rows": 96,
+      "slot": "current",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "b300_sxm",
+      "rows": 96,
+      "slot": "current",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "b200_sxm",
+      "rows": 96,
+      "slot": "current",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "h100_sxm",
+      "rows": 96,
+      "slot": "current",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "gb200",
+      "rows": 96,
+      "slot": "current",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    },
+    {
+      "system": "gb300",
+      "rows": 96,
+      "slot": "current",
+      "mode": "SILICON",
+      "strict_provenance": true,
+      "unlisted_runtime_escape": false
+    }
+  ],
+  "scope": "Per-operation lookup and publication preservation; not whole-model or serving accuracy."
+}
