@@ -54,6 +54,24 @@ def test_runner_canary_overrides_container_home_for_both_architectures():
     assert 'test "$(uname -m)" = "${EXPECTED_MACHINE}"' in commands
 
 
+@pytest.mark.parametrize(
+    "workflow, job_name", [("performance.yml", "compare"), ("prediction-regression-gate.yml", "collect")]
+)
+def test_comparison_jobs_verify_job_home_before_toolchain_setup(workflow, job_name):
+    job = _workflow(workflow)["jobs"][job_name]
+    assert job["env"]["HOME"] == "/__w/aisim/aisim"
+    assert "HOME" not in job["container"].get("env", {})
+    steps = job["steps"]
+    verify = next(i for i, step in enumerate(steps) if step.get("name") == "Verify job HOME before toolchain setup")
+    assert 'test "${HOME}" = "${GITHUB_WORKSPACE}"' in steps[verify]["run"]
+    assert 'test -w "${HOME}"' in steps[verify]["run"]
+    assert all(
+        verify < i
+        for i, step in enumerate(steps)
+        if "setup-python@" in step.get("uses", "") or "rust-toolchain@" in step.get("uses", "")
+    )
+
+
 def test_stable_release_migrations_require_reviewed_clearance(tmp_path):
     from scripts.check_release_migrations import GATES, require_completed_migrations
 

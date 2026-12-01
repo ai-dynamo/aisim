@@ -918,6 +918,19 @@ fn scoped_review_swa_boundary_is_validated_before_full_insert() {
     assert!(!tree.has_ongoing_insert());
     assert!(tree.take_events().is_empty());
     p.swa_evicted_seqlen = 2;
+    p.prev_prefix_len = 1;
+    assert!(matches!(
+        tree.try_begin_insert(&p),
+        Err(TreeCoreRuntimeError::InsertPrefixNotPageAligned {
+            prefix_len: 1,
+            page_size: 2
+        })
+    ));
+    assert_eq!(tree.inspect_get_all_node_ids(), nodes);
+    assert_eq!(tree.total_size(), (0, 0));
+    assert!(!tree.has_ongoing_insert());
+    assert!(tree.take_events().is_empty());
+    p.prev_prefix_len = 0;
     let mut step = tree.try_begin_insert(&p).unwrap();
     let inserted = loop {
         for action in step.actions {
@@ -938,6 +951,16 @@ fn scoped_review_swa_boundary_is_validated_before_full_insert() {
     };
     assert_eq!(inserted.total_len, 4);
     assert_eq!(tree.full_kv_prefix_len(&key, Default::default()), 4);
+    let suffix = tree.arena.node(
+        tree.arena
+            .resolve(inserted.last_device_node_id.unwrap())
+            .unwrap(),
+    );
+    assert_eq!(suffix.key, vec![30, 40]);
+    assert_eq!(suffix.device_value(SWA).as_slice(), &[3, 4]);
+    let prefix = tree.arena.node(suffix.parent());
+    assert_eq!(prefix.key, vec![10, 20]);
+    assert!(!prefix.has_device_value(SWA));
     assert!(!tree.take_events().is_empty());
     tree.try_sanity_check(&[], &[]).unwrap();
 }
@@ -2901,7 +2924,19 @@ fn repair_review_auxiliary_backup_requires_full_backing_after_the_batch() {
                         result.unwrap();
                         assert_eq!(node.host_value(auxiliary).as_slice(), rows.as_slice());
                         assert_eq!(node.has_host_value(FULL), existing_full || staged_full);
-                        acknowledge_backup(&mut tree, leaf);
+                        assert!(tree.take_events().is_empty());
+                        let pending = tree.mark_write_through_pending(vec![leaf], leaf).unwrap();
+                        tree.finish_write_through(pending.clone(), leaf).unwrap();
+                        let events = tree.take_events();
+                        if staged_full {
+                            assert!(matches!(&events[..], [KvCacheEvent::BlockStored {
+                                medium: StorageMedium::Cpu, token_ids, block_hashes, ..
+                            }] if token_ids == &key && block_hashes.len() == 2));
+                        } else {
+                            assert!(events.is_empty(), "auxiliary-only backup published Full KV");
+                        }
+                        tree.finish_write_through(pending, leaf).unwrap();
+                        assert!(tree.take_events().is_empty());
                     } else {
                         assert!(
                             matches!(result, Err(TreeCoreRuntimeError::InvalidBackupSpec { component_type, .. }) if component_type == auxiliary)
@@ -2922,6 +2957,82 @@ fn repair_review_auxiliary_backup_requires_full_backing_after_the_batch() {
                     tree.try_sanity_check(&[], &[]).unwrap();
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn repair_backup_ack_preserves_full_placement_ownership_across_splits() {
+    for generic_entrypoint in [false, true] {
+        for (existing_full, staged_full) in [(false, false), (false, true), (true, false)] {
+            let mut tree = Core::new(
+                CacheInitParams {
+                    enable_hicache: true,
+                    enable_kv_cache_events: true,
+                    is_write_back: true,
+                    swa_sliding_window_size: Some(2),
+                    has_swa_host_pool: true,
+                    ..Default::default()
+                },
+                vec![FULL, SWA],
+            );
+            let key = vec![10, 20];
+            let leaf = insert(&mut tree, key.clone(), &[1, 2]);
+            tree.attach_swa_window(
+                &key,
+                Default::default(),
+                0,
+                2,
+                &PageValue::from_vec(vec![11, 12]),
+            )
+            .unwrap();
+            if existing_full {
+                complete_backup(&mut tree, leaf);
+            }
+            let (_, mut transfers) = tree.build_backup_spec(leaf).unwrap();
+            transfers.get_mut(&SWA).unwrap()[0].host_indices =
+                Some(PageValue::from_vec(vec![201, 202]));
+            tree.take_events();
+            commit_staged_backup(
+                &mut tree,
+                leaf,
+                if staged_full { vec![101, 102] } else { vec![] },
+                transfers,
+                generic_entrypoint,
+            )
+            .unwrap();
+            tree.mark_write_through_pending(vec![leaf], leaf).unwrap();
+            let matched = tree.match_prefix(&MatchPrefixParams {
+                key: &vec![10],
+                namespace: Default::default(),
+            });
+            let prefix = tree.arena.node(tree.arena.resolve(leaf).unwrap()).parent();
+            let prefix = tree.arena.node(prefix).id;
+            assert!(
+                matches!(&matched.cache_actions[..], [CacheAction::ReplaceWriteThroughOnNodeSplit {
+                ack_id, old_node_id, new_node_id, new_child_node_id
+            }] if *ack_id == leaf && *old_node_id == leaf && *new_node_id == prefix && *new_child_node_id == leaf)
+            );
+            let pending = tree
+                .mark_write_through_pending(vec![leaf, prefix], leaf)
+                .unwrap();
+            assert_eq!(pending, [prefix, leaf]);
+            assert!(tree.take_events().is_empty());
+            tree.finish_write_through(pending.clone(), leaf + 1000)
+                .unwrap();
+            assert!(tree.take_events().is_empty());
+            tree.finish_write_through(pending.clone(), leaf).unwrap();
+            let events = tree.take_events();
+            if staged_full {
+                assert!(matches!(&events[..], [KvCacheEvent::BlockStored {
+                    medium: StorageMedium::Cpu, token_ids, block_hashes, ..
+                }] if token_ids == &key && block_hashes.len() == 2));
+            } else {
+                assert!(events.is_empty());
+            }
+            tree.finish_write_through(pending, leaf).unwrap();
+            assert!(tree.take_events().is_empty());
+            tree.try_sanity_check(&[], &[]).unwrap();
         }
     }
 }
@@ -4974,6 +5085,177 @@ fn repair_suspended_swa_tombstone_insert_pins_consumed_full_until_resume_or_end(
 }
 
 #[test]
+fn repair_swa_overlap_preserves_partially_retained_full_rows() {
+    for retained in 0..4 {
+        for swa_start in 0..4 {
+            let mut tree = Core::new(
+                CacheInitParams {
+                    swa_sliding_window_size: Some(4),
+                    ..Default::default()
+                },
+                vec![FULL, SWA],
+            );
+            let key = vec![10, 20, 30, 40];
+            let original = [1, 2, 3, 4];
+            insert(&mut tree, key.clone(), &original);
+            let mut donated = vec![11, 12, 13, 14];
+            donated[..retained].copy_from_slice(&original[..retained]);
+            let mut p = params(&key, &donated);
+            p.prev_prefix_len = retained;
+            p.swa_evicted_seqlen = swa_start;
+            p.track_adopted_ranges = true;
+            let mut step = tree.try_begin_insert(&p).unwrap();
+            let mut freed = Vec::new();
+            let result = loop {
+                for action in step.actions {
+                    match action {
+                        CacheAction::SwaRebuild {
+                            node_id,
+                            source_value,
+                        } => {
+                            tree.set_component_device_value(node_id, SWA, source_value)
+                                .unwrap();
+                        }
+                        CacheAction::FreeDeviceKVFullOnly(chunks) => {
+                            for chunk in chunks {
+                                freed.extend_from_slice(chunk.as_slice());
+                            }
+                        }
+                        _ => panic!("unexpected recovery action"),
+                    }
+                }
+                if let Some(result) = step.result {
+                    break result;
+                }
+                step = tree.try_resume_insert().unwrap();
+            };
+            let replaced_start = retained.max(swa_start);
+            let mut expected_free = original[replaced_start..].to_vec();
+            if retained < swa_start {
+                expected_free.extend_from_slice(&donated[retained..swa_start]);
+            }
+            assert_eq!(
+                freed, expected_free,
+                "retained={retained}, swa_start={swa_start}"
+            );
+            let mut expected_full = original[..replaced_start].to_vec();
+            expected_full.extend_from_slice(&donated[replaced_start..]);
+            assert_eq!(tree.full_kv_prefix_len(&key, Default::default()), 4);
+            let leaf = tree.arena.node(
+                tree.arena
+                    .resolve(result.last_device_node_id.unwrap())
+                    .unwrap(),
+            );
+            assert_eq!(
+                leaf.device_value(SWA).as_slice(),
+                &expected_full[swa_start..]
+            );
+            assert_eq!(
+                leaf.device_value(FULL).as_slice(),
+                &expected_full[swa_start..]
+            );
+            if swa_start > 0 {
+                let prefix = tree.arena.node(leaf.parent());
+                assert_eq!(
+                    prefix.device_value(FULL).as_slice(),
+                    &expected_full[..swa_start]
+                );
+                assert!(!prefix.has_device_value(SWA));
+            }
+            let adopted = result.adopted_ranges.unwrap();
+            assert_eq!(adopted[&FULL], [(replaced_start, 4)]);
+            assert_eq!(adopted[&SWA], [(swa_start, 4)]);
+            tree.try_sanity_check(&[], &[]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn repair_swa_locked_overlap_does_not_release_the_retained_prefix() {
+    for retained in [0, 1] {
+        let mut tree = Core::new(
+            CacheInitParams {
+                swa_sliding_window_size: Some(2),
+                ..Default::default()
+            },
+            vec![FULL, SWA],
+        );
+        let key = vec![10, 20];
+        let leaf = insert(&mut tree, key.clone(), &[1, 2]);
+        let receipt = tree
+            .inc_lock_ref(leaf, [SWA].into_iter().collect())
+            .unwrap();
+        let donation = if retained == 0 {
+            vec![3, 4]
+        } else {
+            vec![1, 4]
+        };
+        let mut p = params(&key, &donation);
+        p.prev_prefix_len = retained;
+        p.swa_evicted_seqlen = 0;
+        p.track_adopted_ranges = true;
+        let mut step = tree.try_begin_insert(&p).unwrap();
+        let mut freed = Vec::new();
+        let result = loop {
+            for action in step.actions {
+                match action {
+                    CacheAction::SwaRebuild {
+                        node_id,
+                        source_value,
+                    } => {
+                        assert_eq!(retained, 1);
+                        assert_eq!(source_value.as_slice(), &[1]);
+                        tree.set_component_device_value(
+                            node_id,
+                            SWA,
+                            PageValue::from_vec(vec![11]),
+                        )
+                        .unwrap();
+                    }
+                    CacheAction::RecoverSwaWithLockedFull {
+                        node_id,
+                        kept_full,
+                        incoming_full,
+                    } => {
+                        assert_eq!(kept_full.as_slice(), &[1, 2][retained..]);
+                        assert_eq!(incoming_full.as_slice(), &donation[retained..]);
+                        freed.extend_from_slice(incoming_full.as_slice());
+                        let swa = incoming_full
+                            .as_slice()
+                            .iter()
+                            .map(|row| row + 10)
+                            .collect();
+                        tree.set_component_device_value(node_id, SWA, PageValue::from_vec(swa))
+                            .unwrap();
+                    }
+                    _ => panic!("unexpected recovery action"),
+                }
+            }
+            if let Some(result) = step.result {
+                break result;
+            }
+            step = tree.try_resume_insert().unwrap();
+        };
+        assert_eq!(freed, donation[retained..]);
+        assert_eq!(
+            tree.match_prefix(&MatchPrefixParams {
+                key: &key,
+                namespace: Default::default()
+            })
+            .device_indices
+            .as_slice(),
+            &[1, 2]
+        );
+        let adopted = result.adopted_ranges.unwrap();
+        assert!(!adopted.contains_key(&FULL));
+        assert_eq!(adopted[&SWA], [(0, 2)]);
+        tree.dec_lock_ref(leaf, &receipt.to_dec_params(), false)
+            .unwrap();
+        tree.try_sanity_check(&[], &[]).unwrap();
+    }
+}
+
+#[test]
 fn repair_swa_reinsertion_applies_rebuild_before_incremental_backup() {
     let mut tree = Core::new(
         CacheInitParams {
@@ -5015,6 +5297,7 @@ fn repair_swa_reinsertion_applies_rebuild_before_incremental_backup() {
 
     let mut step = tree.try_begin_insert(&p).unwrap();
     let mut observed = Vec::new();
+    let mut freed_full = Vec::new();
     loop {
         for action in step.actions {
             match action {
@@ -5044,7 +5327,11 @@ fn repair_swa_reinsertion_applies_rebuild_before_incremental_backup() {
                     tree.finish_write_through(pending, leaf).unwrap();
                     observed.push("backup");
                 }
-                CacheAction::FreeDeviceKVFullOnly(chunks) => assert_eq!(chunks[0].as_slice(), &[1]),
+                CacheAction::FreeDeviceKVFullOnly(chunks) => {
+                    for chunk in chunks {
+                        freed_full.extend_from_slice(chunk.as_slice());
+                    }
+                }
                 _ => panic!("unexpected controller action"),
             }
         }
@@ -5054,6 +5341,7 @@ fn repair_swa_reinsertion_applies_rebuild_before_incremental_backup() {
         step = tree.try_resume_insert().unwrap();
     }
     assert_eq!(observed, ["rebuild", "backup"]);
+    assert_eq!(freed_full, [1]);
     let node = tree.arena.node(tree.arena.resolve(leaf).unwrap());
     assert_eq!(node.host_value(FULL).as_slice(), &[101]);
     assert_eq!(node.host_value(SWA).as_slice(), &[201]);

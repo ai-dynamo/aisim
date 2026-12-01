@@ -516,63 +516,67 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for SwaComponent {
             "Swa: swa_evicted_seqlen must be page-aligned, swa_evicted_seqlen={swa_evicted_seqlen}"
         );
 
-        if swa_evicted_seqlen <= total_prefix_len {
-            // Branch 1: entire value_slice is within SWA window — recover
-            result.record_adopted_range(SWA, total_prefix_len, total_prefix_len + prefix_len);
-            if node.device_lock_ref(FULL) > 0 {
-                cache_actions.push(CacheAction::RecoverSwaWithLockedFull {
-                    node_id: node.id,
-                    kept_full: node.device_value(FULL).shallow_clone(),
-                    incoming_full: value_slice,
-                });
-                return 0;
-            }
-            result.record_adopted_range(FULL, total_prefix_len, total_prefix_len + prefix_len);
-            let old_full = node.take_device_value(FULL);
-            node.set_device_value(FULL, value_slice.copy_for_adoption());
-            cache_actions.push(CacheAction::FreeDeviceKVFullOnly(vec![old_full]));
-            cache_actions.push(CacheAction::SwaRebuild {
-                node_id: node.id,
-                source_value: value_slice,
-            });
-            0
-        } else if swa_evicted_seqlen < total_prefix_len + prefix_len {
-            // Branch 2: value_slice[start_idx:] is within SWA window — partial recover
-            let start_idx = swa_evicted_seqlen - total_prefix_len;
-            result.record_adopted_range(SWA, swa_evicted_seqlen, total_prefix_len + prefix_len);
-            let node_ext_id = node.id;
-            let is_locked = node.device_lock_ref(FULL) > 0;
-            let full_len = node.device_value_len(FULL);
-            let old_full = node
-                .device_value(FULL)
-                .slice(start_idx, full_len - start_idx);
+        if swa_evicted_seqlen >= total_prefix_len + prefix_len {
+            // The entire overlap is outside the SWA window.
+            return prefix_len;
+        }
+        let start_idx = swa_evicted_seqlen.saturating_sub(total_prefix_len);
+        let node_ext_id = node.id;
+        if start_idx > 0 {
             let (_, action) = tree_core.split_node_(node_id, start_idx);
             if let Some(action) = action {
                 cache_actions.push(action);
             }
-            let new_full = value_slice.slice(start_idx, prefix_len - start_idx);
-            if is_locked {
-                cache_actions.push(CacheAction::RecoverSwaWithLockedFull {
-                    node_id: node_ext_id,
-                    kept_full: old_full,
-                    incoming_full: new_full,
-                });
-                return start_idx;
-            }
-            result.record_adopted_range(FULL, swa_evicted_seqlen, total_prefix_len + prefix_len);
-            let node = tree_core.arena.node_mut(node_id);
-            let _ = node.take_device_value(FULL);
-            node.set_device_value(FULL, new_full.copy_for_adoption());
-            cache_actions.push(CacheAction::FreeDeviceKVFullOnly(vec![old_full]));
-            cache_actions.push(CacheAction::SwaRebuild {
-                node_id: node_ext_id,
-                source_value: new_full,
-            });
-            start_idx
-        } else {
-            // Branch 3: entire value_slice is outside SWA window — not consumed
-            prefix_len
         }
+        let window_start = total_prefix_len + start_idx;
+        result.record_adopted_range(SWA, window_start, total_prefix_len + prefix_len);
+        let retained = params.prev_prefix_len.saturating_sub(window_start);
+        let incoming_full = value_slice.slice(start_idx, prefix_len - start_idx);
+        if tree_core.arena.node(node_id).device_lock_ref(FULL) > 0 {
+            // The controller frees RecoverSwaWithLockedFull's incoming Full
+            // rows. Isolate a retained prefix so it can only be rebuilt.
+            if retained > 0 {
+                let (prefix_id, action) = tree_core.split_node_(node_id, retained);
+                if let Some(action) = action {
+                    cache_actions.push(action);
+                }
+                let prefix = tree_core.arena.node(prefix_id);
+                cache_actions.push(CacheAction::SwaRebuild {
+                    node_id: prefix.id,
+                    source_value: prefix.device_value(FULL).shallow_clone(),
+                });
+            }
+            let node = tree_core.arena.node(node_id);
+            cache_actions.push(CacheAction::RecoverSwaWithLockedFull {
+                node_id: node_ext_id,
+                kept_full: node.device_value(FULL).shallow_clone(),
+                incoming_full: incoming_full.slice(retained, incoming_full.len() - retained),
+            });
+            return start_idx;
+        }
+
+        // An unlocked edge can straddle the request's retained Full prefix.
+        // Those canonical rows remain live even though SWA needs rebuilding.
+        result.record_adopted_range(FULL, window_start + retained, total_prefix_len + prefix_len);
+        let node = tree_core.arena.node_mut(node_id);
+        let old_full = node.take_device_value(FULL);
+        let new_full = if retained == 0 {
+            incoming_full.copy_for_adoption()
+        } else {
+            V::concat(&[
+                old_full.slice(0, retained),
+                incoming_full.slice(retained, incoming_full.len() - retained),
+            ])
+        };
+        node.set_device_value(FULL, new_full.shallow_clone());
+        cache_actions.push(CacheAction::FreeDeviceKVFullOnly(vec![
+            old_full.slice(retained, old_full.len() - retained),
+        ]));
+        cache_actions.push(CacheAction::SwaRebuild {
+            node_id: node_ext_id,
+            source_value: new_full,
+        });
+        start_idx
     }
 
     fn recover_after_unevict(

@@ -167,6 +167,9 @@ victims, validate write-through backup parents, and invalidate split SWA cursors
 Additional corrections release unaligned SWA staging, use request-owned rings
 for incomplete cached windows, and validate auxiliary destinations' Full backing
 before any backup rows are adopted.
+Further local modifications preserve retained Full rows during SWA overlap
+recovery and track unacknowledged Full host placements across splits so
+auxiliary-only backups do not publish Full CPU store events.
 The bundled source is part of the existing
 `aisimulate-core` crate and the `aisimulate` wheel, not an additional artifact.
 

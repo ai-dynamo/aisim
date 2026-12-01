@@ -166,8 +166,8 @@ pub struct InsertParams<'k, K: ChildKeyType, V: RadixValue> {
     /// `insert`, or only the atoms past `prefix_len` for
     /// `insert_suffix_from_node`.
     pub value: V,
-    /// Tokens of this request already cached before the insert (the duplicate
-    /// window starts past them).
+    /// Page-aligned tokens of this request already cached before the insert
+    /// (the duplicate window starts past them).
     pub prev_prefix_len: usize,
     /// The request's SWA-evicted prefix boundary; SWA data below it stays tombstoned.
     pub swa_evicted_seqlen: usize,
@@ -2020,6 +2020,14 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         {
             return Err(TreeCoreRuntimeError::InsertSwaBoundaryNotPageAligned {
                 boundary: params.swa_evicted_seqlen,
+                page_size: self.page_size,
+            });
+        }
+        if self.try_component_by_type_(SWA).is_some()
+            && !params.prev_prefix_len.is_multiple_of(self.page_size)
+        {
+            return Err(TreeCoreRuntimeError::InsertPrefixNotPageAligned {
+                prefix_len: params.prev_prefix_len,
                 page_size: self.page_size,
             });
         }
@@ -5494,8 +5502,8 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
         Ok(())
     }
 
-    /// Clear the write-through-pending mark (when it matches ack_id) and record the
-    /// host store event for each acked node.
+    /// Clear matching write-through marks and publish only the Full host
+    /// placements adopted by those backups, including their split fragments.
     pub fn finish_write_through(
         &mut self,
         node_ids: Vec<NodeId>,
@@ -5509,15 +5517,18 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             let node = self.arena.node_mut(node_idx);
             if node.write_through_pending_id == Some(ack_id) {
                 node.write_through_pending_id = None;
+                let publish_full = std::mem::take(&mut node.full_host_store_pending);
                 // An earlier failed attempt may have consumed this victim's
                 // heap entry while the replacement backup was still pending.
                 self.requeue_full_device_leaf_(node_idx);
                 self.update_full_coexisting_host_tracking_(node_idx);
-                self.record_store_event_(
-                    node_idx,
-                    StorageMedium::Cpu,
-                    /* session_id = */ None,
-                );
+                if publish_full {
+                    self.record_store_event_(
+                        node_idx,
+                        StorageMedium::Cpu,
+                        /* session_id = */ None,
+                    );
+                }
             }
         }
         Ok(())

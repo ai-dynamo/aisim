@@ -104,6 +104,7 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for FullComponent {
         }
         if child.has_host_value(FULL) {
             Node::redistribute_child_host_value(new_parent, child, FULL, split_len);
+            new_parent.full_host_store_pending = child.full_host_store_pending;
         }
     }
 
@@ -530,6 +531,7 @@ impl<K: ChildKeyType, V: RadixValue> TreeComponent<K, V> for FullComponent {
                     tree_core
                         .arena
                         .set_host_value(node_id, FULL, host_indices.copy_for_adoption());
+                    tree_core.arena.node_mut(node_id).full_host_store_pending = true;
                     // A usable Full backup permits demotion even while an
                     // auxiliary host receipt keeps the anchor alive.
                     tree_core.update_evictable_leaf_sets_(node_id);

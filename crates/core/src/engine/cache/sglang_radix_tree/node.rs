@@ -201,6 +201,8 @@ pub struct Node<K: ChildKeyType, V: RadixValue> {
     pub rotation_base: Option<i64>,
     /// The in-flight write-through backup's ack id.
     pub write_through_pending_id: Option<usize>,
+    /// Full host rows adopted by a backup whose store event is not yet acked.
+    pub(crate) full_host_store_pending: bool,
     /// Load-back anchor currently reading this node's Full host slots.
     /// Auxiliary transfers are protected by their component locks.
     pub load_back_pending_id: Option<LoadBackId>,
@@ -360,6 +362,9 @@ impl<K: ChildKeyType, V: RadixValue> Node<K, V> {
 
     /// Take the component's host value; panics if unset.
     pub fn take_host_value(&mut self, component_type: ComponentType) -> V {
+        if component_type == FULL {
+            self.full_host_store_pending = false;
+        }
         self.take_value_(ValueSlotIdx::host(component_type))
     }
 
@@ -428,6 +433,7 @@ impl<K: ChildKeyType, V: RadixValue> Node<K, V> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            full_host_store_pending: false,
             load_back_pending_id: None,
             last_access_counter: 0,
             creation_counter: 0,
@@ -454,6 +460,7 @@ impl<K: ChildKeyType, V: RadixValue> Node<K, V> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            full_host_store_pending: false,
             load_back_pending_id: None,
             last_access_counter: 0,
             creation_counter: 0,

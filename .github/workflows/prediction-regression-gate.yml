@@ -58,6 +58,8 @@ jobs:
     needs: refs
     runs-on: prod-aisim-default-amd64-v1
     timeout-minutes: 45
+    env:
+      HOME: /__w/aisim/aisim
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +67,6 @@ jobs:
     container:
       image: ${{ vars.CI_JOB_CONTAINER_IMAGE }}
       env:
-        HOME: /__w/aisim/aisim
         USER: runner
     steps:
       - name: Checkout comparison revision
@@ -74,6 +75,10 @@ jobs:
           ref: ${{ matrix.side == 'old' && needs.refs.outputs.old || inputs.expected_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify job HOME before toolchain setup
+        run: |
+          test "${HOME}" = "${GITHUB_WORKSPACE}"
+          test -w "${HOME}"
       - name: Verify comparison target
         env:
           TARGET_SHA: ${{ matrix.side == 'old' && needs.refs.outputs.old || inputs.expected_sha || github.sha }}

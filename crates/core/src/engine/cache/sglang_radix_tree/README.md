@@ -181,6 +181,19 @@ following local corrections to this pinned revision:
   Full-only caches skip this validation.
   Refresh each restored node's parent eligibility before another eviction.
   Publish CPU store events only for the matching write-through acknowledgement.
+- Track unacknowledged Full host placements independently of auxiliary backups.
+  Split that ownership with the Full rows and consume it only on the matching
+  acknowledgment, so auxiliary-only backups cannot invent or duplicate CPU
+  store events. Host removal clears ownership. This adds one boolean per node
+  and constant work per Full backup, split, and acknowledgment; it adds no
+  resident-tree scan or per-page acknowledgment collection.
+- Recover an SWA tombstone on an edge crossing `prev_prefix_len` without
+  releasing retained canonical Full rows. Combine those rows with the newly
+  donated suffix and rebuild SWA from the resulting mapping; free only the
+  displaced suffix. With locked Full rows, split off the retained prefix for
+  a rebuild before the controller remaps and releases the fresh donation.
+  Work and temporary row storage remain linear in the
+  recovering edge, with no change to Full-only inserts or eviction policy.
 - Drop failed-backup subtrees in stable NodeId sibling order, descendants first,
   preserving the order of host-free chunks and CPU removal hashes.
 - Document retained-key validation's O(P + depth) per-call cost, including
