@@ -1263,10 +1263,15 @@ def test_kimi_k31_fpm_attention_policy_pins_native_backend_and_row_identity(tmp_
         collector_config={"aic_database_version": "0.1.dev24216+g266e88c05"},
     )
     with pytest.raises(ValueError, match="requires --fpm-attention-backend"):
-        build_collection_plan(**kwargs, options=FPMCollectionOptions.from_args(_args(fpm_kv_cache_dtypes=["fp8"])))
+        build_collection_plan(
+            **kwargs,
+            options=FPMCollectionOptions.from_args(_args(fpm_measure_power=False, fpm_kv_cache_dtypes=["fp8"])),
+        )
     plan = build_collection_plan(
         **kwargs,
-        options=FPMCollectionOptions.from_args(_args(fpm_kv_cache_dtypes=["fp8"], fpm_attention_backend=backend)),
+        options=FPMCollectionOptions.from_args(
+            _args(fpm_measure_power=False, fpm_kv_cache_dtypes=["fp8"], fpm_attention_backend=backend)
+        ),
     )
     assert len(plan.cells) == 6
     assert {(cell.workload_kind, cell.parallel_strategy) for cell in plan.cells} == {
@@ -2642,6 +2647,7 @@ def test_k31_zero_history_prefill_cannot_publish_checkpoint_inferred_precision(t
             collector_config={"aic_database_version": "0.1.dev24216+g266e88c05"},
             options=FPMCollectionOptions.from_args(
                 _args(
+                    fpm_measure_power=False,
                     fpm_gpu_counts=[2],
                     fpm_tp_sizes=[1],
                     fpm_dp_sizes=[2],
@@ -4781,7 +4787,9 @@ def test_profileless_k31_can_plan_but_cannot_execute(tmp_path, monkeypatch, smok
         has_model_cases=False,
         generator_overrides={},
         collector_config={"aic_database_version": "0.1.dev24216+g266e88c05"},
-        options=FPMCollectionOptions.from_args(_args(fpm_kv_cache_dtypes=["fp8"], fpm_attention_backend="flashmla")),
+        options=FPMCollectionOptions.from_args(
+            _args(fpm_measure_power=False, fpm_kv_cache_dtypes=["fp8"], fpm_attention_backend="flashmla")
+        ),
     )
     assert plan.cells and plan.runtime_instrumentation is None
 

@@ -55,7 +55,8 @@
     "probe_and_onboarding": 380,
     "slurm_sweep_recovery_targeted": 5,
     "host_offload_g3_grouped_workflows": 359,
-    "scope": "Synthetic CPU tests, including native extension; no serving accuracy qualification."
+    "scope": "Synthetic CPU tests, including native extension; no serving accuracy qualification.",
+    "kimi_forward_plan_regressions": 26
   },
   "repairs": [
     "Refuse unsupported power measurement before planning a pinned native K3.1 launch.",
