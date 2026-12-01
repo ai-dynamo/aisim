@@ -521,8 +521,8 @@ pub(crate) struct Worker {
     phase: Option<String>,
     backends: Vec<String>,
     // Older summaries can omit the phase boundaries between several workers' backend lists.
-    #[serde(skip)]
-    unphased_packed_backends: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unphased_backend_sets: BTreeSet<Vec<String>>,
     kv_cache_layout: Option<Layouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_cache_layout: Option<Layouts>,
@@ -666,7 +666,7 @@ impl Worker {
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             backends: Self::names(&rank["attention_backend"]),
-            unphased_packed_backends: Vec::new(),
+            unphased_backend_sets: BTreeSet::new(),
             gpu_cache_layout: layout.clone(),
             host_buffer: host,
             kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
@@ -816,13 +816,13 @@ impl Worker {
             );
         }
         if could_use('B') {
-            if self.unphased_packed_backends.is_empty() {
+            if self.unphased_backend_sets.is_empty() {
                 hashes.insert(Cow::Owned(self.backends.join(",")));
             } else {
                 hashes.extend(
-                    self.unphased_packed_backends
+                    self.unphased_backend_sets
                         .iter()
-                        .map(|name| Cow::Borrowed(name.as_str())),
+                        .map(|names| Cow::Owned(names.join(","))),
                 );
             }
         }
@@ -1307,6 +1307,22 @@ impl NixlIdentity {
                 })?;
                 worker.backends.sort_unstable();
                 worker.backends.dedup();
+                if !worker.unphased_backend_sets.is_empty()
+                    && (worker.phase.is_some()
+                        || worker.tp_rank.is_some()
+                        || worker.dp_rank.is_some()
+                        || worker.unphased_backend_sets.iter().any(|names| {
+                            names.is_empty() || names.windows(2).any(|pair| pair[0] >= pair[1])
+                        })
+                        || worker
+                            .unphased_backend_sets
+                            .iter()
+                            .flatten()
+                            .collect::<BTreeSet<_>>()
+                            != worker.backends.iter().collect())
+                {
+                    return Err(roster::invalid());
+                }
                 worker.metadata.uniform_attention = worker
                     .metadata
                     .uniform_attention
@@ -1357,21 +1373,26 @@ impl NixlIdentity {
                 // Without phase boundaries a worker may belong to another phase. Only an
                 // exclusion shared by all possible workers is definitive.
                 let mut possibilities = Vec::new();
-                let mut packed = Vec::new();
+                let mut packed = BTreeSet::new();
                 for name in names {
                     let recorded = Worker::names(name);
                     if recorded.is_empty() {
                         possibilities.clear();
+                        packed.clear();
                         break;
                     }
-                    packed.push(recorded.join(","));
-                    possibilities.extend(recorded);
+                    possibilities.extend(recorded.iter().cloned());
+                    packed.insert(recorded);
                 }
                 possibilities.sort_unstable();
                 possibilities.dedup();
+                // A single observed set is already represented exactly by the ordinary backend list.
+                if packed.len() == 1 {
+                    packed.clear();
+                }
                 self.workers.push(Worker {
                     backends: possibilities,
-                    unphased_packed_backends: packed,
+                    unphased_backend_sets: packed,
                     ..Default::default()
                 });
             }

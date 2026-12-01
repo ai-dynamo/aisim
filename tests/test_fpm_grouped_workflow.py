@@ -2959,6 +2959,36 @@ def test_grouped_push_compares_possible_backend_hashes(version, packed_role):
     assert requirement(None) is None
 
 
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(version):
+    from aisim import _runtime
+
+    def observed(phase, data):
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"))
+
+    def requirement(names, peer):
+        worker = {
+            "kind": "worker",
+            "phase": "prefill",
+            "runtime": {"version": version},
+            "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            "cache": {"kv_cache_layout": "BLHNC"},
+            "attention_backend": names,
+        }
+        return observed("prefill", {"artifacts": [{"evidence": worker}]}).requirement(observed("decode", peer))
+
+    raw = {"artifacts": [], "worker_attention_backends": [["A", "B"], ["A", "C"]]}
+    compact = json.loads(_runtime.nixl_worker_observations(json.dumps(raw)))
+    for peer in (raw, {"worker_observations": compact}):
+        for names in (["A", "B"], ["A", "C"], ["A"]):
+            assert requirement(names, peer) is None
+        for names in (["A", "B", "C"], ["C", "D"]):
+            assert "attention_backend" in requirement(names, peer)
+    compact[0]["unphased_backend_sets"].append(["unobserved"])
+    with pytest.raises(ValueError):
+        observed("decode", {"worker_observations": compact})
+
+
 @pytest.mark.parametrize(
     "field,initial,changed",
     [
