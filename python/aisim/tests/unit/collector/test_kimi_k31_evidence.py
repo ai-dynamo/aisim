@@ -25,8 +25,39 @@ def _keys():
     return module
 
 
+def _table(phase, tp):
+    context = phase == "context"
+    return pa.table(
+        {
+            "op_name": [f"dsa_{phase}_module"],
+            "kernel_source": ["sglang_dsa_indexer_flashmla_kv_kv_flashmla_packed_eager"],
+            "architecture": ["KimiK31ForConditionalGeneration"],
+            "mla_dtype": ["bfloat16"],
+            "kv_cache_dtype": ["fp8"],
+            "gemm_type": ["bfloat16"],
+            "num_heads": [96 // tp],
+            "tp_size": [tp],
+            "batch_size": [1],
+            "isl": [128 if context else 1],
+            "step": [0 if context else 127],
+            "latency": [0.5 if context else 0.25],
+        }
+    )
+
+
+def _write_tables(target, metadata_dir, tp):
+    target.mkdir(parents=True)
+    meta = yaml.safe_load((CAMPAIGN / metadata_dir / "collection_meta.yaml").read_text())
+    for phase in ("context", "generation"):
+        name = f"dsa_{phase}_module_perf"
+        table = _table(phase, tp)
+        pq.write_table(table, target / f"{name}.parquet")
+        meta["tables"][name]["rows"] = table.num_rows
+    (target / "collection_meta.yaml").write_text(yaml.safe_dump(meta))
+
+
 def test_union_rejects_collisions_but_keeps_distinct_cache_layouts():
-    table = pq.read_table(CAMPAIGN / "x86/original/b200_sxm/tp1/dsa_context_module_perf.parquet").slice(0, 1)
+    table = _table("context", 1)
     with pytest.raises(ValueError, match="overlapping DSA consumer key"):
         _keys().validate_union([table, table], "dsa_context_module_perf")
     raw = table.to_pylist()
@@ -41,7 +72,7 @@ def test_portable_merge_validates_with_optimization(tmp_path, optimized, archite
     sources = []
     for tp in (1, 1 if corruption == "collision" else 2):
         target = tmp_path / f"source{len(sources)}"
-        shutil.copytree(CAMPAIGN / f"x86/original/b200_sxm/tp{tp}", target)
+        _write_tables(target, f"x86/original/b200_sxm/tp{tp}", tp)
         sources.append(target)
     if corruption == "runtime":
         path = sources[1] / "collection_meta.yaml"
@@ -76,7 +107,7 @@ def test_portable_merge_validates_with_optimization(tmp_path, optimized, archite
         assert not (tmp_path / "receipt.json").exists()
     else:
         assert result.returncode == 0, result.stderr
-        assert json.loads((tmp_path / "receipt.json").read_text())["counts"]["dsa_context_module_perf"] == 26
+        assert json.loads((tmp_path / "receipt.json").read_text())["counts"]["dsa_context_module_perf"] == 2
 
 
 def test_raw_failure_accounting_rejects_mixed_attempts(tmp_path):
@@ -122,7 +153,10 @@ def test_raw_failure_accounting_rejects_foreign_identity(tmp_path, phase, field)
 def test_native_verifier_binds_failures_to_planned_identity(tmp_path, field, optimized):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
-    plan = json.loads((CAMPAIGN / "plans/b200_sxm-tp1.json").read_text())
+    source = tmp_path / "source"
+    _write_tables(source, "x86/original/b200_sxm/tp1", 1)
+    success = [128, 1, 96, "fp8", "bfloat16", "bfloat16", "moonshotai/Kimi-K3.1-Pro", 0]
+    plan = {f"kimi_k31_dsa_{phase}_module": [{"case": success}] for phase in ("context", "generation")}
     case = [128, 2, 96, "fp8", "bfloat16", "bfloat16", "moonshotai/Kimi-K3.1-Pro", 0]
     plan["kimi_k31_dsa_context_module"].append({"case": case})
     plan_path = tmp_path / "plan.json"
@@ -145,7 +179,7 @@ def test_native_verifier_binds_failures_to_planned_identity(tmp_path, field, opt
             *(["-O"] if optimized else []),
             str(CAMPAIGN / "x86/tools/verify_native_rows.py"),
             "--source",
-            str(CAMPAIGN / "x86/original/b200_sxm/tp1"),
+            str(source),
             "--evidence",
             str(evidence),
             "--system-yaml",
@@ -174,9 +208,7 @@ def test_native_lookup_verifier_checks_results_with_optimization(tmp_path, optim
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     source = tmp_path / "source/0.0.0.dev1+ge79de62d2.d20261104"
-    source.mkdir(parents=True)
-    for name in ("collection_meta.yaml", "dsa_context_module_perf.parquet", "dsa_generation_module_perf.parquet"):
-        shutil.copy2(CAMPAIGN / "arm/gb300/tp1248/tables" / name, source / name)
+    _write_tables(source, "arm/gb300/tp1248/tables", 8)
     root = tmp_path / "systems"
     root.mkdir()
     for name in ("query_versions.yaml", "gb300.yaml"):
