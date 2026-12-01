@@ -13,7 +13,7 @@ plus the recorder's ``received_unix_s``/``received_monotonic_s`` pair that maps 
 
 It fits ``outside = base_ms + total_us_per_token * input_tokens`` and subtracts the queued tokenizer
 slope to give the unqueued ``engine.extra_cpu_overhead``. Only one request may be in flight, so run
-it on a one-lane capture.
+it on a one-lane capture; requests that overlap another one (an agent lane's subagents) are dropped and counted.
 
 Usage:
     python measure_unqueued.py --client profile_export.jsonl --steps fpm.jsonl[.gz] \
@@ -34,24 +34,46 @@ def _open(path: Path):
     return gzip.open(path, "rt") if path.suffix == ".gz" else path.open()
 
 
-def client_requests(path: Path, phase: str) -> list[tuple[float, float, int]]:
-    rows = []
+def client_requests(path: Path, phase: str, *, isolated: bool = True) -> tuple[list[tuple[float, float, int]], int]:
+    """``(start_s, client TTFT s, input tokens)`` of the phase's successful requests, and how many were dropped.
+
+    A lane can have several requests in flight (an agent session runs subagents beside its main chain). A request
+    that overlaps another one, of any phase, waits behind it in the engine, so its time outside the engine is
+    queueing and not CPU overhead: with ``isolated`` (the default) it is dropped. The overlap test uses each record's
+    ``request_end_ns``.
+    """
+    rows, intervals = [], []
     with path.open() as source:
         for line in source:
             record = json.loads(line)
             meta, metrics = record["metadata"], record["metrics"]
+            start = meta["request_start_ns"] / 1e9
+            intervals.append((start, meta["request_end_ns"] / 1e9 if meta.get("request_end_ns") else start))
             if meta.get("benchmark_phase") != phase or meta.get("was_cancelled"):
                 continue
             if "time_to_first_token" not in metrics or "input_sequence_length" not in metrics:
                 continue
             rows.append(
                 (
-                    meta["request_start_ns"] / 1e9,
+                    start,
                     metrics["time_to_first_token"]["value"] / 1e3,
                     int(metrics["input_sequence_length"]["value"]),
+                    intervals[-1][1],
                 )
             )
-    return sorted(rows)
+    dropped = 0
+    if isolated:
+        starts = np.asarray([i[0] for i in intervals])
+        ends = np.asarray([i[1] for i in intervals])
+        kept = []
+        for start, ttft, tokens, end in rows:
+            # Every request counts, itself included once, in the number in flight during this one.
+            if int(((starts < end) & (ends > start)).sum()) > 1:
+                dropped += 1
+            else:
+                kept.append((start, ttft, tokens, end))
+        rows = kept
+    return sorted((start, ttft, tokens) for start, ttft, tokens, _ in rows), dropped
 
 
 def prefill_steps(path: Path) -> np.ndarray:
@@ -81,10 +103,15 @@ def main() -> None:
     parser.add_argument("--steps", type=Path, required=True, help="FPM step records (.jsonl or .jsonl.gz)")
     parser.add_argument("--tokenizer-us", type=float, required=True, help="Queued tokenizer slope, us/token")
     parser.add_argument("--phase", default="profiling")
+    parser.add_argument(
+        "--keep-overlapping",
+        action="store_true",
+        help="also fit requests that overlap another in-flight request (their queueing is not CPU overhead)",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    requests = client_requests(args.client, args.phase)
+    requests, overlapping = client_requests(args.client, args.phase, isolated=not args.keep_overlapping)
     steps = prefill_steps(args.steps)
     rows = []
     for start, ttft, tokens in requests:
@@ -101,6 +128,7 @@ def main() -> None:
     outside = fit(tokens_k, data[:, 1] + data[:, 2])
     result = {
         "requests": len(requests),
+        "overlapping_dropped": overlapping,
         "matched": len(rows),
         "median_input_tokens": float(np.median(data[:, 0])),
         "before_engine_median_ms": float(np.median(data[:, 1])),
