@@ -39,6 +39,26 @@ from aisim_core.sdk.models.helpers import _mixed_precision_layer_algo, quant_exc
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 from aisim_core.sdk.utils import _get_language_quantization_config
 
+# Framework kernels of one draft extend that no priced module covers. SGLang
+# replays the draft extend as one CUDA graph (eagle_draft_extend_cuda_graph_runner.py
+# ``capture_one_shape``/``replay``). Besides the MTP layer's modules it runs:
+# - 18 kernels that capture the extend's QSA top-k rows for the draft decodes to
+#   reuse (qwen_sparse_attn_backend.py ``_capture_mtp_sparse_indices_from_extend_lens``:
+#   cumulative sum, clamps, compares, ``where``, index selects and copies). Only
+#   the draft extend runs them, so no collector times them;
+# - 3 of the logits processor: the row gathers before and after the LM head and
+#   the logit softcap;
+# - 5 copies and small metadata kernels (``_fa2_valid_counts``, a buffer copy in
+#   the MoE block, the MTP input-fusion add).
+# nsys of the v0.5.23 graph counts these 26 at TP1 with a BF16 KV cache (B200,
+# GB300); the FP8 KV cache, TP4 and H200 add 2-9 more. Each kernel runs 1-3 us;
+# with the graph-node gap before it, the set takes 55-60 us per replay on B200 and
+# GB300 TP1 and 60-75 us on B300 and H200 (aisim-data-internal 639a3075,
+# evidence/data/fpm/<cfg>/nsys, AISIM-2537). They are priced at the system's
+# per-kernel ``mem_empirical_constant_latency`` (3 us): about 78 us, so 20 us high
+# on B200 and GB300 TP1 and close where the graph runs more glue kernels.
+_DRAFT_EXTEND_GLUE_KERNELS = 26
+
 # Qwen3.5 per-layer ops the Qwen3.8 layer does not run: its RMSNorms live in
 # the hyper-connections, and full attention is one QSA module.
 _REPLACED_SUFFIXES = (
@@ -399,16 +419,19 @@ class Qwen38FlashModel(Qwen35Model):
         )
 
     def _mtp_generation_ops(self) -> list:
-        """Per speculative round: one draft extend over the verified width and
-        ``nextn - 1`` single-token draft decodes. The engine prices the
-        generation phase at ``batch * (nextn + 1)`` tokens; draft decodes and
-        draft logits run at ``batch`` tokens."""
+        """Per speculative round: one draft extend over the verified width, with
+        its graph's framework kernels, and ``nextn - 1`` single-token draft
+        decodes. The engine prices the generation phase at ``batch * (nextn + 1)``
+        tokens; draft decodes and draft logits run at ``batch`` tokens."""
         nextn = int(self._nextn)
         width = nextn + 1
         draft = []
         for op in self._mtp_layer_ops("draft_mtp_extend", context=False, role="target", count=1):
             # Logits only for each request's last accepted token.
             draft.append(self._token_scaled(op, 1, width) if op._name.endswith("_logits_gemm") else op)
+        # The graph's framework kernels (see _DRAFT_EXTEND_GLUE_KERNELS): launch-bound,
+        # so each is one memory op of no payload, the system's constant latency.
+        draft.append(ops.ElementWise("draft_mtp_extend_glue", _DRAFT_EXTEND_GLUE_KERNELS, 0, 0))
         if nextn > 1:
             decode = self._mtp_layer_ops("draft_mtp_decode", context=False, role="mtp_draft", count=nextn - 1)
             draft.extend(self._token_scaled(op, 1, width) for op in decode)
