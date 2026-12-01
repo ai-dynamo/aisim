@@ -88,6 +88,17 @@ fn collector_version(row: &Value, formal_source: bool) -> Option<&str> {
         .filter(|v| (formal_source || observer) && known(v))
 }
 
+fn bracketed_note(text: &str) -> bool {
+    let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+        return false;
+    };
+    label.starts_with(|c: char| c.is_ascii_alphabetic())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError> {
     let text = provenance.unwrap_or_default();
     let json = text
@@ -99,16 +110,15 @@ fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError>
             "structured runtime memory provenance must be an object".into(),
         )),
         Ok(value) => Ok(Some(value)),
-        Err(error)
-            if text
-                .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-                .starts_with(['{', '[']) =>
-        {
+        Err(error) => {
+            let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if !start.starts_with(['{', '[']) || bracketed_note(start) {
+                return Ok(None);
+            }
             Err(AicError::InvalidEngineConfig(format!(
                 "invalid structured runtime memory provenance: {error}"
             )))
         }
-        Err(_) => Ok(None), // Archived provenance may be free text.
     }
 }
 
