@@ -961,3 +961,33 @@ def test_record_cli_sidecar_names_a_zeromq_transport_or_nothing_and_redacts_the_
     assert "<endpoint>" in summary["error"] and "<output>" in summary["error"]
     for leaked in (str(tmp_path), "10.23.4.5", "/some/dir", "/private/dir", "collector-host", "no-scheme-here"):
         assert leaked not in text
+
+
+def test_record_cli_writes_the_sidecar_and_keeps_the_open_failure_when_the_output_is_a_symlink_loop(
+    tmp_path, monkeypatch
+):
+    import json
+    import signal
+    from pathlib import Path
+
+    from aisim_core.fpm_hooks import __main__ as cli
+
+    out = tmp_path / "fpm.jsonl"
+    out.symlink_to(out)  # exists() is false and open() fails with ELOOP
+
+    def loop(self, *args, **kwargs):  # Python before 3.13 raises RuntimeError for a loop
+        raise RuntimeError(f"Symlink loop from {self}")
+
+    monkeypatch.setattr(Path, "resolve", loop)
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(OSError):  # the original open failure, not the resolution error
+            cli.main(["record", "--endpoint", "ipc:///x", "--output", str(out)])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    text = (tmp_path / "fpm.jsonl.summary.json").read_text()
+    summary = json.loads(text)
+    assert summary["complete"] is False and summary["messages"] == 0
+    assert "symbolic links" in summary["error"] and "Symlink loop" not in summary["error"]
+    assert str(tmp_path) not in text

@@ -40,13 +40,22 @@ ZMQ_TRANSPORTS = frozenset({"ipc", "tcp", "inproc", "pgm", "epgm", "udp", "vmci"
 
 
 def _redacted(text: str, endpoint: str, output: Path) -> str:
-    """``text`` with the endpoint and the output path (as given and resolved) replaced by placeholders.
+    """``text`` with the endpoint and the output path (as given, absolute and resolved) replaced by placeholders.
 
+    Best effort: a path that cannot be resolved is left out of the replacements, never an error of its own.
     pyzmq appends ``(addr='<endpoint>')`` to the error of a rejected endpoint, and a failed open names the path.
     """
+    try:
+        resolved = str(output.resolve())
+    except (
+        OSError,
+        RuntimeError,
+    ):  # a symlink loop (RuntimeError before Python 3.13): redaction must not hide the failure
+        resolved = ""
     for value, label in (
         (endpoint, "<endpoint>"),
-        (str(output.resolve()), "<output>"),
+        (resolved, "<output>"),
+        (str(output.absolute()), "<output>"),
         (str(output), "<output>"),
     ):
         if value:
