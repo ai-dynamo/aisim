@@ -1980,8 +1980,25 @@ def test_unrelated_decodes_preserve_the_required_read_order(tmp_path, eight_read
     _check_pure_decode_order(tmp_path, eight_read_first, padding=padding, padding_first=padding_first)
 
 
+@pytest.mark.parametrize("prompts", [[4, 5, 6], [6, 5, 4]])
+def test_discarded_decode_checks_each_possible_read_of_a_shared_context(tmp_path, prompts):
+    # The first 6 can finish the 5-token prompt or start the 6-token prompt.
+    # Only the latter makes 7 available alongside 4 in the next forward.
+    _check_pure_decode_reads(tmp_path, prompts, [(5,), (6,), (4, 7), (5,), (6,)])
+
+
 def _check_pure_decode_order(tmp_path, eight_read_first, padding=0, padding_first=False):
     prompts = [8, 8, 9, 11, 13, 15] + [20] * padding
+    # The first context 9 consumes the 9-token prompt. The next 9 must follow a read at 8.
+    middle = [(8, 8), (9, 14, 16)] if eight_read_first else [(9, 14, 16), (8, 8)]
+    reads = [(9, 13, 15), *middle, (9, 10, 11), (12,)]
+    if padding:
+        unrelated = [(context,) * 6 for context in (20, 21) for _ in range(padding // 6)]
+        reads = unrelated + reads if padding_first else reads + unrelated
+    _check_pure_decode_reads(tmp_path, prompts, reads, None if eight_read_first else "decode")
+
+
+def _check_pure_decode_reads(tmp_path, prompts, reads, error=None):
     contexts = [p + 1 for p in prompts]
     cell = glm_cell("decode")
     point = {**DECODE_POINTS[1], "batch_size": len(prompts), "total_kv_read_tokens": sum(contexts)}
@@ -1994,12 +2011,6 @@ def _check_pure_decode_order(tmp_path, eight_read_first, padding=0, padding_firs
 
     def prepare(record):
         _set_glm_decode_contexts(record, payload, contexts, statistics.pvariance(contexts))
-        # The first context 9 consumes the 9-token prompt. The next 9 must follow a read at 8.
-        middle = [(8, 8), (9, 14, 16)] if eight_read_first else [(9, 14, 16), (8, 8)]
-        reads = [(9, 13, 15), *middle, (9, 10, 11), (12,)]
-        if padding:
-            unrelated = [(context,) * 6 for context in (20, 21) for _ in range(padding // 6)]
-            reads = unrelated + reads if padding_first else reads + unrelated
         _discard_decode_steps(
             record,
             [[[0, p] for p in prompts]],
@@ -2008,7 +2019,7 @@ def _check_pure_decode_order(tmp_path, eight_read_first, padding=0, padding_firs
             f"recorded {len(reads)} native FPMs, expected 2",
         )
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if eight_read_first else "decode")
+    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, error)
 
 
 @pytest.mark.parametrize("terminal", [4, 6])

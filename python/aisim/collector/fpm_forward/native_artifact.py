@@ -1784,7 +1784,7 @@ def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter
             # the population variance. In particular, zero variance fixes every read.
             total = observed["sum_decode_kv_tokens"]
             max_squared = count**2 * (count - 1) * observed["var_decode_kv_tokens"]
-            contexts = {
+            allowed_contexts = {
                 p + age
                 for p in slots
                 for age in (0, 1)
@@ -1794,7 +1794,9 @@ def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter
         following = set()
         examined = 0
         for ages in states:
-            eligible = [i for i in prepared if ages[i] < 2 and (observed is None or prompts[i] + ages[i] in contexts)]
+            eligible = [
+                i for i in prepared if ages[i] < 2 and (observed is None or prompts[i] + ages[i] in allowed_contexts)
+            ]
             for active in _glm_distinct_slots(eligible, count, lambda i: (prompts[i], ages[i])):
                 examined += 1
                 if examined > math.comb(MAX_BATCH, 2):
