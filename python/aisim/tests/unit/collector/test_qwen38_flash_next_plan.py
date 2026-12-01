@@ -1,0 +1,275 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) collection plan: MoE,
+GEMM, GDN (with its SSM state dtype), mHC (GatedResidual) and the qwen38_module op,
+each with the model's own shapes and no other model's."""
+
+from collections import Counter
+
+import pytest
+from collector import skips
+from collector.case_generator import get_common_gdn_test_cases
+from collector.framework_manifest import resolve_op_runtime
+from collector.op_catalog import family_for_perf_file, load_family_map
+from collector.op_plans import OP_PLANS, plan
+from collector.registry_types import PerfFile
+
+pytestmark = pytest.mark.unit
+
+ARCH = "Qwen4ExpForConditionalGeneration"
+FP8 = "Qwen/Qwen3.8-Flash-Next-FP8"
+RADIXARK = "RadixArk/Qwen3.8-Flash-Next-NVFP4"
+NVIDIA = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+CHECKPOINTS = {FP8, RADIXARK, NVIDIA}
+
+
+@pytest.fixture(autouse=True)
+def _full_plan(monkeypatch):
+    monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
+
+
+# --- GDN ------------------------------------------------------------------------
+
+
+def _qwen38_gdn(cases):
+    return [case for case in cases if case.model_name == FP8]
+
+
+def test_gdn_state_dtype_is_part_of_the_case_identity():
+    cases = _qwen38_gdn(get_common_gdn_test_cases())
+    geometry = Counter(
+        (case.phase, case.num_k_heads, case.num_v_heads, case.mamba_ssm_dtype) for case in cases if case.d_model == 2560
+    )
+    # TP 1, 2, 4 shard 16/48 heads to 16/48, 8/24, 4/12; each geometry once per state dtype.
+    expected = {
+        (phase, k, v, dtype): 1
+        for phase in ("context", "generation")
+        for k, v in ((16, 48), (8, 24), (4, 12))
+        for dtype in ("float32", "bfloat16")
+    }
+    assert dict(geometry) == expected
+
+
+def test_gdn_plan_rejects_state_dtypes_outside_float32_and_bfloat16(monkeypatch):
+    from collector import case_generator
+
+    rows = [
+        {
+            "model_path": "example/model",
+            "d_model": 2048,
+            "d_conv": 4,
+            "num_k_heads": 16,
+            "head_k_dim": 128,
+            "num_v_heads": 32,
+            "head_v_dim": 128,
+            "tensor_parallel_sizes": [1],
+            "mamba_ssm_dtype": "float16",
+        }
+    ]
+    monkeypatch.setattr(case_generator, "_model_case_values", lambda op, **_kw: rows if op == "gdn" else [])
+    with pytest.raises(ValueError, match="mamba_ssm_dtype must be one of"):
+        case_generator.get_common_gdn_test_cases()
+    rows[0]["mamba_ssm_dtype"] = "bfloat16"
+    assert {case.mamba_ssm_dtype for case in case_generator.get_common_gdn_test_cases()} == {"bfloat16"}
+
+
+@pytest.mark.parametrize(
+    ("sm", "dtype", "dispatches"),
+    [
+        (90, "float32", ("triton", "flashinfer")),
+        (90, "bfloat16", ("triton",)),
+        (100, "bfloat16", ("flashinfer",)),
+        (103, "bfloat16", ("flashinfer",)),
+        (100, "float32", ("triton",)),
+        (120, "bfloat16", ("triton",)),
+    ],
+)
+def test_sglang_gdn_decode_dispatch_mirrors_serving(sm, dtype, dispatches):
+    op_plan = plan("gdn", "sglang", sm)
+    by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
+    generation = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "generation"]
+    context = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "context"]
+    assert {by_case[case] for case in generation if case.mamba_ssm_dtype == dtype} == {dispatches}
+    assert {by_case[case] for case in context} == {("auto",)}
+
+
+def test_sglang_gdn_rows_pass_the_state_dtype_and_the_decode_backend():
+    rows = [row for row in plan("gdn", "sglang", 90).rows if row[9] == FP8]
+    # run_gdn_torch's fields: the case (state dtype last), then the decode backend.
+    assert {(row[0], row[10], row[11]) for row in rows} == {
+        ("context", "float32", None),
+        ("context", "bfloat16", None),
+        ("generation", "float32", "triton"),
+        ("generation", "float32", "flashinfer"),
+        ("generation", "bfloat16", "triton"),
+    }
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+def test_backends_without_a_state_dtype_leave_bfloat16_gdn_cases_out(backend):
+    op_plan = plan("gdn", backend, 100)
+    assert {case.mamba_ssm_dtype for case in op_plan.cases} == {"float32"}
+    assert any("mamba_ssm_dtype" in region.reason for region in op_plan.removed)
+
+
+# --- MoE and GEMM ------------------------------------------------------------------
+
+
+def _qwen38_moe(op_plan):
+    return [
+        case
+        for case in op_plan.cases
+        if (case.hidden_size, case.inter_size, case.topk, case.num_experts) == (2560, 640, 10, 512)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sm", "modes", "runner"),
+    [
+        (90, {"fp8_block": FP8, "bfloat16": RADIXARK}, "triton"),
+        (100, {"fp8_block": FP8, "bfloat16": RADIXARK, "nvfp4": RADIXARK}, "flashinfer_trtllm"),
+        (103, {"fp8_block": FP8, "bfloat16": RADIXARK, "nvfp4": RADIXARK}, "flashinfer_trtllm"),
+    ],
+)
+def test_moe_plans_each_checkpoint_quant_mode_once_on_the_serving_runner(sm, modes, runner):
+    op_plan = plan("moe", "sglang", sm)
+    cases = _qwen38_moe(op_plan)
+    assert cases
+    # One owner per consumer key: the nvidia checkpoint's nvfp4 and fp8_block MTP
+    # layers time the same layers as RadixArk's and the FP8 checkpoint's.
+    assert {case.moe_type: case.model_name for case in cases} == modes
+    by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
+    assert {by_case[case] for case in cases} == {(runner,)}
+    # The shared grid gives moe_tp 1/2/4 at EP 1 and moe_ep 2/4 at TP 1.
+    parallel = {(case.tp, case.ep) for case in cases}
+    assert {(1, 1), (2, 1), (4, 1), (1, 2), (1, 4)} <= parallel
+
+
+def test_moe_routes_like_qwen2_moe_sparse_moe_block():
+    from collector.case_generator import moe_model_layer
+
+    for model in CHECKPOINTS:
+        layer = moe_model_layer(model, 2560, 640, 10, 512)
+        assert (layer.sglang_moe_routing_method_type, layer.sglang_moe_renormalize) == ("RenormalizeNaive", True)
+        assert layer.sglang_moe_scoring_func == "softmax"
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+def test_backends_that_cannot_build_the_moe_layer_leave_the_model_out(backend):
+    assert not _qwen38_moe(plan("moe", backend, 100))
+    assert ARCH in skips.models(backend, "moe", 100)
+
+
+def test_gemm_plans_the_narrow_qwen38_widths():
+    widths = {(case.n, case.k) for case in plan("gemm", "sglang", 100).cases if case.k == 2560}
+    assert {(1, 2560), (24, 2560), (48, 2560), (96, 2560)} <= widths
+
+
+# --- mHC (GatedResidual) -----------------------------------------------------------
+
+
+def test_mhc_plans_the_four_gated_residual_sites_on_sglang_only():
+    cases = [case for case in plan("mhc_module", "sglang", 100).cases if case.architecture == ARCH]
+    assert sorted(case.site for case in cases) == sorted(["mix", "combine", "mix_prenormed", "combine_and_normalize"])
+    assert {(case.hidden_size, case.hc_mult, case.model_name) for case in cases} == {(2560, 4, FP8)}
+    tokens = set(cases[0].num_tokens)
+    assert {1, 2, 4, 8, 16, 17, 24, 25, 32, 33, 64, 128, 16384} <= tokens
+    rows = [row for row in plan("mhc_module", "sglang", 100).rows if row["id"].startswith("mhc_qwen4exp_")]
+    assert {tuple(row["params"]) for row in rows} == {(site, FP8, ARCH) for site in [case.site for case in cases]}
+    for backend in ("trtllm", "vllm"):
+        assert not [case for case in plan("mhc_module", backend, 100).cases if case.architecture == ARCH]
+
+
+def test_dsv4_mhc_sites_are_unchanged():
+    sites = {
+        (case.site, case.hidden_size)
+        for case in plan("mhc_module", "sglang", 100).cases
+        if case.architecture == "DeepseekV4ForCausalLM"
+    }
+    assert {site for site, _hidden in sites} == {"pre", "post"}
+
+
+# --- qwen38_module ------------------------------------------------------------------
+
+
+def test_qwen38_module_is_registered_on_its_own_table_family_and_pin():
+    from collector.sglang.registry import REGISTRY
+
+    (entry,) = [entry for entry in REGISTRY if entry.op == "qwen38_module"]
+    assert entry.perf_filename == PerfFile.QWEN38_MODULE
+    assert str(PerfFile.QWEN38_MODULE) == "qwen38_module_perf.txt"
+    assert family_for_perf_file("qwen38_module_perf.parquet", load_family_map()) == "qwen38"
+    assert resolve_op_runtime("sglang", "qwen38_module").version == "0.5.23"
+
+
+def _module_cases(sm=100, backend="sglang"):
+    return plan("qwen38_module", backend, sm).cases
+
+
+def test_qwen38_module_plans_only_the_declared_checkpoint():
+    assert {case.model_path for case in OP_PLANS["qwen38_module"].expand()} == {FP8}
+
+
+def test_qsa_cases_cross_every_tp_shard_kv_and_indexer_dtype():
+    qsa = [case for case in _module_cases() if case.component == "qsa"]
+    assert {(case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in qsa} == {
+        (tp, kv, indexer) for tp in (1, 2, 4) for kv in ("bfloat16", "fp8") for indexer in ("bfloat16", "fp8_e4m3")
+    }
+    assert {case.role for case in qsa} == {"target"}
+    assert {case.ple_table_dtype for case in qsa} == {"none"}
+
+
+def test_qsa_context_points_respect_the_budgets_and_cover_cached_prefixes():
+    context = [case for case in _module_cases() if (case.component, case.phase) == ("qsa", "context")]
+    assert {case.prefix for case in context} == {0, 4096, 32768, 131072}
+    assert {case.batch_size for case in context} == {1, 2, 4, 8}
+    for case in context:
+        assert case.batch_size * case.x <= 16384
+        assert case.batch_size * (case.x + case.prefix) <= 1048576
+        assert case.prefix + case.x <= 262144
+
+
+def test_qsa_decode_points_bracket_the_indexer_budget():
+    decode = [case for case in _module_cases() if (case.component, case.phase) == ("qsa", "generation")]
+    assert {case.prefix for case in decode} == {0}
+    assert {2048, 2052, 262144} <= {case.x for case in decode}
+    assert {1, 24, 128} <= {case.batch_size for case in decode}
+    assert all(case.batch_size * case.x <= 4194304 for case in decode)
+
+
+def test_ple_rows_are_token_major():
+    ple = [case for case in _module_cases() if case.component in ("ple", "ple_gather")]
+    for case in ple:
+        assert (case.kv_cache_dtype, case.indexer_dtype, case.ple_table_dtype) == ("none", "none", "float8_e4m3fn")
+        assert case.prefix == 0
+        if case.phase == "context":
+            assert case.batch_size == 1
+        else:
+            assert case.x == 1
+    # Every (component, phase, tp) key has one row per token count.
+    keys = Counter((case.component, case.phase, case.tp_size, case.batch_size * case.x) for case in ple)
+    assert set(keys.values()) == {1}
+    assert {case.tp_size for case in ple if case.component == "ple"} == {1, 2, 4}
+    assert {case.tp_size for case in ple if case.component == "ple_gather"} == {1}
+
+
+@pytest.mark.parametrize(("sm", "fp8_indexer"), [(89, False), (90, True), (100, True), (103, True), (120, False)])
+def test_fp8_indexer_cases_run_only_where_sglang_accepts_them(sm, fp8_indexer):
+    dtypes = {case.indexer_dtype for case in _module_cases(sm) if case.component == "qsa"}
+    assert ("fp8_e4m3" in dtypes) == fp8_indexer
+
+
+def test_sglang_rows_time_every_case_once_on_one_build_per_key():
+    op_plan = plan("qwen38_module", "sglang", 100)
+    rows = op_plan.rows
+    points = Counter()
+    for component, phase, role, tp, kv, indexer, ple, model, row_points in rows:
+        for batch, prefix, x in row_points:
+            points[(component, phase, role, tp, kv, indexer, ple, batch, prefix, x, model)] += 1
+    assert set(points.values()) == {1}
+    assert len(points) == len(op_plan.cases)
+    # A QSA prefill row holds one batch size; decode and PLE rows hold their whole group.
+    for component, phase, *_rest, row_points in rows:
+        if (component, phase) == ("qsa", "context"):
+            assert len({batch for batch, _p, _x in row_points}) == 1

@@ -62,8 +62,8 @@ def _load_function(source_path: Path, name: str, namespace: dict | None = None):
     return loaded[name]
 
 
-def test_gdn_collector_entry_rejects_non_fp32_before_runtime_imports(monkeypatch):
-    run_gdn = _load_function(SOURCE_PATH, "run_gdn_torch")
+def test_gdn_collector_entry_rejects_unplanned_state_dtypes_before_runtime_imports(monkeypatch):
+    run_gdn = _load_function(SOURCE_PATH, "run_gdn_torch", {"_GDN_SSM_STATE_DTYPES": ("float32", "bfloat16")})
     imported = []
     original_import = __import__
 
@@ -73,7 +73,7 @@ def test_gdn_collector_entry_rejects_non_fp32_before_runtime_imports(monkeypatch
 
     monkeypatch.setattr("builtins.__import__", recording_import)
 
-    with pytest.raises(ValueError, match="only float32 collection is supported"):
+    with pytest.raises(ValueError, match="supports mamba_ssm_dtype in"):
         run_gdn(
             phase="generation",
             d_model=2048,
@@ -84,12 +84,26 @@ def test_gdn_collector_entry_rejects_non_fp32_before_runtime_imports(monkeypatch
             head_v_dim=128,
             batch_size_list=[1],
             seq_len_list=None,
-            model_name="example/bfloat16-state",
-            mamba_ssm_dtype="bfloat16",
+            model_name="example/float16-state",
+            mamba_ssm_dtype="float16",
             perf_filename="unused.parquet",
         )
 
     assert imported == []
+
+
+def test_gdn_collector_state_dtypes_match_the_plan():
+    from collector.case_generator import GDN_SSM_STATE_DTYPES
+
+    namespace = {}
+    tree = ast.parse(SOURCE_PATH.read_text(encoding="utf-8"), filename=str(SOURCE_PATH))
+    assign = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "_GDN_SSM_STATE_DTYPES" for t in node.targets)
+    )
+    exec(compile(ast.Module(body=[assign], type_ignores=[]), str(SOURCE_PATH), "exec"), namespace)
+    assert namespace["_GDN_SSM_STATE_DTYPES"] == GDN_SSM_STATE_DTYPES
 
 
 class TestResolveFlashinferGdnDecode:
@@ -200,7 +214,7 @@ class TestResolveFlashinferGdnDecode:
         assert kernel_fn is sentinel
         assert error_message is None
 
-    def test_current_repo_plan_has_zero_non_serving_flashinfer_invocations(self, monkeypatch):
+    def test_flashinfer_default_lane_resolves_only_for_the_bf16_state_cases(self, monkeypatch):
         from collector.case_generator import get_common_gdn_test_cases
 
         sentinel = object()
@@ -213,15 +227,22 @@ class TestResolveFlashinferGdnDecode:
         resolve = self._resolve(103)
 
         generation_cases = [case for case in get_common_gdn_test_cases() if case.phase == "generation"]
+        selected = [case for case in generation_cases if resolve(case.mamba_ssm_dtype)[0] is not None]
 
-        assert len(generation_cases) == 42
-        assert {case.mamba_ssm_dtype for case in generation_cases} == {"float32"}
-        assert [case for case in generation_cases if resolve(case.mamba_ssm_dtype)[0] is not None] == []
+        assert {case.mamba_ssm_dtype for case in generation_cases} == {"float32", "bfloat16"}
+        # Only Qwen3.8-Flash-Next declares a bfloat16 state (its Blackwell serving state).
+        assert selected
+        assert {(case.model_name, case.mamba_ssm_dtype) for case in selected} == {
+            ("Qwen/Qwen3.8-Flash-Next-FP8", "bfloat16")
+        }
 
 
 class _FakeTensor:
     def view(self, *_args):
         return self
+
+    def data_ptr(self):
+        return 4096  # 32-byte aligned, as torch's caching allocator aligns blocks
 
     def detach(self):
         return self
@@ -298,17 +319,33 @@ class _FakeBenchmark:
 
 
 def _run_generation_case(
-    *, dtype, flashinfer_kernel, flashinfer_error=None, invoked=None, logged=None, allocations=None, resolve=None
+    *,
+    dtype,
+    flashinfer_kernel,
+    flashinfer_error=None,
+    invoked=None,
+    logged=None,
+    allocations=None,
+    resolve=None,
+    decode_backend=None,
+    extra_namespace=None,
+    rows=None,
 ):
     invoked = [] if invoked is None else invoked
     logged = [] if logged is None else logged
     allocations = [] if allocations is None else allocations
+    rows = [] if rows is None else rows
     fake_torch = _FakeTorch()
     original_zeros = fake_torch.zeros
 
     def recording_zeros(*args, **kwargs):
         allocations.append((args, kwargs.get("dtype")))
         return original_zeros(*args, **kwargs)
+
+    def recording_log_perf(**kwargs):
+        logged.append(kwargs["kernel_source"])
+        rows.extend(kwargs["item_list"])
+        return True
 
     fake_torch.zeros = recording_zeros
     run_generation = _load_function(
@@ -322,10 +359,12 @@ def _run_generation_case(
             "fused_recurrent_gated_delta_rule_packed_decode": lambda **_kwargs: invoked.append(
                 "fused_recurrent_gated_delta_rule_packed_decode"
             ),
+            "_gdn_state_dtype": _load_function(SOURCE_PATH, "_gdn_state_dtype", {"torch": fake_torch}),
             "_resolve_flashinfer_gdn_decode": resolve or (lambda _dtype: (flashinfer_kernel, flashinfer_error)),
             "_resolve_fused_gdn_decode_conv": lambda: None,  # <0.5.21 split conv lane
             "benchmark_with_power": lambda *, kernel_func, **_kwargs: _FakeBenchmark(kernel_func),
-            "log_perf": lambda **kwargs: logged.append(kwargs["kernel_source"]) or True,
+            "log_perf": recording_log_perf,
+            **(extra_namespace or {}),
         },
     )
 
@@ -342,6 +381,7 @@ def _run_generation_case(
         sglang_version="0.5.14",
         device="cuda:0",
         mamba_ssm_dtype=dtype,
+        decode_backend=decode_backend,
     )
     return invoked, logged, allocations
 
@@ -471,3 +511,53 @@ def test_generation_dynamic_missing_flashinfer_raises_without_fla_invocation_or_
     assert "fused_recurrent_gated_delta_rule_packed_decode" not in invoked
     assert "fused_recurrent_gated_delta_rule_packed_decode" not in logged
     assert logged == ["causal_conv1d_update"]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_generation_rows_record_the_state_dtype(dtype):
+    rows = []
+    _run_generation_case(dtype=dtype, flashinfer_kernel=None, rows=rows)
+
+    assert rows
+    assert {row["mamba_ssm_dtype"] for row in rows} == {dtype}
+
+
+class _FakeExplicitKernel:
+    use_state_pool = False
+
+    def __init__(self, invoked):
+        self.invoked = invoked
+
+    def decode(self, q, k, v, a, b, **kwargs):
+        assert set(kwargs) == {"A_log", "dt_bias", "ssm_states", "cache_indices", "query_start_loc"}
+        self.invoked.append("FlashInferGDNKernel.decode")
+
+
+def test_explicit_sm90_flashinfer_dispatch_times_the_kernel_decode_only():
+    """The additional SM90 dispatch times FlashInferGDNKernel.decode on the float32 pool;
+    the conv update row belongs to the case's Triton dispatch."""
+    invoked, rows = [], []
+    kernel = _FakeExplicitKernel(invoked)
+    _invoked, logged, allocations = _run_generation_case(
+        dtype="float32",
+        flashinfer_kernel=None,
+        decode_backend="flashinfer",
+        extra_namespace={"_resolve_explicit_flashinfer_gdn_decode_sm90": lambda _dtype: (kernel, None)},
+        rows=rows,
+        invoked=invoked,
+    )
+
+    assert logged == ["flashinfer_gated_delta_rule_decode"]
+    assert invoked == ["FlashInferGDNKernel.decode"]
+    assert {row["mamba_ssm_dtype"] for row in rows} == {"float32"}
+    assert [dtype for shape, dtype in allocations if len(shape) == 4] == ["float32"]
+
+
+def test_triton_dispatch_where_serving_defaults_to_flashinfer_raises():
+    with pytest.raises(ValueError, match="does not match this device"):
+        _run_generation_case(
+            dtype="bfloat16",
+            flashinfer_kernel=lambda **_kwargs: None,
+            decode_backend="triton",
+            extra_namespace={"get_sm_version": lambda: 100},
+        )

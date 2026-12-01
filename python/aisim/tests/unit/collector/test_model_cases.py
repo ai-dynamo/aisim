@@ -299,7 +299,7 @@ def test_gdn_tp_declarations_fail_loud_and_dedupe_on_loader_key(monkeypatch):
     } | {(phase, 4096, 4, 8, "example/distinct-d-model") for phase in ("context", "generation")}
 
 
-def test_gdn_case_generation_rejects_unkeyed_non_fp32_state_dtype(monkeypatch):
+def test_gdn_case_generation_keys_the_state_dtype_and_rejects_unplanned_ones(monkeypatch):
     from collector import case_generator
 
     profile = {
@@ -313,9 +313,19 @@ def test_gdn_case_generation_rejects_unkeyed_non_fp32_state_dtype(monkeypatch):
         "tensor_parallel_sizes": [1],
         "mamba_ssm_dtype": "bfloat16",
     }
-    monkeypatch.setattr(case_generator, "_model_case_values", lambda op_name: [profile])
+    profiles = [profile, {**profile, "mamba_ssm_dtype": "float32"}]
+    monkeypatch.setattr(case_generator, "_model_case_values", lambda op_name: profiles)
 
-    with pytest.raises(ValueError, match="only float32 collection is supported"):
+    # One geometry with two states is two cases per phase: the state dtype is persisted.
+    assert sorted((case.phase, case.mamba_ssm_dtype) for case in case_generator.get_common_gdn_test_cases()) == [
+        ("context", "bfloat16"),
+        ("context", "float32"),
+        ("generation", "bfloat16"),
+        ("generation", "float32"),
+    ]
+
+    profiles[:] = [{**profile, "mamba_ssm_dtype": "float16"}]
+    with pytest.raises(ValueError, match="mamba_ssm_dtype must be one of"):
         case_generator.get_common_gdn_test_cases()
 
 
@@ -763,15 +773,16 @@ def test_gemm_common_cases_expand_from_base_op_yaml_shape_specs():
     # its other shared-expert projections overlap the existing base shapes.
     # GLM-5.3-Flash adds ten new off-grid output widths at k=4096 (its
     # declared widths minus those another model already declares) across the
-    # 74 standard / 21 XPU token counts.
-    assert len(cases) == 38258
+    # 74 standard / 21 XPU token counts. Qwen3.8-Flash-Next adds four narrow
+    # widths at k=2560 (shared-expert gate and GDN in_proj_ba at TP 4/2/1).
+    assert len(cases) == 38554
     assert cases[0] == GemmCommonTestCase(x=32768, n=65536, k=51200)
-    assert cases[-1] == GemmCommonTestCase(x=1, n=1, k=4096)
+    assert cases[-1] == GemmCommonTestCase(x=1, n=1, k=2560)
     assert not any(case.n == 65536 and case.k == 65536 for case in cases)
 
-    assert len(xpu_cases) == 10857
+    assert len(xpu_cases) == 10941
     assert xpu_cases[0] == GemmCommonTestCase(x=8192, n=65536, k=32768)
-    assert xpu_cases[-1] == GemmCommonTestCase(x=1, n=1, k=4096)
+    assert xpu_cases[-1] == GemmCommonTestCase(x=1, n=1, k=2560)
     assert get_gemm_type_specs("vllm_xpu") == ["bfloat16", "fp8"]
 
     for backend_cases in (cases, xpu_cases):
@@ -834,7 +845,9 @@ def test_cross_model_common_cases_expand_from_base_op_yaml_sweeps(monkeypatch):
     # is unaffected either way. Qwen3.8-Max contributes one 117-case base
     # row and one 117-case RadixArk NVFP4 row. GLM-5.3-Flash adds two 99-case
     # rows (zai-org FP8 and nvidia NVFP4 checkpoints, 288 experts x 4096/2048).
-    assert len(moe_cases) == 7152
+    # Qwen3.8-Flash-Next adds three 117-case rows, one per checkpoint
+    # (512 experts x 2560/640).
+    assert len(moe_cases) == 7503
 
     assert any(
         case.model_name == "nvidia/DeepSeek-V4-Flash-NVFP4"
@@ -918,11 +931,13 @@ def test_cross_model_common_cases_expand_from_base_op_yaml_sweeps(monkeypatch):
     mamba_cases = get_common_mamba2_test_cases()
     assert len(mamba_cases) == 12
     assert {case.model_name for case in mamba_cases} >= {"MAMBA2_GENERIC_4K", "MAMBA2_GENERIC_1K"}
-    # Qwen3.8-Max adds context/generation at TP 1/2/4/8/16.
-    assert len(get_common_gdn_test_cases()) == 84
+    # Qwen3.8-Max adds context/generation at TP 1/2/4/8/16. Qwen3.8-Flash-Next
+    # adds context/generation at TP 1/2/4 for each SSM state dtype (float32, bfloat16).
+    assert len(get_common_gdn_test_cases()) == 96
     mhc_cases = get_common_mhc_test_cases()
-    # GLM-5.3-Flash adds one aliased (FP8/NVFP4) mHC row.
-    assert len(mhc_cases) == 10
+    # GLM-5.3-Flash adds one aliased (FP8/NVFP4) mHC row; Qwen3.8-Flash-Next one
+    # aliased row (its GatedResidual sites come from op_plans._MHC_SITES).
+    assert len(mhc_cases) == 12
     assert {(case.model_name, case.architecture, case.phase, case.hidden_size, case.hc_mult) for case in mhc_cases} == {
         (model_name, architecture, phase, hidden_size, 4)
         for model_name, architecture, hidden_size in (
@@ -931,11 +946,12 @@ def test_cross_model_common_cases_expand_from_base_op_yaml_sweeps(monkeypatch):
             ("deepseek-ai/DeepSeek-V4-Pro", "DeepseekV4ForCausalLM", 7168),
             ("sgl-project/DeepSeek-V4-Pro-FP8", "DeepseekV4ForCausalLM", 7168),
             ("zai-org/GLM-5.3-Flash", "Glm5NextForConditionalGeneration", 4096),
+            ("Qwen/Qwen3.8-Flash-Next-FP8", "Qwen4ExpForConditionalGeneration", 2560),
         )
         for phase in ("pre", "post")
     }
     assert {(case.phase, case.hidden_size, case.hc_mult) for case in mhc_cases} == {
-        (phase, hidden_size, 4) for hidden_size in (4096, 7168) for phase in ("pre", "post")
+        (phase, hidden_size, 4) for hidden_size in (2560, 4096, 7168) for phase in ("pre", "post")
     }
 
 

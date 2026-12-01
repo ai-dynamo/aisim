@@ -68,6 +68,10 @@ class PerfFile(str, Enum):
     MSA_CONTEXT_MODULE = "msa_context_module_perf.txt"
     MSA_GENERATION_MODULE = "msa_generation_module_perf.txt"
     MHC_MODULE = "mhc_module_perf.txt"
+    # Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) module rows: the QSA
+    # attention module and the per-layer embedding (PLE), one table keyed by a
+    # component column (collector/sglang/collect_qwen38_module.py).
+    QWEN38_MODULE = "qwen38_module_perf.txt"
     DSV41_MODULE = "dsv41_module_perf.txt"
     # DeepSeek-V4 module-level data — one OpEntry per (attn_kind, mode) pair,
     # mirroring the existing aic_dev "1 OpEntry = 1 file" convention.

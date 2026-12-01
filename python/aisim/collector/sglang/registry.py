@@ -334,6 +334,18 @@ REGISTRY: list[OpEntry] = [
         # collect_kda.py — the JIT kernel's mbarrier PTX rejects sm_89).
         unverified_sms=(80,),
     ),
+    # Qwen3.8-Flash-Next QSA attention and PLE modules (models/qwen4_exp.py
+    # @v0.5.23), one qwen38_module_perf table keyed by component. Written without
+    # a GPU: not yet run on any SM, so collect.py skips it until a targeted run
+    # debugs it.
+    OpEntry(
+        op="qwen38_module",
+        module="collector.sglang.collect_qwen38_module",
+        get_func="get_qwen38_module_test_cases",
+        run_func="run_qwen38_module_worker",
+        perf_filename=PerfFile.QWEN38_MODULE,
+        unverified=True,
+    ),
     OpEntry(
         op="mhc_module",
         module="collector.sglang.collect_mhc_module",

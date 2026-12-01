@@ -2147,12 +2147,17 @@ class GdnCommonTestCase:
     batch_size_list: Optional[list[int]]
     seq_len_list: Optional[list[int]]  # For context phase; None for generation
     model_name: str
-    # SSM state dtype from the model config (`mamba_ssm_dtype`; serving
-    # default "float32" — sglang configs/mamba_utils.py). Consumers
-    # use it to model the hypothetical bfloat16 FlashInfer serving lane on
-    # capability major 10. Official repository collection remains FP32-only
-    # until a state-dtype-keyed persisted identity/schema is separately approved.
+    # SSM state dtype the serving deployment runs (`--mamba-ssm-dtype`, else the
+    # model config's `mamba_ssm_dtype`; serving default "float32" — sglang
+    # configs/mamba_utils.py): "float32" or "bfloat16". It is part of the case
+    # identity and of the persisted GDN key (the SGLang `mamba_ssm_dtype`
+    # column), so one geometry may plan both states.
     mamba_ssm_dtype: str = "float32"
+
+
+# The SSM state dtypes a GDN model row may declare (SGLang's mamba pool dtypes the
+# GDN kernels consume: srt/mem_cache/memory_pool.py MambaPool temporal state).
+GDN_SSM_STATE_DTYPES = ("float32", "bfloat16")
 
 
 # =============================================================================
@@ -2212,10 +2217,11 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
     sizes. ``d_model`` remains global because it is part of the persisted
     lookup key; K/V head counts are TP-local because that is the geometry
     executed by the runtime kernels. Batch/seq density comes from the base
-    sweep grid only, like every other base op.
+    sweep grid only, like every other base op. The SSM state dtype is part of
+    the case identity: a geometry declared with both states plans two cases.
     """
     test_cases: list[GdnCommonTestCase] = []
-    seen_model_keys: set[tuple[int, int, int, int, int, int]] = set()
+    seen_model_keys: set[tuple[int, int, int, int, int, int, str]] = set()
     gdn_sweep = _required_base_common_case_values("gdn")
     context_seq_lens = _as_int_list(
         gdn_sweep.get("context_sequence_lengths"),
@@ -2241,10 +2247,9 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
         head_v_dim = int(model_config["head_v_dim"])
         model_name = str(model_config["model_path"])
         mamba_ssm_dtype = str(model_config.get("mamba_ssm_dtype", "float32"))
-        if mamba_ssm_dtype != "float32":
+        if mamba_ssm_dtype not in GDN_SSM_STATE_DTYPES:
             raise ValueError(
-                "model_case_values.gdn.mamba_ssm_dtype must be float32; only float32 collection is supported "
-                "because the persisted GDN identity has no state-dtype dimension, "
+                f"model_case_values.gdn.mamba_ssm_dtype must be one of {list(GDN_SSM_STATE_DTYPES)}, "
                 f"got {mamba_ssm_dtype!r} for {model_name}"
             )
         tp_sizes = _as_int_list(
@@ -2273,6 +2278,7 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
                 local_num_v_heads,
                 head_v_dim,
                 d_conv,
+                mamba_ssm_dtype,
             )
             if model_key in seen_model_keys:
                 continue

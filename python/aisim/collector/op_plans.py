@@ -811,7 +811,8 @@ class GdnCase(NamedTuple):
     batch_sizes: tuple[int, ...] | None
     seq_lens: tuple[int, ...] | None
     model_name: str
-    # Always float32: the persisted GDN key has no state-dtype dimension.
+    # The SSM state dtype, float32 or bfloat16: part of the case identity and of
+    # SGLang's persisted GDN key (its mamba_ssm_dtype column).
     mamba_ssm_dtype: str
 
     __str__ = __repr__ = _list_form
@@ -843,6 +844,41 @@ def _expand_gdn() -> list[GdnCase]:
 def _gdn_rows_without_state_dtype(case: GdnCase, sm_version: int | None, runner: str | None) -> list[list]:
     """TRT-LLM's and vLLM's GDN run functions take no SSM state dtype; they run the float32 state."""
     return [[list(value) if isinstance(value, tuple) else value for value in case[:10]]]
+
+
+def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[str, ...]:
+    """The GDN decode backend SGLang serves a generation case on (Source: sglang v0.5.23).
+
+    A context case runs the prefill backend SGLang resolves itself
+    (collect_gdn._resolve_flashinfer_gdn_prefill mirrors
+    srt/layers/attention/linear/gdn_backend.py:191-236): "auto".
+
+    Decode: on SM100/103 a bfloat16 state flips the default decode backend to
+    FlashInfer (srt/arg_groups/attention_hook.py:288-307; capability major 10
+    exactly), and FlashInfer decode on SM100+ refuses any other state
+    (:334-345), so a float32 state stays on Triton there. On SM90 the default
+    is Triton for both states; a deployment that passes
+    ``--linear-attn-decode-backend flashinfer`` with the float32 state (the
+    pool dtype FlashInfer's SM90 path keeps, kernels/gdn_flashinfer.py:1-9)
+    runs FlashInferGDNKernel.decode's gather/scatter path
+    (kernels/gdn_flashinfer.py:207-208, 387-480), so a float32 SM90 case is
+    timed on both kernels. Every other case runs Triton.
+    """
+    if case.phase != "generation":
+        return "auto"
+    major = None if sm_version is None else sm_version // 10
+    if major == 10 and case.mamba_ssm_dtype == "bfloat16":
+        return "flashinfer"
+    if major == 9 and case.mamba_ssm_dtype == "float32":
+        return ("triton", "flashinfer")
+    return "triton"
+
+
+def _sglang_gdn_rows(case: GdnCase, sm_version: int | None, runner: str | None) -> list[list]:
+    """SGLang's run_gdn_torch takes the case, then the decode backend its dispatch names (None: auto)."""
+    return [
+        [*(list(value) if isinstance(value, tuple) else value for value in case), None if runner == "auto" else runner]
+    ]
 
 
 class KdaCase(NamedTuple):
@@ -1979,12 +2015,22 @@ _DSV4_ARCHITECTURE = "DeepseekV4ForCausalLM"
 # contract change (SDK pricing, aiconfigurator#1580), not a pin-bump item: a pin
 # bump keeps these two sites and only notes framework-specific gaps at the
 # collectors. Reopen it with an end-to-end measurement that shows the gap.
+#
+# Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) runs SGLang's GatedResidual:
+# a read is mix (own norm) or, after a fused write, mix_prenormed; a write is
+# combine or, when attention DP/CP and MoE EP are 1 without an all-to-all,
+# combine_and_normalize (collector/sglang/collect_mhc_module.py, Qwen4-Exp section).
 _MHC_SITES = {
     _DSV4_ARCHITECTURE: ("pre", "post"),
     "Glm5NextForConditionalGeneration": ("pre", "post", "fused_post_pre", "expand", "contract"),
+    "Qwen4ExpForConditionalGeneration": ("mix", "combine", "mix_prenormed", "combine_and_normalize"),
 }
 # The case-ID prefix of each architecture's rows.
-_MHC_ID_PREFIX = {_DSV4_ARCHITECTURE: "mhc", "Glm5NextForConditionalGeneration": "mhc_glm5next"}
+_MHC_ID_PREFIX = {
+    _DSV4_ARCHITECTURE: "mhc",
+    "Glm5NextForConditionalGeneration": "mhc_glm5next",
+    "Qwen4ExpForConditionalGeneration": "mhc_qwen4exp",
+}
 
 
 class MhcCase(NamedTuple):
@@ -2047,6 +2093,149 @@ def _sglang_mhc_rows(case: MhcCase, sm_version: int | None, runner: str | None) 
             "params": [case.site, case.model_name, *architecture],
         }
     ]
+
+
+# --- Qwen3.8-Flash-Next modules: qwen38_module (SGLang) -----------------------------
+
+_QWEN38_COMPONENTS = ("qsa", "ple", "ple_gather")
+# A field a component does not have (the PLE rows' attention dtypes, the QSA rows' table dtype).
+_QWEN38_NONE = "none"
+
+
+class Qwen38ModuleCase(NamedTuple):
+    """One timed point of a Qwen3.8-Flash-Next module (one qwen38_module_perf row).
+
+    ``component`` is qsa, ple or ple_gather; ``role`` target. QSA context: each of
+    ``batch_size`` requests extends ``x`` new tokens over ``prefix`` cached ones; QSA
+    generation: one decode token per request at absolute KV length ``x`` (prefix 0).
+    PLE rows are token-major: context is one request of ``x`` tokens (batch 1,
+    prefix 0), generation is ``batch_size`` decode tokens (x 1, prefix 0).
+    """
+
+    component: str
+    phase: str
+    role: str
+    tp_size: int
+    kv_cache_dtype: str
+    indexer_dtype: str
+    ple_table_dtype: str
+    batch_size: int
+    prefix: int
+    x: int
+    model_path: str
+
+    __str__ = __repr__ = _list_form
+
+
+_QWEN38_GROUP = (
+    "model_path",
+    "component",
+    "phase",
+    "role",
+    "tp_size",
+    "kv_cache_dtype",
+    "indexer_dtype",
+    "ple_table_dtype",
+)
+
+
+def _qwen38_qsa_points(phase: str, sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
+    """The (batch, prefix, x) QSA points of one phase within the sweep's budgets and the model's context."""
+    if phase == "context":
+        return [
+            (batch, prefix, x)
+            for batch in sweep["qsa_context_batch_sizes"]
+            for prefix in sweep["qsa_context_prefix_lengths"]
+            for x in sweep["qsa_context_new_tokens"]
+            if batch * x <= int(sweep["qsa_context_max_new_tokens"])
+            and batch * (x + prefix) <= int(sweep["qsa_context_max_kv_tokens"])
+            and prefix + x <= max_position
+        ]
+    return [
+        (batch, 0, x)
+        for batch in sweep["qsa_generation_batch_sizes"]
+        for x in sweep["qsa_generation_kv_lengths"]
+        if batch * x <= int(sweep["qsa_generation_max_kv_tokens"]) and x <= max_position
+    ]
+
+
+def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
+    """Every QSA and PLE point of each Qwen4-Exp model row, one module build after another.
+
+    A row declares the checkpoint (its aliases share the module: attention and PLE
+    projections are BF16 and the PLE table FP8 in every declared artifact), its
+    attention TP shards and its PLE table dtype; the base sweep gives the points.
+    QSA runs every TP shard, KV dtype and indexer dtype. ``ple`` runs every TP shard:
+    the rank's PLE compute is replicated across attention TP, so each row times the
+    same module, and the vocabulary-shard all-reduce stays out of the local-compute
+    scope. ``ple_gather`` runs TP 1 only: a TP>1 rank gathers from a vocabulary
+    shard that a single-GPU collector cannot build without fabricating its range
+    (collector/sglang/collect_qwen38_module.py).
+    """
+    sweep = get_base_common_case_values("qwen38_module")
+    if not sweep:
+        raise RuntimeError(f"{BASE_OP_CASES_DIR} is missing common_case_values.qwen38_module")
+    cases = []
+    for row in _model_case_values("qwen38_module"):
+        model_path = str(row["model_path"])
+        max_position = int(row["max_position_embeddings"])
+        shards = [int(tp) for tp in row["tensor_parallel_sizes"]]
+        ple_dtypes = [str(dtype) for dtype in row["ple_table_dtypes"]]
+        for phase in ("context", "generation"):
+            points = _qwen38_qsa_points(phase, sweep, max_position)
+            for tp in shards:
+                for kv_dtype in sweep["kv_cache_dtypes"]:
+                    for indexer_dtype in sweep["indexer_dtypes"]:
+                        cases += [
+                            Qwen38ModuleCase(
+                                "qsa", phase, "target", tp, kv_dtype, indexer_dtype, _QWEN38_NONE, *point, model_path
+                            )
+                            for point in points
+                        ]
+        for component, component_shards in (("ple", shards), ("ple_gather", [1])):
+            for phase in ("context", "generation"):
+                points = (
+                    [(1, 0, int(tokens)) for tokens in sweep["ple_context_tokens"]]
+                    if phase == "context"
+                    else [(int(batch), 0, 1) for batch in sweep["ple_generation_batch_sizes"]]
+                )
+                for tp in component_shards:
+                    for ple_dtype in ple_dtypes:
+                        cases += [
+                            Qwen38ModuleCase(
+                                component,
+                                phase,
+                                "target",
+                                tp,
+                                _QWEN38_NONE,
+                                _QWEN38_NONE,
+                                ple_dtype,
+                                *point,
+                                model_path,
+                            )
+                            for point in points
+                        ]
+    return cases
+
+
+def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -> list[tuple[list, tuple]]:
+    """One run_qwen38_module_worker task per module build: a QSA prefill batch, or every
+    point of a QSA decode or PLE group.
+
+    A row keeps the module key, then the [batch, prefix, x] points, shortest prefix
+    and fewest tokens first, so a fault at a long point leaves the shorter ones
+    measured.
+    """
+    tasks: dict[tuple, list[Qwen38ModuleCase]] = {}
+    for case in cases:
+        batch = case.batch_size if (case.component, case.phase) == ("qsa", "context") else 0
+        key = tuple(getattr(case, field) for field in _QWEN38_GROUP)
+        tasks.setdefault((*key, batch), []).append(case)
+    rows = []
+    for (model, component, phase, role, tp, kv, indexer, ple, _batch), members in tasks.items():
+        points = sorted(([case.batch_size, case.prefix, case.x] for case in members), key=lambda p: (p[1], p[0] * p[2]))
+        rows.append(([component, phase, role, tp, kv, indexer, ple, model, points], tuple(members)))
+    return rows
 
 
 # --- Attention ----------------------------------------------------------------
@@ -2369,7 +2558,12 @@ OP_PLANS: dict[str, OpPlan] = {
         _expand_gdn,
         dtype_field="dtype",
         group_fields=GdnCase._fields,
-        rows={"trtllm": _gdn_rows_without_state_dtype, "vllm": _gdn_rows_without_state_dtype},
+        dispatch={"sglang": _sglang_gdn_dispatch},
+        rows={
+            "sglang": _sglang_gdn_rows,
+            "trtllm": _gdn_rows_without_state_dtype,
+            "vllm": _gdn_rows_without_state_dtype,
+        },
     ),
     "kda": OpPlan(KdaCase, _expand_kda, dtype_field="dtype", group_fields=KdaCase._fields),
     "mamba2": OpPlan(Mamba2Case, _expand_mamba2, dtype_field="dtype", group_fields=Mamba2Case._fields),
@@ -2428,6 +2622,13 @@ OP_PLANS: dict[str, OpPlan] = {
     ),
     "mla_bmm_gen_post": OpPlan(
         MlaBmmCase, _mla_bmm_expand("mla_bmm_gen_post"), dtype_field="dtype", group_fields=MlaBmmCase._fields
+    ),
+    "qwen38_module": OpPlan(
+        Qwen38ModuleCase,
+        _expand_qwen38_module,
+        dtype_field=("kv_cache_dtype", "indexer_dtype", "ple_table_dtype"),
+        group_fields=_QWEN38_GROUP,
+        batch_rows={"sglang": _sglang_qwen38_rows},
     ),
     "mhc_module": OpPlan(
         MhcCase,

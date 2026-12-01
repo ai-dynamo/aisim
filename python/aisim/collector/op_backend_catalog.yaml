@@ -203,6 +203,11 @@ families:
   - family: mhc
     op_files: [mhc_module_perf]
 
+  # Qwen3.8-Flash-Next QSA attention and PLE module rows (one table keyed by
+  # component; SGLang-only producer collector/sglang/collect_qwen38_module.py).
+  - family: qwen38
+    op_files: [qwen38_module_perf]
+
   - family: comm
     op_files:
       - custom_allreduce_perf

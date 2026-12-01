@@ -1,0 +1,1301 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Qwen3.8-Flash-Next (models/qwen4_exp.py) landed in SGLang v0.5.23. One release
+# per file; earlier code is `git log -- <this file>` away.
+__compat__ = "sglang==0.5.23"
+
+"""
+Qwen3.8-Flash-Next module collector for SGLang: the QSA attention module and the
+per-layer embedding (PLE), one ``qwen38_module_perf`` table keyed by ``component``.
+
+Every module is built through SGLang's own ServerArgs -> ModelRunner (dummy
+weights) -> ScheduleBatch -> ForwardBatch pipeline from the pinned checkpoint's
+config (collector/sglang/qwen38_checkpoints.py), with the decoder stack truncated
+after the first QSA layer (and the PLE layer); the scheduler and forward-batch code build every piece
+of attention, mamba, PLE and KV metadata. Unless noted, SGLang citations are
+@v0.5.23 and relative to python/sglang/srt (kernel paths start at python/sglang/kernels).
+
+Components and measurement boundaries:
+  * ``qsa``: one ``Qwen4ExpAttentionDecoderLayer.self_attention`` call
+    (models/qwen4_exp.py:1912-1974): qkv_proj with the output gate, the fused q/k
+    norm and partial RoPE, the QSA indexer (index projection, compressed-key update
+    and top-k block selection), sparse attention, the sigmoid gate and o_proj.
+    o_proj is built with reduce_results=False (models/qwen3_5.py:1342-1350), so the
+    attention-TP all-reduce is outside the call, and so are the hyper-connection
+    mix and combine around it (qwen4_exp.py:1976-1995; those are mhc_module rows).
+    The truncated stack keeps the checkpoint's layer indices (layers 0-2 GDN, layer
+    3 the first QSA layer), so the checkpoint's per-layer quantization skip lists
+    name the timed layer as serving loads it (BF16 attention in every artifact).
+  * ``ple``: ``Qwen4ExpPLELayer.forward`` on its consume path
+    (qwen4_exp.py:1326-1436): rows already gathered to the device by start_prefetch
+    are scaled, projected to key and value, normalized per stream, gated and run
+    through the dilated short convolution with each request's state, on the native
+    ``_prepare_ple_batch`` layout (qwen4_exp.py:246-407).
+  * ``ple_gather``: the PLE table gather alone, the
+    ``Qwen4ExpPinnedHostEmbedding.gather`` start_prefetch issues
+    (qwen4_exp.py:994-1030, 1288-1324) from the table in serving's placement:
+    pinned host memory read over UVA (the qwen4_exp model override turns
+    ple_offload_embedding on for CUDA BF16 models, arg_groups/model_overrides/
+    qwen4_exp.py:42-48). These rows are evidence for the overlap the consumer
+    assumes, not a stage of the layer's critical path.
+
+Rows carry measurement_scope=local_compute: one rank's work, no collective.
+
+Not collected: the MTP draft's QSA decode (role mtp_draft), which reuses the
+draft-extend's top-k and skips the indexer (qwen4_exp.py:1863-1882). That path runs
+only when the QSA backend holds the speculative worker's shared-index state
+(qwen_sparse_attn_backend.py:1211-1220, QSAMTPSharedSparseIndices :159-215), which
+the MTP draft worker creates and the target's draft-extend fills; a single
+ModelRunner cannot reach it without fabricating that state.
+
+Usage (inside the pinned SGLang image, collector/framework_manifest.yaml):
+    python3 -m collector.sglang.collect_qwen38_module --component qsa --phase generation
+"""
+
+import argparse
+import gc
+import os
+import subprocess
+import sys
+import traceback
+from array import array
+from contextlib import nullcontext
+from importlib.metadata import version as get_version
+
+import torch
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from collector.helper import (
+    PhaseClock,
+    benchmark_with_power,
+    get_sm_version,
+    log_perf,
+    render_phase_totals,
+    run_measurement_subprocess,
+)
+from collector.op_plans import plan, plan_cases
+from collector.sglang.qwen38_checkpoints import (
+    QWEN4EXP_ARCHITECTURE,
+    checkpoint_config,
+    pinned_revision,
+    text_config,
+    write_patched_checkpoint_dir,
+)
+from collector.sglang.runtime_compat import resolved_arg
+from collector.sglang.runtime_limits import (
+    KERNEL_LIMIT,
+    kernel_limit_error,
+    kv_pool_capacity_tokens,
+    kv_pool_page_size,
+    over_chunk,
+    over_kv_pool,
+    refusal_summary,
+    refuse,
+    required_kv_alloc_tokens,
+    runtime_chunk_size,
+    serving_memory_defaults,
+    temporarily_chunked_alloc_extend,
+)
+
+# ═══════════════════════════════════════════════════════════════════════
+# Constants
+# ═══════════════════════════════════════════════════════════════════════
+
+# Perf-database dtype strings → SGLang ServerArgs values (--kv-cache-dtype,
+# --qsa-indexer-dtype; mem_cache/qsa_kv_pool.py:36-44 resolves the latter).
+SGLANG_KV_DTYPE = {"bfloat16": "bfloat16", "fp8": "fp8_e4m3"}
+SGLANG_INDEXER_DTYPE = {"bfloat16": "bfloat16", "fp8_e4m3": "fp8_e4m3"}
+MEASUREMENT_SCOPE = "local_compute"
+_NONE = "none"
+PERF_BASENAME = "qwen38_module_perf.txt"
+
+# The ``ple`` (consume path) build shrinks ngram_vocab_size_base to this: see the
+# deviation note at _ple_overrides.
+_PLE_CONSUME_VOCAB_BASE = 1 << 16
+
+_POINT_PHASE_TOTALS: dict[str, float] = {}
+
+
+class PerfLogWriteError(RuntimeError):
+    """Fail the subprocess when a measured row was not durably persisted."""
+
+
+def get_qwen38_module_test_cases():
+    return plan_cases("qwen38_module", "sglang", get_sm_version())
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Model geometry and surgery
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _declared_row(model_path: str) -> dict:
+    """The model row of the plan (model_case_values.qwen38_module) for this checkpoint."""
+    from collector.case_generator import _model_case_values
+
+    for row in _model_case_values("qwen38_module", apply_model_filter=False):
+        if row.get("model_path") == model_path or model_path in (row.get("model_aliases") or []):
+            return row
+    raise ValueError(f"no model_case_values.qwen38_module row declares {model_path!r}")
+
+
+_GEOMETRY_FIELDS = (
+    "hidden_size",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "indexer_n_heads",
+    "indexer_head_dim",
+    "indexer_budget",
+    "indexer_compress_ratio",
+    "max_position_embeddings",
+)
+
+
+def _checked_text_config(model_path: str) -> dict:
+    """The pinned checkpoint's text config, failing loudly when it disagrees with the declared row."""
+    config = text_config(checkpoint_config(model_path))
+    declared = _declared_row(model_path)
+    mismatched = {
+        field: (declared.get(field), config.get(field))
+        for field in _GEOMETRY_FIELDS
+        if int(declared[field]) != int(config[field])
+    }
+    if mismatched:
+        raise ValueError(f"{model_path}@{pinned_revision(model_path)} disagrees with its declared row: {mismatched}")
+    return config
+
+
+def _qsa_overrides(config: dict, tp_size: int) -> tuple[int, dict]:
+    """The first QSA layer's index and the text-config surgery emulating one attention-TP rank.
+
+    Serving shards query heads by attention TP and keeps max(1, kv // tp) KV heads,
+    replicated when TP exceeds them (models/qwen3_5.py:1286-1304); the QSA indexer is
+    a ReplicatedLinear with unsharded heads (layers/attention/qsa/qsa_indexer.py:
+    81-87). The single-GPU build emulates a rank by shrinking the two attention head
+    counts. The stack ends at the first full-attention layer, keeping its index, and
+    builds no PLE (the timed call never reads it).
+    """
+    layer_types = list(config["layer_types"])
+    qsa_layer = layer_types.index("full_attention")
+    native_q, native_kv = int(config["num_attention_heads"]), int(config["num_key_value_heads"])
+    if native_q % tp_size:
+        raise ValueError(f"num_attention_heads={native_q} does not shard over attention TP {tp_size}")
+    if (native_kv >= tp_size and native_kv % tp_size) or (native_kv < tp_size and tp_size % native_kv):
+        raise ValueError(f"num_key_value_heads={native_kv} does not shard over attention TP {tp_size}")
+    return qsa_layer, {
+        "num_hidden_layers": qsa_layer + 1,
+        "layer_types": layer_types[: qsa_layer + 1],
+        "num_attention_heads": native_q // tp_size,
+        "num_key_value_heads": max(1, native_kv // tp_size),
+        "ple_layer_ids": [],
+    }
+
+
+def _ple_overrides(config: dict, component: str) -> tuple[int, dict]:
+    """The PLE layer's index and the text-config surgery that truncates the stack.
+
+    The stack keeps the checkpoint's layers through the PLE layer and the first QSA
+    layer, whichever comes later, so the hybrid KV pool and the QSA attention backend
+    are built for a full-attention layer as in every serving stack
+    (mem_cache/kv_cache_configurator.py:2660-2700, attention_registry.py:483-493).
+
+    PLE compute is replicated across attention TP (key/value projections are
+    ReplicatedLinear and the norms and convolution span all hc streams,
+    qwen4_exp.py:1059-1105); only the table is vocabulary-sharded, with an
+    all-reduce of the gathered rows (:1032-1037). Every build is therefore TP 1.
+
+    Deviation (component ``ple``, every SM): the build shrinks ngram_vocab_size_base
+    to _PLE_CONSUME_VOCAB_BASE, which only sizes the n-gram table
+    (qwen4_exp.py:590-650, 683-695). The timed consume path never reads the table:
+    it starts from the rows start_prefetch already gathered and reads only the
+    table's one-element weight_scale (qwen4_exp.py:1326-1342, 1344-1436), so the
+    timed kernels and shapes are those of the full table, whose 47.7 GiB host
+    allocation and dummy fill would otherwise gate these rows on host memory. The
+    hashed ids index a smaller vocabulary, which the consume path does not see.
+    ``ple_gather`` rows build the full table. Retire with a loader that can skip
+    the table.
+    """
+    ple_ids = sorted(int(layer_id) for layer_id in config["ple_layer_ids"])
+    if not ple_ids:
+        raise ValueError("the checkpoint declares no PLE layer")
+    ple_layer = ple_ids[0] - 1  # ple_layer_ids are 1-based (qwen4_exp.py:1461-1462)
+    layer_types = list(config["layer_types"])
+    num_layers = max(ple_layer, layer_types.index("full_attention")) + 1
+    overrides = {
+        "num_hidden_layers": num_layers,
+        "layer_types": layer_types[:num_layers],
+        "ple_layer_ids": [ple_ids[0]],
+    }
+    if component == "ple":
+        overrides["ngram_vocab_size_base"] = _PLE_CONSUME_VOCAB_BASE
+    return ple_layer, overrides
+
+
+def _ple_table_bytes(config: dict) -> int:
+    """A lower bound of the full PLE table: heads x per-head prime vocabulary (each >= the base) x row bytes.
+
+    The rows of all (ngram_size - 1) * heads_per_ngram heads are ple_embed_dim / heads
+    wide, one byte each in FP8 (qwen4_exp.py:575-650).
+    """
+    heads = (int(config["ngram_size"]) - 1) * int(config["heads_per_ngram"])
+    row = int(config.get("ple_embed_dim") or config["hidden_size"]) // heads
+    return heads * int(config["ngram_vocab_size_base"]) * row
+
+
+def _refuse_host_table(config: dict) -> None:
+    """Refuse a full-table build the host cannot hold, before allocating it.
+
+    The pinned table (allocate_ple_host_table, models/qwen4_exp_ple_table.py:225-244)
+    is filled by the dummy loader through an fp16 copy and an fp8 conversion
+    (model_loader/weight_utils.py:1758-1776): about four table sizes at peak.
+    """
+    needed = 4 * _ple_table_bytes(config)
+    available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    if needed > available:
+        raise RuntimeError(
+            f"{KERNEL_LIMIT}: does not fit: the full PLE table build needs ~{needed / 2**30:.1f} GiB of host "
+            f"memory, {available / 2**30:.1f} GiB is available"
+        )
+
+
+def cleanup_distributed():
+    import sglang.srt.distributed.parallel_state as parallel_state
+
+    try:
+        parallel_state.destroy_model_parallel()
+    except Exception:
+        pass
+
+
+def load_model_runner(
+    model_path: str,
+    text_overrides: dict,
+    tag: str,
+    kv_cache_dtype: str,
+    indexer_dtype: str,
+    max_total_tokens: int | None,
+    max_running_requests: int | None,
+    device: str = "cuda:0",
+):
+    """Load an SGLang ModelRunner for the truncated Qwen4-Exp stack (dummy weights).
+
+    Serving-selected defaults are not overridden: the attention backend and page
+    size resolve through the qwen4_exp model override (page 64 for compressed QSA,
+    arg_groups/model_overrides/qwen4_exp.py:57-96) and the QSA full-attention
+    backend is SGLang's own for every hybrid GDN model with a QSA profile
+    (layers/attention/attention_registry.py:483-493). ``kv_cache_dtype`` and
+    ``indexer_dtype`` are the deployment's --kv-cache-dtype and --qsa-indexer-dtype
+    (the latter needs SM90/SM100, qwen4_exp.py override :78-88; collector/skips.py
+    leaves the other SMs out). max_running_requests / max_total_tokens /
+    mem_fraction_static are harness resource knobs; chunked_prefill_size is left to
+    SGLang's device-memory default, as serving derives it.
+    """
+    from collector.sglang.runtime_compat import free_local_port, init_runtime_config
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.entrypoints.engine import _set_envs_and_config
+    from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.utils import suppress_other_loggers
+
+    suppress_other_loggers()
+    device_str = str(device)
+    gpu_id = int(device_str.split(":")[-1]) if ":" in device_str else 0
+    local_dir = write_patched_checkpoint_dir(model_path, text_overrides, tag)
+
+    server_args = ServerArgs(
+        model_path=local_dir,
+        dtype="auto",
+        device="cuda",
+        load_format="dummy",
+        tp_size=1,
+        trust_remote_code=True,
+        disable_radix_cache=True,
+        kv_cache_dtype=SGLANG_KV_DTYPE.get(kv_cache_dtype, "auto"),
+        qsa_indexer_dtype=SGLANG_INDEXER_DTYPE.get(indexer_dtype, "auto"),
+        attention_backend=None,
+        max_total_tokens=max_total_tokens,
+        chunked_prefill_size=None,
+        mem_fraction_static=0.80,
+        max_running_requests=max_running_requests,
+    )
+    _set_envs_and_config(server_args)
+    model_config = ModelConfig.from_server_args(server_args)
+    architecture = (model_config.hf_config.architectures or [None])[0]
+    if architecture != QWEN4EXP_ARCHITECTURE:
+        raise RuntimeError(f"SGLang loaded architecture={architecture!r}, expected {QWEN4EXP_ARCHITECTURE!r}")
+
+    nccl_port = free_local_port()
+    parallel_kwargs = init_runtime_config(server_args, gpu_id, nccl_port=nccl_port, model_config=model_config)
+    model_runner = ModelRunner(
+        model_config=model_config,
+        mem_fraction_static=server_args.mem_fraction_static,
+        gpu_id=gpu_id,
+        nccl_port=nccl_port,
+        **parallel_kwargs,
+        server_args=server_args,
+    )
+    model_runner.alloc_memory_pool()
+    model_runner.init_attention_backends()
+    print(
+        f"SGLang resolved: attention_backend={resolved_arg(server_args, 'attention_backend')}, "
+        f"backend={type(model_runner.attn_backend).__name__}, "
+        f"page_size={kv_pool_page_size(model_runner)}, kv={kv_cache_dtype}, indexer={indexer_dtype}, "
+        f"chunked_prefill_size={resolved_arg(server_args, 'chunked_prefill_size')}, "
+        f"ple_offload_embedding={resolved_arg(server_args, 'ple_offload_embedding')}"
+    )
+    return model_runner
+
+
+def _text_model(model_runner):
+    return model_runner.model.model
+
+
+def _validate_qsa_layer(model_runner, layer, config: dict, tp_size: int) -> None:
+    """The timed layer is a QSA attention layer emulating one rank of attention TP ``tp_size``."""
+    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+    num_q = int(config["num_attention_heads"]) // tp_size
+    num_kv = max(1, int(config["num_key_value_heads"]) // tp_size)
+    if not getattr(layer, "is_qsa", False):
+        raise RuntimeError("the timed layer built no QSA indexer")
+    for name, actual, expected in (
+        ("num_heads", layer.num_heads, num_q),
+        ("num_kv_heads", layer.num_kv_heads, num_kv),
+        ("head_dim", layer.head_dim, int(config["head_dim"])),
+        ("indexer.index_n_heads", layer.indexer.index_n_heads, int(config["indexer_n_heads"])),
+        ("indexer.index_head_dim", layer.indexer.index_head_dim, int(config["indexer_head_dim"])),
+        ("indexer.token_topk", layer.indexer.token_topk, int(config["indexer_budget"])),
+        ("indexer.compress_ratio", layer.indexer.compress_ratio, int(config["indexer_compress_ratio"])),
+    ):
+        if int(actual) != int(expected):
+            raise RuntimeError(f"timed QSA layer {name}={actual}, expected {expected}")
+    sparse = resolve_qsa_sparse_backend(model_runner.attn_backend)
+    if type(sparse).__name__ != "QwenSparseAttnBackend":
+        raise RuntimeError(f"full attention resolved to {type(sparse).__name__}, not QwenSparseAttnBackend")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Batches
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _forward_ctx(model_runner, forward_batch):
+    """SGLang's per-forward control context, as serving publishes it around every model
+    forward (model_executor/forward_context.py; same use as collect_msa_module._forward_ctx)."""
+    from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+
+    return forward_context(ForwardContext(attn_backend=model_runner.attn_backend), forward_batch=forward_batch)
+
+
+def _make_reqs(batch_size: int, full_length: int):
+    """Requests with a full_length-token prompt, as SGLang's offline batch builder makes
+    them (benchmark/one_batch.py; collect_msa_module._make_reqs). Token ids feed the PLE
+    n-gram hash only; any in-vocabulary id is a valid prompt."""
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    reqs = []
+    for i in range(batch_size):
+        prompt = array("q")
+        prompt.frombytes(torch.randint(0, 10000, (full_length,), dtype=torch.int64).numpy().tobytes())
+        req = Req(
+            rid=str(i),
+            origin_input_text="",
+            origin_input_ids=prompt,
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.logprob_start_len = 0
+        req.extend_end = full_length
+        reqs.append(req)
+    return reqs
+
+
+def _radix_disabled_tree_cache(model_runner):
+    """The prefix cache of a --disable-radix-cache hybrid-SSM server: a disabled
+    UnifiedRadixCache with the FULL and MAMBA components (mem_cache/registry.py:
+    88-98 -> create_unified_radix_cache :149-191; CacheInitParams as
+    mem_cache/kv_cache_builder.py:389-402 builds it). It matches, inserts and evicts
+    nothing."""
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    return UnifiedRadixCache(
+        CacheInitParams(
+            disable=True,
+            req_to_token_pool=model_runner.req_to_token_pool,
+            token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
+            page_size=model_runner.token_to_kv_pool_allocator.page_size,
+            tree_components=(ComponentType.FULL, ComponentType.MAMBA),
+        )
+    )
+
+
+def _extend_round(model_runner, reqs, tree_cache, end: int):
+    """One extend ScheduleBatch over [each request's cached prefix, end).
+
+    Built as the scheduler builds a chunked-prefill round (ScheduleBatch.init_new +
+    prepare_for_extend, managers/schedule_batch.py), non-overlap and
+    non-speculative; the previous round's checkpoint (mem_cache/common.py
+    checkpoint_kv_cache) made the earlier tokens its prefix. Prefill ids reach the
+    forward stream as SGLang's offline builder hands them over (benchmark/one_batch.py).
+    """
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    for req in reqs:
+        req.extend_end = end
+    batch = ScheduleBatch.init_new(
+        reqs=reqs,
+        req_to_token_pool=model_runner.req_to_token_pool,
+        token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
+        tree_cache=tree_cache,
+        model_config=model_runner.model_config,
+        enable_overlap=False,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+    )
+    new_tokens = sum(end - req.prefix_len for req in reqs)
+    with temporarily_chunked_alloc_extend(model_runner, new_tokens):
+        batch.prepare_for_extend()
+    batch.input_ids = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
+    batch.prefill_input_ids_cpu = None
+    return batch
+
+
+def _checkpoint(reqs, tree_cache) -> None:
+    from sglang.srt.mem_cache.common import checkpoint_kv_cache
+
+    for req in reqs:
+        checkpoint_kv_cache(req, tree_cache)
+
+
+def _forward_batch(model_runner, batch):
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+    # return_hidden_states_before_norm=False mirrors the serving worker (managers/tp_worker.py).
+    return ForwardBatch.init_new(batch, model_runner, return_hidden_states_before_norm=False)
+
+
+def _positions(model_runner, forward_batch):
+    """The positions the layer stack receives: the M-RoPE positions for an M-RoPE model
+    (models/qwen3_vl.py:1630-1633; Qwen4-Exp enables it, qwen4_exp.py:2240-2245), else
+    the 1-D ones; both are built by ForwardBatch.init_new."""
+    if getattr(model_runner.model, "is_mrope_enabled", False):
+        return forward_batch.mrope_positions
+    return forward_batch.positions
+
+
+def _hidden(num_tokens: int, width: int):
+    """Seeded N(0, 1) bf16 activations standing in for the layer input (no checkpoint distribution)."""
+    return torch.randn(num_tokens, width, dtype=torch.bfloat16, device="cuda")
+
+
+def _history_round_tokens(model_runner, batch_size: int) -> int:
+    """Tokens per request per history round: one serving prefill chunk shared by the batch, page-aligned."""
+    page = kv_pool_page_size(model_runner)
+    chunk = runtime_chunk_size(model_runner)
+    return max(page, (chunk // max(batch_size, 1)) // page * page)
+
+
+def _fill_qsa_history(model_runner, layer, reqs, tree_cache, history: int, hidden_size: int):
+    """Write ``history`` cached tokens per request by running the layer's own prefill over them.
+
+    Serving fills the KV cache, the indexer's compressed keys and its pending ring by
+    the prefill forwards of the history (qsa_indexer.py update_key_state_and_compress
+    :297-377; QSA backend forward_extend :1459-1564), chunk by chunk. The collector
+    runs the same self_attention over each chunk of seeded activations, eagerly and
+    outside the measurement, so the timed point reads a populated, untied cache.
+    Returns the last round's ScheduleBatch (None without history).
+    """
+    batch = None
+    start = 0
+    step = _history_round_tokens(model_runner, len(reqs))
+    while start < history:
+        end = min(history, start + step)
+        batch = _extend_round(model_runner, reqs, tree_cache, end)
+        forward_batch = _forward_batch(model_runner, batch)
+        with _forward_ctx(model_runner, forward_batch):
+            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            layer.self_attention(
+                positions=_positions(model_runner, forward_batch),
+                hidden_states=_hidden(int(forward_batch.input_ids.shape[0]), hidden_size),
+                forward_batch=forward_batch,
+            )
+        _checkpoint(reqs, tree_cache)
+        start = end
+    torch.cuda.synchronize()
+    return batch
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Kernel identity
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class _QsaKernelSpy:
+    """Record which sparse-attention kernels one QSA call runs, without changing them.
+
+    Wraps the QSA backend module's kernel entry points and the backend instance's
+    trtllm-gen sparse method for one probe call, outside the measurement; the
+    timed calls run unwrapped. Names follow the branch that ran
+    (qwen_sparse_attn_backend.py:1392-1564 extend, :1890-2026 decode).
+    """
+
+    def __init__(self, sparse_backend):
+        import sglang.srt.layers.attention.qwen_sparse_attn_backend as module
+
+        self.module = module
+        self.sparse_backend = sparse_backend
+        self.ran: list[str] = []
+        self._saved: list[tuple[object, str, object]] = []
+
+    def _patch(self, owner, name, wrapper):
+        self._saved.append((owner, name, owner.__dict__.get(name, getattr(owner, name))))
+        setattr(owner, name, wrapper)
+
+    def __enter__(self):
+        module, ran = self.module, self.ran
+
+        def recording(label, fn):
+            def wrapped(*args, **kwargs):
+                ran.append(label)
+                return fn(*args, **kwargs)
+
+            return wrapped
+
+        for name, label in (
+            ("sparse_gqa_fwd_interface_triton", "triton_sparse_gqa"),
+            ("sparse_gqa_fwd_interface_triton_ck", "triton_sparse_gqa_prefix"),
+            ("sparse_gqa_packed_decode_triton", "triton_sparse_gqa_packed_decode"),
+        ):
+            if hasattr(module, name):
+                self._patch(module, name, recording(label, getattr(module, name)))
+        resolve_varlen = module._resolve_flash_attn_varlen_func
+
+        def resolve_recorded():
+            fn = resolve_varlen()
+            return recording(f"varlen[{getattr(fn, '__module__', '?')}]", fn)
+
+        self._patch(module, "_resolve_flash_attn_varlen_func", resolve_recorded)
+        trtllm = self.sparse_backend._forward_trtllm_sparse
+
+        def trtllm_recorded(*args, **kwargs):
+            ran.append("trtllm_sparse_fused_kv" if kwargs.get("new_kv") is not None else "trtllm_sparse")
+            return trtllm(*args, **kwargs)
+
+        self._patch(self.sparse_backend, "_forward_trtllm_sparse", trtllm_recorded)
+        return self
+
+    def __exit__(self, *exc):
+        for owner, name, value in reversed(self._saved):
+            if owner is self.sparse_backend:
+                delattr(owner, name)
+            else:
+                setattr(owner, name, value)
+        return False
+
+    def label(self) -> str:
+        if not self.ran:
+            raise RuntimeError("the QSA probe call ran no recognized sparse-attention kernel")
+        return "+".join(dict.fromkeys(self.ran))
+
+
+def _indexer_overlap(layer, num_tokens: int, capture_mode: bool) -> bool:
+    """Whether self_attention runs the indexer on its alternate stream: only while capturing a
+    graph outside a breakable graph, below _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD tokens
+    (qwen4_exp.py:110, 1918-1926)."""
+    from sglang.srt.models.qwen4_exp import _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
+
+    return (
+        layer.is_qsa
+        and layer.alt_stream is not None
+        and capture_mode
+        and num_tokens < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# QSA points
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _serving_decode_graph_batch(model_runner, batch_size: int, target_tp_size: int) -> int | None:
+    """The captured batch serving replays this decode batch on, or None when decode runs eagerly.
+
+    DecodeCudaGraphRunner pads a batch to the next captured size
+    (model_executor/runner/decode_cuda_graph_runner.py); the sizes come from
+    generate_decode_cuda_graph_batch_sizes over the decode max_bs
+    (arg_groups/cuda_graph_hook.py:500-532), which serving derives from device memory
+    and its TP size (runtime_limits.serving_memory_defaults). Same as
+    collect_msa_module._serving_decode_graph_batch.
+    """
+    decode_cfg = resolved_arg(model_runner.server_args, "cuda_graph_config").decode
+    if decode_cfg.backend == "disabled":
+        return None
+    from sglang.srt.arg_groups.cuda_graph_hook import generate_decode_cuda_graph_batch_sizes
+
+    capture_bs = generate_decode_cuda_graph_batch_sizes(
+        model_runner.server_args, serving_memory_defaults(target_tp_size)[1]
+    )
+    return next((int(bs) for bs in sorted(capture_bs) if int(bs) >= batch_size), None)
+
+
+def _run_qsa_context_point(model_runner, layer, config, batch_size, prefix, x, *, device):
+    """Time one QSA prefill point eagerly; returns (latency_ms, power_stats, kernel_source, used_cuda_graph).
+
+    Deviation (every SM): serving runs prefill under the breakable prefill CUDA graph
+    (model_executor/cuda_graph_config.py default_prefill_backend): the indexer runs in
+    an eager break (_breakable_qsa_indexer, qwen4_exp.py:131-149, 1838-1861) and the
+    sparse attention eagerly between segments (layers/radix_attention.py
+    _eager_attention), on the same kernels and metadata as here, while qkv_proj, the
+    q/k norm and RoPE, the gate and o_proj replay from captured segments at the token
+    count padded to the capture bucket. This collector launches them eagerly at the
+    real token count: launch overhead reads high for short prefills, bucket padding
+    makes serving's GEMMs larger than timed; neither is measured. Same deviation as
+    the DSA and MSA prefill tables (collect_msa_module._run_prefill_point).
+    """
+    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+    clock = PhaseClock()
+    model_runner.req_to_token_pool.clear()
+    model_runner.token_to_kv_pool_allocator.clear()
+    hidden_size = int(config["hidden_size"])
+    try:
+        reqs = _make_reqs(batch_size, prefix + x)
+        tree_cache = _radix_disabled_tree_cache(model_runner)
+        _fill_qsa_history(model_runner, layer, reqs, tree_cache, prefix, hidden_size)
+        clock.mark("history")
+        batch = _extend_round(model_runner, reqs, tree_cache, prefix + x)
+        forward_batch = _forward_batch(model_runner, batch)
+        with _forward_ctx(model_runner, forward_batch):
+            model_runner.attn_backend.init_forward_metadata(forward_batch)
+        positions = _positions(model_runner, forward_batch)
+        hidden_states = _hidden(batch_size * x, hidden_size)
+        clock.mark("inputs")
+
+        def kernel_func():
+            with _forward_ctx(model_runner, forward_batch):
+                return layer.self_attention(
+                    positions=positions, hidden_states=hidden_states, forward_batch=forward_batch
+                )
+
+        with _QsaKernelSpy(resolve_qsa_sparse_backend(model_runner.attn_backend)) as spy:
+            kernel_func()
+        torch.cuda.synchronize()
+        overlap = _indexer_overlap(layer, batch_size * x, capture_mode=False)
+        with benchmark_with_power(
+            device=torch.device(device),
+            kernel_func=kernel_func,
+            num_warmups=8,
+            num_runs=10,
+            repeat_n=1,
+            allow_graph_fail=False,
+            use_cuda_graph=False,
+        ) as results:
+            pass
+        clock.mark("bench")
+        source = f"sglang_qsa_context[{spy.label()}{',indexer_overlap' if overlap else ''}]"
+        return results["latency_ms"], results["power_stats"], source, False
+    finally:
+        model_runner.req_to_token_pool.clear()
+        model_runner.token_to_kv_pool_allocator.clear()
+        torch.cuda.empty_cache()
+        clock.add_to(_POINT_PHASE_TOTALS)
+        print(f"  [qwen38 point timing] qsa context b={batch_size}, prefix={prefix}, x={x}: {clock.render()}")
+
+
+def _run_qsa_decode_point(model_runner, layer, config, batch_size, x, target_tp_size, graph_state, *, device):
+    """Time one QSA decode point at absolute KV length ``x``; returns
+    (latency_ms, power_stats, kernel_source, used_cuda_graph).
+
+    The requests cache x - 1 tokens (written by the layer's own prefill, see
+    _fill_qsa_history) and decode one, so the step attends x KV entries. The call is
+    timed under a captured CUDA graph exactly where serving replays one
+    (_serving_decode_graph_batch), in the sequence DecodeCudaGraphRunner runs:
+    init_cuda_graph_state once per runner (decode_cuda_graph_runner.py:429), capture
+    metadata with init_forward_metadata_out_graph(in_capture=True) (:1400), the
+    replay refresh init_forward_metadata_out_graph before replays (:1812) — for the
+    QSA backend that refresh fills the compressed page table, write slots and ring
+    state the captured kernels read (qwen_sparse_attn_backend.py:1001-1203) — and the
+    capture inside model_capture_mode() (:599), the mode the indexer's alt-stream
+    overlap keys on (qwen4_exp.py:1918-1926).
+    """
+    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+    from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+
+    clock = PhaseClock()
+    model_runner.req_to_token_pool.clear()
+    model_runner.token_to_kv_pool_allocator.clear()
+    hidden_size = int(config["hidden_size"])
+    graph_batch = _serving_decode_graph_batch(model_runner, batch_size, target_tp_size)
+    if graph_batch is not None and graph_batch != batch_size:
+        raise RuntimeError(
+            f"decode batch {batch_size} replays on serving's padded graph batch {graph_batch}; "
+            "the collector times captured batch sizes only"
+        )
+    use_graph = graph_batch is not None
+    try:
+        reqs = _make_reqs(batch_size, x - 1)
+        tree_cache = _radix_disabled_tree_cache(model_runner)
+        batch = _fill_qsa_history(model_runner, layer, reqs, tree_cache, x - 1, hidden_size)
+        if batch is None:
+            raise ValueError(f"a decode point needs cached history; x={x}")
+        clock.mark("history")
+        # The sampled token of the previous step (benchmark/one_batch.py); prepare_for_decode
+        # allocates its slot and advances seq_lens to x (managers/schedule_batch.py).
+        for req in reqs:
+            req.output_ids.append(0)
+        batch.input_ids = torch.zeros(batch_size, dtype=torch.int64, device=batch.device)
+        batch.prepare_for_decode()
+        forward_batch = _forward_batch(model_runner, batch)
+        backend = model_runner.attn_backend
+        with _forward_ctx(model_runner, forward_batch):
+            if use_graph:
+                if not graph_state:
+                    max_bs = int(serving_memory_defaults(target_tp_size)[1])
+                    backend.init_cuda_graph_state(max_bs, max_bs)
+                    graph_state["max_bs"] = max_bs
+                backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+                backend.init_forward_metadata_out_graph(forward_batch)
+            else:
+                backend.init_forward_metadata(forward_batch)
+        positions = _positions(model_runner, forward_batch)
+        hidden_states = _hidden(batch_size, hidden_size)
+        clock.mark("inputs")
+
+        def kernel_func():
+            with _forward_ctx(model_runner, forward_batch):
+                return layer.self_attention(
+                    positions=positions, hidden_states=hidden_states, forward_batch=forward_batch
+                )
+
+        with model_capture_mode() if use_graph else nullcontext():
+            with _QsaKernelSpy(resolve_qsa_sparse_backend(backend)) as spy:
+                kernel_func()
+            torch.cuda.synchronize()
+            with benchmark_with_power(
+                device=torch.device(device),
+                kernel_func=kernel_func,
+                num_warmups=8,
+                num_runs=10,
+                repeat_n=1,
+                allow_graph_fail=False,
+                use_cuda_graph=use_graph,
+            ) as results:
+                pass
+        clock.mark("bench")
+        overlap = _indexer_overlap(layer, batch_size, capture_mode=use_graph)
+        source = f"sglang_qsa_decode[{spy.label()}{',indexer_overlap' if overlap else ''}]"
+        used_graph = bool(results.get("used_cuda_graph", use_graph))
+        return results["latency_ms"], results["power_stats"], source, used_graph
+    finally:
+        model_runner.req_to_token_pool.clear()
+        model_runner.token_to_kv_pool_allocator.clear()
+        torch.cuda.empty_cache()
+        clock.add_to(_POINT_PHASE_TOTALS)
+        print(f"  [qwen38 point timing] qsa decode b={batch_size}, x={x}: {clock.render()}")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# PLE points
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _ple_batch_for(model_runner, phase: str, batch_size: int, x: int):
+    """A forward batch and its native _PLEBatch: context is one request of x new tokens,
+    generation batch_size requests decoding one token after a short prompt.
+
+    The prompt of a decode request holds ngram_size tokens, enough n-gram history for
+    the hash window (qwen4_exp.py:376-389); its prefill is scheduled, not run: the
+    PLE decode kernels read the per-request state slots whatever they hold.
+    """
+    from sglang.srt.models.qwen4_exp import _prepare_ple_batch
+
+    text_model = _text_model(model_runner)
+    tree_cache = _radix_disabled_tree_cache(model_runner)
+    if phase == "context":
+        reqs = _make_reqs(1, x)
+        batch = _extend_round(model_runner, reqs, tree_cache, x)
+    else:
+        prompt = max(1, int(text_model.ple_ngram_size))
+        reqs = _make_reqs(batch_size, prompt)
+        batch = _extend_round(model_runner, reqs, tree_cache, prompt)
+        for req in reqs:
+            req.output_ids.append(0)
+        batch.input_ids = torch.zeros(batch_size, dtype=torch.int64, device=batch.device)
+        batch.prepare_for_decode()
+    forward_batch = _forward_batch(model_runner, batch)
+    ple_batch = _prepare_ple_batch(
+        input_ids=forward_batch.input_ids,
+        forward_batch=forward_batch,
+        ngram_size=text_model.ple_ngram_size,
+        ngram_eos_token_id=text_model.ple_ngram_eos_token_id,
+    )
+    return forward_batch, ple_batch
+
+
+def _run_ple_point(model_runner, ple, config, component, phase, batch_size, x, target_tp_size, *, device):
+    """Time one PLE point; returns (latency_ms, power_stats, kernel_source, used_cuda_graph).
+
+    Decode is timed under a captured CUDA graph where serving replays one (the PLE runs
+    inside the decode graph, qwen4_exp.py:2080-2147); prefill eagerly, as serving runs
+    the PLE inside eager breaks of the breakable prefill graph
+    (_breakable_ple_prefetch / _breakable_ple_forward, qwen4_exp.py:210-236, 1680-1688).
+    """
+    tokens = x if phase == "context" else batch_size
+    graph_batch = None
+    if phase == "generation":
+        graph_batch = _serving_decode_graph_batch(model_runner, batch_size, target_tp_size)
+        if graph_batch is not None and graph_batch != batch_size:
+            raise RuntimeError(f"decode batch {batch_size} replays on serving's padded graph batch {graph_batch}")
+    use_graph = graph_batch is not None
+    clock = PhaseClock()
+    model_runner.req_to_token_pool.clear()
+    model_runner.token_to_kv_pool_allocator.clear()
+    try:
+        forward_batch, ple_batch = _ple_batch_for(model_runner, phase, batch_size, x)
+        # The residual streams the PLE adds to: [tokens, hc_count * hidden] bf16 (qwen4_exp.py:1680-1699).
+        hidden_states = _hidden(tokens, int(config["hc_count"]) * int(config["hidden_size"]))
+        embedding = ple.ple_embedding.ngram_embedding
+        if not hasattr(embedding, "gather"):
+            raise RuntimeError("the PLE table is not host-offloaded; serving's placement is pinned host memory")
+        clock.mark("batch")
+
+        if component == "ple_gather":
+            # start_prefetch's lookup (qwen4_exp.py:1304-1322): the hashed ids, then the gather
+            # into a bf16 [tokens, ngram_heads, row] buffer.
+            # Deviation (ple_gather rows, every SM): serving issues this gather on the PLE
+            # prefetch stream while the preceding decoder layer runs (qwen4_exp.py:1288-1324,
+            # 2105-2116); the row times it alone on the current stream, its standalone cost,
+            # without the contention of the overlapped layer. Neither component times the
+            # n-gram hash start_prefetch runs on the main stream before the gather
+            # (compute_ngram_ids, qwen4_exp.py:845-865). Retire by timing the gather under
+            # the overlapped layer once the consumer prices that overlap.
+            with _forward_ctx(model_runner, forward_batch):
+                ngram_ids = ple.ple_embedding.compute_ngram_ids(ple_batch)
+                lookup_ids, _semantic = ple.ple_embedding._prepare_embedding_lookup(
+                    ngram_ids, forward_batch, ple_batch.physical_tokens
+                )
+            output = embedding.allocate_output((lookup_ids.shape[0], ple.ple_embed_dim), lookup_ids.device)
+            output_view = output.view(lookup_ids.shape[0], ple.ple_embedding.ngram_heads, -1)
+
+            def kernel_func():
+                return embedding.gather(lookup_ids, out=output_view)
+
+            source = f"sglang_ple_gather[pinned_host_uva,{embedding.weight.dtype}]".replace("torch.", "")
+        else:
+            with _forward_ctx(model_runner, forward_batch):
+                ple.start_prefetch(batch=ple_batch, forward_batch=forward_batch)
+            torch.cuda.synchronize()
+            prefetched = ple._prefetch_state
+            if prefetched is None:
+                raise RuntimeError("start_prefetch left no prefetched rows; the consume path would not run")
+            ple._prefetch_state = None
+
+            def kernel_func():
+                # Fork the prefetch stream as start_prefetch does (qwen4_exp.py:1318) so the
+                # consume join (:1333) joins a stream the graph forked; the gather itself is
+                # the ple_gather rows'.
+                ple._prefetch_stream.wait_stream(torch.cuda.current_stream())
+                ple._prefetch_state = prefetched
+                with _forward_ctx(model_runner, forward_batch):
+                    return ple(hidden_states, forward_batch, ple_batch)
+
+            fast = "decode_fast_path" if ple_batch.use_decode_fast_path else "general"
+            source = f"sglang_ple_consume[{fast}]"
+        clock.mark("inputs")
+
+        from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
+
+        with (
+            model_capture_mode() if use_graph else nullcontext(),
+            benchmark_with_power(
+                device=torch.device(device),
+                kernel_func=kernel_func,
+                num_warmups=8,
+                num_runs=10,
+                repeat_n=1,
+                allow_graph_fail=False,
+                use_cuda_graph=use_graph,
+            ) as results,
+        ):
+            pass
+        clock.mark("bench")
+        used_graph = bool(results.get("used_cuda_graph", use_graph))
+        return results["latency_ms"], results["power_stats"], source, used_graph
+    finally:
+        ple._prefetch_state = None
+        model_runner.req_to_token_pool.clear()
+        model_runner.token_to_kv_pool_allocator.clear()
+        torch.cuda.empty_cache()
+        clock.add_to(_POINT_PHASE_TOTALS)
+        print(f"  [qwen38 point timing] {component} {phase} b={batch_size}, x={x}: {clock.render()}")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Rows
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _log_row(
+    *,
+    perf_filename: str,
+    model_path: str,
+    config: dict,
+    component: str,
+    phase: str,
+    role: str,
+    tp_size: int,
+    kv_cache_dtype: str,
+    indexer_dtype: str,
+    ple_table_dtype: str,
+    batch_size: int,
+    prefix: int,
+    x: int,
+    used_cuda_graph: bool,
+    latency_ms: float,
+    kernel_source: str,
+    device_name: str,
+    power_stats,
+):
+    qsa = component == "qsa"
+    if not log_perf(
+        item_list=[
+            {
+                "model": model_path,
+                "architecture": QWEN4EXP_ARCHITECTURE,
+                "component": component,
+                "phase": phase,
+                "role": role,
+                "tp_size": tp_size,
+                "hidden_size": int(config["hidden_size"]),
+                # Global (unsharded) head counts; the rank holds num_heads / tp_size.
+                "num_heads": int(config["num_attention_heads"]) if qsa else 0,
+                "num_kv_heads": int(config["num_key_value_heads"]) if qsa else 0,
+                "head_dim": int(config["head_dim"]) if qsa else 0,
+                "indexer_n_heads": int(config["indexer_n_heads"]) if qsa else 0,
+                "indexer_head_dim": int(config["indexer_head_dim"]) if qsa else 0,
+                "indexer_budget": int(config["indexer_budget"]) if qsa else 0,
+                "indexer_compress_ratio": int(config["indexer_compress_ratio"]) if qsa else 0,
+                "kv_cache_dtype": kv_cache_dtype,
+                "indexer_dtype": indexer_dtype,
+                "ple_table_dtype": ple_table_dtype,
+                "batch_size": batch_size,
+                "prefix": prefix,
+                "x": x,
+                "used_cuda_graph": bool(used_cuda_graph),
+                "measurement_scope": MEASUREMENT_SCOPE,
+                "latency": f"{latency_ms:.4f}",
+            }
+        ],
+        framework="SGLang",
+        version=get_version("sglang"),
+        device_name=device_name,
+        op_name="qwen38_module",
+        kernel_source=kernel_source,
+        perf_filename=perf_filename,
+        power_stats=power_stats,
+    ):
+        raise PerfLogWriteError(f"failed to persist Qwen3.8 module row to {perf_filename}")
+
+
+def _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype) -> None:
+    if component == "qsa":
+        if kv_cache_dtype not in SGLANG_KV_DTYPE or indexer_dtype not in SGLANG_INDEXER_DTYPE:
+            raise ValueError(f"unsupported QSA dtypes kv={kv_cache_dtype!r}, indexer={indexer_dtype!r}")
+        if ple_table_dtype != _NONE:
+            raise ValueError("QSA rows carry no PLE table dtype")
+    elif component in ("ple", "ple_gather"):
+        if (kv_cache_dtype, indexer_dtype) != (_NONE, _NONE):
+            raise ValueError("PLE rows carry no attention dtypes")
+    else:
+        raise ValueError(f"unknown qwen38_module component {component!r}")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Subprocess body
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def run_qwen38_module(
+    component: str,
+    phase: str,
+    role: str,
+    tp_size: int,
+    kv_cache_dtype: str,
+    indexer_dtype: str,
+    ple_table_dtype: str,
+    model_path: str,
+    points,
+    gpu_id: int,
+    output_path: str | None = None,
+):
+    """Run one plan row's points on one module build — called inside a subprocess.
+
+    ``points`` are the plan's [batch_size, prefix, x] points; the worker refuses a
+    point the device cannot run, with its reason, and never re-derives the grid.
+    """
+    device = f"cuda:{gpu_id}"
+    torch.cuda.set_device(device)
+    _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype)
+    if role != "target":
+        raise ValueError(f"role {role!r} has no native path in this collector (see the module docstring)")
+    shapes = [tuple(int(v) for v in point) for point in points]
+    if not shapes:
+        raise RuntimeError(f"qwen38_module {component} {phase} row has no points")
+    config = _checked_text_config(model_path)
+    is_prefill = phase == "context"
+
+    refused: dict[tuple, str] = {}
+    if component == "qsa":
+        layer_id, overrides = _qsa_overrides(config, tp_size)
+        if is_prefill:
+            # SGLang derives its prefill chunk from device memory (arg_groups/memory_hook.py);
+            # serving chunks a longer prefill. Shapes here are (batch, x, prefix).
+            chunk = int(serving_memory_defaults(tp_size=1)[0])
+            refuse(shapes, refused, lambda s: over_chunk((s[0], s[2], s[1]), chunk))
+        runnable = [s for s in shapes if s not in refused]
+        if not runnable:
+            raise RuntimeError(refusal_summary({(b, x, p): r for (b, p, x), r in refused.items()}, len(shapes)))
+        # Page 64 is the compressed-QSA page (qwen4_exp model override :89-96).
+        max_total_tokens = max(
+            required_kv_alloc_tokens(b, x if is_prefill else x - 1, p if is_prefill else 0, 64, is_prefill=is_prefill)
+            for (b, p, x) in runnable
+        )
+        max_total_tokens += max(1024, max_total_tokens // 20)
+        max_running_requests = max(b for (b, _p, _x) in runnable)
+    else:
+        layer_id, overrides = _ple_overrides(config, component)
+        if component == "ple_gather":
+            _refuse_host_table(config)
+        max_total_tokens = max(b * (x + 8) for (b, _p, x) in shapes) + 4096
+        max_running_requests = max(b for (b, _p, _x) in shapes)
+
+    print(
+        f"\n{'=' * 60}\nQwen3.8 module {component} {phase}: model={model_path}@{pinned_revision(model_path)}, "
+        f"tp={tp_size}, kv={kv_cache_dtype}, indexer={indexer_dtype}, ple_table={ple_table_dtype}, "
+        f"points={len(shapes)}, GPU={gpu_id}\n{'=' * 60}"
+    )
+    cleanup_distributed()
+    torch.cuda.empty_cache()
+    ok = 0
+    failures: list[str] = []
+    try:
+        model_runner = load_model_runner(
+            model_path,
+            overrides,
+            f"{component}_tp{tp_size}",
+            kv_cache_dtype,
+            indexer_dtype,
+            max_total_tokens,
+            max_running_requests,
+            device=device,
+        )
+        layer = _text_model(model_runner).layers[layer_id]
+        if component == "qsa":
+            _validate_qsa_layer(model_runner, layer, config, tp_size)
+            capacity = kv_pool_capacity_tokens(model_runner)
+            if is_prefill:
+                runtime_chunk = runtime_chunk_size(model_runner)
+                refuse(shapes, refused, lambda s: over_chunk((s[0], s[2], s[1]), runtime_chunk))
+            if capacity is not None:
+                page = kv_pool_page_size(model_runner)
+
+                def over_pool(shape):
+                    batch, prefix, x = shape
+                    kv_shape = (batch, x, prefix) if is_prefill else (batch, x - 1, 0)
+                    return over_kv_pool(kv_shape, page, capacity, is_prefill)
+
+                refuse(shapes, refused, over_pool)
+        else:
+            if layer.ple is None:
+                raise RuntimeError(f"layer {layer_id} built no PLE")
+            table_dtype = layer.ple.ple_embedding.ngram_embedding.weight.dtype
+            if str(table_dtype) != f"torch.{ple_table_dtype}":
+                raise RuntimeError(f"PLE table dtype {table_dtype} is not the row's {ple_table_dtype}")
+        runnable = [s for s in shapes if s not in refused]
+        if not runnable:
+            raise RuntimeError(refusal_summary({(b, x, p): r for (b, p, x), r in refused.items()}, len(shapes)))
+
+        device_name = torch.cuda.get_device_name(device)
+        perf_filename = _resolve_perf_path(output_path)
+        graph_state: dict = {}
+        for i, (b, p, x) in enumerate(runnable):
+            label = f"b={b}, prefix={p}, x={x}"
+            print(f"[{i + 1}/{len(runnable)}] {component} {phase} {label}")
+            try:
+                if component == "qsa" and is_prefill:
+                    latency, power, source, used_graph = _run_qsa_context_point(
+                        model_runner, layer, config, b, p, x, device=device
+                    )
+                elif component == "qsa":
+                    latency, power, source, used_graph = _run_qsa_decode_point(
+                        model_runner, layer, config, b, x, tp_size, graph_state, device=device
+                    )
+                else:
+                    latency, power, source, used_graph = _run_ple_point(
+                        model_runner, layer.ple, config, component, phase, b, x, tp_size, device=device
+                    )
+                _log_row(
+                    perf_filename=perf_filename,
+                    model_path=model_path,
+                    config=config,
+                    component=component,
+                    phase=phase,
+                    role=role,
+                    tp_size=tp_size,
+                    kv_cache_dtype=kv_cache_dtype,
+                    indexer_dtype=indexer_dtype,
+                    ple_table_dtype=ple_table_dtype,
+                    batch_size=b,
+                    prefix=p,
+                    x=x,
+                    used_cuda_graph=used_graph,
+                    latency_ms=latency,
+                    kernel_source=source,
+                    device_name=device_name,
+                    power_stats=power,
+                )
+                print(f"  {label}: {latency:.4f} ms [{source}] graph={used_graph}")
+                ok += 1
+            except PerfLogWriteError:
+                raise
+            except (torch.cuda.OutOfMemoryError, torch.OutOfMemoryError) as e:
+                print(f"  OOM at {label}: {e}")
+                failures.append(f"{label}: OOM: {e}")
+                torch.cuda.empty_cache()
+            except Exception as e:
+                traceback.print_exc()
+                error_str = str(e).lower()
+                if "cuda" in error_str and "illegal" in error_str:
+                    failures.append(f"{label}: CUDA illegal access: {e}")
+                    raise RuntimeError(
+                        f"CUDA illegal access at {label}; aborting subprocess. "
+                        f"progress ok={ok} failed={len(failures)} total={len(runnable)}"
+                    ) from e
+                failures.append(f"{label}: {type(e).__name__}: {e}")
+
+        summary = f"ok={ok} error={len(failures)} refused={len(refused)} total={len(shapes)}"
+        print(f"[qwen38] {component} {phase} {summary}")
+        print(f"[qwen38 timing] {component} {phase}: {render_phase_totals(_POINT_PHASE_TOTALS)}")
+        if ok == 0:
+            raise RuntimeError(f"qwen38_module {component} {phase} persisted no rows; {summary}")
+        if failures:
+            details = "\n- ".join(failures)
+            raise RuntimeError(f"qwen38_module {component} {phase} failed strict completeness: {summary}:\n- {details}")
+        if refused:
+            raise RuntimeError(refusal_summary({(b, x, p): r for (b, p, x), r in refused.items()}, len(shapes)))
+    finally:
+        cleanup_distributed()
+        torch.cuda.empty_cache()
+        gc.collect()
+
+
+def _resolve_perf_path(output_path: str | None) -> str:
+    if output_path is not None:
+        return os.path.join(output_path, PERF_BASENAME)
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), PERF_BASENAME)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Worker (collect.py entry point)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def run_qwen38_module_worker(
+    component: str,
+    phase: str,
+    role: str,
+    tp_size: int,
+    kv_cache_dtype: str,
+    indexer_dtype: str,
+    ple_table_dtype: str,
+    model_path: str,
+    points=(),
+    *,
+    perf_filename: str,
+    device: str = "cuda:0",
+):
+    """Worker-compatible wrapper used by collector/collect.py: one plan row
+    (op_plans._sglang_qwen38_rows) in a CUDA_VISIBLE_DEVICES-isolated subprocess, as
+    collect_msa_module does (SGLang's ModelRunner/NCCL state cannot be re-initialized
+    in-process)."""
+    device_str = str(device)
+    gpu_id = int(device_str.split(":")[-1]) if ":" in device_str else 0
+    output_path = os.path.dirname(perf_filename) or os.getcwd()
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    args = (
+        component,
+        phase,
+        role,
+        int(tp_size),
+        kv_cache_dtype,
+        indexer_dtype,
+        ple_table_dtype,
+        model_path,
+        [list(point) for point in points],
+        0,
+        output_path,
+    )
+    code = (
+        f'import sys; sys.path.insert(0, "{_REPO_ROOT}")\n'
+        "from collector.sglang.collect_qwen38_module import run_qwen38_module\n"
+        f"run_qwen38_module(*{args!r})\n"
+    )
+    timeout_env = os.environ.get("AIC_MLA_MODULE_SUBPROCESS_TIMEOUT_SEC")
+    timeout = int(timeout_env) if timeout_env else None
+    try:
+        returncode, stdout = run_measurement_subprocess(
+            [sys.executable, "-c", code],
+            env=env,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            timeout=timeout,
+        )
+        if stdout:
+            print(stdout.decode("utf-8", errors="replace"))
+    except subprocess.TimeoutExpired as exc:
+        if exc.output:
+            print(exc.output.decode("utf-8", errors="replace"))
+        raise RuntimeError(f"qwen38_module {component} {phase} subprocess timed out after {timeout}s") from exc
+    if returncode != 0:
+        lines = stdout.decode("utf-8", errors="replace").strip().splitlines() if stdout else []
+        error = kernel_limit_error(lines)
+        if error is not None:
+            raise RuntimeError(error)
+        tail = "\n".join(lines[-30:])
+        raise RuntimeError(
+            f"qwen38_module {component} {phase} subprocess failed (exit code {returncode})\n"
+            f"--- subprocess output (last 30 lines) ---\n{tail}"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Qwen3.8-Flash-Next QSA/PLE module collector for SGLang")
+    parser.add_argument("--component", choices=["qsa", "ple", "ple_gather"], required=True)
+    parser.add_argument("--phase", choices=["context", "generation"], required=True)
+    parser.add_argument("--model", default="Qwen/Qwen3.8-Flash-Next-FP8")
+    parser.add_argument("--tp-size", type=int, default=None)
+    parser.add_argument("--output-path", default=None)
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args()
+    gpu_id = int(args.device.split(":")[-1]) if ":" in args.device else 0
+    # A CLI reproduction runs the plan's own rows.
+    for component, phase, role, tp, kv, indexer, ple, model, points in plan(
+        "qwen38_module", "sglang", get_sm_version()
+    ).rows:
+        if (component, phase, model) != (args.component, args.phase, args.model):
+            continue
+        if args.tp_size is not None and tp != args.tp_size:
+            continue
+        run_qwen38_module(component, phase, role, tp, kv, indexer, ple, model, points, gpu_id, args.output_path)
+
+
+if __name__ == "__main__":
+    main()
