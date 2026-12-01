@@ -203,25 +203,68 @@ def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
         scorer.parse_phase_ops(["draft=x"])
 
 
-def test_a_speculative_prefill_iteration_has_an_extend_and_a_draft_extend_forward_pass():
-    categories = {"extend": 0.05, "eagle_draft_extend": 0.0025}
-    record = fpm(prefill=1, tokens=64, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+def test_a_speculative_prefill_forward_is_the_extend_category_priced_with_the_draft_prefill_ops():
+    record = fpm(prefill=1, tokens=64, spec_num_draft_tokens=4, device_time_s_by_category={"extend": 0.05})
     rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False)
     iteration = [r for r in rows if "iteration_phase" not in r]
     assert [(r["level"], r["phase"], r["status"]) for r in iteration] == [("iteration", "prefill", "scored")]
-    forwards = {r["phase"]: r for r in rows if "iteration_phase" in r}
-    assert {p: (forwards[p]["level"], forwards[p]["iteration_phase"]) for p in forwards} == {
-        "prefill": ("forward", "prefill"),
-        "draft_extend": ("forward", "prefill"),
-    }
-    assert (forwards["prefill"]["measured_ms"], forwards["prefill"]["predicted_ms"]) == (pytest.approx(50.0), 48.0)
-    assert (forwards["draft_extend"]["measured_ms"], forwards["draft_extend"]["predicted_ms"]) == (
-        pytest.approx(2.5),
-        2.0,
-    )
+    (forward,) = [r for r in rows if "iteration_phase" in r]
+    assert (forward["level"], forward["phase"], forward["iteration_phase"]) == ("forward", "prefill", "prefill")
+    # context_ (40 + 8) plus draft_mtp_prefill_ (2): the draft extend runs on the target's timer.
+    assert (forward["measured_ms"], forward["predicted_ms"]) == (pytest.approx(50.0), 50.0)
+    assert forward["num_tokens"] == 64
     # Without speculation one iteration is one forward pass.
     (plain,) = scorer.score_window(WithParts(), [fpm(prefill=1, tokens=64)], 1, drop_shifted=False)
     assert (plain["level"], plain["phase"]) == ("forward", "prefill")
+
+
+def test_the_forward_passes_of_an_unscored_iteration_are_reported_not_omitted():
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    good = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+    wrong_width = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=6, device_time_s_by_category=categories)
+
+    class Refusing(WithParts):
+        def estimate_forward_pass_time_ms(self, metrics):
+            raise ValueError("no silicon data")
+
+    rows = scorer.score_window(Refusing(), [good], 4, drop_shifted=False)
+    forward = [r for r in rows if "iteration_phase" in r]
+    assert [(r["phase"], r["status"]) for r in forward] == [
+        ("verify", "unavailable"),
+        ("draft", "unavailable"),
+        ("draft_extend", "unavailable"),
+    ]
+    assert forward[0]["measured_ms"] == pytest.approx(8.0) and forward[0]["reason"].startswith("ValueError")
+    invalid = [
+        r for r in scorer.score_window(WithParts(), [wrong_width], 4, drop_shifted=False) if "iteration_phase" in r
+    ]
+    assert {r["status"] for r in invalid} == {"invalid"} and len(invalid) == 3
+    assert [r["num_tokens"] for r in invalid] == [8, 4, 8]  # verify 2x4, draft 2x(4-2), draft extend 2x4
+
+
+def test_a_decode_gate_is_refused_with_speculation_and_a_gated_phase_without_steps_is_pending(tmp_path, monkeypatch):
+    write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 40)
+    config = tmp_path / "timing.json"
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+    base = ["score", "--shards", str(tmp_path), "--timing-config", str(config), "--cell", "a"]
+    config.write_text(json.dumps({"nextn": 3}))
+    with pytest.raises(ValueError, match="decode gate"):
+        scorer.main([*base, "--gate", "decode=5", "--out", str(tmp_path / "r.json")])
+    config.write_text(json.dumps({"nextn": 0}))
+    out = tmp_path / "r.json"
+    scorer.main([*base, "--gate", "decode=5", "--gate", "mixed=10", "--out", str(out)])
+    phases = json.loads(out.read_text())["phases"]
+    assert phases["decode"]["verdict"] in ("pass", "fail")
+    assert phases["mixed"]["verdict"] == "pending evidence" and phases["mixed"]["eligible"] == 0
+
+
+def test_merge_refuses_results_of_another_schema(tmp_path):
+    old = tmp_path / "old.json"
+    old.write_text(
+        json.dumps({"schema": "aisim.sglang-step-accuracy/v1", "label": "a", "seeds": [7], "window": "profiling"})
+    )
+    with pytest.raises(ValueError, match="schema"):
+        scorer.main(["merge", "--result", str(old), "--label", "x", "--out", str(tmp_path / "m.json")])
 
 
 def test_summary_is_mape_with_standard_error_and_pools_exactly():
@@ -503,6 +546,25 @@ def test_builder_splits_several_tiers_of_one_server_by_concurrency_and_seed(tmp_
     assert shards == {(8, 7, "warmup"): 1, (8, 7, "profiling"): 1, (1, 7, "warmup"): 1, (1, 7, "profiling"): 2}
     assert summary["busy_records_outside_windows"] == 1
     assert (tmp_path / "out" / "step-capture" / "seed7" / "c1" / "profiling.jsonl.gz").is_file()
+
+
+def test_builder_refuses_overlapping_tiers_and_repeated_tier_directories(tmp_path):
+    run = tmp_path / "overlap"
+    for name in ("c8-s7", "c1-s7"):
+        (run / name).mkdir(parents=True)
+        (run / name / "benchmark.log").write_text(CLIENT_LOG)  # the same windows twice
+    (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+    (run / "fpm.jsonl").write_text("")
+    with pytest.raises(ValueError, match="Tier windows overlap"):
+        builder.build(run, tmp_path / "out1")
+    legacy = tmp_path / "legacy"
+    for name in ("c8-s7", "s7"):
+        (legacy / name).mkdir(parents=True)
+        (legacy / name / "benchmark.log").write_text(CLIENT_LOG)
+    (legacy / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+    (legacy / "fpm.jsonl").write_text("")
+    with pytest.raises(ValueError, match="two tier directories"):
+        builder.build(legacy, tmp_path / "out2")
 
 
 def test_builder_rejects_unusable_runs_with_clear_errors(tmp_path):

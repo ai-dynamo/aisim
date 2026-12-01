@@ -5,11 +5,12 @@
 import gzip
 import json
 
-import pyarrow.parquet as pq
 import pytest
 
-import scripts.fpm_accuracy.write_step_eval_records as writer
-from aisim_core.data.eval import load_record
+# The Pages job installs no AISim package; these tests need the native runtime's data layer.
+pq = pytest.importorskip("pyarrow.parquet")
+writer = pytest.importorskip("scripts.fpm_accuracy.write_step_eval_records")
+load_record = pytest.importorskip("aisim_core.data.eval").load_record
 
 SHA = "ab" * 20
 
@@ -25,6 +26,7 @@ def row(index, phase, measured, predicted, status="scored", reason=None, level="
         "num_tokens": 16,
         "context_len": 4000,
         "lanes": 8,
+        "seed": 7,
         "verify_width": 4,
         "accept_length": accept,
         "measured_ms": measured,
@@ -39,7 +41,7 @@ ROWS = [
     row(0, "draft", 2.0, 1.9, accept=2.3),
     row(0, "draft_extend", 0.5, None, status="unavailable", reason="prediction_unsupported:mtp_phase_breakdown"),
     row(1, "prefill", 50.0, None, status="unavailable", reason="ValueError: no silicon data"),
-    row(1, "draft_extend", None, None, status="invalid", reason="no eagle_draft_extend device time"),
+    row(1, "verify", None, None, status="invalid", reason="no target_verify device time"),
     row(2, "prefill", 40.0, 44.0, status="scored"),
     row(3, "prefill", 41.0, None, status="dropped", reason="shifted"),
     row(9, "decode", 10.0, 10.0, level="iteration"),
@@ -76,6 +78,7 @@ MANIFEST = {
     ],
 }
 RESULT = {
+    "label": "cell",
     "seeds": [7],
     "window": "profiling",
     "gates_percent": {"prefill": 10.0},
@@ -149,3 +152,24 @@ def test_pairs_round_trip(tmp_path):
         for item in ROWS:
             stream.write(json.dumps(item) + "\n")
     assert writer.read_pairs(path) == ROWS
+
+
+def test_only_held_out_results_with_matching_rows_become_records(tmp_path):
+    kwargs = {
+        "dataset_revision": SHA,
+        "code_version": SHA,
+        "op_revision": SHA,
+        "spec_sha256": "3" * 64,
+        "evaluator_revision": SHA,
+        "work": tmp_path / "work",
+    }
+    with pytest.raises(ValueError, match="held-out"):
+        writer.build_record(ROWS, {**RESULT, "seeds": [42]}, MANIFEST, **kwargs)
+    with pytest.raises(ValueError, match="held-out"):
+        writer.build_record(ROWS, {**RESULT, "window": "warmup"}, MANIFEST, **kwargs)
+    with pytest.raises(ValueError, match="do not belong"):
+        writer.build_record(ROWS, {**RESULT, "label": "other"}, MANIFEST, **kwargs)
+    diagnostic = {**RESULT, "seeds": [42]}
+    rows = [{**r, "seed": 42} for r in ROWS]
+    record, _ = writer.build_record(rows, diagnostic, MANIFEST, allow_diagnostic=True, **kwargs)
+    assert {a.name: a.value for a in record.assumptions}["seed"] == [42]

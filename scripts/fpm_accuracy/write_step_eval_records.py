@@ -133,10 +133,19 @@ def build_record(
     work,
     created_at=None,
     producer_name="q38-step",
+    allow_diagnostic=False,
     op_repository="ai-dynamo/aisim-data",
 ):
     """``(EvalRecord, sidecars)`` for one capture configuration; ``work`` is a scratch directory for Parquet files."""
     work = Path(work)
+    if not allow_diagnostic and (result["seeds"] != [7] or result["window"] != "profiling"):
+        raise ValueError(
+            f"Only held-out results (seed 7, profiling window) become records; got seeds {result['seeds']}, "
+            f"window {result['window']!r}. Pass allow_diagnostic to write a diagnostic record."
+        )
+    stray = [r["case_id"] for r in rows if not r["case_id"].startswith(f"{result['label']}:s")]
+    if stray or any(r["seed"] not in result["seeds"] for r in rows):
+        raise ValueError(f"Rows do not belong to the result {result['label']!r}: {stray[:3]}")
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
         raise ValueError("no scoreable forward-pass cases in the scorer rows")
@@ -236,6 +245,7 @@ def main(argv=None):
     parser.add_argument("--evaluator-revision", required=True, help="commit of the scorer that produced the rows")
     parser.add_argument("--root", required=True, type=Path, help="dataset root; the record goes under eval/")
     parser.add_argument("--work", type=Path, help="scratch directory for the Parquet files")
+    parser.add_argument("--allow-diagnostic", action="store_true", help="write a calibration-seed or warm-up record")
     args = parser.parse_args(argv)
     started = time.monotonic()
     import tempfile
@@ -251,6 +261,7 @@ def main(argv=None):
             spec_sha256=spec_file_sha256(args.system_spec),
             evaluator_revision=args.evaluator_revision,
             work=args.work or scratch,
+            allow_diagnostic=args.allow_diagnostic,
         )
         path = write_record(args.root, record, sidecars=sidecars)
     print(

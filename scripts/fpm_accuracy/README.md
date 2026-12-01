@@ -211,7 +211,8 @@ for any model the evaluated wheel can price. Capture a run with the `aisim_core.
 ```bash
 python -m scripts.fpm_accuracy.build_sglang_step_shards RUN_DIR --out SHARD_ROOT
 python -m scripts.fpm_accuracy.score_sglang_steps score --shards SHARD_ROOT --timing-config timing.json \
-    --cell h200-tp2-ep2-c8 --gate prefill=10 --gate decode=5 --out result.json --pairs-out pairs.jsonl.gz
+    --cell h200-tp2-ep2-c8 --gate prefill=10 --gate verify=5 --gate draft=5 --gate draft_extend=5 \
+    --out result.json --pairs-out pairs.jsonl.gz
 python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result b.json --label h200 --out h200.json
 ```
 
@@ -246,6 +247,12 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   as zero. The builder keeps busy records with no `wall_time` so they show up as `invalid`, and counts the busy
   records it leaves outside the windows in the manifest. `--gate` reports `pass`, `fail` or
   `pending evidence` (fewer than `--min-steps` scored steps); without a gate the result is `measured, no threshold`.
+- `--gate decode=...` is refused when the timing configuration speculates (the forward phases are then `prefill`,
+  `verify`, `draft` and `draft_extend`); a gated phase with no steps is `pending evidence`, not absent.
+- `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer
+  conventions: per-case Parquet, step `inputs_json`, `prediction_unsupported:`/`prediction_error:` exclusions). It
+  needs the AISim runtime, and writes only held-out profiling results unless `--allow-diagnostic` is given. Forward
+  passes of iterations that were dropped, invalid or unavailable are counted, not left out.
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`. The scorer refuses a
   shard that no manifest lists once any manifest exists, and the builder never overwrites a shard.

@@ -19,6 +19,7 @@ import contextlib
 import datetime as dt
 import gzip
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -75,7 +76,10 @@ def tiers(run, identity):
             raise ValueError(f"{run}/point.sh does not define CONC")
         windows = client_windows(log)
         if windows is not None:
-            found[(int(log.parent.name[1:]), int(identity["conc"]))] = windows
+            key = (int(log.parent.name[1:]), int(identity["conc"]))
+            if key in found:
+                raise ValueError(f"{run} has two tier directories for seed {key[0]} at concurrency {key[1]}")
+            found[key] = windows
     return found
 
 
@@ -94,6 +98,12 @@ def build(run, out):
         for (seed, conc), (warm, start_, end_) in found.items()
         for name, start, end in (("warmup", warm, start_), ("profiling", start_, end_))
     )
+    for earlier, later in itertools.pairwise(spans):
+        if later[0] < earlier[1]:
+            raise ValueError(
+                f"Tier windows overlap in {run}: seed {earlier[2]} c{earlier[3]} {earlier[4]} ends after "
+                f"seed {later[2]} c{later[3]} {later[4]} starts"
+            )
     starts = [span[0] for span in spans]
     handles, counts, idle, outside = {}, {}, 0, 0
     entries = []

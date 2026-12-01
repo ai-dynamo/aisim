@@ -34,22 +34,22 @@ from scripts.e2e_accuracy.agentx_learned import op_level_query
 from scripts.e2e_accuracy.agentx_metrics import percentile, step_accumulator, step_summary
 from scripts.release.package_identity import runtime_module
 
-SCHEMA = "aisim.sglang-step-accuracy/v1"
+SCHEMA = "aisim.sglang-step-accuracy/v2"
 PHASES = ("prefill", "decode", "mixed", "verify", "draft", "draft_extend")
 # SGLang records one iteration per scheduler step. With speculation on, an iteration holds several forward passes.
 # The AISimLab step phases are per forward pass (EXTEND -> prefill, TARGET_VERIFY -> verify, the draft worker's decode
 # -> draft, DRAFT_EXTEND -> draft_extend): each is the recording's device time of one category against the
 # estimator's operations whose names match a pattern (``estimate_forward_pass_detailed``).
+# SGLang 0.5.23 times the draft extend that follows a prefill on the target's timer (``_draft_extend_for_prefill``
+# runs the draft model eagerly), so it is part of the ``extend`` category: a prefill forward is priced with the
+# draft prefill ops too.
 FORWARDS = {
     "decode": (
         ("verify", "target_verify", r"generation_"),
         ("draft", "eagle_draft", r"draft_.*_decode_"),
         ("draft_extend", "eagle_draft_extend", r"draft_.*_extend_"),
     ),
-    "prefill": (
-        ("prefill", "extend", r"context_"),
-        ("draft_extend", "eagle_draft_extend", r"draft_.*_prefill_"),
-    ),
+    "prefill": (("prefill", "extend", r"(context_|draft_.*_prefill_)"),),
 }
 # A phase passes up to its nominal gate plus this many points (owner decision for the Qwen3.8 campaign).
 PASS_MARGIN_POINTS = 1.0
@@ -222,63 +222,84 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
             "predicted_ms": None,
             **spec_fields(fpm),
         }
+        outcome = ("scored", None)
         if is_shifted:
-            rows.append({**row, "status": "dropped", "reason": "device time attributed to an adjacent record"})
+            outcome = ("dropped", "device time attributed to an adjacent record")
         elif not (math.isfinite(measured) and measured > 0):
-            rows.append({**row, "status": "invalid", "reason": "wall_time is not positive"})
+            outcome = ("invalid", "wall_time is not positive")
         elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
-            reason = f"recorded verify width {row['verify_width']} differs from the configured {width}"
-            rows.append({**row, "status": "invalid", "reason": reason})
+            outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
         else:
             try:
                 predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width)])
             except (ValueError, RuntimeError) as error:
-                rows.append({**row, "status": "unavailable", "reason": f"{type(error).__name__}: {error}"[:200]})
-                continue
-            if predicted is None or not (math.isfinite(predicted) and predicted > 0):
-                rows.append({**row, "status": "unavailable", "reason": f"estimate {predicted!r} is not positive"})
+                outcome = ("unavailable", f"{type(error).__name__}: {error}"[:200])
             else:
-                rows.append({**row, "status": "scored", "predicted_ms": predicted})
-                if width > 1 and phase in FORWARDS:
-                    rows += forward_rows(estimator, fpm, row, width, phase_ops)
+                if predicted is None or not (math.isfinite(predicted) and predicted > 0):
+                    outcome = ("unavailable", f"estimate {predicted!r} is not positive")
+                else:
+                    row["predicted_ms"] = predicted
+        status, reason = outcome
+        rows.append({**row, "status": status, **({"reason": reason} if reason else {})})
+        if width > 1 and phase in FORWARDS:
+            rows += forward_rows(estimator, fpm, row, width, phase_ops, outcome)
     return rows
 
 
-def forward_rows(estimator, fpm, iteration, width, phase_ops):
-    """Rows for the forward passes of one scored speculative iteration, one per ``FORWARDS`` entry of its kind.
+def forward_tokens(phase, iteration, width):
+    """Tokens one forward pass processes: verify and draft extend run ``width`` tokens per request, the draft decodes
+    (``width - 2`` of them, one token per request each) run in one case, and a prefill runs its fresh tokens."""
+    requests = iteration["decode_requests"]
+    if phase == "draft":
+        return requests * max(width - 2, 0)
+    if phase in ("verify", "draft_extend"):
+        return requests * width
+    return iteration["num_tokens"]
+
+
+def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored", None)):
+    """Rows for the forward passes of one speculative iteration, one per ``FORWARDS`` entry of its kind.
 
     Measured is the recording's device time of the forward's category. Predicted is the sum of the estimator's
     operations whose names match the forward's pattern; an estimator without that breakdown, or a breakdown with no
-    matching operation, leaves the forward ``unavailable``.
+    matching operation, leaves the forward ``unavailable``. An iteration that was not scored (``outcome`` is its status
+    and reason) passes both on, so its forward passes are counted as dropped, invalid or unavailable, never omitted.
     """
     overrides = phase_ops or {}
     categories = iteration["categories"] or {}
-    try:
-        detail = estimator.estimate_forward_pass_detailed([query(fpm, width)])
-        operations = detail["ranks"][detail["max_rank"]]["operations"]
-    except (AttributeError, KeyError, ValueError, RuntimeError, TypeError):
-        operations = None
+    status, reason = outcome
+    operations = None
+    if status == "scored":
+        try:
+            detail = estimator.estimate_forward_pass_detailed([query(fpm, width)])
+            operations = detail["ranks"][detail["max_rank"]]["operations"]
+        except (AttributeError, KeyError, ValueError, RuntimeError, TypeError):
+            operations = None
     rows = []
     for phase, category, default in FORWARDS[iteration["kind"]]:
         part = {
             **iteration,
             "level": "forward",
             "phase": phase,
+            "num_tokens": forward_tokens(phase, iteration, width),
             "predicted_ms": None,
             "iteration_phase": iteration["kind"],
         }
-        if category not in categories:
-            rows.append({**part, "measured_ms": None, "status": "invalid", "reason": f"no {category} device time"})
-            continue
-        part["measured_ms"] = categories[category] * 1e3
-        pattern = re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
-        matched = [o["latency_ms"] for o in operations or [] if pattern.match(o["name"])]
-        if not matched:
-            rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:mtp_phase_breakdown"})
-        elif not (part["measured_ms"] > 0 and sum(matched) > 0):
-            rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
+        measured = categories[category] * 1e3 if category in categories else None
+        part["measured_ms"] = measured
+        if status != "scored":
+            rows.append({**part, "status": status, "reason": reason})
+        elif measured is None:
+            rows.append({**part, "status": "invalid", "reason": f"no {category} device time"})
         else:
-            rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
+            pattern = re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
+            matched = [o["latency_ms"] for o in operations or [] if pattern.match(o["name"])]
+            if not matched:
+                rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:mtp_phase_breakdown"})
+            elif not (measured > 0 and sum(matched) > 0):
+                rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
+            else:
+                rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
     return rows
 
 
@@ -340,7 +361,7 @@ def summarize(rows):
 def pool(summaries):
     """Exact pooled MAPE and standard error from per-group accumulators (a micro average over steps)."""
     total = {"n": 0, "sum_ape": 0.0, "sum_sq_ape": 0.0, "sum_signed": 0.0}
-    counts = defaultdict(int)
+    counts = dict.fromkeys(("eligible", "scored", "unavailable", "invalid", "dropped"), 0)
     for item in summaries:
         for key in total:
             total[key] += item["accumulator"][key]
@@ -407,6 +428,11 @@ def score(args):
     estimator = build_estimator(timing_config)
     width = int(timing_config.get("nextn") or 0) + 1
     gates = parse_gates(args.gate)
+    if width > 1 and "decode" in gates:
+        raise ValueError(
+            "With speculation the forward-level phases are prefill, verify, draft and draft_extend; "
+            "a decode gate would judge nothing. Gate those phases instead."
+        )
     phase_ops = parse_phase_ops(args.mtp_phase_ops)
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
@@ -432,7 +458,7 @@ def score(args):
         out = {}
         for phase in PHASES:
             selected = [c for c in cells if c["level"] == level and c["phase"] == phase]
-            if selected:
+            if selected or (judged and phase in gates):  # a gated phase without steps is pending, not absent
                 out[phase] = pool(selected)
                 out[phase]["verdict"] = verdict(out[phase], gates.get(phase) if judged else None, args.min_steps)
                 out[phase].update(gate_fields(out[phase], gates.get(phase) if judged else None))
@@ -474,6 +500,9 @@ def merge(args):
     warm-up window needs ``--allow-diagnostic`` so a diagnostic number is never taken for the held-out one.
     """
     results = [json.loads(Path(p).read_text()) for p in args.result]
+    stale = sorted({r.get("schema") for r in results} - {SCHEMA})
+    if stale:
+        raise ValueError(f"Merge inputs have schema {stale}, expected {SCHEMA}")
     labels = [r["label"] for r in results]
     if len(set(labels)) != len(labels):
         raise ValueError(f"Duplicate cell labels in merge inputs: {sorted(labels)}")
