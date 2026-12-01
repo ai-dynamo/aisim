@@ -33,12 +33,13 @@ import json
 import math
 import os
 import re
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 
 from scripts.e2e_accuracy.agentx_learned import LEARNED, op_level_query
 from scripts.e2e_accuracy.agentx_metrics import percentile, step_accumulator, step_summary
-from scripts.release.package_identity import runtime_module
+from scripts.release.package_identity import installed_distribution, runtime_module
 
 SCHEMA = "aisim.sglang-step-accuracy/v2"
 PHASES = ("prefill", "decode", "mixed", "verify", "draft", "draft_extend")
@@ -178,6 +179,60 @@ def speculation_depth(timing_config):
     return depth
 
 
+def estimation_mode(timing_config):
+    """The requested estimation mode: ``estimation_mode``, or ``forward_model``, its alias in the native configuration.
+
+    The native decoder reads both spellings into one field, so the scorer and the writer must too. A configuration that
+    sets both is an error (the native decoder refuses a duplicate field as well). None when neither is set.
+    """
+    keys = [key for key in ("estimation_mode", "forward_model") if key in timing_config]
+    if len(keys) > 1:
+        raise ValueError(
+            "The timing configuration sets both estimation_mode and forward_model, which name one setting; set one"
+        )
+    return timing_config[keys[0]] if keys else None
+
+
+def is_local_model(model):
+    """Whether the SDK reads ``model`` as a checkpoint directory (``os.path.isdir``, a relative path included)."""
+    return isinstance(model, str) and os.path.isdir(model)
+
+
+def scorer_identity():
+    """What scored: this file's SHA-256 and, inside a git checkout, the commit and whether this file differs from it.
+
+    ``git_revision`` and ``file_modified`` are None outside a checkout (an installed or copied script), so the digest
+    alone names the code then.
+    """
+    here = Path(__file__).resolve()
+    identity = {"sha256": sha256_file(here), "git_revision": None, "file_modified": None}
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(here.parent), "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=30
+        ).stdout.strip()
+        changed = subprocess.run(
+            ["git", "-C", str(here.parent), "status", "--porcelain", "--", str(here)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return identity
+    if re.fullmatch(r"[0-9a-f]{40}", head):
+        identity.update(git_revision=head, file_modified=bool(changed))
+    return identity
+
+
+def runtime_distribution():
+    """``{name, version}`` of the installed AISim distribution that is evaluated, or None when none is installed."""
+    try:
+        dist = installed_distribution()
+    except (ImportError, RuntimeError):
+        return None
+    return {"name": dist.metadata["Name"], "version": dist.version}
+
+
 def system_spec_sha256(timing_config):
     """SHA-256 of the system spec the estimator resolves, or None when it cannot be named from the configuration.
 
@@ -275,8 +330,31 @@ def skip_reasons(times, intervals):
     ]
 
 
+def require_receive_times(records, times, name):
+    """Refuse a busy record whose receive time is missing or not finite, for a run that excludes time intervals.
+
+    Whether such a record lies inside an excluded interval is unknown, so it would be scored although the intervals
+    say which records to leave out. Idle heartbeats carry no scheduled work and are not steps.
+    """
+    for index, (fpm, t) in enumerate(zip(records, times, strict=True)):
+        if classify(fpm) is not None and _finite(t) is None:
+            raise ValueError(
+                f"{name}: record {index} has no finite received_unix_s ({t!r}), so --exclude-intervals cannot place it"
+            )
+
+
 def _manifest_paths(root):
     return sorted(root.glob("step-capture/manifest*.json")) + sorted(root.glob("aisim-manifest.json"))
+
+
+def _manifests_unchanged(root, manifests, snapshots):
+    """Whether the manifests are the same files with the bytes that were read, and no build is publishing."""
+    if _building(root) or _manifest_paths(root) != manifests:
+        return False
+    try:
+        return all(path.read_bytes() == data for path, data in snapshots.items())
+    except FileNotFoundError:
+        return False  # one was removed by a rollback
 
 
 def _building(root):
@@ -302,8 +380,10 @@ def shards(root, seeds, window, *, verify=True, digests=False):
     if _building(root):
         raise ValueError(f"A shard build is in progress or was interrupted under {root / 'step-capture'}")
     manifests = _manifest_paths(root)
+    snapshots = {}  # each manifest is read once: its bytes are parsed now and compared again at the end
     for manifest_path in manifests:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        snapshots[manifest_path] = manifest_path.read_bytes()
+        manifest = json.loads(snapshots[manifest_path].decode("utf-8"))
         listed = 0
         for item in manifest.get("shards") or manifest.get("artifacts") or []:
             key = item.get("path") or item.get("artifact_id")
@@ -344,7 +424,7 @@ def shards(root, seeds, window, *, verify=True, digests=False):
             raise ValueError(
                 f"Manifest lists shards that appeared after enumeration: {sorted(set(wanted) - enumerated)[:3]}"
             )
-    if _building(root) or _manifest_paths(root) != manifests:
+    if not _manifests_unchanged(root, manifests, snapshots):
         raise ValueError(
             "The shards or their manifests changed while they were read (a build is publishing); try again"
         )
@@ -361,6 +441,8 @@ def _finite(value):
 
 # Squares and sums of errors must stay finite, so an error beyond this (a measurement of 1e-160 s) is not scored.
 MAX_ERROR_PERCENT = 1e100
+# A finite prediction that far from a usable measurement is an unavailable prediction, not an invalid measurement.
+OUT_OF_RANGE = "prediction_error:the error against this measurement is outside the supported range"
 
 
 def within_error_range(predicted, measured):
@@ -386,8 +468,10 @@ def spec_fields(fpm):
     accepted = s.get("spec_accept_lengths", fpm.get("spec_accept_lengths"))
     finite = [_finite(a) for a in accepted] if isinstance(accepted, list) else []
     categories = categories_of(fpm)
+    # the values pass one by one, but their sum can overflow ([1e308, 1e308]), which strict JSON cannot hold
+    mean = (sum(finite) / len(finite)) if finite and None not in finite else None
     return {
-        "accept_length": (sum(finite) / len(finite)) if finite and None not in finite else None,
+        "accept_length": _finite(mean),
         "verify_width": _finite(s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens"))),
         "categories": {k: _finite(v) for k, v in categories.items()} if isinstance(categories, dict) else categories,
     }
@@ -460,7 +544,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
                 if predicted is None or not (math.isfinite(predicted) and predicted > 0):
                     outcome = ("unavailable", f"estimate {predicted!r} is not positive")
                 elif not within_error_range(predicted, measured):
-                    outcome = ("invalid", "the error against this measurement is outside the supported range")
+                    # the measurement is usable; only the prediction cannot be scored, so it stays in truth and coverage
+                    outcome = ("unavailable", OUT_OF_RANGE)
                 else:
                     row["predicted_ms"] = predicted
         status, reason = outcome
@@ -574,13 +659,7 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
                     {**part, "status": "unavailable", "reason": "corrected estimate is not positive and finite"}
                 )
             elif not within_error_range(sum(matched) * correction, measured):
-                rows.append(
-                    {
-                        **part,
-                        "status": "invalid",
-                        "reason": "the error against this measurement is outside the supported range",
-                    }
-                )
+                rows.append({**part, "status": "unavailable", "reason": OUT_OF_RANGE})
             else:
                 rows.append({**part, "status": "scored", "predicted_ms": sum(matched) * correction})
     return rows
@@ -645,7 +724,7 @@ def summarize(rows):
     out["coverage"] = coverage(out)
     accepted = [r["accept_length"] for r in rows if r.get("accept_length") is not None]
     if accepted:
-        out["mean_accept_length"] = sum(accepted) / len(accepted)
+        out["mean_accept_length"] = _finite(sum(accepted) / len(accepted))  # the sum of finite rows can overflow
     return out
 
 
@@ -702,6 +781,14 @@ def gate_fields(summary, gate):
     }
 
 
+def _same_destination(first, second):
+    """Whether two output paths name one file (the same path once resolved, or one file under two names)."""
+    first, second = Path(first), Path(second)
+    if first.resolve() == second.resolve():
+        return True
+    return first.exists() and second.exists() and first.samefile(second)
+
+
 def positive_int(text):
     value = int(text)
     if value < 1:
@@ -751,14 +838,20 @@ def score(args):
     timing_config = json.loads(
         Path(args.timing_config).read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
     )
-    # a local checkpoint is pinned by its config.json as it is when the estimator is built, not when a record is written
+    if args.pairs_out and _same_destination(args.out, args.pairs_out):
+        # the result would overwrite the pairs file that its own digest names
+        raise ValueError(f"--out and --pairs-out name the same file: {args.out}")
+    # a local checkpoint is pinned by its config.json as it is when the estimator is built, not when a record is
+    # written;
+    # the SDK reads any existing directory as a checkpoint, a relative path included
     model = timing_config.get("model")
-    model_config = Path(model) / "config.json" if isinstance(model, str) and model.startswith("/") else None
+    model_local = is_local_model(model)
+    model_config = Path(model) / "config.json" if model_local else None
     model_config_sha256 = sha256_file(model_config) if model_config and model_config.is_file() else None
     spec_sha256 = system_spec_sha256(timing_config)  # the spec the estimator is about to read
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
-    mode = timing_config.get("estimation_mode")
+    mode = estimation_mode(timing_config)
     if mode not in ("op_level", LEARNED):
         # auto, unset, fpm_interpolation and fpm_regression may all be selected or fallen back to by the runtime, which
         # reads a packed operation-level query as recorded counts: the query convention has to follow the estimator
@@ -785,12 +878,27 @@ def score(args):
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
-    manifest_hashes, content_hashes, drop_modes = {}, {}, {}
-    for seed, conc, path, expected in shards(args.shards, seeds, args.window, digests=True):
+    manifest_hashes, content_hashes, drop_modes, content_owner = {}, {}, {}, {}
+    selected = shards(args.shards, seeds, args.window, digests=True)
+    missing = sorted(seeds - {item[0] for item in selected})
+    if missing:
+        # a requested seed that supplied no shard is not evidence about that seed
+        raise ValueError(
+            f"No {args.window} shard for requested seeds {missing} under {Path(args.shards) / 'step-capture'}"
+        )
+    for seed, conc, path, expected in selected:
         relative = path.relative_to(args.shards).as_posix()
         records, times, digest, content = parse_shard(path.read_bytes())  # one read: the rows are the bytes hashed
         if expected is not None and digest != expected:
             raise ValueError(f"Step shard checksum mismatch: {relative}")  # replaced since the manifest was checked
+        if content_owner.setdefault(content, relative) != relative:
+            # the same capture under two tiers would be priced twice under different case IDs
+            raise ValueError(
+                f"{relative} holds the same capture content as {content_owner[content]}; scoring both would count its "
+                "steps twice"
+            )
+        if intervals:
+            require_receive_times(records, times, relative)
         skip = skip_reasons(times, intervals) if intervals else None
         drop = {"on": True, "off": False}.get(args.drop_shifted, any(categories_of(r) for r in records))
         manifest_hashes[relative] = digest
@@ -835,12 +943,15 @@ def score(args):
             "phase_ops": phase_ops,
             "exclude_intervals": intervals,
             "drop_shifted": drop_modes,
+            "model_local": model_local,
             "model_config_sha256": model_config_sha256,
             "system_spec_sha256": spec_sha256,
         },
         "runtime": {
             "estimator": type(estimator).__name__,
             "dataset_revisions": getattr(estimator, "dataset_revisions", None),
+            "distribution": runtime_distribution(),
+            "scorer": scorer_identity(),
         },
         "gates_percent": gates,
         "min_steps": args.min_steps,
@@ -893,12 +1004,19 @@ def merge(args):
     modes = {mode for r in results for mode in (r["inputs"].get("drop_shifted") or {None: None}).values()}
     # a plain cell times a prefill by the iteration's wall time, a speculative one by the extend device timer
     speculative = {speculation_depth(r["inputs"]["timing_config"]) > 0 for r in results}
-    mixed = {"phase_ops": len(definitions) > 1, "drop_shifted": len(modes) > 1, "speculation": len(speculative) > 1}
+    # an operation-level and a learned estimator are different models: neither produced a pooled number of both
+    estimators = sorted({str(estimation_mode(r["inputs"]["timing_config"])) for r in results})
+    mixed = {
+        "phase_ops": len(definitions) > 1,
+        "drop_shifted": len(modes) > 1,
+        "speculation": len(speculative) > 1,
+        "estimation_mode": len(estimators) > 1,
+    }
     if not args.allow_diagnostic and any(mixed.values()):
         raise ValueError(
             "Merge inputs define the forward-pass phases (--mtp-phase-ops) or drop shifted steps "
-            "(--drop-shifted) differently, or mix plain and speculative cells (their phases are measured "
-            "differently); pooling needs --allow-diagnostic"
+            "(--drop-shifted) differently, mix plain and speculative cells (their phases are measured "
+            f"differently) or mix estimation modes ({estimators}); pooling needs --allow-diagnostic"
         )
     settings = {(tuple(r["seeds"]), r["window"]) for r in results}
     if len(settings) != 1:
@@ -930,6 +1048,7 @@ def merge(args):
         "pooling": {
             "diagnostic_allowed": bool(args.allow_diagnostic),
             "mixed": mixed,
+            "estimation_modes": estimators,
             "held_out": seeds == (HELD_OUT_SEED,) and window == "profiling",
         },
         "phases": pooled_level("phases", True),

@@ -12,6 +12,8 @@ import pytest
 pq = pytest.importorskip("pyarrow.parquet")
 writer = pytest.importorskip("scripts.fpm_accuracy.write_step_eval_records")
 load_record = pytest.importorskip("aisim_core.data.eval").load_record
+scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
+systems = pytest.importorskip("aisim_core.data.systems")
 
 SHA = "ab" * 20
 PIN = json.dumps({"repo_id": "ai-dynamo/aisim-data", "revision": SHA}, indent=2).encode() + b"\n"
@@ -88,7 +90,6 @@ RESULT = {
     "inputs": {
         "shards": {"step-capture/seed7/c8/profiling.jsonl.gz": "2" * 64},
         "timing_config": {
-            "linear_attention_prefill_backend": "flashinfer",
             "nextn": 3,
             "systems_paths": ["/here"],
             "system": "h200_sxm",
@@ -228,7 +229,7 @@ def test_the_timing_configuration_and_phase_patterns_are_part_of_the_prediction_
 
     base = pins()
     assert pins({"systems_paths": ["/elsewhere"]}) == base  # a machine-local path is not an input
-    other_backend = pins({"linear_attention_prefill_backend": "triton"})
+    other_backend = pins({"fpm_fmha_quant_mode": "fp8"})
     other_patterns = pins(phase_ops={"decode:draft": "draft_x_"})
     assert len({base.data_pins["timing_config"], other_backend.data_pins["timing_config"]}) == 2
     assert other_patterns.data_pins["phase_ops"] != base.data_pins["phase_ops"]
@@ -550,7 +551,7 @@ def test_the_pairs_are_parsed_from_the_bytes_that_are_hashed(tmp_path):
 
 def test_the_expert_size_follows_what_the_real_estimator_accepts():
     """``effective_parallelism`` must not accept a layout that the native estimator refuses to build."""
-    scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
+    pytest.importorskip("aisim._runtime")  # building an estimator needs the native runtime (the Pages job has none)
     pytest.importorskip("aisim_core.sdk.rust_engine_step")
     base = {
         "model": "Qwen/Qwen3.8-Flash-Next-FP8",
@@ -662,3 +663,167 @@ def test_a_data_pin_that_replaced_the_requested_roots_is_compared_with_the_resol
     writer.build_record(ROWS, paths_only, MANIFEST, **kwargs)
     with pytest.raises(ValueError, match="differs from the data the result read"):
         writer.build_record(ROWS, paths_only, MANIFEST, **{**kwargs, "op_latency_pin_bytes": pin_b})
+
+
+def assumption(record, name):
+    return next(a for a in record.assumptions if a.name == name)
+
+
+def test_the_record_names_no_backend_the_estimator_does_not_define(tmp_path):
+    record, _ = writer.build_record(ROWS, RESULT, MANIFEST, work=tmp_path, **KWARGS)
+    assert "linear_attention_backends" not in {a.name for a in record.assumptions}
+
+
+def test_an_unresolved_system_spec_is_a_producer_assertion(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def check(result):
+        record, _ = writer.build_record(ROWS, result, MANIFEST, **kwargs)
+        return assumption(record, "system_spec_check")
+
+    resolved = check({**RESULT, "inputs": {**RESULT["inputs"], "system_spec_sha256": kwargs["spec_sha256"]}})
+    assert resolved.status == "verified"
+    for unresolved in ({**RESULT, "inputs": {**RESULT["inputs"], "system_spec_sha256": None}}, RESULT):
+        asserted = check(unresolved)  # a data pin replaced the roots, or an older result records none
+        assert asserted.status == "estimated" and "asserted by the producer" in asserted.value
+
+
+def test_the_system_spec_is_read_once_for_the_hardware_check_and_the_digest(tmp_path):
+    path = tmp_path / "spec.yaml"
+    path.write_text("data_dir: data/h200_sxm\ngpu: {}\nnode: {}\n")
+    spec, digest = writer.read_system_spec(path)
+    assert digest == systems.spec_file_sha256(path)
+    path.write_text("data_dir: data/b200_sxm\ngpu: {}\nnode: {}\n")  # replaced after the read
+    writer.check_system_spec({"system": "h200_sxm"}, spec)  # still the mapping that was hashed
+    with pytest.raises(ValueError, match="b200_sxm"):
+        writer.check_system_spec({"system": "h200_sxm"}, path)
+    path.write_text("- not\n- a mapping\n")
+    with pytest.raises(ValueError, match="mapping"):
+        writer.read_system_spec(path)
+
+
+def test_a_relative_checkpoint_directory_is_pinned_like_an_absolute_one(tmp_path):
+    config = {"nextn": 3, "model": "./checkpoint"}
+    digest = hashlib.sha256(b'{"architectures": ["X"]}').hexdigest()
+    pin = writer.timing_config_pin(config, digest, True)  # the scorer found a directory
+    assert pin == writer.timing_config_pin({**config, "model": "../elsewhere/checkpoint"}, digest, True)
+    for model_local in (True, None):  # recorded as local, or a path that says so itself
+        with pytest.raises(ValueError, match="score it again"):
+            writer.timing_config_pin(config, None, model_local)
+    with pytest.raises(ValueError, match="score it again"):
+        writer.timing_config_pin(
+            {"nextn": 3, "model": "checkpoint"}, None, True
+        )  # a bare name the SDK read as a directory
+    hub = {"nextn": 3, "model": "org/name"}
+    assert writer.timing_config_pin(hub) == writer.timing_config_pin(hub, None, False)  # not a directory: kept as is
+    # and a record refuses such a result without the digest, accepts it with the digest
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    timing = {**RESULT["inputs"]["timing_config"], "model": "./checkpoint"}
+    local = {**RESULT["inputs"], "timing_config": timing, "model_local": True}
+    with pytest.raises(ValueError, match="score it again"):
+        writer.build_record(ROWS, {**RESULT, "inputs": local}, MANIFEST, **kwargs)
+    writer.build_record(ROWS, {**RESULT, "inputs": {**local, "model_config_sha256": digest}}, MANIFEST, **kwargs)
+
+
+def test_a_revision_path_that_resolution_removes_does_not_verify_the_pin(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    named = f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"
+
+    def result(*roots):
+        timing = {**RESULT["inputs"]["timing_config"], "systems_paths": list(roots)}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
+
+    record, _ = writer.build_record(ROWS, result(f"{named}/../override"), MANIFEST, **kwargs)
+    check = assumption(record, "op_data_revision_check")  # the root is /cache/override: no revision is named
+    assert (check.value, check.status) == ("asserted by the producer", "estimated")
+    with pytest.raises(ValueError, match="mix a revision-named root"):
+        writer.build_record(ROWS, result(named, f"{named}/../override"), MANIFEST, **kwargs)
+
+
+def test_the_revisions_are_checked_against_what_the_scorer_recorded(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    distribution = {"name": "aisim", "version": "0.15.0"}
+
+    def check(scorer_identity, **override):
+        runtime = {"scorer": scorer_identity, "distribution": distribution}
+        record, _ = writer.build_record(ROWS, {**RESULT, "runtime": runtime}, MANIFEST, **{**kwargs, **override})
+        return assumption(record, "evaluator_revision_check"), assumption(record, "code_version_check")
+
+    committed = {"sha256": "1" * 64, "git_revision": SHA, "file_modified": False}
+    evaluator, code = check(committed)
+    assert evaluator.status == "verified" and code.status == "estimated"
+    assert code.value == {"asserted_by_producer": SHA, "evaluated_distribution": distribution}
+    with pytest.raises(ValueError, match="not the scorer revision"):
+        check({**committed, "git_revision": "cd" * 20})  # scored at one commit, exported as another
+    for unverifiable in (
+        {**committed, "git_revision": "cd" * 20, "file_modified": True},  # the file differed from its commit
+        {"sha256": "1" * 64, "git_revision": None, "file_modified": None},  # not a checkout
+    ):
+        evaluator, _ = check(unverifiable)
+        assert evaluator.status == "estimated"
+    record, _ = writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # an older result records no evidence
+    assert assumption(record, "evaluator_revision_check").status == "estimated"
+    assert assumption(record, "code_version_check").value["evaluated_distribution"] is None
+
+
+def test_both_spellings_of_the_estimation_mode_are_read(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def result(**modes):
+        timing = {k: v for k, v in RESULT["inputs"]["timing_config"].items() if k != "estimation_mode"}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": {**timing, **modes}}}
+
+    writer.build_record(ROWS, result(forward_model="op_level"), MANIFEST, **kwargs)
+    writer.build_record(ROWS, result(estimation_mode="op_level"), MANIFEST, **kwargs)
+    for learned in ("estimation_mode", "forward_model"):
+        with pytest.raises(ValueError, match="cannot become an op_model_step record"):
+            writer.build_record(ROWS, result(**{learned: scorer.LEARNED}), MANIFEST, **kwargs)
+    with pytest.raises(ValueError, match="both estimation_mode and forward_model"):
+        writer.build_record(ROWS, result(estimation_mode="op_level", forward_model="op_level"), MANIFEST, **kwargs)
+
+
+def test_a_prediction_beyond_the_error_range_keeps_its_measurement_in_truth():
+    rows = [
+        row(0, "verify", 10.0, None, status="unavailable", reason=scorer.OUT_OF_RANGE),
+        row(1, "verify", 10.0, 10.0),
+    ]
+    truth, per_case, exclusions, drops = writer.build_cases(rows)
+    assert [case_id.split(":")[-2] for case_id, _, _ in truth] == ["i0", "i1"]
+    assert [p for _, p in per_case] == [None, 10.0]  # the usable measurement counts against coverage
+    assert [e.reason for e in exclusions] == [scorer.OUT_OF_RANGE] and drops == {}
+
+
+def test_an_overflowing_accept_length_mean_is_not_recorded(tmp_path):
+    rows = [row(0, "verify", 7.0, 7.5, accept=1e308), row(1, "verify", 7.0, 7.5, accept=1e308)]
+    record, _ = writer.build_record(rows, RESULT, MANIFEST, work=tmp_path, **KWARGS)
+    assert "measured_accept_len_mean" not in {a.name for a in record.assumptions}  # the sum is infinite
+    record, _ = writer.build_record([row(0, "verify", 7.0, 7.5, accept=2.0)], RESULT, MANIFEST, work=tmp_path, **KWARGS)
+    assert assumption(record, "measured_accept_len_mean").value == 2.0
+
+
+def test_roots_with_different_specs_reach_the_record_as_a_producer_assertion(tmp_path):
+    """The scorer names no spec when the native constructor could have used either root; the writer must not either."""
+    roots = []
+    for name, text in (
+        ("first", "data_dir: data/h200_sxm\ngpu: {}\nnode: {}\n"),
+        ("second", "data_dir: data/h200_sxm\ngpu: {x: 1}\nnode: {}\n"),
+    ):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "h200_sxm.yaml").write_text(text)
+        roots.append(str(root))
+    timing = {**RESULT["inputs"]["timing_config"], "systems_paths": roots}
+    assert scorer.system_spec_sha256(timing) is None  # two different files: the one that built the estimator is unknown
+    inputs = {**RESULT["inputs"], "timing_config": timing, "system_spec_sha256": scorer.system_spec_sha256(timing)}
+    spec, digest = writer.read_system_spec(tmp_path / "first" / "h200_sxm.yaml")
+    record, _ = writer.build_record(
+        ROWS, {**RESULT, "inputs": inputs}, MANIFEST, work=tmp_path / "work", **{**KWARGS, "spec_sha256": digest}
+    )
+    check = assumption(record, "system_spec_check")  # the supplied spec is accepted, and recorded as asserted
+    assert check.status == "estimated" and "asserted by the producer" in check.value
+    same = tmp_path / "same"
+    same.mkdir()
+    (same / "h200_sxm.yaml").write_text((tmp_path / "first" / "h200_sxm.yaml").read_text())
+    assert (
+        scorer.system_spec_sha256({**timing, "systems_paths": [roots[0], str(same)]}) == digest
+    )  # agreeing roots name it

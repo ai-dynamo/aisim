@@ -46,8 +46,8 @@ from aisim_core.data.eval import (
     write_truth_table,
 )
 from aisim_core.data.parquet import write_parquet
-from aisim_core.data.systems import spec_file_sha256
-from scripts.fpm_accuracy.score_sglang_steps import speculation_depth
+from aisim_core.data.systems import spec_sha256 as canonical_spec_sha256
+from scripts.fpm_accuracy.score_sglang_steps import estimation_mode, speculation_depth
 
 CODE_PATH = "op_model_step"
 PER_CASE_SCHEMA = "aisim-eval-cases/v1"
@@ -63,7 +63,20 @@ def _digest(value):
 OP_REVISION_IN_PATH = re.compile(r"aisim-data-([0-9a-f]{40})")
 
 
-def timing_config_pin(timing_config, model_config_sha256=None):
+def is_local_model(model, model_local=None):
+    """Whether ``model`` names a checkpoint directory.
+
+    The scorer records what the SDK did (``model_local``: an existing directory, a relative path included). A result
+    without that record is classified by the path alone: absolute, or relative with a leading ``./`` or ``../``.
+    """
+    if not isinstance(model, str):
+        return False
+    if model_local is not None:
+        return bool(model_local)
+    return model.startswith(("/", "./", "../"))
+
+
+def timing_config_pin(timing_config, model_config_sha256=None, model_local=None):
     """SHA-256 of the timing configuration, without its machine-local parts.
 
     ``systems_paths`` is left out (the operation data is pinned separately). A ``model`` that is a local directory is
@@ -76,7 +89,7 @@ def timing_config_pin(timing_config, model_config_sha256=None):
     """
     config = {key: value for key, value in timing_config.items() if key != "systems_paths"}
     model = config.get("model")
-    if isinstance(model, str) and model.startswith("/"):
+    if is_local_model(model, model_local):
         if model_config_sha256 is None:
             # hashing today's config.json would pin the checkpoint as it is now, not as it predicted
             raise ValueError(
@@ -105,8 +118,12 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
                 f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
             )
         return ["data pin"]
-    named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
-    unversioned = [str(p) for p in timing_config.get("systems_paths") or [] if not OP_REVISION_IN_PATH.search(str(p))]
+    # a ``..`` component can remove the component that names the revision (``/cache/aisim-data-<sha>/../other``), so a
+    # path that has one names no revision: which directory it resolves to is not known from the string
+    roots = [str(p) for p in timing_config.get("systems_paths") or []]
+    versioned = [p for p in roots if ".." not in Path(p).parts]
+    named = {m for path in versioned for m in OP_REVISION_IN_PATH.findall(path)}
+    unversioned = [p for p in roots if p not in versioned or not OP_REVISION_IN_PATH.search(p)]
     if named and unversioned:
         # the estimator reads the first usable root, which may be one that names no revision
         raise ValueError(f"systems_paths mix a revision-named root with roots that name none: {unversioned[:2]}")
@@ -131,10 +148,57 @@ def check_system_spec(timing_config, spec_path):
     import yaml
 
     system = timing_config.get("system")
-    spec = yaml.safe_load(Path(spec_path).read_text(encoding="utf-8"))
+    # a mapping read by the caller is used as it is, so the check and the digest see one read of the file
+    spec = spec_path if isinstance(spec_path, dict) else yaml.safe_load(Path(spec_path).read_text(encoding="utf-8"))
     data_dir = spec.get("data_dir") if isinstance(spec, dict) else None
     if system and isinstance(data_dir, str) and Path(data_dir).name != system:
         raise ValueError(f"--system-spec is for {Path(data_dir).name!r}, but the cell's system is {system!r}")
+
+
+def read_system_spec(path):
+    """``(mapping, canonical SHA-256)`` of one read of a system spec YAML."""
+    import yaml
+
+    spec = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(spec, dict):
+        raise ValueError(f"{path}: expected a YAML mapping")
+    return spec, canonical_spec_sha256(spec)
+
+
+def revision_assumptions(result, code_version, evaluator_revision):
+    """Assumptions naming how far ``code_version`` and ``evaluator_revision`` are checked against the scoring run.
+
+    A result records the scorer file's digest and, in a git checkout, its commit and whether the file differed from it
+    (``runtime.scorer``), and the installed AISim distribution (``runtime.distribution``). A scorer that ran from a
+    committed, unmodified checkout must be the revision the export names; a mismatch means the rows came from other
+    code than the record says. The distribution's version does not name a commit, so ``code_version`` stays the
+    producer's assertion beside the recorded distribution. A result without the evidence (an older one) records both
+    as producer assertions; score it again to verify.
+    """
+    runtime = result.get("runtime") or {}
+    scorer, distribution = runtime.get("scorer"), runtime.get("distribution")
+    recorded = scorer.get("git_revision") if isinstance(scorer, dict) else None
+    if recorded and scorer.get("file_modified") is False and recorded != evaluator_revision:
+        raise ValueError(
+            f"--evaluator-revision {evaluator_revision} is not the scorer revision {recorded} that the result recorded"
+        )
+    checked = bool(recorded) and scorer.get("file_modified") is False
+    return [
+        Assumption(
+            name="evaluator_revision_check",
+            value="the scorer ran from this commit, unmodified"
+            if checked
+            else "asserted by the producer: the result does not name a committed, unmodified scorer",
+            status="verified" if checked else "estimated",
+            kind="calibration",
+        ),
+        Assumption(
+            name="code_version_check",
+            value={"asserted_by_producer": code_version, "evaluated_distribution": distribution},
+            status="estimated",
+            kind="calibration",
+        ),
+    ]
 
 
 def _size(value):
@@ -338,7 +402,7 @@ def build_record(
             "A result that restored a state snapshot without its sha256 cannot become a record: "
             "pin estimator_config.state_snapshot.sha256 so the identity names the state that predicted"
         )
-    mode = timing_config.get("estimation_mode")
+    mode = estimation_mode(timing_config)
     if timing_config.get("fallback_policy") != "deny":
         # estimation_mode is the request: with fallback allowed the estimator may be a whole-forward one, and the
         # runtime does not report which was selected, so only a configuration that rules fallback out qualifies
@@ -355,6 +419,7 @@ def build_record(
     op_checked = check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
     check_identity(timing_config, manifest["identity"])
     model_config_sha256 = result["inputs"].get("model_config_sha256")
+    model_local = result["inputs"].get("model_local")
     resolved_spec = result["inputs"].get("system_spec_sha256")
     if resolved_spec is not None and resolved_spec != spec_sha256:
         # the prediction identity pins the supplied spec, which must be the file the estimator read
@@ -394,7 +459,7 @@ def build_record(
         Assumption(name="phase_gates_percent", value=gates, status="verified", kind="calibration"),
         Assumption(
             name="timing_config_sha256",
-            value=timing_config_pin(timing_config, model_config_sha256),
+            value=timing_config_pin(timing_config, model_config_sha256, model_local),
             status="verified",
             kind="calibration",
         ),
@@ -405,21 +470,19 @@ def build_record(
             kind="calibration",
         ),
         Assumption(
-            name="linear_attention_backends",
-            value={
-                "prefill": timing_config.get("linear_attention_prefill_backend"),
-                "decode": timing_config.get("linear_attention_decode_backend"),
-            },
-            status="verified",
+            name="system_spec_check",
+            value="the supplied spec is the one the scorer resolved"
+            if resolved_spec is not None
+            else "asserted by the producer: the scorer could not name the spec the estimator loaded",
+            status="verified" if resolved_spec is not None else "estimated",
             kind="calibration",
         ),
+        *revision_assumptions(result, code_version, evaluator_revision),
         *(Assumption(name=name, value=text, status="estimated", kind="calibration") for name, text in notes),
     ]
-    if accept:
+    if accept and math.isfinite(mean_accept := sum(accept) / len(accept)):  # a sum of finite values can overflow
         assumptions.append(
-            Assumption(
-                name="measured_accept_len_mean", value=sum(accept) / len(accept), status="verified", kind="truth"
-            )
+            Assumption(name="measured_accept_len_mean", value=mean_accept, status="verified", kind="truth")
         )
     record = EvalRecord(
         schema_version="aisim-eval/v1",
@@ -427,7 +490,7 @@ def build_record(
             CODE_PATH,
             {
                 "op": op_pin,
-                "timing_config": timing_config_pin(timing_config, model_config_sha256),
+                "timing_config": timing_config_pin(timing_config, model_config_sha256, model_local),
                 "phase_ops": _digest(result["inputs"].get("phase_ops") or {}),
             },
             spec_sha256,
@@ -496,7 +559,10 @@ def main(argv=None):
 
     pairs_bytes = args.pairs.read_bytes()  # one read: the exported rows are the bytes that were hashed
     result = json.loads(args.result.read_text(encoding="utf-8"))
-    check_system_spec(result["inputs"]["timing_config"], args.system_spec)
+    spec, spec_digest = read_system_spec(
+        args.system_spec
+    )  # one read: the hardware check and the digest see the same file
+    check_system_spec(result["inputs"]["timing_config"], spec)
 
     with tempfile.TemporaryDirectory() as scratch:
         notes = []
@@ -512,7 +578,7 @@ def main(argv=None):
             dataset_revision=args.dataset_revision,
             code_version=args.code_version,
             op_latency_pin_bytes=args.op_latency_pin.read_bytes(),
-            spec_sha256=spec_file_sha256(args.system_spec),
+            spec_sha256=spec_digest,
             evaluator_revision=args.evaluator_revision,
             work=args.work or scratch,
             producer_name=args.producer_name,

@@ -135,15 +135,30 @@ def _install(source, target):
         ) from error
 
 
+def check_manifest_path(out, manifest_path):
+    """Refuse a manifest that the scorer would not find (it reads ``step-capture/manifest*.json`` under ``out``).
+
+    Elsewhere the scorer would read the shards without checking a hash, so the build would look verified and not be.
+    """
+    discovered = (Path(out) / "step-capture").resolve()
+    manifest_path = Path(manifest_path)
+    if manifest_path.resolve().parent != discovered or not re.fullmatch(r"manifest.*\.json", manifest_path.name):
+        raise ValueError(
+            f"The manifest must be a manifest*.json file directly under {discovered}, where the scorer looks"
+        )
+
+
 def build(run, out, manifest_path=None):
     """Split one capture run into shards under ``out`` and install them with their manifest; returns the summary.
 
-    The manifest goes to ``manifest_path`` (default ``<out>/step-capture/manifest-<run>.json``, where the scorer looks):
-    a build is never published without one, so a scorer that meets it half installed finds listed shards missing.
+    The manifest goes to ``manifest_path`` (default ``<out>/step-capture/manifest-<run>.json``, where the scorer looks;
+    another location is refused): a build is never published without one, so a scorer that meets it half installed
+    finds listed shards missing.
     """
     run, out = Path(run), Path(out)
     if manifest_path is None:
         manifest_path = out / "step-capture" / f"manifest-{run.name}.json"
+    check_manifest_path(out, manifest_path)
     identity = run_identity(run)
     found = tiers(run, identity)
     if not found:
@@ -168,6 +183,7 @@ def build(run, out, manifest_path=None):
     root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
     installed = []
+    keep_staging = False
     try:
         with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open(encoding="utf-8") as recording:
             for line in recording:
@@ -235,12 +251,25 @@ def build(run, out, manifest_path=None):
         for source, target in installs:
             _install(source, target)
             installed.append(target)
-    except BaseException:
+    except BaseException as error:
+        remaining = []
         for target in reversed(installed):  # the shards first, the manifest (the first installed) last
-            target.unlink(missing_ok=True)
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                remaining.append(target)
+        if remaining:
+            # shards that stay without their manifest would read as an unverified capture; the staging directory is the
+            # marker that makes a scorer refuse the tree, so it stays until the files are removed by hand
+            keep_staging = True
+            raise RuntimeError(
+                f"The build failed and could not remove {[str(p) for p in remaining]}; remove them and "
+                f"{staging} before building again"
+            ) from error
         raise
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
     return summary
 
 
@@ -255,10 +284,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     manifest = args.manifest or args.out / "step-capture" / f"manifest-{args.run.name}.json"
-    discovered = (args.out / "step-capture").resolve()
-    if manifest.resolve().parent != discovered or not re.fullmatch(r"manifest.*\.json", manifest.name):
-        # the scorer finds step-capture/manifest*.json; elsewhere it would score the shards without checking a hash
-        parser.error(f"--manifest must be a manifest*.json file directly under {discovered}, where the scorer looks")
+    try:
+        check_manifest_path(args.out, manifest)
+    except ValueError as error:
+        parser.error(f"--manifest: {error}")
     summary = build(args.run, args.out, manifest)
     for item in summary["shards"]:
         print(f"seed{item['seed']} c{item['concurrency']} {item['window']:9} {item['records']:7d} records")

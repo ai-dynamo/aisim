@@ -1709,15 +1709,30 @@ def test_a_negative_recorded_width_is_invalid_and_zero_is_a_valid_sentinel():
     assert "negative" in rows[0]["reason"] and len(estimator.queries) == 1
 
 
-def test_an_error_beyond_the_supported_range_is_an_invalid_measurement(tmp_path, monkeypatch):
+def test_a_prediction_beyond_the_supported_range_is_unavailable_and_keeps_its_measurement(tmp_path, monkeypatch):
     tiny = fpm(decode=1, decode_kv=3)
     tiny["wall_time"] = 1e-160  # seconds: 1e-157 ms, so a 10 ms prediction is an error of 1e160 percent
     out = score_cell(tmp_path, monkeypatch, "tiny", [tiny, fpm(decode=1, decode_kv=3)], {"nextn": 0})
     result = json.loads(out.read_text())  # strict JSON: the accumulator did not overflow
-    assert (result["phases"]["decode"]["invalid"], result["phases"]["decode"]["scored"]) == (1, 1)
+    decode = result["phases"]["decode"]
+    # the measurement is usable, so the step counts against coverage instead of disappearing as an invalid one
+    assert (decode["unavailable"], decode["invalid"], decode["scored"], decode["coverage"]) == (1, 0, 1, 0.5)
     rows = scorer.score_window(Ratio(), [tiny], 1, drop_shifted=False)
-    assert rows[0]["status"] == "invalid" and "supported range" in rows[0]["reason"]
+    assert rows[0]["status"] == "unavailable" and "supported range" in rows[0]["reason"]
+    assert rows[0]["measured_ms"] == pytest.approx(1e-157) and rows[0]["predicted_ms"] is None
     assert scorer.within_error_range(11.0, 10.0) and not scorer.within_error_range(10.0, 1e-157)
+    # at the forward level too: the finite part estimate is out of range, the device time stays in truth
+    forward = scorer.score_window(Ratio(), [forward_round()], 4, drop_shifted=False)
+    assert not {r["status"] for r in forward if "iteration_phase" in r} & {"invalid"}
+
+
+def test_a_predictor_with_out_of_range_estimates_is_judged_incomplete_not_complete(tmp_path, monkeypatch):
+    tiny = fpm(decode=1, decode_kv=3)
+    tiny["wall_time"] = 1e-160
+    records = [fpm(decode=1, decode_kv=3)] * 30 + [tiny] * 2
+    out = score_cell(tmp_path, monkeypatch, "range", records, {"nextn": 0}, "--gate", "decode=5")
+    decode = json.loads(out.read_text())["phases"]["decode"]
+    assert (decode["scored"], decode["unavailable"], decode["eligible"]) == (30, 2, 32)  # 30 of 32, not 30 of 30
 
 
 def test_a_corrected_estimate_that_overflows_is_unavailable_not_scored():
@@ -1742,7 +1757,8 @@ def test_a_diagnostic_pool_says_what_it_accepted(tmp_path, monkeypatch):
     scorer.main(["merge", "--result", str(plain), "--result", str(other), "--label", "m", "--out", str(merged)])
     assert json.loads(merged.read_text())["pooling"] == {
         "diagnostic_allowed": False,
-        "mixed": {"phase_ops": False, "drop_shifted": False, "speculation": False},
+        "mixed": {"phase_ops": False, "drop_shifted": False, "speculation": False, "estimation_mode": False},
+        "estimation_modes": ["op_level"],
         "held_out": True,
     }
     args = ["merge", "--result", str(plain), "--result", str(spec), "--label", "m", "--out", str(merged)]
@@ -1965,3 +1981,230 @@ def test_a_direct_build_publishes_a_manifest_the_scorer_verifies(tmp_path):
     shard.write_bytes(gzip.compress(b"{}\n"))  # a shard changed after the build is caught by the manifest
     with pytest.raises(ValueError, match="checksum mismatch"):
         scorer.shards(out, {7}, "profiling")
+
+
+def score_root(root, monkeypatch, config, *extra, estimator=None, out=None):
+    """Score the shards already written under ``root`` with exactly ``config`` (no defaults added)."""
+    timing = root / "timing.json"
+    timing.write_text(json.dumps(config))
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator or Ratio())
+    out = out or root / "result.json"
+    scorer.main(
+        ["score", "--shards", str(root), "--timing-config", str(timing), "--cell", "cell", *extra, "--out", str(out)]
+    )
+    return out
+
+
+@pytest.mark.parametrize("spelling", ["estimation_mode", "forward_model"])
+def test_both_spellings_of_the_estimation_mode_select_the_same_query_convention(tmp_path, monkeypatch, spelling):
+    records = [fpm(prefill=1, tokens=64, kv=70, past_kv_lengths=[6])] * 3
+    for policy in ("allow", "deny"):
+        learned = Ratio()
+        root = tmp_path / f"learned-{policy}"
+        write_shard(root, 7, 8, "profiling", records)
+        config = {spelling: scorer.LEARNED, "fallback_policy": policy, "nextn": 0}
+        score_root(root, monkeypatch, config, estimator=learned)
+        assert learned.queries[0]["scheduled_requests"]["past_kv_lengths"] == [6]  # the capture as recorded
+    packed = Ratio()
+    root = tmp_path / "op-level"
+    write_shard(root, 7, 8, "profiling", records)
+    score_root(root, monkeypatch, {spelling: "op_level", "fallback_policy": "deny", "nextn": 0}, estimator=packed)
+    assert "past_kv_lengths" not in packed.queries[0]["scheduled_requests"]  # the replay convention
+    with pytest.raises(ValueError, match="fallback_policy 'deny'"):
+        score_root(root, monkeypatch, {spelling: "op_level", "fallback_policy": "allow", "nextn": 0})
+
+
+def test_a_configuration_that_sets_both_spellings_of_the_estimation_mode_is_refused(tmp_path, monkeypatch):
+    root = tmp_path / "both"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    config = {"estimation_mode": "op_level", "forward_model": "op_level", "fallback_policy": "deny", "nextn": 0}
+    with pytest.raises(ValueError, match="both estimation_mode and forward_model"):
+        score_root(root, monkeypatch, config)
+    assert scorer.estimation_mode({}) is None and scorer.estimation_mode({"forward_model": "x"}) == "x"
+
+
+def test_a_merge_of_estimator_modes_is_not_an_ordinary_verdict(tmp_path, monkeypatch):
+    operation = score_cell(tmp_path, monkeypatch, "operation", [fpm(decode=1, decode_kv=3)] * 40, {"nextn": 0})
+    learned = score_cell(
+        tmp_path,
+        monkeypatch,
+        "learned",
+        [fpm(decode=1, decode_kv=3, wall_ms=11.0)] * 40,
+        {"estimation_mode": scorer.LEARNED},
+    )
+    merged = tmp_path / "m.json"
+    args = ["merge", "--result", str(operation), "--result", str(learned), "--label", "m", "--out", str(merged)]
+    with pytest.raises(ValueError, match="mix estimation modes"):
+        scorer.main(args)
+    scorer.main([*args, "--allow-diagnostic"])
+    pooling = json.loads(merged.read_text())["pooling"]
+    assert pooling["mixed"]["estimation_mode"] is True and pooling["estimation_modes"] == ["fpm_learned", "op_level"]
+
+
+def test_the_same_capture_under_two_tiers_is_not_scored_twice(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(40)]
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    same = tmp_path / "same"
+    write_shard(same, 7, 8, "profiling", records)
+    write_shard(same, 7, 16, "profiling", records)  # the same rows copied under another concurrency
+    with pytest.raises(ValueError, match="holds the same capture content as step-capture/seed7/c"):
+        score_root(same, monkeypatch, config)
+    distinct = tmp_path / "distinct"
+    write_shard(distinct, 7, 8, "profiling", records)
+    write_shard(distinct, 7, 16, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=20.0 + i) for i in range(40)])
+    result = json.loads(score_root(distinct, monkeypatch, config).read_text())
+    assert result["phases"]["decode"]["scored"] == 80  # distinct captures at those tiers still count
+
+
+def test_the_final_check_sees_a_manifest_rewritten_under_the_same_name(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3)] * 3
+    shard = write_shard(tmp_path, 7, 8, "profiling", records)
+    digest = hashlib.sha256(shard.read_bytes()).hexdigest()
+    manifest = tmp_path / "step-capture" / "manifest-run.json"
+    entry = {"path": "step-capture/seed7/c8/profiling.jsonl.gz", "sha256": digest}
+    manifest.write_text(json.dumps({"shards": [entry]}))
+    assert len(scorer.shards(tmp_path, {7}, "profiling")) == 1  # a manifest that lists what is on disk reads fine
+    real_sha, rewritten = scorer.sha256_file, []
+
+    def retry_installs_its_manifest(path):
+        if not rewritten:  # a retry of the build puts a longer manifest under the same name while the scorer reads
+            rewritten.append(path)
+            later = {"path": "step-capture/seed7/c16/profiling.jsonl.gz", "sha256": "0" * 64}
+            manifest.write_text(json.dumps({"shards": [entry, later]}))
+        return real_sha(path)
+
+    monkeypatch.setattr(scorer, "sha256_file", retry_installs_its_manifest)
+    with pytest.raises(ValueError, match="changed while they were read"):
+        scorer.shards(tmp_path, {7}, "profiling")
+
+
+def test_the_result_never_overwrites_the_pairs_file_it_hashes(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    shared = root / "shared.json"
+    with pytest.raises(ValueError, match="same file"):
+        score_root(root, monkeypatch, config, "--pairs-out", str(shared), out=shared)
+    assert not shared.exists()  # neither artifact was written
+    alias = root / "alias.json"
+    alias.symlink_to(root / "out.json")
+    (root / "out.json").write_text("{}")
+    with pytest.raises(ValueError, match="same file"):
+        score_root(root, monkeypatch, config, "--pairs-out", str(alias), out=root / "out.json")
+    score_root(root, monkeypatch, config, "--pairs-out", str(root / "pairs.jsonl.gz"), out=root / "result.json")
+
+
+def test_an_overflowing_accept_length_mean_is_exported_as_null(tmp_path, monkeypatch):
+    huge = [fpm(decode=1, decode_kv=3, spec_accept_lengths=[1e308, 1e308]) for _ in range(3)]
+    assert scorer.spec_fields(huge[0])["accept_length"] is None  # each value is finite, their sum is not
+    ordinary = scorer.spec_fields(fpm(decode=1, decode_kv=3, spec_accept_lengths=[2.0, 3.0]))
+    assert ordinary["accept_length"] == 2.5
+    rows = [{"accept_length": 1e308, "status": "scored", "predicted_ms": 1.0, "measured_ms": 1.0}] * 2
+    assert scorer.summarize(rows)["mean_accept_length"] is None  # the mean of finite rows can overflow too
+    root = tmp_path / "huge"
+    write_shard(root, 7, 8, "profiling", huge)
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    result = json.loads(score_root(root, monkeypatch, config).read_text())  # strict JSON: nothing aborted the run
+    assert [c["mean_accept_length"] for c in result["cells"]] == [None]
+
+
+def test_a_requested_seed_without_a_shard_is_not_scored_as_evidence(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    with pytest.raises(ValueError, match=r"requested seeds \[42\]"):
+        score_root(root, monkeypatch, config, "--seeds", "7", "42")
+    result = json.loads(score_root(root, monkeypatch, config, "--seeds", "7").read_text())
+    assert result["seeds"] == [7]
+
+
+def test_a_relative_checkpoint_directory_is_pinned_by_its_config_json(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"architectures": ["X"]}')
+    monkeypatch.chdir(tmp_path)  # the SDK tests ``os.path.isdir`` from the working directory
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    base = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    inputs = json.loads(score_root(root, monkeypatch, {**base, "model": "./checkpoint"}).read_text())["inputs"]
+    assert inputs["model_local"] is True
+    assert inputs["model_config_sha256"] == hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
+    hub = json.loads(score_root(root, monkeypatch, {**base, "model": "org/not-a-directory"}).read_text())["inputs"]
+    assert (hub["model_local"], hub["model_config_sha256"]) == (False, None)
+
+
+def test_a_busy_record_without_a_receive_time_cannot_be_placed_in_an_excluded_interval(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    shard = write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    lines = gzip.decompress(shard.read_bytes()).decode().splitlines()
+    untimed = json.loads(lines[1])
+    del untimed["received_unix_s"]
+    lines[1] = json.dumps(untimed)
+    idle = {"sequence": 9, "fpm": fpm()}  # an idle heartbeat needs no time
+    shard.write_bytes(gzip.compress(("\n".join([*lines, json.dumps(idle)]) + "\n").encode(), mtime=0))
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    intervals = tmp_path / "intervals.json"
+    intervals.write_text(json.dumps([{"start": 0.0, "end": 1.0, "reason": "kernel load"}]))
+    with pytest.raises(
+        ValueError, match=r"step-capture/seed7/c8/profiling.jsonl.gz: record 1 has no finite received_unix_s"
+    ):
+        score_root(root, monkeypatch, config, "--exclude-intervals", str(intervals))
+    score_root(root, monkeypatch, config)  # without intervals nothing needs the time
+
+
+def test_the_result_names_the_scorer_and_the_evaluated_distribution(tmp_path, monkeypatch):
+    out = score_cell(tmp_path, monkeypatch, "evidence", [fpm(decode=1, decode_kv=3)] * 3, {"nextn": 0})
+    runtime = json.loads(out.read_text())["runtime"]
+    assert runtime["scorer"]["sha256"] == scorer.sha256_file(scorer.__file__)
+    revision = runtime["scorer"]["git_revision"]
+    assert revision is None or len(revision) == 40  # a checkout names its commit; a copied script has only the digest
+    assert (runtime["scorer"]["file_modified"] is None) == (revision is None)
+    assert runtime["distribution"] is None or set(runtime["distribution"]) == {"name", "version"}
+
+
+def test_build_refuses_a_manifest_the_scorer_would_not_find(tmp_path):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    out = tmp_path / "out"
+    nested = out / "step-capture" / "nested" / "manifest-run.json"
+    for undiscoverable in (out / "audit.json", out / "step-capture" / "audit.json", nested):
+        with pytest.raises(ValueError, match="where the scorer looks"):
+            builder.build(run, out, undiscoverable)
+    assert not out.exists()  # nothing was published, no staging directory either
+    builder.build(run, out, out / "step-capture" / "manifest-audit.json")
+    assert [s[:2] for s in scorer.shards(out, {7}, "profiling", verify=True)] == [(7, 8)]  # verified by that manifest
+
+
+def test_a_rollback_that_cannot_remove_a_shard_keeps_the_staging_marker(tmp_path, monkeypatch):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    out = tmp_path / "out"
+    real_link, real_unlink, links = builder.os.link, Path.unlink, []
+
+    def fails_on_the_last_shard(source, target):
+        links.append(target)
+        if len(links) == 3:  # the manifest and the warm-up shard are in, the profiling shard is not
+            raise OSError(5, "Input/output error")
+        return real_link(source, target)
+
+    def cannot_unlink_the_warmup_shard(self, missing_ok=False):
+        if self.name == "warmup.jsonl.gz" and ".staging" not in str(self):
+            raise OSError(5, "Input/output error")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(builder.os, "link", fails_on_the_last_shard)
+    monkeypatch.setattr(Path, "unlink", cannot_unlink_the_warmup_shard)
+    with pytest.raises(RuntimeError, match="could not remove") as failure:
+        builder.build(run, out)
+    assert "warmup.jsonl.gz" in str(failure.value) and isinstance(failure.value.__cause__, OSError)
+    assert list((out / "step-capture").glob(".staging*"))  # the marker stays: the scorer refuses what is left
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    with pytest.raises(ValueError, match="in progress"):
+        scorer.shards(out, {7}, "profiling")
+
+
+def test_the_profiling_markers_are_those_of_a_real_agentx_log():
+    # three unedited lines of a finished tier's benchmark.log (B300 TP1 c1, seed 7): the phase markers and stats line
+    log = Path(__file__).parent / "fixtures" / "agentx_benchmark_excerpt.log"
+    warm, start, end = builder.client_windows(log)
+    assert start == pytest.approx(1796108970.578412466)
+    assert end == pytest.approx(1796110179.000257934)
+    assert start - warm == pytest.approx(7.548, abs=1e-6)  # 23:09:30.579 - 23:09:23.031 on the log's own clock

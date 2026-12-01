@@ -226,10 +226,11 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
   hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
   mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
-  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. `build()` and the command both install a manifest
+  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. If a removal itself fails, the `.staging*` directory stays (the scorer refuses a tree that has one) and the error names the files that remain. `build()` and the command both install a manifest
   (by default `manifest-<run>.json`). A custom
   `--manifest` must be a `manifest*.json` directly under `<out>/step-capture`, where the scorer looks (elsewhere it
-  would score the shards without checking a hash). A client log whose last warm-up and profiling markers come after its
+  would score the shards without checking a hash); `build()` refuses any other location with a `ValueError` before it
+  publishes anything. A client log whose last warm-up and profiling markers come after its
   last `PhaseRecordsStats` (a retry that did not finish) has no finished window. Shards have no time or name in their
   gzip header, so a rebuild is byte-identical. Text is read and written as UTF-8. The scorer rejects a shard whose hash differs from its manifest
   (checked on the bytes it prices, not only on a first read), a manifest that lists no step shard (each manifest is
@@ -237,8 +238,12 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `version` is not 1; the rows are parsed from, and the recorded digest is computed over, the same bytes (the shard is read once more
   after the manifest check, and that second read is the one that is compared with the manifest). The hash and missing-file
   checks apply to the selected seeds and window. A shard directory with a `.staging*` directory beside it (a build that
-  is publishing, or was interrupted) is refused, as is a tree whose shards or manifests changed while they were read, or
+  is publishing, or was interrupted) is refused, as is a tree whose shards or manifests changed while they were read (a
+  manifest is read once and its bytes are compared again at the end, so one rewritten under the same name counts), or
   that holds a listed shard which appeared after the directory was listed, so a part of a build is never scored.
+  `--seeds` names seeds that must each have a shard: a requested seed without one is an error, not a reported seed. Two
+  shard paths with the same decompressed content (one capture copied under two tiers) are an error, so its steps are
+  not priced twice; `--out` and `--pairs-out` must be different files.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
 - Scoring defaults to the held-out seed 7 profiling window; seed 42 is for diagnosis. Prefill, decode (a speculative
@@ -275,7 +280,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   than the configuration's is `invalid`, not repriced, and so, for operation-level scoring, is a step with prefill requests and no usable
   `past_kv_lengths` (its cached prefix is unknown, or an entry the query sums is not a non-negative integer; a pure prefill needs exactly one entry per request, a mixed step
   at least one per prefill request). Only `estimation_mode` `op_level` and `fpm_learned` are scored (`auto`, unset, `fpm_interpolation` and `fpm_regression`
-  may be selected or fallen back to by the runtime, which would read the packed query as counts). Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
+  may be selected or fallen back to by the runtime, which would read the packed query as counts). The native decoder
+  reads `forward_model` as an alias of `estimation_mode`, so the scorer and the writer do too (`estimation_mode()`);
+  a configuration that sets both is an error. Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
   estimator that reads the packed query as counts, and it does not report which). A timing file that lists a key twice in one object is refused (a plain JSON decode would keep the last). A
   `device_time_s_by_category` that is not a mapping reads as no device times (the forward passes are `invalid`, or
   `dropped` when an interval covers the record). A configuration with `estimation_mode` `fpm_learned` is asked
@@ -284,7 +291,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside
   an interval, for example the seconds around a late Triton kernel load or a CUDA allocator retry that the serving log
   recorded inside a profiling window (a JIT compile inflated one decode step 30x). Every interval needs numeric
-  `start <= end` and a reason. The scorer result counts the drops; the reason of each is on its `--pairs-out` row.
+  `start <= end` and a reason. With intervals, a busy record without a finite `received_unix_s` (a tree the builder did
+  not write) is an error naming the shard and record, because its interval membership is unknown. The scorer result counts the drops; the reason of each is on its `--pairs-out` row.
 - Unavailable predictions, non-positive measurements and steps whose device time landed on an adjacent record
   (SGLang 0.5.20; target category `extend`, `target_verify` or `decode`) are counted next to the MAPE, never scored
   as zero. The builder keeps busy records with no `wall_time` (or a non-positive one) so they show up as `invalid`,
@@ -295,17 +303,21 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - A `--gate` on a phase the configuration does not produce is refused: `prefill`, `verify`, `draft` and
   `draft_extend` when it speculates, `prefill`, `decode` and `mixed` when it does not. A gated phase with no steps is
   `pending evidence`, not absent. A gate must be a finite percent. A recorded `spec_num_draft_tokens` that is not a finite number, or is negative, makes the
-  step `invalid` (zero is the plain-decode sentinel), with no NaN in the pairs file. An error beyond 1e100 percent (a
-  measurement of 1e-160 s) is `invalid` too, so the pooled sums stay finite, and a corrected estimate that is not
-  positive and finite is `unavailable`. A missing, null, non-finite, non-numeric or overflowing (`1e308` s is infinite in ms) `wall_time` or device time is an
+  step `invalid` (zero is the plain-decode sentinel), with no NaN in the pairs file. A prediction whose error against a
+  usable measurement is beyond 1e100 percent (a measurement of 1e-160 s) is `unavailable`, so the pooled sums stay
+  finite and the step still counts against `coverage` and stays in the truth table; a corrected estimate that is not
+  positive and finite is `unavailable` too. A missing, null, non-finite, non-numeric or overflowing (`1e308` s is infinite in ms) `wall_time` or device time is an
   `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
-  null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
-  when the estimator was built (`inputs.model_config_sha256`, null for a hub id), the digest of the system spec the estimator resolves (`inputs.system_spec_sha256`: named only for explicit
+  null, never as a number in the pairs file (a mean that overflows, `[1e308, 1e308]`, is null too). The result records the model's `config.json` digest as it was
+  when the estimator was built (`inputs.model_config_sha256`; `inputs.model_local` says whether the SDK read `model` as
+  a directory, a relative path included; null digest for a hub id), the digest of the system spec the estimator resolves (`inputs.system_spec_sha256`: named only for explicit
   `systems_paths` when every root that holds `<system>.yaml` holds the same file, since the root that built the estimator
   is not reported; null when the roots differ, are omitted or `default` (the SDK resolves those from its environment or
   default dataset), or a data pin replaced them) and the resolved shifted-step mode of
   each shard
-  (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result.
+  (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result. `runtime.scorer` names the scorer
+  file's SHA-256 and, in a git checkout, its commit and whether the file differed from it; `runtime.distribution` names the
+  installed AISim distribution (the version does not name a commit).
 - `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer
   conventions: per-case Parquet, step `inputs_json`, `prediction_unsupported:`/`prediction_error:` exclusions). It
   needs the AISim runtime, and writes only held-out profiling results unless `--allow-diagnostic` is given. Forward
@@ -321,8 +333,15 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   pinned by the `config.json` digest the scorer recorded. Every shard the result read must belong to its seeds and
   window, and every case ID must carry its row's seed. `--system-spec` must be the spec of the cell's system (its
   `data_dir` names it) and, when the scorer recorded one, have the same digest as the spec it resolved (the same file
-  at another path passes; a spec with the same `data_dir` but other contents is refused). The record's `op_data_revision_check` assumption says
-  which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`. The pairs
+  at another path passes; a spec with the same `data_dir` but other contents is refused); the file is read once for the
+  hardware check and the digest. When the scorer recorded none (a data pin replaced the roots, or the roots are not
+  explicit) the record's `system_spec_check` assumption says `asserted by the producer`. The `op_data_revision_check` assumption says
+  which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`; a root with
+  a `..` component names no revision. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
+  otherwise `evaluator_revision_check` is a producer assertion, and `code_version_check` always records `--code-version`
+  as asserted beside the distribution the result evaluated (a result scored before this evidence existed asserts both;
+  score it again to verify). A model path is local when the scorer recorded `model_local` (an older result: when it
+  starts with `/`, `./` or `../`), and a local model needs the recorded `config.json` digest. The pairs
   file is read once for the rows and its digest. Only an `op_level` result with `fallback_policy` `deny` and, when a state snapshot was restored, its
   `estimator_config.state_snapshot.sha256` pinned is written (the runtime does not report which estimator
   it selected, and a `fpm_learned`, `fpm_interpolation` or `auto` result depends
@@ -340,9 +359,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   the same shard under two labels (compared by the digest of the file, and by that of the decompressed rows where the
   result has one, so one capture built twice counts once; an older result is checked by the file digest alone), and inputs with different `--mtp-phase-ops` or shifted-step modes, or plain and
   speculative cells (their prefill is timed by the iteration wall time and by the `extend` device timer; pooling those
-  also needs `--allow-diagnostic`); a gated phase that no input has is `pending evidence`. The merged result records `pooling`: whether
-  `--allow-diagnostic` was given, which of the phase patterns, shifted-step modes and plain/speculative mix the inputs
-  differ in, and whether the pool is held-out profiling. The scorer refuses a
+  also needs `--allow-diagnostic`), and cells of different estimation modes (an operation-level and a learned estimator
+  are different models); a gated phase that no input has is `pending evidence`. The merged result records `pooling`: whether
+  `--allow-diagnostic` was given, which of the phase patterns, shifted-step modes, plain/speculative mix and
+  estimation modes the inputs differ in (`mixed`), the modes (`estimation_modes`), and whether the pool is held-out profiling. The scorer refuses a
   shard that no manifest lists once any manifest exists, a manifest that lists no step shard, and a listed shard that
   is missing on disk. The builder never overwrites a shard.
 
