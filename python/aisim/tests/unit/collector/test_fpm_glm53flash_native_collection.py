@@ -4361,3 +4361,38 @@ def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phas
     if fault:
         diagnostic = "repetition_evidence" if fault == "sidecar" else "per-request lengths"
         assert diagnostic in str(error.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("bad_hash", [False, True])
+@pytest.mark.parametrize("fault", ["sidecar-id", "sidecar-json", "missing-producer-digest", "archived-producer-digest"])
+def test_glm_hash_mismatch_precedes_other_provenance_errors(tmp_path, phase, bad_hash, fault):
+    cell = glm_cell(phase)
+    payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
+    _glm_producer_shape(tmp_path)(phase, payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+    if fault.startswith("sidecar"):
+        sidecar = artifact.with_suffix(".repetitions.jsonl")
+        record = json.loads(sidecar.read_bytes())
+        record["benchmark_id"] = str(record["benchmark_id"])
+        line = json.dumps(record).encode() if fault == "sidecar-id" else b"{"
+        _rewrite_sidecar(payload, sidecar, [line])
+        payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
+        diagnostic = "repetition_evidence"
+    else:
+        if fault == "missing-producer-digest":
+            del payload["producer"]["runtime_source_manifest_sha256"]
+        else:
+            # The manifest digest recorded by the original GLM archive producer.
+            payload["producer"]["runtime_source_manifest_sha256"] = (
+                "e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454"
+            )
+        diagnostic = "producer.runtime_source_manifest_sha256"
+    artifact.write_text(json.dumps(payload))
+    with pytest.raises(ValueError) as error:
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=4352 if bad_hash else 2176)
+    assert type(error.value) is (native_artifact._InvalidGlmMeasurement if bad_hash else ValueError)
+    assert diagnostic in str(error.value)
+    if bad_hash:
+        assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
