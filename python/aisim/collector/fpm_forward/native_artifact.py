@@ -18,9 +18,10 @@ import statistics
 import sys
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import combinations
+from fractions import Fraction
+from itertools import combinations, islice, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -56,7 +57,7 @@ PRODUCER_RECEIPT_FILENAME = "producer-receipt.json"
 
 
 class _InvalidGlmMeasurement(ValueError):
-    """The retained GLM measurement contradicts its raw evidence."""
+    """The retained GLM measurement contradicts its raw evidence or the accepted deployment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +254,12 @@ def select_native_measurements(collection: NativeCollection, *, cell_id: str) ->
 
 
 def _validate_execution_provenance(
-    cell: FPMCell, payload: dict[str, Any], path: Path, *, producer_digests: dict[str, str] | None = None
+    cell: FPMCell,
+    payload: dict[str, Any],
+    path: Path,
+    *,
+    producer_digests: dict[str, str] | None = None,
+    expected_hash_block: int | None = None,
 ) -> dict[str, Any] | None:
     """Config-bound curves require engine evidence for execution and real input.
 
@@ -280,6 +286,24 @@ def _validate_execution_provenance(
             f"native execution identity cell expects execution mode {expected_mode!r}, found {mode!r}: {path}"
         )
     if mode == "native_graph_policy":
+        serving = payload.get("serving_config")
+        observed = serving.get("hash_block_size") if isinstance(serving, dict) else None
+        if (
+            expected_hash_block is not None
+            and type(observed) is int
+            and observed > 0
+            and observed != expected_hash_block
+        ):
+            mismatch = (
+                f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+                f"expected {expected_hash_block}, found {observed}: {path}"
+            )
+            # The deployment mismatch already invalidates the measurement. Keep any other evidence diagnostic with it.
+            try:
+                _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
+            except (OSError, TypeError, ValueError) as error:
+                raise _InvalidGlmMeasurement(f"{mismatch}. {error}") from error
+            raise _InvalidGlmMeasurement(mismatch)
         return _validate_glm_provenance(cell, payload, path, producer_digests=producer_digests)
     expected = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
     if payload.get("execution_identity") != expected:
@@ -498,19 +522,19 @@ def _forward_interval(timing: object, wall_time: float) -> tuple[float | None, f
     if not isinstance(timing, dict) or timing.get("basis") not in {"schedule_to_output", "inter_output"}:
         raise ValueError("benchmark_sample has invalid timing basis")
     start, end = timing.get("start_monotonic"), timing.get("end_monotonic")
-    if (
-        type(end) not in {int, float}
-        or not math.isfinite(end)
-        or (
-            start is not None
-            and (
-                type(start) not in {int, float}
-                or not math.isfinite(start)
-                or start > end
-                or not math.isclose(end - start, wall_time, rel_tol=1e-9, abs_tol=1e-9)
+    try:
+        valid = type(end) in {int, float} and math.isfinite(end)
+        if valid and start is not None:
+            valid = (
+                type(start) in {int, float}
+                and math.isfinite(start)
+                and start <= end
+                and math.isclose(end - start, wall_time, rel_tol=1e-9, abs_tol=1e-9)
             )
-        )
-    ):
+    except OverflowError:
+        # A JSON integer or the difference of two integer timestamps can exceed the range of a float.
+        valid = False
+    if not valid:
         raise ValueError("benchmark_sample contradicts its local timing interval")
     return start, end
 
@@ -693,7 +717,7 @@ def _glm_attempt_specs(
     if point["point_type"] == "decode" and any(
         segments[0][0] != 131 * slot + 17 * point["benchmark_id"] for slot, segments in enumerate(parts)
     ):
-        raise ValueError(f"GLM decode prompt rotation disagrees with its recorded slot: {path}")
+        raise ValueError(f"GLM decode prompt rotation disagrees with its recorded slot offset: {path}")
     if point["point_type"] == "prefill" and type(stage.get("attempt")) is int:
         attempt = stage["attempt"]
         for slot, segments in enumerate(parts):
@@ -759,8 +783,9 @@ def _glm_attempt_specs(
         raise ValueError(f"GLM repetition start contradicts its recorded seed completion: {path}")
 
 
-def _glm_prefill_routes_fit(parents: list[Counter[int]], available: dict[int, int], destinations: list[int]) -> bool:
-    """Route one unit per destination to an eligible start without exceeding any recorded chunk count."""
+def _glm_prefill_route_count(parents: list[Counter[int]], available: dict[int, int], destinations: list[int]) -> int:
+    """Count destinations reachable from eligible starts on distinct recorded chunks."""
+    matched = 0
     remaining = [edges.copy() for edges in parents]
     for destination in destinations:
         # A reverse edge lets a previous prompt use a different route to free a slot for this one.
@@ -775,48 +800,16 @@ def _glm_prefill_routes_fit(parents: list[Counter[int]], available: dict[int, in
                     previous[parent] = node
                     queue.append(parent)
         else:
-            return False
+            continue
+        matched += 1
         while (child := previous[node]) is not None:
             remaining[child][node] -= 1
             remaining[node][child] += 1
             node = child
-    return True
+    return matched
 
 
-def _glm_prefill_starts_match(
-    chunks: list[list[list[int]]], initial: Counter[int], requests: list[tuple[int, int]]
-) -> bool:
-    """Each recorded prompt must have its own reachable start within its cached prefix."""
-    if all(start <= prefix or start >= end for end, prefix in requests for start in initial):
-        return True
-
-    # A node identifies a starting offset or a meeting of previously distinct routes. A single route
-    # may continue through any number of chunks. Only a meeting introduces another choice of origin.
-    live = {start: [node] * count for node, (start, count) in enumerate(initial.items())}
-    origins = [{start} for start in initial]
-    parents: list[Counter[int]] = [Counter() for _ in initial]
-    for step in chunks:
-        arrivals: dict[int, list[int]] = {}
-        for start, size in step:
-            arrivals.setdefault(start + size, []).append(live[start].pop())
-            if not live[start]:
-                del live[start]
-        # Chunks recorded in the same scheduler step cannot continue each other.
-        for end, arriving in arrivals.items():
-            routes = live.setdefault(end, [])
-            routes.extend(arriving)
-            if any(route != routes[0] for route in routes[1:]):
-                incoming = Counter(routes)
-                live[end] = [len(parents)] * len(routes)
-                parents.append(incoming)
-                origins.append(set().union(*(origins[node] for node in incoming)))
-
-    # Match individual starts, including repeated offsets, to the at-most-32 prompt slots.
-    starts = list(initial.elements())
-    candidates = [
-        [index for index, start in enumerate(starts) if start <= prefix and start in origins[live[end][0]]]
-        for end, prefix in requests
-    ]
+def _glm_slot_matching(candidates: Sequence[Iterable[int]]) -> dict[int, int]:
     matched = {}
 
     def assign(slot: int, seen: set[int]) -> bool:
@@ -829,7 +822,81 @@ def _glm_prefill_starts_match(
                 return True
         return False
 
-    if not all(assign(slot, set()) for slot in range(len(requests))):
+    for slot in range(len(candidates)):
+        assign(slot, set())
+    return matched
+
+
+def _glm_matched_slots(choices: list[set[int]], values: Sequence[int]) -> int:
+    """Maximum number of choices that can take distinct slots, including slots with equal values."""
+    return len(_glm_slot_matching([[i for i, value in enumerate(values) if value in group] for group in choices]))
+
+
+def _glm_supported_slots(candidates: list[set[int]]) -> list[set[int]] | None:
+    """Keep every edge that occurs in a matching covering all the choices."""
+    if not candidates:
+        return []
+    if all(group == candidates[0] for group in candidates[1:]):
+        return candidates if len(candidates[0]) >= len(candidates) else None
+    owners = _glm_slot_matching(candidates)
+    if len(owners) < len(candidates):
+        return None
+    # To give a choice an occupied slot, its owner must be able to move along an
+    # alternating path to a free slot (-1) or back to the first choice's slot.
+    paths = [{owners.get(slot, -1) for slot in group} for group in candidates]
+    for i, following in enumerate(paths):
+        for reachable in paths:
+            if i in reachable:
+                reachable.update(following)
+    return [
+        {slot for slot in group if slot not in owners or i in paths[owners[slot]] or -1 in paths[owners[slot]]}
+        for i, group in enumerate(candidates)
+    ]
+
+
+def _glm_prefill_routes(
+    chunks: list[list[list[int]]], initial: Counter[int]
+) -> tuple[dict[int, list[int]], list[Counter[int]], list[set[int]], list[list[int]]]:
+    # A node identifies a starting offset or a meeting of previously distinct routes. A single route
+    # may continue through any number of chunks. Only a meeting introduces another choice of origin.
+    live = {start: [node] * count for node, (start, count) in enumerate(initial.items())}
+    origins = [{start} for start in initial]
+    parents: list[Counter[int]] = [Counter() for _ in initial]
+    by_step = []
+    for step in chunks:
+        selected = []
+        arrivals: dict[int, list[int]] = {}
+        for start, size in step:
+            node = live[start].pop()
+            selected.append(node)
+            arrivals.setdefault(start + size, []).append(node)
+            if not live[start]:
+                del live[start]
+        by_step.append(selected)
+        # Chunks recorded in the same scheduler step cannot continue each other.
+        for end, arriving in arrivals.items():
+            routes = live.setdefault(end, [])
+            routes.extend(arriving)
+            if any(route != routes[0] for route in routes[1:]):
+                incoming = Counter(routes)
+                live[end] = [len(parents)] * len(routes)
+                parents.append(incoming)
+                origins.append(set().union(*(origins[node] for node in incoming)))
+
+    return live, parents, origins, by_step
+
+
+def _glm_prefill_starts_match(
+    chunks: list[list[list[int]]], initial: Counter[int], requests: list[tuple[int, int]]
+) -> bool:
+    """Each recorded prompt must have its own reachable start within its cached prefix."""
+    if all(start <= prefix or start >= end for end, prefix in requests for start in initial):
+        return True
+
+    live, parents, origins, _ = _glm_prefill_routes(chunks, initial)
+    # Match individual starts, including repeated offsets, to the at-most-32 prompt slots.
+    choices = [{start for start in origins[live[end][0]] if start <= prefix} for end, prefix in requests]
+    if _glm_matched_slots(choices, list(initial.elements())) != len(requests):
         return False
     # Several eligible starts can reach an endpoint through the same single chunk. For each prefix
     # limit, the prompts requiring it must also fit on distinct routes from starts within that limit.
@@ -838,7 +905,7 @@ def _glm_prefill_starts_match(
         for limit in {prefix for _, prefix in requests if prefix < max(initial)}:
             destinations = [live[end][0] for end, prefix in requests if prefix <= limit]
             available = {node: count for node, (start, count) in enumerate(initial.items()) if start <= limit}
-            if len(destinations) > 1 and not _glm_prefill_routes_fit(parents, available, destinations):
+            if len(destinations) > 1 and _glm_prefill_route_count(parents, available, destinations) < len(destinations):
                 return False
     return True
 
@@ -1014,10 +1081,168 @@ def _glm_observed_variances(fpm: dict, path: Path) -> None:
                 raise ValueError(f"GLM {name}.{field} contradicts its request count or population variance: {path}")
 
 
+def _glm_prompt_subsets(prompts: list[int], count: int) -> Iterable[tuple[int, ...]] | None:
+    """Enumerate small subsets or at most three distinct lengths without assigning request identities."""
+    if min(count, len(prompts) - count) <= 2:
+        return combinations(prompts, count)
+    sizes = Counter(prompts)
+    if len(sizes) > 3:
+        return None
+    low, high = prompts[0], prompts[-1]
+    middle = next((p for p in sizes if low < p < high), low)
+    middle_count = sizes[middle] if low < middle < high else 0
+    return (
+        (low,) * (count - m - h) + (middle,) * m + (high,) * h
+        for m in range(min(count, middle_count) + 1)
+        for h in range(max(0, count - m - sizes[low]), min(count - m, sizes[high] if low != high else 0) + 1)
+    )
+
+
+def _glm_chunk_prompt_lengths(
+    chunks: list[list[list[int]]], prompts: list[int], requests: list[tuple[int, int]] | None = None
+) -> list[list[set[int]]]:
+    """For each chunk, follow later continuations back from the completed prompt lengths they can reach."""
+    available = Counter(prompts)
+    lengths = {p: {p} for p in available}
+    history = []
+    for step in reversed(chunks):
+        choices = [lengths[start + size] for start, size in step]
+        history.append(choices)
+        # No chunk can continue another chunk from the same dispatch.
+        available.subtract(start + size for start, size in step)
+        for start, size in step:
+            if not available[start + size]:
+                lengths.pop(start + size, None)
+        for (start, _), destinations in zip(step, choices, strict=True):
+            available[start] += 1
+            lengths[start] = lengths.get(start, set()) | destinations
+    history.reverse()
+    initial = list(available.elements())
+    if requests is None or all(start <= prefix or start >= end for start in initial for end, prefix in requests):
+        return history
+
+    # The reverse pass left the possible endpoints of each initial chunk. Bind each starting offset
+    # to a distinct request that both reaches that endpoint and has enough cached tokens to start there.
+    slots = list(range(len(requests)))
+    eligible = [
+        {slot for slot, (end, prefix) in enumerate(requests) if start <= prefix and end in lengths[start]}
+        for start in initial
+    ]
+    possible = {}
+    for i, start in enumerate(initial):
+        if start not in possible:
+            other = eligible[:i] + eligible[i + 1 :]
+            possible[start] = {
+                requests[slot][0]
+                for slot in eligible[i]
+                if _glm_matched_slots(other, slots[:slot] + slots[slot + 1 :]) == len(other)
+            }
+    for step, choices in zip(chunks, history, strict=True):
+        for i, (start, _) in enumerate(step):
+            choices[i] = choices[i] & possible[start]
+        available.subtract(start for start, _ in step)
+        for (start, n), group in zip(step, choices, strict=True):
+            end = start + n
+            possible[end] = possible[end] | group if available[end] else group
+            available[end] += 1
+    return history
+
+
+def _glm_population_variance(lengths: Sequence[int]) -> float:
+    n = len(lengths)
+    return (n * sum(p * p for p in lengths) - sum(lengths) ** 2) / n**2
+
+
+def _glm_bounded_prompt_subsets(prompts: list[int], count: int) -> Iterable[tuple[int, ...]] | None:
+    limit = math.comb(MAX_BATCH, 2)
+    if len(set(prompts)) == len(prompts):
+        return combinations(prompts, count) if math.comb(len(prompts), count) <= limit else None
+
+    def distinct(start: int, needed: int) -> Iterable[tuple[int, ...]]:
+        if needed == 0:
+            yield ()
+            return
+        for i in range(start, len(prompts) - needed + 1):
+            if i == start or prompts[i] != prompts[i - 1]:
+                for tail in distinct(i + 1, needed - 1):
+                    yield (prompts[i], *tail)
+
+    # Count each multiset of lengths once, even if many request slots have the same length.
+    groups = list(islice(distinct(0, count), limit + 1))
+    return groups if len(groups) <= limit else None
+
+
+def _glm_prefill_subsets(
+    prompts: list[int], choices: list[set[int]]
+) -> tuple[list[int], list[int], Iterable[tuple[int, ...]] | None]:
+    count = len(choices)
+    known = [next(iter(group)) for group in choices if len(group) == 1]
+    if count > len(prompts) or not Counter(known) <= Counter(prompts):
+        return [], [], ()
+    optional = sorted((Counter(prompts) - Counter(known)).elements()) if known else prompts
+    groups = _glm_bounded_prompt_subsets(optional, count - len(known))
+    if groups is None and any(group != choices[0] for group in choices[1:]):
+        if _glm_matched_slots(choices, prompts) != count:
+            return [], [], ()
+        # Removing all slots of a length exposes the number of chunks that must use it.
+        required = {
+            p: count - _glm_matched_slots(choices, [other for other in prompts if other != p]) for p in set(prompts)
+        }
+        known = sorted(Counter(required).elements())
+        optional = sorted((Counter(prompts) - Counter(required)).elements())
+        groups = _glm_bounded_prompt_subsets(optional, count - len(known))
+    return known, optional, groups
+
+
+def _glm_matching_prefill_groups(
+    groups: Iterable[tuple[int, ...]], known: list[int], choices: list[set[int]], variance: float
+) -> Iterable[tuple[int, ...]]:
+    for group in groups:
+        if known:
+            group = tuple(sorted((*group, *known)))
+        if math.isclose(variance, _glm_population_variance(group), rel_tol=1e-9) and (
+            _glm_matched_slots(choices, group) == len(choices)
+        ):
+            yield group
+
+
+def _glm_variance_residue_fits(
+    prompts: list[int], count: int, variance: float, total: int | None, advance: bool
+) -> bool:
+    # Translate and divide by the spacing to obtain integer values y. If their sum is s, then
+    # n² * variance / spacing² = n * sum(y²) - s² is congruent to n*s - s² modulo 2*n.
+    spacing = 1 if advance else math.gcd(*(p - prompts[0] for p in prompts)) or 1
+    if total is None:
+        sums = range(count)
+    else:
+        normalized, remainder = divmod(total - count * prompts[0], spacing)
+        if remainder:
+            return False
+        sums = (normalized,)
+    target = variance * count**2 / spacing**2
+    period = 2 * count
+    for subtotal in sums:
+        residue = (count * subtotal - subtotal**2) % period
+        below = residue + period * math.floor((target - residue) / period)
+        if any(
+            n >= 0 and math.isclose(variance, n * spacing**2 / count**2, rel_tol=1e-9) for n in (below, below + period)
+        ):
+            return True
+    return False
+
+
 def _glm_variance_possible(
-    prompts: list[int], count: int, variance: float, *, total: int | None = None, advance: bool = False
+    prompts: list[int],
+    count: int,
+    variance: float,
+    *,
+    total: int | None = None,
+    advance: bool = False,
+    choices: list[set[int]] | None = None,
 ) -> bool:
     """Prefill measures full prompts. Each decode request reads its prompt or one additional token."""
+    if not 0 < count <= len(prompts):
+        return False
     span = prompts[-1] - prompts[0] + int(advance)
     upper_bound = span**2 / 4
     if total is not None:
@@ -1026,35 +1251,48 @@ def _glm_variance_possible(
         return False
     if variance == 0:
         if total is None:
-            return max(Counter(prompts).values()) >= count
+            return any(n >= count and all(p in group for group in choices or ()) for p, n in Counter(prompts).items())
         value, remainder = divmod(total, count)
         return remainder == 0 and prompts.count(value) + (prompts.count(value - 1) if advance else 0) >= count
     if count == 1:
         return False
-    distinct = len(set(prompts))
-    if min(count, len(prompts) - count) <= 2:
-        groups = combinations(prompts, count)
-    elif distinct <= 2:
-        low, high = prompts[0], prompts[-1]
-        least = max(0, count - prompts.count(low))
-        most = min(count, prompts.count(high)) if low != high else 0
-        groups = ((low,) * (count - n) + (high,) * n for n in range(least, most + 1))
+    if choices:
+        known, optional, groups = _glm_prefill_subsets(prompts, choices)
+        if groups is not None:
+            return any(_glm_matching_prefill_groups(groups, known, choices, variance))
     else:
-        # The archive omits request IDs for chunks. Avoid enumerating large anonymous subsets.
-        if not advance:
-            # A minimum-variance subset is consecutive in sorted prompt order. Scan its windows in linear time;
-            # integer sums keep the bound exact even when the prompts share a large cached prefix.
-            window_sum = sum(prompts[:count])
-            window_squares = sum(p * p for p in prompts[:count])
-            minimum = count * window_squares - window_sum**2
-            for previous, following in zip(prompts, prompts[count:], strict=False):
-                window_sum += following - previous
-                window_squares += following**2 - previous**2
-                minimum = min(minimum, count * window_squares - window_sum**2)
-            lower_bound = minimum / count**2
-            if variance < lower_bound and not math.isclose(variance, lower_bound, rel_tol=1e-9):
-                return False
-        return True
+        known, optional, groups = [], prompts, _glm_prompt_subsets(prompts, count)
+    if groups is None:
+        if not _glm_variance_residue_fits(prompts, count, variance, total, advance):
+            return False
+        # For a fixed mean the closest lengths form a consecutive group. A maximum takes
+        # values from the two ends. Including both decode ages relaxes unknown advances.
+        pool = sorted(optional + [p + 1 for p in optional]) if advance else optional
+        k = count - len(known)
+        # Slide the optional lengths past the fixed ones with exact integer moments.
+        window = [*known, *pool[:k]]
+        window_sum = sum(window)
+        window_squares = sum(p * p for p in window)
+        minimum = count * window_squares - window_sum**2
+        for previous, following in zip(pool, pool[k:], strict=False):
+            window_sum += following - previous
+            window_squares += following**2 - previous**2
+            minimum = min(minimum, count * window_squares - window_sum**2)
+        low = minimum / count**2
+        high = max(_glm_population_variance((*known, *pool[:i], *pool[len(pool) - (k - i) :])) for i in range(k + 1))
+        if choices:
+            # Population variance equals the sum of squared pairwise differences divided by count squared.
+            # Each chunk's reachable endpoints bound those differences without enumerating request assignments.
+            ranges = [(min(group), max(group)) for group in choices]
+            min_pairs = max_pairs = 0
+            for (lo1, hi1), (lo2, hi2) in combinations(ranges, 2):
+                min_pairs += max(0, lo1 - hi2, lo2 - hi1) ** 2
+                max_pairs += max(hi1 - lo2, hi2 - lo1) ** 2
+            low = max(low, min_pairs / count**2)
+            high = min(high, max_pairs / count**2)
+        return (variance >= low or math.isclose(variance, low, rel_tol=1e-9)) and (
+            variance <= high or math.isclose(variance, high, rel_tol=1e-9)
+        )
     for group in groups:
         original = sum(group)
         observed_total = original if total is None else total
@@ -1092,6 +1330,1328 @@ def _glm_variance_possible(
     return False
 
 
+def _glm_common_lengths(groups: set[tuple[int, ...]]) -> Counter[int]:
+    common = Counter(next(iter(groups)))
+    for group in groups:
+        common &= Counter(group)
+        if not common:
+            break
+    return common
+
+
+def _glm_disjoint_prefill_groups_fit(population: Counter[int], candidates: list[set[tuple[int, ...]]]) -> bool:
+    if any(not options for options in candidates):
+        return False
+    fixed = Counter(p for options in candidates if len(options) == 1 for p in next(iter(options)))
+    if not fixed <= population:
+        return False
+    alternatives = [options for options in candidates if len(options) > 1]
+    if not alternatives:
+        return True
+    available = population - fixed
+    uniform: dict[int, list[set[int]]] = {}
+    for options in alternatives:
+        size = len(next(iter(options)))
+        if all(group.count(group[0]) == size for group in options):
+            uniform.setdefault(size, []).append({group[0] for group in options})
+    for size, choices in uniform.items():
+        # Each same-length group needs a whole bundle of copies, including when many lengths are eligible.
+        bundles = [p for p, n in available.items() for _ in range(n // size)]
+        if _glm_matched_slots(choices, bundles) < len(choices):
+            return False
+        if len(choices) == len(alternatives):
+            return True
+
+    # Small alternatives are checked first so a measured pair still constrains larger batches.
+    remaining = {tuple(available.elements())}
+    for options in sorted(alternatives, key=len):
+        if len(remaining) * len(options) > math.comb(MAX_BATCH, 2):
+            break
+        following = set()
+        for group in options:
+            used = Counter(group)
+            for unused in remaining:
+                supply = Counter(unused)
+                if used <= supply:
+                    following.add(tuple((supply - used).elements()))
+        if not following:
+            return False
+        remaining = following
+    return True
+
+
+def _glm_disjoint_prefill_forwards_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    initial: Counter[int],
+    population: Counter[int],
+    groups: Callable[[int], set[tuple[int, ...]] | None],
+) -> bool:
+    limit = math.comb(MAX_BATCH, 2)
+    batch = population.total()
+    waiting = initial.copy()
+    reached: dict[int, int] = {}
+    selections = {0}
+    for i, (chunks, _, _) in enumerate(steps):
+        # A request can recur only along later chunks that reach its next start. Read all starts
+        # before adding arrivals, and forget predecessors when the last request at an offset leaves.
+        predecessors = [reached.get(start, 0) for start, _ in chunks]
+        waiting.subtract(start for start, _ in chunks)
+        for start, _ in chunks:
+            if not waiting[start]:
+                reached.pop(start, None)
+        if 1 < len(chunks) < batch:
+            forward = 1 << i
+            overlaps = functools.reduce(int.__or__, predecessors)
+            # Keep either the earlier measurements or this one with all earlier forwards that it
+            # cannot share a request with. Every retained set is pairwise disjoint.
+            following = {(chosen & ~overlaps) | forward for chosen in selections}
+            following.update(chosen for chosen in selections if chosen & overlaps)
+            if len(following) > limit:
+                # Larger sets constrain more forwards. Dropping alternatives only weakens this check.
+                following = set(sorted(following, key=lambda mask: (mask.bit_count(), mask), reverse=True)[:limit])
+            selections = following
+            predecessors = [mask | forward for mask in predecessors]
+        for (start, size), mask in zip(chunks, predecessors, strict=True):
+            end = start + size
+            reached[end] = reached.get(end, 0) | mask
+            waiting[end] += 1
+
+    for chosen in selections:
+        if chosen.bit_count() < 2:
+            continue
+        candidates = []
+        while chosen:
+            bit = chosen & -chosen
+            if (options := groups(bit.bit_length() - 1)) is not None:
+                candidates.append(options)
+            chosen ^= bit
+        if not _glm_disjoint_prefill_groups_fit(population, candidates):
+            return False
+    return True
+
+
+def _glm_project_prefill_groups(
+    groups: set[tuple[int, ...]], covered: list[set[int]], other: list[set[int]]
+) -> set[tuple[int, ...]] | None:
+    """Which full-prompt lengths could belong to the chunks covering this offset?"""
+    if not other:
+        return groups
+    options = set()
+    examined = 0
+    for group in groups:
+        subsets = _glm_bounded_prompt_subsets(list(group), len(covered))
+        if subsets is None:
+            return None
+        lengths = Counter(group)
+        for subset in subsets:
+            examined += 1
+            if examined > math.comb(MAX_BATCH, 2):
+                return None
+            if subset in options or _glm_matched_slots(covered, subset) != len(covered):
+                continue
+            remaining = list((lengths - Counter(subset)).elements())
+            if _glm_matched_slots(other, remaining) == len(other):
+                options.add(subset)
+    return options
+
+
+def _glm_measured_prefill_groups(
+    population: Counter[int], choices: list[set[int]], variance: float
+) -> tuple[list[int], set[tuple[int, ...]] | None]:
+    if variance == 0:
+        return [], {
+            (p,) * len(choices)
+            for p, n in population.items()
+            if n >= len(choices) and all(p in group for group in choices)
+        }
+    pool = sorted((population & Counter(p for group in choices for p in group)).elements())
+    known, _, subsets = _glm_prefill_subsets(pool, choices)
+    return known, None if subsets is None else set(_glm_matching_prefill_groups(subsets, known, choices, variance))
+
+
+def _glm_prefill_slot_lengths(options: set[tuple[int, ...]], choice: set[int], other: list[set[int]]) -> set[int]:
+    if all(peer == choice for peer in other):
+        return {p for group in options if all(p in choice for p in group) for p in group}
+    projected = _glm_project_prefill_groups(options, [choice], other)
+    return choice if projected is None else {p for (p,) in projected}
+
+
+@dataclass
+class _GlmPrefillOffset:
+    sources: list[set[int]]
+    targets: list[set[int]]
+    edges: list[set[int]]
+    parents: list[set[int]]
+    arriving: dict[int, int]
+    departing: dict[int, int]
+
+
+def _glm_routed_prefill_variance_fits(
+    choices: list[set[int]], variance: float, population: Counter[int], offsets: list[_GlmPrefillOffset]
+) -> bool:
+    """Each measured slot inherits and passes on its length through distinct requests at both offsets."""
+    count = len(choices)
+    directions: list[list[tuple[set[int], set[int]]]] = [[], []]
+    covered: list[set[int]] = [set(), set()]
+    next_exit = MAX_BATCH
+    for offset in offsets:
+        for side, (sources, edges, inside) in enumerate(
+            ((offset.sources, offset.edges, offset.departing), (offset.targets, offset.parents, offset.arriving))
+        ):
+            if not inside:
+                continue
+            covered[side].update(inside.values())
+            for lengths, candidates in zip(sources, edges, strict=True):
+                reachable = set().union(*(choices[inside[k]] for k in candidates if k in inside))
+                directions[side].append((lengths & reachable, {next_exit + k for k in candidates - inside.keys()}))
+        next_exit += len(offset.sources)
+    for routes, slots in zip(directions, covered, strict=True):
+        if routes:
+            routes.extend((group, set()) for j, group in enumerate(choices) if j not in slots)
+    _, groups = _glm_measured_prefill_groups(population, choices, variance)
+    budget = math.comb(MAX_BATCH, 2)
+
+    def fits(group: tuple[int, ...]) -> bool:
+        # This relaxation forgets which physical slot supplied a length, but still
+        # reserves one distinct measured copy or one distinct outside exit per arrival.
+        for routes in directions:
+            copies = [exits | {j for j, p in enumerate(group) if p in allowed} for allowed, exits in routes]
+            if len(_glm_slot_matching(copies)) != len(routes):
+                return False
+        remaining = Counter(group)
+        order = sorted(range(count), key=lambda j: len(choices[j] & remaining.keys()))
+        assigned: dict[int, int] = {}
+
+        def place(index: int) -> bool:
+            nonlocal budget
+            unused = {p for p in remaining if remaining[p]}
+            options = [{assigned[j]} if j in assigned else allowed & unused for j, allowed in enumerate(choices)]
+            for offset in offsets:
+                # If both sides touch this forward, they must use the same offset
+                # matching. Other measured slots may belong to different offsets.
+                left = [
+                    options[offset.arriving[r]] if r in offset.arriving else src for r, src in enumerate(offset.sources)
+                ]
+                right = [
+                    options[offset.departing[k]] if k in offset.departing else dst
+                    for k, dst in enumerate(offset.targets)
+                ]
+                edges = [
+                    {k for k in candidates if not source.isdisjoint(right[k])}
+                    for source, candidates in zip(left, offset.edges, strict=True)
+                ]
+                if len(_glm_slot_matching(edges)) != len(left):
+                    return False
+            if index == count:
+                return True
+            j = order[index]
+            available = sorted(options[j])
+            for p in available:
+                if len(available) > 1:
+                    if not budget:
+                        return True  # Still ambiguous within the bounded forward search.
+                    budget -= 1
+                assigned[j] = p
+                remaining[p] -= 1
+                possible = place(index + 1)
+                remaining[p] += 1
+                del assigned[j]
+                if possible:
+                    return True
+            return False
+
+        return place(0)
+
+    if groups is not None:
+        return any(fits(group) for group in groups)
+
+    # An arrival whose reachable lengths all belong to a set must use one of
+    # those lengths unless it takes an outside exit. Other arrivals can share
+    # the same possible exit, but only one of them can actually depart there.
+    pool = set.union(*choices)
+    scopes = {frozenset(group) for routes in directions for group, _ in routes if group and group != pool}
+    minimum = {}
+    for scope in scopes:
+        for routes in directions:
+            restricted = [exits for group, exits in routes if group <= scope]
+            needed = len(restricted) - len(_glm_slot_matching(restricted))
+            if needed:
+                minimum[scope] = max(needed, minimum.get(scope, 0))
+    fixed = [{next(iter(scope))} for scope, n in minimum.items() if len(scope) == 1 for _ in range(n)]
+    combined = fixed.copy()
+    bounds_to_check = [combined]
+    for scope, n in sorted(minimum.items(), key=lambda item: len(item[0])):
+        if len(scope) > 1:
+            # Disjoint demands need different copies. For overlapping length
+            # sets, credit every copy that could already satisfy this demand.
+            separate = fixed.copy()
+            for required in (combined, separate):
+                credited = sum(not scope.isdisjoint(group) for group in required)
+                required.extend([set(scope)] * max(0, n - credited))
+            bounds_to_check.append(separate)
+    for required in bounds_to_check:
+        if len(required) > count:
+            return False
+        bounds = required + [pool] * (count - len(required))
+        _, narrow = _glm_measured_prefill_groups(population, bounds, variance)
+        if narrow is not None:
+            # The narrowed choices give a superset of every genuine assignment.
+            return any(fits(group) for group in narrow)
+        if not _glm_variance_possible(sorted(population.elements()), count, variance, choices=bounds):
+            return False
+    return True
+
+
+def _glm_prefill_request_spans(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    domains: list[list[set[int]]],
+    arrivals: dict[int, list[tuple[int, int]]],
+    departures: dict[int, list[tuple[int, int]]],
+    initial: Counter[int],
+    population: Counter[int],
+) -> tuple[list[list[int]], list[set[int]], list[range], list[list[int]]] | None:
+    domains = [row.copy() for row in domains]
+    previous = {}
+    starts = {}
+    stops = {}
+    measured_offsets: dict[int, list[_GlmPrefillOffset]] = {}
+    for offset in arrivals.keys() | departures.keys():
+        incoming = arrivals.get(offset, [])
+        outgoing = departures.get(offset, [])
+        # Each visit to this offset has one source and one destination. A cached
+        # start can supply any later chunk. A request may stop only at its full length.
+        sources = [domains[i][j] for i, j in incoming] + [set(population)] * initial[offset]
+        targets = [domains[i][j] for i, j in outgoing] + [{offset}] * population[offset]
+        if len(sources) != len(targets):
+            return None
+        source_steps = [i for i, _ in incoming] + [-1] * initial[offset]
+        target_steps = [i for i, _ in outgoing] + [len(steps)] * population[offset]
+        edges = [
+            {
+                k
+                for k, target in enumerate(targets)
+                if source_steps[r] < target_steps[k] and not source.isdisjoint(target)
+            }
+            for r, source in enumerate(sources)
+        ]
+        supported = _glm_supported_slots(edges)
+        if supported is None:
+            return None
+        parents: list[set[int]] = [set() for _ in targets]
+        for r, options in enumerate(supported):
+            for k in options:
+                parents[k].add(r)
+            if r < len(incoming):
+                i, j = incoming[r]
+                domains[i][j] = sources[r].intersection(set.union(*(targets[k] for k in options)))
+                # Until the earliest possible departure this copy is distinct from
+                # every other request. A completed prompt cannot be used again.
+                stops[i, j] = min(target_steps[k] for k in options)
+                if len(options) == 1 and (k := next(iter(options))) < len(outgoing):
+                    previous[outgoing[k]] = incoming[r]
+        for (i, j), origins in zip(outgoing, parents, strict=False):
+            domains[i][j] = domains[i][j].intersection(set.union(*(sources[r] for r in origins)))
+            starts[i, j] = 0 if all(r >= len(incoming) for r in origins) else i
+
+        measured = {
+            i
+            for positions, owners, peers in ((outgoing, parents, sources), (incoming, supported, targets))
+            for (i, j), candidates in zip(positions, owners, strict=False)
+            if len(steps[i][0]) > 1 and any(not domains[i][j] <= peers[k] for k in candidates)
+        }
+        for i in measured:
+            arriving = {r: j for r, (step, j) in enumerate(incoming) if step == i}
+            departing = {k: j for k, (step, j) in enumerate(outgoing) if step == i}
+            measured_offsets.setdefault(i, []).append(
+                _GlmPrefillOffset(sources, targets, supported, parents, arriving, departing)
+            )
+
+    for i, offsets in measured_offsets.items():
+        if not _glm_routed_prefill_variance_fits(domains[i], steps[i][2], population, offsets):
+            return None
+
+    lengths: list[set[int]] = []
+    spans: list[range] = []
+    forwards: list[list[int]] = []
+    slots: list[list[int]] = []
+    for i, (chunks, _, _) in enumerate(steps):
+        active = []
+        for j, choice in enumerate(domains[i]):
+            if (parent := previous.get((i, j))) is None:
+                request = len(lengths)
+                lengths.append(choice)
+                spans.append(range(starts[i, j], stops[i, j]))
+                forwards.append([])
+            else:
+                h, k = parent
+                request = slots[h][k]
+                spans[request] = range(spans[request].start, stops[i, j])
+                lengths[request] = lengths[request] & choice
+            if not lengths[request]:
+                return None
+            if len(chunks) > 1:
+                forwards[request].append(i)
+            active.append(request)
+        slots.append(active)
+    return slots, lengths, spans, forwards
+
+
+def _glm_linked_prefill_lengths_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int], population: Counter[int]
+) -> bool:
+    """A request with a known continuation keeps its prompt length across those forwards."""
+    arrivals: dict[int, list[tuple[int, int]]] = {}
+    departures: dict[int, list[tuple[int, int]]] = {}
+    for i, (chunks, _, _) in enumerate(steps):
+        for slot, (start, size) in enumerate(chunks):
+            departures.setdefault(start, []).append((i, slot))
+            arrivals.setdefault(start + size, []).append((i, slot))
+
+    pool = list(population.elements())
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def available_lengths(choices: tuple[frozenset[int], ...]) -> list[set[int]] | None:
+        supported = _glm_supported_slots([{k for k, p in enumerate(pool) if p in group} for group in choices])
+        return None if supported is None else [{pool[k] for k in options} for options in supported]
+
+    def available(request: int, p: int) -> bool:
+        return all(occupied[i][p] < population[p] for i in spans[request])
+
+    def reserve(request: int, p: int, count: int) -> None:
+        for i in spans[request]:
+            occupied[i][p] += count
+
+    domains = [choices for _, choices, _ in steps]
+    while True:
+        runs = _glm_prefill_request_spans(steps, domains, arrivals, departures, initial, population)
+        if runs is None:
+            return False
+        slots, lengths, spans, forwards = runs
+        for i, active in enumerate(slots):
+            if len(active) == 1:
+                continue
+            row = [lengths[r] for r in active]
+            _, options = _glm_measured_prefill_groups(population, row, steps[i][2])
+            if options == set():
+                return False
+            if options is not None:
+                # Slots with the same domain are interchangeable within this measurement.
+                projected = {}
+                for j, r in enumerate(active):
+                    if len(row[j]) > 1:
+                        key = frozenset(row[j])
+                        if key not in projected:
+                            projected[key] = _glm_prefill_slot_lengths(options, row[j], row[:j] + row[j + 1 :])
+                        lengths[r] = projected[key]
+
+        # Overlapping chains occupy distinct requests even when their measurements
+        # only narrow them to several lengths sharing a limited number of copies.
+        live: list[list[int]] = [[] for _ in steps]
+        for request, span in enumerate(spans):
+            for i in span:
+                live[i].append(request)
+        for active in live:
+            choices = tuple(frozenset(lengths[r]) for r in active)
+            possible_lengths = available_lengths(choices)
+            if possible_lengths is None:
+                return False
+            for r, options in zip(active, possible_lengths, strict=True):
+                lengths[r] = options
+
+        narrowed = [[lengths[r] for r in active] for active in slots]
+        if narrowed == domains:
+            break
+        # Each pass removes lengths. A newly forced length can identify the next chunk
+        # at a shared offset, including after an intervening singleton forward.
+        domains = narrowed
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def groups(i: int) -> set[tuple[int, ...]] | None:
+        return _glm_measured_prefill_groups(population, [lengths[r] for r in slots[i]], steps[i][2])[1]
+
+    if not _glm_disjoint_prefill_forwards_fit(steps, initial, population, groups):
+        return False
+
+    occupied: list[Counter[int]] = [Counter() for _ in steps]
+    for request, choices in enumerate(lengths):
+        if len(choices) == 1:
+            reserve(request, next(iter(choices)), 1)
+
+    assigned: dict[int, set[int]] = {}
+
+    def possible(request: int) -> set[int]:
+        choices = lengths[request]
+        for i in forwards[request]:
+            if (options := groups(i)) is not None:
+                other = [assigned.get(r, lengths[r]) for r in slots[i] if r != request]
+                choices = _glm_prefill_slot_lengths(options, choices, other)
+                if not choices:
+                    break
+        return choices
+
+    # Only requests shared by measurements still need a joint assignment. Each
+    # measured component has its own search budget and uses the remaining prompt copies.
+    pending = {r for r in range(len(lengths)) if len(lengths[r]) > 1 and len(forwards[r]) > 1}
+    while pending:
+        component = [pending.pop()]
+        for request in component:
+            for i in forwards[request]:
+                neighbours = pending.intersection(slots[i])
+                component.extend(neighbours)
+                pending.difference_update(neighbours)
+        component.sort(key=lambda r: len(possible(r)))
+        remaining = math.comb(MAX_BATCH, 2)
+
+        def fits(index: int) -> bool:
+            nonlocal remaining
+            if index == len(component):
+                return True
+            request = component[index]
+            for p in possible(request):
+                if not remaining:
+                    return True  # The larger anonymous component remains ambiguous.
+                remaining -= 1
+                if not available(request, p):
+                    continue
+                assigned[request] = {p}
+                reserve(request, p, 1)
+                compatible = fits(index + 1)
+                reserve(request, p, -1)
+                if compatible:
+                    return True
+            assigned.pop(request, None)
+            return False
+
+        if not fits(0):
+            return False
+        assigned.clear()
+    return True
+
+
+def _glm_continuing_prefill_variances_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    initial: Counter[int],
+    measured: Callable[[int], tuple[Counter[int], set[tuple[int, ...]] | None]],
+) -> bool:
+    waiting = initial.copy()
+    remaining = Counter(start for chunks, _, _ in steps for start, _ in chunks)
+    # Keep only earlier forwards that every request waiting at an offset is known to have taken.
+    # For each such forward retain the chunk slots that could have reached this offset.
+    earlier: dict[int, dict[int, set[int]]] = {}
+    ranges: dict[int, tuple[float, float]] = {}
+    survivors: dict[int, tuple[list[set[int]], set[tuple[int, ...]]]] = {}
+
+    def continuing_groups(i: int) -> set[tuple[int, ...]] | None:
+        return survivors[i][1] if i in survivors else measured(i)[1]
+
+    for index, (chunks, choices, variance) in enumerate(steps):
+        remaining.subtract(start for start, _ in chunks)
+        ends = [start + width for start, width in chunks]
+        # A chunk can finish at another request's continuation offset. Reserve only lengths
+        # forced by its reachable prompts or by too few later starts for all arrivals to continue.
+        finished = Counter(end for end, lengths in zip(ends, choices, strict=True) if lengths == {end})
+        for end, count in Counter(ends).items():
+            if count > remaining[end]:
+                finished[end] = max(finished[end], count - remaining[end])
+        parents = [earlier.get(start, {}) for start, _ in chunks]
+        same = {i for i in set(parents[0]).intersection(*parents[1:]) if len(steps[i][0]) == len(chunks)}
+        if same:
+            low = min(variance, *(ranges[i][0] for i in same))
+            high = max(variance, *(ranges[i][1] for i in same))
+            # Both independent Welford measurements can differ from the same true variance by 1e-9.
+            if not math.isclose(low, high, rel_tol=2e-9):
+                return False
+            for i in same:
+                ranges[i] = low, high
+            if finished:
+                ranges[index] = low, high
+        else:
+            ranges[index] = variance, variance
+
+        origins = set().union(*parents) - same
+        if origins:
+            _, current = measured(index)
+            if current is not None:
+                previous = {i: groups for i in origins if (groups := continuing_groups(i)) is not None}
+                origins_for_chunk = [
+                    {
+                        i: (slots, steps[i][1], survivors[i][0] if i in survivors else [])
+                        for i, slots in route.items()
+                        if i in previous
+                    }
+                    for route in parents
+                ]
+                if not _glm_prefill_origins_fit(current, choices, origins_for_chunk, previous):
+                    return False
+
+        waiting.subtract(start for start, _ in chunks)
+        for slot, (end, route) in enumerate(zip(ends, parents, strict=True)):
+            lineage = route if same and not finished else {**route, index: {slot}}
+            if waiting[end]:
+                old = earlier.get(end, {})
+                lineage = {i: old[i] | lineage[i] for i in old.keys() & lineage.keys()}
+            earlier[end] = lineage
+            waiting[end] += 1
+        earlier = {end: sources for end, sources in earlier.items() if waiting[end] and remaining[end] and sources}
+
+        # Earlier forwards that now cover the same live offsets remain together in every later chunk.
+        # When their sizes and possible prompt lengths agree, one representative can carry both variance extrema.
+        offsets: dict[int, list[int]] = {}
+        for end, sources in earlier.items():
+            for i in sources:
+                offsets.setdefault(i, []).append(end)
+        if finished and index in offsets and (groups := measured(index)[1]) is not None:
+            reserved = [
+                {j for j, end in enumerate(ends) if end == p and p in choices[j]} for p in sorted(finished.elements())
+            ]
+            survivors[index] = (
+                reserved,
+                {tuple((counts - finished).elements()) for counts in map(Counter, groups) if finished <= counts},
+            )
+        peers = {}
+        for i, live in offsets.items():
+            peers.setdefault((tuple(live), len(steps[i][0])), []).append(i)
+        redundant = set()
+        for candidates in peers.values():
+            if len(candidates) > 1:
+                observed = {}
+                for i in candidates:
+                    groups = continuing_groups(i)
+                    lengths = None if groups is None else frozenset(groups)
+                    # Equal-length slots may be reordered between forwards. Compare the choices
+                    # and live destinations of each slot without assigning request identities.
+                    live = offsets[i]
+                    reserved = survivors[i][0] if i in survivors else []
+                    slots = Counter(
+                        (
+                            frozenset(choice),
+                            tuple(end for end in live if j in earlier[end][i]),
+                            tuple(k for k, allowed in enumerate(reserved) if j in allowed),
+                        )
+                        for j, choice in enumerate(steps[i][1])
+                    )
+                    representative = observed.setdefault((lengths, frozenset(slots.items())), i)
+                    if representative != i:
+                        low, high = ranges[representative]
+                        ranges[representative] = min(low, ranges[i][0]), max(high, ranges[i][1])
+                        redundant.add(i)
+        if redundant:
+            for sources in earlier.values():
+                for i in sources.keys() & redundant:
+                    del sources[i]
+    return True
+
+
+def _glm_prefill_origin_matcher(
+    groups: list[Counter[int]],
+    origin: list[set[int]],
+    reserved: list[set[int]],
+    routes: list[set[int]],
+) -> Callable[[tuple[int, ...]], bool]:
+    """Can the shared lengths and their earlier peers occupy distinct slots in one measured group?"""
+    slots = range(len(origin))
+    restricted = bool(reserved) or (
+        any(len(route) < len(slots) for route in routes) and any(c != origin[0] for c in origin)
+    )
+    by_length = {p: {j for j in slots if p in origin[j]} for p in set.union(*origin)} if restricted else {}
+    budget = math.comb(MAX_BATCH, 2)
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def fits(selected: tuple[int, ...]) -> bool:
+        nonlocal budget
+        shared = Counter(selected)
+        for group in groups:
+            if shared <= group:
+                if not restricted or not budget:
+                    return True
+                budget -= 1
+                # Mark the copies used by the continuations. The other measured lengths and
+                # the guaranteed completions must still fit in the unoccupied origin slots.
+                assigned = [route & by_length[p] for route, p in zip(routes, selected, strict=True)]
+                other = [by_length[p] for p in (group - shared).elements()]
+                if _glm_matched_slots(assigned + other + reserved, slots) == len(slots):
+                    return True
+        return False
+
+    return fits
+
+
+def _glm_prefill_origins_fit(
+    current: set[tuple[int, ...]],
+    choices: list[set[int]],
+    parents: list[dict[int, tuple[set[int], list[set[int]], list[set[int]]]]],
+    previous: dict[int, set[tuple[int, ...]]],
+) -> bool:
+    """Each continuing chunk keeps one prompt length across all the earlier forwards it must have taken."""
+    limit = math.comb(MAX_BATCH, 2)
+    constraints = []
+    eligible = choices.copy()
+    current_lengths = {p for group in current for p in group}
+    for origin, groups in previous.items():
+        slots = [i for i, sources in enumerate(parents) if origin in sources]
+        covered = [choices[i] for i in slots]
+        other = [group for group, sources in zip(choices, parents, strict=True) if origin not in sources]
+        selected = _glm_project_prefill_groups(current, covered, other)
+        prior = list(map(Counter, groups))
+        if (
+            selected is not None
+            and len(selected) * len(prior) <= limit
+            and not any(Counter(part) <= whole for whole in prior for part in selected)
+        ):
+            return False
+        routes = [parents[i][origin][0] for i in slots]
+        _, origin_choices, reserved = parents[slots[0]][origin]
+        fits = _glm_prefill_origin_matcher(prior, origin_choices, reserved, routes)
+        constraints.append((slots, fits))
+        allowed = {p for group in groups for p in group}
+        for i, route in zip(slots, routes, strict=True):
+            reachable = set().union(*(origin_choices[j] for j in route))
+            eligible[i] = eligible[i] & allowed & reachable & current_lengths
+        if len(slots) == 1:
+            (i,) = slots
+            eligible[i] = {p for p in eligible[i] if fits((p,))}
+    if not constraints:
+        return True
+
+    # A length that occurs once in the current multiset can serve only one of its chunks.
+    examined = 0
+    for group in current:
+        if _glm_matched_slots(eligible, group) != len(eligible):
+            continue
+        if all(len(slots) == 1 for slots, _ in constraints):
+            return True
+        lengths = Counter(group)
+        for assignment in product(*(choice & lengths.keys() for choice in eligible)):
+            examined += 1
+            if examined > limit:
+                return True  # Larger anonymous assignments remain ambiguous.
+            if Counter(assignment) != lengths:
+                continue
+            if all(fits(tuple(assignment[i] for i in slots)) for slots, fits in constraints):
+                return True
+    return False
+
+
+def _glm_distinct_slots(
+    slots: list[int], count: int, identity: Callable[[int], tuple[int, int]], start: int = 0
+) -> Iterable[tuple[int, ...]]:
+    """Choose one representative per multiset. Callers keep interchangeable slots adjacent."""
+    if not count:
+        yield ()
+    elif len(slots) - start == count:
+        yield tuple(slots[start:])
+    else:
+        for i in range(start, len(slots) - count + 1):
+            if i == start or identity(slots[i]) != identity(slots[i - 1]):
+                for rest in _glm_distinct_slots(slots, count - 1, identity, i + 1):
+                    yield (slots[i], *rest)
+
+
+def _glm_prefill_history_fits(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], requests: list[tuple[int, int]]
+) -> bool:
+    # A forward's variance couples all its reachable prompt lengths. Disjoint sets have no
+    # request in common, even when their chunks visit the same offset in different forwards.
+    groups = {prompt: prompt for prompt, _ in requests}
+    count = len(groups)
+    for _, choices, _ in steps:
+        touched = {groups[p] for group in choices for p in group}
+        if len(touched) == count:
+            return _glm_prefill_group_history_fits(steps, requests)
+        if len(touched) > 1:
+            representative = min(touched)
+            groups = {p: representative if group in touched else group for p, group in groups.items()}
+            count -= len(touched) - 1
+
+    by_group = {group: [] for group in groups.values()}
+    for step in steps:
+        by_group[groups[next(iter(step[1][0]))]].append(step)
+    return all(
+        _glm_prefill_group_history_fits(part, [request for request in requests if groups[request[0]] == group])
+        for group, part in by_group.items()
+    )
+
+
+def _glm_prefill_group_history_fits(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], requests: list[tuple[int, int]]
+) -> bool:
+    exact = _glm_trace_prefill_history(steps, requests)
+    if exact is not None:
+        return exact
+
+    # Flow conservation determines the occupied offsets before the first forward, even without request IDs.
+    population = Counter(prompt for prompt, _ in requests)
+    initial = population.copy()
+    for chunks, _, _ in steps:
+        initial.update(start for start, _ in chunks)
+        initial.subtract(start + size for start, size in chunks)
+    if any(n < 0 for n in initial.values()) or not _glm_linked_prefill_lengths_fit(steps, initial, population):
+        return False
+    waiting: dict[int, list[int]] = {}
+    for slot, start in enumerate(initial.elements()):
+        waiting.setdefault(start, []).append(slot)
+    groups = list(range(len(requests)))
+
+    def join(slots: list[int]) -> None:
+        linked = {groups[i] for i in slots}
+        if len(linked) > 1:
+            representative = min(linked)
+            groups[:] = [representative if g in linked else g for g in groups]
+
+    used = set()
+    forwards = []
+    for chunks, choices, _ in steps:
+        for start, count in Counter(start for start, _ in chunks).items():
+            waiting_here = waiting.get(start, [])
+            if len(waiting_here) < count:
+                return False
+            if not used.isdisjoint(waiting_here):
+                # Any waiting request can continue the earlier history. A fresh start at this offset
+                # is also interchangeable with those requests until the forward consumes all of them.
+                join(waiting_here)
+                used.update(waiting_here)
+        active = [waiting[start].pop() for start, _ in chunks]
+        used.update(active)
+        for (start, size), slot in zip(chunks, active, strict=True):
+            waiting.setdefault(start + size, []).append(slot)
+        # A chunk with a known final length contributes a constant to both measured moments.
+        join([i for i, lengths in zip(active, choices, strict=True) if len(lengths) > 1])
+        forwards.append(active)
+
+    if len(set(groups)) == 1:
+        return True
+    for group in set(groups):
+        part = []
+        fixed = {}
+        for (chunks, choices, variance), active in zip(steps, forwards, strict=True):
+            own = [j for j, i in enumerate(active) if groups[i] == group]
+            if not own:
+                continue
+            possible = [choices[j] for j in own]
+            if len(own) != len(active):
+                if all(len(lengths) == 1 for lengths in possible):
+                    variance = _glm_population_variance([next(iter(lengths)) for lengths in possible])
+                else:
+                    fixed[len(part)] = [next(iter(choices[j])) for j in range(len(active)) if j not in own]
+            part.append(([chunks[j] for j in own], possible, variance))
+        if part:
+            local = []
+            for end, slots in waiting.items():
+                count = sum(groups[i] == group for i in slots)
+                # Equal terminal lengths can have different stored prefixes. Give this part the most
+                # permissive eligible copies; a refusal then holds under every global allocation.
+                peers = sorted((item for item in requests if item[0] == end), reverse=True)
+                local.extend(peers[:count])
+            if _glm_trace_prefill_history(part, local, fixed) is False:
+                return False
+    return True
+
+
+def _glm_trace_prefill_history(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    requests: list[tuple[int, int]],
+    fixed: dict[int, list[int]] | None = None,
+) -> bool | None:
+    """Trace complete prompts back to their cached prefixes, returning None when ownership is ambiguous."""
+    requests = sorted(requests)
+    prompts, prefixes = zip(*requests, strict=True)
+    peers: dict[tuple[int, int], list[int]] = {}
+    for i, request in enumerate(requests):
+        peers.setdefault(request, []).append(i)
+
+    def rewind(state: tuple[int, ...], before: list[int], move: int, active: tuple[int, ...]):
+        if move == len(moves):
+            yield active, before
+            return
+        (end, start), count = moves[move]
+        # Only offsets present before rewinding this forward can supply its chunks.
+        slots = [i for i, offset in enumerate(state) if offset == end and before[i] == end]
+        for selected in _glm_distinct_slots(slots, count, requests.__getitem__):
+            for i in selected:
+                before[i] = start
+            yield from rewind(state, before, move + 1, active + selected)
+            for i in selected:
+                before[i] = end
+
+    positions = {prompts}
+    alternatives = math.comb(MAX_BATCH, 2) - 1
+    skipped = 0
+    for index in reversed(range(len(steps))):
+        chunks, _, variance = steps[index]
+        # Identical chunks have no order within a forward. Choose all requests taking the same move together.
+        moves = list(Counter((start + size, start) for start, size in chunks).items())
+        needed = Counter(start + size for start, size in chunks)
+
+        following = set()
+        for state in positions:
+            if not needed <= Counter(state):
+                continue
+            for active, before in rewind(state, list(state), 0, ()):
+                lengths = [prompts[i] for i in active]
+                if fixed:
+                    lengths.extend(fixed.get(index, ()))
+                if math.isclose(variance, _glm_population_variance(lengths), rel_tol=1e-9):
+                    predecessor = tuple(p for group in peers.values() for p in sorted(before[i] for i in group))
+                    if predecessor not in following:
+                        following.add(predecessor)
+                        if len(following) > alternatives + 1:
+                            return None
+                        continue
+                # Cap unsuccessful work across the history even when most choices fail the variance.
+                skipped += 1
+                if skipped > math.comb(MAX_BATCH, 2):
+                    return None
+        if not following:
+            return False
+        positions = following
+        # Only distinct predecessors compatible with the measurement cost an alternative.
+        alternatives -= len(following) - 1
+    return any(all(start <= prefix for start, prefix in zip(state, prefixes, strict=True)) for state in positions)
+
+
+def _glm_prefill_partitions_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    prompts: list[int],
+    requests: list[tuple[int, int]] | None = None,
+) -> bool:
+    """At each token offset a request can contribute at most one chunk across all recorded forwards."""
+    if len(steps) <= 1:
+        return True
+    population = Counter(prompts)
+    maximum = len(prompts) * _glm_population_variance(prompts)
+    # Flow conservation fixes how many requests started at each offset, including initial cache hits.
+    initial = population.copy()
+    for chunks, _, _ in steps:
+        initial.update(start for start, _ in chunks)
+        initial.subtract(start + n for start, n in chunks)
+    initial = +initial
+    seed_limits: dict[int, list[tuple[Counter[int], int]]] = {}
+    if requests and any(prefix < max(initial) for _, prefix in requests):
+        _, parents, origins, routes = _glm_prefill_routes([step[0] for step in steps], initial)
+        for limit in {prefix for _, prefix in requests if prefix < max(initial)}:
+            longer = Counter(end for end, prefix in requests if prefix > limit)
+            sources = {i: n for i, (start, n) in enumerate(initial.items()) if start <= limit}
+            eligible_starts = {start for start in initial if start <= limit}
+            counts = {}
+            for i, nodes in enumerate(routes):
+                at = tuple(sorted(nodes))
+                if at not in counts:
+                    # A single route needs reachability only. Its recorded origins already answer that query.
+                    if len(nodes) == 1:
+                        counts[at] = int(not origins[nodes[0]].isdisjoint(eligible_starts))
+                    else:
+                        counts[at] = _glm_prefill_route_count(parents, sources.copy(), nodes)
+                if counts[at] < len(nodes):
+                    seed_limits.setdefault(i, []).append((longer, counts[at]))
+
+    def fits_prefixes(step: int, group: Counter[int]) -> bool:
+        # A forward can contain only as many short-seeded requests as its incoming routes could carry.
+        return all((group - longer).total() <= capacity for longer, capacity in seed_limits.get(step, ()))
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def measured(step: int) -> tuple[Counter[int], set[tuple[int, ...]] | None]:
+        _, choices, variance = steps[step]
+        known, possible = _glm_measured_prefill_groups(population, choices, variance)
+        if possible is None:
+            return (Counter(known), None) if fits_prefixes(step, Counter(known)) else (Counter(), set())
+        if seed_limits:
+            possible = {group for group in possible if fits_prefixes(step, Counter(group))}
+        return _glm_common_lengths(possible) if possible else Counter(), possible
+
+    if any(measured(i)[1] == set() for i in seed_limits):
+        return False
+
+    def fits(active: dict[int, set[int]]) -> bool:
+        if sum(map(len, active.values())) > len(prompts):
+            return False
+        if all(len(steps[i][0]) == 1 for i in active):
+            # Each complete singleton has zero variance. Assign each one a distinct reachable prompt.
+            choices = [{group[0] for group in measured(i)[1] or ()} for i in active]
+            return _glm_matched_slots(choices, prompts) == len(choices)
+        # Only a complete forward contributes its measured sum of squared deviations to this bound.
+        observed = math.fsum(len(slots) * steps[i][2] for i, slots in active.items() if len(slots) == len(steps[i][1]))
+        if observed > maximum and not math.isclose(observed, maximum, rel_tol=1e-9):
+            return False
+        required: Counter[int] = Counter()
+        candidates = []
+        for i, slots in active.items():
+            _, choices, _ = steps[i]
+            covered = [choices[j] for j in slots]
+            other = [group for j, group in enumerate(choices) if j not in slots]
+            minimum, full = measured(i)
+            options = None if full is None else _glm_project_prefill_groups(full, covered, other)
+            if options is None:
+                # An unexamined population can still require more copies than the other chunks can take.
+                outside = Counter(p for group in other for p in group)
+                singletons = Counter(next(iter(group)) for group in covered if len(group) == 1)
+                required.update(singletons | (minimum - outside))
+            elif options:
+                required.update(_glm_common_lengths(options))
+                candidates.append(options)
+            else:
+                return False
+        return required <= population and _glm_disjoint_prefill_groups_fit(population, candidates)
+
+    starts: dict[int, list[tuple[int, int]]] = {}
+    ends: dict[int, list[tuple[int, int]]] = {}
+    for i, (chunks, _, _) in enumerate(steps):
+        for slot, (start, size) in enumerate(chunks):
+            chunk = (i, slot)
+            starts.setdefault(start, []).append(chunk)
+            ends.setdefault(start + size, []).append(chunk)
+    active: dict[int, set[int]] = {}
+    for offset in sorted(starts.keys() | ends.keys()):
+        if len(active) > 1 and not fits(active):
+            return False
+        # Half-open chunk intervals allow a request to resume exactly at its previous end.
+        for i, slot in ends.get(offset, ()):
+            active[i].remove(slot)
+            if not active[i]:
+                del active[i]
+        for i, slot in starts.get(offset, ()):
+            active.setdefault(i, set()).add(slot)
+    return _glm_continuing_prefill_variances_fit(steps, initial, measured)
+
+
+def _glm_decode_slots_after(
+    available: Counter[tuple[int, int]],
+    population: Counter[int],
+    count: int,
+    observed: dict | None,
+    *,
+    first_age: int,
+    read_slots: list[list[tuple[set[int], set[int]]]] | None = None,
+) -> Counter[tuple[int, int]] | None:
+    """Consume distinct first or second reads, retaining all possibilities allowed by the observations."""
+    contexts: Counter[int] = Counter()
+    for (prompt, advance), n in available.items():
+        contexts[prompt + advance] += n
+    slots = contexts.total()
+    if count > slots:
+        return None
+    lower = Counter({p: max(0, count - (slots - n)) for p, n in contexts.items()})
+    upper = Counter({p: min(n, count) for p, n in contexts.items()})
+    if observed is not None:
+        lengths = sorted(contexts.elements())
+        total, variance = observed["sum_decode_kv_tokens"], observed["var_decode_kv_tokens"]
+        groups = _glm_prompt_subsets(lengths, count)
+        if groups is not None:
+            # These two moments determine the context histogram for up to three lengths,
+            # including all first/second steps of a balanced decode batch.
+            matched = False
+            for group in groups:
+                if sum(group) == total and math.isclose(_glm_population_variance(group), variance, rel_tol=1e-9):
+                    frequencies = Counter(group)
+                    lower = lower & frequencies if matched else frequencies
+                    upper = upper | frequencies if matched else frequencies
+                    matched = True
+            if not matched:
+                return None
+        elif not _glm_variance_possible(lengths, count, variance, total=total):
+            return None
+    if read_slots is not None:
+        # Every feasible histogram contains the lower counts. The remaining slots can use
+        # any context whose upper count exceeds its lower count.
+        choices = [{p} for p in lower.elements()] + [set(upper - lower)] * (count - lower.total())
+        read_slots.append(
+            [
+                (
+                    {p for p, age in available if age == 0 and p in group},
+                    {p for p, age in available if age == 1 and p + 1 in group},
+                )
+                for group in choices
+            ]
+        )
+    # A first and a second decode can have the same context. Preserve either assignment
+    # unless the recorded output forces consumption of that particular state.
+    following = available.copy()
+    for (prompt, advance), n in available.items():
+        context = prompt + advance
+        following[prompt, advance] -= max(0, lower[context] - (contexts[context] - n))
+        if advance == first_age:
+            following[prompt, 1 - first_age] += min(n, upper[context])
+    return Counter({state: min(n, population[state[0]]) for state, n in following.items() if n > 0})
+
+
+def _glm_decode_successors_fit(reads: list[tuple[int, dict | None]], population: Counter[int]) -> bool:
+    # At the end all requests have finished. An earlier first read can use only a request whose
+    # second read was possible in a strictly later output, including any unobserved mixed decodes.
+    available = Counter({(p, 1): n for p, n in population.items()})
+    for count, observed in reversed(reads):
+        following = _glm_decode_slots_after(available, population, count, observed, first_age=1)
+        if following is None:
+            return False
+        available = following
+    return True
+
+
+def _glm_decode_reads_have_partners(read_slots: list[list[tuple[set[int], set[int]]]]) -> bool:
+    """Every first read needs a distinct later second read of the same prompt length, and vice versa."""
+    partners: list[set[int]] = []
+    earlier: list[set[int]] = []
+    for step in read_slots:
+        for _, second in step:
+            candidates = {i for i, first in enumerate(earlier) if not first.isdisjoint(second)}
+            for i in candidates:
+                partners[i].add(len(partners))
+            partners.append(candidates)
+        earlier.extend(first for first, _ in step)
+    # Any real assignment pairs all slots. Anonymous overlapping contexts can admit other matchings.
+    return _glm_matched_slots(partners, range(len(partners))) == len(partners)
+
+
+def _glm_balanced_decode_extremes(count: int, observed: dict, low: int) -> tuple[int, int] | None:
+    # Balanced prompts read low, low+1 or low+2 tokens. The two moments fix all three counts.
+    excess = observed["sum_decode_kv_tokens"] - count * low
+    for highest in range(max(0, excess - count), min(count, excess // 2) + 1):
+        variance = (count * (excess + 2 * highest) - excess**2) / count**2
+        if math.isclose(variance, observed["var_decode_kv_tokens"], rel_tol=1e-9):
+            return count - excess + highest, highest
+    return None
+
+
+def _glm_balanced_decode_reads_fit(reads: list[tuple[int, dict | None, int, int]], low: int) -> bool:
+    """Follow first and second read counts for the two prompt lengths. Requests of one length are interchangeable."""
+    states = {(0, 0, 0, 0)}
+    for count, observed, short_ready, long_ready in reads:
+        extremes = _glm_balanced_decode_extremes(count, observed, low) if observed is not None else None
+        if observed is not None and extremes is None:
+            return False
+        following = set()
+        for first_short, second_short, first_long, second_long in states:
+            new_short, old_short = short_ready - first_short, first_short - second_short
+            new_long, old_long = long_ready - first_long, first_long - second_long
+            # Short first reads and long second reads have unique contexts. In a mixed step both are unknown.
+            short_counts = (
+                (extremes[0],)
+                if extremes
+                else range(max(0, count - old_short - new_long - old_long), min(count, new_short) + 1)
+            )
+            for short in short_counts:
+                left = count - short
+                long_counts = (
+                    (extremes[1],) if extremes else range(max(0, left - old_short - new_long), min(left, old_long) + 1)
+                )
+                for long in long_counts:
+                    if short > new_short or long > old_long:
+                        continue
+                    middle = left - long
+                    # The middle context can be a short second read or a long first read. Only earlier steps
+                    # can supply the first read of a request that finishes in this step.
+                    for second in range(max(0, middle - new_long), min(middle, old_short) + 1):
+                        following.add(
+                            (
+                                first_short + short,
+                                second_short + second,
+                                first_long + middle - second,
+                                second_long + long,
+                            )
+                        )
+        if not following:
+            return False
+        states = following
+    return True
+
+
+def _glm_completed_prompts(
+    chunks: list[list[list[int]]], lengths_by_chunk: list[list[set[int]]], population: Counter[int]
+) -> list[Counter[int]]:
+    """Upper bound on completed prompts of each length after each preparation forward."""
+    waiting = population.copy()
+    limits = [population.copy()]
+    for step in reversed(chunks):
+        # A completed prompt stays at its terminal offset. Later departures need requests that
+        # have not finished, and the arrivals in that same forward cannot supply those departures.
+        waiting.subtract(start + n for start, n in step)
+        limits.append(limits[-1] & waiting)
+        waiting.update(start for start, _ in step)
+    limits.reverse()
+
+    limits[0] = Counter()
+    for i, (step, choices) in enumerate(zip(chunks, lengths_by_chunk, strict=True)):
+        ends = (start + n for start, n in step)
+        arrivals = Counter(end for end, possible in zip(ends, choices, strict=True) if end in possible)
+        limits[i + 1] &= limits[i] + arrivals
+    return limits
+
+
+def _glm_decode_member_range(values: list[int], count: int, total: int) -> range:
+    # Any member and its count - 1 partners must reach total, even with the largest or smallest partners.
+    partners = count - 1
+    return range(total - sum(values[len(values) - partners :]), total - sum(values[:partners]) + 1)
+
+
+def _glm_split_decode_sum_possible(values: list[int], count: int, total: int) -> bool:
+    """Bound the sum for every number of selected contexts above the largest gap in sorted values."""
+    if not count or count == len(values):
+        return total == (sum(values) if count else 0)
+    split = max(range(1, len(values)), key=lambda i: values[i] - values[i - 1])
+    low, high = values[:split], values[split:]
+    for n in range(max(0, count - len(high)), min(count, len(low)) + 1):
+        m = count - n
+        if sum(low[:n]) + sum(high[:m]) <= total <= sum(low[len(low) - n :]) + sum(high[len(high) - m :]):
+            return True
+    return False
+
+
+def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter[int]]], prompts: list[int]) -> bool:
+    """Keep first and second reads on the same request across small unbalanced dispatches."""
+    prompts = sorted(prompts)
+    slots: dict[int, list[int]] = {}
+    for i, prompt in enumerate(prompts):
+        slots.setdefault(prompt, []).append(i)
+    states = {(0,) * len(prompts)}
+    uncertain = set()
+    for count, observed, ready in reads:
+        prepared = [i for p, group in slots.items() for i in group[: ready[p]]]
+        allowed_contexts = None
+        if observed is not None:
+            # One context's squared distance from the mean is at most (count - 1) times
+            # the population variance. In particular, zero variance fixes every read.
+            total = observed["sum_decode_kv_tokens"]
+            max_squared = count**2 * (count - 1) * observed["var_decode_kv_tokens"]
+            allowed_contexts = {
+                p + age
+                for p in slots
+                for age in (0, 1)
+                if (squared := (count * (p + age) - total) ** 2) <= max_squared
+                or math.isclose(squared, max_squared, rel_tol=1e-9)
+            }
+        possible = {
+            p
+            for p in slots
+            if ready[p] and (allowed_contexts is None or p in allowed_contexts or p + 1 in allowed_contexts)
+        }
+        if uncertain.isdisjoint(possible):
+            following = _glm_decode_step_states(states, prepared, slots, prompts, count, observed, allowed_contexts)
+            if following is not None:
+                if not following:
+                    return False
+                states = following
+                continue
+
+        # This forward exceeded the search bound or can use a request with unknown age. Only those
+        # requests lose their exact history. Disjoint later reads still start from their known ages.
+        uncertain.update(possible)
+        if len(uncertain) == len(slots):
+            return True
+        states = {tuple(0 if p in uncertain else a for p, a in zip(prompts, ages, strict=True)) for ages in states}
+    return True
+
+
+def _glm_decode_step_states(
+    states: set[tuple[int, ...]],
+    prepared: list[int],
+    slots: dict[int, list[int]],
+    prompts: list[int],
+    count: int,
+    observed: dict | None,
+    allowed_contexts: set[int] | None,
+) -> set[tuple[int, ...]] | None:
+    following = set()
+    examined = 0
+    for ages in states:
+        eligible = [
+            i
+            for i in prepared
+            if ages[i] < 2 and (allowed_contexts is None or prompts[i] + ages[i] in allowed_contexts)
+        ]
+        if len(eligible) < count:
+            continue
+        required = ()
+        if observed is not None:
+            total = observed["sum_decode_kv_tokens"]
+            values = sorted(prompts[i] + ages[i] for i in eligible)
+            if not sum(values[:count]) <= total <= sum(values[-count:]):
+                continue
+            if count < len(values):
+                # Both the selected and unselected slots have a known sum. At an extremum
+                # only ties can belong to either set, and their request ages still matter.
+                read = _glm_decode_member_range(values, count, total)
+                unused = _glm_decode_member_range(values, len(values) - count, sum(values) - total)
+                if math.comb(len(values), count) > math.comb(MAX_BATCH, 2):
+                    # An isolated outlier can leave a hole between the minimum and maximum attainable sums.
+                    read, unused = {v for v in values if v in read}, {v for v in values if v in unused}
+                    for value in set(values):
+                        others = values.copy()
+                        others.remove(value)
+                        if not _glm_split_decode_sum_possible(others, count - 1, total - value):
+                            read.discard(value)
+                        if not _glm_split_decode_sum_possible(others, count, total):
+                            unused.discard(value)
+                required = tuple(i for i in eligible if prompts[i] + ages[i] not in unused)
+                if len(required) > count or any(prompts[i] + ages[i] not in read for i in required):
+                    continue
+                eligible = [i for i in eligible if prompts[i] + ages[i] in read and prompts[i] + ages[i] in unused]
+        for selected in _glm_distinct_slots(eligible, count - len(required), lambda i: (prompts[i], ages[i])):
+            active = required + selected
+            examined += 1
+            if examined > math.comb(MAX_BATCH, 2):
+                return None
+            if observed is not None:
+                contexts = [prompts[i] + ages[i] for i in active]
+                if sum(contexts) != observed["sum_decode_kv_tokens"] or not math.isclose(
+                    _glm_population_variance(contexts), observed["var_decode_kv_tokens"], rel_tol=1e-9
+                ):
+                    continue
+            after = list(ages)
+            for i in active:
+                after[i] += 1
+            # Ready counts refer to the earliest slots of each length. Keep progressed peers first.
+            following.add(
+                tuple(age for group in slots.values() for age in sorted((after[i] for i in group), reverse=True))
+            )
+    return following
+
+
+def _glm_decode_steps_fit(
+    stage: dict,
+    counts: list[int],
+    prompts: list[int],
+    lengths_by_chunk: list[list[set[int]]],
+    completed_prompts: list[int],
+    offset: int,
+    *,
+    completed: list[Counter[int]] | None = None,
+) -> bool:
+    """Bound the first and second decodes available at each actual dispatch in this alignment."""
+    population = Counter(prompts)
+    if completed is None:
+        completed = _glm_completed_prompts(stage["prefill_chunks"], lengths_by_chunk, population)
+    consumed = 0
+    prepared = 0
+    available: Counter[tuple[int, int]] = Counter()
+    reads = []
+    read_slots = [] if prompts[-1] - prompts[0] > 1 else None
+    pure = {f["benchmark_sample"]["forward_index"] - offset: f["scheduled_requests"] for f in stage["fpms"]}
+    for output, tokens in enumerate(counts):
+        observed = pure.get(output)
+        step = [] if observed is not None else stage["prefill_chunks"][prepared]
+        ready = completed[prepared]
+        count = tokens - sum(n for _, n in step)
+        if count + consumed > 2 * min(ready.total(), completed_prompts[prepared]):
+            return False
+        consumed += count
+        if count:
+            reads.append((count, observed, ready))
+            following = _glm_decode_slots_after(
+                available, population, count, observed, first_age=0, read_slots=read_slots
+            )
+            if following is None:
+                return False
+            available = following
+        if observed is None:
+            prepared += 1
+            for end, n in (completed[prepared] - ready).items():
+                available[end, 0] += n
+    if not _glm_decode_successors_fit([(count, observed) for count, observed, _ in reads], population):
+        return False
+    if read_slots is None:
+        low = prompts[0]
+        return _glm_balanced_decode_reads_fit([(n, obs, ready[low], ready[low + 1]) for n, obs, ready in reads], low)
+    return _glm_decode_reads_have_partners(read_slots) and _glm_unbalanced_decode_reads_fit(reads, prompts)
+
+
 def _validate_glm_rejected_outputs(
     stage: dict,
     path: Path,
@@ -1099,11 +2659,17 @@ def _validate_glm_rejected_outputs(
     counts: list[int],
     chunks: list[tuple[int, int]],
     specs: list[list[int]],
+    seeds: list[int] | None = None,
 ) -> set[int | None]:
     """Match the producer's ordered FPMs and prefill chunks to the same positive scheduler outputs."""
     events = []
     decode = point["point_type"] == "decode"
     prompts = sorted(sum(parts) for parts in specs)
+    population = Counter(prompts)
+    requests = [(sum(parts), prefix) for parts, prefix in zip(specs, seeds, strict=True)] if seeds is not None else None
+    lengths_by_chunk = _glm_chunk_prompt_lengths(stage["prefill_chunks"], prompts, requests)
+    if any(not group for step in lengths_by_chunk for group in step):
+        raise ValueError(f"GLM rejected chunks cannot reach their prompts from the recorded cached prefixes: {path}")
     available_contexts = Counter(p + step for p in prompts for step in (0, 1)) if decode else Counter()
     remaining = 2 * point["batch_size"]
     if decode and sum(counts) - sum(low for low, _ in chunks) != remaining:
@@ -1113,7 +2679,8 @@ def _validate_glm_rejected_outputs(
     if not isinstance(stage.get("fpms"), list):
         raise ValueError(f"invalid GLM rejected forwards: {path}")
     all_advanced = False
-    for fpm in stage["fpms"]:
+    prefill_steps = []
+    for index, fpm in enumerate(stage["fpms"]):
         scheduled = fpm.get("scheduled_requests") if isinstance(fpm, dict) else None
         if not isinstance(scheduled, dict):
             raise ValueError(f"GLM rejected forward lacks its scheduled requests: {path}")
@@ -1136,11 +2703,13 @@ def _validate_glm_rejected_outputs(
             context = scheduled.get("sum_decode_kv_tokens")
             if type(context) is not int:
                 raise ValueError(f"GLM rejected decode context contradicts the recorded prompts: {path}")
-            base_total = context - decodes if all_advanced else context
-            if not _glm_decode_context_possible(prompts, decodes, base_total, first_step=all_advanced):
+            # When all reads are visible, the final forward can contain only terminal (p+1) reads.
+            terminal = all_advanced or remaining == 0
+            base_total = context - decodes if terminal else context
+            if not _glm_decode_context_possible(prompts, decodes, base_total, first_step=terminal):
                 raise ValueError(f"GLM rejected decode context contradicts the recorded prompts: {path}")
             if not _glm_variance_possible(
-                prompts, decodes, scheduled["var_decode_kv_tokens"], total=base_total, advance=not all_advanced
+                prompts, decodes, scheduled["var_decode_kv_tokens"], total=base_total, advance=not terminal
             ):
                 raise ValueError(f"GLM rejected decode variance contradicts its recorded prompts and context: {path}")
             # After a full-batch decode, every request that can still run is on its second decode step.
@@ -1156,8 +2725,13 @@ def _validate_glm_rejected_outputs(
                 available_contexts.subtract(p + offset for p in prompts)
             if any(value < 0 for value in available_contexts.values()):
                 raise ValueError(f"GLM rejected decode contexts contradict the remaining request steps: {path}")
-        elif not _glm_variance_possible(prompts, prefills, scheduled["var_prefill_length"]):
-            raise ValueError(f"GLM rejected prefill variance contradicts the recorded prompt lengths: {path}")
+        else:
+            choices = lengths_by_chunk[index]
+            possible = Counter(p for group in choices for p in group) & population
+            variance = scheduled["var_prefill_length"]
+            if not _glm_variance_possible(sorted(possible.elements()), prefills, variance, choices=choices):
+                raise ValueError(f"GLM rejected prefill variance contradicts the recorded prompt lengths: {path}")
+            prefill_steps.append((stage["prefill_chunks"][index], choices, variance))
         tokens = fresh + decodes
         sample = fpm.get("benchmark_sample")
         graph = sample.get("cudagraph") if isinstance(sample, dict) else None
@@ -1172,16 +2746,26 @@ def _validate_glm_rejected_outputs(
             raise ValueError(f"GLM rejected forward contradicts its dispatch or scheduled token count: {path}")
         forward = sample.get("forward_index") if isinstance(sample, dict) else None
         events.append((tokens, graph, forward))
+    if decode and remaining == 0:
+        # Every request reads p and p+1 once. Mixed forwards omit their decode observations.
+        metrics = [fpm["scheduled_requests"] for fpm in stage["fpms"]]
+        if sum(m["sum_decode_kv_tokens"] for m in metrics) != 2 * sum(prompts) + len(prompts):
+            raise ValueError(f"GLM rejected decode contexts contradict the two reads of each prompt: {path}")
+        # Subtract the reported means exactly. Apply the Welford tolerance only to the within-forward variances.
+        expected = sum(p**2 + (p + 1) ** 2 for p in prompts) - sum(
+            Fraction(m["sum_decode_kv_tokens"] ** 2, m["num_decode_requests"]) for m in metrics
+        )
+        observed = math.fsum(m["num_decode_requests"] * m["var_decode_kv_tokens"] for m in metrics)
+        if not math.isclose(observed, expected, rel_tol=1e-9):
+            raise ValueError(f"GLM rejected decode variance contradicts the two context reads of each prompt: {path}")
+        if any(type(forward) is not int for _, _, forward in events) and not _glm_decode_successors_fit(
+            [(m["num_decode_requests"], m) for m in metrics], population
+        ):
+            raise ValueError(f"GLM rejected decode contexts lack their later scheduler steps: {path}")
     receipts = stage["dispatches"]
     last_full = max((i for i, (tokens, _, _) in enumerate(events) if tokens == len(prompts)), default=-1)
-    completed_prompts = [0]
-    if decode:
-        # A decode request needs a prompt endpoint in an earlier preparation output. The chunks omit request IDs;
-        # cap each endpoint by the number of prompts of that length, including when a prompt spans several chunks.
-        pending = Counter(prompts)
-        for step in stage["prefill_chunks"]:
-            pending -= Counter(start + size for start, size in step)
-            completed_prompts.append(len(prompts) - pending.total())
+    completed = _glm_completed_prompts(stage["prefill_chunks"], lengths_by_chunk, population) if decode else []
+    completed_prompts = [ready.total() for ready in completed]
 
     def matches(event: int, output: int) -> bool:
         if event >= len(events):
@@ -1191,14 +2775,16 @@ def _validate_glm_rejected_outputs(
             return False
         if decode and tokens > completed_prompts[output - event]:
             return False
-        # A later full-batch decode needs every request still alive. Earlier decodes can only be first steps.
-        # At the first pure forward, earlier chunks that spent every token also leave every request unadvanced.
+        # A later full batch needs every request alive. Earlier decodes, or a first pure forward after
+        # preparation without mixed decodes, contain only first reads. The final output contains only second reads.
+        terminal = output == len(counts) - 1
         if decode and (
-            event < last_full
+            terminal
+            or event < last_full
             or (event == 0 and all(count == low for count, (low, _) in zip(counts[:output], chunks, strict=False)))
         ):
             scheduled = stage["fpms"][event]["scheduled_requests"]
-            context = scheduled["sum_decode_kv_tokens"]
+            context = scheduled["sum_decode_kv_tokens"] - (tokens if terminal else 0)
             if not _glm_decode_context_possible(
                 prompts, tokens, context, first_step=True
             ) or not _glm_variance_possible(prompts, tokens, scheduled["var_decode_kv_tokens"], total=context):
@@ -1219,6 +2805,10 @@ def _validate_glm_rejected_outputs(
             or (len(indices) > 1 or any(start < 0 for start in indices))
         ):
             raise ValueError(f"GLM rejected prefill forward contradicts its dispatch: {path}")
+        if not _glm_prefill_partitions_fit(prefill_steps, prompts, requests):
+            raise ValueError(f"GLM rejected prefill variances require the same prompt twice at one offset: {path}")
+        if requests is not None and not _glm_prefill_history_fits(prefill_steps, requests):
+            raise ValueError(f"GLM rejected prefill variances cannot match one chunk history per request: {path}")
         return indices or {None}
 
     # Each positive output is either a prefill/mixed step (one chunk list), or pure decode
@@ -1233,7 +2823,11 @@ def _validate_glm_rejected_outputs(
                 base = forward - output if type(forward) is int else offset
                 if (base is None or base >= 0) and (offset is None or base == offset):
                     following.add((chunk, base))
-            if chunk < len(chunks) and chunks[chunk][0] <= count <= chunks[chunk][1]:
+            if (
+                chunk < len(chunks)
+                and chunks[chunk][0] <= count <= chunks[chunk][1]
+                and count - chunks[chunk][0] <= completed_prompts[chunk]
+            ):
                 following.add((chunk + 1, offset))
         positions = following
     starts = {offset for chunk, offset in positions if chunk == len(chunks)}
@@ -1241,6 +2835,18 @@ def _validate_glm_rejected_outputs(
         raise ValueError(
             f"GLM rejected decode forwards or chunks contradict their dispatches or scheduled token counts: {path}"
         )
+    if all(type(forward) is int for _, _, forward in events):
+        starts = {
+            offset
+            for offset in starts
+            if _glm_decode_steps_fit(
+                stage, counts, prompts, lengths_by_chunk, completed_prompts, offset or 0, completed=completed
+            )
+        }
+        if not starts:
+            raise ValueError(
+                f"GLM rejected decode variance or context contradicts the recorded scheduler steps: {path}"
+            )
     return starts
 
 
@@ -1307,7 +2913,7 @@ def _glm_discarded_forwards(
         ):
             raise ValueError(f"{error}: discarded forward disagrees with its rank, point or sample index: {path}")
         wall = fpm["wall_time"]
-        if type(wall) not in (int, float) or not math.isfinite(wall) or wall < 0:
+        if type(wall) not in (int, float) or not 0 <= wall <= sys.float_info.max:
             raise ValueError(f"{error}: discarded forward lacks a valid wall time: {path}")
         timing = sample["timing"]
         start, completion = _forward_interval(timing, wall)
@@ -1359,7 +2965,10 @@ def _validate_glm_repetitions(
     seed = record.get("seed", {})
     if not isinstance(seed, dict):
         raise ValueError(f"{error}: invalid prefix seed evidence: {path}")
-    expected_specs, seeds = _glm_request_lengths(record, point, seed, block, path, balanced_decode, context_limit)
+    try:
+        expected_specs, seeds = _glm_request_lengths(record, point, seed, block, path, balanced_decode, context_limit)
+    except ValueError as cause:
+        raise ValueError(f"{error}: {cause}") from cause
     # The writer skips the seed stage when no request has a prefix to seed.
     start = seed.get("started_unix_ns")
     if "started_unix_ns" in seed and (type(start) is not int or start <= 0):
@@ -1380,19 +2989,23 @@ def _validate_glm_repetitions(
     rejected = record.get("rejected_repetitions", [])
     if not isinstance(rejected, list) or any(not isinstance(attempt, dict) for attempt in rejected):
         raise ValueError(f"{error}: invalid rejected repetitions: {path}")
+    if len(rejected) > _GLM_MAX_REJECTED_REPETITIONS:
+        raise ValueError(
+            f"{error}: exceeds the producer limit of {_GLM_MAX_REJECTED_REPETITIONS} rejected repetitions: {path}"
+        )
     discarded_forwards = {}
     for attempt in rejected:
+        if not isinstance(attempt.get("rejection_reason"), str) or not attempt["rejection_reason"].strip():
+            raise ValueError(f"{error}: discarded attempt lacks its rejection reason: {path}")
         counts = _glm_scheduled_counts(attempt, path)
         _glm_attempt_specs(attempt, point, expected_specs, seed, seeds, path)
         chunks = _validate_glm_chunks(
             attempt, path, point, counts=counts, expected=expected_specs, seeds=seeds, block=block
         )
-        starts = _validate_glm_rejected_outputs(attempt, path, point, counts, chunks, expected_specs)
+        starts = _validate_glm_rejected_outputs(attempt, path, point, counts, chunks, expected_specs, seeds)
         attempt_id = attempt.get("attempt")
         if type(attempt_id) is not int or attempt_id < 0 or attempt_id in discarded_forwards:
             raise ValueError(f"{error}: invalid or duplicate rejected attempt ID: {path}")
-        if not isinstance(attempt.get("rejection_reason"), str) or not attempt["rejection_reason"].strip():
-            raise ValueError(f"{error}: discarded attempt lacks its rejection reason: {path}")
         if attempt["rejection_reason"] != _glm_rejection_reason(attempt, point):
             raise ValueError(f"{error}: the recorded forwards do not support the rejection reason: {path}")
         discarded_forwards[attempt_id] = (starts, len(counts), _glm_discarded_forwards(attempt, point, rank, path))
@@ -1478,8 +3091,7 @@ def _validate_glm_repetitions(
                 or not _same(fpm.get("dp_rank"), rank)
                 or not _same(fpm.get("counter_id"), point["benchmark_id"])
                 or type(fpm.get("wall_time")) not in {int, float}
-                or not math.isfinite(fpm["wall_time"])
-                or fpm["wall_time"] <= 0
+                or not 0 < fpm["wall_time"] <= sys.float_info.max
                 or not isinstance(fpm.get("scheduled_requests"), dict)
                 or any(not _same(fpm["scheduled_requests"].get(key), value) for key, value in expected.items())
             ):
@@ -1546,7 +3158,11 @@ def _validate_glm_repetitions(
 
 
 def _validate_glm_provenance(
-    cell: FPMCell, payload: dict[str, Any], path: Path, *, producer_digests: dict[str, str] | None = None
+    cell: FPMCell,
+    payload: dict[str, Any],
+    path: Path,
+    *,
+    producer_digests: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Require the evidence that the GLM-5.3-Flash vLLM producer writes beside its graph-timed measurements.
 
@@ -2211,11 +3827,14 @@ def validate_native_collection(
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
     )
-    producer_digests = (
-        _producer_receipt(cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id)
-        if _glm_contract(cell)
-        else None
-    )
+    producer_digests = None
+    expected_hash_block = None
+    if _glm_contract(cell):
+        producer_digests = _producer_receipt(
+            cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id
+        )
+        memory = deployment.resources.runtime_memory if deployment is not None else None
+        expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None
@@ -2265,7 +3884,9 @@ def validate_native_collection(
             raise ValueError(f"native result is missing coverage/results/iteration_groups: {path}")
         if any(not isinstance(row, dict) or not isinstance(row.get("point"), dict) for row in rows):
             raise ValueError(f"native result has malformed result points: {path}")
-        evidence = _validate_execution_provenance(cell, payload, path, producer_digests=producer_digests)
+        evidence = _validate_execution_provenance(
+            cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
+        )
         # The validation above has proven that the artifact's mode is the mode of the cell's contract.
         execution_mode = payload.get("execution_mode") if evidence is not None else None
         if execution_mode == "eager":
@@ -2282,14 +3903,6 @@ def validate_native_collection(
             raise ValueError(f"native DP ranks disagree on input provenance: {path}")
         # One launch shares one scheduler configuration, so the ranks must agree on the checkpoint evidence of it.
         serving = payload.get("serving_config")
-        if execution_mode == "native_graph_policy" and deployment is not None:
-            memory = deployment.resources.runtime_memory
-            expected_block = memory.hash_block_size_tokens if memory is not None else None
-            if expected_block is not None and serving["hash_block_size"] != expected_block:
-                raise ValueError(
-                    f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
-                    f"expected {expected_block}, found {serving['hash_block_size']}: {path}"
-                )
         checkpoint = (
             serving.get("mamba_prefill_checkpoint", _NO_CHECKPOINT_EVIDENCE)
             if isinstance(serving, dict)

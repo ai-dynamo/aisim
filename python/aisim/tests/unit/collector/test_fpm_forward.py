@@ -4313,14 +4313,29 @@ def test_v41_truncated_native_artifact_raises_actionable_value_error(tmp_path, c
         aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
 
 
-def test_custom_profile_label_is_published_with_observed_runtime_provenance(tmp_path):
+@pytest.mark.parametrize("graph_policy", [False, True])
+def test_custom_profile_label_is_published_with_observed_runtime_provenance(tmp_path, graph_policy):
+    import pyarrow.parquet as pq
+
     plan, cell, cell_dir = _synthetic_plan_and_cell(tmp_path)
     plan.fpm_profile = True
-    plan.deployment_profile = lambda _cell: SimpleNamespace(backend_version="my-vllm-patch-3")
+    deployment = SimpleNamespace(backend_version="my-vllm-patch-3")
+    plan.deployment_profile = lambda _cell: deployment
+    if graph_policy:
+        # A generic model may report a native graph policy. Only the GLM producer
+        # compares its observed hash block with the accepted deployment's memory.
+        deployment.resources = SimpleNamespace(runtime_memory=SimpleNamespace(hash_block_size_tokens=16))
+        for path in (cell_dir / "raw").glob("*/benchmark*.json"):
+            payload = json.loads(path.read_bytes())
+            payload.update(execution_mode="native_graph_policy", serving_config={"hash_block_size": 32})
+            path.write_text(json.dumps(payload))
     rows = aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
     assert rows[0]["backend_version"] == "my-vllm-patch-3"
     assert rows[0]["runtime_backend_version"] == "0.24.0"
     assert rows[0]["latency_ms"] == pytest.approx(6.0)
+    parquet, metadata, skipped = write_formal_database(plan, rows, systems_root=tmp_path / "systems")
+    assert not skipped and validate_formal_database_commit(parquet, metadata, plan, required_cells=(cell,))
+    assert pq.read_table(parquet).to_pylist() == rows
 
 
 def test_explicit_label_without_profile_uses_native_precision_not_database_version(monkeypatch):
