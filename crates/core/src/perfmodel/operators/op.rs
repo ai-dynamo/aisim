@@ -231,6 +231,9 @@ pub enum Op {
     Qwen38Ple(crate::operators::qwen38::Qwen38PleOp),
     /// Qwen3.8-Flash-Next gated hyper-connection call site. Appended.
     Qwen38Hc(crate::operators::qwen38::Qwen38HcOp),
+    /// Qwen3.8-Flash-Next eager prefill host floor: the last context op; the
+    /// context walker combines it with the other ops' time. Appended.
+    Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -330,6 +333,7 @@ impl Op {
             Op::Qwen38Qsa(o) => o.weight_bytes(),
             Op::Qwen38Ple(o) => o.weight_bytes(),
             Op::Qwen38Hc(o) => o.weight_bytes(),
+            Op::Qwen38PrefillHost(_) => 0.0,
             Op::Glm53Router(o) => o.weight_bytes(),
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
@@ -405,6 +409,7 @@ impl Op {
             Op::Qwen38Qsa(o) => &o.name,
             Op::Qwen38Ple(o) => &o.name,
             Op::Qwen38Hc(o) => &o.name,
+            Op::Qwen38PrefillHost(o) => &o.name,
             Op::Glm53Router(o) => &o.name,
             Op::Glm53Ffn(o) => &o.name,
             Op::MeasuredComposite(o) => &o.name,
@@ -467,6 +472,7 @@ impl Op {
             Op::Qwen38Qsa(o) => o.name = name,
             Op::Qwen38Ple(o) => o.name = name,
             Op::Qwen38Hc(o) => o.name = name,
+            Op::Qwen38PrefillHost(o) => o.name = name,
             Op::Glm53Router(o) => o.name = name,
             Op::Glm53Ffn(o) => o.name = name,
             Op::MeasuredComposite(o) => o.name = name,
@@ -573,6 +579,7 @@ impl Op {
             Op::Qwen38Qsa(o) => o.scale_factor = scale_factor,
             Op::Qwen38Ple(o) => o.scale_factor = scale_factor,
             Op::Qwen38Hc(o) => o.scale_factor = scale_factor,
+            Op::Qwen38PrefillHost(_) => {} // one floor per forward
         }
     }
 
@@ -606,6 +613,12 @@ impl Op {
     /// GLM-5.3-Flash attention ops carry per-layer names (`attention_N`), so
     /// they are classified by their explicit phase instead (see
     /// [`Self::is_glm53_attention`]).
+    /// The eager prefill host floor, which the context walker combines with
+    /// the other context ops instead of adding.
+    pub fn is_prefill_host_floor(&self) -> bool {
+        matches!(self, Op::Qwen38PrefillHost(_))
+    }
+
     pub fn is_context_attention(&self) -> bool {
         self.is_glm53_attention(true)
             || self.is_qwen38_qsa(true)
@@ -707,6 +720,7 @@ impl Op {
             Op::Qwen38Qsa(op) => op.query(db, ctx),
             Op::Qwen38Ple(op) => op.query(db, ctx.num_tokens),
             Op::Qwen38Hc(op) => op.query(db, ctx.num_tokens),
+            Op::Qwen38PrefillHost(op) => op.query(db, ctx.s),
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),

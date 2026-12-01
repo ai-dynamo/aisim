@@ -293,6 +293,58 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
         estimator.close()
 
 
+@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * 20.7e-3), (2, 0.0)])
+def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
+    """SGLang's eager prefill is host-bound when short: the last context op is a host
+    floor H (launches x host time per launch, measured for b200_sxm TP1 and not TP2),
+    and the step is max(G, H) + 0.19 min(G, H) of the other ops' time G. Only MTP
+    prefills carry it (the launch counts were measured with MTP on)."""
+    path = checkpoint()
+    model = build(path, tp=tp, nextn=3)
+    assert json.loads(model.context_ops[-1]._spec_json()) == {
+        "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": tp}
+    }
+    plain = build(checkpoint(name="plain"), tp=tp, nextn=0)
+    assert not any(op._name == "context_host_launch" for op in plain.context_ops)
+    config = ForwardPassPerfModelConfig(
+        model=path,
+        system="b200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type="aggregated",
+        tp=tp,
+        moe_tp_size=tp,
+        moe_ep_size=1,
+        nextn=3,
+        database_mode="HYBRID",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        step = {
+            "version": 1,
+            "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 64,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0,
+            },
+        }
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        assert operations[-1]["name"] == "context_host_launch"
+        gpu = sum(o["latency_ms"] for o in operations[:-1])
+        step_ms = max(gpu, host_ms) + 0.19 * min(gpu, host_ms)
+        assert operations[-1]["latency_ms"] == pytest.approx(step_ms - gpu)
+        assert estimator.estimate_forward_pass_time_ms([step]) == pytest.approx(step_ms)
+    finally:
+        estimator.close()
+
+
 def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):
     text = _text_config(ple_embedding_dtype="float8_e4m3fn")
     model = build(checkpoint(quant=NVFP4_RADIX_QUANT, text=text), tp=1, nextn=3)

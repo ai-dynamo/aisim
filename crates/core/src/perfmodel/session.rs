@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 use crate::common::error::AicError;
 use crate::memo::{Memo, MemoSlot, OnThread};
-use crate::operators::base::PerformanceResult;
+use crate::operators::base::{PerformanceResult, Source};
 use crate::operators::op::MemoField;
+use crate::operators::qwen38::floored_prefill_ms;
 use crate::operators::{Dsv41StageOp, Op, RuntimeContext};
 use crate::perf_database::PerfDatabase;
 
@@ -398,7 +399,20 @@ pub(crate) fn run_context_ops_planned<'a>(
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
     let mut total = 0.0_f64;
+    let mut floor = None;
     for (index, op) in ops.iter().enumerate() {
+        if op.is_prefill_host_floor() {
+            // A partial walk prices no whole forward, so it has no floor.
+            if filter != ContextOpFilter::All {
+                continue;
+            }
+            if index + 1 != ops.len() {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "the prefill host floor {} must be the last context op",
+                    op.name()
+                )));
+            }
+        }
         match filter {
             ContextOpFilter::All => {}
             ContextOpFilter::SkipContextAttention if op.is_context_attention() => continue,
@@ -416,8 +430,22 @@ pub(crate) fn run_context_ops_planned<'a>(
             );
             shared_query(op_memo, db, OpList::Context, index, op, &ctx)
         })?;
+        if op.is_prefill_host_floor() {
+            floor = Some((index, op, result.latency_ms));
+            continue;
+        }
         total += result.latency_ms;
         on_op(index, op, result);
+    }
+    if let Some((index, op, host_ms)) = floor {
+        // The floor's share: what the host adds to the GPU time of the other ops.
+        let share = floored_prefill_ms(total, host_ms) - total;
+        total += share;
+        on_op(
+            index,
+            op,
+            Cow::Owned(PerformanceResult::new(share, Source::Empirical)),
+        );
     }
     Ok(total)
 }
@@ -738,6 +766,13 @@ pub(crate) fn get_mix_step_ops<'a>(
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
         };
+        if op.is_prefill_host_floor() {
+            // A mixed step prices no eager-prefill host floor (Qwen3.8 MTP never
+            // schedules one; see `Qwen38PrefillHostOp`). Its slot still folds.
+            let zero = PerformanceResult::new(0.0, Source::Empirical);
+            on_op(true, index, op, &ctx, Cow::Owned(zero), 1.0);
+            continue;
+        }
         let result = memo.query(index, || {
             shared_query(op_memo, db, OpList::Context, index, op, &ctx)
         })?;

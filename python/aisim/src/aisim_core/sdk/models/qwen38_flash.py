@@ -468,6 +468,13 @@ class Qwen38FlashModel(Qwen35Model):
         if self._nextn:
             # The draft extends over the prompt after the target prefill.
             self.context_ops.extend(self._mtp_layer_ops("draft_mtp_prefill", context=True, role="target", count=1))
+            # SGLang runs this prefill as a breakable CUDA graph with about 1,500-1,850
+            # eager launches, so a short prefill is bound by the host. The engine combines
+            # this floor with the GPU time of the ops above; it must stay last. Its
+            # launch counts and host time per launch were measured with MTP on
+            # (Rust ``Qwen38PrefillHostOp``).
+            floor = _native("Qwen38PrefillHost", name="context_host_launch", tp_size=self.config.tp_size)
+            self.context_ops.append(floor)
 
     def _build_generation_ops(self) -> None:
         self._qwen38_setup()

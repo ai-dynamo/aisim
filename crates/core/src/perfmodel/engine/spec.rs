@@ -984,6 +984,10 @@ pub(crate) mod tests {
             OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
             OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
             OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
+            OpSpec::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+                name: "context_host_launch".into(),
+                tp_size: 4,
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1043,6 +1047,7 @@ pub(crate) mod tests {
                 | OpSpec::Qwen38Qsa(_)
                 | OpSpec::Qwen38Ple(_)
                 | OpSpec::Qwen38Hc(_)
+                | OpSpec::Qwen38PrefillHost(_)
                 | OpSpec::TokenScale(_) => {}
             }
         }
@@ -1189,11 +1194,11 @@ pub(crate) mod tests {
                 .skip(51)
                 .map(index_of)
                 .collect::<Vec<_>>(),
-            vec![51, 52, 53],
+            vec![51, 52, 53, 54],
             "Qwen3.8 appended indices moved"
         );
         assert_eq!(
-            54,
+            55,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

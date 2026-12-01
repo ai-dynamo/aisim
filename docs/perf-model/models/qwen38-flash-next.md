@@ -95,6 +95,33 @@ launch-bound kernels on the side stream at the constant latency, minus the
 q/k/v projection they overlap. The result is reported with source
 `estimated`.
 
+## Prefill host floor
+
+SGLang runs an MTP prefill (target extend and draft prefill) as a breakable
+CUDA graph with about 1,500-1,850 eager kernel launches between the graph
+segments, so a short prefill waits on the host. The last prefill op is a
+host floor `H`: the launches per prefill forward times the host time of one
+launch. Both were measured on SGLang v0.5.23 for each system and TP size
+(below 128 new tokens per request a forward makes about 180 fewer launches).
+The engine prices the prefill as `max(G, H) + 0.19 min(G, H)`, where `G` is
+the GPU time of the other prefill ops; the floor op reports the difference
+from `G`. The 0.19 is the share that does not overlap, fitted on the AgentX
+seed-42 step captures (0.17-0.25 per deployment).
+
+| System | TP | Launches (< 128 / >= 128 tokens) | Host us per launch |
+| --- | --- | --- | --- |
+| `b200_sxm` | 1 | 1511 / 1695 | 20.7 |
+| `b300_sxm` | 1 | 1575 / 1759 | 23.9 |
+| `b300_sxm` | 4 | 1660 / 1844 | 26.7 |
+| `gb300` | 1 | 1539 / 1723 | 34.5 |
+| `gb300` | 4 | 1663 / 1847 | 37.3 |
+| `h200_sxm` | 2 | 1469 | 25.75 |
+| `h200_sxm` | 4 | 1469 | 28.6 |
+
+Any other system, TP size or SGLang version, and a prefill without MTP, get
+no floor. Mixed steps (chunked prefill with decode) do not price it, and AFD
+rejects it.
+
 ## Memory
 
 Per token, each QSA layer (and the MTP layer when `nextn > 0`) stores full K/V

@@ -178,6 +178,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Qwen38Qsa(_)
         | Op::Qwen38Ple(_)
         | Op::Qwen38Hc(_)
+        | Op::Qwen38PrefillHost(_)
         | Op::MeasuredComposite(_)
         | Op::Dsv41Linear(_)
         | Op::TokenScale(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),

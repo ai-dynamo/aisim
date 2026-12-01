@@ -2674,6 +2674,16 @@ impl Engine {
             if op.is_context_attention() || op.name().starts_with("draft_") {
                 continue;
             }
+            if op.is_prefill_host_floor() {
+                // A mixed step prices no eager-prefill host floor (Qwen3.8 MTP
+                // never schedules one; see `Qwen38PrefillHostOp`).
+                on_op(
+                    MixedPass::SharedNonAttention,
+                    op,
+                    PerformanceResult::new(0.0, crate::operators::Source::Empirical),
+                );
+                continue;
+            }
             let result = query_context_op(
                 op,
                 &self.db,

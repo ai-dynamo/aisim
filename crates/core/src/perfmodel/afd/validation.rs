@@ -34,6 +34,11 @@ pub(crate) fn validate_pool_op(op: &Op, role: AfdPoolRole) -> Result<(), AicErro
                 "AFD selective plans must expand OverlapOp".into(),
             ));
         }
+        Op::Qwen38PrefillHost(_) => {
+            return Err(AicError::InvalidEngineConfig(
+                "AFD pipelines price no eager-prefill host floor".into(),
+            ));
+        }
         _ => {}
     }
     let name = op.name().to_lowercase();

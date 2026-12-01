@@ -19,6 +19,9 @@
 //! - [`Qwen38HcOp`]: one `GatedResidual` hyper-connection read (`mix`) or
 //!   write (`combine`), fused with the next norm when serving fuses it. Rows:
 //!   `mhc_module_perf` tagged with this architecture.
+//! - [`Qwen38PrefillHostOp`]: the host time of one eager prefill forward, a
+//!   floor the engine combines with the forward's GPU time (measured
+//!   constants, see the op).
 //!
 //! Execution boundaries follow sgl-project/sglang v0.5.23
 //! (297e54fd105e974cdf401e5b4d20253a22c16f90, Apache-2.0):
@@ -651,6 +654,88 @@ impl Qwen38HcOp {
     }
 }
 
+/// Host time of one eager SGLang v0.5.23 prefill forward of Qwen3.8-Flash-Next
+/// (target extend plus draft prefill): kernel launches per forward times the
+/// host time of one launch. SGLang runs the prefill as a breakable CUDA graph
+/// with about 1,500-1,850 eager launches between graph segments, so a short
+/// prefill is bound by the host, not the GPU. The context walker combines this
+/// floor `H` with the GPU time `G` of the other prefill ops as
+/// [`floored_prefill_ms`]; this op must be the last context op, and mixed steps
+/// do not price it.
+///
+/// No row for the system and TP size, another backend or another version: no
+/// floor (`H = 0`, the step stays `G`). Under SOL the floor is 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38PrefillHostOp {
+    pub name: String,
+    /// Tensor-parallel size of the deployment (the launch count and the host
+    /// time per launch both depend on it).
+    pub tp_size: u32,
+}
+
+/// Share of the shorter of host and GPU time that does not overlap the longer:
+/// `step = max(G, H) + PREFILL_HOST_OVERLAP * min(G, H)`. Fit pooled over the
+/// prefill steps of the AgentX seed-42 step captures (calibration seed, not the
+/// scored seed 7) of the seven cells below; per cell the fit is 0.17-0.25.
+pub const PREFILL_HOST_OVERLAP: f64 = 0.19;
+
+/// Per-request new tokens from which a forward runs the long launch count.
+const PREFILL_LONG_TOKENS: u32 = 128;
+
+/// `(system, tp_size, launches below PREFILL_LONG_TOKENS, launches at or above
+/// it, host us per launch)`. Launches: CUDA launch API calls per prefill
+/// forward in nsys (exactly constant within a shape). Host us per launch: the
+/// median wall of host-bound B=1 prefill forwards (FPM device timer, 32-512
+/// tokens, SGLang v0.5.23 release image, AgentX-free idle server) divided by
+/// the launch count. Jobs: B200 TP1 3113698; B300 TP1 1766473, TP4/EP4 1766474
+/// (all nine shapes, rank 0 waits in collectives); GB300 TP1 2501126, TP4/EP4
+/// 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278 (both upper bounds: GPU busy
+/// is near half of the wall).
+const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, f64); 7] = [
+    ("b200_sxm", 1, 1511, 1695, 20.7),
+    ("b300_sxm", 1, 1575, 1759, 23.9),
+    ("b300_sxm", 4, 1660, 1844, 26.7),
+    ("gb300", 1, 1539, 1723, 34.5),
+    ("gb300", 4, 1663, 1847, 37.3),
+    ("h200_sxm", 2, 1469, 1469, 25.75),
+    ("h200_sxm", 4, 1469, 1469, 28.6),
+];
+
+impl Qwen38PrefillHostOp {
+    /// Host ms of one prefill forward whose requests extend `tokens` each.
+    pub fn host_ms(&self, db: &PerfDatabase, tokens: u32) -> f64 {
+        if db.backend != "sglang" || db.version != "0.5.23" {
+            return 0.0;
+        }
+        PREFILL_LAUNCH_COST
+            .iter()
+            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
+            .map_or(0.0, |&(_, _, short, long, us)| {
+                let launches = if tokens < PREFILL_LONG_TOKENS {
+                    short
+                } else {
+                    long
+                };
+                f64::from(launches) * us / 1000.0
+            })
+    }
+
+    /// The raw floor `H`; the context walker turns it into this op's share.
+    pub fn query(&self, db: &PerfDatabase, tokens: u32) -> Result<PerformanceResult, AicError> {
+        let host = match db.database_mode {
+            DatabaseMode::Sol | DatabaseMode::SolFull => 0.0,
+            _ => self.host_ms(db, tokens),
+        };
+        Ok(PerformanceResult::new(host, Source::Empirical))
+    }
+}
+
+/// A prefill forward's time from its GPU time `gpu_ms` and host floor `host_ms`.
+pub fn floored_prefill_ms(gpu_ms: f64, host_ms: f64) -> f64 {
+    gpu_ms.max(host_ms) + PREFILL_HOST_OVERLAP * gpu_ms.min(host_ms)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -803,6 +888,110 @@ pub(crate) mod tests {
             (target.query(&db, &ctx).unwrap().latency_ms - 0.090 * target.scale_factor).abs()
                 < 1e-9
         );
+    }
+
+    fn b200_db(version: &str) -> (tempfile::TempDir, PerfDatabase) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/sglang").join(version)).unwrap();
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", version).unwrap();
+        (root, db)
+    }
+
+    fn host(tp_size: u32) -> Qwen38PrefillHostOp {
+        Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size,
+        }
+    }
+
+    #[test]
+    fn prefill_host_floor_reads_the_launch_table() {
+        let (_root, db) = b200_db("0.5.23");
+        // B200 TP1: 1511 launches below 128 new tokens, 1695 from 128, 20.7 us each.
+        assert!((host(1).host_ms(&db, 32) - 1511.0 * 0.0207).abs() < 1e-9);
+        assert!((host(1).host_ms(&db, 128) - 1695.0 * 0.0207).abs() < 1e-9);
+        assert_eq!(host(1).query(&db, 4096).unwrap().source, Source::Empirical);
+        // No row for B200 TP2: no floor.
+        assert_eq!(host(2).host_ms(&db, 4096), 0.0);
+        // Under SOL the floor is 0.
+        let sol = b200_db("0.5.23")
+            .1
+            .with_mode(DatabaseMode::Sol, crate::common::enums::TransferPolicy::ALL);
+        assert_eq!(host(1).query(&sol, 4096).unwrap().latency_ms, 0.0);
+        // Measured on SGLang 0.5.23 only.
+        let (_other, db) = b200_db("0.5.24");
+        assert_eq!(host(1).host_ms(&db, 4096), 0.0);
+    }
+
+    #[test]
+    fn floored_prefill_adds_the_unoverlapped_share_of_the_shorter_time() {
+        assert!((floored_prefill_ms(10.0, 35.0) - (35.0 + 0.19 * 10.0)).abs() < 1e-12);
+        assert!((floored_prefill_ms(50.0, 35.0) - (50.0 + 0.19 * 35.0)).abs() < 1e-12);
+        // No floor leaves the GPU time unchanged.
+        assert_eq!(floored_prefill_ms(50.0, 0.0), 50.0);
+    }
+
+    #[test]
+    fn context_walk_combines_the_floor_with_the_other_ops() {
+        use crate::operators::Op;
+        use crate::operators::elementwise::ElementwiseOp;
+        use crate::perfmodel::session::{ContextOpFilter, run_context_ops_with};
+        let (_root, db) = b200_db("0.5.23");
+        // 10,000 zero-payload memory ops at the 3 us constant: G = 30 ms.
+        let mut gpu = ElementwiseOp::new("context_glue", 0.0);
+        gpu.scale_factor = 10_000.0;
+        let gpu = Op::Elementwise(gpu);
+        let floor = Op::Qwen38PrefillHost(host(1));
+        let g = gpu
+            .query(
+                &db,
+                &crate::perfmodel::session::context_op_runtime(&gpu, 1, 4096, 0, 1.0, None),
+            )
+            .unwrap()
+            .latency_ms;
+        let h = 1695.0 * 0.0207;
+        let ops = vec![gpu.clone(), floor.clone()];
+        let mut seen = Vec::new();
+        let total =
+            run_context_ops_with(&ops, &db, 1, 4096, 0, 1.0, ContextOpFilter::All, |op, r| {
+                seen.push((op.name().to_owned(), r.latency_ms))
+            })
+            .unwrap();
+        assert!((total - floored_prefill_ms(g, h)).abs() < 1e-9);
+        // The floor reports its share, so the per-op values sum to the step.
+        assert_eq!(seen[1].0, "context_host_launch");
+        assert!((seen[0].1 + seen[1].1 - total).abs() < 1e-9);
+        // A partial walk has no floor.
+        let partial = run_context_ops_with(
+            &ops,
+            &db,
+            1,
+            4096,
+            0,
+            1.0,
+            ContextOpFilter::SkipContextAttention,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!((partial - g).abs() < 1e-9);
+        // The floor must be the last context op.
+        let err = run_context_ops_with(
+            &[floor, gpu],
+            &db,
+            1,
+            4096,
+            0,
+            1.0,
+            ContextOpFilter::All,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be the last context op"));
     }
 
     #[test]
