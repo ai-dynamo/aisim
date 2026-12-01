@@ -564,6 +564,43 @@ def test_compact_tp_workers_share_layout_when_one_omits_its_release(version):
     assert len(json.loads(_runtime.nixl_worker_observations(json.dumps([left, right])))) == 2
 
 
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_detached_worker_version_only_applies_to_its_executor(version):
+    from aisim import _runtime
+
+    common = {
+        "kind": "worker",
+        "configuration": "tp2",
+        "attempt_id": "a",
+        "bundle_sha256": "1" * 64,
+        "phase": "decode",
+        "dp_rank": 0,
+    }
+    left = {**common, "tp_rank": 0, "cache": {"kv_cache_layout": "HND"}}
+    right = {**common, "tp_rank": 1, "cache": {"kv_cache_layout": "NHD"}}
+    witness = {**common, "tp_rank": 2, "runtime": {"version": version}}
+
+    def envelope(*workers, **fields):
+        return json.dumps({"artifacts": [{"evidence": worker} for worker in workers], **fields})
+
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(envelope(left, right, witness))
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(envelope(left, right, runtime={"version": version}))
+    for key, value in (
+        ("configuration", "other"),
+        ("attempt_id", "b"),
+        ("bundle_sha256", "2" * 64),
+        ("phase", "prefill"),
+        ("dp_rank", 1),
+    ):
+        unrelated = {**witness, key: value}
+        for i, rows in [(0, [unrelated, left, right]), (2, [left, right, unrelated])]:
+            projected = json.loads(_runtime.nixl_worker_observations(envelope(*rows)))
+            assert projected == json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+            assert projected[i]["runtime_version"] == version
+
+
 @pytest.mark.parametrize("bundle", [None, "d" * 64])
 def test_partial_worker_keeps_a_layout_independently_recorded_for_every_possible_capture(bundle):
     from aisim import _runtime
@@ -4679,16 +4716,17 @@ def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
             runtime.verify_runtime_profile(draft)
 
 
-def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker():
+@pytest.mark.parametrize("registration", [None, ["LBHNC", "LBNHC", "LHBNC"]])
+def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker(registration):
     from aisim import _runtime
 
-    def observation(phase, gpu, *, host=False, permute=False):
+    def observation(phase, gpu, *, host=False, permute=False, registered=registration):
         row = {
             "tp_rank": None,
             "phase": phase,
             "backends": [],
             "gpu_cache_layout": gpu,
-            "kv_cache_layout": None,
+            "kv_cache_layout": registered,
             "host_buffer": host,
             "permit_permute": permute,
             "use_mla": False,
@@ -4706,6 +4744,12 @@ def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker
     assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True)) is None
     assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True)) is None
     assert sender.requirement(observation("decode", None)) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True, registered="LBHNC")) is None
+    assert "kv_cache_layout" in sender.requirement(
+        observation("decode", "LBNHC", host=None, permute=True, registered="LBNHC")
+    )
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        observation("decode", "LBNHC", registered="LBHNC")
 
 
 def test_identified_detached_workers_retain_their_installed_version():

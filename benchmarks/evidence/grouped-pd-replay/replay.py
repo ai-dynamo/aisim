@@ -199,20 +199,45 @@ def verify(_args):
             raise ValueError(f"file digest differs for {name}")
     results = read(HERE / "predictions.json.gz")
     comparisons = read(HERE / "comparisons.json.gz")
+    runs = read(HERE / "cli-runs.json.gz")
     inputs = read(HERE / "inputs/configs.json.gz")
     inputs["short"] = read(HERE / "inputs/short.json.gz")
+    suites = manifest["matrices"].keys()
+    if (
+        inputs.keys() != suites
+        or comparisons.keys() != suites
+        or results.keys() != suites
+        or runs.keys() != suites - {"short"}
+    ):
+        raise ValueError("matrix suites differ between the manifest, inputs and results")
     current = manifest["implementation"][:9]
     for suite, cases in inputs.items():
         matrix = manifest["matrices"][suite]
         if len(cases) != matrix["cases"] or cases.keys() != comparisons[suite].keys():
             raise ValueError(f"inconsistent {suite} inventory")
+        sources = set(matrix["sources"])
+        if len(sources) != len(matrix["sources"]) or sources != results[suite].keys():
+            raise ValueError(f"prediction sources differ for {suite}")
+        for revision, predictions in results[suite].items():
+            if predictions.keys() != cases.keys():
+                raise ValueError(f"prediction cases differ for {suite} {revision}")
+        cli = runs.get(suite)
+        if cli is not None and cli.keys() != cases.keys():
+            raise ValueError(f"CLI cases differ for {suite}")
         for name, payload in cases.items():
             row = comparisons[suite][name]
             if digest(payload) != row["input_sha256"]:
                 raise ValueError(f"input digest differs for {name}")
+            if row["output_sha256"].keys() != sources:
+                raise ValueError(f"comparison sources differ for {suite} {name}")
+            if cli is not None and cli[name].keys() != sources:
+                raise ValueError(f"CLI sources differ for {suite} {name}")
             for revision, predictions in results[suite].items():
-                if row["output_sha256"][revision] != [digest(predictions[name])] * matrix["repeats"]:
+                expected = [digest(predictions[name])] * matrix["repeats"]
+                if row["output_sha256"][revision] != expected:
                     raise ValueError(f"output digest differs for {suite} {revision} {name}")
+                if cli is not None and cli[name][revision]["output_sha256"] != expected:
+                    raise ValueError(f"CLI output digests differ for {suite} {revision} {name}")
             first = matrix["comparisons"].get("different_from_base", matrix["comparisons"]["different_from_archived"])
             accumulated = dict(results[suite][first][name])
             for stage in row["stages"]:

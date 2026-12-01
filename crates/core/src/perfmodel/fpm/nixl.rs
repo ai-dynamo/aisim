@@ -1991,10 +1991,13 @@ impl NixlIdentity {
                         "invalid grouped worker observation: {e}"
                     ))
                 })?;
-                // Older compact writers saved the broadcast GPU layout after recording the
-                // worker's registration layout. Recover it from the stored transfer settings.
-                if worker.kv_cache_layout.is_none() {
-                    worker.kv_cache_layout = worker.registration_layout();
+                // Older writers saved the broadcast GPU layout after recording registration.
+                // The stored registration and the transfer settings both constrain its layout.
+                if let Some(derived) = worker.registration_layout() {
+                    worker.kv_cache_layout = Some(match worker.kv_cache_layout {
+                        Some(recorded) => recorded.intersect(&derived)?,
+                        None => derived,
+                    });
                 }
                 if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
                     return Err(roster::invalid());
@@ -2211,6 +2214,16 @@ impl NixlIdentity {
                     self.normalized_groups(&Value::Array(groups))?;
                 }
             }
+            // Only a version recorded for this source applies to every executor in it.
+            // project_workers also considers versions from workers in the same executor.
+            let source_version = entry["runtime"]["version"]
+                .as_str()
+                .filter(|v| known(v))
+                .or_else(|| {
+                    entry["backend_version"]
+                        .as_str()
+                        .filter(|v| formal && known(v))
+                });
             self.workers.extend(Self::project_workers(
                 artifacts
                     .iter()
@@ -2218,7 +2231,7 @@ impl NixlIdentity {
                     .filter(|r| matches!(r["kind"].as_str(), Some("worker" | "scheduler"))),
                 self.architecture.as_deref(),
                 Some(entry),
-                self.version.as_deref(),
+                source_version,
                 false,
             )?);
         }
