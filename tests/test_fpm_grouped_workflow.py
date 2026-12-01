@@ -2114,6 +2114,45 @@ def test_grouped_profile_without_a_valid_pair_skips_disagg(grouped_case):
         enumerate_branches(only_disagg, max_seq_len=2048)
 
 
+def test_unpinned_search_keeps_aggregate_without_grouped_transfer_sizes(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(original)
+    for deployment in profile["deployments"]:
+        for group in deployment["resources"]["cache_groups"]:
+            del group["transfer_bytes_per_block"]
+    raw = {
+        **_pd_search(profile, root),
+        "deployment_mode": ["disagg", "agg"],
+        "agg_max_num_batched_tokens": [128],
+        "agg_max_num_seqs": [4],
+        "agg_enable_prefix_caching": False,
+    }
+    workload = Workload(isl=1152, osl=4, concurrency=1, request_count=2)
+    config = SmartSearchConfig(search_space=raw, workload=workload)
+    with pytest.warns(UserWarning, match="disagg.*transfer_bytes_per_block"):
+        branches = enumerate_branches(config, max_seq_len=2048)
+    assert [branch.deployment_mode for branch in branches] == ["agg"]
+    pin = {"tp": 1, "attention_dp": 2, "moe_ep": 2}
+    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        SmartSearchConfig(
+            search_space={**raw, "parallel_configs_by_mode": {"disagg": [{"prefill": pin, "decode": pin}]}},
+            workload=workload,
+        )
+    malformed = _with_prefix_evidence(original)
+    for deployment in malformed["deployments"]:
+        deployment["resources"]["runtime_memory"]["provenance"] = json.dumps(
+            {"schema_version": "aisimulate-onboarding-runtime-probe/v99"}
+        )
+    with pytest.raises(ValueError, match="unsupported onboarding runtime probe version"):
+        SmartSearchConfig(search_space={**raw, "fpm_profile": malformed}, workload=workload)
+    raw["deployment_mode"] = ["disagg"]
+    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload), max_seq_len=2048)
+
+
 def test_grouped_pd_recommendation_enumerates_equal_tp_pairs(grouped_case):
     from aisim.recommend import recommendation_to_sweeper
     from aisim.sweeper.search_space import enumerate_branches
@@ -2872,6 +2911,9 @@ def test_grouped_search_intersects_each_captured_scheduler_domain(grouped_case, 
     raw = {
         **_pd_search(profile, root),
         "prefill_max_num_batched_tokens": [128, 256],
+        "prefill_gpu_memory_utilization": [0.8, 0.9],
+        "decode_gpu_memory_utilization": 0.7,
+        "engine_float_ranges": {"decode_gpu_memory_utilization": [0.7, 0.95]},
         "prefill_max_num_seqs": [2, 4],
         "decode_max_num_batched_tokens": [48, 96],
         "decode_max_num_seqs": [2, 4],
@@ -2889,9 +2931,16 @@ def test_grouped_search_intersects_each_captured_scheduler_domain(grouped_case, 
         ("prefill_max_num_seqs", 4),
         ("decode_max_num_batched_tokens", 96),
         ("decode_max_num_seqs", 8),
+        ("prefill_gpu_memory_utilization", 0.9),
+        ("decode_gpu_memory_utilization", 0.9),
     ]:
         assert branch.knob_choices[field] == [expected]
         assert field not in branch.integer_ranges
+    assert "decode_gpu_memory_utilization" not in branch.float_ranges
+    raw["prefill_gpu_memory_utilization"] = [0.8]
+    with pytest.raises(ValueError, match="prefill_gpu_memory_utilization=0.9"):
+        branches()
+    raw["prefill_gpu_memory_utilization"] = 0.9
     raw["prefill_max_num_batched_tokens"] = [64, 256]
     with pytest.raises(ValueError, match="prefill_max_num_batched_tokens=128"):
         branches()

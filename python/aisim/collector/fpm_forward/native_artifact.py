@@ -2228,13 +2228,14 @@ def validate_native_collection(
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
     )
-    producer_digests = (
-        _producer_receipt(cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id)
-        if _glm_contract(cell)
-        else None
-    )
-    memory = deployment.resources.runtime_memory if deployment is not None else None
-    expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
+    producer_digests = None
+    expected_hash_block = None
+    if _glm_contract(cell):
+        producer_digests = _producer_receipt(
+            cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id
+        )
+        memory = deployment.resources.runtime_memory if deployment is not None else None
+        expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None

@@ -375,14 +375,17 @@ def _profile_parallel_configs(
     validate_transfer: bool = True,
     require_pinned_pairs: bool = False,
     filter_warm_aggregate: bool = False,
+    skip_missing_transfer=False,
     validate_grouped_role=None,
     replica_counts: Callable[[str, ParallelShape, int, int | None], Sequence[int]] | None = None,
 ):
     """Enumerate only declared deployment shapes; replicas do not change a cell."""
     from aisim.config.engine import (
         GroupedPrefixEvidenceError,
+        GroupedTransferEvidenceError,
         grouped_pd_observation,
         grouped_pd_pair_requirement,
+        grouped_pd_transfer_evidence,
         grouped_pd_transfer_geometry,
         grouped_pd_transfer_requirements,
         grouped_prefix_caching_requirements,
@@ -537,10 +540,18 @@ def _profile_parallel_configs(
             if validate_grouped_role is not None:
                 validate_role("prefill", prefill_shape)
                 validate_role("decode", decode_shape)
-            if validate_transfer:
-                grouped_pd_transfer_requirements(
-                    prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
-                )
+            try:
+                if validate_transfer:
+                    grouped_pd_transfer_requirements(
+                        prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
+                    )
+                else:
+                    grouped_pd_transfer_evidence(prefill.resources.cache_groups)
+            except GroupedTransferEvidenceError as error:
+                if not skip_missing_transfer:
+                    raise
+                requirements[str(error)] = None
+                return False
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
             unavailable = next((e for e in errors if isinstance(e, GroupedPrefixEvidenceError)), None)
             if not supports_prefix(unavailable or errors[0] or errors[1]):

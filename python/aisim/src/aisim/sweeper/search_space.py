@@ -17,6 +17,7 @@ runner are dropped from the backend knob.
 
 from __future__ import annotations
 
+import math
 import warnings
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
@@ -89,11 +90,19 @@ class IntegerRangeUnion:
             index -= len(interval)
         raise IndexError(index)
 
-    def nearest_index(self, value: float) -> int:
-        index = bisect_left(self, value)
-        if index and (index == len(self) or value - self[index - 1] <= self[index] - value):
-            return index - 1
-        return index
+    def index_at_fraction(self, fraction: float, logarithmic: bool) -> int:
+        if not logarithmic:
+            return min(int(fraction * len(self)), len(self) - 1)
+        # Each integer n occupies [n, n + 1) on the log axis; gaps occupy no mass.
+        weights = [math.log1p(len(interval) / interval.start) for interval in self.intervals]
+        position = fraction * sum(weights)
+        index = 0
+        for interval, weight in zip(self.intervals, weights, strict=True):
+            if position < weight:
+                return index + min(len(interval) - 1, int(interval.start * math.expm1(position)))
+            position -= weight
+            index += len(interval)
+        return index - 1
 
 
 @dataclass(frozen=True)
@@ -318,6 +327,7 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         if raw_pinned
         else None,
         require_pinned_pairs=bool(raw_pinned),
+        skip_missing_transfer=len(set(search_space.deployment_mode)) > 1 and not (raw_pinned or custom),
         filter_warm_aggregate=(
             deployment_mode == "agg"
             and search_space.agg_enable_prefix_caching
@@ -567,13 +577,17 @@ def _fpm_scheduler_domains(space, mode, candidates):
         )
         resources = deployment.resources
         measured = resources.runtime_memory is not None
-        return tuple(
+        scheduler = tuple(
             (name, range(limit if measured else 1, limit + 1), measured)
             for name, limit in (
                 (f"{role}_max_num_batched_tokens", resources.max_num_tokens),
                 (f"{role}_max_num_seqs", resources.max_batch_size),
             )
         )
+
+        if not measured:
+            return scheduler
+        return (*scheduler, (f"{role}_gpu_memory_utilization", resources.runtime_memory.gpu_memory_utilization, True))
 
     groups = {}
     for candidate in candidates:
@@ -586,6 +600,19 @@ def _fpm_scheduler_domains(space, mode, candidates):
         ranges = dict(space.engine_integer_log_ranges)
         allowed = {}
         for name, envelope, measured in settings:
+            if name.endswith("_gpu_memory_utilization"):
+                choices = getattr(space, name)
+                if bounds := space.engine_float_ranges.get(name):
+                    present = bounds[0] <= envelope <= bounds[1]
+                else:
+                    values = choices if isinstance(choices, list) else [choices]
+                    present = envelope in [0.9 if n is None else n for n in values]
+                if not present:
+                    mismatch = f"runtime memory requires the exact recorded {name}={envelope} in the search domain"
+                    break
+                updates[name] = envelope
+                allowed[name] = (envelope,)
+                continue
             if name in ranges:
                 low, high = ranges[name]
                 options = range(max(low, envelope.start), min(high + 1, envelope.stop))
@@ -1108,8 +1135,17 @@ def enumerate_branches(
             if topologies and any(c in support for c in topologies)
         ]
         for name, choices in knob_choices.items():
-            if supported_domains and name in supported_domains[0] and name not in ss.engine_integer_log_ranges:
+            if (
+                supported_domains
+                and all(name in domain for domain in supported_domains)
+                and name not in ss.engine_integer_log_ranges
+            ):
                 knob_choices[name] = [n for n in choices if any(n in domain[name] for domain in supported_domains)]
+        for name in tuple(float_ranges):
+            if supported_domains and all(name in domain for domain in supported_domains):
+                knob_choices[name] = sorted({value for domain in supported_domains for value in domain[name]})
+                float_ranges.pop(name)
+                log_float_ranges.discard(name)
         for name, bounds in ss.engine_integer_log_ranges.items():
             if name.split("_", 1)[0] not in active_roles:
                 continue

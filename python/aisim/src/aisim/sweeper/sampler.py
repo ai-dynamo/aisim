@@ -158,11 +158,13 @@ def _add_integer_parameters(root, vz, branch, decoders):
         elif len(bounds) <= _MAX_DISCRETE_UNION_SIZE:
             root.add_discrete_param(knob, feasible_values=list(bounds), scale_type=scale)
         else:
-            # Vizier enumerates every coordinate in an integer range. A continuous
-            # physical coordinate can project onto large unions without expanding them.
-            minimum, maximum = bounds[0], bounds[-1]
-            root.add_float_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
-            decoders[knob] = lambda value, domain=bounds: domain[domain.nearest_index(float(value))]
+            # Vizier enumerates integer ranges. A unit interval represents the feasible
+            # integer bins without giving the two endpoints of a gap any of its mass.
+            root.add_float_param(knob, min_value=0.0, max_value=1.0, default_value=0.0)
+            logarithmic = knob in branch.log_integer_ranges
+            decoders[knob] = lambda value, domain=bounds, log=logarithmic: domain[
+                domain.index_at_fraction(float(value), log)
+            ]
 
 
 def _vizier_modules() -> tuple[Any, Any]:
@@ -445,12 +447,12 @@ class RandomBranchSampler:
     def _weighted_index(self) -> int:
         index = 0
         for _, values, size, logarithmic in self._domains:
-            if logarithmic and size > 1:
+            if logarithmic and isinstance(values, IntegerRangeUnion):
+                digit = values.index_at_fraction(self._rng.random(), True)
+            elif logarithmic and size > 1:
                 sampled = math.exp(self._rng.uniform(math.log(values[0]), math.log(values[-1])))
                 if isinstance(values, range):
                     digit = max(0, min(size - 1, round(sampled) - values.start))
-                elif isinstance(values, IntegerRangeUnion):
-                    digit = values.nearest_index(sampled)
                 else:
                     digit = min(range(size), key=lambda i: abs(float(values[i]) - sampled))
             else:

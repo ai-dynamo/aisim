@@ -5054,6 +5054,9 @@ impl VllmCore {
                 *request
                     .cached_prefix_tokens
                     .get_or_insert(cached_prefix_tokens)
+            } else if !self.args.kv_cache_groups.is_empty() {
+                // Grouped readmission can reuse output-token blocks as well as the prompt.
+                cached_prefix_tokens.min(request.sequence.num_input_tokens())
             } else {
                 cached_prefix_tokens
             };

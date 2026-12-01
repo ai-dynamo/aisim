@@ -1410,7 +1410,10 @@ fn step_pd(core: &mut VllmCore, trace: &mut TraceCollector, from_step: &mut usiz
     for output in &pass.output_signals {
         assert!(!output.rejected);
     }
-    pass.output_signals.len()
+    pass.output_signals
+        .iter()
+        .filter(|output| output.token_id.is_some())
+        .count()
 }
 
 /// Step until no request is owned by the scheduler state, with the pool never
@@ -1527,7 +1530,7 @@ fn grouped_prefill_source_takes_no_copy_of_a_state_published_at_its_end() {
             })
             .map(|(index, _)| index as u16)
             .collect();
-        if version == "0.32.0" {
+        if version != "0.31.0" {
             assert!(first.lifecycle_events.is_empty(), "{version} case {index}");
             let tail = 48 - core.args.prefix_match_unit.unwrap();
             for _ in 0..8 {
@@ -3274,9 +3277,7 @@ fn grouped_destination_retries_when_a_pass_releases_the_cached_block_of_a_bounda
                 let mut now = 0.0;
                 let prompt: Vec<u32> = (5000..5033).collect();
                 submit_tokens(&mut core, 1, prompt.clone(), 1);
-                while !core.is_drained() {
-                    async_step(&mut core, &mut now);
-                }
+                drain_async(&mut core, &mut now, &label);
                 assert_eq!(block_pool(&core).inactive_cached_blocks(), 3, "{label}");
                 let mut tokens = prompt[..32].to_vec();
                 tokens.extend(6000..6010);
@@ -4216,9 +4217,7 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
         let mut now = 0.0;
         let prefix: Vec<u32> = (5000..5000 + cached).collect();
         submit_tokens(&mut core, 1, prefix.clone(), 1);
-        while !core.is_drained() {
-            async_step(&mut core, &mut now);
-        }
+        drain_async(&mut core, &mut now, "seed prefix");
         for (prompt, reused) in [(37, 36), (41, 32)] {
             let mut tokens = prefix[..36].to_vec();
             tokens.resize(prompt, prompt as u32);
@@ -8791,7 +8790,18 @@ fn grouped_resumed_request_hits_the_block_that_its_output_tokens_filled() {
                     break;
                 }
             }
-            assert_eq!(admitted, Some((id, 64)), "{case}");
+            // The full 64-token hit serves scheduling; only 40 are input tokens in telemetry.
+            assert_eq!(
+                core.state.requests[&id]
+                    .sequence
+                    .lease
+                    .grouped_hit()
+                    .unwrap()
+                    .tokens,
+                64,
+                "{case}"
+            );
+            assert_eq!(admitted, Some((id, 40)), "{case}");
             drain_async_passes(&mut core, &mut now);
         }
     }
@@ -8817,10 +8827,14 @@ fn prefill_of(core: &mut VllmCore, now_ms: &mut f64, id: Uuid) -> (usize, usize,
         .unwrap()
         .junction_tokens;
     let mut ends = vec![core.state.requests[&id].num_computed_tokens];
-    while *ends.last().unwrap() < prompt {
+    for _ in 0..prompt {
+        if *ends.last().unwrap() >= prompt {
+            break;
+        }
         async_step(core, now_ms);
         ends.push(core.state.requests[&id].num_computed_tokens);
     }
+    assert!(*ends.last().unwrap() >= prompt);
     (reused, junction, ends)
 }
 
@@ -10272,6 +10286,49 @@ fn grouped_prefix_convolution_group_runs_as_vllms_sliding_window() {
             assert_eq!(admissions, [(1, 0, 1), (2, 0, second_admission)], "{label}");
         }
     }
+}
+
+#[test]
+fn grouped_mixed_width_convolution_retires_pages_after_the_reading_pass_completes() {
+    let mut full = group("full", 64, 8, None);
+    let mut conv = group("conv", 16, 8, Some(16));
+    conv.kind = FpmCacheKind::Convolution;
+    let mut mamba = state("mamba", 8, 1);
+    mamba.block_size_tokens = 64;
+    mamba.prefill_checkpoint_blocks = Some(0);
+    for group in [&mut full, &mut conv, &mut mamba] {
+        group.prefix_cacheable = Some(true);
+    }
+    let mut third_pass_blocks = Vec::new();
+    for batches in [1, 2] {
+        let mut args = convolution_core("0.33.0", 64, 64, batches).args;
+        args.kv_cache_groups = vec![full.clone(), conv.clone(), mamba.clone()];
+        args.prefix_match_unit = Some(16);
+        let mut core = VllmCore::new(args);
+        let request = submit(&mut core, 1, 224, 2);
+        let mut now = 0.0;
+        let mut processed = Vec::new();
+        let mut active = Vec::new();
+        for _ in 0..3 {
+            async_step(&mut core, &mut now);
+            processed.push(recorded_processed(&core, request));
+            active.push(block_pool(&core).active_blocks());
+        }
+        third_pass_blocks.push(*active.last().unwrap());
+        // For the third pass, pages below (processed - 15) / 16 can retire.
+        // The previous 64-token pass is outstanding with two concurrent batches.
+        assert_eq!(
+            processed,
+            if batches == 2 {
+                [0, 0, 64]
+            } else {
+                [0, 64, 128]
+            },
+            "{batches} batches, active={active:?}"
+        );
+    }
+    // Four more 16-token convolution pages stay live for the outstanding 64-token pass.
+    assert_eq!(third_pass_blocks[1], third_pass_blocks[0] + 4);
 }
 
 /// An aligned hit uses one cached block per physical state slot. A linear

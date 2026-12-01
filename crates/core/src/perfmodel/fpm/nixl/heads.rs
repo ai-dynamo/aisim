@@ -667,7 +667,7 @@ pub(super) fn checkpoint(
                 return Ok(None);
             }
             let Some(mut config) = config.filter(Value::is_object) else {
-                return Ok(None);
+                return Ok(Some(Err("content-bound checkpoint must be a JSON object")));
             };
             // The loaded RWConfig rejects constructor kwargs for these read-only properties.
             if (rw_substitution || refined_web(&config))

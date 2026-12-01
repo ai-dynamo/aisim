@@ -1061,6 +1061,37 @@ def _shared_stride_fixture(root, *, stride=8, offsets=(0, 32), storage_bytes=64,
     return path, launches
 
 
+@pytest.mark.parametrize("field", [None, "size", "offset", "block_stride"])
+def test_shared_by_raw_allocations_bind_retained_geometry(tmp_path, field):
+    from aisim import _runtime
+
+    path, launches = _shared_stride_fixture(tmp_path)
+    original = validate_observations(path, launches)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            rows = [
+                {k: a[k] for k in ("shared_by", "size", "offset", "block_stride")}
+                for a in record["cache"]["tensor_allocations"]
+            ]
+            if field:
+                rows[0][field] += 2
+            record.setdefault("raw_cache_config", {})["tensor_allocations"] = list(reversed(rows))
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"] == "complete") == (field is None), result["diagnostics"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    args = "decode", (json.dumps(original["provenance"]), None, "auto")
+    if field:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation(*args)
+    else:
+        _runtime.GroupedPdObservation(*args)
+
+
 @pytest.mark.parametrize(
     "stride,offsets,storage_bytes,independent,pool_page",
     [
@@ -2058,6 +2089,7 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         ("0.32.0", "scalar_changed"),
         ("0.32.0", "scalar_device_resident"),
         ("0.32.0", "scalar_host_resident"),
+        ("0.32.0", "geometry_free"),
     ],
 )
 def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, version, plan):
@@ -2108,6 +2140,8 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
                 flexible = {"block_stride": other["block_stride"], "offset": other["offset"]}
                 specific["offset"] = other["offset"]
             raw.extend([specific, flexible] if plan.endswith("reversed") else [flexible, specific])
+        elif plan == "geometry_free":
+            raw = [{} for _ in raw]
         elif plan == "scalar_extra":
             raw.append(raw[0])
         elif plan == "scalar_changed":
@@ -6375,7 +6409,11 @@ def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_
     # An unavailable split on one enabled rank leaves the entire observation without a
     # measured width. A standalone profile can still declare its own sizes.
     resources = result["resources"]
-    declared = [{**group, "transfer_bytes_per_block": 0} for group in resources["cache_groups"]]
+    declared = [
+        {**group, "transfer_bytes_per_block": width}
+        for group, width in zip(resources["cache_groups"], LIVE_TRANSFER_BYTES, strict=True)
+    ]
+    FpmResourceProfile.model_validate({**resources, "cache_groups": declared})
     _runtime.GroupedPdObservation(
         "prefill", (resources["runtime_memory"]["provenance"], None, "auto"), groups=json.dumps(declared)
     )
@@ -6701,6 +6739,31 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
                 _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(selected))
             with pytest.raises(ValueError, match=field):
                 _merge_resources([cell], {}, source_references=True)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    resources = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+    )["resources"]
+    groups = resources["cache_groups"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    shift = _shift_group(3)
+    _mutate(path, lambda row: shift(row) if row["dp_rank"] == 1 else None)
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    evidence = (json.dumps(provenance), None, "auto")
+    legacy = [{k: v for k, v in group.items() if k != "transfer_bytes_per_block"} for group in groups]
+    _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(legacy))
+    for widths in [LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]]:
+        declared = [{**group, "transfer_bytes_per_block": n} for group, n in zip(legacy, widths, strict=True)]
+        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+            _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
 
 
 def _stock_probe_record(observer, kind):

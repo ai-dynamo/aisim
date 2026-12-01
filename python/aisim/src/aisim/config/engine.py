@@ -1777,6 +1777,10 @@ def require_runtime_version(memory, *, backend_version: str | None, feature: str
 GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
 
 
+class GroupedTransferEvidenceError(ValueError):
+    """A grouped role has no declared connector sizes for P/D replay."""
+
+
 class GroupedPrefixEvidenceError(ValueError):
     """A measured grouped deployment cannot supply the requested warm prefix policy."""
 
@@ -1981,6 +1985,16 @@ def grouped_pd_transfer_requirements(
         raise ValueError("grouped FPM cache derives kv_transfer.bytes_per_token from its cache groups; set it to auto")
 
 
+def grouped_pd_transfer_evidence(groups) -> None:
+    """Require the declared per-group transfer sizes of a P/D pair."""
+    if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
+        raise GroupedTransferEvidenceError(
+            "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
+            "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
+            "from evidence for each group, for the deployment's vLLM version"
+        )
+
+
 def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> None:
     """Check the rank-local transfer requirements shared by selected P/D workers."""
     # The versions come first, as in the Rust gate and the prefix-caching rule: no marker makes P/D of another
@@ -1989,12 +2003,7 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
         raise ValueError(GROUPED_PD_VERSION_TEXT)
     require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
     groups = deployment.resources.cache_groups
-    if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
-        raise ValueError(
-            "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
-            "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
-            "from evidence for each group, for the deployment's vLLM version"
-        )
+    grouped_pd_transfer_evidence(groups)
     # A sliding-window attention group that opts out of prefix caching is a bounded replay window, whose transfer the
     # Rust rules do not model. The Rust gate refuses it with this text, with prefix caching on or off.
     if any(

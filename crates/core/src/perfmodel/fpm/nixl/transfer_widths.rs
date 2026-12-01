@@ -18,28 +18,40 @@ const MLA: &str = "vllm.v1.kv_cache_interface.MLAAttentionSpec";
 // SHA-256 of the collector's NIXL_TRANSFER_SOURCE_HASHES, as sorted compact JSON.
 const SOURCE_DIGEST: &str = "163b1582ab2e20200794774cd48560982952a9768fdd05119150117cfc252281";
 
-/// The importer skips prefix-disabled hybrid ranks. Every remaining worker must
-/// support the same region table byte counts before they apply to this capture.
-pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Option<Vec<u64>> {
-    let mut result = None;
+/// The importer can infer a shared transfer vector only from a complete set of
+/// enabled workers. Two different measured vectors disprove any shared declaration.
+pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Vec<Vec<u64>> {
+    let mut first = None;
+    let mut complete = true;
     for rank in records.filter(|r| r["kind"] == "worker") {
         let cache = &rank["cache"];
-        let groups = cache["groups"].as_array()?;
+        let groups = cache["groups"].as_array();
         if rank["runtime"]["version"] != "0.33.0"
-            || !groups.iter().any(|g| g.get("layer_specs").is_some())
+            || !groups.is_some_and(|g| g.iter().any(|group| group.get("layer_specs").is_some()))
         {
-            return None;
-        }
-        if !cache["prefix_caching"]["enable_prefix_caching"].as_bool()? {
+            complete = false;
             continue;
         }
-        let widths = worker(cache, groups)?;
-        if result.as_ref().is_some_and(|saved| *saved != widths) {
-            return None;
+        match cache["prefix_caching"]["enable_prefix_caching"].as_bool() {
+            Some(false) => continue,
+            Some(true) => {}
+            None => {
+                complete = false;
+                continue;
+            }
         }
-        result = Some(widths);
+        let Some(widths) = groups.and_then(|groups| worker(cache, groups)) else {
+            complete = false;
+            continue;
+        };
+        if let Some(saved) = first.take()
+            && saved != widths
+        {
+            return vec![saved, widths];
+        }
+        first = Some(widths);
     }
-    result
+    first.filter(|_| complete).into_iter().collect()
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {

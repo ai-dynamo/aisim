@@ -221,6 +221,13 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
     # The initialized vLLM ModelConfig.dtype, separate from the KV cache and FMHA precision.
     model_dtype: _Nonempty | None = None
 
+    @field_validator("model_dtype")
+    @classmethod
+    def _model_dtype(cls, value: str | None) -> str | None:
+        if value is not None and value.strip().lower() == "torch.":
+            raise ValueError("model_dtype must be nonempty")
+        return value
+
     @model_validator(mode="after")
     def _prefix_caching(self) -> FpmRuntimeMemoryProfile:
         # Same order as Rust, so the same invalid record gives the same first error.

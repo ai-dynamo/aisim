@@ -39,6 +39,62 @@ fn known(value: &str) -> bool {
     !value.trim().is_empty() && !value.eq_ignore_ascii_case("unknown")
 }
 
+/// Match the importer’s Kubernetes mount and revision-bound Hugging Face snapshot aliases.
+fn matches_launched_model(actual: &str, public: &str, launch: &Value) -> bool {
+    use std::path::{Component, Path};
+
+    if let Some(cache) = launch
+        .pointer("/deployment/model_cache")
+        .and_then(Value::as_str)
+        && !cache.is_empty()
+    {
+        let parts: Vec<_> = cache.split(':').collect();
+        if launch
+            .pointer("/deployment/executor")
+            .and_then(Value::as_str)
+            != Some("kubernetes")
+            || parts[0].is_empty()
+        {
+            return false;
+        }
+        match parts.as_slice() {
+            [_] | [_, ""] | [_, "", ""] => {}
+            [_, mount, subpath] if !mount.is_empty() && !subpath.is_empty() => {
+                let relative = Path::new(subpath);
+                return !relative.is_absolute()
+                    && !relative.components().any(|c| c == Component::ParentDir)
+                    && Path::new(actual) == Path::new(mount).join(relative);
+            }
+            _ => return false,
+        }
+    }
+    if actual == public {
+        return true;
+    }
+    let Some(revision) = launch
+        .pointer("/identity/model_revision")
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let valid_name = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    let path = Path::new(actual);
+    let repo = format!("models--{}", public.replace('/', "--"));
+    public.split('/').count() <= 2
+        && public.split('/').all(valid_name)
+        && !public.contains("--")
+        && !public.contains("..")
+        && revision.len() == 40
+        && revision.bytes().all(|c| c.is_ascii_hexdigit())
+        && path.is_absolute()
+        && !path.components().any(|c| c == Component::ParentDir)
+        && path.ends_with(Path::new(&repo).join("snapshots").join(revision))
+}
+
 fn record(slot: &mut Option<String>, value: Option<&str>, field: &str) -> Result<(), AicError> {
     if let Some(value) = value.filter(|s| known(s)) {
         if slot.as_deref().is_some_and(|other| other != value) {
@@ -425,7 +481,6 @@ pub(crate) struct Worker {
     kv_cache_layout: Option<Layouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_cache_layout: Option<Layouts>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     host_buffer: Option<bool>,
     use_mla: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -481,7 +536,8 @@ impl Worker {
         let host = config
             .pointer("/kv_transfer_config/kv_buffer_device")
             .and_then(Value::as_str)
-            == Some("cpu");
+            .filter(|device| known(device))
+            .map(|device| device == "cpu");
         let raw_groups = rank["raw_cache_config"]["groups"].as_array();
         let mla_groups = groups.is_some_and(|groups| {
             !groups.is_empty()
@@ -536,7 +592,7 @@ impl Worker {
             layout::nemotron_state_regions(
                 rank,
                 g,
-                host,
+                host != Some(false),
                 metadata.registered_layers.as_ref(),
                 &mut metadata.measured_state_layers,
             )
@@ -566,11 +622,12 @@ impl Worker {
             phase: rank["phase"].as_str().map(str::to_owned),
             backends: Self::names(&rank["attention_backend"]),
             gpu_cache_layout: layout.clone(),
-            host_buffer: Some(host),
-            kv_cache_layout: if host && use_mla != Some(true) {
+            host_buffer: host,
+            kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
                 layout.and_then(|v| {
-                    // Unknown MLA status also permits the unchanged GPU layout.
-                    let permute = if use_mla.is_none() && permute == Some(true) {
+                    // An unknown buffer device or MLA status also permits the unchanged GPU layout.
+                    let permute = if (use_mla.is_none() || host.is_none()) && permute == Some(true)
+                    {
                         None
                     } else {
                         permute
@@ -749,6 +806,7 @@ enum Capture {
 pub(crate) struct NixlIdentity {
     pub(crate) metadata: TransferMetadata,
     pub model: Option<String>,
+    pub(crate) model_from_launch: bool,
     pub architecture: Option<String>,
     pub kv_cache_dtype: Option<String>,
     pub attention_backend: Option<String>,
@@ -881,14 +939,22 @@ impl NixlIdentity {
         roster::digest(entry, Some(source), inventory, draft, cell)
     }
 
-    fn settings(&mut self, config: &Value) -> Result<(), AicError> {
-        record(
-            &mut self.model,
-            config
-                .pointer("/model_config/model")
-                .and_then(Value::as_str),
-            "model",
-        )?;
+    fn settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {
+        let actual = config
+            .pointer("/model_config/model")
+            .and_then(Value::as_str);
+        let launch = &source["launch"];
+        let public = launch
+            .pointer("/identity/model")
+            .and_then(Value::as_str)
+            .filter(|name| known(name));
+        if let (Some(actual), Some(public)) = (actual.filter(|s| known(s)), public)
+            && !matches_launched_model(actual, public, launch)
+        {
+            return Err(conflict("model"));
+        }
+        self.model_from_launch |= public.is_some();
+        record(&mut self.model, public.or(actual), "model")?;
         record(
             &mut self.kv_cache_dtype,
             config
@@ -896,10 +962,11 @@ impl NixlIdentity {
                 .and_then(Value::as_str),
             "kv_cache_dtype",
         )?;
-        let dtype = config
-            .pointer("/model_config/dtype")
-            .and_then(Value::as_str)
-            .and_then(FpmRuntimeMemoryConfig::normalize_model_dtype);
+        let dtype = FpmRuntimeMemoryConfig::observed_model_dtype(
+            config
+                .pointer("/model_config/dtype")
+                .and_then(Value::as_str),
+        )?;
         record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
         let hma = config
             .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
@@ -912,7 +979,7 @@ impl NixlIdentity {
     }
 
     fn common_settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {
-        self.settings(config)?;
+        self.settings(config, source)?;
         let configured = TransferMetadata::configured(
             config,
             config["model_config"]["use_mla"].as_bool(),
@@ -923,9 +990,7 @@ impl NixlIdentity {
     }
 
     fn memory(&mut self, data: &Value) -> Result<(), AicError> {
-        let dtype = data["model_dtype"]
-            .as_str()
-            .and_then(FpmRuntimeMemoryConfig::normalize_model_dtype);
+        let dtype = FpmRuntimeMemoryConfig::observed_model_dtype(data["model_dtype"].as_str())?;
         record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
         record(
             &mut self.version,
@@ -1062,7 +1127,7 @@ impl NixlIdentity {
                         "incomplete grouped worker observation".into(),
                     ));
                 }
-                if capture == Capture::BoundReferences && !worker["host_buffer"].is_boolean() {
+                if capture == Capture::BoundReferences && worker.get("host_buffer").is_none() {
                     return Err(roster::invalid());
                 }
                 for field in ["kv_cache_layout", "gpu_cache_layout"] {
@@ -1155,16 +1220,15 @@ impl NixlIdentity {
                 roster::check_measured_workers(artifacts.iter().map(|a| &a["evidence"]))?;
             }
             let mut phase_groups: BTreeMap<Option<&str>, Self> = BTreeMap::new();
-            if identified
-                && let Some(widths) =
-                    transfer_widths::observed(artifacts.iter().map(|a| &a["evidence"]))
-            {
-                self.raw_transfer_widths.push(widths);
+            if identified {
+                self.raw_transfer_widths.extend(transfer_widths::observed(
+                    artifacts.iter().map(|a| &a["evidence"]),
+                ));
             }
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
                 if rank["kind"].as_str() == Some("worker") {
-                    self.settings(&rank["resolved_config"])?;
+                    self.settings(&rank["resolved_config"], entry)?;
                     if roster::identified_source(entry) {
                         phase_groups
                             .entry(rank["phase"].as_str())
@@ -1638,7 +1702,7 @@ impl NixlIdentity {
             phase_width,
             tp_size,
             architecture: architecture.map(str::to_owned),
-            model_dtype: recorded_dtype.and_then(FpmRuntimeMemoryConfig::normalize_model_dtype),
+            model_dtype: FpmRuntimeMemoryConfig::observed_model_dtype(recorded_dtype)?,
             ..Self::default()
         };
         let Ok(evidence) = serde_json::from_str::<Value>(provenance) else {
@@ -3712,6 +3776,21 @@ mod tests {
     }
 
     #[test]
+    fn digest_bound_checkpoint_requires_a_json_object() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let model = json!({"hf_overrides":{}});
+        for bytes in [b"{truncated".as_slice(), b"[]"] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut source = json!({"launch":{"model_config":{"path":path,"sha256":format!("{:x}",Sha256::digest(bytes))}}});
+            assert!(heads::checkpoint(&model, &source, None).unwrap().is_err());
+            source["launch"]["model_config"]["sha256"] = json!("0".repeat(64));
+            assert!(heads::checkpoint(&model, &source, None).is_none());
+        }
+    }
+
+    #[test]
     fn checkpoint_class_precedes_converter_name_and_post_load_mappings() {
         use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
@@ -4631,6 +4710,25 @@ mod tests {
     }
 
     #[test]
+    fn omitted_transfer_device_can_merge_with_a_cpu_worker() {
+        let mut record = json!({"kind":"worker","phase":"decode","dp_rank":0,"tp_rank":0,
+            "resolved_config":{"cache_config":{"kv_cache_layout":"NHD"},"kv_transfer_config":{"enable_permute_local_kv":true}}});
+        let mut unobserved = Worker::observed(&record, None).unwrap();
+        assert_eq!(unobserved.host_buffer, None);
+        assert_eq!(
+            serde_json::to_value(&unobserved).unwrap()["host_buffer"],
+            Value::Null
+        );
+        record["resolved_config"]["kv_transfer_config"]["kv_buffer_device"] = json!("cpu");
+        let cpu = Worker::observed(&record, None).unwrap();
+        unobserved.combine(&cpu).unwrap();
+        assert_eq!(unobserved.host_buffer, Some(true));
+        record["resolved_config"]["kv_transfer_config"]["kv_buffer_device"] = json!("cuda");
+        let mut gpu = Worker::observed(&record, None).unwrap();
+        assert!(gpu.combine(&cpu).is_err());
+    }
+
+    #[test]
     fn grouped_workers_preserve_their_initialized_layout_and_buffer_restrictions() {
         let wrap = |name| {
             json!({"kind":"state","spec_type":"vllm.v1.kv_cache_interface.UniformTypeKVCacheSpecs",
@@ -4732,21 +4830,42 @@ mod tests {
 
     #[test]
     fn original_compact_cells_keep_initialized_layout_and_mamba_requirements() {
-        let compact = |layout: &str, groups: Value| {
-            let entry = json!({
+        let captured = |layout: &str, groups: Value, transfer: Value| {
+            let mut entry = json!({
                 "source":"vllm_initialized_cache", "observer_schema_version":"v1",
                 "runtime_settings":{"cache_config":{"kv_cache_layout":layout},"model_config":{"use_mla":false}},
                 "artifacts":(["worker","scheduler"].map(|p| json!({"path":p,"sha256":"0".repeat(64)}))),
                 "rank_capacities":[{"dp_rank":0,"tp_rank":0}]
             });
+            if !transfer.is_null() {
+                entry["runtime_settings"]["kv_transfer_config"] = transfer;
+            }
             json!({"observation_provenance":"source_references","cell_observations":[{
                 "cache_groups":groups, "runtime_memory":{"provenance":entry.to_string()}
             }]})
         };
+        let compact = |layout: &str, groups: Value| {
+            captured(layout, groups, json!({"kv_buffer_device":"cuda"}))
+        };
+        let unknown = |layout| observe(captured(layout, json!([]), Value::Null), "prefill");
         let left = observe(compact("LBNHC", json!([])), "prefill");
         let right = observe(compact("LBHNC", json!([])), "decode");
         assert_eq!(left.mismatch(&right).unwrap().0, "kv_cache_layout");
         assert!(left.mismatch(&left).is_none());
+        // Only the LBNHC -> LBHNC permutation can explain this pair when the buffer is unknown.
+        assert!(unknown("LBNHC").mismatch(&right).is_none());
+        assert_eq!(
+            unknown("BLHNC").mismatch(&right).unwrap().0,
+            "kv_cache_layout"
+        );
+        let no_permutation = observe(
+            captured("LBNHC", json!([]), json!({"enable_permute_local_kv":false})),
+            "prefill",
+        );
+        assert_eq!(
+            no_permutation.mismatch(&right).unwrap().0,
+            "kv_cache_layout"
+        );
         let disabled = observe(
             json!({"runtime_settings":{"scheduler_config":{
                 "disable_hybrid_kv_cache_manager":true

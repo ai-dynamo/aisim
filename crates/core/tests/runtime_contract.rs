@@ -620,6 +620,16 @@ fn grouped_prefix_request_preempted_after_output_tokens_resumes_on_its_own_block
                 report.request_counts.completed_requests, 2,
                 "{version} pool {pages}"
             );
+            assert!(
+                report.prefix_cache_reused_ratio <= 1.0,
+                "{version} pool {pages}"
+            );
+            for row in &report.per_request {
+                assert!(
+                    row.reused_input_tokens <= row.input_length,
+                    "{version} pool {pages}"
+                );
+            }
         }
     }
 }
@@ -1119,8 +1129,8 @@ fn grouped_prefix_request_that_preempts_itself_after_its_output_tokens_fill_a_bl
                 [0, 2],
                 "{case}"
             );
-            // The largest hit of S is the one of life 3.
-            assert_eq!(record(&report, "s").reused_input_tokens, 2176, "{case}");
+            // Life 3 reuses a 2,176-token block, including six generated tokens.
+            assert_eq!(record(&report, "s").reused_input_tokens, 2170, "{case}");
         }
     }
 }
@@ -2152,6 +2162,22 @@ fn grouped_destination_retries_when_an_activation_publishes_its_hit() {
     prefill["prefix_match_unit"] = serde_json::Value::Null;
     prefill["kv_cache_capacity_bytes"] = (64 * 100).into();
     spec.engine["prefill"] = serde_json::json!({ "rank": prefill });
+    let mut missing = spec.clone();
+    missing.engine["rank"]["kv_transfer_bandwidth"] = 0.0001.into();
+    missing.engine["rank"]["kv_transfer_timing_mode"] = "destination_missing".into();
+    missing.engine["prefill"]["rank"]["kv_transfer_bandwidth"] = 0.0001.into();
+    missing.engine["prefill"]["rank"]["kv_transfer_timing_mode"] = "destination_missing".into();
+    let measured = Replayer::new(missing, ReplayEngineFactory::new())
+        .unwrap()
+        .run()
+        .unwrap();
+    let cold = record(&measured, "first");
+    let hit = record(&measured, "second");
+    let cold_reservation = cold.destination_reserved_ms.unwrap();
+    let cold_activation = cold.destination_activated_ms.unwrap();
+    assert!(cold_activation > cold_reservation + 1.0);
+    assert_eq!(hit.destination_reserved_ms, Some(cold_activation));
+    assert_eq!(hit.destination_activated_ms, hit.destination_reserved_ms);
     let report = Replayer::new(spec, ReplayEngineFactory::new())
         .unwrap()
         .run()
@@ -2800,10 +2826,10 @@ fn grouped_decode_rank_waits_for_blocks_when_a_preempted_request_hits_its_own_bl
     );
     // One readmission at 51 ms with no hit, then the wait for blocks until
     // the pass at 183 ms: 2 readmissions, 183 + 5 passes of 2 ms, and the
-    // last admission hits the 16 cached tokens.
+    // last admission hits 16 cached tokens, of which 14 belong to the prompt.
     assert_eq!(decode_admissions(h14), [45.0, 51.0, 183.0]);
     assert_eq!((h14.terminal_time_ms, h14.readmission_count), (193.0, 2));
-    assert_eq!(h14.decode_reused_input_tokens, Some(16));
+    assert_eq!(h14.decode_reused_input_tokens, Some(14));
     assert_eq!(
         [h84, h90].map(|record| (record.terminal_time_ms, record.readmission_count)),
         [(181.0, 0), (187.0, 1)]

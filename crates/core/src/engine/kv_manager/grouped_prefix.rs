@@ -382,6 +382,9 @@ impl GroupedPrefixRules {
             .iter()
             .any(|rule| rule.kind == GroupRuleKind::FullAttention && rule.cacheable);
         let keeps_in_flight_hold = !has_state
+            || groups
+                .iter()
+                .any(|group| group.kind == FpmCacheKind::Convolution)
             || (has_full_attention
                 && rules
                     .iter()
@@ -403,7 +406,8 @@ impl GroupedPrefixRules {
     /// Whether the aggregate window and forward-admission checks account for
     /// a step in flight. vLLM frees skipped pages on the processed count
     /// (v0.31 mgr:549-556, v0.32 mgr:552-559, v0.33 mgr:561-568).
-    /// For grouped aggregate layouts with state, replay applies that window
+    /// Convolution windows retain every page the previous pass may still read.
+    /// For other grouped aggregate layouts with state, replay applies that window
     /// hold only when every cacheable block equals the scheduler block and
     /// full attention participates. Aggregate state itself retires by step.
     pub(crate) fn keeps_in_flight_hold(&self) -> bool {

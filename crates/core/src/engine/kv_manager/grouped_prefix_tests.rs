@@ -6546,8 +6546,8 @@ fn convolution_group_keeps_one_block_before_the_replay_boundary() {
 
 #[test]
 fn keeps_in_flight_hold_in_each_kind_of_layout() {
-    // A layout without a prefix-cacheable state group keeps the hold. A
-    // layout with one keeps it only if it has a prefix-cacheable
+    // A convolution window or a layout without a prefix-cacheable state group keeps
+    // the hold. Other layouts with a cacheable state keep it only with a prefix-cacheable
     // full-attention group and every prefix-cacheable group has a block
     // equal to the scheduler block, the least common multiple of the blocks
     // of all groups. Each layout lists its groups, its hash block, its
@@ -6686,7 +6686,7 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
             "no prefix-cacheable full-attention group, a convolution group (8)",
             vec![convolution.clone(), state("s", 2, true, false)],
             2,
-            false,
+            true,
         ),
         (
             "an opted-out full-attention group only, at the state block (4)",
@@ -6745,7 +6745,7 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
         convolution.clone(),
         state("s", 2, true, false),
     ];
-    assert!(!rules(&groups, 2).keeps_in_flight_hold());
+    assert!(rules(&groups, 2).keeps_in_flight_hold());
     // A convolution group at the full-attention and state block (8).
     let groups = vec![
         attention("full", 8, None),

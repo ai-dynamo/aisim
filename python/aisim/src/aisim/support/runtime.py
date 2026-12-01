@@ -18,6 +18,7 @@ import yaml
 from aisim.fpm_profile import FpmModelProfile
 
 from .config_profile import (
+    _unique_object,
     linear_block_bytes,
     linear_runtime_resources,
     load_model_config,
@@ -607,9 +608,9 @@ def _ordered_runtime_evidence(value: Any) -> Any:
     for key, item in value.items():
         if key == "provenance" and "kv_cache_bytes" in value and isinstance(item, str):
             try:
-                result[key] = _json(_ordered_runtime_evidence(json.loads(item)))
+                result[key] = _json(_ordered_runtime_evidence(json.loads(item, object_pairs_hook=_unique_object)))
                 continue
-            except ValueError:
+            except json.JSONDecodeError:
                 pass
         item = _ordered_runtime_evidence(item)
         if isinstance(item, list) and key in (

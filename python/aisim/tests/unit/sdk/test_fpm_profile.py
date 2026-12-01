@@ -1445,7 +1445,7 @@ def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
     observed = _with_evidence(runtime_profile, model_dtype="torch.bfloat16")
     assert _saved_runtime_memory(observed)["model_dtype"] == "torch.bfloat16"
 
-    for blank in ("", " "):
+    for blank in ("", " ", "torch.", " TORCH. "):
         with pytest.raises(ValidationError) as error:
             load_fpm_profile(_with_evidence(runtime_profile, model_dtype=blank))
         assert [item["loc"][-1] for item in error.value.errors()] == ["model_dtype"]

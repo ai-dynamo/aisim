@@ -3787,6 +3787,11 @@ def test_large_runtime_provenance_reaches_supervised_recommendation_and_keeps_so
     child["provenance"] = json.dumps(compact)
     reordered.profile_deployment().resources.runtime_memory.provenance = json.dumps(reordered_manifest)
     assert verify_runtime_profile(reordered) is None
+    # Keep the original source as the final occurrence, which an ordinary JSON reader would select.
+    child["provenance"] = '{"source":"different",' + child["provenance"].lstrip()[1:]
+    reordered.profile_deployment().resources.runtime_memory.provenance = json.dumps(reordered_manifest)
+    with pytest.raises(ValueError, match="duplicate config JSON key: source"):
+        verify_runtime_profile(reordered)
 
     for key, path_key in (("source_artifacts", "path"), ("formal_data", "relative_path")):
         edited = json.loads(json.dumps(manifest))

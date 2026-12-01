@@ -449,6 +449,15 @@ impl FpmRuntimeMemoryConfig {
         )
     }
 
+    pub(crate) fn observed_model_dtype(value: Option<&str>) -> Result<Option<String>, AicError> {
+        if value.is_some_and(|dtype| {
+            dtype.trim().is_empty() || dtype.trim().eq_ignore_ascii_case("torch.")
+        }) {
+            return Err(invalid("model_dtype must be nonempty"));
+        }
+        Ok(value.and_then(Self::normalize_model_dtype))
+    }
+
     pub fn validate(&self) -> Result<(), AicError> {
         if self.kv_cache_bytes == 0
             || self.kv_cache_bytes > MAX_EXACT_BYTES
@@ -479,13 +488,7 @@ impl FpmRuntimeMemoryConfig {
         {
             return Err(invalid("runtime_framework_version must be nonempty"));
         }
-        if self
-            .model_dtype
-            .as_deref()
-            .is_some_and(|dtype| dtype.trim().is_empty())
-        {
-            return Err(invalid("model_dtype must be nonempty"));
-        }
+        Self::observed_model_dtype(self.model_dtype.as_deref())?;
         Ok(())
     }
 }
@@ -1178,6 +1181,22 @@ mod tests {
                 model_dtype: None,
             }),
             ..resources()
+        }
+    }
+
+    #[test]
+    fn model_dtype_prefix_requires_a_value() {
+        let mut memory = runtime_resources().runtime_memory.unwrap();
+        for (dtype, valid) in [
+            (None, true),
+            (Some("torch.bfloat16"), true),
+            (Some("auto"), true),
+            (Some("unknown"), true),
+            (Some("torch."), false),
+            (Some(" TORCH. "), false),
+        ] {
+            memory.model_dtype = dtype.map(str::to_owned);
+            assert_eq!(memory.validate().is_ok(), valid);
         }
     }
 

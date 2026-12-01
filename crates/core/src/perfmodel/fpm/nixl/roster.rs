@@ -155,7 +155,31 @@ fn measured_rank_capacity(
         "kv_cache_bytes",
     )?;
     let (mut count, mut free) = *pool;
-    let reserved = pool_field("reserved_blocks", &[row, scheduler])?;
+    let mut reserved = pool_field("reserved_blocks", &[row, scheduler])?;
+    let mut last_reserved_id = None;
+    if let Some(ids) = scheduler.get("permanent_reserved_block_ids") {
+        let mut blocks = BTreeSet::new();
+        for id in ids.as_array().ok_or_else(capacity_conflict)? {
+            let id = id.as_u64().ok_or_else(capacity_conflict)?;
+            if !blocks.insert(id) {
+                return Err(capacity_conflict());
+            }
+        }
+        let hybrid = worker["groups"]
+            .as_array()
+            .is_some_and(|groups| groups.iter().any(|g| g.get("layer_specs").is_some()));
+        if blocks.is_empty()
+            || hybrid && blocks.len() != 1
+            || scheduler
+                .get("null_block_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| !blocks.contains(&id))
+        {
+            return Err(capacity_conflict());
+        }
+        last_reserved_id = blocks.last().copied();
+        super::merge_observed(&mut reserved, Some(blocks.len() as u64), "kv_cache_bytes")?;
+    }
     let mut allocated = pool_field("allocated_cache_bytes", &[row, worker])?;
     let mut page = recorded_page;
     super::merge_observed(
@@ -262,6 +286,7 @@ fn measured_rank_capacity(
     if pool_field("pool_count", &[scheduler])?.is_some_and(|n| n != 1)
         || pool_field("watermark_blocks", &[scheduler])?.is_some_and(|n| n != 0)
         || null.zip(count).is_some_and(|(id, n)| id >= n)
+        || last_reserved_id.zip(count).is_some_and(|(id, n)| id >= n)
         || reserved == Some(0)
         || count
             .zip(free)
@@ -269,25 +294,6 @@ fn measured_rank_capacity(
             .is_some_and(|((n, f), r)| n - f != r)
     {
         return Err(capacity_conflict());
-    }
-    if let Some(ids) = scheduler.get("permanent_reserved_block_ids") {
-        let mut blocks = BTreeSet::new();
-        for id in ids.as_array().ok_or_else(capacity_conflict)? {
-            let id = id.as_u64().ok_or_else(capacity_conflict)?;
-            if !blocks.insert(id) || count.is_some_and(|n| id >= n) {
-                return Err(capacity_conflict());
-            }
-        }
-        let hybrid = worker["groups"]
-            .as_array()
-            .is_some_and(|groups| groups.iter().any(|g| g.get("layer_specs").is_some()));
-        if blocks.is_empty()
-            || hybrid && blocks.len() != 1
-            || reserved.is_some_and(|r| r != blocks.len() as u64)
-            || null.is_some_and(|id| !blocks.contains(&id))
-        {
-            return Err(capacity_conflict());
-        }
     }
     // A sparse row can still bound the usable allocation. At least the null block is
     // reserved. Use its measured page size when that survived the original writer.
@@ -888,6 +894,18 @@ fn check_tensor_blocks(
                     if !offset.is_multiple_of(width) {
                         return Err(capacity_conflict());
                     }
+                    if !hybrid && view.get("stride_bytes").is_some() {
+                        let mut dimensions =
+                            tensor_dimensions(view).ok_or_else(capacity_conflict)?;
+                        let span = checked_tensor_span(&mut dimensions, width)
+                            .ok_or_else(capacity_conflict)?;
+                        if u128::from(offset)
+                            .checked_add(span)
+                            .is_none_or(|end| end > u128::from(storages[storage]))
+                        {
+                            return Err(capacity_conflict());
+                        }
+                    }
                 }
                 if view["storage_id"] != storage
                     || if hybrid {
@@ -1361,35 +1379,40 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
         let bound = cache["tensor_allocations"]
             .as_array()
             .ok_or_else(capacity_conflict)?;
-        // A layer-strided writer can project only the scalar fields of its bound allocations.
-        // Older shared-slot writers omit layer lists from both plans.
-        if complete_plan
+        let layered = complete_plan
             || groups.iter().any(|g| g.get("layer_specs").is_some())
-            || bound.iter().chain(rows).any(|a| a.get("layers").is_some())
-        {
-            let fields = ["offset", "layer_stride", "block_stride", "size"];
-            let compatible = |raw: &Value, bound: &Value| {
-                raw.is_object()
-                    && raw.get("shared_by").is_none()
-                    && match raw.get("layers") {
-                        Some(layers) => layers.is_array() && layers == &bound["layers"],
-                        None => !complete_plan,
+            || bound.iter().chain(rows).any(|a| a.get("layers").is_some());
+        let (owner, other) = if layered {
+            ("layers", "shared_by")
+        } else {
+            ("shared_by", "layers")
+        };
+        let fields = ["offset", "layer_stride", "block_stride", "size"];
+        let compatible = |raw: &Value, bound: &Value| {
+            raw.is_object()
+                && raw.get(other).is_none()
+                && match raw.get(owner) {
+                    Some(names) => {
+                        names.as_array().is_some_and(|a| !a.is_empty()) && names == &bound[owner]
                     }
-                    && fields.iter().all(|&key| match raw.get(key) {
-                        Some(value) => value.is_u64() && value == &bound[key],
-                        None => !complete_plan,
-                    })
-            };
-            // A custom writer may reorder or partially project the rows, so try a one-to-one assignment.
-            if rows.len() != bound.len()
+                    None => !complete_plan && fields.iter().any(|key| raw.get(key).is_some()),
+                }
+                && fields.iter().all(|&key| match raw.get(key) {
+                    Some(value) => value.is_u64() && value == &bound[key],
+                    None => !complete_plan,
+                })
+        };
+        // Custom writers may reorder allocations or omit names and project scalar geometry.
+        // Original shared-slot observers could emit an empty raw plan.
+        if (layered || !rows.is_empty())
+            && (rows.len() != bound.len()
                 || (!rows
                     .iter()
                     .zip(bound)
                     .all(|(raw, bound)| compatible(raw, bound))
-                    && !can_pair(rows, bound, compatible))
-            {
-                return Err(capacity_conflict());
-            }
+                    && !can_pair(rows, bound, compatible)))
+        {
+            return Err(capacity_conflict());
         }
     }
     let hardware = pool_field("total_memory_bytes", &[&record["hardware"]])?;
@@ -3025,6 +3048,16 @@ mod tests {
             "reserved_blocks":2,"null_block_id":0,"permanent_reserved_block_ids":[0,1]}}}]});
         evidence["rank_capacities"][0]["tp_rank"] = json!(0);
         assert_eq!(rank_capacity(&evidence).unwrap(), Some(3136));
+        let mut sparse = evidence.clone();
+        let pool = sparse["artifacts"][0]["evidence"]["cache"]
+            .as_object_mut()
+            .unwrap();
+        pool.remove("reserved_blocks");
+        pool.remove("initial_free_blocks");
+        assert_eq!(rank_capacity(&sparse).unwrap(), Some(3136));
+        sparse["rank_capacities"] = json!([sizes(99)]);
+        assert!(rank_capacity(&sparse).is_err());
+
         for (field, bad) in [
             ("available_cache_bytes", 3199),
             ("initial_free_blocks", 100),
@@ -3067,6 +3100,21 @@ mod tests {
             None,
         )
         .unwrap();
+        for (offset, valid) in [(92, true), (94, false)] {
+            let mut shaped = shared.clone();
+            shaped["tensor_allocations"][0]["offset"] = json!(offset);
+            shaped["layer_tensors"]["a"]["storage_offset_bytes"] = json!(offset);
+            shaped["layer_tensors"]["a"]["element_size_bytes"] = json!(2);
+            assert_eq!(
+                check_tensor_blocks(
+                    &json!({"cache":shaped}),
+                    &[json!({"block_size_tokens":8,"layer_names":["a"]})],
+                    None
+                )
+                .is_ok(),
+                valid
+            );
+        }
         for (path, value) in [
             ("/layer_tensors", json!({})),
             ("/tensor_allocations/0/size", json!(4800)),

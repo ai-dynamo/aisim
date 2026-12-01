@@ -132,8 +132,8 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
     decoders = {}
     _add_integer_parameters(space.root, vz, branch, decoders)
     parameter = space.get(name)
-    assert parameter.scale_type == vz.ScaleType.LOG
     if exact:
+        assert parameter.scale_type == vz.ScaleType.LOG
         assert parameter.type == vz.ParameterType.DISCRETE
         expected = [*range(64, top + 1), measured]
         assert parameter.feasible_values == expected
@@ -143,14 +143,13 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
     else:
         # Vizier enumerates the entire physical span for INTEGER parameters in its converters.
         assert parameter.type == vz.ParameterType.DOUBLE
-        assert parameter.bounds == (64, measured)
-        assert [decoders[name](value) for value in (64, top, top + 1, (top + measured) / 2, measured - 1)] == [
-            64,
-            top,
-            top,
-            top,
-            measured,
-        ]
+        assert parameter.bounds == (0.0, 1.0)
+        assert decoders[name](0.0) == 64
+        assert decoders[name](1.0) == measured
+        samples = [decoders[name](i / 1000) for i in range(1001)]
+        assert samples == sorted(samples)
+        assert all(64 <= n <= top or n == measured for n in samples)
+        assert len([n for n in samples if n in (top, measured)]) < 25
     assert _union_scheduler_ranges([range(64, 100), range(64, 129)]) == (64, 128)
 
 

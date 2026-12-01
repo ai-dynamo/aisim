@@ -644,7 +644,7 @@ pub(super) fn nemotron_owners(names: &BTreeSet<String>, suffix: &str) -> Option<
 pub(super) fn nemotron_state_regions(
     rank: &Value,
     groups: &[Value],
-    host: bool,
+    skip_gpu_addresses: bool,
     owners: Option<&BTreeSet<String>>,
     observed_layers: &mut BTreeSet<usize>,
 ) -> Option<LayerRegions> {
@@ -694,7 +694,7 @@ pub(super) fn nemotron_state_regions(
         return Some(exact);
     }
     let mut regions = LayerRegions::new(names.keys().copied().collect(), first_attention);
-    if host {
+    if skip_gpu_addresses {
         return Some(regions);
     }
     let cache = &rank["cache"];
