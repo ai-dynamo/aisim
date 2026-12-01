@@ -4578,7 +4578,11 @@ def test_identified_detached_workers_retain_their_installed_version():
         _runtime.GroupedPdObservation("prefill", evidence, ("bf16", "0.33.0", None, 2), 2)
     for r in (worker, sibling):
         del r["attempt_id"]
-    assert all("runtime_version" not in r for r in project(worker, sibling))
+    assert [r["runtime_version"] for r in project(worker, sibling)] == ["0.33.1", "0.33.1"]
+    sibling["runtime"] = {"name": "vllm"}
+    reported, unreported = project(worker, sibling)
+    assert reported["runtime_version"] == "0.33.1"
+    assert "runtime_version" not in unreported
 
 
 def test_a_finalized_profile_without_the_group_marks_verifies(tmp_path, capsys, monkeypatch):

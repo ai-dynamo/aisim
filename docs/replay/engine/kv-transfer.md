@@ -129,14 +129,18 @@ the GPU allocator and NIXL can visit layers in different orders. An external
 backend registered twice under one class identity can then supply a NIXL name
 absent from the physical list. A separate single-layer class still contributes
 an observed name. Older compact profiles omitted group layer counts.
-An external worker can also declare its selected NIXL names directly. On all three
-releases, a physical cache-group list alone can omit a cacheless attention layer.
+An external worker can also declare its selected NIXL names directly. Replay checks
+that declaration against the physical observations of the same TP and DP worker.
+On all three releases, a physical cache-group list alone can omit a cacheless attention layer.
 That layer can supply the first backend for Pull or layer-outer Push, or another
 name in the packed Push handshake.
 Replay also requires complete backend evidence before rejecting disjoint names
 when hash checking is disabled. Explicit deployment selectors must still agree
 with their own captures and with each other.
 The worker sorts the case-sensitive names and joins them with unescaped commas.
+Every connected DP worker at a TP rank must admit the same string. If a worker
+has one observed selection and at most one other selected class, its observed name
+must begin or end that string, including any commas inside the name.
 For example, `["A", "B,C"]` and `["A,B", "C"]` both
 produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different
 hashes. Older compact records lowercased these names. A match that depends on

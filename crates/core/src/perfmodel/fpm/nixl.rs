@@ -866,8 +866,36 @@ impl Worker {
         ))
     }
 
-    fn combine(&mut self, other: &Self) -> Result<(), AicError> {
-        self.metadata.merge(&other.metadata)?;
+    fn combine_backend_names(&mut self, other: &Self) -> Result<(), AicError> {
+        // A physical group and a direct selection describe different facts about
+        // this worker. Check the literal selected names before comparing peer wires.
+        let direct = |w: &Self| w.backend_name_source == Some(BackendNameSource::Declared);
+        let (declared, physical) = if direct(self) {
+            (&*self, other)
+        } else {
+            (other, &*self)
+        };
+        if direct(declared) && !direct(physical) && declared.recorded_backend_sets.len() == 1 {
+            let names = declared.recorded_backend_sets.first().unwrap();
+            if physical
+                .physical_selection()
+                .is_some_and(|p| !p.permits_declaration(names, declared.backend_class_count))
+            {
+                return Err(conflict("attention_backend"));
+            }
+            if direct(other) {
+                self.recorded_backend_sets
+                    .clone_from(&other.recorded_backend_sets);
+                self.backends.clone_from(&other.backends);
+                self.first_backend_names
+                    .clone_from(&other.first_backend_names);
+                self.backend_name_source = other.backend_name_source;
+                self.backend_class_count = other.backend_class_count;
+                self.backend_class_groups = None;
+                self.backend_selected_names = None;
+            }
+            return Ok(());
+        }
         if other.has_backend_inventory() && other.recorded_backend_sets.len() == 1 {
             if self.has_backend_inventory() && self.recorded_backend_sets.len() == 1 {
                 if self.recorded_backend_sets != other.recorded_backend_sets {
@@ -902,6 +930,12 @@ impl Worker {
                 return Err(conflict("attention_backend"));
             }
         }
+        Ok(())
+    }
+
+    fn combine(&mut self, other: &Self) -> Result<(), AicError> {
+        self.metadata.merge(&other.metadata)?;
+        self.combine_backend_names(other)?;
         for (ours, theirs) in [
             (&mut self.kv_cache_layout, &other.kv_cache_layout),
             (&mut self.gpu_cache_layout, &other.gpu_cache_layout),
@@ -959,13 +993,13 @@ impl Worker {
                 .is_some_and(|n| n.maximum_unobserved == 0)
     }
 
-    fn permits_packed(&self, key: &backend_names::Key<'_>, rule: BackendNameRule) -> bool {
-        if self.selected_names_known(rule) || !self.has_backend_inventory() {
-            return true;
+    fn physical_selection(&self) -> Option<backend_names::PhysicalSelection<'_>> {
+        if self.backend_name_source == Some(BackendNameSource::Declared)
+            || !self.has_backend_inventory()
+        {
+            return None;
         }
-        let Some(names) = self.recorded_backend_sets.first() else {
-            return true;
-        };
+        let names = self.recorded_backend_sets.first()?;
         // Old compacts retained the class count but erased the number of layers per group.
         let selected = self
             .backend_selected_names
@@ -989,13 +1023,18 @@ impl Worker {
                 })
             })
             .unwrap_or((1, usize::MAX));
-        let distinct_names = rule == BackendNameRule::DistinctNames;
-        let minimum = if distinct_names {
-            selected.minimum_observed.max(1)
-        } else {
-            classes.0
-        };
-        key.can_include(names, selected, (minimum, classes.1), distinct_names)
+        Some(backend_names::PhysicalSelection {
+            names,
+            selected,
+            classes,
+        })
+    }
+
+    fn permits_packed(&self, key: &backend_names::Key<'_>, rule: BackendNameRule) -> bool {
+        self.selected_names_known(rule)
+            || self.physical_selection().is_none_or(|physical| {
+                key.can_include(physical, rule == BackendNameRule::DistinctNames)
+            })
     }
 
     fn excludes_first(&self, peer: &Self, checked: bool, rule: BackendNameRule) -> bool {
@@ -2646,7 +2685,14 @@ impl NixlIdentity {
         // historical record without DP coordinates can identify its worker on a DP=1 row.
         let single_dp = phase_width.is_some() && phase_width == tp_size;
         let mut by_rank = BTreeMap::new();
-        for worker in &identity.workers {
+        // Check each physical inventory against the same declaration, whichever
+        // order the cells arrived in. Keep the original per-cell packed evidence below.
+        let workers = [true, false].into_iter().flat_map(|declared| {
+            identity.workers.iter().filter(move |w| {
+                (w.backend_name_source == Some(BackendNameSource::Declared)) == declared
+            })
+        });
+        for worker in workers {
             if let Some(key) = worker.coordinate(single_dp) {
                 match by_rank.entry(key) {
                     std::collections::btree_map::Entry::Vacant(slot) => {

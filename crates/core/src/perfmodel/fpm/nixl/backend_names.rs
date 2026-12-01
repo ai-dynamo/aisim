@@ -51,6 +51,41 @@ pub(super) struct SelectedNames {
     pub maximum_unobserved: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PhysicalSelection<'a> {
+    pub names: &'a [String],
+    pub selected: SelectedNames,
+    pub classes: (usize, usize),
+}
+
+impl PhysicalSelection<'_> {
+    pub fn permits_declaration(&self, names: &[String], count: Option<ClassCount>) -> bool {
+        let observed = names
+            .iter()
+            .filter(|name| self.names.binary_search(name).is_ok())
+            .count();
+        let minimum = self
+            .classes
+            .0
+            .max(names.len())
+            .max(count.map_or(0, |c| c.count));
+        let mut maximum = self
+            .classes
+            .1
+            .min(count.and_then(|c| c.upper_bound).unwrap_or(usize::MAX));
+        if observed == 0 {
+            maximum = maximum.min(self.selected.maximum_unobserved);
+        }
+        observed >= self.selected.minimum_observed
+            && names.len() - observed <= self.selected.maximum_unobserved
+            && minimum <= maximum
+    }
+
+    fn requires_observed_end(&self) -> bool {
+        self.selected.minimum_observed > 0 && self.selected.maximum_unobserved <= 1
+    }
+}
+
 impl ClassGroups {
     pub fn observed(rank: &Value, names: &[String]) -> Option<(Self, SelectedNames)> {
         if names.is_empty()
@@ -369,25 +404,26 @@ impl Key<'_> {
     /// A sorted wire can contain literal commas inside a display name. Check every
     /// possible boundary on short wires, including an unobserved name from a
     /// multi-layer GPU group, under the same budget as the other archive checks.
-    pub fn can_include(
-        &self,
-        observed: &[String],
-        selected: SelectedNames,
-        class_range: (usize, usize),
-        distinct_names: bool,
-    ) -> bool {
+    pub fn can_include(&self, physical: PhysicalSelection, distinct_names: bool) -> bool {
+        let PhysicalSelection {
+            names: observed,
+            selected,
+            mut classes,
+        } = physical;
+        if distinct_names {
+            classes.0 = selected.minimum_observed.max(1);
+        }
         let parts = |n: &str| n.bytes().filter(|&b| b == b',').count() + 1;
         let max_names = self
             .classes
             .map_or_else(|| self.exact.then_some(self.names.len()), |c| c.upper_bound);
         let max_parts = self.names.iter().map(|n| parts(n)).max().unwrap_or(0);
-        if max_names.is_some_and(|n| n.saturating_mul(max_parts) < class_range.0) {
+        if max_names.is_some_and(|n| n.saturating_mul(max_parts) < classes.0) {
             return false;
         }
         // With one unobserved name, a retained name must start or end the
         // wire. Repeating a mandatory name on 0.31 cannot change either end.
-        if selected.maximum_unobserved == 1
-            && selected.minimum_observed > 0
+        if physical.requires_observed_end()
             && self.exact
             && self.minimum_names.is_none()
             && let (Some(first), Some(last)) = (self.names.first(), self.names.last())
@@ -440,15 +476,15 @@ impl Key<'_> {
                         let known = observed.binary_search_by(|n| n.as_str().cmp(name)).is_ok();
                         let unseen = unknown + usize::from(!known);
                         let used = used + 1;
-                        if unseen > selected.maximum_unobserved || used > class_range.1 {
+                        if unseen > selected.maximum_unobserved || used > classes.1 {
                             continue;
                         }
                         let seen = seen + usize::from(known && previous != name);
                         if end == remaining.len() {
-                            if used >= class_range.0 && seen >= selected.minimum_observed {
+                            if used >= classes.0 && seen >= selected.minimum_observed {
                                 return true;
                             }
-                        } else if used < class_range.1 {
+                        } else if used < classes.1 {
                             pending.push((&remaining[end + 1..], name, used, seen, unseen));
                         }
                     }
@@ -468,11 +504,73 @@ impl Key<'_> {
             .iter()
             .flat_map(|n| n.split(',').map(fold))
             .collect();
-        observed
+        if observed
             .iter()
             .filter(|n| n.split(',').all(|p| parts.contains(&fold(p))))
             .count()
-            >= selected.minimum_observed
+            < selected.minimum_observed
+        {
+            return false;
+        }
+        if self.exact && self.minimum_names.is_none() && observed.iter().any(|n| n.contains(',')) {
+            return self.contains_observed_names(physical).unwrap_or(true);
+        }
+        true
+    }
+
+    /// A literal name contributes consecutive components. On 0.31 an unspecified
+    /// class count permits repetitions of each mandatory name in its sorted position.
+    fn contains_observed_names(&self, physical: PhysicalSelection) -> Option<bool> {
+        let mut parts = Vec::new();
+        let mut repeats = BTreeMap::new();
+        let mut starts = BTreeMap::<_, Vec<_>>::new();
+        for name in self.names {
+            let begin = parts.len();
+            for part in name.split(',') {
+                starts.entry(part).or_default().push(parts.len());
+                parts.push(part);
+            }
+            if self.classes.is_some() {
+                repeats.insert(parts.len() - 1, begin);
+            }
+        }
+        let mut matched = 0;
+        let mut at_end = false;
+        let mut budget = 65_536usize;
+        for name in physical.names {
+            let mut query = name.split(',');
+            let Some(indices) = starts.get(query.next().unwrap()) else {
+                continue;
+            };
+            budget = budget.checked_sub(indices.len())?;
+            let mut positions: BTreeSet<_> = indices.iter().map(|&i| (i, i == 0)).collect();
+            for part in query {
+                let mut next = BTreeSet::new();
+                for (i, from_start) in positions {
+                    budget = budget.checked_sub(1 + part.len())?;
+                    for j in [Some(i + 1), repeats.get(&i).copied()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if parts.get(j) == Some(&part) {
+                            next.insert((j, from_start));
+                        }
+                    }
+                }
+                positions = next;
+                if positions.is_empty() {
+                    break;
+                }
+            }
+            matched += usize::from(!positions.is_empty());
+            at_end |= positions
+                .iter()
+                .any(|&(i, from_start)| from_start || i + 1 == parts.len());
+        }
+        Some(
+            matched >= physical.selected.minimum_observed
+                && (at_end || !physical.requires_observed_end()),
+        )
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -560,8 +658,80 @@ impl Key<'_> {
     }
 }
 
+/// With at most one unobserved name, at least one selected physical name must
+/// begin or end the wire. Retain the longest required prefix and suffix across
+/// these workers. Nested literals such as "A" and "A,B" can occupy the same end.
+fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSelection>) -> bool {
+    fn extend<'a>(end: &'a str, name: &'a str, first: bool) -> Option<&'a str> {
+        let (short, long) = if end.len() < name.len() {
+            (end, name)
+        } else {
+            (name, end)
+        };
+        (short.is_empty()
+            || short == long
+            || if first {
+                long.strip_prefix(short).is_some_and(|s| s.starts_with(','))
+            } else {
+                long.strip_suffix(short).is_some_and(|s| s.ends_with(','))
+            })
+        .then_some(long)
+    }
+    let mut required: Vec<_> = inventories
+        .iter()
+        .filter(|p| p.requires_observed_end())
+        .collect();
+    if required.is_empty() || required.len() + keys.len() < 3 {
+        return true;
+    }
+    required.sort_unstable_by_key(|p| p.names.len());
+    // Every mandatory inventory fixes both outermost names, even when 0.31
+    // omitted how many distinct classes selected each of those names.
+    let mut fixed = ("", "");
+    for key in keys.iter().filter(|k| k.exact && k.minimum_names.is_none()) {
+        if let (Some(first), Some(last)) = (key.names.first(), key.names.last()) {
+            let (Some(prefix), Some(suffix)) =
+                (extend(fixed.0, first, true), extend(fixed.1, last, false))
+            else {
+                return false;
+            };
+            fixed = (prefix, suffix);
+        }
+    }
+    let mut ends = BTreeSet::from([fixed]);
+    let mut budget = 65_536usize;
+    for physical in required {
+        let mut next = BTreeSet::new();
+        for (first, last) in ends {
+            for name in physical.names {
+                let Some(left) = budget.checked_sub(name.len() + 1) else {
+                    return true;
+                };
+                budget = left;
+                if let Some(prefix) = extend(first, name, true) {
+                    next.insert((prefix, last));
+                }
+                if let Some(suffix) = extend(last, name, false) {
+                    next.insert((first, suffix));
+                }
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        ends = next;
+    }
+    true
+}
+
 /// All peers on this TP rank must select the same packed wire.
-pub(super) fn common_packed_wire(keys: &BTreeSet<Key>) -> bool {
+pub(super) fn common_packed_wire(
+    keys: &BTreeSet<Key>,
+    physical: &BTreeSet<PhysicalSelection>,
+) -> bool {
+    if !common_observed_ends(keys, physical) {
+        return false;
+    }
     if keys.len() < 2 {
         return true;
     }
@@ -1097,8 +1267,11 @@ mod tests {
         assert!(
             keys[0].overlaps(&keys[1]) && keys[0].overlaps(&keys[2]) && keys[1].overlaps(&keys[2])
         );
-        assert!(!common_packed_wire(&BTreeSet::from(keys)));
-        assert!(common_packed_wire(&BTreeSet::from([keys[0], keys[1]])));
+        assert!(!common_packed_wire(&BTreeSet::from(keys), &BTreeSet::new()));
+        assert!(common_packed_wire(
+            &BTreeSet::from([keys[0], keys[1]]),
+            &BTreeSet::new()
+        ));
     }
 
     #[test]

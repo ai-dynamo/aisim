@@ -2847,7 +2847,7 @@ pub(super) fn handoff_backends_fit(
     let workers = rosters.iter().flat_map(|r| r.iter());
     let mut first = BTreeSet::new();
     let mut packed = BTreeSet::new();
-    let mut complete = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut by_rank = BTreeMap::<_, (BTreeSet<_>, BTreeSet<_>)>::new();
     for w in workers {
         if layouts & super::layout::LAYER_FIRST != 0 {
             if let Some(observed) = &w.first_backend_names {
@@ -2858,21 +2858,27 @@ pub(super) fn handoff_backends_fit(
         }
         if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
             let keys = w.packed_keys(rule);
-            if let [key] = keys.as_slice()
-                && key.exact
-                && let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0))
-            {
-                complete.entry(rank).or_default().insert(*key);
+            if let Some(rank) = w.tp_rank.or_else(|| (slots == 1).then_some(0)) {
+                let (complete, physical) = by_rank.entry(rank).or_default();
+                if let [key] = keys.as_slice()
+                    && key.exact
+                {
+                    complete.insert(*key);
+                } else if keys.is_empty()
+                    && let Some(selection) = w.physical_selection()
+                {
+                    physical.insert(selection);
+                }
             }
             packed.extend(keys);
         }
     }
     // An unknown layout may still hash its first backend. Rule out only the
     // packed choice at ranks whose measured workers have no common packed wire.
-    let no_packed_wire: BTreeSet<_> = complete
+    let no_packed_wire: BTreeSet<_> = by_rank
         .into_iter()
-        .filter_map(|(rank, keys)| {
-            (!super::backend_names::common_packed_wire(&keys)).then_some(rank)
+        .filter_map(|(rank, (keys, physical))| {
+            (!super::backend_names::common_packed_wire(&keys, &physical)).then_some(rank)
         })
         .collect();
     // Pairwise overlap does not guarantee one hash for three or more DP peers.
@@ -2919,7 +2925,8 @@ pub(super) fn handoff_backends_fit(
                         .is_none_or(|rank| !no_packed_wire.contains(&rank))
                 {
                     let own = w.packed_keys(rule);
-                    // Without a complete inventory all packed hashes remain possible.
+                    // A shared unrecorded spelling remains possible after the
+                    // known ranks' required wire endpoints were reconciled above.
                     if own.is_empty() {
                         names.push("packed:unknown".to_owned());
                     }

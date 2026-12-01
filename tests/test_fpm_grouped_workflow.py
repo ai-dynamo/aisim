@@ -3147,6 +3147,95 @@ def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
     assert "attention_backend" in p.requirement(measured("decode", ["Z,a", "c"]))
 
 
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_cells(version, compact):
+    from aisim import _runtime
+
+    def cell(phase, workers, layout):
+        artifacts = []
+        for dp, (name, group_sizes) in enumerate(workers):
+            config = {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}}
+            worker = {
+                "kind": "worker",
+                "phase": phase,
+                "dp_rank": dp,
+                "tp_rank": 0,
+                "runtime": {"version": version},
+                "resolved_config": config,
+                "cache": {"kv_cache_layout": layout},
+                "attention_backend": name,
+            }
+            if group_sizes:
+                groups = [
+                    {
+                        "backend_class": f"ext.Class{i}",
+                        "kv_cache_group_id": 0,
+                        "layer_names": [f"{i}.{j}" for j in range(n)],
+                    }
+                    for i, n in enumerate(group_sizes)
+                ]
+                worker["attention_groups"] = groups
+                config["cache_config"] = {"kv_sharing_fast_prefill": False}
+                config["compilation_config"] = {
+                    "static_forward_context": {n: {} for g in groups for n in g["layer_names"]}
+                }
+            artifacts.append({"evidence": worker})
+        entry = {"artifacts": artifacts}
+        if compact:
+            entry = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(entry)))}
+        return {"runtime_memory": {"provenance": json.dumps(entry)}}
+
+    def observe(phase, cells, width=1):
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps({"cell_observations": cells}), None, "auto"), ("bf16", version, version, width), 1
+        )
+
+    for layout in ("BLHNC", "LBHNC"):
+        peer = observe("decode", [cell("decode", [("TRITON_ATTN", [])], layout)])
+        physical = cell("prefill", [("FLASH_ATTN", [2])], layout)
+        declared = cell("prefill", [("TRITON_ATTN", [])], layout)
+        disagreeing = observe("decode", [cell("decode", [("FLASH_ATTN", [])], layout)])
+        for cells in ([physical, declared], [declared, physical]):
+            prefill = observe("prefill", cells)
+            assert prefill.requirement(peer) is None
+            assert "attention_backend" in prefill.requirement(disagreeing)
+        if compact:
+            saved = json.loads(physical["runtime_memory"]["provenance"])
+            for field in (
+                "recorded_backend_sets",
+                "backend_name_source",
+                "backend_class_groups",
+                "backend_selected_names",
+                "backend_class_count",
+            ):
+                saved["worker_observations"][0].pop(field, None)
+            old = {"runtime_memory": {"provenance": json.dumps(saved)}}
+            assert observe("prefill", [old, declared]).requirement(peer) is None
+        for sizes in ([], [1]):
+            with pytest.raises(ValueError, match="attention_backend"):
+                observe("prefill", [cell("prefill", [("FLASH_ATTN", sizes)], layout), declared])
+
+    # A repeated declaration resolves the names while the physical cells still bind the class count.
+    physical = cell("prefill", [("FLASH_ATTN", [2, 2])], "BLHNC")
+    declared = cell("prefill", [("TRITON_ATTN", [])], "BLHNC")
+    peer = observe("decode", [cell("decode", [("TRITON_ATTN", [1])], "BLHNC")])
+    assert (observe("prefill", [physical, declared]).requirement(peer) is None) == (version != "0.31.0")
+
+    # Each singleton class supplies one end. No shared packed wire has three distinct ends.
+    prefill = observe("prefill", [cell("prefill", [("FLASH_ATTN", [2, 1]), ("FLASHINFER", [2, 1])], "BLHNC")], 2)
+    for name in ("FLASH_ATTN", "FLASHINFER", "TRITON_ATTN"):
+        peer = observe("decode", [cell("decode", [(name, [2, 1])], "BLHNC")])
+        assert (prefill.requirement(peer) is None) == (name != "TRITON_ATTN")
+    if version == "0.31.0":
+        peer = observe("decode", [cell("decode", [(["A", "B", "Z"], [])], "BLHNC")])
+        # Repeating the first class permits A,A or A,B as a prefix. Both cannot start one wire ending in Z.
+        for names, fits in [(["A,A"], True), (["A,B"], True), (["A,A", "A,B"], False)]:
+            workers = [(name, [2, 1]) for name in names]
+            prefill = observe("prefill", [cell("prefill", workers, "BLHNC")], len(workers))
+            assert (prefill.requirement(peer) is None) == fits
+
+
 @pytest.mark.parametrize("version", ["0.31.0", "0.31.0+local", "0.32.0", "0.33.0"])
 @pytest.mark.parametrize("compact", [False, True])
 def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
@@ -3274,6 +3363,11 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
     # A selected physical name in the middle forces two additional names on this wire.
     assert "attention_backend" in mixed_group.requirement(observe("decode", ["A", "FLASH_ATTN", "Z"], ["A", "B", "C"]))
     assert "attention_backend" in mixed_group.requirement(observe("decode", ["A", "FLASH_ATTN", "Z"], []))
+    # A literal compound must occur intact even when the peer omits its 0.31 class count.
+    peer = observe("decode", ["A", "B", "Z"], [])
+    for literal, fits in [("A,Z", False), ("A,B", True), ("A,A,B", version.startswith("0.31."))]:
+        physical = observe("prefill", [literal, "M"], ["Pair", "Single"], multilayer=True)
+        assert (physical.requirement(peer) is None) == fits
     # One unidentified group cannot overwrite two independent single-layer classes.
     unnamed = observe("prefill", "FLASH_ATTN", [None, "First", "Second"], multilayer=True)
     assert "attention_backend" in unnamed.requirement(observe("decode", "TRITON_ATTN", ["A", "B", "C"]))
