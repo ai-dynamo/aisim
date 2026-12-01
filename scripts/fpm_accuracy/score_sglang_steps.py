@@ -170,7 +170,8 @@ def parse_shard(data):
     """``(records, receive times, SHA-256)`` of the bytes of one shard, so what was parsed is what was hashed.
 
     Records are the FPM dictionaries exactly as the recorder published them, in record order; the receive time (unix
-    seconds) is the recorder's. A record that names a ``version`` other than 1 is refused before anything is priced.
+    seconds) is the recorder's. A record that names a ``version`` other than the integer 1 (null included) is refused
+    before anything is priced; one without the key is read as before.
     """
     records, times = [], []
     with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as stream:
@@ -178,9 +179,8 @@ def parse_shard(data):
             raw = json.loads(line)
             fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
             if isinstance(fpm, dict) and "scheduled_requests" in fpm:
-                version = fpm.get("version")
-                if version is not None and (type(version) is not int or version != 1):
-                    raise ValueError(f"FPM record version {version!r} is not supported (expected 1)")
+                if "version" in fpm and (type(fpm["version"]) is not int or fpm["version"] != 1):
+                    raise ValueError(f"FPM record version {fpm['version']!r} is not supported (expected 1)")
                 records.append(fpm)
                 times.append(raw.get("received_unix_s"))
     return records, times, hashlib.sha256(data).hexdigest()

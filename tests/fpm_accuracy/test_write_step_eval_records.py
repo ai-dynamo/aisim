@@ -458,20 +458,20 @@ def test_a_local_model_config_is_pinned_as_scored_not_as_exported(tmp_path):
 
 
 def test_the_system_spec_must_belong_to_the_cells_system(tmp_path):
-    h200, b200, bare = tmp_path / "h200_sxm.yaml", tmp_path / "other" / "b200_sxm.yaml", tmp_path / "bare.yaml"
-    b200.parent.mkdir()
-    h200.write_text("data_dir: data/h200_sxm # relative to systems_dir\ngpu: {}\n")
-    b200.write_text("data_dir: data/b200_sxm\ngpu: {}\n")
-    bare.write_text("gpu: {}\n")
     config = {"system": "h200_sxm"}
-    writer.check_system_spec(config, h200)
-    writer.check_system_spec(config, bare)  # no data_dir: nothing to compare
-    copied = tmp_path / "copy" / "spec.yaml"  # the same spec at another path passes
-    copied.parent.mkdir()
-    copied.write_text(h200.read_text())
-    writer.check_system_spec(config, copied)
-    with pytest.raises(ValueError, match="b200_sxm"):
-        writer.check_system_spec(config, b200)
+
+    def spec(name, text):
+        path = tmp_path / name / "spec.yaml"
+        path.parent.mkdir()
+        path.write_text(text)
+        return path
+
+    for value in ("data/h200_sxm # relative to systems_dir", '"data/h200_sxm"', "'data/h200_sxm'  # quoted"):
+        writer.check_system_spec(config, spec(f"ok{abs(hash(value))}", f"data_dir: {value}\ngpu: {{}}\n"))
+    writer.check_system_spec(config, spec("bare", "gpu: {}\n"))  # no data_dir: nothing to compare
+    for wrong in ("data/b200_sxm", '"data/b200_sxm"', "'data/b200_sxm'"):
+        with pytest.raises(ValueError, match="b200_sxm"):
+            writer.check_system_spec(config, spec(f"bad{abs(hash(wrong))}", f"data_dir: {wrong}\n"))
 
 
 def test_the_pairs_are_parsed_from_the_bytes_that_are_hashed(tmp_path):

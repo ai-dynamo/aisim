@@ -1031,12 +1031,18 @@ def test_a_shard_is_parsed_and_hashed_from_one_read_as_utf_8(tmp_path):
 
 
 def test_a_record_of_another_fpm_version_is_refused_before_pricing(tmp_path):
-    other = {**fpm(decode=1, decode_kv=3), "version": 2}
-    write_shard(tmp_path, 7, 8, "profiling", [{**fpm(decode=1, decode_kv=3), "version": 1}])
-    assert len(scorer.read_shard(tmp_path / "step-capture/seed7/c8/profiling.jsonl.gz")) == 1
-    path = write_shard(tmp_path / "other", 7, 8, "profiling", [other])
-    with pytest.raises(ValueError, match="version 2"):
-        scorer.read_shard(path)
+    for index, (version, ok) in enumerate(
+        [("omitted", True), (1, True), (None, False), (2, False), (True, False), ("1", False)]
+    ):
+        record = fpm(decode=1, decode_kv=3)
+        if version != "omitted":
+            record["version"] = version
+        path = write_shard(tmp_path / f"v{index}", 7, 8, "profiling", [record])
+        if ok:
+            assert len(scorer.read_shard(path)) == 1
+        else:
+            with pytest.raises(ValueError, match="version"):
+                scorer.read_shard(path)
 
 
 def test_non_finite_gates_and_measurements_do_not_break_scoring(tmp_path, monkeypatch):

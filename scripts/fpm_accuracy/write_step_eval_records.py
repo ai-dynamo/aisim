@@ -113,9 +113,6 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
     return [name for name, used in (("systems_paths", bool(named)), ("data pin", resolved is not None)) if used]
 
 
-SPEC_DATA_DIR = re.compile(r"^data_dir:\s*(\S+)", re.MULTILINE)
-
-
 def check_system_spec(timing_config, spec_path):
     """Refuse a system spec file of other hardware than the cell's ``system``.
 
@@ -123,10 +120,13 @@ def check_system_spec(timing_config, spec_path):
     cell is caught before its digest enters the prediction identity. The same spec at another path passes; a spec
     without a ``data_dir`` cannot be checked.
     """
+    import yaml
+
     system = timing_config.get("system")
-    match = SPEC_DATA_DIR.search(Path(spec_path).read_text(encoding="utf-8"))
-    if system and match and Path(match.group(1)).name != system:
-        raise ValueError(f"--system-spec is for {Path(match.group(1)).name!r}, but the cell's system is {system!r}")
+    spec = yaml.safe_load(Path(spec_path).read_text(encoding="utf-8"))
+    data_dir = spec.get("data_dir") if isinstance(spec, dict) else None
+    if system and isinstance(data_dir, str) and Path(data_dir).name != system:
+        raise ValueError(f"--system-spec is for {Path(data_dir).name!r}, but the cell's system is {system!r}")
 
 
 def _size(value):
