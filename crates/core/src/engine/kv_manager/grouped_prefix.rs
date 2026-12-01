@@ -1067,33 +1067,18 @@ impl GroupedPrefixCoordinator {
     ///    `sched:1179-1185`). A Mamba list keeps `min(floor / B, len)` blocks
     ///    (V31 `mgr:852-853`, V32 `mgr:826-827`, v0.33 `mgr:835-836`).
     ///
-    /// The connector reservation floors its hit, so the decode rank loads the sub-block tail
-    /// of a fine-grained hit again, also where vLLM keeps it. With a hash
-    /// block smaller than the scheduler block, vLLM keeps it when the first
-    /// `num_tokens - 1` tokens end on a hash block boundary and are all
-    /// cached and loads nothing. Replay reserves blocks above the floor but
-    /// reports a complete local hit from the original match for transfer timing.
-    /// A nonzero junction keeps its position.
+    /// An actual external load floors the local hit to the scheduler block and
+    /// restores the state supplied by the connector. It counts each retained
+    /// lagging state in admission but skips that state when installing the load
+    /// (V31 `single:295-316`, `:1990-1995`, V32 `single:292-313`, `:1954-1959`,
+    /// v0.33 `single:293-314`, `:1971-1976`).
     ///
-    /// Only the full-attention groups get hit blocks to pin. On a decode rank
-    /// vLLM drops each group's hit blocks below its skipped tokens before it
-    /// touches them (V31 `single:295-316`, V32 `single:292-313`, v0.33
-    /// `single:293-314`). A Mamba group skips all but the last computed token
-    /// (V31 `single:1990-1995`, V32 `single:1954-1959`, v0.33
-    /// `single:1971-1976`), so vLLM never holds a lagging state hit block,
-    /// though its two admission tests count it. So each state group with an
-    /// own hit gets `GroupHitBlocks::DroppedState`, which the tests count and
-    /// `pin_hit` skips. A state hit above the floor gets none, as the
-    /// truncation cuts its cached block. A local prefix that reaches
-    /// `loaded_tokens` leaves every state group without a hit, as vLLM then
-    /// loads nothing (`nixl/pull_scheduler.py:59-65`) and replay still moves
-    /// the state. A window group keeps its hit blocks inside the window, where
-    /// this finder takes new blocks.
-    /// The second result is the local G1 match before connector alignment.
-    /// When the third result is true, full attention covered the remote tokens
-    /// and there is no read. The scheduler replaces the connector reservation
-    /// with the regular, unrounded common hit (V31 `sched:996-1006`, V32
-    /// `sched:1029-1039`, v0.33 `sched:1199-1209`).
+    /// With no external read, preserve the common local hit, including its last
+    /// state block and any sub-block tail. A divergent hit must be reconciled
+    /// before local computation resumes (V31 `sched:996-1006`, V32
+    /// `sched:1029-1039`, v0.33 `sched:1199-1209`). The second result is the
+    /// matched token count before connector alignment. The third selects a
+    /// local resume with zero remote bytes.
     pub(crate) fn lookup_destination(
         &self,
         pool: &GroupedBlockPool,
@@ -1116,16 +1101,13 @@ impl GroupedPrefixCoordinator {
                     .any(|rule| rule.kind == GroupRuleKind::State)
         });
         let mut first_full = None;
-        let mut reconcile_no_read = false;
+        let mut full_no_read = false;
         let local = full.and_then(|(spec, others)| {
             let (ends, tokens) = self.full_attention_hit(pool, lease, spec, max);
             let mut hit = self.empty_hit();
             for other in others {
                 let own = self.own_hit(pool, lease, other, max);
-                if own < tokens && tokens >= loaded_tokens && self.full_attention_is_cacheable() {
-                    reconcile_no_read = true;
-                }
-                if own > tokens || reconcile_no_read {
+                if own > tokens {
                     first_full = Some((ends, tokens));
                     return None;
                 }
@@ -1137,6 +1119,13 @@ impl GroupedPrefixCoordinator {
                     }
                 }
             }
+            // No state group requires a deeper fallback. If the connector has
+            // nothing to load, retain the state at the actual local resume.
+            if tokens >= loaded_tokens && self.full_attention_is_cacheable() {
+                full_no_read = true;
+                first_full = Some((ends, tokens));
+                return None;
+            }
             for &g in &spec.groups {
                 hit.per_group[g] = GroupHitBlocks::Attention(
                     ends.iter()
@@ -1147,18 +1136,16 @@ impl GroupedPrefixCoordinator {
             hit.tokens = tokens;
             Some(hit)
         });
-        if reconcile_no_read {
-            let hit = self.common_hit(pool, lease, num_tokens, first_full, true);
-            let matched = hit.tokens;
-            return (hit, matched, true);
-        }
         let mut hit = match local {
             Some(hit) => hit,
             // Rules 1 and 3: the fixed point, with no hit block outside full
             // attention. A state group keeps the agreed hit as its own.
             None => {
-                let mut hit = self.common_hit(pool, lease, num_tokens, first_full, false);
+                let mut hit = self.common_hit(pool, lease, num_tokens, first_full, true);
                 let tokens = hit.tokens;
+                if full_no_read || tokens >= loaded_tokens && self.full_attention_is_cacheable() {
+                    return (hit, tokens, true);
+                }
                 for (blocks, rule) in hit.per_group.iter_mut().zip(&rules.groups) {
                     if rule.kind != GroupRuleKind::FullAttention {
                         *blocks = match *blocks {
@@ -1186,10 +1173,9 @@ impl GroupedPrefixCoordinator {
                 keys.truncate(floor / rule.block);
             }
         }
-        // The truncation keeps `min(floor / B, len)` blocks of a Mamba list,
-        // so a state hit above the floor loses its cached block. A local
-        // prefix that reaches the loaded tokens loads nothing in vLLM, while
-        // replay still moves the state.
+        // The Mamba list keeps min(floor / B, len) blocks. An unhashed
+        // attention group still requires a remote load even when the
+        // cacheable groups cover the loaded prefix.
         let tokens = hit.tokens;
         for (blocks, rule) in hit.per_group.iter_mut().zip(&rules.groups) {
             if let GroupHitBlocks::DroppedState { tokens: own, .. } = *blocks
@@ -1370,8 +1356,8 @@ impl GroupedPrefixCoordinator {
     /// `admission_blocks` of a decode rank that loads a P/D handoff on top of
     /// the local `hit`: the loaded tokens count as computed too, as the
     /// `total_computed_tokens` of vLLM's whole-prompt check (`mgr:519-536`).
-    /// A state group counts its own hit, which the decode rank then drops
-    /// without holding it (`GroupHitBlocks::DroppedState`).
+    /// During a remote load a lagging state hit counts before the decode rank
+    /// skips it (`GroupHitBlocks::DroppedState`). A local resume pins its state.
     pub(crate) fn destination_admission_blocks(
         &self,
         pool: &GroupedBlockPool,
@@ -1384,10 +1370,9 @@ impl GroupedPrefixCoordinator {
 
     /// The blocks of vLLM's second test in `allocate_slots` for the tokens of
     /// a P/D handoff on top of the local `hit`, for an async load with no new
-    /// tokens (`mgr:558-576`, `sched:1064-1067`). A state group counts its
-    /// own hit here too, though the decode rank never holds it
-    /// (`GroupHitBlocks::DroppedState`). So the count can exceed the blocks
-    /// that the load takes.
+    /// tokens (`mgr:558-576`, `sched:1064-1067`). A lagging state hit also
+    /// counts here before a remote load skips it (`GroupHitBlocks::DroppedState`),
+    /// so the count can exceed the blocks that the load takes.
     pub(crate) fn destination_load_blocks(
         &self,
         pool: &GroupedBlockPool,

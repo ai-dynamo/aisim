@@ -3237,6 +3237,14 @@ fn grouped_no_read_computes_the_suffix_after_a_divergent_local_hit() {
             assert!(matches!(effects.lifecycle_events.as_slice(),
                 [SchedulerLifecycleEvent::DestinationReserved { transferable_prompt_tokens, .. }]
                 if *transferable_prompt_tokens == if no_read { 0 } else { 200 }));
+            assert_eq!(
+                block_pool(&core)
+                    .key_hit(1, hash(state_at))
+                    .unwrap()
+                    .is_active,
+                no_read,
+                "{version} {state_at} {prompt}"
+            );
             activate(&mut core, handoff_id);
             let request = &core.state.requests[&Uuid::from_u128(13)];
             assert_eq!(request.num_computed_tokens, resumed);
@@ -3258,6 +3266,46 @@ fn grouped_no_read_computes_the_suffix_after_a_divergent_local_hit() {
             }
         }
     }
+}
+
+#[test]
+fn grouped_pending_destination_uses_the_state_published_by_the_previous_step() {
+    let mut args = prefix_core(full_and_state_transfer_groups(), 1_100, 128, 16, "0.31.0").args;
+    args.worker_type = WorkerType::Decode;
+    args.max_model_len = Some(144);
+    let mut core = VllmCore::new(args);
+    let first = HandoffId::new(Uuid::from_u128(40));
+    let next = HandoffId::new(Uuid::from_u128(41));
+    assert_eq!(
+        reserve_grouped(&mut core, first, pd_request(42, 81, 8)),
+        Some(5)
+    );
+    assert_eq!(
+        reserve_grouped(&mut core, next, pd_request(43, 81, 8)),
+        None
+    );
+    assert_eq!(core.destination_lookup.unwrap().matched_tokens, 0);
+    let activation = core
+        .apply_command_effects(
+            SchedulerCommand::ActivateDestination { handoff_id: first },
+            true,
+        )
+        .unwrap();
+    assert!(activation.lifecycle_events.is_empty());
+    let hash = hash_of(&(0..81u32).collect::<Vec<_>>(), 16, 80);
+    // Activation publishes all five attention pages and the state at 80.
+    // The state is resident but cannot serve another request in this step.
+    for group in [0, 1] {
+        assert!(block_pool(&core).key_hit(group, hash).unwrap().is_active);
+    }
+    assert_eq!(core.destination_lookup.unwrap().matched_tokens, 0);
+    let pass = core.execute_pass(&mut TraceCollector::default(), 16.0);
+    assert_eq!(pass.output_signals.len(), 1);
+    let events = core.retry_pending_destinations();
+    assert_eq!(core.destination_lookup.unwrap().matched_tokens, 80);
+    assert!(matches!(events.as_slice(),
+        [SchedulerLifecycleEvent::DestinationReserved { handoff_id, transferable_prompt_tokens: 0, .. }]
+        if *handoff_id == next));
 }
 
 #[test]
