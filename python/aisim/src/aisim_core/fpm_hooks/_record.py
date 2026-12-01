@@ -17,7 +17,7 @@ Decoding with the producer's typed ``ForwardPassMetrics`` would drop them
 
 Idle heartbeats are kept as published. Run one recorder per capture run and
 split tiers afterwards by receive time. A summary with the message count and
-sequence gaps (dropped messages) is written to ``<output>.summary.json`` on exit.
+gaps between received sequence numbers is written to ``<output>.summary.json`` on exit.
 """
 
 from __future__ import annotations

@@ -129,7 +129,11 @@ base, the two lists are added at runtime inside the engine process by
      per decode request in its consistency bound), and the trees see the same
      convention at training and inference time;
    - speculative decode batches: `(spec_num_draft_tokens, batch.seq_lens_cpu[i])`, so
-     the extend is the verify width `1 + k`, as on the vLLM path.
+     the extend is the verify width `1 + k`, as on the vLLM path. The width is uniform,
+     which is exact for NEXTN. A DSPARK forward with compact verification can verify
+     fewer tokens in some rows than the padded width; when the result carries per-row
+     verify lengths (`cap_lens`) already on the CPU the hook uses them, otherwise the
+     padded width overstates extend-based features for those rows.
 
    The same wrapper adds the step diagnostics below; `_emit_forward_pass_metrics` and
    `_init_fpm` are wrapped to provide them.
@@ -191,8 +195,8 @@ defaults.
 | Field | Meaning |
 | --- | --- |
 | `spec_num_steps`, `spec_num_draft_tokens` | Speculative configuration of the step; 0 when speculation is off. When the result carries its verify width (`result.speculative_num_draft_tokens`, SGLang 0.5.23+), both come from that forward (steps = width - 1 for the chain configurations the adaptive controller runs); otherwise from the live `_active_spec_config_snapshot`, which the adaptive controller may already have switched. |
-| `spec_accept_lengths[i]` | Tokens committed by request *i* in a speculative decode step, bonus token included (`result.accept_lens`, or the grammar-retained run). 0 for a row that finished or was retracted while the forward was in flight, which SGLang does not settle. Read only when already on the CPU, so the hook adds no device synchronization; empty otherwise. |
-| `device_time_s_by_category` | Seconds of device time per DeviceTimer category (`decode`, `extend`, `target_verify`, `eagle_draft`, `eagle_draft_extend`, ...). On SGLang 0.5.23+ the hook sums the intervals of the record's own batch result, so the categories add up to `wall_time` minus any gaps between intervals. Before 0.5.23 it adds one DeviceTimer reporter and drains it at each record, covering the same intervals as `wall_time`. |
+| `spec_accept_lengths[i]` | Tokens committed by request *i* in a speculative decode step, bonus token included (`result.accept_lens`, or the grammar-retained run). 0 for a row that finished or was retracted while the forward was in flight, which SGLang does not settle. Decode steps only (prefill results can carry placeholder lengths). Read only when already on the CPU, so the hook adds no device synchronization; empty otherwise. |
+| `device_time_s_by_category` | Seconds of device time per DeviceTimer category (`decode`, `extend`, `target_verify`, `eagle_draft`, `eagle_draft_extend`, ...). On SGLang 0.5.23+ the hook sums the intervals of the record's own batch result, so the categories add up to the intervals' device time; `wall_time` is the span of those intervals, so it also includes any gaps between them and can exceed the category sum. Before 0.5.23 it adds one DeviceTimer reporter and drains it at each record, covering the same intervals as `wall_time`. |
 | `host_scheduled_at_s` | Host monotonic time when the scheduler started building the batch (`batch.fpm_start_time`). Unavailable on SGLang 0.5.23+, which removed `fpm_start_time`; the field stays 0.0 there. |
 | `host_emitted_at_s` | Host monotonic time when the metrics handler started for the record. On SGLang 0.5.23+ the record can be queued later, once the timer's pending intervals complete. Consecutive differences approximate the step period on the host clock. Their gap to the summed device time bounds exposed CPU time only loosely: under overlap it can also include GPU idle gaps and work from neighbouring steps. They also show where a record merged two forwards. |
 

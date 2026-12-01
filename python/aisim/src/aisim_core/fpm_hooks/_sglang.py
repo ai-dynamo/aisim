@@ -158,7 +158,9 @@ def step_fields(reporter, batch, num_requests: int) -> dict[str, Any]:
         if step.get("spec_num_draft_tokens") == step.get("spec_num_steps", 0) + 1:
             step["spec_num_steps"] = width - 1
         step["spec_num_draft_tokens"] = width
-    accepted = accept_lengths(result, num_requests)
+    # Only decode verifies: NGRAM returns placeholder accept lengths for plain prefill.
+    mode = getattr(batch, "forward_mode", None)
+    accepted = accept_lengths(result, num_requests) if mode is not None and mode.is_decode() else None
     if accepted is not None:
         step["spec_accept_lengths"] = accepted
     return step
@@ -222,15 +224,32 @@ def verify_width(reporter, result) -> int:
     return int(snapshot().get("num_draft_tokens", 0) or 0)
 
 
-def speculative_pairs(batch, pairs: list[tuple[int, int]], width: int) -> list[tuple[int, int]]:
+def _row_verify_lengths(result, num_requests: int) -> list[int] | None:
+    """Per-row verify lengths of a compact verification (DSPARK ``cap_lens``), or ``None``."""
+    lens = getattr(result, "cap_lens", None)
+    if lens is None or not getattr(lens, "is_cpu", True):
+        return None  # absent, or reading it would synchronize with the device
+    values = lens.tolist() if hasattr(lens, "tolist") else list(lens)
+    if len(values) != num_requests or any(int(v) <= 0 for v in values):
+        return None
+    return [int(v) for v in values]
+
+
+def speculative_pairs(
+    batch, pairs: list[tuple[int, int]], width: int, row_widths: list[int] | None = None
+) -> list[tuple[int, int]]:
     """Decode pairs of a speculative step carry the verify width (``1 + k``) as the extend.
 
     A decode batch with speculation active runs one target verify over
-    ``width`` tokens per request; prefill (extend) batches are unchanged.
+    ``width`` tokens per request; prefill (extend) batches are unchanged. When
+    the forward ran compact verification (DSPARK), ``row_widths`` holds the
+    tokens each row verified, which can be fewer than the padded ``width``.
     """
     mode = getattr(batch, "forward_mode", None)
     if width <= 1 or mode is None or not mode.is_decode():
         return pairs
+    if row_widths is not None and len(row_widths) == len(pairs):
+        return [(w, past) for w, (_, past) in zip(row_widths, pairs, strict=True)]
     return [(width, past) for _, past in pairs]
 
 
@@ -355,7 +374,9 @@ def patch_fpm_timing(timing_cls: type) -> bool:
     """Give each per-result FPM record its own device time per category (SGLang 0.5.23+).
 
     ``FpmTiming`` sees every interval of one batch result; the totals are added
-    to the record when its span is published, so they match ``wall_time``.
+    to the record when its span is published. ``wall_time`` is that span, so it
+    also covers any gaps between intervals and the categories add up to it only
+    when there are none.
     """
     ready = vars(timing_cls).get("on_interval_ready")
     publish_when_ready = vars(timing_cls).get("publish_when_ready")
@@ -452,11 +473,14 @@ def patch_sglang_metrics_reporter(module: ModuleType) -> bool:
             return metrics
         try:
             context = getattr(self, _STEP_CONTEXT, None)
-            width = verify_width(self, result if result is not None else (context[0] if context else None))
+            verified = result if result is not None else (context[0] if context else None)
+            width = verify_width(self, verified)
+            row_widths = _row_verify_lengths(verified, len(pairs))
         except Exception:
             # The live configuration is unreadable; fall back to what diagnostics recorded.
             width = int(step.get("spec_num_draft_tokens", 0) or 0)
-        return with_pairs(extended, metrics, speculative_pairs(batch, pairs, width), step)
+            row_widths = None
+        return with_pairs(extended, metrics, speculative_pairs(batch, pairs, width, row_widths), step)
 
     setattr(wrapped, _PATCHED, True)
     wrapped.__wrapped__ = build  # type: ignore[attr-defined]

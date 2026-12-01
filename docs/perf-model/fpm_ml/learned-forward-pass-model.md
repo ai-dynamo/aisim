@@ -138,7 +138,10 @@ ignored by aggregate-only consumers):
 - SGLang: `_build_scheduled_request_metrics` fills them from the schedule-time
   `batch.extend_lens` / `batch.prefix_lens` for prefill batches and from
   `batch.seq_lens_cpu` for decode batches (the per-request attributes are already
-  reset when metrics are emitted).
+  reset when metrics are emitted). Speculative decode batches use the verify width
+  `1 + k` (`spec_num_draft_tokens`) as the extend; other decode extends are `1`.
+  `_emit_forward_pass_metrics` and `_init_fpm` are wrapped for the step diagnostics;
+  `design.md` has the field table.
 
 The hook is a no-op when a producer already carries the fields, and logs and
 skips (aggregate-only FPM) when the engine internals it wraps are missing.

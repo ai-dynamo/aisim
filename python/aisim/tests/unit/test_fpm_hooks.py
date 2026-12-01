@@ -522,7 +522,14 @@ def test_record_cli_records_a_live_zmq_stream(tmp_path):
     sender = threading.Thread(target=publish)
     sender.start()
     out = tmp_path / "fpm.jsonl"
-    assert cli.main(["record", "--endpoint", endpoint, "--output", str(out), "--duration", "1.5"]) == 0
+    import signal
+
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        assert cli.main(["record", "--endpoint", endpoint, "--output", str(out), "--duration", "1.5"]) == 0
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
     sender.join()
     pub.close(linger=0)
     context.term()
@@ -577,6 +584,34 @@ def test_sglang_accept_lengths_count_only_grammar_retained_tokens(fake_sglang):
     mixin.forward_pass_device_timer.finish(0.02, "target_verify")
     mixin._emit_forward_pass_metrics(batch, result)
     assert mixin.published[-1][1].spec_accept_lengths == [2, 3]
+
+
+def test_sglang_prefill_placeholder_accept_lengths_are_not_reported(fake_sglang):
+    """NGRAM returns all-ones accept_lens for plain prefill; only decode steps report them."""
+    _, reporter = fake_sglang
+    sglang.patch_sglang_metrics_reporter(reporter)
+    mixin = reporter.SchedulerMetricsReporter(spec=(3, 4))
+    prefill = types.SimpleNamespace(
+        forward_mode=_Mode("extend"), reqs=[_Req(extend_input_len=8)], extend_lens=[8], prefix_lens=[0]
+    )
+    mixin.forward_pass_device_timer.finish(0.02, "extend")
+    mixin._emit_forward_pass_metrics(prefill, types.SimpleNamespace(accept_lens=_Lens([1])))
+    assert mixin.published[-1][1].spec_accept_lengths == []
+
+
+def test_sglang_compact_verification_uses_per_row_verify_lengths(fake_sglang):
+    """DSPARK rows can verify fewer tokens than the padded width; cap_lens on the CPU is used."""
+    _, reporter = fake_sglang
+    sglang.patch_sglang_metrics_reporter(reporter)
+    mixin = reporter.SchedulerMetricsReporter(spec=(3, 4))
+    batch = types.SimpleNamespace(
+        forward_mode=_Mode("decode"), reqs=[_Req(seqlen=11), _Req(seqlen=21)], seq_lens_cpu=[10, 20]
+    )
+    for cap_lens, expected in ((_Lens([4, 2]), [4, 2]), (_Lens([4, 2], is_cpu=False), [4, 4])):
+        result = types.SimpleNamespace(accept_lens=_Lens([3, 2]), cap_lens=cap_lens)
+        mixin.forward_pass_device_timer.finish(0.02, "target_verify")
+        mixin._emit_forward_pass_metrics(batch, result)
+        assert mixin.published[-1][1].extend_lengths == expected
 
 
 @pytest.fixture
@@ -665,6 +700,16 @@ def test_sglang_0523_hook_uses_result_snapshot_and_per_result_device_time(fake_s
         {"target_verify": 0.006, "eagle_draft": 0.0015, "eagle_draft_extend": 0.0005}
     )
     assert sum(m.device_time_s_by_category.values()) == pytest.approx(record.wall_time)
+    # a gap between intervals widens the span but not the category totals
+    gapped = types.SimpleNamespace(accept_lens=_Lens([3, 2]), fpm_timing=fpm.FpmTiming())
+    mixin.snapshot_spec_decode_metrics(batch, gapped)
+    gapped.fpm_timing.on_interval_ready(interval(5.0, "target_verify"))
+    gapped.fpm_timing.span += 0.002  # idle gap between two intervals
+    gapped.fpm_timing.on_interval_ready(interval(3.0, "eagle_draft"))
+    mixin._emit_forward_pass_metrics(batch, gapped)
+    record = mixin.published[-1]
+    assert sum(record.scheduled_requests.device_time_s_by_category.values()) == pytest.approx(0.008)
+    assert record.wall_time == pytest.approx(0.010)
     # non-speculative decode: the builder reads seq_lens_cpu, the hook the same source
     plain = types.SimpleNamespace(forward_mode=_Mode("decode"), reqs=[_Req(seqlen=11)], seq_lens_cpu=[10])
     result = types.SimpleNamespace(accept_lens=None, fpm_timing=fpm.FpmTiming())
