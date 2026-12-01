@@ -2818,7 +2818,7 @@ class NaiveKVCacheEstimator:
     def _recurrent_layout(types: Any) -> dict:
         """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
 
-        ``kv_attention_layers`` counts the ``full_attention`` layers, the only ones that hold token-linear
+        ``full_attention_layer_ids`` lists the ``full_attention`` layers, the only ones that hold token-linear
         K/V (SGLang sizes its pool over ``full_attention_layer_ids``, and vLLM gives each linear layer a
         fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
         layout is not a plain full/linear split.
@@ -2827,8 +2827,26 @@ class NaiveKVCacheEstimator:
             return {}
         layout: dict[str, Any] = {"recurrent_cache": True}
         if set(types) <= {"full_attention", "linear_attention"}:
-            layout["kv_attention_layers"] = list(types).count("full_attention")
+            layout["full_attention_layer_ids"] = tuple(i for i, kind in enumerate(types) if kind == "full_attention")
         return layout
+
+    def _resident_full_attention_layers(self) -> int:
+        """Full-attention layers one pipeline stage holds. Stages are equal contiguous slices of the decoder.
+
+        Fails closed when the split is uneven or the stages hold different counts, as a per-rank rate then
+        depends on the stage (the same refusal as a selected decoder's uneven pipeline).
+        """
+        ids, layers = self.geometry["full_attention_layer_ids"], self.geometry["layers"]
+        if self.pp_size == 1:
+            return len(ids)
+        problem = "per-rank pipeline KV sizing requires the resident attention layers on each stage"
+        if layers % self.pp_size:
+            raise ValueError(problem)
+        width = layers // self.pp_size
+        counts = {sum(stage * width <= i < (stage + 1) * width for i in ids) for stage in range(self.pp_size)}
+        if len(counts) != 1:
+            raise ValueError(problem)
+        return counts.pop()
 
     @classmethod
     def _geometry(
@@ -2982,7 +3000,8 @@ class NaiveKVCacheEstimator:
 
         For a hybrid whose ``layer_types`` split into ``full_attention`` and
         ``linear_attention`` layers, ``layers`` is the number of full-attention layers: the
-        linear layers keep per-request recurrent state, not token-linear K/V.
+        linear layers keep per-request recurrent state, not token-linear K/V. With pipeline
+        parallelism it is the count on one stage; stages that differ are refused.
         """
         geom = self.geometry
         if self._selected_decoder is not None or self.architecture in ARCHITECTURE_TO_MODEL_FAMILY:
@@ -3015,9 +3034,12 @@ class NaiveKVCacheEstimator:
         if not layers:
             return None
         # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.
-        if geom.get("recurrent_cache") and "kv_attention_layers" not in geom:
-            return None  # Linear layers mixed with other layer kinds: no plain full/linear split to count.
-        kv_layers = geom.get("kv_attention_layers", layers)
+        if geom.get("recurrent_cache"):
+            if "full_attention_layer_ids" not in geom:
+                return None  # Linear layers mixed with other layer kinds: no plain full/linear split to count.
+            kv_layers = self._resident_full_attention_layers()
+        else:
+            kv_layers = layers
 
         kv_lora = geom.get("kv_lora_rank")
         if kv_lora:
@@ -3546,6 +3568,9 @@ class NaiveKVCacheEstimator:
     def _require_scalar_capacity(self) -> None:
         if self._scalar_cache_problem:
             raise ValueError(self._scalar_cache_problem)
+        if self.geometry.get("recurrent_cache"):
+            # The marginal K/V rate stays available; a token capacity would also need the per-request state.
+            raise ValueError("capacity for recurrent layers requires runtime state reservations")
         if "deepseek_v4" in self.geometry:
             raise ValueError("DeepSeek V4 packed cache capacity requires runtime group allocations")
 
@@ -3601,11 +3626,8 @@ class NaiveKVCacheEstimator:
             and scheduler_backend not in (None, "vllm", "sglang")
         ):
             raise ValueError("pipeline capacity requires the resident weights on each stage, including embeddings")
-        if scheduler_backend is not None:
-            if self.geometry.get("recurrent_cache"):
-                raise ValueError("shared capacity for recurrent layers requires runtime state reservations")
-            if self._nested_index_head_dim is not None:
-                raise ValueError("shared capacity for a nested sparse MLA decoder requires runtime indexer allocations")
+        if scheduler_backend is not None and self._nested_index_head_dim is not None:
+            raise ValueError("shared capacity for a nested sparse MLA decoder requires runtime indexer allocations")
         if not (capacity and int(capacity) > 0):
             raise ValueError(
                 "naive fallback requires gpu_memory_capacity_bytes_override (the native "

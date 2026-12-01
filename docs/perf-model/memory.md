@@ -209,9 +209,13 @@ latent, of its full-attention layers only. SGLang sizes its hybrid pool over
 page, so a Gated DeltaNet or Kimi Delta Attention layer adds no per-token bytes;
 its recurrent state is per request. Qwen3.5-27B stores 16 × 2 × 4 × 256 × 2 =
 65,536 bytes per token at TP 1 with BF16 KV, not the 262,144 that 64 layers would
-give. A layer list that mixes `linear_attention` with any other kind except
-`full_attention`, such as GLM-5.3-Flash's sparse MLA, has no such split and is
-refused.
+give. With pipeline parallelism the rate counts one stage's full-attention
+layers, where stages are equal contiguous slices; a split whose stages hold
+different counts is refused. A layer list that mixes `linear_attention` with any
+other kind except `full_attention`, such as GLM-5.3-Flash's sparse MLA, has no
+such split and is refused. A token capacity from the config alone is refused for
+these layouts, because it would also need the per-request state; only the
+marginal rate is available.
 Gemma 4 normalizes its final decoder layer to full attention even when an
 explicit list declares it sliding. Each resident vLLM KV head count must shard
 or replicate evenly across the tensor-parallel ranks. Sliding layers default

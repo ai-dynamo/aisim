@@ -2076,21 +2076,33 @@ def _linear_attention_hybrids():
     return names
 
 
-def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes):
+def _sglang_hybrid_pool_bytes(name, tp_size, element_bytes, pp_size=1):
     """Per-rank bytes one token adds to SGLang's hybrid linear KV pool, from the raw HF config alone.
 
     ``get_cell_size_per_token`` (sglang v0.5.10 ``model_runner_kv_cache_mixin.py``; v0.5.23
-    ``pool_configurator.py``) sizes the pool over ``mambaish_config.full_attention_layer_ids``:
-    ``get_num_kv_heads(tp) * (head_dim + v_head_dim) * len(full_attention_layer_ids) * element_size``,
-    or ``(kv_lora_rank + qk_rope_head_dim) * len(full_attention_layer_ids) * element_size`` for MLA.
+    ``pool_configurator.py``) sizes the pool over the ``mambaish_config.full_attention_layer_ids`` inside the
+    stage's ``[start_layer, end_layer)``:
+    ``get_num_kv_heads(tp) * (head_dim + v_head_dim) * stage full layers * element_size``,
+    or ``(kv_lora_rank + qk_rope_head_dim) * stage full layers * element_size`` for MLA. Stages are equal
+    contiguous slices (``get_pp_indices``); returns ``None`` when the stages hold different counts.
     """
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
 
     text = (raw := _load_pre_downloaded_hf_config(name)).get("text_config") or raw
-    if "linear_attn_config" in text:  # Kimi K3: MLA latent on the listed layers, KDA state elsewhere.
-        layers = len(text["linear_attn_config"]["full_attn_layers"])
+    if "linear_attn_config" in text:  # Kimi K3: MLA latent on the listed (1-based) layers, KDA state elsewhere.
+        full = {layer - 1 for layer in text["linear_attn_config"]["full_attn_layers"]}
+        is_full = [i in full for i in range(text["num_hidden_layers"])]
+    else:
+        is_full = [kind == "full_attention" for kind in text["layer_types"]]
+    if len(is_full) % pp_size:
+        return None
+    width = len(is_full) // pp_size
+    stage_layers = {sum(is_full[stage * width : (stage + 1) * width]) for stage in range(pp_size)}
+    if len(stage_layers) != 1:
+        return None
+    layers = stage_layers.pop()
+    if "linear_attn_config" in text:
         return layers * (text["kv_lora_rank"] + text["qk_rope_head_dim"]) * element_bytes
-    layers = sum(kind == "full_attention" for kind in text["layer_types"])
     heads = max(1, text["num_key_value_heads"] // tp_size)  # ModelConfig.get_num_kv_heads
     return layers * heads * (text["head_dim"] + text["head_dim"]) * element_bytes
 
@@ -2127,6 +2139,33 @@ def test_linear_attention_hybrids_price_kv_for_their_full_attention_layers_only(
     assert estimate_kv_bytes_per_token(
         name, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
     ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes)
+
+
+@pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
+@pytest.mark.parametrize("name", _linear_attention_hybrids())
+def test_linear_attention_hybrids_price_one_pipeline_stage_or_refuse_an_uneven_one(name, pp_size):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    expected = _sglang_hybrid_pool_bytes(name, 1, 2, pp_size=pp_size)
+    if expected is None:
+        with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
+            estimate_kv_bytes_per_token(name, tp_size=1, pp_size=pp_size, backend="sglang")
+    else:
+        assert estimate_kv_bytes_per_token(name, tp_size=1, pp_size=pp_size, backend="sglang") == expected
+
+
+def test_pipeline_stage_pricing_has_hand_derived_anchors():
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    # Qwen3.5-27B: 64 layers in a repeating (3 linear, 1 full) pattern; every stage holds whole periods.
+    assert estimate_kv_bytes_per_token("Qwen/Qwen3.5-27B", tp_size=1, pp_size=2) == 8 * 2 * 4 * 256 * 2
+    assert estimate_kv_bytes_per_token("Qwen/Qwen3.5-27B", tp_size=1, pp_size=4) == 4 * 2 * 4 * 256 * 2
+    # Qwen3.5-35B-A3B: 40 layers in four stages of ten; the stages hold 2 and 3 full-attention layers.
+    with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
+        estimate_kv_bytes_per_token("Qwen/Qwen3.5-35B-A3B", tp_size=1, pp_size=4)
+    # Kimi K3 has 93 layers, which two stages cannot split evenly.
+    with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
+        estimate_kv_bytes_per_token("moonshotai/Kimi-K3", tp_size=1, pp_size=2)
 
 
 @pytest.mark.parametrize(
@@ -2208,6 +2247,37 @@ def test_a_raw_hybrid_config_counts_its_declared_full_attention_layers(tmp_path)
     # A layer list without linear layers is a dense decoder and still counts all eight.
     dense = _hybrid_decoder(tmp_path, layer_types=["full_attention"] * 8)
     assert estimate_kv_bytes_per_token(dense, tp_size=1, pp_size=1) == 8 * 2 * 2 * 128 * 2
+
+
+def test_the_direct_capacity_path_refuses_a_recurrent_layout_but_keeps_its_marginal_rate(tmp_path):
+    pattern = ["linear_attention"] * 3 + ["full_attention"]
+    model = _hybrid_decoder(tmp_path, layer_types=pattern * 2)
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        model, tp_size=1, pp_size=1, allow_hf_config_download=False, backend="vllm"
+    )
+    one_token = estimator.kv_bytes_per_token()
+    assert one_token == 2 * 2 * 2 * 128 * 2
+    # A budget of the weights plus one token's K/V leaves nothing for the six recurrent layers' state.
+    budget = estimator.weight_bytes() + one_token
+    with pytest.raises(ValueError, match="requires runtime state reservations"):
+        estimator.estimate(capacity=budget, naive_kv_reservation=1.0)
+    with pytest.raises(ValueError, match="requires runtime state reservations"):
+        estimator.get_kvcache_max_tokens(one_token)
+    with pytest.raises(ValueError, match="requires runtime state reservations"):
+        estimator.estimate(capacity=budget, naive_kv_reservation=1.0, scheduler_backend="vllm", scheduler_block_size=16)
+
+
+def test_a_raw_hybrid_config_prices_one_pipeline_stage(tmp_path):
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    pattern = ["linear_attention"] * 3 + ["full_attention"]
+    model = _hybrid_decoder(tmp_path, layer_types=pattern * 2)
+    per_layer = 2 * 2 * 128 * 2  # K and V of 2 KV heads of 128 elements, 2 bytes each.
+    assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1) == 2 * per_layer
+    assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=2) == per_layer
+    for pp_size in (3, 4):  # Eight layers split unevenly, or into stages holding 0 and 1 full-attention layers.
+        with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
+            estimate_kv_bytes_per_token(model, tp_size=1, pp_size=pp_size)
 
 
 @pytest.mark.parametrize(
