@@ -109,6 +109,8 @@ _AIC_TIMING_FIELD_ALIASES = {
     "fpm_parquet_path": ("fpm_parquet_path", "aic_fpm_parquet_path"),
     "moe_backend": ("aic_moe_backend",),
     "moe_kernel_source": ("moe_kernel_source", "aic_moe_kernel_source"),
+    "linear_attention_prefill_backend": ("linear_attention_prefill_backend", "aic_linear_attention_prefill_backend"),
+    "linear_attention_decode_backend": ("linear_attention_decode_backend", "aic_linear_attention_decode_backend"),
     "attention_backend": ("aic_attention_backend",),
     "enable_eplb": ("aic_enable_eplb",),
     "wideep_num_slots": ("aic_wideep_num_slots",),
@@ -119,6 +121,10 @@ _AIC_TIMING_FIELD_ALIASES = {
 }
 
 _AIC_FORWARD_MODELS = frozenset({"op_level", "fpm"})
+# Optional kernel selectors whose explicit null aliases mean "unset".
+_OPTIONAL_AIC_SELECTORS = frozenset(
+    {"moe_kernel_source", "linear_attention_prefill_backend", "linear_attention_decode_backend"}
+)
 
 
 class RunnerUnavailableError(RuntimeError):
@@ -1136,7 +1142,7 @@ def _configured_in_flight_cap(spec: ReplaySpec) -> int | None:
 def _pop_aic_timing_overrides(rank: dict[str, JSONValue], role: str) -> dict[str, JSONValue]:
     aic_timing_overrides: dict[str, JSONValue] = {}
     for target, aliases in _AIC_TIMING_FIELD_ALIASES.items():
-        if target == "moe_kernel_source":
+        if target in _OPTIONAL_AIC_SELECTORS:
             for alias in aliases:
                 if rank.get(alias) is None:
                     rank.pop(alias, None)

@@ -96,10 +96,15 @@ are resident.
 ## Limits
 
 - Text only; the vision tower contributes memory, not timing.
-- `--linear-attn-*-backend` and `--qsa-indexer-dtype` are not expressible:
-  AISim uses SGLang's default GDN kernels for the SSM dtype and the BF16
-  indexer. The deployment overrides above are config fields, not yet
-  canonical configuration fields.
+- `--qsa-indexer-dtype` is not expressible: AISim models the BF16 indexer.
+  The deployment overrides above are config fields, not yet canonical
+  configuration fields.
+- Unset GDN kernel lanes resolve SGLang's defaults for the system and the SSM
+  dtype, assuming SGLang's default chunked prefill size and CUDA 13 on SM10x
+  (see [Linear-attention kernel lanes](../configuration.md#linear-attention-kernel-lanes)).
+  Model a deployment that passes `--linear-attn-prefill-backend` or
+  `--linear-attn-decode-backend` with `linear_attention_prefill_backend` or
+  `linear_attention_decode_backend`.
 - QSA and GDN verification are priced as `nextn + 1` decode tokens per request;
   their shared-KV verify kernels have no width channel.
 - Accuracy has not been measured.

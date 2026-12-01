@@ -413,6 +413,10 @@ struct AicTimingConfig {
     #[serde(default)]
     moe_kernel_source: Option<String>,
     #[serde(default)]
+    linear_attention_prefill_backend: Option<String>,
+    #[serde(default)]
+    linear_attention_decode_backend: Option<String>,
+    #[serde(default)]
     moe_backend: Option<String>,
     #[serde(default)]
     enable_eplb: bool,
@@ -516,6 +520,8 @@ impl AicTimingConfig {
             enable_eplb: self.enable_eplb,
             wideep_num_slots: self.wideep_num_slots,
             moe_kernel_source: self.moe_kernel_source.clone(),
+            linear_attention_prefill_backend: self.linear_attention_prefill_backend.clone(),
+            linear_attention_decode_backend: self.linear_attention_decode_backend.clone(),
             enable_shared_layer: self.enable_shared_layer,
             strict_provenance: self.strict_provenance,
             encoder_parallel: self.encoder_parallel,
@@ -6418,6 +6424,30 @@ mod tests {
     }
 
     #[test]
+    fn canonical_timing_config_preserves_linear_attention_lanes() {
+        let mut config = aic_config();
+        assert!(
+            config
+                .estimator_request(ForwardPassWorkerType::Aggregated)
+                .unwrap()
+                .linear_attention_prefill_backend
+                .is_none()
+        );
+        config.linear_attention_prefill_backend = Some("flashinfer".into());
+        config.linear_attention_decode_backend = Some("triton".into());
+        let request = config
+            .estimator_request(ForwardPassWorkerType::Aggregated)
+            .unwrap();
+        assert_eq!(
+            (
+                request.linear_attention_prefill_backend.as_deref(),
+                request.linear_attention_decode_backend.as_deref()
+            ),
+            (Some("flashinfer"), Some("triton"))
+        );
+    }
+
+    #[test]
     fn canonical_timing_config_preserves_moe_kernel_source() {
         let mut config = aic_config();
         config.moe_kernel_source = Some("sglang_flashinfer_trtllm_moe".into());
@@ -7801,6 +7831,8 @@ mod tests {
             enable_eplb: false,
             wideep_num_slots: None,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
             enable_shared_layer: None,
             strict_provenance: false,
             systems_path: None,

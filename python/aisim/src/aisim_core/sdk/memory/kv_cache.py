@@ -1394,6 +1394,8 @@ class KVCacheEstimator:
         comm_quant_mode: str | None = None,
         moe_backend: str | None = None,
         moe_kernel_source: str | None = None,
+        linear_attention_prefill_backend: str | None = None,
+        linear_attention_decode_backend: str | None = None,
         attention_backend: str | None = None,
         enable_eplb: bool = False,
         wideep_num_slots: int | None = None,
@@ -1457,6 +1459,8 @@ class KVCacheEstimator:
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -3776,6 +3780,8 @@ def estimate_kv_cache(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -4061,6 +4067,8 @@ def estimate_kv_cache(
             comm_quant_mode=comm_quant_mode,
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
             attention_backend=attention_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,
@@ -4089,6 +4097,8 @@ def estimate_kv_cache(
             or wideep_num_slots is not None
             or moe_backend not in (None, "default")
             or moe_kernel_source is not None
+            or linear_attention_prefill_backend is not None
+            or linear_attention_decode_backend is not None
             or attention_backend is not None
             or colocated_encoder
             or reserved_bytes
@@ -4334,6 +4344,8 @@ def estimate_num_gpu_blocks(
     comm_quant_mode: str | None = None,
     moe_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
     attention_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -4407,6 +4419,8 @@ def estimate_num_gpu_blocks(
         comm_quant_mode=comm_quant_mode,
         moe_backend=moe_backend,
         moe_kernel_source=moe_kernel_source,
+        linear_attention_prefill_backend=linear_attention_prefill_backend,
+        linear_attention_decode_backend=linear_attention_decode_backend,
         attention_backend=attention_backend,
         enable_eplb=enable_eplb,
         wideep_num_slots=wideep_num_slots,

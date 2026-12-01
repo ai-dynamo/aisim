@@ -2681,6 +2681,15 @@ fn build_native_candidate(
         ));
     }
     if config.estimation_mode == EstimationMode::FpmInterpolation
+        && config.has_linear_attention_backend()
+    {
+        return Err(AicError::UnsupportedModel(
+            "FPM interpolation does not support linear_attention_prefill_backend or \
+             linear_attention_decode_backend overrides"
+                .into(),
+        ));
+    }
+    if config.estimation_mode == EstimationMode::FpmInterpolation
         && config.nextn != 0
         && config.validate_fpm_execution()?.is_none()
     {
@@ -3387,6 +3396,32 @@ mod fallback_errors {
         config.estimation_mode = EstimationMode::FpmInterpolation;
         let error = build_native_candidate(&config).err().unwrap();
         assert!(error.to_string().contains("moe_kernel_source overrides"));
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn interpolation_candidate_does_not_discard_linear_attention_lanes() {
+        // Auto selection skips the interpolation candidate with this typed
+        // error (the same path as an exact MoE source) instead of building
+        // a whole-forward model that ignores the requested GDN lane.
+        for (prefill, decode) in [(Some("flashinfer"), None), (None, Some("triton"))] {
+            let mut config = ForwardPassPerfModelConfig::new(
+                "model",
+                "system",
+                crate::BackendKind::Sglang,
+                crate::ForwardPassWorkerType::Decode,
+            );
+            config.linear_attention_prefill_backend = prefill.map(str::to_owned);
+            config.linear_attention_decode_backend = decode.map(str::to_owned);
+            config.estimation_mode = EstimationMode::FpmInterpolation;
+            let error = build_native_candidate(&config).err().unwrap();
+            assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("linear_attention_prefill_backend")
+            );
+        }
     }
 
     #[test]

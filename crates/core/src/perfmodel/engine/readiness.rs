@@ -246,6 +246,45 @@ pub(super) fn validate_glm53_kv<'a>(
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
+/// `EngineHandle`, `InferenceSession`, CLI) in every database mode: resolves
+/// the SGLang kernel lane of every GDN op, including nested ones, so an
+/// invalid or unsupported lane selector fails at construction rather than
+/// pricing SOL (`StateSpaceTable::gdn_lane`). No table is read.
+pub(super) fn validate_gdn_lanes<'a>(
+    db: &PerfDatabase,
+    ops: impl Iterator<Item = &'a Op>,
+) -> Result<(), AicError> {
+    fn visit(db: &PerfDatabase, op: &Op) -> Result<(), AicError> {
+        match op {
+            Op::Gdn(o) => db
+                .state_space
+                .gdn_lane(
+                    &o.phase,
+                    o.linear_attention_backend.as_deref(),
+                    &o.mamba_ssm_dtype,
+                    o.head_k_dim,
+                    o.head_v_dim,
+                )
+                .map(|_| ()),
+            Op::TokenScale(o) => visit(db, &o.op),
+            Op::Overlap(o) => o
+                .group_a
+                .iter()
+                .chain(&o.group_b)
+                .try_for_each(|c| visit(db, c)),
+            Op::Fallback(o) => {
+                visit(db, &o.primary)?;
+                o.fallback.iter().try_for_each(|c| visit(db, c))
+            }
+            Op::FpmForward(o) => o.sol_ops.iter().try_for_each(|c| visit(db, c)),
+            Op::Dsv41Stage(o) => o.children.iter().try_for_each(|c| visit(db, c)),
+            _ => Ok(()),
+        }
+    }
+    ops.into_iter().try_for_each(|op| visit(db, op))
+}
+
+/// Engine-construction guard shared by every entry point (forward-pass model,
 /// `InferenceSession`, CLI): a SILICON engine containing GLM-5.3-Flash ops
 /// must not load any of their tables from a borrowed source. Other models
 /// and other modes are untouched.
@@ -419,7 +458,14 @@ impl Availability<'_> {
                 "gdn_perf.parquet",
                 &o.kernel_source,
                 &o.phase,
-                table.gdn_has_kernel(&o.kernel_source, &o.phase, &o.mamba_ssm_dtype)?,
+                table.gdn_has_kernel(
+                    &o.kernel_source,
+                    &o.phase,
+                    &o.mamba_ssm_dtype,
+                    o.linear_attention_backend.as_deref(),
+                    o.head_k_dim,
+                    o.head_v_dim,
+                )?,
             ),
             Kda(o) => (
                 "KDA",
@@ -2049,6 +2095,7 @@ mod tests {
             num_v_heads: 32,
             head_v_dim: 128,
             mamba_ssm_dtype: "float32".into(),
+            linear_attention_backend: None,
         });
         check_family_readiness(
             &scan,

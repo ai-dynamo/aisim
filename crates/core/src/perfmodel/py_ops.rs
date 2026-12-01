@@ -2939,7 +2939,7 @@ impl PyGDNKernel {
     const _ENGINE_QUERY_SHAPE: &'static str = "module";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, mamba_ssm_dtype=String::from("float32")))]
+    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, mamba_ssm_dtype=String::from("float32"), *, linear_attention_backend=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -2954,6 +2954,7 @@ impl PyGDNKernel {
         d_conv: u32,
         seq_split: u32,
         mamba_ssm_dtype: String,
+        linear_attention_backend: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
         cp_audit_gate("GDNKernel", false, seq_split)?;
         let inner = Op::Gdn(crate::operators::GdnOp {
@@ -2968,6 +2969,7 @@ impl PyGDNKernel {
             num_v_heads,
             head_v_dim,
             mamba_ssm_dtype,
+            linear_attention_backend,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyGDNKernel))
     }
@@ -2992,6 +2994,10 @@ impl PyGDNKernel {
             .into_pyobject(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("mamba_ssm_dtype", o.mamba_ssm_dtype.clone())?;
+        kwargs.set_item(
+            "linear_attention_backend",
+            o.linear_attention_backend.clone(),
+        )?;
         Ok((args, kwargs))
     }
 
@@ -3044,6 +3050,11 @@ impl PyGDNKernel {
     #[getter(_mamba_ssm_dtype)]
     fn mamba_ssm_dtype(slf: PyRef<'_, Self>) -> PyResult<String> {
         Ok(slf.as_super().gdn()?.mamba_ssm_dtype.clone())
+    }
+
+    #[getter(_linear_attention_backend)]
+    fn linear_attention_backend(slf: PyRef<'_, Self>) -> PyResult<Option<String>> {
+        Ok(slf.as_super().gdn()?.linear_attention_backend.clone())
     }
 }
 

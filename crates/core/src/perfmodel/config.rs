@@ -135,7 +135,11 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   pool execution plan; P2P fabric selectors and independent F-node width
 //   are part of the same positional wire-format change.
 // - 31 (Qwen3.8-Flash-Next): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
-//   module variants.
+//   module variants. The same unreleased schema also gives `GdnOp` a
+//   tail-appended `linear_attention_backend` (a positional bincode op-layout
+//   change; the serde default covers JSON only) and `EngineConfig` the
+//   engine-wide SGLang `linear_attention_prefill_backend` and
+//   `linear_attention_decode_backend` selectors for identity.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
 
 /// Static engine identity and setup information carried by an
@@ -184,6 +188,15 @@ pub struct EngineConfig {
     /// `moe_backend`, this selects one measured MoE table lane.
     #[serde(default)]
     pub moe_kernel_source: Option<String>,
+    /// SGLang `--linear-attn-prefill-backend` (`"triton"` or `"flashinfer"`)
+    /// carried for identity; each context-phase GDN op holds the lane it
+    /// reads. `None` is SGLang's own default.
+    #[serde(default)]
+    pub linear_attention_prefill_backend: Option<String>,
+    /// SGLang `--linear-attn-decode-backend`, the generation-phase twin of
+    /// `linear_attention_prefill_backend`.
+    #[serde(default)]
+    pub linear_attention_decode_backend: Option<String>,
 
     // KV
     pub kv_block_size: Option<u32>,

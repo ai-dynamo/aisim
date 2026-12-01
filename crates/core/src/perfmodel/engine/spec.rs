@@ -628,9 +628,10 @@ pub(crate) mod tests {
             head_k_dim: 128,
             num_v_heads: 32,
             head_v_dim: 128,
-            // Non-default value so the round-trip notices a
-            // `#[serde(default)]` swallowing the carried field.
+            // Non-default values so the round-trip notices a
+            // `#[serde(default)]` swallowing a carried field.
             mamba_ssm_dtype: "bfloat16".into(),
+            linear_attention_backend: Some("flashinfer".into()),
         }
     }
 
@@ -1060,6 +1061,8 @@ pub(crate) mod tests {
             fpm_parquet_path: None,
             decoder_replay: false,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
             kv_block_size: Some(64),
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -1321,6 +1324,43 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn linear_attention_lanes_round_trip_in_engine_config_and_gdn_op() {
+        // Schema 31 carries the engine-wide SGLang lane selectors on
+        // EngineConfig and each GDN op's lane positionally; both wire forms
+        // must keep explicit lanes and the unset default distinct.
+        let mut config = sample_engine_config();
+        config.backend = crate::BackendKind::Sglang;
+        config.linear_attention_prefill_backend = Some("triton".into());
+        config.linear_attention_decode_backend = Some("flashinfer".into());
+        let mut decode = gdn();
+        decode.linear_attention_backend = Some("flashinfer".into());
+        let mut context = gdn();
+        context.phase = "context".into();
+        context.linear_attention_backend = None;
+        let spec = EngineSpec::new(
+            config,
+            vec![OpSpec::Gdn(context)],
+            vec![OpSpec::Gdn(decode)],
+        );
+        assert_eq!(spec.schema_version, 31);
+        let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
+        assert_eq!(decoded, spec);
+        let json: EngineSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(json, spec);
+
+        // Pre-field JSON (no lane keys) reads as SGLang's own defaults.
+        let mut value = serde_json::to_value(&spec).unwrap();
+        value["engine"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.starts_with("linear_attention_"));
+        let legacy: EngineSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.engine.linear_attention_prefill_backend, None);
+        assert_eq!(legacy.engine.linear_attention_decode_backend, None);
+    }
+
     /// A version skew combined with an op-layout change must surface as a clear
     /// [`AicError::UnsupportedSchemaVersion`], NOT a generic bincode I/O error.
     ///
@@ -1556,6 +1596,9 @@ pub(crate) mod tests {
     fn from_bincode_rejects_v13_gdn_producer_at_the_version_gate() {
         let mut legacy_gdn = gdn();
         legacy_gdn.mamba_ssm_dtype.clear();
+        // The schema-31 lane is a later tail field; `None` keeps the payload
+        // ending in zero bytes.
+        legacy_gdn.linear_attention_backend = None;
         let spec = EngineSpec::new(
             sample_engine_config(),
             vec![],

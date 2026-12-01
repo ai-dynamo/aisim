@@ -2350,6 +2350,8 @@ OTHER_SHARED_ENGINE_FIELDS = {
     "fmha_quant_mode",
     "gemm_quant_mode",
     "kvcache_quant_mode",
+    "linear_attention_decode_backend",
+    "linear_attention_prefill_backend",
     "moe_backend",
     "moe_kernel_source",
     "moe_quant_mode",

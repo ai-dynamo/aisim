@@ -1,0 +1,361 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""SGLang linear-attention lane selectors survive every SDK, CLI, Sweeper and Replay boundary.
+
+These tests pin configuration transport and validation, not prediction accuracy.
+Lane resolution and the labels each lane reads are covered by the Rust
+``state_space`` unit tests.
+"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from aisim.compiler import _worker_engine_args
+from aisim.config.engine import EnginePredictionConfig
+from aisim.runner import _materialize_engine_role
+from aisim.sdk.task_v2 import Task
+from aisim.sweeper.config import SearchSpace
+from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+from aisim_core import _native
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common
+from aisim_core.sdk.config import ModelConfig
+from aisim_core.sdk.engine import compile_engine
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
+from aisim_core.sdk.models import get_model
+
+pytestmark = pytest.mark.unit
+
+QWEN35 = "Qwen/Qwen3.5-35B-A3B"
+FIELDS = ("linear_attention_prefill_backend", "linear_attention_decode_backend")
+LANES = {"linear_attention_prefill_backend": "flashinfer", "linear_attention_decode_backend": "triton"}
+GDN_OPS = {
+    "context_gdn_conv1d": "context",
+    "context_gdn_scan": "context",
+    "generation_gdn_conv1d": "generation",
+    "generation_gdn_recurrence": "generation",
+}
+
+
+def _model_config(**kwargs):
+    return ModelConfig(
+        tp_size=4,
+        pp_size=1,
+        moe_tp_size=4,
+        moe_ep_size=1,
+        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
+        kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
+        **kwargs,
+    )
+
+
+def _gdn_specs(spec):
+    """Every native GDN op spec, including ones nested in composite ops."""
+    if isinstance(spec, dict):
+        if isinstance(spec.get("Gdn"), dict):
+            yield spec["Gdn"]
+        for child in spec.values():
+            yield from _gdn_specs(child)
+    elif isinstance(spec, list):
+        for child in spec:
+            yield from _gdn_specs(child)
+
+
+@pytest.mark.parametrize("field", FIELDS)
+def test_model_config_accepts_only_sglang_lane_names(field):
+    assert getattr(ModelConfig(), field) is None
+    for lane in ("triton", "flashinfer"):
+        assert getattr(ModelConfig(**{field: lane}), field) == lane
+    for invalid in ("Triton", "cutedsl", "", 1):
+        with pytest.raises(ValueError, match=f"{field} must be one of 'triton', 'flashinfer' or None"):
+            ModelConfig(**{field: invalid})
+
+
+@pytest.mark.parametrize("nextn", [0, 1])
+def test_qwen35_gdn_ops_carry_the_lane_of_their_phase(nextn):
+    model = get_model(QWEN35, _model_config(nextn=nextn, **LANES), "sglang")
+    ops = {op._name: op for op in (*model.context_ops, *model.generation_ops) if op._name in GDN_OPS}
+    assert set(ops) == set(GDN_OPS)
+    for name, phase in GDN_OPS.items():
+        expected = LANES[
+            "linear_attention_prefill_backend" if phase == "context" else "linear_attention_decode_backend"
+        ]
+        assert ops[name]._linear_attention_backend == expected
+        assert json.loads(ops[name]._spec_json())["Gdn"]["linear_attention_backend"] == expected
+    # Unset keeps SGLang's default, resolved in Rust.
+    default = get_model(QWEN35, _model_config(nextn=nextn), "sglang")
+    specs = [
+        spec
+        for op in (*default.context_ops, *default.generation_ops)
+        for spec in _gdn_specs(json.loads(op._spec_json()))
+    ]
+    assert specs and {spec["linear_attention_backend"] for spec in specs} == {None}
+
+
+def test_gdn_kernel_pickles_its_lane():
+    import pickle
+
+    model = get_model(QWEN35, _model_config(**LANES), "sglang")
+    (scan,) = [op for op in model.context_ops if op._name == "context_gdn_scan"]
+    restored = pickle.loads(pickle.dumps(scan))
+    assert restored._linear_attention_backend == "flashinfer"
+    assert restored._spec_json() == scan._spec_json()
+
+
+@pytest.mark.parametrize(
+    ("model_path", "backend", "field", "message"),
+    [
+        # Dense, Mamba2 and KDA graphs have no GDN operator.
+        ("Qwen/Qwen3-32B", "sglang", "linear_attention_prefill_backend", "has no Gated DeltaNet context operator"),
+        (
+            "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
+            "sglang",
+            "linear_attention_decode_backend",
+            "has no Gated DeltaNet generation operator",
+        ),
+        (
+            "moonshotai/Kimi-K3",
+            "sglang",
+            "linear_attention_decode_backend",
+            "has no Gated DeltaNet generation operator",
+        ),
+        (QWEN35, "vllm", "linear_attention_prefill_backend", "requires backend=sglang"),
+        (QWEN35, "trtllm", "linear_attention_decode_backend", "requires backend=sglang"),
+    ],
+)
+def test_unsupported_lane_is_rejected_at_model_construction(model_path, backend, field, message):
+    config = ModelConfig(tp_size=8, moe_tp_size=1, moe_ep_size=8, **{field: "triton"})
+    with pytest.raises(InvalidEngineConfigurationError, match=f"{field} .*{message}|{field} {message}"):
+        get_model(model_path, config, backend)
+
+
+def test_whole_forward_fpm_rejects_lanes():
+    config = _model_config(forward_model="fpm", linear_attention_decode_backend="flashinfer")
+    with pytest.raises(InvalidEngineConfigurationError, match="not supported with forward_model='fpm'"):
+        get_model(QWEN35, config, "sglang")
+
+
+def test_compile_engine_carries_lanes_in_engine_config_and_ops():
+    spec = json.loads(
+        _native.engine_spec_json_from_bincode(
+            compile_engine(QWEN35, "h200_sxm", "sglang", "0.5.23", tp_size=4, moe_tp_size=4, moe_ep_size=1, **LANES)
+        )
+    )
+    for field, lane in LANES.items():
+        assert spec["engine"][field] == lane
+    phases = {gdn["phase"]: gdn["linear_attention_backend"] for gdn in _gdn_specs(spec)}
+    assert phases == {"context": "flashinfer", "generation": "triton"}
+
+
+def test_compile_engine_rejects_an_invalid_lane_before_the_database():
+    with pytest.raises(InvalidEngineConfigurationError, match="linear_attention_decode_backend must be one of"):
+        compile_engine(QWEN35, "missing-system", "sglang", linear_attention_decode_backend="cutedsl")
+
+
+def _canonical(**controls):
+    return {
+        "model": QWEN35,
+        "system": "h200_sxm",
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "worker_type": "aggregated",
+        "tp": 4,
+        "moe_tp_size": 4,
+        "moe_ep_size": 1,
+        "estimation_mode": "op_level",
+        **controls,
+    }
+
+
+def test_best_available_preserves_lanes_in_provenance_and_saved_config():
+    model = RustForwardPassPerfModel.best_available(_canonical(**LANES))
+    try:
+        config = model.diagnostics()["provenance"]["config"]
+        for field, lane in LANES.items():
+            assert config[field] == lane
+        restored = ForwardPassPerfModelConfig(**config)
+        assert {field: getattr(restored, field) for field in FIELDS} == LANES
+        assert all(restored.to_dict()[field] == lane for field, lane in LANES.items())
+    finally:
+        model.close()
+    default = RustForwardPassPerfModel.best_available(_canonical())
+    try:
+        config = default.diagnostics()["provenance"]["config"]
+        assert not set(FIELDS) & set(config)
+    finally:
+        default.close()
+    assert not set(FIELDS) & set(ForwardPassPerfModelConfig(**_canonical()).to_dict())
+
+
+@pytest.mark.parametrize(
+    ("controls", "message"),
+    [
+        ({"backend": "vllm", "linear_attention_prefill_backend": "triton"}, "requires backend=sglang"),
+        ({"linear_attention_decode_backend": "cutedsl"}, "unsupported linear_attention_decode_backend"),
+        (
+            {"estimation_mode": "fpm_interpolation", "linear_attention_prefill_backend": "triton"},
+            "fpm_interpolation does not support linear_attention_prefill_backend",
+        ),
+    ],
+)
+def test_best_available_rejects_unsupported_lanes_before_selection(controls, message):
+    with pytest.raises(Exception, match=message):
+        RustForwardPassPerfModel.best_available(_canonical(**controls))
+
+
+def test_sglang_refuses_flashinfer_decode_with_fp32_state_on_blackwell():
+    # The bundled Qwen3.5 config pins a float32 SSM state; SGLang refuses an
+    # explicit FlashInfer decode for it on SM100+, and so does the engine.
+    with pytest.raises(Exception, match="requires mamba_ssm_dtype bfloat16"):
+        RustForwardPassPerfModel.best_available(
+            _canonical(system="b200_sxm", linear_attention_decode_backend="flashinfer")
+        )
+
+
+@pytest.mark.parametrize("lanes", [{}, LANES])
+def test_engine_yaml_saved_config_and_replay_preserve_lanes(lanes):
+    engine = EnginePredictionConfig(
+        model=QWEN35,
+        hardware="h200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        workers={"aggregated": {"kv_cache": {"capacity": {"type": "fixed", "blocks": 100}}}},
+        **lanes,
+    )
+    restored = EnginePredictionConfig.model_validate_json(engine.model_dump_json())
+    payload = _worker_engine_args(restored, restored.workers.aggregated, "aggregated", transfer_bytes_per_token=None)
+    config = payload["timing_model"]["config"]
+    role = _materialize_engine_role("sglang", "0.5.23", {}, payload, "aggregated")
+    for field in FIELDS:
+        assert getattr(restored, field) == lanes.get(field)
+        assert config.get(field) == lanes.get(field)
+        assert (field in config) == (field in lanes)
+        assert role["rank"]["timing_model"]["config"].get(field) == lanes.get(field)
+
+
+def test_engine_yaml_rejects_invalid_lane_and_afd():
+    with pytest.raises(ValueError, match="linear_attention_prefill_backend"):
+        EnginePredictionConfig(model=QWEN35, hardware="h200_sxm", linear_attention_prefill_backend="cutedsl")
+    with pytest.raises(ValueError, match="engine model controls require default timing"):
+        EnginePredictionConfig(
+            model=QWEN35,
+            hardware="h200_sxm",
+            linear_attention_decode_backend="triton",
+            workers={"aggregated": {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}}},
+        )
+
+
+@pytest.mark.parametrize("field", ["linear_attention_prefill_backend", "aic_linear_attention_decode_backend"])
+def test_flat_replay_lane_reaches_timing(field):
+    target = field.removeprefix("aic_")
+    role = _materialize_engine_role(
+        "sglang",
+        "0.5.23",
+        {},
+        {"aic_model_path": QWEN35, "aic_system": "h200_sxm", "num_gpu_blocks": 100, field: "flashinfer"},
+        "aggregated",
+    )
+    assert role["rank"]["timing_model"]["config"][target] == "flashinfer"
+    assert field not in role["rank"]
+
+
+def test_flat_replay_null_lane_is_unset():
+    role = _materialize_engine_role(
+        "sglang",
+        "0.5.23",
+        {},
+        {
+            "aic_model_path": QWEN35,
+            "aic_system": "h200_sxm",
+            "num_gpu_blocks": 100,
+            "linear_attention_prefill_backend": None,
+            "aic_linear_attention_prefill_backend": None,
+        },
+        "aggregated",
+    )
+    assert "linear_attention_prefill_backend" not in role["rank"]["timing_model"]["config"]
+
+
+def test_task_carries_lanes_to_the_model_config_and_round_trips():
+    import yaml
+
+    task = Task(
+        serving_mode="agg",
+        model_path=QWEN35,
+        system_name="h200_sxm",
+        backend_name="sglang",
+        backend_version="0.5.23",
+        **LANES,
+    )
+    restored = Task.from_yaml(yaml.safe_load(task.to_yaml()))
+    for field, lane in LANES.items():
+        assert getattr(restored, field) == lane
+        assert getattr(restored.build_model_config(role="agg"), field) == lane
+    with pytest.raises(ValueError, match="linear_attention_decode_backend must be one of"):
+        Task(linear_attention_decode_backend="cutedsl")
+
+
+def test_v1_task_config_passes_lanes_through():
+    from aisim.sdk.task_v1_compat import _CONFIG_SCALARS, _TOP_PASSTHROUGH
+
+    assert set(FIELDS) <= _TOP_PASSTHROUGH
+    assert set(FIELDS) <= _CONFIG_SCALARS
+
+
+def test_sweeper_fixes_lanes_for_every_candidate(monkeypatch):
+    space = SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang"], **LANES)
+    space = SearchSpace.model_validate_json(space.model_dump_json())
+    assert {field: getattr(space, field) for field in FIELDS} == LANES
+    resolver = ForwardPassEstimatorResolver(space)
+    sample = {
+        "backend": "sglang",
+        "deployment_mode": "agg",
+        "hardware_sku": "h200_sxm",
+        "tp": 4,
+        "pp": 1,
+        "attention_dp": 1,
+        "moe_tp": 4,
+        "moe_ep": 1,
+        "agg_block_size": 1,
+    }
+
+    def best_available(request):
+        resolved = request.to_dict() | {"backend_version": "0.5.23"}
+        return SimpleNamespace(
+            diagnostics=lambda: {"readiness": "ready", "provenance": {"config": resolved}}, close=lambda: None
+        )
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", best_available)
+    request = resolver._request(sample, "agg")
+    assert {field: getattr(request, field) for field in FIELDS} == LANES
+    config = resolver.resolve_candidate(sample)["agg"].config
+    assert {field: config[field] for field in FIELDS} == LANES
+
+
+def test_sweeper_rejects_invalid_lane_and_afd_roles():
+    with pytest.raises(ValueError, match="linear_attention_prefill_backend"):
+        SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", linear_attention_prefill_backend="cutedsl")
+    from aisim.config.common import AFD_UNSUPPORTED_MODEL_CONTROLS, ENGINE_MODEL_CONTROL_FIELDS
+
+    assert set(FIELDS) <= set(ENGINE_MODEL_CONTROL_FIELDS)
+    assert set(FIELDS) <= AFD_UNSUPPORTED_MODEL_CONTROLS
+
+
+def test_capacity_estimation_validates_lanes_through_the_model(monkeypatch):
+    from aisim_core.sdk import memory
+
+    captured = {}
+    original = memory.build_model_config
+
+    def build_config(**kwargs):
+        captured["config"] = original(**kwargs)
+        raise RuntimeError("stop before database access")
+
+    monkeypatch.setattr(memory, "build_model_config", build_config)
+    with pytest.raises(RuntimeError, match="stop before database access"):
+        memory.KVCacheEstimator.from_request(
+            QWEN35, "h200_sxm", "sglang", max_num_tokens=1, max_batch_size=1, tp_size=4, moe_tp_size=4, **LANES
+        )
+    assert {field: getattr(captured["config"], field) for field in FIELDS} == LANES

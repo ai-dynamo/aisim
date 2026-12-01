@@ -164,6 +164,9 @@ from aisim_core.sdk.rust_engine_step import (
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
+# Schema 31 appends the Qwen3.8 module ops and GdnOp's SGLang
+# `linear_attention_backend` lane; EngineConfig carries the engine-wide
+# `linear_attention_{prefill,decode}_backend` selectors.
 ENGINE_SPEC_SCHEMA_VERSION = aisim_core.engine_spec_schema_version()
 ENGINE_CONFIG_SCHEMA_VERSION = 1
 
@@ -360,6 +363,8 @@ def _engine_config_dict(
         "backend_version": _literal_backend_version(system, backend, backend_version, systems_path, database),
         "fpm_parquet_path": fpm_parquet_path,
         "moe_kernel_source": getattr(cfg, "moe_kernel_source", None),
+        "linear_attention_prefill_backend": getattr(cfg, "linear_attention_prefill_backend", None),
+        "linear_attention_decode_backend": getattr(cfg, "linear_attention_decode_backend", None),
         "kv_block_size": kv_block_size,
         "forward_model": getattr(model, "forward_model", getattr(cfg, "forward_model", None)),
         "decoder_replay": bool(getattr(cfg, "decoder_replay", False)),
@@ -470,6 +475,8 @@ def compile_engine(
     comm_quant_mode: str | None = None,
     attention_backend: str | None = None,
     moe_kernel_source: str | None = None,
+    linear_attention_prefill_backend: str | None = None,
+    linear_attention_decode_backend: str | None = None,
     moe_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -499,6 +506,10 @@ def compile_engine(
     ``engine_spec_bincode_from_json`` pyfunction. ``encoder_parallel`` (``"tp"``
     or ``"dp"``) additionally compiles the model's vision tower with that layout
     so the engine can price encoder calls; it requires a VL model.
+    ``linear_attention_prefill_backend`` and ``linear_attention_decode_backend``
+    (``"triton"`` or ``"flashinfer"``) force SGLang's Gated DeltaNet kernel lane
+    per phase; ``None`` keeps SGLang's default, which the Rust lookup resolves.
+    They require backend ``sglang``, a GDN model and op-level estimation.
 
     ``fpm_profile`` supplies independent decoder metadata and rank-local
     resource bounds. This is internal compilation plumbing: the canonical
@@ -572,6 +583,10 @@ def compile_engine(
     if profile is not None:
         if moe_kernel_source is not None:
             raise InvalidEngineConfigurationError("FPM profiles do not support moe_kernel_source")
+        if linear_attention_prefill_backend is not None or linear_attention_decode_backend is not None:
+            raise InvalidEngineConfigurationError(
+                "FPM profiles do not support linear_attention_prefill_backend or linear_attention_decode_backend"
+            )
         if dcp_size is not None:
             raise InvalidEngineConfigurationError("fpm_profile does not describe recorded DCP identity")
         if speculation is not None:
@@ -677,6 +692,8 @@ def compile_engine(
             forward_model=forward_model,
             attention_backend=attention_backend,
             moe_kernel_source=moe_kernel_source,
+            linear_attention_prefill_backend=linear_attention_prefill_backend,
+            linear_attention_decode_backend=linear_attention_decode_backend,
             moe_backend=moe_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,

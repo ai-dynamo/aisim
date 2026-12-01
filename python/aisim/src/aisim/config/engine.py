@@ -1091,6 +1091,9 @@ class EstimatorPolicyConfig(StrictModel):
     wideep_num_slots: PositiveInt | None = None
     moe_backend: str | None = None
     moe_kernel_source: str | None = None
+    # SGLang Gated DeltaNet kernel lanes; None keeps SGLang's default.
+    linear_attention_prefill_backend: Literal["triton", "flashinfer"] | None = None
+    linear_attention_decode_backend: Literal["triton", "flashinfer"] | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None

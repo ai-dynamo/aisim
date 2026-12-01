@@ -1296,6 +1296,26 @@ impl Engine {
             &db,
             spec.context_ops.iter().chain(&spec.generation_ops),
         )?;
+        for (field, value) in [
+            (
+                "linear_attention_prefill_backend",
+                &spec.engine.linear_attention_prefill_backend,
+            ),
+            (
+                "linear_attention_decode_backend",
+                &spec.engine.linear_attention_decode_backend,
+            ),
+        ] {
+            crate::perf_database::state_space::validate_linear_attention_backend(
+                field,
+                value.as_deref(),
+                spec.engine.backend == crate::BackendKind::Sglang,
+            )?;
+        }
+        super::readiness::validate_gdn_lanes(
+            &db,
+            spec.context_ops.iter().chain(&spec.generation_ops),
+        )?;
         let pool_role = spec
             .engine
             .extra
@@ -4554,6 +4574,8 @@ pub(crate) mod tests {
             fpm_parquet_path: None,
             decoder_replay: false,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -5618,6 +5640,89 @@ pub(crate) mod tests {
             Err(AicError::InvalidEngineConfig(message))
                 if message.contains("SOL_FULL") && message.contains("per-call diagnostic")
         ));
+    }
+
+    #[test]
+    fn build_resolves_gdn_lanes_in_every_database_mode() {
+        use crate::operators::GdnOp;
+        let gdn = |phase: &str, kernel: &str, dtype: &str, lane: Option<&str>| {
+            Op::Gdn(GdnOp {
+                name: format!("{phase}_gdn"),
+                scale_factor: 1.0,
+                kernel_source: kernel.into(),
+                phase: phase.into(),
+                d_model: 2048,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 32,
+                head_v_dim: 128,
+                mamba_ssm_dtype: dtype.into(),
+                linear_attention_backend: lane.map(str::to_owned),
+            })
+        };
+        let decode = "fused_sigmoid_gating_delta_rule_update";
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Sol] {
+            let db = Arc::new(
+                PerfDatabase::load(&systems_root(), "b200_sxm", "sglang", "0.5.23")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::default()),
+            );
+            let mut config = fixture_engine_config(None);
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.database_mode = mode;
+            // SGLang refuses an explicit FlashInfer decode with an FP32 state
+            // on SM100+; the engine fails at construction instead of pricing
+            // SOL, and in SOL mode, where no table is read.
+            let spec = EngineSpec::new(
+                config.clone(),
+                vec![],
+                vec![gdn("generation", decode, "float32", Some("flashinfer"))],
+            );
+            let error = Engine::build(spec, db.clone()).err().unwrap();
+            assert!(
+                matches!(&error, AicError::InvalidEngineConfig(message)
+                    if message.contains("requires mamba_ssm_dtype bfloat16")),
+                "{error}"
+            );
+            // Valid explicit lanes build.
+            config.linear_attention_prefill_backend = Some("flashinfer".into());
+            config.linear_attention_decode_backend = Some("flashinfer".into());
+            let spec = EngineSpec::new(
+                config,
+                vec![gdn(
+                    "context",
+                    "chunk_gated_delta_rule",
+                    "float32",
+                    Some("flashinfer"),
+                )],
+                vec![gdn("generation", decode, "bfloat16", Some("flashinfer"))],
+            );
+            Engine::build(spec, db).unwrap();
+        }
+        // The engine-wide selectors and the op lanes are SGLang-only.
+        let db =
+            Arc::new(PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap());
+        let mut config = fixture_engine_config(None);
+        config.linear_attention_prefill_backend = Some("triton".into());
+        let error = Engine::build(EngineSpec::new(config, vec![], vec![]), db.clone())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "invalid engine config: linear_attention_prefill_backend requires backend=sglang"
+        );
+        let spec = EngineSpec::new(
+            fixture_engine_config(None),
+            vec![],
+            vec![gdn("generation", decode, "float32", Some("triton"))],
+        );
+        let error = Engine::build(spec, db).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "invalid engine config: linear_attention_decode_backend requires backend=sglang"
+        );
     }
 
     #[test]

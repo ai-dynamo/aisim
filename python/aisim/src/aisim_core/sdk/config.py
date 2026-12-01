@@ -45,6 +45,21 @@ def normalize_kernel_source(value: str | None, field_name: str) -> str | None:
     return value
 
 
+# SGLang ``--linear-attn-{prefill,decode}-backend`` values AISim models. The
+# Rust core owns the lane semantics (``StateSpaceTable::gdn_lane``).
+LINEAR_ATTENTION_BACKENDS = ("triton", "flashinfer")
+
+
+def normalize_linear_attention_backend(value: str | None, field_name: str) -> str | None:
+    """Validate an optional SGLang linear-attention kernel lane selector."""
+    if value is None:
+        return None
+    if value not in LINEAR_ATTENTION_BACKENDS:
+        choices = ", ".join(repr(choice) for choice in LINEAR_ATTENTION_BACKENDS)
+        raise ValueError(f"{field_name} must be one of {choices} or None, got {value!r}.")
+    return value
+
+
 def has_video_input(
     *,
     num_videos: int = 0,
@@ -154,6 +169,12 @@ class ModelConfig:
     # than a single measured compute-kernel lane. ``None`` preserves the
     # existing framework/default lookup.
     moe_kernel_source: str | None = field(default=None, kw_only=True)
+    # SGLang ``--linear-attn-prefill-backend`` / ``--linear-attn-decode-backend``
+    # for Gated DeltaNet layers ("triton" | "flashinfer"). ``None`` keeps
+    # SGLang's own default lane, which the Rust lookup resolves per system and
+    # state dtype. Explicit values require backend=sglang and a GDN model.
+    linear_attention_prefill_backend: str | None = field(default=None, kw_only=True)
+    linear_attention_decode_backend: str | None = field(default=None, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks
@@ -196,6 +217,12 @@ class ModelConfig:
             "attention_backend",
         )
         self.moe_kernel_source = normalize_kernel_source(self.moe_kernel_source, "moe_kernel_source")
+        self.linear_attention_prefill_backend = normalize_linear_attention_backend(
+            self.linear_attention_prefill_backend, "linear_attention_prefill_backend"
+        )
+        self.linear_attention_decode_backend = normalize_linear_attention_backend(
+            self.linear_attention_decode_backend, "linear_attention_decode_backend"
+        )
 
     def resolve_moe_parallelism(self) -> tuple[int, int]:
         """Resolve and validate MoE parallelism dimensions in-place.

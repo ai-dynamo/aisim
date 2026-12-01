@@ -137,6 +137,12 @@ pub struct GdnOp {
     /// `mamba2_state_dtype` default also is — hence the serde default.
     #[serde(default = "default_mamba_ssm_dtype")]
     pub mamba_ssm_dtype: String,
+    /// Explicit SGLang kernel lane of this op's phase (`"triton"` or
+    /// `"flashinfer"`): the engine-wide `linear_attention_prefill_backend`
+    /// on context ops, `linear_attention_decode_backend` on generation ops.
+    /// `None` resolves SGLang's own default (`StateSpaceTable::gdn_lane`).
+    #[serde(default)]
+    pub linear_attention_backend: Option<String>,
 }
 
 fn default_mamba_ssm_dtype() -> String {
@@ -189,6 +195,7 @@ impl GdnOp {
             self.num_v_heads,
             self.head_v_dim,
             &self.mamba_ssm_dtype,
+            self.linear_attention_backend.as_deref(),
             &|b, s| self.sol_latency_ms(db, b, s),
         ) {
             Ok(Some(value)) => {
@@ -609,6 +616,7 @@ mod tests {
             num_v_heads: 16,
             head_v_dim: 128,
             mamba_ssm_dtype: "bfloat16".into(),
+            linear_attention_backend: None,
         };
 
         let sol_us = op.sol_latency_ms(&db, 128.0, 0.0) * 1000.0;
@@ -635,6 +643,7 @@ mod tests {
             num_v_heads: 1,
             head_v_dim: 1,
             mamba_ssm_dtype: dtype.into(),
+            linear_attention_backend: None,
         };
 
         // Context at (b=1,s=64): activation + chunk terms are 260 bytes;
@@ -1060,6 +1069,7 @@ mod tests {
             num_v_heads: 8,
             head_v_dim: 64,
             mamba_ssm_dtype: "float32".into(),
+            linear_attention_backend: None,
         };
         let context = op("causal_conv1d_fn", "context");
         let decode = op("fused_sigmoid_gating_delta_rule_update", "generation");

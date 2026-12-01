@@ -162,6 +162,39 @@ def test_fp8_checkpoint_graph_replaces_attention_norms_and_adds_modules(checkpoi
     assert ple["table_rows"] == 320_001_536
 
 
+def test_gdn_lanes_survive_the_qwen38_graph_rewrite(checkpoint):
+    """The QSA/HC/PLE rewrite keeps Qwen3.5's GDN ops and their SGLang lanes."""
+
+    def gdn_lanes(model):
+        lanes = {"context": [], "generation": []}
+
+        def walk(spec):
+            if isinstance(spec, dict):
+                if isinstance(spec.get("Gdn"), dict):
+                    lanes[spec["Gdn"]["phase"]].append(spec["Gdn"]["linear_attention_backend"])
+                for child in spec.values():
+                    walk(child)
+            elif isinstance(spec, list):
+                for child in spec:
+                    walk(child)
+
+        walk(_specs([*model.context_ops, *model.generation_ops]))
+        return lanes
+
+    path = checkpoint()
+    lanes = gdn_lanes(
+        build(
+            path,
+            tp=2,
+            nextn=1,
+            linear_attention_prefill_backend="flashinfer",
+            linear_attention_decode_backend="triton",
+        )
+    )
+    assert lanes == {"context": ["flashinfer", "flashinfer"], "generation": ["triton", "triton"]}
+    assert gdn_lanes(build(path, tp=2)) == {"context": [None, None], "generation": [None, None]}
+
+
 def test_hyper_connection_sites_follow_norm_fusion(checkpoint):
     path = checkpoint()
     fused = Counter()

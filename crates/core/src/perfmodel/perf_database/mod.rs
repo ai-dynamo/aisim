@@ -633,6 +633,7 @@ impl PerfDatabase {
                 backend,
                 version,
                 spec.gpu.sm_version,
+                spec.gpu.mem_capacity,
                 &resolver,
             )?,
             // Deliberately NOT shared-layer aware: FPM whole-model data is

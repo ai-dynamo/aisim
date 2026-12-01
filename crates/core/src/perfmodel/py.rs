@@ -1239,6 +1239,8 @@ struct EngineBuildRequest {
     enable_eplb: bool,
     wideep_num_slots: Option<u32>,
     moe_kernel_source: Option<String>,
+    linear_attention_prefill_backend: Option<String>,
+    linear_attention_decode_backend: Option<String>,
     nextn: u32,
     speculation: Option<crate::ForwardPassSpeculationConfig>,
     kv_block_size: Option<u32>,
@@ -1300,6 +1302,8 @@ impl AicEngineBuilder {
                 enable_eplb: false,
                 wideep_num_slots: None,
                 moe_kernel_source: None,
+                linear_attention_prefill_backend: None,
+                linear_attention_decode_backend: None,
                 nextn: 0,
                 speculation: None,
                 kv_block_size: None,
@@ -1450,6 +1454,18 @@ impl AicEngineBuilder {
         self
     }
 
+    /// Select the SGLang GDN prefill kernel lane (`"triton"` or `"flashinfer"`).
+    pub fn linear_attention_prefill_backend(mut self, value: impl Into<String>) -> Self {
+        self.request.linear_attention_prefill_backend = Some(value.into());
+        self
+    }
+
+    /// Select the SGLang GDN decode kernel lane (`"triton"` or `"flashinfer"`).
+    pub fn linear_attention_decode_backend(mut self, value: impl Into<String>) -> Self {
+        self.request.linear_attention_decode_backend = Some(value.into());
+        self
+    }
+
     /// Configure speculative decoding.
     pub fn speculative_decoding(mut self, nextn: u32) -> Self {
         self.request.nextn = nextn;
@@ -1490,6 +1506,8 @@ mod builder_tests {
         assert!(builder.request.moe_ep_size.is_none());
         assert!(builder.request.attention_backend.is_none());
         assert!(builder.request.moe_kernel_source.is_none());
+        assert!(builder.request.linear_attention_prefill_backend.is_none());
+        assert!(builder.request.linear_attention_decode_backend.is_none());
         assert!(builder.request.kv_block_size.is_none());
         assert!(builder.request.fpm_parquet_path.is_none());
         assert!(builder.request.database_mode.is_none());
@@ -1508,6 +1526,8 @@ mod builder_tests {
             .moe_parallelism(Some(1), Some(8))
             .attention_backend("fa3")
             .moe_kernel_source("sglang_flashinfer_trtllm_moe")
+            .linear_attention_prefill_backend("flashinfer")
+            .linear_attention_decode_backend("triton")
             .database_mode(DatabaseMode::Empirical)
             .shared_layer(true)
             .transfer_policy(vec!["xshape".to_owned(), "xquant".to_owned()])
@@ -1528,6 +1548,13 @@ mod builder_tests {
         assert_eq!(
             builder.request.moe_kernel_source.as_deref(),
             Some("sglang_flashinfer_trtllm_moe")
+        );
+        assert_eq!(
+            (
+                builder.request.linear_attention_prefill_backend.as_deref(),
+                builder.request.linear_attention_decode_backend.as_deref()
+            ),
+            (Some("flashinfer"), Some("triton"))
         );
         assert_eq!(builder.request.database_mode.as_deref(), Some("EMPIRICAL"));
         assert_eq!(builder.request.shared_layer, Some(true));
@@ -1717,6 +1744,13 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         kwargs.set_item("enable_eplb", request.enable_eplb)?;
         kwargs.set_item("wideep_num_slots", request.wideep_num_slots)?;
         kwargs.set_item("moe_kernel_source", request.moe_kernel_source.as_deref())?;
+        // Additive kwargs: only an explicit lane reaches compile_engine.
+        if let Some(value) = request.linear_attention_prefill_backend.as_deref() {
+            kwargs.set_item("linear_attention_prefill_backend", value)?;
+        }
+        if let Some(value) = request.linear_attention_decode_backend.as_deref() {
+            kwargs.set_item("linear_attention_decode_backend", value)?;
+        }
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("fpm_profile", request.fpm_profile.as_deref())?;
         if let Some(worker_type) = request.worker_type.as_deref() {
@@ -1928,6 +1962,8 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         enable_eplb: config.enable_eplb,
         wideep_num_slots: config.wideep_num_slots,
         moe_kernel_source: config.moe_kernel_source.clone(),
+        linear_attention_prefill_backend: config.linear_attention_prefill_backend.clone(),
+        linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
         nextn: config.nextn,
         speculation: config.speculation.clone(),
         kv_block_size: config.kv_block_size,
@@ -2093,6 +2129,8 @@ fn engine_build_request(
         enable_eplb: false,
         wideep_num_slots: None,
         moe_kernel_source: config.moe_kernel_source.clone(),
+        linear_attention_prefill_backend: config.linear_attention_prefill_backend.clone(),
+        linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
         nextn,
         speculation: None,
         kv_block_size: config.kv_block_size,
@@ -2439,6 +2477,8 @@ impl PyForwardPassPerfModel {
             enable_eplb: request.enable_eplb,
             wideep_num_slots: request.wideep_num_slots,
             moe_kernel_source: request.moe_kernel_source,
+            linear_attention_prefill_backend: request.linear_attention_prefill_backend,
+            linear_attention_decode_backend: request.linear_attention_decode_backend,
             enable_shared_layer: request.shared_layer,
             strict_provenance: legacy.strict_provenance,
             encoder_parallel: None,
@@ -2998,6 +3038,8 @@ mod tests {
             fpm_parquet_path: None,
             decoder_replay: false,
             moe_kernel_source: None,
+            linear_attention_prefill_backend: None,
+            linear_attention_decode_backend: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 dcp_size: None,

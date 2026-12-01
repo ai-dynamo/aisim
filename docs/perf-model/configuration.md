@@ -128,7 +128,7 @@ Every AFD pool carries its role and a typed source layer plan. See
 [AFD execution plans](../sweeper/afd-topology.md#performance-model) for ownership
 and [AFD configuration](../replay/engine/analytical.md#afd) for public YAML.
 
-The canonical configuration also carries quantization overrides and `attention_backend`, `moe_backend`, `moe_kernel_source` (default absent), `enable_eplb` (default `false`), and `wideep_num_slots` (default absent). These controls reach model construction, KV memory sizing, and replay provenance. EPLB/slots and nondefault MoE backend or kernel-source selection require an MoE model. Collected FPM interpolation cannot represent EPLB, slots, MoE backend, or kernel-source overrides; it rejects an explicit incompatible request and is skipped during automatic selection for those identities.
+The canonical configuration also carries quantization overrides and `attention_backend`, `moe_backend`, `moe_kernel_source` (default absent), `enable_eplb` (default `false`), `wideep_num_slots` (default absent), and the SGLang [linear-attention kernel lanes](#linear-attention-kernel-lanes). These controls reach model construction, KV memory sizing, and replay provenance. EPLB/slots and nondefault MoE backend or kernel-source selection require an MoE model. Collected FPM interpolation cannot represent EPLB, slots, MoE backend, or kernel-source overrides; it rejects an explicit incompatible request and is skipped during automatic selection for those identities.
 
 `encoder_parallel` (default absent) compiles a VL model's vision tower in the given layout, `tp` (sharded over the tensor-parallel group) or `dp` (replicated, images split across ranks), so the estimator can price encoder calls. It requires a model with a vision encoder, is omitted from the serialized payload when unset, and is part of the estimator identity, cache keys and provenance. Llama 4 rejects `dp`.
 
@@ -147,6 +147,62 @@ planner integration.
 `nextn` remains compute-side identity. Expected accepted draft tokens are a
 simulator workload assumption, supplied separately by the unified CLI as
 `engine.nextn_accepted`; they do not tune the estimator.
+
+#### Linear-attention kernel lanes
+
+Two more engine-wide controls select the SGLang kernel lane of Gated DeltaNet
+(GDN) linear-attention layers:
+
+| Field | Default | Behavior |
+|---|---|---|
+| `linear_attention_prefill_backend` | absent | SGLang `--linear-attn-prefill-backend`: `triton` or `flashinfer` for the context scan of every GDN layer. Absent resolves SGLang's default lane (below). |
+| `linear_attention_decode_backend` | absent | SGLang `--linear-attn-decode-backend`: `triton` or `flashinfer` for the decode recurrence; MTP verification reads the same lane. Absent resolves SGLang's default lane. |
+
+Both are omitted from the serialized configuration when unset and round-trip
+through saved configurations. An explicit value requires `backend: sglang` and
+a model with GDN layers (the Qwen3.5 family, including Qwen3.8-Flash-Next).
+Another backend, a model without GDN layers (dense models, Mamba2 models such as
+Nemotron-H, KDA models such as Kimi-K3), whole-forward FPM (`fpm_interpolation`,
+an `fpm_profile`, the legacy `forward_model: fpm`) and AFD reject it as invalid
+configuration. Collected FPM data does not record the GDN lane, so automatic
+estimator selection skips FPM interpolation when either field is set.
+
+Unset, AISim resolves SGLang v0.5.23's defaults from the system and the model:
+
+- **Prefill**: FlashInfer from SGLang 0.5.21 on, when the SM major version is 9
+  or 10, `linear_key_head_dim` and `linear_value_head_dim` are both 128, and
+  either SM9 with a `float32` SSM state (`mamba_ssm_dtype`) and a chunked
+  prefill size of at most 32768 tokens, or SM10 with a `bfloat16` state and a
+  chunk of at most 8192 tokens. Triton otherwise, and always before 0.5.21.
+  AISim does not know a deployment's `--chunked-prefill-size`, so it assumes the
+  default SGLang derives from GPU memory (`gpu.mem_capacity`): 2048 tokens below
+  20 GiB, 4096 below 60 GiB, 8192 below 160 GiB (H100, H200) and 16384 from
+  160 GiB (B200, B300, GB200, GB300). It does not divide that default by the
+  attention-DP size as SGLang does, and it assumes CUDA 13 or later on SM10,
+  which SGLang requires for this lane. With the bundled `float32` Qwen3.5
+  configurations, Hopper therefore prefills on FlashInfer and Blackwell on
+  Triton. Set the field when a deployment differs. A system without
+  `gpu.mem_capacity` must set it when the chunk size decides the lane.
+- **Decode**: FlashInfer on SM major 10 with a `bfloat16` state, Triton
+  otherwise.
+
+An explicit value forces that lane. As in SGLang, an explicit `flashinfer`
+decode with a state other than `bfloat16` on SM major 10 or later fails when the
+engine is built, in every database mode.
+
+Each lane reads exactly one `gdn_perf.parquet` label at the model's state dtype,
+and never another lane because its rows exist:
+
+| Kernel | Triton lane | FlashInfer lane |
+|---|---|---|
+| Context scan | `chunk_gated_delta_rule` | `flashinfer_chunk_gated_delta_rule` |
+| Decode recurrence | `fused_sigmoid_gating_delta_rule_update` (collected as `fused_recurrent_gated_delta_rule_packed_decode`) | `flashinfer_gated_delta_rule_decode` |
+
+The convolutions do not depend on the lane: SGLang 0.5.21 and later read the
+fused decode convolution `fused_qkvzba_causal_conv1d_update_contiguous` on
+either lane. A missing label behaves like any GDN miss: `HYBRID` prices the
+operation at its SOL bound and `SILICON` readiness reports the missing data.
+vLLM and TRT-LLM keep their own physical-label resolution.
 
 ### Selection and fallback
 
@@ -1238,7 +1294,7 @@ Identity keys use the perf-model field names, such as `tp`, not
 | Command | Keys an entry may state | Compared with |
 |---|---|---|
 | `predict` | Any `ForwardPassPerfModelConfig` field except `afd_routing_location` and `afd_pool_role` | The value the engine section gives that worker, or the field's default when the engine section does not set it. |
-| `recommend` | `model`, `system`, `backend`, `backend_version`, `nextn`, and the engine-wide precision and model controls: the five `*_quant_mode` fields, `attention_backend`, `moe_backend`, `moe_kernel_source`, `enable_eplb` and `wideep_num_slots` | `engine.model`; `engine.workers.<role>.hardware`, else `engine.hardware`; `engine.backend`; the `engine` field of the same name, or its default. |
+| `recommend` | `model`, `system`, `backend`, `backend_version`, `nextn`, and the engine-wide precision and model controls: the five `*_quant_mode` fields, `attention_backend`, `moe_backend`, `moe_kernel_source`, `linear_attention_prefill_backend`, `linear_attention_decode_backend`, `enable_eplb` and `wideep_num_slots` | `engine.model`; `engine.workers.<role>.hardware`, else `engine.hardware`; `engine.backend`; the `engine` field of the same name, or its default. |
 | Search | `model`, `system`, `backend` | `model_name`; `prefill_hardware_sku` or `decode_hardware_sku` when set, else `hardware_sku`; `backend`. |
 
 - `predict` compares `backend_version` as written. An entry that states it
@@ -1663,6 +1719,7 @@ These additional public YAML fields are concrete controls:
 | `engine.attention_backend` | Attention kernel selector, including AFD per-pool construction; subject to canonical model/backend validation. |
 | `engine.moe_kernel_source` | Exact collected fused-MoE compute source, including AFD per-pool construction; unsupported with a large-EP MoE graph. |
 | `engine.moe_backend` | Runtime graph/backend selector, subject to canonical validation; nondefault overrides remain unsupported for AFD. |
+| `engine.linear_attention_prefill_backend`, `linear_attention_decode_backend` | SGLang Gated DeltaNet kernel lane (`triton` or `flashinfer`) per phase; omission resolves SGLang's default. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. |
 | `engine.nextn`, `nextn_accepted` | Compute-side MTP identity and separate expected acceptance assumption; both are required for explicit MTP. |
 | `engine.enable_chunked_prefill` | Override chunked prefill; omission preserves the backend default. |
@@ -1679,8 +1736,9 @@ Timing and memory/KV sizing share this resolution. Pool provenance reports both
 requested overrides and the execution modes present in the compiled graph.
 
 These controls require default timing on ordinary language roles. AFD supports
-explicit precision, kernel selectors and MTP; EPLB, redundant slots and nondefault
-`moe_backend` remain unsupported in both public YAML and SDK searches. Encoder-pool
+explicit precision, kernel selectors and MTP; EPLB, redundant slots, nondefault
+`moe_backend` and the linear-attention lanes remain unsupported in both public
+YAML and SDK searches. Encoder-pool
 configurations reject unsupported controls. Use `--stack engine`
 and the supported model/backend; an older external adapter can reject them at
 capability validation before Replay. Expected acceptance is workload behavior,

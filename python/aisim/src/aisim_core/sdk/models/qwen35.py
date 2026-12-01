@@ -204,10 +204,11 @@ class Qwen35Model(BaseModel):
         # config.text_config.mamba_ssm_dtype takes precedence over
         # config.mamba_ssm_dtype; unsupported declared values fall back to
         # "float32"). Every
-        # bundled Qwen3.5/3.6 config pins "float32"; only a bfloat16 state
-        # lets SM-major-10 sglang serving auto-select the FlashInfer GDN
-        # decode backend (server_args.py:4884-4915), which the Rust GDN query
-        # gate mirrors.
+        # bundled Qwen3.5/3.6 config pins "float32". The state dtype feeds
+        # SGLang's default GDN kernel lanes (FlashInfer decode on SM major 10
+        # needs bfloat16; the FlashInfer prefill default needs float32 on SM9
+        # and bfloat16 on SM10), which the Rust GDN lookup resolves together
+        # with ModelConfig.linear_attention_{prefill,decode}_backend.
         self._mamba_ssm_dtype = self._resolve_mamba_ssm_dtype(raw_config or {})
 
         if self.config.moe_backend == "megamoe":
@@ -362,6 +363,7 @@ class Qwen35Model(BaseModel):
                         hv,
                         d_conv,
                         mamba_ssm_dtype=self._mamba_ssm_dtype,
+                        linear_attention_backend=self.config.linear_attention_prefill_backend,
                     ),
                     ops.GDNKernel(
                         "context_gdn_scan",
@@ -375,6 +377,7 @@ class Qwen35Model(BaseModel):
                         hv,
                         d_conv,
                         mamba_ssm_dtype=self._mamba_ssm_dtype,
+                        linear_attention_backend=self.config.linear_attention_prefill_backend,
                     ),
                     ops.GEMM(
                         "context_gdn_out_proj_gemm",
@@ -742,6 +745,7 @@ class Qwen35Model(BaseModel):
                         hv,
                         d_conv,
                         mamba_ssm_dtype=self._mamba_ssm_dtype,
+                        linear_attention_backend=self.config.linear_attention_decode_backend,
                     ),
                     ops.GDNKernel(
                         "generation_gdn_recurrence",
@@ -754,9 +758,11 @@ class Qwen35Model(BaseModel):
                         gdn_nv_per_tp,
                         hv,
                         d_conv,
-                        # Gates the SM-major-10 sglang FlashInfer decode-lane
-                        # preference in the Rust GDN query (bfloat16 only).
+                        # The state dtype keys the measured rows and gates
+                        # SGLang's default FlashInfer decode lane (SM major
+                        # 10, bfloat16); the Rust lookup resolves the lane.
                         mamba_ssm_dtype=self._mamba_ssm_dtype,
+                        linear_attention_backend=self.config.linear_attention_decode_backend,
                     ),
                     ops.GEMM(
                         "generation_gdn_out_proj_gemm",

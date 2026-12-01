@@ -43,12 +43,10 @@ pub struct StateSpaceTable {
     /// (backend, version) persists in place of the logical modeling names
     /// (see [`GdnAliasProfile`]).
     gdn_alias_profile: GdnAliasProfile,
-    /// SM-major-10 (sm 100/103, NOT sm 120) sglang serving auto-selects the
-    /// FlashInfer bf16-state GDN decode kernel when the model's
-    /// `mamba_ssm_dtype` is bfloat16 (see `query_gdn`'s alias branch below —
-    /// the dtype half of the predicate is per-query). Computed once at
+    /// The SGLang GDN kernel-lane facts of this system, `None` for every
+    /// other backend (see [`StateSpaceTable::gdn_lane`]). Computed once at
     /// construction, same convention as `gdn_alias_profile`.
-    sglang_sm100_gdn_flashinfer_lane: bool,
+    sglang_gdn_lanes: Option<SglangGdnLaneFacts>,
     mamba2: OnceLock<Result<Mamba2Grids, AicError>>,
     gdn: OnceLock<Result<GdnGrids, AicError>>,
     kda: OnceLock<Result<KdaGrids, AicError>>,
@@ -75,8 +73,10 @@ pub struct StateSpaceTable {
 ///   RTX PRO 6000 run the Triton one); rc20 persisted the logical names.
 /// - `SglangPhysical`: SGLang >= 0.5.21 persists the fused decode convolution
 ///   (`fused_qkvzba_causal_conv1d_update_contiguous`) instead of
-///   `causal_conv1d_update`, and on Hopper the FlashInfer context scan
-///   (`flashinfer_chunk_gated_delta_rule`) instead of `chunk_gated_delta_rule`.
+///   `causal_conv1d_update`, and its default prefill backend can resolve to
+///   FlashInfer (see [`SglangGdnLaneFacts`]). SGLang's context scan and decode
+///   recurrence are not aliases: the resolved kernel lane names exactly one
+///   label ([`sglang_lane_label`]).
 ///
 /// The same TRT-LLM floor also covers Mamba2 (`mamba2_aliases`): rc29
 /// persists the token-major context convolution
@@ -139,14 +139,148 @@ impl GdnAliasProfile {
                 "fused_sigmoid_gating_delta_rule_update_flashinfer",
                 "fused_sigmoid_gating_delta_rule_update_triton",
             ],
-            (Self::SglangPhysical, "chunk_gated_delta_rule", "context") => {
-                &["flashinfer_chunk_gated_delta_rule"]
-            }
             (Self::SglangPhysical, "causal_conv1d_update", "generation") => {
                 &["fused_qkvzba_causal_conv1d_update_contiguous"]
             }
             _ => &[],
         }
+    }
+}
+
+/// The values of the SGLang `--linear-attn-prefill-backend` and
+/// `--linear-attn-decode-backend` selectors AISim models
+/// (`linear_attention_prefill_backend` / `linear_attention_decode_backend`).
+pub const LINEAR_ATTENTION_BACKENDS: [&str; 2] = ["triton", "flashinfer"];
+
+/// One SGLang GDN kernel lane: the backend that runs the context scan or the
+/// decode recurrence of a linear-attention layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdnLane {
+    Triton,
+    FlashInfer,
+}
+
+impl GdnLane {
+    /// Parse an explicit lane selector. `field` names the rejected setting.
+    pub fn parse(field: &str, value: &str) -> Result<Self, AicError> {
+        match value {
+            "triton" => Ok(Self::Triton),
+            "flashinfer" => Ok(Self::FlashInfer),
+            other => Err(AicError::InvalidEngineConfig(format!(
+                "unsupported {field} {other:?}; expected one of {}",
+                LINEAR_ATTENTION_BACKENDS.join(", ")
+            ))),
+        }
+    }
+}
+
+/// Validate an optional explicit lane selector of an engine-wide setting:
+/// one of [`LINEAR_ATTENTION_BACKENDS`], and only on SGLang.
+pub fn validate_linear_attention_backend(
+    field: &str,
+    value: Option<&str>,
+    sglang: bool,
+) -> Result<(), AicError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    GdnLane::parse(field, value)?;
+    if !sglang {
+        return Err(AicError::InvalidEngineConfig(format!(
+            "{field} requires backend=sglang"
+        )));
+    }
+    Ok(())
+}
+
+/// The system facts SGLang's GDN lane defaults read.
+#[derive(Clone, Copy, Debug)]
+struct SglangGdnLaneFacts {
+    /// CUDA compute-capability major (`gpu.sm_version / 10`); `None` when the
+    /// system spec declares no SM version.
+    sm_major: Option<u32>,
+    /// SGLang's default `chunked_prefill_size` for this GPU's memory, `None`
+    /// when the system spec declares no `gpu.mem_capacity`.
+    default_chunked_prefill_size: Option<u32>,
+    /// SGLang >= 0.5.21 (the `SglangPhysical` profile) can default the GDN
+    /// prefill to FlashInfer; earlier releases always run the Triton scan.
+    flashinfer_prefill_default: bool,
+}
+
+impl SglangGdnLaneFacts {
+    /// SGLang's prefill default (see [`StateSpaceTable::gdn_lane`]).
+    fn default_prefill_lane(
+        self,
+        mamba_ssm_dtype: &str,
+        head_k_dim: u32,
+        head_v_dim: u32,
+    ) -> Result<GdnLane, AicError> {
+        let (state_dtype, max_chunk) = match self.sm_major {
+            Some(9) => ("float32", 32768),
+            // SGLang also requires CUDA >= 13 here; AISim assumes it.
+            Some(10) => ("bfloat16", 8192),
+            _ => return Ok(GdnLane::Triton),
+        };
+        if !self.flashinfer_prefill_default
+            || head_k_dim != 128
+            || head_v_dim != 128
+            || mamba_ssm_dtype != state_dtype
+        {
+            return Ok(GdnLane::Triton);
+        }
+        let chunk = self.default_chunked_prefill_size.ok_or_else(|| {
+            AicError::InvalidEngineConfig(
+                "SGLang's default GDN prefill backend depends on the default chunked prefill \
+                 size, which needs gpu.mem_capacity in the system spec; set \
+                 linear_attention_prefill_backend explicitly"
+                    .into(),
+            )
+        })?;
+        Ok(if chunk <= max_chunk {
+            GdnLane::FlashInfer
+        } else {
+            GdnLane::Triton
+        })
+    }
+}
+
+/// The `chunked_prefill_size` an SGLang server launched without that flag
+/// derives from device memory: `_handle_gpu_memory_settings`
+/// (srt/arg_groups/memory_hook.py:89-180 at v0.5.23) compares the MiB
+/// `get_device_memory_capacity` reports against 20, 60 and 160 GiB. AISim
+/// does not know a deployment's chunk size, so the prefill lane default
+/// assumes this one. SGLang divides the chunk by the attention-DP size
+/// (parallel_hook.py:326-336); this default does not, so a DP > 1 SM10x
+/// deployment that serves the FlashInfer prefill needs the explicit selector.
+fn sglang_default_chunked_prefill_size(mem_capacity_bytes: u64) -> u32 {
+    let mib = mem_capacity_bytes / (1024 * 1024);
+    if mib < 20 * 1024 {
+        2048
+    } else if mib < 60 * 1024 {
+        4096
+    } else if mib < 160 * 1024 {
+        8192
+    } else {
+        16384
+    }
+}
+
+/// The exact SGLang label a lane-dependent GDN kernel reads on `lane`; `None`
+/// for the lane-independent convolutions and for physical labels queried
+/// directly. The logical labels are the Triton lane's.
+fn sglang_lane_label(kernel_source: &str, phase: &str, lane: GdnLane) -> Option<&'static str> {
+    match (kernel_source, phase, lane) {
+        ("chunk_gated_delta_rule", "context", GdnLane::Triton) => Some("chunk_gated_delta_rule"),
+        ("chunk_gated_delta_rule", "context", GdnLane::FlashInfer) => {
+            Some("flashinfer_chunk_gated_delta_rule")
+        }
+        ("fused_sigmoid_gating_delta_rule_update", "generation", GdnLane::Triton) => {
+            Some("fused_sigmoid_gating_delta_rule_update")
+        }
+        ("fused_sigmoid_gating_delta_rule_update", "generation", GdnLane::FlashInfer) => {
+            Some("flashinfer_gated_delta_rule_decode")
+        }
+        _ => None,
     }
 }
 
@@ -233,6 +367,7 @@ impl StateSpaceTable {
             backend,
             version,
             None,
+            None,
             &SourceResolver::fixed(PerfDbSources::default()),
         )
         .expect("fixed-map resolution is infallible")
@@ -243,30 +378,32 @@ impl StateSpaceTable {
     /// a fixed source map is the test-only path). Each state-space file falls back to
     /// its primary `data_root/<basename>` when the resolver names no override. No I/O.
     ///
-    /// `sm_version` is the system spec's `gpu.sm_version` (absent on systems
-    /// that don't declare one) — needed to gate the SM-major-10 sglang GDN
-    /// flashinfer-lane branch in `query_gdn`.
+    /// `sm_version` and `mem_capacity` are the system spec's `gpu.sm_version`
+    /// and `gpu.mem_capacity` (bytes), absent on systems that don't declare
+    /// them: SGLang's GDN lane defaults read both ([`Self::gdn_lane`]).
     pub fn with_sources(
         data_root: PathBuf,
         backend: &str,
         version: &str,
         sm_version: Option<u32>,
+        mem_capacity: Option<u64>,
         resolver: &SourceResolver,
     ) -> Result<Self, AicError> {
         let mamba2_sources = resolver.sources_for("mamba2_perf.parquet", &data_root)?;
         let gdn_sources = resolver.sources_for("gdn_perf.parquet", &data_root)?;
         let kda_sources = resolver.sources_for("kda_perf.parquet", &data_root)?;
+        let gdn_alias_profile = GdnAliasProfile::for_backend_version(backend, version);
         Ok(Self {
             data_root,
             mamba2_sources,
             gdn_sources,
             kda_sources,
-            gdn_alias_profile: GdnAliasProfile::for_backend_version(backend, version),
-            // Mirror sglang's `is_sm100_supported` (utils/common.py @ pinned
-            // v0.5.14 clone): device capability major EXACTLY 10, so sm
-            // 100/103 qualify and sm 120 (rtx_pro_6000_server) does not.
-            sglang_sm100_gdn_flashinfer_lane: backend == "sglang"
-                && matches!(sm_version, Some(v) if (100..110).contains(&v)),
+            gdn_alias_profile,
+            sglang_gdn_lanes: (backend == "sglang").then(|| SglangGdnLaneFacts {
+                sm_major: sm_version.map(|sm| sm / 10),
+                default_chunked_prefill_size: mem_capacity.map(sglang_default_chunked_prefill_size),
+                flashinfer_prefill_default: gdn_alias_profile == GdnAliasProfile::SglangPhysical,
+            }),
             mamba2: OnceLock::new(),
             gdn: OnceLock::new(),
             kda: OnceLock::new(),
@@ -331,9 +468,93 @@ impl StateSpaceTable {
         engine_query(node, phase, batch_size, seq_len, sol).map(Some)
     }
 
+    /// The SGLang kernel lane of a GDN layer's `phase`, mirroring SGLang
+    /// v0.5.23's resolution of `--linear-attn-prefill-backend` /
+    /// `--linear-attn-decode-backend`; `None` on every other backend, which
+    /// has no lane selector (an explicit lane there is a configuration
+    /// error). `requested` is the explicit selector, `None` for SGLang's own
+    /// default:
+    ///
+    /// - prefill (`flashinfer_gdn_prefill_default`,
+    ///   srt/layers/attention/linear/gdn_backend.py:190-236): FlashInfer only
+    ///   from 0.5.21 on, on SM major 9 or 10, with
+    ///   `linear_key_head_dim == linear_value_head_dim == 128`, and on SM9 a
+    ///   float32 state with a chunk of at most 32768 tokens, on SM10 a
+    ///   bfloat16 state with a chunk of at most 8192 tokens (the chunk is
+    ///   [`sglang_default_chunked_prefill_size`]); Triton otherwise. SM10
+    ///   additionally needs CUDA >= 13, which AISim assumes: the SM10x
+    ///   SGLang deployments it models run CUDA 13 runtimes.
+    /// - decode (`handle_linear_attn_backend`,
+    ///   srt/arg_groups/attention_hook.py:283-345): FlashInfer on SM major 10
+    ///   with a bfloat16 state, Triton otherwise. An explicit FlashInfer
+    ///   decode with any other state on SM major >= 10 is an error, as in
+    ///   SGLang (:327-337).
+    ///
+    /// A system without the SM version resolves both defaults to Triton. A
+    /// prefill default that depends on the chunk size fails when the system
+    /// spec declares no `gpu.mem_capacity`.
+    pub fn gdn_lane(
+        &self,
+        phase: &str,
+        requested: Option<&str>,
+        mamba_ssm_dtype: &str,
+        head_k_dim: u32,
+        head_v_dim: u32,
+    ) -> Result<Option<GdnLane>, AicError> {
+        let field = match phase {
+            "context" => "linear_attention_prefill_backend",
+            "generation" => "linear_attention_decode_backend",
+            _ => "linear_attention_backend",
+        };
+        let requested = requested
+            .map(|value| GdnLane::parse(field, value))
+            .transpose()?;
+        let Some(facts) = self.sglang_gdn_lanes else {
+            return match requested {
+                Some(_) => Err(AicError::InvalidEngineConfig(format!(
+                    "{field} requires backend=sglang"
+                ))),
+                None => Ok(None),
+            };
+        };
+        match phase {
+            "context" => match requested {
+                Some(lane) => Ok(Some(lane)),
+                None => facts
+                    .default_prefill_lane(mamba_ssm_dtype, head_k_dim, head_v_dim)
+                    .map(Some),
+            },
+            "generation" => {
+                if requested == Some(GdnLane::FlashInfer)
+                    && mamba_ssm_dtype != "bfloat16"
+                    && facts.sm_major.is_some_and(|major| major >= 10)
+                {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "{field}=\"flashinfer\" on SM100+ requires mamba_ssm_dtype bfloat16, \
+                         got {mamba_ssm_dtype:?} (SGLang refuses the same deployment)"
+                    )));
+                }
+                Ok(Some(requested.unwrap_or(
+                    if facts.sm_major == Some(10) && mamba_ssm_dtype == "bfloat16" {
+                        GdnLane::FlashInfer
+                    } else {
+                        GdnLane::Triton
+                    },
+                )))
+            }
+            _ => match requested {
+                Some(_) => Err(AicError::InvalidEngineConfig(format!(
+                    "{field} does not apply to GDN phase {phase:?}"
+                ))),
+                None => Ok(None),
+            },
+        }
+    }
+
     /// GDN latency for a layer instance. Same engine resolution as Mamba2
     /// (generation queries resolve on a 1-axis `(batch,)` Grid RAW over the
-    /// generation curve, per Python v2).
+    /// generation curve, per Python v2). `linear_attention_backend` is the
+    /// op's explicit SGLang lane for its phase (see [`Self::gdn_lane`]).
     #[allow(clippy::too_many_arguments)]
     pub fn query_gdn(
         &self,
@@ -348,27 +569,30 @@ impl StateSpaceTable {
         num_v_heads: u32,
         head_v_dim: u32,
         mamba_ssm_dtype: &str,
+        linear_attention_backend: Option<&str>,
         sol: &dyn Fn(f64, f64) -> f64,
     ) -> Result<Option<LeafValue>, AicError> {
-        let flashinfer_physical = kernel_source == "flashinfer_gated_delta_rule_decode";
-        let flashinfer_bf16_query = self.sglang_sm100_gdn_flashinfer_lane
-            && mamba_ssm_dtype == "bfloat16"
-            && phase == "generation";
-        let requires_flashinfer_alias =
-            flashinfer_bf16_query && kernel_source == "fused_sigmoid_gating_delta_rule_update";
-        let exact_flashinfer_query = flashinfer_bf16_query && flashinfer_physical;
-
-        // Physical FlashInfer selection keeps its serving-platform guard. The
-        // state dtype is part of the persisted key: rows written without a
-        // `mamba_ssm_dtype` column are the historical FP32 collections, so a
-        // BF16 or FP16 recurrence query never borrows FP32 measurements (and
-        // vice versa). Convolution rows are dtype-independent.
-        if flashinfer_physical && !exact_flashinfer_query {
+        let lane = self.gdn_lane(
+            phase,
+            linear_attention_backend,
+            mamba_ssm_dtype,
+            head_k_dim,
+            head_v_dim,
+        )?;
+        // A FlashInfer decode label queried directly is read only where the
+        // SGLang decode lane is FlashInfer. The state dtype is part of the
+        // persisted key: rows written without a `mamba_ssm_dtype` column are
+        // the historical FP32 collections, so a BF16 or FP16 recurrence query
+        // never borrows FP32 measurements (and vice versa). Convolution rows
+        // are dtype-independent.
+        if kernel_source == "flashinfer_gated_delta_rule_decode"
+            && !(phase == "generation" && lane == Some(GdnLane::FlashInfer))
+        {
             return Ok(None);
         }
 
         let grids = self.load_gdn()?;
-        let key = GdnKey {
+        let mut key = GdnKey {
             kernel_source: kernel_source.to_string(),
             mamba_ssm_dtype: gdn_state_dtype_key(kernel_source, mamba_ssm_dtype)?,
             phase: phase.to_string(),
@@ -384,39 +608,33 @@ impl StateSpaceTable {
         // operator prices it at SOL, and a slice the table does not ship
         // misses on every query.
         //
+        // SGLang's context scan and decode recurrence read exactly the label
+        // of the resolved lane, never another lane because its rows exist:
+        // Triton reads the logical label, FlashInfer
+        // `flashinfer_chunk_gated_delta_rule` or
+        // `flashinfer_gated_delta_rule_decode`, both at the op's state dtype.
+        // `sol` closes over the op's logical kernel and state dtype, which is
+        // also the state the FlashInfer rows were measured with.
+        if let Some(label) = lane.and_then(|lane| sglang_lane_label(kernel_source, phase, lane)) {
+            key.kernel_source = label.to_string();
+            return match grids.by_keys.get(&key) {
+                Some(node) => engine_query(node, phase, batch_size, seq_len, sol).map(Some),
+                None => Ok(None),
+            };
+        }
         // The framework's own persisted physical kernels (see
         // `GdnAliasProfile`: vLLM >= 0.24.0 context-scan labels, TRT-LLM
         // >= 1.3.0rc29 context scan and decode recurrence, SGLang >= 0.5.21
-        // fused decode convolution and Hopper context scan; capability-major-10
-        // sglang BF16 decode requires flashinfer_gated_delta_rule_decode) take
-        // precedence over the logical lane, which after the shared-layer merge
-        // can hold cross-backend donor rows. Candidates are ranked by source
-        // first: the requested version's own rows, then its donors in resolver
-        // order. A donor's physical label therefore neither makes the own
-        // label ambiguous nor beats the own logical row; several physical
-        // labels from the same best source fail closed.
-        let profile_aliases = self
+        // fused decode convolution) take precedence over the logical lane,
+        // which after the shared-layer merge can hold cross-backend donor
+        // rows. Candidates are ranked by source first: the requested
+        // version's own rows, then its donors in resolver order. A donor's
+        // physical label therefore neither makes the own label ambiguous nor
+        // beats the own logical row; several physical labels from the same
+        // best source fail closed.
+        let aliases = self
             .gdn_alias_profile
             .aliases(key.kernel_source.as_str(), key.phase.as_str());
-        let aliases: &[&str] = if !profile_aliases.is_empty() {
-            profile_aliases
-        } else if requires_flashinfer_alias {
-            // SM-major-10 sglang serving auto-selects the FlashInfer
-            // bf16-state GDN decode kernel ONLY when the model's
-            // mamba_ssm_dtype is bfloat16 (server_args.py's
-            // _handle_linear_attn_backend, server_args.py:4884-4915 @ pinned
-            // v0.5.14 clone: `is_sm100_supported()` — capability major
-            // exactly 10 — AND `mamba_ssm_dtype == "bfloat16"`): prefer its
-            // own rows over the fla/triton fp32-state lane when they cover
-            // this shape. Every bundled Qwen3.5/3.6 config pins
-            // mamba_ssm_dtype=float32, so the default query stays on the fla
-            // lane. If this exact alias is absent, the query must miss and
-            // let the operator use dtype-aware SOL; falling through to the
-            // untyped FLA row would model a kernel serving does not run.
-            &["flashinfer_gated_delta_rule_decode"]
-        } else {
-            &[]
-        };
         let rank_of = |k: &GdnKey| grids.source_rank.get(k).copied().unwrap_or(usize::MAX);
         let alias_matches: Vec<_> = aliases
             .iter()
@@ -429,8 +647,7 @@ impl StateSpaceTable {
         let logical = grids.by_keys.get_key_value(&key);
         let logical_rank = logical.map(|(k, _)| rank_of(k));
         if let Some(best_rank) = alias_matches.iter().map(|(k, _)| rank_of(k)).min() {
-            let logical_from_earlier_source =
-                !requires_flashinfer_alias && logical_rank.is_some_and(|rank| rank < best_rank);
+            let logical_from_earlier_source = logical_rank.is_some_and(|rank| rank < best_rank);
             if !logical_from_earlier_source {
                 let best_aliases: Vec<_> = alias_matches
                     .iter()
@@ -447,16 +664,11 @@ impl StateSpaceTable {
                     )));
                 }
                 // `sol` closes over the caller's logical kernel source, not the
-                // winning physical alias. For the only cross-dtype alias allowed
-                // here, both the BF16 logical recurrence and explicit FlashInfer
-                // formula use two-byte state, so beyond-range util-hold stays on
-                // the correct byte model.
+                // winning physical alias; every alias here keeps the query's
+                // state dtype, so beyond-range util-hold stays on its byte model.
                 let (_, node) = best_aliases[0];
                 return engine_query(node, phase, batch_size, seq_len, sol).map(Some);
             }
-        }
-        if requires_flashinfer_alias {
-            return Ok(None);
         }
         let node = match logical {
             Some((_, node)) => node,
@@ -605,31 +817,40 @@ impl StateSpaceTable {
         }))
     }
 
-    /// GDN twin of [`Self::mamba2_has_kernel`], resolved like `query_gdn`: the profile aliases
-    /// plus the logical name, except the SGLang SM-major-10 BF16 decode recurrence, which only
-    /// its own FlashInfer rows cover. The state dtype is otherwise ignored here.
+    /// GDN twin of [`Self::mamba2_has_kernel`], resolved like `query_gdn` at the op's state
+    /// dtype: an SGLang context scan or decode recurrence is covered only by its resolved lane's
+    /// label, every other kernel by the profile aliases plus the logical name.
+    #[allow(clippy::too_many_arguments)]
     pub fn gdn_has_kernel(
         &self,
         kernel_source: &str,
         phase: &str,
         mamba_ssm_dtype: &str,
+        linear_attention_backend: Option<&str>,
+        head_k_dim: u32,
+        head_v_dim: u32,
     ) -> Result<bool, AicError> {
+        let lane = self.gdn_lane(
+            phase,
+            linear_attention_backend,
+            mamba_ssm_dtype,
+            head_k_dim,
+            head_v_dim,
+        )?;
+        if kernel_source == "flashinfer_gated_delta_rule_decode"
+            && !(phase == "generation" && lane == Some(GdnLane::FlashInfer))
+        {
+            return Ok(false);
+        }
         let Some(grids) = loaded(self.load_gdn())? else {
             return Ok(false);
         };
-        let aliases = self.gdn_alias_profile.aliases(kernel_source, phase);
-        let requires_flashinfer_alias = aliases.is_empty()
-            && self.sglang_sm100_gdn_flashinfer_lane
-            && mamba_ssm_dtype == "bfloat16"
-            && phase == "generation"
-            && kernel_source == "fused_sigmoid_gating_delta_rule_update";
         let state = gdn_state_dtype_key(kernel_source, mamba_ssm_dtype)?;
-        let covers = |label: &str| {
-            if requires_flashinfer_alias {
-                label == "flashinfer_gated_delta_rule_decode"
-            } else {
-                label == kernel_source || aliases.contains(&label)
-            }
+        let lane_label = lane.and_then(|lane| sglang_lane_label(kernel_source, phase, lane));
+        let aliases = self.gdn_alias_profile.aliases(kernel_source, phase);
+        let covers = |label: &str| match lane_label {
+            Some(lane_label) => label == lane_label,
+            None => label == kernel_source || aliases.contains(&label),
         };
         Ok(grids.by_keys.keys().any(|k| {
             k.phase == phase && k.mamba_ssm_dtype == state && covers(k.kernel_source.as_str())
@@ -1177,6 +1398,7 @@ mod tests {
                 num_v_heads,
                 128,
                 mamba_ssm_dtype,
+                None,
                 &dummy_sol,
             )
             .map(|v| v.map(|v| v.latency))
@@ -1663,24 +1885,36 @@ mod tests {
 
     #[test]
     fn sglang_0521_gdn_resolves_the_hopper_flashinfer_context_scan() {
-        // H100 / H200 SGLang 0.5.21 persist the FlashInfer context scan.
-        let table = in_memory_gdn_table_ranked(
-            "sglang",
+        // H100 / H200 SGLang 0.5.21 default the FP32 context scan to
+        // FlashInfer and persist it under its own label.
+        let table = sglang_lane_table(
             "0.5.21",
+            Some(H100),
             &[
-                ("chunk_gated_delta_rule", "context", 48, 1.0, 1),
-                ("flashinfer_chunk_gated_delta_rule", "context", 48, 2.0, 0),
+                ("chunk_gated_delta_rule", "context", "float32", 1.0),
+                (
+                    "flashinfer_chunk_gated_delta_rule",
+                    "context",
+                    "float32",
+                    2.0,
+                ),
             ],
         );
         assert_eq!(
             query_gdn_test_shape(&table, "chunk_gated_delta_rule", "context", 48).unwrap(),
             2.0
         );
-        // SGLang 0.5.14 persisted the logical name: the label is donor-only there.
-        let table = in_memory_gdn_table(
-            "sglang",
+        // SGLang 0.5.14 has no FlashInfer prefill default: its default lane
+        // never reads that label.
+        let table = sglang_lane_table(
             "0.5.14",
-            &[("flashinfer_chunk_gated_delta_rule", "context", 48, 2.0)],
+            Some(H100),
+            &[(
+                "flashinfer_chunk_gated_delta_rule",
+                "context",
+                "float32",
+                2.0,
+            )],
         );
         assert!(query_gdn_test_shape(&table, "chunk_gated_delta_rule", "context", 48).is_none());
     }
@@ -1733,6 +1967,7 @@ mod tests {
             backend,
             version,
             sm_version,
+            None,
             &SourceResolver::fixed(PerfDbSources::default()),
         )
         .expect("fixed-map resolution is infallible");
@@ -1918,6 +2153,506 @@ mod tests {
         }
     }
 
+    // --- SGLang GDN kernel lanes (`linear_attention_{prefill,decode}_backend`) ---
+
+    /// H100 SXM: SM 90, 80 GiB, so SGLang's default chunk is 8192 tokens.
+    const H100: (u32, u64) = (90, 80 << 30);
+    /// B200: SM 100, 180 GiB, so the default chunk is 16384 tokens, above the
+    /// SM10 FlashInfer prefill bound of 8192.
+    const B200: (u32, u64) = (100, 180 << 30);
+
+    /// A typed in-memory SGLang table on `(sm_version, mem_capacity)` with the
+    /// `in_memory_gdn_table` shape (num_v_heads 48, head dims 128): each row
+    /// is `(label, phase, state dtype, latency)`.
+    fn sglang_lane_table(
+        version: &str,
+        system: Option<(u32, u64)>,
+        rows: &[(&str, &str, &str, f64)],
+    ) -> StateSpaceTable {
+        let table = StateSpaceTable::with_sources(
+            PathBuf::from("test-data"),
+            "sglang",
+            version,
+            system.map(|(sm, _)| sm),
+            system.map(|(_, mem)| mem),
+            &SourceResolver::fixed(PerfDbSources::default()),
+        )
+        .expect("fixed-map resolution is infallible");
+        let mut by_keys: BTreeMap<GdnKey, Node> = BTreeMap::new();
+        let mut source_rank = BTreeMap::new();
+        for &(kernel_source, phase, dtype, latency) in rows {
+            let key = GdnKey {
+                kernel_source: kernel_source.to_string(),
+                mamba_ssm_dtype: gdn_state_dtype_key(kernel_source, dtype).unwrap(),
+                phase: phase.to_string(),
+                d_model: 5120,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 48,
+                head_v_dim: 128,
+            };
+            source_rank.insert(key.clone(), 0);
+            let node = by_keys.entry(key).or_insert_with(Node::branch);
+            let path: &[u32] = if phase == "generation" {
+                &[1]
+            } else {
+                &[1, 1024]
+            };
+            insert_first_wins(node, path, LeafValue::latency_only(latency));
+        }
+        let grids = GdnGrids {
+            by_keys: prepare_nodes(by_keys),
+            source_rank,
+        };
+        assert!(table.gdn.set(Ok(grids)).is_ok());
+        table
+    }
+
+    /// Query the lane-dependent kernel of `phase` (the context scan or the
+    /// decode recurrence) with an explicit lane or SGLang's default.
+    fn query_lane(
+        table: &StateSpaceTable,
+        phase: &str,
+        dtype: &str,
+        lane: Option<&str>,
+    ) -> Result<Option<f64>, AicError> {
+        let kernel = if phase == "context" {
+            "chunk_gated_delta_rule"
+        } else {
+            "fused_sigmoid_gating_delta_rule_update"
+        };
+        table
+            .query_gdn(
+                kernel, phase, 1, 1024, 5120, 4, 16, 128, 48, 128, dtype, lane, &dummy_sol,
+            )
+            .map(|v| v.map(|v| v.latency))
+    }
+
+    #[test]
+    fn sglang_default_chunk_follows_the_memory_table() {
+        // memory_hook.py:89-180 @ v0.5.23, thresholds in MiB.
+        for (gib, chunk) in [
+            (16, 2048),
+            (24, 4096),
+            (48, 4096),
+            (80, 8192),
+            (141, 8192),
+            (159, 8192),
+            (160, 16384),
+            (180, 16384),
+            (284, 16384),
+        ] {
+            assert_eq!(
+                sglang_default_chunked_prefill_size(gib << 30),
+                chunk,
+                "{gib} GiB"
+            );
+        }
+    }
+
+    #[test]
+    fn sglang_hopper_fp32_prefill_defaults_to_the_flashinfer_label_only() {
+        // SM90, FP32 state, head dims 128, chunk 8192 <= 32768: FlashInfer,
+        // even though the Triton (logical) rows exist at the same shape.
+        let both = sglang_lane_table(
+            "0.5.21",
+            Some(H100),
+            &[
+                ("chunk_gated_delta_rule", "context", "float32", 1.0),
+                (
+                    "flashinfer_chunk_gated_delta_rule",
+                    "context",
+                    "float32",
+                    2.0,
+                ),
+            ],
+        );
+        assert_eq!(
+            both.gdn_lane("context", None, "float32", 128, 128).unwrap(),
+            Some(GdnLane::FlashInfer)
+        );
+        assert_eq!(
+            query_lane(&both, "context", "float32", None).unwrap(),
+            Some(2.0)
+        );
+        // Without the FlashInfer rows the default lane misses; the Triton rows
+        // measure another kernel and are never substituted.
+        let triton_only = sglang_lane_table(
+            "0.5.23",
+            Some(H100),
+            &[("chunk_gated_delta_rule", "context", "float32", 1.0)],
+        );
+        assert_eq!(
+            query_lane(&triton_only, "context", "float32", None).unwrap(),
+            None
+        );
+        assert!(
+            !triton_only
+                .gdn_has_kernel(
+                    "chunk_gated_delta_rule",
+                    "context",
+                    "float32",
+                    None,
+                    128,
+                    128
+                )
+                .unwrap()
+        );
+        // The explicit Triton lane reads them.
+        assert_eq!(
+            query_lane(&triton_only, "context", "float32", Some("triton")).unwrap(),
+            Some(1.0)
+        );
+        assert!(
+            triton_only
+                .gdn_has_kernel(
+                    "chunk_gated_delta_rule",
+                    "context",
+                    "float32",
+                    Some("triton"),
+                    128,
+                    128
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn sglang_blackwell_prefill_defaults_to_triton_despite_flashinfer_rows() {
+        // The case the removed row-presence preference got wrong: SM10 with a
+        // BF16 state runs FlashInfer only at a chunk <= 8192, and B200's
+        // default chunk is 16384.
+        let table = sglang_lane_table(
+            "0.5.23",
+            Some(B200),
+            &[
+                ("chunk_gated_delta_rule", "context", "bfloat16", 1.0),
+                (
+                    "flashinfer_chunk_gated_delta_rule",
+                    "context",
+                    "bfloat16",
+                    2.0,
+                ),
+            ],
+        );
+        assert_eq!(
+            query_lane(&table, "context", "bfloat16", None).unwrap(),
+            Some(1.0)
+        );
+        assert_eq!(
+            query_lane(&table, "context", "bfloat16", Some("flashinfer")).unwrap(),
+            Some(2.0)
+        );
+        // A smaller SM10 part whose default chunk is 8192 does default to
+        // FlashInfer with a BF16 state, but never with an FP32 one.
+        let small = sglang_lane_table(
+            "0.5.23",
+            Some((100, 96 << 30)),
+            &[
+                ("chunk_gated_delta_rule", "context", "bfloat16", 1.0),
+                (
+                    "flashinfer_chunk_gated_delta_rule",
+                    "context",
+                    "bfloat16",
+                    2.0,
+                ),
+                ("chunk_gated_delta_rule", "context", "float32", 3.0),
+                (
+                    "flashinfer_chunk_gated_delta_rule",
+                    "context",
+                    "float32",
+                    4.0,
+                ),
+            ],
+        );
+        assert_eq!(
+            query_lane(&small, "context", "bfloat16", None).unwrap(),
+            Some(2.0)
+        );
+        assert_eq!(
+            query_lane(&small, "context", "float32", None).unwrap(),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn sglang_prefill_default_gates_on_version_platform_and_head_dims() {
+        let rows = [
+            ("chunk_gated_delta_rule", "context", "float32", 1.0),
+            (
+                "flashinfer_chunk_gated_delta_rule",
+                "context",
+                "float32",
+                2.0,
+            ),
+        ];
+        // SGLang < 0.5.21 has no FlashInfer prefill default.
+        let old = sglang_lane_table("0.5.14", Some(H100), &rows);
+        assert_eq!(
+            query_lane(&old, "context", "float32", None).unwrap(),
+            Some(1.0)
+        );
+        assert_eq!(
+            query_lane(&old, "context", "float32", Some("flashinfer")).unwrap(),
+            Some(2.0)
+        );
+        // SM120, a system without an SM version, a BF16 state on SM90 and a
+        // head dim other than 128 keep Triton.
+        for system in [Some((120, 96u64 << 30)), None] {
+            let table = sglang_lane_table("0.5.23", system, &rows);
+            assert_eq!(
+                query_lane(&table, "context", "float32", None).unwrap(),
+                Some(1.0)
+            );
+        }
+        let hopper = sglang_lane_table("0.5.23", Some(H100), &rows);
+        assert_eq!(
+            hopper
+                .gdn_lane("context", None, "bfloat16", 128, 128)
+                .unwrap(),
+            Some(GdnLane::Triton)
+        );
+        assert_eq!(
+            hopper
+                .gdn_lane("context", None, "float32", 128, 256)
+                .unwrap(),
+            Some(GdnLane::Triton)
+        );
+        // The chunk-dependent default needs the GPU memory.
+        let no_memory = StateSpaceTable::with_sources(
+            PathBuf::from("test-data"),
+            "sglang",
+            "0.5.23",
+            Some(90),
+            None,
+            &SourceResolver::fixed(PerfDbSources::default()),
+        )
+        .unwrap();
+        let error = no_memory
+            .gdn_lane("context", None, "float32", 128, 128)
+            .unwrap_err();
+        assert!(error.to_string().contains("gpu.mem_capacity"), "{error}");
+        assert_eq!(
+            no_memory
+                .gdn_lane("context", Some("triton"), "float32", 128, 128)
+                .unwrap(),
+            Some(GdnLane::Triton)
+        );
+    }
+
+    #[test]
+    fn sglang_decode_lanes_read_only_their_label_at_the_state_dtype() {
+        let table = sglang_lane_table(
+            "0.5.23",
+            Some(B200),
+            &[
+                (
+                    "fused_sigmoid_gating_delta_rule_update",
+                    "generation",
+                    "bfloat16",
+                    1.0,
+                ),
+                (
+                    "flashinfer_gated_delta_rule_decode",
+                    "generation",
+                    "bfloat16",
+                    2.0,
+                ),
+            ],
+        );
+        // SM10 with a BF16 state defaults to FlashInfer; explicit Triton
+        // reads the logical BF16 rows, never the FlashInfer ones.
+        assert_eq!(
+            query_lane(&table, "generation", "bfloat16", None).unwrap(),
+            Some(2.0)
+        );
+        assert_eq!(
+            query_lane(&table, "generation", "bfloat16", Some("triton")).unwrap(),
+            Some(1.0)
+        );
+        let flashinfer_only = sglang_lane_table(
+            "0.5.23",
+            Some(B200),
+            &[(
+                "flashinfer_gated_delta_rule_decode",
+                "generation",
+                "bfloat16",
+                2.0,
+            )],
+        );
+        assert_eq!(
+            query_lane(&flashinfer_only, "generation", "bfloat16", Some("triton")).unwrap(),
+            None
+        );
+        assert!(
+            !flashinfer_only
+                .gdn_has_kernel(
+                    "fused_sigmoid_gating_delta_rule_update",
+                    "generation",
+                    "bfloat16",
+                    Some("triton"),
+                    128,
+                    128
+                )
+                .unwrap()
+        );
+        // SGLang refuses an explicit FlashInfer decode with a non-BF16 state
+        // on SM100+; so does every lookup and readiness probe.
+        for dtype in ["float32", "float16"] {
+            let error = query_lane(&table, "generation", dtype, Some("flashinfer")).unwrap_err();
+            assert!(matches!(error, AicError::InvalidEngineConfig(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires mamba_ssm_dtype bfloat16")
+            );
+            assert!(
+                table
+                    .gdn_has_kernel(
+                        "fused_sigmoid_gating_delta_rule_update",
+                        "generation",
+                        dtype,
+                        Some("flashinfer"),
+                        128,
+                        128
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sglang_hopper_explicit_flashinfer_decode_reads_fp32_flashinfer_rows() {
+        // SM90 FP32 FlashInfer decode (the gather/scatter lane collected
+        // under an explicit --linear-attn-decode-backend flashinfer).
+        let table = sglang_lane_table(
+            "0.5.23",
+            Some(H100),
+            &[
+                (
+                    "fused_sigmoid_gating_delta_rule_update",
+                    "generation",
+                    "float32",
+                    1.0,
+                ),
+                (
+                    "flashinfer_gated_delta_rule_decode",
+                    "generation",
+                    "float32",
+                    2.0,
+                ),
+            ],
+        );
+        assert_eq!(
+            query_lane(&table, "generation", "float32", None).unwrap(),
+            Some(1.0)
+        );
+        assert_eq!(
+            query_lane(&table, "generation", "float32", Some("flashinfer")).unwrap(),
+            Some(2.0)
+        );
+        // The FlashInfer label is read at the op's state dtype only.
+        assert_eq!(
+            query_lane(&table, "generation", "bfloat16", Some("flashinfer")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn sglang_convolutions_ignore_the_lane() {
+        let table = sglang_lane_table(
+            "0.5.23",
+            Some(H100),
+            &[
+                ("causal_conv1d_fn", "context", "float32", 1.0),
+                ("causal_conv1d_update", "generation", "float32", 2.0),
+                (
+                    "fused_qkvzba_causal_conv1d_update_contiguous",
+                    "generation",
+                    "float32",
+                    3.0,
+                ),
+            ],
+        );
+        let sol = |_: f64, _: f64| 1.0;
+        for lane in [None, Some("triton"), Some("flashinfer")] {
+            let conv = table
+                .query_gdn(
+                    "causal_conv1d_fn",
+                    "context",
+                    1,
+                    1024,
+                    5120,
+                    4,
+                    16,
+                    128,
+                    48,
+                    128,
+                    "float32",
+                    lane,
+                    &sol,
+                )
+                .unwrap()
+                .map(|v| v.latency);
+            assert_eq!(conv, Some(1.0), "{lane:?}");
+            // The fused decode convolution alias stays the 0.5.21+ resolution.
+            let update = table
+                .query_gdn(
+                    "causal_conv1d_update",
+                    "generation",
+                    1,
+                    1,
+                    5120,
+                    4,
+                    16,
+                    128,
+                    48,
+                    128,
+                    "float32",
+                    lane,
+                    &sol,
+                )
+                .unwrap()
+                .map(|v| v.latency);
+            assert_eq!(update, Some(3.0), "{lane:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_lanes_are_validated_and_sglang_only() {
+        let sglang = sglang_lane_table("0.5.23", Some(H100), &[]);
+        let error = sglang
+            .gdn_lane("context", Some("cutedsl"), "float32", 128, 128)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported linear_attention_prefill_backend \"cutedsl\""),
+            "{error}"
+        );
+        for backend in ["vllm", "trtllm"] {
+            let table = StateSpaceTable::new(PathBuf::from("test-data"), backend, "1.0");
+            assert_eq!(
+                table
+                    .gdn_lane("generation", None, "float32", 128, 128)
+                    .unwrap(),
+                None
+            );
+            let error = table
+                .gdn_lane("generation", Some("triton"), "float32", 128, 128)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid engine config: linear_attention_decode_backend requires backend=sglang"
+            );
+        }
+        assert!(validate_linear_attention_backend("f", None, false).is_ok());
+        assert!(validate_linear_attention_backend("f", Some("flashinfer"), true).is_ok());
+        assert!(validate_linear_attention_backend("f", Some("triton"), false).is_err());
+        assert!(validate_linear_attention_backend("f", Some("Triton"), true).is_err());
+    }
+
     /// In-memory KDA table over one fixed model shape (d_model=4096, heads
     /// 16/128, v-dim 128). Verify rows land at `[batch=1][seq=4]` (seq is the
     /// draft-token count), generation rows at `[batch=1]`.
@@ -2046,6 +2781,7 @@ mod tests {
                 32,
                 128,
                 "float32",
+                None,
                 &dummy_sol,
             )
             .err();
@@ -2067,6 +2803,7 @@ mod tests {
             48,
             128,
             "float32",
+            None,
             &dummy_sol,
         );
         eprintln!("query: {r:?}");
@@ -2125,6 +2862,7 @@ mod tests {
                 32,
                 128,
                 "float32",
+                None,
                 &dummy_sol,
             )
             .unwrap()
@@ -2553,6 +3291,7 @@ mod tests {
                 48,
                 128,
                 dtype,
+                None,
                 &sol,
             )
             .unwrap()
@@ -2571,6 +3310,7 @@ mod tests {
             "sglang",
             "0.5.17",
             Some(100),
+            None,
             &SourceResolver::fixed(PerfDbSources::default()),
         )
         .unwrap();
@@ -2584,7 +3324,7 @@ mod tests {
         assert_eq!(query_typed_gdn(&table, kernel, "bfloat16"), Some(1.0));
         assert!(
             table
-                .gdn_has_kernel(kernel, "generation", "bfloat16")
+                .gdn_has_kernel(kernel, "generation", "bfloat16", None, 128, 128)
                 .unwrap()
         );
         assert_eq!(query_typed_gdn(&table, kernel, "float32"), None);
@@ -2599,7 +3339,11 @@ mod tests {
         let table = StateSpaceTable::new(tmp.path().to_path_buf(), "sglang", "test");
         for (dtype, latency) in [("bfloat16", 1.0), ("float32", 2.0), ("float16", 3.0)] {
             assert_eq!(query_typed_gdn(&table, kernel, dtype), Some(latency));
-            assert!(table.gdn_has_kernel(kernel, "generation", dtype).unwrap());
+            assert!(
+                table
+                    .gdn_has_kernel(kernel, "generation", dtype, None, 128, 128)
+                    .unwrap()
+            );
         }
         // The legacy raw view stays FP32: typed BF16 rows never enter it.
         let view = super::super::table_view::view_gdn(&[PerfSource(path.clone(), None)])
@@ -2629,7 +3373,7 @@ mod tests {
         assert_eq!(query_typed_gdn(&legacy, kernel, "bfloat16"), None);
         assert!(
             !legacy
-                .gdn_has_kernel(kernel, "generation", "bfloat16")
+                .gdn_has_kernel(kernel, "generation", "bfloat16", None, 128, 128)
                 .unwrap()
         );
         // Convolution rows serve every state dtype.
@@ -2657,11 +3401,15 @@ mod tests {
                 48,
                 128,
                 "float32",
+                None,
                 &sol
             )
             .is_err()
         );
-        assert!(!bad.gdn_has_kernel(kernel, "generation", "float32").unwrap());
+        assert!(
+            !bad.gdn_has_kernel(kernel, "generation", "float32", None, 128, 128)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2674,24 +3422,45 @@ mod tests {
         );
         assert!(
             table
-                .gdn_has_kernel("chunk_gated_delta_rule", "context", "float32")
+                .gdn_has_kernel(
+                    "chunk_gated_delta_rule",
+                    "context",
+                    "float32",
+                    None,
+                    128,
+                    128
+                )
                 .unwrap()
         );
         assert!(
             !table
-                .gdn_has_kernel("causal_conv1d_fn", "context", "float32")
+                .gdn_has_kernel("causal_conv1d_fn", "context", "float32", None, 128, 128)
                 .unwrap()
         );
         assert!(
             !table
-                .gdn_has_kernel("chunk_gated_delta_rule", "generation", "float32")
+                .gdn_has_kernel(
+                    "chunk_gated_delta_rule",
+                    "generation",
+                    "float32",
+                    None,
+                    128,
+                    128
+                )
                 .unwrap()
         );
         // The state dtype is part of the persisted key: FP32 rows never
         // cover a BF16-state recurrence.
         assert!(
             !table
-                .gdn_has_kernel("chunk_gated_delta_rule", "context", "bfloat16")
+                .gdn_has_kernel(
+                    "chunk_gated_delta_rule",
+                    "context",
+                    "bfloat16",
+                    None,
+                    128,
+                    128
+                )
                 .unwrap()
         );
         // On that lane the BF16 decode recurrence needs its own FlashInfer rows; FP32 and the
@@ -2710,12 +3479,12 @@ mod tests {
         let kernel = "fused_sigmoid_gating_delta_rule_update";
         assert!(
             !fla_only
-                .gdn_has_kernel(kernel, "generation", "bfloat16")
+                .gdn_has_kernel(kernel, "generation", "bfloat16", None, 128, 128)
                 .unwrap()
         );
         assert!(
             fla_only
-                .gdn_has_kernel(kernel, "generation", "float32")
+                .gdn_has_kernel(kernel, "generation", "float32", None, 128, 128)
                 .unwrap()
         );
         let flashinfer_only = in_memory_gdn_table_with_sm(
@@ -2726,12 +3495,12 @@ mod tests {
         );
         assert!(
             flashinfer_only
-                .gdn_has_kernel(kernel, "generation", "bfloat16")
+                .gdn_has_kernel(kernel, "generation", "bfloat16", None, 128, 128)
                 .unwrap()
         );
         assert!(
             !flashinfer_only
-                .gdn_has_kernel(kernel, "generation", "float32")
+                .gdn_has_kernel(kernel, "generation", "float32", None, 128, 128)
                 .unwrap()
         );
         let sm120 = in_memory_gdn_table_with_sm(
@@ -2749,7 +3518,7 @@ mod tests {
         // BF16 rows: FP32 measurements never cover it.
         assert!(
             !sm120
-                .gdn_has_kernel(kernel, "generation", "bfloat16")
+                .gdn_has_kernel(kernel, "generation", "bfloat16", None, 128, 128)
                 .unwrap()
         );
         // No table at all answers `false`.
@@ -2757,7 +3526,7 @@ mod tests {
         let absent = StateSpaceTable::new(tmp.path().to_path_buf(), "vllm", "0.24.0");
         assert!(
             !absent
-                .gdn_has_kernel("causal_conv1d_fn", "context", "float32")
+                .gdn_has_kernel("causal_conv1d_fn", "context", "float32", None, 128, 128)
                 .unwrap()
         );
     }

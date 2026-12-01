@@ -114,6 +114,8 @@ PERF_MODEL_FIELD_NAMES = (
     "estimator_config",
     "attention_backend",
     "moe_kernel_source",
+    "linear_attention_prefill_backend",
+    "linear_attention_decode_backend",
     "enable_shared_layer",
     "strict_provenance",
     "moe_backend",
