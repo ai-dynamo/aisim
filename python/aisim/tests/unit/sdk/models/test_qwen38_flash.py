@@ -105,9 +105,11 @@ NVFP4_RADIX_QUANT = {
 
 @pytest.fixture
 def checkpoint(tmp_path):
-    def write(quant=FP8_QUANT, text=None, vision=VISION, name="ckpt"):
+    def write(quant=FP8_QUANT, text=None, vision=VISION, name="ckpt", hf_quant=None):
         path = tmp_path / name
         path.mkdir()
+        if hf_quant is not None:
+            (path / "hf_quant_config.json").write_text(json.dumps(hf_quant))
         config = {
             "architectures": ["Qwen4ExpForConditionalGeneration"],
             "model_type": "qwen4_exp",
@@ -210,6 +212,54 @@ def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):
     assert model._projection_gemm_quant_mode == common.GEMMQuantMode.bfloat16
     (ple,) = _kinds(model.context_ops, "Qwen38Ple")
     assert ple["table_dtype"] == "float8_e4m3fn"
+
+
+_NVIDIA_EXPERTS = [f"model.language_model.layers.{i}.mlp.experts" for i in range(LAYERS)]
+
+# Synthetic nvidia ModelOpt MIXED_PRECISION layout: routed experts NVFP4, MTP
+# experts block FP8. config.json names the MTP block-FP8 algorithm FP8_PB_WO
+# and hf_quant_config.json FP8_BLOCK_SCALES, as the published checkpoint does.
+NVFP4_NVIDIA_QUANT = {
+    "quant_method": "modelopt",
+    "quant_algo": "MIXED_PRECISION",
+    "config_groups": {
+        "group_0": {
+            "weights": {"num_bits": 4, "type": "float", "group_size": 16},
+            "input_activations": {"num_bits": 4, "type": "float", "group_size": 16},
+            "targets": _NVIDIA_EXPERTS,
+        },
+        "group_1": {
+            "weights": {"num_bits": 8, "type": "float", "group_size": 128},
+            "input_activations": {"num_bits": 8, "type": "float", "group_size": 128, "dynamic": True},
+            "targets": ["mtp.layers.0.mlp.experts"],
+        },
+    },
+    "quantized_layers": {
+        **{target: {"quant_algo": "NVFP4", "group_size": 16} for target in _NVIDIA_EXPERTS},
+        "mtp.layers.0.mlp.experts": {"quant_algo": "FP8_PB_WO", "group_size": 128},
+    },
+}
+NVFP4_NVIDIA_HF_QUANT = {
+    "producer": {"name": "modelopt"},
+    "quantization": {
+        "quant_algo": "MIXED_PRECISION",
+        "kv_cache_quant_algo": None,
+        "quantized_layers": {
+            **{target: {"quant_algo": "NVFP4", "group_size": 16} for target in _NVIDIA_EXPERTS},
+            "mtp.layers.0.mlp.experts": {"quant_algo": "FP8_BLOCK_SCALES", "group_size": 128},
+        },
+    },
+}
+
+
+def test_nvidia_nvfp4_reads_both_block_fp8_names_for_mtp_experts(checkpoint):
+    # SGLang's _BLOCK_FP8_ALGOS treats FP8_PB_WO and FP8_BLOCK_SCALES as one
+    # layout, so the two files agree rather than conflict.
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, hf_quant=NVFP4_NVIDIA_HF_QUANT)
+    model = build(path, tp=1, nextn=3)
+    assert model.config.moe_quant_mode == common.MoEQuantMode.nvfp4
+    assert model._mtp_moe_quant == common.MoEQuantMode.fp8_block
+    assert model._projection_gemm_quant_mode == common.GEMMQuantMode.bfloat16
 
 
 def test_kv_and_state_memory(checkpoint):

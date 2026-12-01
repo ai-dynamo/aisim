@@ -758,6 +758,12 @@ def _normalize_mixed_precision_layer_algo(value: object) -> str | None:
         "nvfp4": "nvfp4",
         "fp4": "nvfp4",
         "w4a16_nvfp4": "w4a16_nvfp4",
+        # ModelOpt's canonical 2D block-FP8 name; SGLang treats it and the
+        # older FP8_BLOCK_SCALES label as one layout (sglang v0.5.23
+        # srt/layers/quantization/modelopt_quant.py:800-803, _BLOCK_FP8_ALGOS),
+        # and nvidia/Qwen3.8-Flash-Next-NVFP4 lists the MTP experts under
+        # both names (config.json and hf_quant_config.json).
+        "fp8_pb_wo": "fp8_block_scales",
     }
     return aliases.get(algo, algo)
 

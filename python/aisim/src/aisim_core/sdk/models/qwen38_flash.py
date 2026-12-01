@@ -135,7 +135,8 @@ def _mtp_moe_quant_mode(raw_config: dict, default: common.MoEQuantMode) -> commo
         for target, metadata in layer_map.items():
             if str(target).startswith("mtp.") and str(target).endswith("mlp.experts"):
                 algo = str(metadata.get("quant_algo") if isinstance(metadata, dict) else metadata).upper()
-                if algo == "FP8_BLOCK_SCALES":
+                # SGLang's _BLOCK_FP8_ALGOS (modelopt_quant.py:800-803).
+                if algo in ("FP8_BLOCK_SCALES", "FP8_PB_WO"):
                     return common.MoEQuantMode.fp8_block
                 if algo == "NVFP4":
                     return common.MoEQuantMode.nvfp4
