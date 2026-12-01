@@ -1354,23 +1354,29 @@ def _glm_measured_prefill_groups(
 def _glm_linked_prefill_lengths_fit(
     steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int], population: Counter[int]
 ) -> bool:
-    """A sole request waiting at an offset keeps its length in every forward that uses it."""
+    """A request with a known continuation keeps its prompt length across those forwards."""
     waiting = initial.copy()
+    departures = Counter(start for chunks, _, _ in steps for start, _ in chunks)
     sole: dict[int, int] = {}
+    required: dict[int, int] = {}
     lengths: list[set[int]] = []
+    spans: list[range] = []
     forwards: list[list[int]] = []
     slots: list[list[int]] = []
     linked = set()
-    for i, (chunks, choices, _) in enumerate(steps):
+    for i, (chunks, choices, variance) in enumerate(steps):
         active = []
         for (start, _), choice in zip(chunks, choices, strict=True):
             request = sole.pop(start, None)
+            request = required.pop(start, request)
             if request is None:
                 request = len(lengths)
                 lengths.append(choice)
+                spans.append(range(i, i + 1))
                 forwards.append([])
             else:
                 linked.add(request)
+                spans[request] = range(spans[request].start, i + 1)
                 lengths[request] = lengths[request] & choice
                 if not lengths[request]:
                     return False
@@ -1379,8 +1385,20 @@ def _glm_linked_prefill_lengths_fit(
             active.append(request)
         slots.append(active)
         waiting.subtract(start for start, _ in chunks)
-        for request, (start, width) in zip(active, chunks, strict=True):
+        departures.subtract(start for start, _ in chunks)
+        for slot, (request, (start, width)) in enumerate(zip(active, chunks, strict=True)):
             end = start + width
+            # A terminal prompt can share this offset. If this slot cannot end here, it
+            # must supply the only future departure, even when other arrivals come first.
+            if population[end] and departures[end] == 1 and lengths[request] != {end}:
+                terminal = [lengths[r] if j != slot else {end} for j, r in enumerate(active)]
+                if (
+                    end not in lengths[request]
+                    or _glm_measured_prefill_groups(population, terminal, variance)[1] == set()
+                ):
+                    if end in required:
+                        return False
+                    required[end] = request
             if waiting[end]:
                 sole.pop(end, None)
             else:
@@ -1394,6 +1412,23 @@ def _glm_linked_prefill_lengths_fit(
     if any(groups(i) == set() for i in {i for request in linked for i in forwards[request]}):
         return False
     assigned: dict[int, set[int]] = {}
+    # Between linked chunks this request stays at their common offset. Every overlapping
+    # span therefore needs a distinct request ID, including when one request is waiting.
+    occupied: list[Counter[int]] = [Counter() for _ in steps]
+
+    def available(request: int, p: int) -> bool:
+        return all(occupied[i][p] < population[p] for i in spans[request])
+
+    def reserve(request: int, p: int, count: int) -> None:
+        for i in spans[request]:
+            occupied[i][p] += count
+
+    for request, choices in enumerate(lengths):
+        if len(choices) == 1:
+            (p,) = choices
+            if not available(request, p):
+                return False
+            reserve(request, p, 1)
 
     def possible(request: int) -> set[int]:
         choices = lengths[request]
@@ -1429,8 +1464,13 @@ def _glm_linked_prefill_lengths_fit(
                 if not remaining:
                     return True  # The larger anonymous component remains ambiguous.
                 remaining -= 1
+                if not available(request, p):
+                    continue
                 assigned[request] = {p}
-                if fits(index + 1):
+                reserve(request, p, 1)
+                compatible = fits(index + 1)
+                reserve(request, p, -1)
+                if compatible:
                     return True
             assigned.pop(request, None)
             return False

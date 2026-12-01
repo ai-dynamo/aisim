@@ -1429,9 +1429,9 @@ def test_discarded_prefill_repeated_group_keeps_its_split_chunk_lengths(tmp_path
     _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
 
 
-@pytest.mark.parametrize("length", [2, 4])
+@pytest.mark.parametrize(("length", "extra_at"), [(2, None), (4, None), (2, 0), (2, 1)])
 @pytest.mark.parametrize("equal_at", [None, 0, 1, -1])
-def test_discarded_prefill_propagates_lengths_between_measured_forwards(tmp_path, length, equal_at):
+def test_discarded_prefill_propagates_lengths_between_measured_forwards(tmp_path, length, extra_at, equal_at):
     final = [64] * length + [96] * length + [100, 104, 108, 112, 116, 120, 136, 140]
     # Each pair of variance 256 must differ by 32. Both ends of this chain meet a
     # completed 96. An odd number of unequal pairs between them cannot close the chain.
@@ -1444,13 +1444,20 @@ def test_discarded_prefill_propagates_lengths_between_measured_forwards(tmp_path
     variances = [256] * len(chain)
     if equal_at is not None:
         variances[equal_at] = 0
+    prompts = [96, 96, *final]
+    if extra_at is not None:
+        # The measured slot paired with 96 cannot finish at 8. It still supplies the only
+        # later departure at 8 when an extra request can finish there before or after it.
+        prompts.append(offsets[0])
+        chain.insert(extra_at, [[0, offsets[0]]])
+        variances.insert(extra_at, 0)
     # The other requests join the final forward at 32. They can have many assignments
     # while each intermediate offset along the measured chain has a single waiting request.
     padding = len(final) - length
     chunks = [*([[[0, 32]]] * padding), *chain, [[32, p - 32] for p in final]]
     _check_discarded_cold_prefill(
         tmp_path,
-        [96, 96, *final],
+        prompts,
         chunks,
         [*([0] * padding), *variances, statistics.pvariance(final)],
         "variances" if equal_at is None else None,
@@ -1458,12 +1465,22 @@ def test_discarded_prefill_propagates_lengths_between_measured_forwards(tmp_path
     )
 
 
-@pytest.mark.parametrize("equal_at", [None, 0, 1, 2])
-def test_discarded_prefill_reuses_the_same_lengths_around_a_cycle(tmp_path, equal_at):
-    prompts = [64, 64, 96, 96, 100, 104, 108, 112, 116, 120, 136, 140]
+@pytest.mark.parametrize(
+    ("variances", "third_64", "valid"),
+    [
+        ((256, 256, 256), False, False),
+        ((0, 256, 256), False, True),
+        ((256, 0, 256), False, True),
+        ((256, 256, 0), False, True),
+        ((0, 0, 0), False, False),
+        ((0, 0, 0), True, True),
+    ],
+)
+def test_discarded_prefill_reuses_the_same_lengths_around_a_cycle(tmp_path, variances, third_64, valid):
+    prompts = [64, 64, 64 if third_64 else 96, 96, 100, 104, 108, 112, 116, 120, 136, 140]
     padding = len(prompts) - 3
     # X meets Y, Y meets Z, then Z meets X. Three lengths cannot all differ by 32
-    # pairwise. If two are equal, the third can be 32 tokens away from both.
+    # pairwise. Three equal lengths require three distinct requests of that length.
     chunks = [
         *([[[0, 32]]] * padding),
         [[0, 8], [0, 12]],
@@ -1472,17 +1489,32 @@ def test_discarded_prefill_reuses_the_same_lengths_around_a_cycle(tmp_path, equa
         [[16, 16]],
         [[32, p - 32] for p in prompts],
     ]
-    variances = [256, 256, 256]
-    if equal_at is not None:
-        variances[equal_at] = 0
     _check_discarded_cold_prefill(
         tmp_path,
         prompts,
         chunks,
         [*([0] * padding), *variances, 0, statistics.pvariance(prompts)],
-        "variances" if equal_at is None else None,
+        None if valid else "variances",
         publish=True,
     )
+
+
+def test_discarded_prefill_can_reuse_one_request_after_anonymous_continuation(tmp_path):
+    final = [64, 100, 104, 108, 112, 116, 120, 136, 140]
+    # Two requests reach 16. The same 64-token prompt can take both pairs before
+    # that offset and both pairs after it. Its four peers each complete at 96.
+    chunks = [
+        [[0, 8], [0, 96]],
+        [[8, 8], [0, 96]],
+        [[0, 16]],
+        [[16, 4], [0, 96]],
+        [[20, 12], [0, 96]],
+        [[16, 16]],
+        *([[[0, 32]]] * (len(final) - 2)),
+        [[32, p - 32] for p in final],
+    ]
+    variances = [256, 256, 0, 256, 256, 0, *([0] * (len(final) - 2)), statistics.pvariance(final)]
+    _check_discarded_cold_prefill(tmp_path, [*final, 96, 96, 96, 96], chunks, variances, None, publish=True)
 
 
 @pytest.mark.parametrize(
