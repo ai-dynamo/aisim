@@ -26,6 +26,9 @@ TOKENIZER_PATTERNS = (
     "added_tokens.json",
     "config.json",
     "generation_config.json",
+    # A multimodal checkpoint's tokenizer is built from its processor.
+    "*preprocessor_config.json",
+    "processor_config.json",
     "tiktoken*",
     "*.tiktoken",
     "*.py",
