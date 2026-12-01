@@ -123,7 +123,11 @@ def needs_prefix_lengths(fpm):
         return False
     if not isinstance(past, list):
         return True
-    return len(past) < prefill if s["num_decode_requests"] else len(past) != prefill
+    if len(past) < prefill if s["num_decode_requests"] else len(past) != prefill:
+        return True
+    # the entries the query sums must be usable prefixes (a null would end the whole run, a negative one misprice it)
+    used = past[:prefill] if s["num_decode_requests"] else past
+    return not all(type(prefix) is int and prefix >= 0 for prefix in used)
 
 
 def query(fpm, width, op_level=True):
@@ -403,7 +407,7 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
             outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
         elif op_level and needs_prefix_lengths(fpm):
-            outcome = ("invalid", "prefill step without past_kv_lengths: its cached prefix is unknown")
+            outcome = ("invalid", "prefill step without usable past_kv_lengths: its cached prefix is unknown")
         else:
             try:
                 predicted = estimator.estimate_forward_pass_time_ms([query(fpm, width, op_level)])
@@ -465,6 +469,8 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
         else:
             ranks, max_rank = detail.get("ranks"), detail.get("max_rank")
             if ranks and max_rank is not None:  # learned, regression and whole-model estimators have no operations
+                if isinstance(max_rank, bool) or not isinstance(max_rank, int) or not 0 <= max_rank < len(ranks):
+                    raise IndexError(f"max_rank {max_rank!r} is not an index of the {len(ranks)} ranks")
                 operations = ranks[max_rank].get("operations") or None
             # the operations sum to the uncorrected latency of the maximum rank; the model's estimate is that times
             # the correction factor, so the forward passes carry it too
@@ -688,6 +694,10 @@ def score(args):
     width = speculation_depth(timing_config) + 1
     # the learned FPM reads captures as recorded; operation-level timing reads replay's query convention
     op_level = timing_config.get("estimation_mode") != LEARNED
+    if op_level and timing_config.get("fallback_policy") != "deny":
+        # with fallback allowed the runtime may select another estimator, which would read the packed query as counts
+        # and which it does not report, so the verdicts could describe the wrong model
+        raise ValueError("op-level scoring needs fallback_policy 'deny' in the timing configuration")
     gates = parse_gates(args.gate)
     unproducible = sorted(set(gates) - set(forward_phases(width)))
     if unproducible:
@@ -873,7 +883,8 @@ def main(argv=None):
     one.add_argument(
         "--mtp-phase-ops",
         action="append",
-        help="phase=regex of the operation names priced as that part of a speculative round (repeatable)",
+        help="<prefill|decode>:<phase>=regex of the operation names priced as that part of a round, for example "
+        "decode:draft=draft_.*_decode_ (repeatable)",
     )
     one.add_argument(
         "--exclude-intervals",

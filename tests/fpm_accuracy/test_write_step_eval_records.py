@@ -261,18 +261,40 @@ def test_the_op_revision_must_be_the_one_the_result_read(tmp_path):
 
 
 def test_a_local_model_directory_is_pinned_by_its_config_json_not_its_path(tmp_path):
+    def digest(directory):
+        return hashlib.sha256((directory / "config.json").read_bytes()).hexdigest()
+
     first, second = tmp_path / "a" / "ckpt", tmp_path / "b" / "ckpt"
     for directory in (first, second):
         directory.mkdir(parents=True)
         (directory / "config.json").write_text('{"architectures": ["X"]}')
     base = {"nextn": 3}
-    pin = writer.timing_config_pin({**base, "model": str(first)})
-    assert pin == writer.timing_config_pin({**base, "model": str(second)})  # the same architecture elsewhere
+    pin = writer.timing_config_pin({**base, "model": str(first)}, digest(first))
+    assert pin == writer.timing_config_pin(
+        {**base, "model": str(second)}, digest(second)
+    )  # the same architecture elsewhere
     (second / "config.json").write_text('{"architectures": ["Y"]}')
-    assert pin != writer.timing_config_pin({**base, "model": str(second)})
+    assert pin != writer.timing_config_pin({**base, "model": str(second)}, digest(second))
     assert writer.timing_config_pin({**base, "model": "Qwen/Qwen3.8-Flash-Next-FP8"}) != pin  # a hub id is kept as is
-    with pytest.raises(ValueError, match="without config.json"):
-        writer.timing_config_pin({**base, "model": str(tmp_path / "missing")})
+
+
+def test_a_local_model_config_is_pinned_as_scored_not_as_exported(tmp_path):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"architectures": ["X"]}')
+    scored = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
+    config = {"nextn": 3, "model": str(checkpoint)}
+    pin = writer.timing_config_pin(config, scored)
+    (checkpoint / "config.json").write_text('{"architectures": ["Y"]}')  # changed after scoring
+    assert writer.timing_config_pin(config, scored) == pin  # the digest recorded at scoring time wins
+    (checkpoint / "config.json").unlink()
+    assert writer.timing_config_pin(config, scored) == pin  # a moved checkpoint keeps its pin
+    # a result without the recorded digest is not pinned by today's file: it must be scored again
+    with pytest.raises(ValueError, match="score it again"):
+        writer.timing_config_pin(config)
+    (checkpoint / "config.json").write_text('{"architectures": ["X"]}')
+    with pytest.raises(ValueError, match="score it again"):
+        writer.timing_config_pin(config)
 
 
 def test_a_result_that_skipped_a_listed_held_out_shard_is_not_a_record(tmp_path):
@@ -333,8 +355,8 @@ def test_the_builder_manifest_is_not_the_publication_manifest(tmp_path):
         writer.build_record(ROWS, RESULT, builder_manifest, work=tmp_path, **KWARGS)
 
 
-def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
-    """The writer reads what the scorer writes: its ``--pairs-out`` rows and result, with the manifest hashes."""
+def scored_cell(tmp_path, monkeypatch):
+    """Score a small speculative capture with the real scorer; returns ``(scorer, shard, pairs, result path)``."""
     scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
 
     class Estimator:
@@ -387,6 +409,12 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     pairs, out = tmp_path / "pairs.jsonl.gz", tmp_path / "result.json"
     command = ["score", "--shards", str(tmp_path), "--timing-config", str(timing), "--cell", "cell"]
     scorer.main([*command, "--out", str(out), "--pairs-out", str(pairs), "--gate", "verify=5"])
+    return scorer, shard, pairs, out
+
+
+def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
+    """The writer reads what the scorer writes: its ``--pairs-out`` rows and result, with the manifest hashes."""
+    scorer, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
     result = json.loads(out.read_text())
     manifest = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}]}
     spec = result["inputs"]["system_spec_sha256"]  # the packaged h200_sxm spec the scorer resolved
@@ -402,6 +430,37 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     assert (record.results.n_total, record.results.n_scored) == (9, 9)  # three forward passes of each of three rounds
     assumptions = {a.name: a.value for a in record.assumptions}
     assert assumptions["measured_accept_len_mean"] == pytest.approx(2.5) and assumptions["truth_drops"] == {}
+
+
+def test_the_writer_command_publishes_scorer_output_and_refuses_a_changed_pairs_file(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    scorer, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
+    manifest = tmp_path / "aisim-manifest.json"
+    artifact = {**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}
+    manifest.write_text(json.dumps({**MANIFEST, "artifacts": [artifact]}))
+    pin = tmp_path / "op_latency_pin.json"
+    pin.write_bytes(PIN)
+    root = tmp_path / "dataset"
+    command = [
+        "--pairs", str(pairs), "--result", str(out), "--manifest", str(manifest), "--dataset-revision", SHA,
+        "--code-version", SHA, "--op-latency-pin", str(pin), "--evaluator-revision", SHA, "--root", str(root),
+        "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
+    ]  # fmt: skip
+    assert writer.main(command) == 0
+    (published,) = list(root.rglob("eval/**/*.json"))
+    record = load_record(published)
+    assert (record.results.n_total, record.results.n_scored) == (9, 9)
+    assert record.producer.name == "test-producer" and record.prediction.code_version == SHA
+    before = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+    # change only the pairs file (one forward-pass measurement) and the command refuses it without publishing
+    rows = writer.read_pairs(pairs)
+    rows[0]["measured_ms"] = rows[0]["measured_ms"] + 1.0
+    with gzip.open(pairs, "wt", encoding="utf-8") as stream:
+        stream.writelines(json.dumps(row) + "\n" for row in rows)
+    with pytest.raises(ValueError, match="not the one the result wrote"):
+        writer.main(command)
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) == before
 
 
 def test_only_an_op_level_result_becomes_an_operation_model_record(tmp_path):
@@ -458,20 +517,6 @@ def test_the_op_pin_records_whether_a_source_checked_it(tmp_path):
     assert (by_pin.value, by_pin.status) == (["data pin"], "verified")
 
 
-def test_a_local_model_config_is_pinned_as_scored_not_as_exported(tmp_path):
-    checkpoint = tmp_path / "ckpt"
-    checkpoint.mkdir()
-    (checkpoint / "config.json").write_text('{"architectures": ["X"]}')
-    scored = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
-    config = {"nextn": 3, "model": str(checkpoint)}
-    pin = writer.timing_config_pin(config)
-    (checkpoint / "config.json").write_text('{"architectures": ["Y"]}')  # changed after scoring
-    assert writer.timing_config_pin(config) != pin
-    assert writer.timing_config_pin(config, scored) == pin  # the digest recorded at scoring time wins
-    (checkpoint / "config.json").unlink()
-    assert writer.timing_config_pin(config, scored) == pin  # a moved checkpoint keeps its pin
-
-
 def test_the_system_spec_must_belong_to_the_cells_system(tmp_path):
     config = {"system": "h200_sxm"}
 
@@ -492,8 +537,9 @@ def test_the_system_spec_must_belong_to_the_cells_system(tmp_path):
 def test_the_pairs_are_parsed_from_the_bytes_that_are_hashed(tmp_path):
     path = tmp_path / "pairs.jsonl.gz"
     with gzip.open(path, "wt", encoding="utf-8") as stream:
-        stream.write(json.dumps({"case_id": "\u0410:x"}) + "\n")  # a Cyrillic capital A
+        stream.write(json.dumps({"case_id": "\u0410:x"}, ensure_ascii=False) + "\n")  # a literal Cyrillic capital A
     data = path.read_bytes()
+    assert b"\xd0\x90" in gzip.decompress(data)  # the UTF-8 bytes, not a \\u escape
     assert writer.parse_pairs(data) == writer.read_pairs(path) == [{"case_id": "\u0410:x"}]
 
 

@@ -222,15 +222,19 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   fails on a tier directory without a client log, a tier without a finished profiling window, on two directories for one seed and concurrency,
   on a busy record without a finite receive time, and on a profiling window with no busy record, so the manifest never hides a
   missing tier. Shards and
-  the manifest are staged outside `step-capture/seed*` and installed (the manifest last) only after every window has
+  the manifest are staged outside `step-capture/seed*` and installed only after every window has
   passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
   hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
   mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
-  are removed, so a failed build leaves nothing a scorer could find and the output path can be reused. Shards have no time or name in their gzip header, so a rebuild is
-  byte-identical. Text is read and written as UTF-8. The scorer rejects a shard whose hash differs from its manifest
+  are removed, so a failed build leaves nothing a scorer could find and the output path can be reused. A custom
+  `--manifest` must be a `manifest*.json` directly under `<out>/step-capture`, where the scorer looks (elsewhere it
+  would score the shards without checking a hash). A client log whose last warm-up and profiling markers come after its
+  last `PhaseRecordsStats` (a retry that did not finish) has no finished window. Shards have no time or name in their
+  gzip header, so a rebuild is byte-identical. Text is read and written as UTF-8. The scorer rejects a shard whose hash differs from its manifest
   (checked on the bytes it prices, not only on a first read), a manifest that lists no step shard (each manifest is
   checked on its own), several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose
-  `version` is not 1; each shard is read once, so the rows are the bytes that were hashed. The hash and missing-file
+  `version` is not 1; the rows are parsed from, and the recorded digest is computed over, the same bytes (the shard is read once more
+  after the manifest check, and that second read is the one that is compared with the manifest). The hash and missing-file
   checks apply to the selected seeds and window.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
@@ -266,8 +270,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
   than the configuration's is `invalid`, not repriced, and so, for operation-level scoring, is a step with prefill requests and no usable
-  `past_kv_lengths` (its cached prefix is unknown; a pure prefill needs exactly one entry per request, a mixed step
-  at least one per prefill request). A configuration with `estimation_mode` `fpm_learned` is asked
+  `past_kv_lengths` (its cached prefix is unknown, or an entry the query sums is not a non-negative integer; a pure prefill needs exactly one entry per request, a mixed step
+  at least one per prefill request). Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
+  estimator that reads the packed query as counts, and it does not report which). A configuration with `estimation_mode` `fpm_learned` is asked
   with the capture as recorded (no prefix check applies to it), as `agentx_learned.score_steps` does. Configurations with attention DP above 1
   (`attention_dp` or `attention_dp_size`) are rejected.
 - `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside

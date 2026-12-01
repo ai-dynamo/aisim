@@ -52,14 +52,16 @@ def _clock_seconds(line):
 def client_windows(log):
     """``(warmup_start, profiling_start, profiling_end)`` in unix seconds from one AgentX client log, or None."""
     lines = Path(log).read_text(encoding="utf-8", errors="replace").splitlines()
-    stats = [line for line in lines if "PhaseRecordsStats(" in line and "phase_name='profiling'" in line]
-    warm = [line for line in lines if "Credit phase start: warmup" in line]
-    prof = [line for line in lines if "Credit phase start: profiling" in line]
+    stats = [i for i, line in enumerate(lines) if "PhaseRecordsStats(" in line and "phase_name='profiling'" in line]
+    warm = [i for i, line in enumerate(lines) if "Credit phase start: warmup" in line]
+    prof = [i for i, line in enumerate(lines) if "Credit phase start: profiling" in line]
     if not (stats and warm and prof):
         return None
-    start = int(re.search(r"start_ns=(\d+)", stats[-1]).group(1)) / 1e9
-    end = int(re.search(r"requests_end_ns=(\d+)", stats[-1]).group(1)) / 1e9
-    offset = _clock_seconds(prof[-1]) - _clock_seconds(warm[-1])
+    if not warm[-1] < prof[-1] < stats[-1]:
+        return None  # a later attempt began (its markers come after the last stats) but did not finish
+    start = int(re.search(r"start_ns=(\d+)", lines[stats[-1]]).group(1)) / 1e9
+    end = int(re.search(r"requests_end_ns=(\d+)", lines[stats[-1]]).group(1)) / 1e9
+    offset = _clock_seconds(lines[prof[-1]]) - _clock_seconds(lines[warm[-1]])
     if offset < 0:
         offset += 86400  # the two log lines straddle midnight
     return start - offset, start, end
@@ -241,10 +243,16 @@ def main(argv=None):
     parser.add_argument("run", type=Path, help="one capture run directory")
     parser.add_argument("--out", required=True, type=Path, help="directory that will hold step-capture/")
     parser.add_argument(
-        "--manifest", type=Path, help="default: <out>/step-capture/manifest-<run>.json (never overwritten)"
+        "--manifest",
+        type=Path,
+        help="manifest*.json directly under <out>/step-capture (default manifest-<run>.json; never overwritten)",
     )
     args = parser.parse_args(argv)
     manifest = args.manifest or args.out / "step-capture" / f"manifest-{args.run.name}.json"
+    discovered = (args.out / "step-capture").resolve()
+    if manifest.resolve().parent != discovered or not re.fullmatch(r"manifest.*\.json", manifest.name):
+        # the scorer finds step-capture/manifest*.json; elsewhere it would score the shards without checking a hash
+        parser.error(f"--manifest must be a manifest*.json file directly under {discovered}, where the scorer looks")
     summary = build(args.run, args.out, manifest)
     for item in summary["shards"]:
         print(f"seed{item['seed']} c{item['concurrency']} {item['window']:9} {item['records']:7d} records")

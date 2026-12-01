@@ -269,10 +269,10 @@ def test_a_decode_gate_is_refused_with_speculation_and_a_gated_phase_without_ste
     config = tmp_path / "timing.json"
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
     base = ["score", "--shards", str(tmp_path), "--timing-config", str(config), "--cell", "a"]
-    config.write_text(json.dumps({"nextn": 3}))
+    config.write_text(json.dumps({"nextn": 3, "fallback_policy": "deny"}))
     with pytest.raises(ValueError, match="decode gate"):
         scorer.main([*base, "--gate", "decode=5", "--out", str(tmp_path / "r.json")])
-    config.write_text(json.dumps({"nextn": 0}))
+    config.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
     out = tmp_path / "r.json"
     scorer.main([*base, "--gate", "decode=5", "--gate", "mixed=10", "--out", str(out)])
     phases = json.loads(out.read_text())["phases"]
@@ -403,7 +403,7 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(tmp_path, mo
     write_shard(tmp_path, 7, 8, "profiling", records)
     write_shard(tmp_path, 42, 8, "profiling", [fpm(decode=2, decode_kv=50, wall_ms=100.0)])
     config = tmp_path / "timing.json"
-    config.write_text(json.dumps({"nextn": 0, "estimation_mode": "op_level"}))
+    config.write_text(json.dumps({"nextn": 0, "estimation_mode": "op_level", "fallback_policy": "deny"}))
     estimator = Ratio(1.08)
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator)
     out = tmp_path / "result.json"
@@ -538,7 +538,7 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(tmp_path, mo
 def test_attention_data_parallel_configs_are_rejected_until_ranks_are_joined(tmp_path, monkeypatch):
     write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
     config = tmp_path / "timing.json"
-    config.write_text(json.dumps({"nextn": 0, "attention_dp": 2}))
+    config.write_text(json.dumps({"nextn": 0, "attention_dp": 2, "fallback_policy": "deny"}))
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
     command = [
         "score",
@@ -794,7 +794,7 @@ def score_cell(tmp_path, monkeypatch, name, records, config, *extra, estimator=N
     root = tmp_path / name
     write_shard(root, 7, 8, "profiling", records)
     timing = root / "timing.json"
-    timing.write_text(json.dumps(config))
+    timing.write_text(json.dumps({"fallback_policy": "deny", **config}))
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: estimator or Ratio())
     out = root / "result.json"
     scorer.main(
@@ -897,10 +897,14 @@ def test_a_failing_breakdown_is_an_error_with_its_message_and_a_bug_in_its_shape
 
     class Reshaped(WithParts):
         def estimate_forward_pass_detailed(self, metrics):
-            return {"max_rank": 3, "ranks": [{"operations": []}]}  # a rank index outside the ranks: a bug
+            return {"max_rank": self.rank, "ranks": [{"operations": []}]}  # an index outside the ranks: a bug
 
-    with pytest.raises(IndexError):
-        scorer.score_window(Reshaped(), [forward_round()], 4, drop_shifted=False)
+        rank = 3
+
+    for rank in (3, -1, True, "0", 1.0):  # a negative index would select the last rank
+        Reshaped.rank = rank
+        with pytest.raises(IndexError, match="not an index"):
+            scorer.score_window(Reshaped(), [forward_round()], 4, drop_shifted=False)
 
 
 def test_a_forward_pass_without_a_usable_measurement_is_invalid_whatever_the_iteration_outcome():
@@ -1029,7 +1033,11 @@ def test_every_manifest_must_list_a_step_shard_on_its_own(tmp_path):
 
 def test_a_shard_is_parsed_and_hashed_from_one_read_as_utf_8(tmp_path):
     record = fpm(decode=1, decode_kv=3, note="\u0410")  # a Cyrillic capital A in a record
-    path = write_shard(tmp_path, 7, 8, "profiling", [record])
+    path = tmp_path / "step-capture" / "seed7" / "c8" / "profiling.jsonl.gz"
+    path.parent.mkdir(parents=True)
+    line = json.dumps({"sequence": 0, "received_unix_s": 100.0, "fpm": record}, ensure_ascii=False) + "\n"
+    path.write_bytes(gzip.compress(line.encode("utf-8")))  # literal UTF-8 bytes, no \\u escape
+    assert b"\xd0\x90" in gzip.decompress(path.read_bytes())
     records, times, digest, content = scorer.parse_shard(path.read_bytes())
     assert (
         digest == scorer.sha256_file(path) and times == [100.0] and records[0]["scheduled_requests"]["note"] == "\u0410"
@@ -1348,7 +1356,7 @@ def test_a_shard_replaced_after_the_manifest_check_is_refused_before_pricing(tmp
         json.dumps({"shards": [{"path": relative, "sha256": listed}]})
     )
     config = tmp_path / "timing.json"
-    config.write_text(json.dumps({"nextn": 0}))
+    config.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
     monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
     command = [
         "score",
@@ -1385,7 +1393,7 @@ def test_one_capture_built_twice_is_not_pooled_twice(tmp_path, monkeypatch):
     for name, mtime in (("first", 1), ("second", 2)):  # the same rows under different gzip headers
         gzip_with_header_time(tmp_path / name / "step-capture/seed7/c8/profiling.jsonl.gz", records, mtime)
         timing = tmp_path / f"{name}.json"
-        timing.write_text(json.dumps({"nextn": 0}))
+        timing.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
         monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
         out = tmp_path / f"{name}-result.json"
         scorer.main(
@@ -1414,7 +1422,7 @@ def test_one_capture_built_twice_is_not_pooled_twice(tmp_path, monkeypatch):
         other / "step-capture/seed7/c8/profiling.jsonl.gz", [fpm(decode=1, decode_kv=3, wall_ms=50.0)] * 40, 3
     )
     timing = tmp_path / "other.json"
-    timing.write_text(json.dumps({"nextn": 0}))
+    timing.write_text(json.dumps({"nextn": 0, "fallback_policy": "deny"}))
     distinct = tmp_path / "other-result.json"
     scorer.main(
         ["score", "--shards", str(other), "--timing-config", str(timing), "--cell", "other", "--out", str(distinct)]
@@ -1558,3 +1566,106 @@ def test_merge_counts_a_shard_twice_across_old_and_new_results(tmp_path, monkeyp
     scorer.main(
         ["merge", "--result", str(tmp_path / "old.json"), "--result", str(other), "--label", "m", "--out", str(merged)]
     )
+
+
+def test_an_unusable_cached_prefix_is_an_invalid_step_not_an_aborted_run():
+    def step(**extra):
+        return fpm(prefill=1, tokens=64, kv=64, **extra)
+
+    bad = [
+        step(past_kv_lengths=[None]),
+        step(past_kv_lengths=[-3]),
+        step(past_kv_lengths=[True]),
+        step(past_kv_lengths=[2.5]),
+        step(past_kv_lengths=["4"]),
+        fpm(prefill=1, decode=2, tokens=64, kv=64, decode_kv=20, past_kv_lengths=[None, 5, 6]),
+    ]
+    ok = [
+        step(past_kv_lengths=[0]),  # a zero-length prefix is valid
+        step(past_kv_lengths=[48]),
+        fpm(prefill=1, decode=2, tokens=64, kv=64, decode_kv=20, past_kv_lengths=[6, None, None]),  # decode part unused
+    ]
+    estimator = Ratio()
+    rows = scorer.score_window(estimator, [*bad, *ok], 1, drop_shifted=False)
+    assert [r["status"] for r in rows] == ["invalid"] * 6 + ["scored"] * 3
+    assert all("past_kv_lengths" in r["reason"] for r in rows[:6]) and len(estimator.queries) == 3
+
+
+def test_op_level_scoring_needs_a_configuration_that_denies_fallback(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3)] * 3
+
+    def score_unchecked(name, config):
+        root = tmp_path / name
+        write_shard(root, 7, 8, "profiling", records)
+        timing = root / "timing.json"
+        timing.write_text(json.dumps(config))  # written as given: no default policy is added
+        monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+        scorer.main(
+            [
+                "score",
+                "--shards",
+                str(root),
+                "--timing-config",
+                str(timing),
+                "--cell",
+                name,
+                "--out",
+                str(root / "r.json"),
+            ]
+        )
+
+    for name, config in (("allow", {"fallback_policy": "allow"}), ("warn", {"fallback_policy": "warn"}), ("unset", {})):
+        with pytest.raises(ValueError, match="fallback_policy 'deny'"):
+            score_unchecked(name, {"nextn": 0, **config})
+    score_unchecked("denied", {"nextn": 0, "fallback_policy": "deny"})
+    # a learned estimator reads the capture as recorded, so there is no packed query to protect
+    score_unchecked("learned", {"nextn": 0, "estimation_mode": "fpm_learned", "fallback_policy": "allow"})
+
+
+def test_the_phase_ops_option_documents_its_iteration_prefix(capsys):
+    with pytest.raises(SystemExit):
+        scorer.main(["score", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "<prefill|decode>:<phase>=regex" in help_text and "decode:draft=draft_.*_decode_" in help_text
+
+
+def test_a_retry_that_began_after_the_last_stats_is_not_a_finished_window(tmp_path):
+    log = tmp_path / "benchmark.log"
+    first = CLIENT_LOG  # warm-up, profiling, then the profiling stats
+    log.write_text(first)
+    assert builder.client_windows(log) == (0.0, 1200.0, 3000.0)
+    retry = "10:55:00.000 INFO Credit phase start: warmup\n10:57:00.000 INFO Credit phase start: profiling\n"
+    log.write_text(first + retry)  # a retry began but logged no stats: the old stats are not its own
+    assert builder.client_windows(log) is None
+    finished = (
+        first + retry + "11:20:00.000 INFO PhaseRecordsStats(phase_name='profiling', start_ns=9000000000000, "
+        "requests_end_ns=9500000000000)\n"
+    )
+    log.write_text(finished)
+    start, begin, end = builder.client_windows(log)
+    assert (begin, end) == (9000.0, 9500.0) and start < begin  # the finished retry is the window
+    run = tmp_path / "run"
+    (run / "c8-s7").mkdir(parents=True)
+    (run / "c8-s7" / "benchmark.log").write_text(first + retry)
+    (run / "point.sh").write_text("POINT_ID=1\nCONC=8\n")
+    (run / "fpm.jsonl").write_text("")
+    with pytest.raises(ValueError, match="No finished AgentX profiling window"):
+        builder.build(run, tmp_path / "out")
+
+
+def test_a_custom_manifest_must_be_where_the_scorer_looks(tmp_path):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    out = tmp_path / "out"
+    for bad in (
+        tmp_path / "audit" / "run.json",
+        out / "step-capture" / "notes.json",
+        out / "other" / "manifest-run.json",
+    ):
+        with pytest.raises(SystemExit):
+            builder.main([str(run), "--out", str(out), "--manifest", str(bad)])
+        assert not out.exists() or not list(out.rglob("*.jsonl.gz"))
+    assert (
+        builder.main([str(run), "--out", str(out), "--manifest", str(out / "step-capture" / "manifest-audit.json")])
+        == 0
+    )
+    assert len(scorer.shards(out, {7}, "profiling")) == 1  # the scorer finds it and verifies the shard

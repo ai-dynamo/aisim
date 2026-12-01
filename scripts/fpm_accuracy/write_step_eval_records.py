@@ -68,19 +68,21 @@ def timing_config_pin(timing_config, model_config_sha256=None):
 
     ``systems_paths`` is left out (the operation data is pinned separately). A ``model`` that is a local directory is
     replaced by the SHA-256 of its ``config.json``, so the same architecture hashes the same wherever the checkpoint
-    lives and a changed ``config.json`` changes the pin; a directory without one cannot be pinned. The scorer records
-    that digest when it builds the estimator (``model_config_sha256``); it is used when given, so a ``config.json`` that
-    changes between scoring and export does not take over predictions made with the old one. A changed backend,
+    lives and a changed ``config.json`` changes the pin. The scorer records that digest when it builds the estimator
+    (``model_config_sha256``) and it is required for a local model (a result without it must be scored again), so a
+    ``config.json`` that changes between scoring and export does not take over predictions made with the old one. A
+    changed backend,
     quantization or speculation setting changes the pin.
     """
     config = {key: value for key, value in timing_config.items() if key != "systems_paths"}
     model = config.get("model")
     if isinstance(model, str) and model.startswith("/"):
-        config_json = Path(model) / "config.json"
         if model_config_sha256 is None:
-            if not config_json.is_file():
-                raise ValueError(f"The timing configuration names a local model directory without config.json: {model}")
-            model_config_sha256 = hashlib.sha256(config_json.read_bytes()).hexdigest()
+            # hashing today's config.json would pin the checkpoint as it is now, not as it predicted
+            raise ValueError(
+                f"The result does not record the config.json digest of the local model {model} from scoring time; "
+                "score it again with this scorer"
+            )
         config["model"] = {"config_json_sha256": model_config_sha256}
     return _digest(config)
 
