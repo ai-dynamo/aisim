@@ -649,10 +649,17 @@ def test_public_predict_runs_with_a_state_group(grouped_case, tmp_path, dep):
     assert memory["total_kv_size_tokens"] is None
 
 
-@pytest.mark.parametrize("architecture", ["KimiK31ForConditionalGeneration", "KimiLinearForCausalLM"])
+@pytest.mark.parametrize(
+    "architecture, wrapper",
+    [
+        ("KimiK31ForConditionalGeneration", "KimiK31ForConditionalGeneration"),
+        ("KimiLinearForCausalLM", "KimiK31ForConditionalGeneration"),
+        ("KimiLinearForCausalLM", "UnregisteredWrapper"),
+    ],
+)
 @pytest.mark.parametrize("has_state", [False, True], ids=["attention-only", "with-state"])
 @pytest.mark.parametrize("dep", [False, True], ids=["tp", "attention-dp"])
-def test_kimi_fpm_alias_native_replay_requires_state_group(grouped_case, architecture, has_state, dep):
+def test_kimi_fpm_alias_native_replay_requires_state_group(grouped_case, architecture, wrapper, has_state, dep):
     from aisim import _runtime
     from aisim.runner import _materialize_engine_execution_spec
 
@@ -667,7 +674,7 @@ def test_kimi_fpm_alias_native_replay_requires_state_group(grouped_case, archite
     (Path(profile["model"]) / "config.json").write_text(
         json.dumps(
             {
-                "architectures": ["KimiK31ForConditionalGeneration"],
+                "architectures": [wrapper],
                 "text_config": decoder,
             }
         )

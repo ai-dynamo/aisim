@@ -349,6 +349,8 @@ def _native_plan_matches(directory: Path, shard: Shard, backend: str, sm: int | 
 
 
 def _publish_native_plan(directory: Path, plan: Plan, shard: Shard) -> None:
+    from collector.helper import _fsync_directory
+
     path = directory / NATIVE_PLAN_FILENAME
     if not path.exists():
         with tempfile.TemporaryDirectory(dir=directory, prefix=f".{NATIVE_PLAN_FILENAME}.") as temporary:
@@ -364,6 +366,9 @@ def _publish_native_plan(directory: Path, plan: Plan, shard: Shard) -> None:
                 pass
     if not _native_plan_matches(directory, shard, plan.backend, plan.sm):
         raise SystemExit(f"{shard.key}: native shard plan mismatch or missing identity; use a new output directory")
+    # File fsync does not persist the link. Also sync matching existing entries:
+    # a competing publisher or an earlier failed sync may have left them unsynced.
+    _fsync_directory(directory)
 
 
 def _validate_native_journal_namespace(directory: Path, shard: Shard, backend: str) -> None:

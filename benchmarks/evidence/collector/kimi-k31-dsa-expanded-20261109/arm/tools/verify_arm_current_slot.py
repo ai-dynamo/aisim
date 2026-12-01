@@ -7,15 +7,19 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from aisimulate import _runtime
-from aisimulate_core.sdk import common
-from aisimulate_core.sdk.engine import EngineHandle, _ops_json
-from aisimulate_core.sdk.operations.dsa import ContextDSAModule, GenerationDSAModule
-from aisimulate_core.sdk.perf_database import get_database, resolve_query_version
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from consumer_keys import require
+
+from aisim import _runtime
+from aisim_core.sdk import common
+from aisim_core.sdk.engine import EngineHandle, _ops_json
+from aisim_core.sdk.operations.dsa import ContextDSAModule, GenerationDSAModule
+from aisim_core.sdk.perf_database import get_database, resolve_query_version
 
 
 def sha(path):
@@ -30,21 +34,33 @@ def main():
     parser.add_argument("--snapshot-head", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    assert not os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS")
-    assert args.source_leaf.name == "0.0.0.dev1+ge79de62d2.d20261104"
-    assert len(args.snapshot_head) == 40
-    assert not args.output.exists(), "Preserve existing receipt rather than overwrite"
+    require(
+        not os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS"),
+        'validation failed: not os.environ.get("AIC_ALLOW_UNLISTED_VERSIONS")',
+    )
+    require(
+        args.source_leaf.name == "0.0.0.dev1+ge79de62d2.d20261104",
+        'validation failed: args.source_leaf.name == "0.0.0.dev1+ge79de62d2.d20261104"',
+    )
+    require(len(args.snapshot_head) == 40, "validation failed: len(args.snapshot_head) == 40")
+    require(not args.output.exists(), "Preserve existing receipt rather than overwrite")
     expected = {
         "dsa_context_module_perf.parquet",
         "dsa_generation_module_perf.parquet",
         "collection_meta.yaml",
     }
-    assert {path.name for path in args.source_leaf.iterdir()} == expected
+    require(
+        {path.name for path in args.source_leaf.iterdir()} == expected,
+        "validation failed: {path.name for path in args.source_leaf.iterdir()} == expected",
+    )
     target = args.systems_root / "data" / args.system / "sparse_attention" / "sglang" / args.source_leaf.name
     target.mkdir(parents=True, exist_ok=False)
     for name in sorted(expected):
         shutil.copy2(args.source_leaf / name, target / name)
-        assert sha(target / name) == sha(args.source_leaf / name)
+        require(
+            sha(target / name) == sha(args.source_leaf / name),
+            "validation failed: sha(target / name) == sha(args.source_leaf / name)",
+        )
     version = resolve_query_version(args.system, "sglang", "current", systems_paths=str(args.systems_root))
     db = get_database(
         args.system,
@@ -54,14 +70,20 @@ def main():
         database_mode="SILICON",
         strict_provenance=True,
     )
-    assert db is not None and db.enable_shared_layer and db.version == version
+    require(
+        db is not None and db.enable_shared_layer and db.version == version,
+        "validation failed: db is not None and db.enable_shared_layer and db.version == version",
+    )
     engine = EngineHandle.for_database(db, systems_path=str(args.systems_root))
     checks = []
     for phase in ["context", "generation"]:
         path = target / f"dsa_{phase}_module_perf.parquet"
         candidates = [row for row in pq.read_table(path).to_pylist() if row["tp_size"] == 8 and row["batch_size"] == 1]
         row = min(candidates, key=lambda item: (item["isl"], item["step"]))
-        assert row["architecture"] == "KimiK31ForConditionalGeneration"
+        require(
+            row["architecture"] == "KimiK31ForConditionalGeneration",
+            'validation failed: row["architecture"] == "KimiK31ForConditionalGeneration"',
+        )
         positional = ("k31", 1.0, row["num_heads"], common.KVCacheQuantMode.fp8)
         kwargs = {"architecture": row["architecture"], "attention_backend": "flashmla"}
         op = (
@@ -76,7 +98,7 @@ def main():
             s=row["isl"] if phase == "context" else row["isl"] + row["step"],
             prefix=row["step"] if phase == "context" else 0,
         )[0]
-        assert result[3] == "silicon" and result[1] == row["latency"], (phase, row, result)
+        require(result[3] == "silicon" and result[1] == row["latency"], (phase, row, result))
         checks.append(
             {
                 "phase": phase,

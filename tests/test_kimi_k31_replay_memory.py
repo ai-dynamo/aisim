@@ -84,6 +84,23 @@ def _payload(checkpoint, *, state_bytes=None):
     }
 
 
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("explicit_moe", [False, True])
+def test_k31_compiler_auto_geometry_infers_unsharded_moe(k31_checkpoint, tp, explicit_moe):
+    from aisim.compiler import _resolve_kv_bytes_per_token
+
+    payload = _payload(k31_checkpoint)
+    parallel = {"tensor": tp}
+    if explicit_moe:
+        parallel.update(moe_tensor=1, moe_expert=tp)
+    payload["engine"]["workers"]["aggregated"]["parallelism"] = parallel
+    config = CorePredictionConfig.model_validate(payload)
+    # All 24 DSA layers retain the packed latent and index key on every TP rank.
+    assert _resolve_kv_bytes_per_token(config.engine, config.engine.workers.aggregated, "auto", role="aggregated") == (
+        TOKEN_BYTES
+    )
+
+
 def _saved_spec(payload):
     config = CorePredictionConfig.model_validate(payload)
     restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
@@ -127,7 +144,26 @@ def test_k31_explicit_manual_state_survives_reload_and_native_execution(k31_chec
 
 
 @pytest.mark.parametrize("manual_state", [False, True])
-def test_restored_non_kimi_regression_requires_metadata_or_manual_state(tmp_path, manual_state):
+@pytest.mark.parametrize(
+    "invalid_metadata, error",
+    [
+        (None, "readable checkpoint metadata"),
+        ({"architectures": ["Qwen3ForCausalLM"]}, None),
+        ({"architectures": ["Qwen3ForCausalLM"], "text_config": {"num_hidden_layers": 1}}, None),
+        ({"architectures": ["Qwen3ForCausalLM"], "text_config": {}}, "must be a nonempty object"),
+        (
+            {"architectures": ["NemotronH_Omni_Reasoning_V3"], "llm_config": {"architectures": ["Qwen3ForCausalLM"]}},
+            None,
+        ),
+        (
+            {"architectures": ["NemotronH_Omni_Reasoning_V3"], "text_config": {"architectures": ["Qwen3ForCausalLM"]}},
+            "keeps its text decoder under llm_config",
+        ),
+    ],
+)
+def test_restored_non_kimi_regression_requires_metadata_or_manual_state(
+    tmp_path, manual_state, invalid_metadata, error
+):
     from aisim_core.sdk import RustForwardPassPerfModel
 
     checkpoint = tmp_path / "non-kimi"
@@ -169,17 +205,20 @@ def test_restored_non_kimi_regression_requires_metadata_or_manual_state(tmp_path
         backend_version=pinned["backend_version"],
         transfer_policy=pinned["transfer_policy"],
     )
-    metadata.unlink()
+    if invalid_metadata is None:
+        metadata.unlink()
+    else:
+        metadata.write_text(json.dumps(invalid_metadata))
     # Restoring timing is still checkpoint-free; replay additionally verifies
     # the resource architecture, even with the explicit 64-block capacity.
     assert RustForwardPassPerfModel.best_available(pinned).diagnostics()["readiness"] == "ready"
     capture = _WireCapture()
     EngineReplayRunnerFactory(runtime=capture).create(0).run(_saved_spec(payload))
-    if manual_state:
+    if manual_state or error is None:
         result = json.loads(_runtime.run_replay_json(capture.payload))
         assert result["completed_requests"] == 2
     else:
-        with pytest.raises(RuntimeError, match="cannot verify replay cache architecture.*readable checkpoint metadata"):
+        with pytest.raises(RuntimeError, match="cannot verify replay cache architecture.*" + error):
             _runtime.run_replay_json(capture.payload)
 
 

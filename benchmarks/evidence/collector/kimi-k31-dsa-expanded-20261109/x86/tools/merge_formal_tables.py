@@ -16,7 +16,7 @@ import yaml
 from collector.provenance import append_collection_event, render_collection_meta, validate_collection_meta_for_update
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from consumer_keys import validate_union
+from consumer_keys import require, validate_union
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", type=Path, required=True)
@@ -25,7 +25,10 @@ parser.add_argument("sources", type=Path, nargs="+")
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=False)
 metas = [yaml.safe_load((p / "collection_meta.yaml").read_text()) for p in args.sources]
-assert all(m["runtime"] == metas[0]["runtime"] for m in metas)
+require(
+    all(m["runtime"] == metas[0]["runtime"] for m in metas),
+    'validation failed: all(m["runtime"] == metas[0]["runtime"] for m in metas)',
+)
 names = sorted(set.union(*(set(m["tables"]) for m in metas)))
 for m in metas:
     validate_collection_meta_for_update(m, tables_to_update=set(m["tables"]))
@@ -34,13 +37,19 @@ counts = {}
 for name in names:
     indexes = [i for i, m in enumerate(metas) if name in m["tables"]]
     parts = [pq.read_table(args.sources[i] / f"{name}.parquet") for i in indexes]
-    assert all(t.schema == parts[0].schema for t in parts)
+    require(
+        all(t.schema == parts[0].schema for t in parts),
+        "validation failed: all(t.schema == parts[0].schema for t in parts)",
+    )
     validate_union(parts, name)
     combined = pa.concat_tables(parts)
     target = args.output / f"{name}.parquet"
     pq.write_table(combined, target, compression="zstd")
     canonical = lambda rows: Counter(json.dumps(row, sort_keys=True) for row in rows)
-    assert canonical(pq.read_table(target).to_pylist()) == canonical([r for p in parts for r in p.to_pylist()])
+    require(
+        canonical(pq.read_table(target).to_pylist()) == canonical([r for p in parts for r in p.to_pylist()]),
+        "written table changed the source row multiset",
+    )
     table = copy.deepcopy(metas[indexes[0]]["tables"][name])
     count = parts[0].num_rows
     for index in indexes[1:]:
@@ -48,7 +57,7 @@ for name in names:
         for event in source.get("collections", [source]):
             count += event["rows"]
             table = append_collection_event(table, event, table=name, merged_rows=count)
-    assert count == combined.num_rows, (name, count, combined.num_rows)
+    require(count == combined.num_rows, (name, count, combined.num_rows))
     output_tables[name] = table
     counts[name] = combined.num_rows
 (args.output / "collection_meta.yaml").write_bytes(render_collection_meta(metas[0]["runtime"], output_tables))
@@ -73,7 +82,9 @@ receipt = {
         "source_collection_events_preserved": True,
         "disjoint_measurement_keys": True,
     },
-    "consumer_keys_sha256": hashlib.sha256((Path(__file__).resolve().parents[2] / "consumer_keys.py").read_bytes()).hexdigest(),
+    "consumer_keys_sha256": hashlib.sha256(
+        (Path(__file__).resolve().parents[2] / "consumer_keys.py").read_bytes()
+    ).hexdigest(),
     "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
 }
 args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")

@@ -655,6 +655,67 @@ def test_native_plan_interruption_leaves_campaign_retryable(tmp_path, monkeypatc
     assert (out / "DONE").exists()
 
 
+@pytest.mark.parametrize("publication", ["new", "existing", "concurrent"])
+@pytest.mark.parametrize("sync_fails", [False, True])
+def test_native_plan_directory_is_synced_before_launch(tmp_path, monkeypatch, publication, sync_fails):
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", model_path="moonshotai/Kimi-K3.1-Pro")
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    out.mkdir(parents=True)
+    identity_path = out / c.NATIVE_PLAN_FILENAME
+    identity = c._native_plan_identity(plan, shard)
+    if publication == "existing":
+        identity_path.write_text(json.dumps(identity))
+    elif publication == "concurrent":
+        link = os.link
+
+        def concurrent_publish(source, destination):
+            identity_path.write_text(json.dumps(identity))
+            link(source, destination)
+
+        monkeypatch.setattr(c.os, "link", concurrent_publish)
+
+    fsync = os.fsync
+    directory_descriptors = []
+
+    def sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            assert os.fstat(fd).st_ino == out.stat().st_ino
+            assert json.loads(identity_path.read_text()) == identity
+            directory_descriptors.append(fd)
+            if sync_fails:
+                raise OSError("directory sync failed")
+        fsync(fd)
+
+    monkeypatch.setattr(c.os, "fsync", sync)
+    monkeypatch.setattr(c, "image_digest", lambda _: "sha256:test")
+    launches = []
+
+    def launch(*_args, **_kwargs):
+        assert directory_descriptors
+        launches.append(True)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(c.subprocess, "run", launch)
+    if sync_fails:
+        with pytest.raises(OSError, match="directory sync failed"):
+            c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40)
+        assert not launches
+    else:
+        assert (
+            c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40) == 1
+        )
+        assert len(launches) == 1
+    assert len(directory_descriptors) == 1
+    with pytest.raises(OSError):
+        os.fstat(directory_descriptors[0])
+
+
 @pytest.mark.parametrize("matching", [False, True])
 def test_native_plan_publication_never_overwrites_concurrent_identity(tmp_path, monkeypatch, matching):
     from dataclasses import replace

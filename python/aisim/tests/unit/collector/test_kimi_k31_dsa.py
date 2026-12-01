@@ -37,6 +37,20 @@ from collector.version_resolver import _check_compat, resolve_module
 pytestmark = pytest.mark.unit
 
 
+def _assert_rank_stopped(pid):
+    import psutil
+
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return
+        except psutil.NoSuchProcess:
+            return
+        assert time.monotonic() < deadline, "TP rank survived process-group termination"
+        time.sleep(0.01)
+
+
 @pytest.fixture
 def config():
     # Independently written contract fixture, not a checkpoint config copy.
@@ -397,7 +411,6 @@ def test_supervisor_and_child_share_the_target_lock(tmp_path, monkeypatch, alias
 @pytest.mark.parametrize("outcome", ["success", "rank_failure", "timeout"])
 def test_standalone_bounds_rank_join_and_publishes_only_success(tmp_path, monkeypatch, existing, outcome):
     import collector.sglang.collect_kimi_k31_dsa_v1 as module
-    import psutil
 
     # An arbitrary basename ensures the explicit context phase is forwarded.
     output = tmp_path / "rows.txt"
@@ -484,11 +497,7 @@ def test_standalone_bounds_rank_join_and_publishes_only_success(tmp_path, monkey
             if existing:
                 assert output.read_text() == initial
         assert all(child.poll() is not None for child in children)
-        try:
-            status = psutil.Process(int(rank_pid.read_text())).status()
-        except psutil.NoSuchProcess:
-            status = None
-        assert status in (None, psutil.STATUS_ZOMBIE)
+        _assert_rank_stopped(int(rank_pid.read_text()))
         assert not list(tmp_path.glob(".rows.txt.stage-*"))
         with module.native_publication_lock(output):
             pass
@@ -788,7 +797,6 @@ def test_native_success_keeps_stderr_visible(monkeypatch, capfd, tmp_path):
 @pytest.mark.skipif(os.name != "posix", reason="native SGLang TP workers use POSIX process groups")
 def test_native_timeout_kills_tp_children_and_fullnode_continues(monkeypatch, capfd, tmp_path):
     import collector.sglang.collect_kimi_k31_dsa_v1 as module
-    import psutil
 
     popen = subprocess.Popen
     children = []
@@ -834,12 +842,7 @@ def test_native_timeout_kills_tp_children_and_fullnode_continues(monkeypatch, ca
         assert result["failed"] == [cases[0]]
         assert "timed out" in result["failure_details"][str(cases[0])]["error_message"]
         assert all(child.poll() is not None for child in children)
-        pid = int(rank_pid.read_text())
-        try:
-            status = psutil.Process(pid).status()
-        except psutil.NoSuchProcess:
-            status = None
-        assert status in (None, psutil.STATUS_ZOMBIE)
+        _assert_rank_stopped(int(rank_pid.read_text()))
         assert "waiting on TP rank" in capfd.readouterr().err
     finally:
         for child in children:
@@ -854,7 +857,6 @@ def test_native_timeout_kills_tp_children_and_fullnode_continues(monkeypatch, ca
 @pytest.mark.parametrize("exception_type", [KeyboardInterrupt, RuntimeError])
 def test_native_exception_kills_launcher_and_tp_children(exception_type, monkeypatch, capfd, caplog, tmp_path):
     import collector.sglang.collect_kimi_k31_dsa_v1 as module
-    import psutil
 
     popen = subprocess.Popen
     children = []
@@ -906,15 +908,7 @@ def test_native_exception_kills_launcher_and_tp_children(exception_type, monkeyp
         assert children[0].poll() is not None
         assert output.read_text() == "previous successful row\n"
         # Linux can reap the launcher before its SIGKILLed rank finishes exiting.
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                if psutil.Process(int(rank_pid.read_text())).status() == psutil.STATUS_ZOMBIE:
-                    break
-            except psutil.NoSuchProcess:
-                break
-            assert time.monotonic() < deadline, "TP rank survived process-group termination"
-            time.sleep(0.01)
+        _assert_rank_stopped(int(rank_pid.read_text()))
         assert "native cancellation diagnostic" in capfd.readouterr().err
     finally:
         # A regression must not leave the test's real process group running.
@@ -929,8 +923,6 @@ def test_native_exception_kills_launcher_and_tp_children(exception_type, monkeyp
 @pytest.mark.skipif(os.name != "posix", reason="native SGLang TP workers use POSIX process groups")
 @pytest.mark.parametrize("during_launch", [False, True])
 def test_parent_only_sigterm_kills_native_group_and_rolls_back(tmp_path, during_launch):
-    import psutil
-
     output = tmp_path / "dsa_generation_module_perf.txt"
     output.write_text("previous row\n")
     rank_pid = tmp_path / "rank.pid"
@@ -999,11 +991,7 @@ def test_parent_only_sigterm_kills_native_group_and_rolls_back(tmp_path, during_
             assert parent.returncode == 128 + signal.SIGTERM, stderr
             assert output.read_text() == "previous row\n"
             for pid_file in (launcher_pid, rank_pid):
-                try:
-                    status = psutil.Process(int(pid_file.read_text())).status()
-                except psutil.NoSuchProcess:
-                    status = None
-                assert status in (None, psutil.STATUS_ZOMBIE)
+                _assert_rank_stopped(int(pid_file.read_text()))
         finally:
             if parent.poll() is None:
                 parent.kill()

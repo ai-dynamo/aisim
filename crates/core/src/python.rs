@@ -3227,8 +3227,14 @@ fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<boo
         if let Some(value) = architecture(&document)? {
             architectures.push(value);
         }
-        let decoder_key: Option<String> = py
-            .import("aisim_core.decoder_config")?
+        let decoder_contract = py.import("aisim_core.decoder_config")?;
+        let wrapper_problem: Option<String> = decoder_contract
+            .call_method1("wrapper_key_problem", (&document,))?
+            .extract()?;
+        if let Some(message) = wrapper_problem {
+            return Err(pyo3::exceptions::PyValueError::new_err(message));
+        }
+        let decoder_key: Option<String> = decoder_contract
             .call_method1("decoder_config_key", (&document,))?
             .extract()?;
         if let Some(key) = decoder_key {
@@ -3240,9 +3246,8 @@ fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<boo
                     ))
                 })?
                 .cast_into::<PyDict>()?;
-            let problem: Option<String> = py
-                .import("aisim_core.decoder_config")?
-                .call_method1("nested_decoder_ambiguity", (&key, &decoder))?
+            let problem: Option<String> = decoder_contract
+                .call_method1("decoder_config_problem", (&key, &decoder))?
                 .extract()?;
             if let Some(message) = problem {
                 return Err(pyo3::exceptions::PyValueError::new_err(message));

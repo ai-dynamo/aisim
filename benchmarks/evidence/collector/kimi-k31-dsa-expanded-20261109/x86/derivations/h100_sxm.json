@@ -128,7 +128,8 @@
   },
   "original_derivation_sha256": "9861eea6b9ed12b7b776be080341920d2d6f2462bb3ff5183277277612badead",
   "executed_merge_script_sha256": "17b31c04fb75911b2464c8029ee6d54953c01e11e995d2344c70ac399d4c2dd2",
-  "portable_merge_script_sha256": "f1d60e80493cb6a96d1c74ac58540ac6b1312c9f8938bf753988bb2fbcdb8d8f",
+  "portable_merge_script_sha256": "00dab8f1b9b44f9874a38034670165321b317d990697b62d81c0778a085ac8e8",
   "selected_cases_sha256": "30ec13991a609f89a710fd1094370055b44e40508458e1a2f0b632d0dd4709b2",
-  "scope": "No rows, latencies, kernel labels, or source events are synthesized or fitted."
+  "scope": "No rows, latencies, kernel labels, or source events are synthesized or fitted.",
+  "portable_script_scope": "Current supplied portable script; original execution remains identified by executed_merge_script_sha256."
 }

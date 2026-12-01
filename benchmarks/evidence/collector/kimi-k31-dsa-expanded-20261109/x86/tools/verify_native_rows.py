@@ -3,20 +3,23 @@
 """Validate every exported row using an isolated strict native consumer."""
 
 import argparse
-import ast
 import hashlib
 import json
 import math
 import shutil
+import sys
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from aisimulate_core.sdk import common
-from aisimulate_core.sdk.engine import EngineHandle, _ops_json
-from aisimulate_core.sdk.engine_table_view import fetch_table_view
-from aisimulate_core.sdk.operations.dsa import ContextDSAModule, GenerationDSAModule
-from aisimulate_core.sdk.perf_database import PerfDatabase
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from consumer_keys import collect_failed_cases, require
+
+from aisim_core.sdk import common
+from aisim_core.sdk.engine import EngineHandle, _ops_json
+from aisim_core.sdk.engine_table_view import fetch_table_view
+from aisim_core.sdk.operations.dsa import ContextDSAModule, GenerationDSAModule
+from aisim_core.sdk.perf_database import PerfDatabase
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--source", type=Path, required=True)
@@ -41,17 +44,20 @@ results = []
 for path in sorted(leaf.glob("*.parquet")):
     for row in pq.read_table(path).to_pylist():
         phase = "context" if row["op_name"] == "dsa_context_module" else "generation"
-        assert row["architecture"] == "KimiK31ForConditionalGeneration"
+        require(
+            row["architecture"] == "KimiK31ForConditionalGeneration",
+            'validation failed: row["architecture"] == "KimiK31ForConditionalGeneration"',
+        )
         heads, batch, length, step = (int(row[k]) for k in ("num_heads", "batch_size", "isl", "step"))
         key = (phase, heads, batch, length, step)
-        assert key not in seen, key
+        require(key not in seen, key)
         seen.add(key)
-        assert int(row["tp_size"]) * heads == 96
+        require(int(row["tp_size"]) * heads == 96, 'validation failed: int(row["tp_size"]) * heads == 96')
         view = fetch_table_view(db, f"_{phase}_dsa_module_data")
         if phase == "context":
             view = view[common.FMHAQuantMode.bfloat16]
         buckets = view[common.KVCacheQuantMode.fp8][common.GEMMQuantMode.bfloat16][row["architecture"]]
-        assert set(buckets) == {"flashmla_kv"}, buckets.keys()
+        require(set(buckets) == {"flashmla_kv"}, buckets.keys())
         constructor_args = ("k31_native", 1.0, heads, common.KVCacheQuantMode.fp8)
         if phase == "context":
             op = ContextDSAModule(
@@ -75,9 +81,12 @@ for path in sorted(leaf.glob("*.parquet")):
             s=length if phase == "context" else length + step,
             prefix=step if phase == "context" else 0,
         )
-        assert math.isfinite(float(row["latency"])) and float(row["latency"]) > 0
-        assert result[0][1] == float(row["latency"]), (row, result)
-        assert result[0][3] == "silicon", (row, result)
+        require(
+            math.isfinite(float(row["latency"])) and float(row["latency"]) > 0,
+            'validation failed: math.isfinite(float(row["latency"])) and float(row["latency"]) > 0',
+        )
+        require(result[0][1] == float(row["latency"]), (row, result))
+        require(result[0][3] == "silicon", (row, result))
         results.append(
             dict(
                 phase=phase,
@@ -95,24 +104,14 @@ for op, cases in json.loads(args.plan.read_text()).items():
     for item in cases:
         seq, batch, heads, _kv, _compute, _gemm, _model, prefix = item["case"]
         expected.add((phase, heads, batch, seq if phase == "context" else 1, prefix if phase == "context" else seq - 1))
-failed = set()
-errors = []
-for path in args.raw_root.rglob("collection_summary_sglang.json"):
-    for error in json.loads(path.read_text())["errors"]:
-        if error.get("error_type") != "FullNodeCaseFailure":
-            continue
-        phase = "context" if "context" in error["module"] else "generation"
-        seq, batch, heads, _kv, _compute, _gemm, _model, prefix = ast.literal_eval(error["task_params"])
-        key = (phase, heads, batch, seq if phase == "context" else 1, prefix if phase == "context" else seq - 1)
-        if key not in expected:
-            continue
-        failed.add(key)
-        errors.append(error)
-assert not seen & failed, "failed cases produced rows"
-assert seen | failed == expected, {
-    "unaccounted": sorted(expected - seen - failed),
-    "unexpected": sorted((seen | failed) - expected),
-}
+failed, errors = collect_failed_cases(args.raw_root, expected, seen)
+require(
+    seen | failed == expected,
+    {
+        "unaccounted": sorted(expected - seen - failed),
+        "unexpected": sorted((seen | failed) - expected),
+    },
+)
 report = {
     "system": system,
     "strict_provenance": True,

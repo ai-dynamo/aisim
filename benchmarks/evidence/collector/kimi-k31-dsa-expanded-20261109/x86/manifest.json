@@ -3,23 +3,23 @@
   "files": [
     {
       "path": "derivations/b200_sxm.json",
-      "sha256": "6dfb979a5444e11ec2be8ce26db5567c80946c53b27c4802d5960a1e6cc0ceb4",
-      "bytes": 4983
+      "sha256": "d5c41300187f32678e17692ec5580e73aa984cdc7a9ff8c4e0251daa4e0f1264",
+      "bytes": 5383
     },
     {
       "path": "derivations/b300_sxm.json",
-      "sha256": "c9fd9b8ab03379871ed98428bd11109f3f769673e50120418b2992a37ad21f00",
-      "bytes": 3128
+      "sha256": "da34d401ddaafc603c1ded2caf49cf60297ee5d8f1933c8091e2619935b6d131",
+      "bytes": 3263
     },
     {
       "path": "derivations/h100_sxm.json",
-      "sha256": "3317c26f538b3eaca97177b4dd712ea7ba3f31c7d931998ad51800af355a3001",
-      "bytes": 4807
+      "sha256": "dd58fd7999fd12a84b16e3fa28405634eac457ddc43e71472454c6c478e97aa0",
+      "bytes": 4942
     },
     {
       "path": "derivations/h200_sxm.json",
-      "sha256": "a446975aab3eff5530ea552be40bbcc14b9e4de1019f2af7ca80a7c8f5d26871",
-      "bytes": 4807
+      "sha256": "70c4535f18b3b983dbffc33af5abe47ecaf5bc45b0b3d7d888887b9d42e26a0e",
+      "bytes": 4942
     },
     {
       "path": "original/b200_sxm/tp1/collection_meta.yaml",
@@ -243,23 +243,23 @@
     },
     {
       "path": "reproduction/b200_sxm.json",
-      "sha256": "bdb436b8cd07ac0ba9cd349a7b160287a583d8dd9a9e41c4ee1d2d175af180ee",
-      "bytes": 746
+      "sha256": "1835b5f644b399c44b668fdb521abb8a9135118158e1ab496517a331388764c9",
+      "bytes": 2912
     },
     {
       "path": "reproduction/b300_sxm.json",
-      "sha256": "1e7066675ebad265b10057cb8c49c38f5d854cec713e8a2111ddbdd3984e4781",
-      "bytes": 733
+      "sha256": "c6a784f365ca4f66b8101ce177c1159ea374acd34f1b9b99073775138e4bdbb6",
+      "bytes": 2703
     },
     {
       "path": "reproduction/h100_sxm.json",
-      "sha256": "0580b30e06cc64f1fc10088a03ede374de13cedb5312fe2901c8ea3c5a769d71",
-      "bytes": 746
+      "sha256": "92767647cfff6e59b9d0c98d7ee0927ec192f2d097c125588df00ac73b4e325c",
+      "bytes": 2912
     },
     {
       "path": "reproduction/h200_sxm.json",
-      "sha256": "e7ab592cc4208a259d6441d33f450424ac48aee12113b04d5f1b418d87524043",
-      "bytes": 746
+      "sha256": "886b08aa20fd9abbdd899b993b6b5378a159509fff13e0a5237448a1f9785884",
+      "bytes": 2912
     },
     {
       "path": "selected-cases.json",
@@ -633,13 +633,13 @@
     },
     {
       "path": "tools/merge_formal_tables.py",
-      "sha256": "c02bbaf8300d4167c00d5bdd6d1d4a27bcdd27e8aacb5873665e0ce465c2c4a7",
-      "bytes": 3408
+      "sha256": "00dab8f1b9b44f9874a38034670165321b317d990697b62d81c0778a085ac8e8",
+      "bytes": 3693
     },
     {
       "path": "tools/verify_native_rows.py",
-      "sha256": "a1e3cc55914f43a324dc5e7bfdee71312b3b04fc9ae291c92cd7644494df3b2f",
-      "bytes": 5803
+      "sha256": "60a8a397a369f0650801f71af9aed17cea21e687b00ffc56cf76888307763e48",
+      "bytes": 5610
     }
   ],
   "scope": "Original formal tables and sidecars, source/selection bindings, exact unions, and strict native lookup verification."

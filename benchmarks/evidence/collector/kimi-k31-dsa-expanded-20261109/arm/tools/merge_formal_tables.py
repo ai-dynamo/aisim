@@ -18,7 +18,7 @@ from collector.provenance import append_collection_event, render_collection_meta
 from aisim_core.sdk.perf_database import _load_collection_meta_yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from consumer_keys import validate_union
+from consumer_keys import require, validate_union
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", type=Path, required=True)
@@ -32,7 +32,10 @@ migrations = []
 for source_index, meta in enumerate(metas):
     source_path = args.sources[source_index] / "collection_meta.yaml"
     # The strict SDK schema reader is deliberately not replaced by the writer's validator.
-    assert _load_collection_meta_yaml(str(source_path)) == raw_metas[source_index]
+    require(
+        _load_collection_meta_yaml(str(source_path)) == raw_metas[source_index],
+        "validation failed: _load_collection_meta_yaml(str(source_path)) == raw_metas[source_index]",
+    )
     for table_name, entry in meta["tables"].items():
         if meta["schema_version"] != 1 or "classified_failures" not in entry:
             continue
@@ -41,7 +44,10 @@ for source_index, meta in enumerate(metas):
             raise ValueError("v1-to-v2 migration only supports an explicit integer zero classified_failures")
         original = copy.deepcopy(entry)
         del entry["classified_failures"]
-        assert {**entry, "classified_failures": value} == original
+        require(
+            {**entry, "classified_failures": value} == original,
+            'validation failed: {**entry, "classified_failures": value} == original',
+        )
         migrations.append(
             {
                 "source_index": source_index,
@@ -56,7 +62,10 @@ for source_index, meta in enumerate(metas):
                 ),
             }
         )
-assert all(m["runtime"] == metas[0]["runtime"] for m in metas)
+require(
+    all(m["runtime"] == metas[0]["runtime"] for m in metas),
+    'validation failed: all(m["runtime"] == metas[0]["runtime"] for m in metas)',
+)
 names = sorted(set.union(*(set(m["tables"]) for m in metas)))
 for m in metas:
     validate_collection_meta_for_update(m, tables_to_update=set(m["tables"]))
@@ -65,13 +74,19 @@ counts = {}
 for name in names:
     indexes = [i for i, m in enumerate(metas) if name in m["tables"]]
     parts = [pq.read_table(args.sources[i] / f"{name}.parquet") for i in indexes]
-    assert all(t.schema == parts[0].schema for t in parts)
+    require(
+        all(t.schema == parts[0].schema for t in parts),
+        "validation failed: all(t.schema == parts[0].schema for t in parts)",
+    )
     validate_union(parts, name)
     combined = pa.concat_tables(parts)
     target = args.output / f"{name}.parquet"
     pq.write_table(combined, target, compression="zstd")
     canonical = lambda rows: Counter(json.dumps(row, sort_keys=True) for row in rows)
-    assert canonical(pq.read_table(target).to_pylist()) == canonical([r for p in parts for r in p.to_pylist()])
+    require(
+        canonical(pq.read_table(target).to_pylist()) == canonical([r for p in parts for r in p.to_pylist()]),
+        "written table changed the source row multiset",
+    )
     table = copy.deepcopy(metas[indexes[0]]["tables"][name])
     count = parts[0].num_rows
     for index in indexes[1:]:
@@ -79,12 +94,15 @@ for name in names:
         for event in source.get("collections", [source]):
             count += event["rows"]
             table = append_collection_event(table, event, table=name, merged_rows=count)
-    assert count == combined.num_rows, (name, count, combined.num_rows)
+    require(count == combined.num_rows, (name, count, combined.num_rows))
     output_tables[name] = table
     counts[name] = combined.num_rows
 (args.output / "collection_meta.yaml").write_bytes(render_collection_meta(metas[0]["runtime"], output_tables))
 rendered = yaml.safe_load((args.output / "collection_meta.yaml").read_text())
-assert _load_collection_meta_yaml(str(args.output / "collection_meta.yaml")) == rendered
+require(
+    _load_collection_meta_yaml(str(args.output / "collection_meta.yaml")) == rendered,
+    'validation failed: _load_collection_meta_yaml(str(args.output / "collection_meta.yaml")) == rendered',
+)
 for name in names:
     expected = [
         event
@@ -93,12 +111,19 @@ for name in names:
         for event in meta["tables"][name].get("collections", [meta["tables"][name]])
     ]
     actual = rendered["tables"][name].get("collections", [rendered["tables"][name]])
-    assert Counter(json.dumps(e, sort_keys=True) for e in expected) == Counter(
-        json.dumps(e, sort_keys=True) for e in actual
+    require(
+        Counter(json.dumps(e, sort_keys=True) for e in expected)
+        == Counter(json.dumps(e, sort_keys=True) for e in actual),
+        "rendered sidecar changed the source collection event multiset",
     )
     for migration in [item for item in migrations if item["table"] == name]:
-        assert migration["projected_v2_event"] in actual
-        assert {**migration["projected_v2_event"], **migration["omitted_v1_field"]} == migration["original_v1_event"]
+        require(
+            migration["projected_v2_event"] in actual, 'validation failed: migration["projected_v2_event"] in actual'
+        )
+        require(
+            {**migration["projected_v2_event"], **migration["omitted_v1_field"]} == migration["original_v1_event"],
+            "v1 event migration changed fields other than the recorded omission",
+        )
 
 
 def files(p):
@@ -123,7 +148,9 @@ receipt = {
         "strict_sdk_schema_reader_passed": True,
         "disjoint_measurement_keys": True,
     },
-    "consumer_keys_sha256": hashlib.sha256((Path(__file__).resolve().parents[2] / "consumer_keys.py").read_bytes()).hexdigest(),
+    "consumer_keys_sha256": hashlib.sha256(
+        (Path(__file__).resolve().parents[2] / "consumer_keys.py").read_bytes()
+    ).hexdigest(),
     "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
 }
 args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")

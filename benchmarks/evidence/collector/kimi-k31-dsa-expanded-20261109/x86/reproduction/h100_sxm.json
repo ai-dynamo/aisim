@@ -1,6 +1,19 @@
 {
   "system": "h100_sxm",
-  "portable_merge_sha256": "f1d60e80493cb6a96d1c74ac58540ac6b1312c9f8938bf753988bb2fbcdb8d8f",
+  "portable_merge_sha256": "00dab8f1b9b44f9874a38034670165321b317d990697b62d81c0778a085ac8e8",
+  "consumer_keys_sha256": "68a4c389f4457dd15aab01eededc750e9f2d52ccad2b75f099a95e872fcc9ee4",
+  "verifier_invocation": [
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/venv/bin/python",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/tools/merge_formal_tables.py",
+    "--output",
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/portable-final/h100_sxm",
+    "--receipt",
+    "/home/jasonzho/.local/state/aisimulate-pr-review/merge-babysit/repair/runs/pr-745-20261201T170835877884Z/scratch/portable-final/h100_sxm.json",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp1",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp2",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp4",
+    "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/original/h100_sxm/tp8"
+  ],
   "input_labels": [
     "tp1",
     "tp2",
@@ -9,10 +22,33 @@
   ],
   "output_files": {
     "collection_meta.yaml": "871d9da3aafd47d365e13ed5442c7cf0401eee0cd62b2ca52bd4553157fec6c7",
-    "dsa_context_module_perf.parquet": "225d4f16109eaae1f309fee460d69e74b41f4128013f2e9d6dc5f718e86c97b9",
-    "dsa_generation_module_perf.parquet": "f855ee59058e4b457d0de8abcff88b8274b60957d313eb5651e0bab89748df0b"
+    "dsa_context_module_perf.parquet": "30b69dccdf4fa709b26c9e416d48809704961d89f2b9781ffff9f024b2694c74",
+    "dsa_generation_module_perf.parquet": "6ec094e5f60215dbd481f1b0d79671191865984cbaa0ca63d4db44dbac159e63"
   },
-  "all_three_output_files_byte_identical": true,
-  "canonical_provenance_api_source": "21b6c794896491c539d0ddde2c43ae31e4873ec3",
-  "scope": "Portable exact union reproduced; no new GPU timing or accuracy experiment."
+  "all_three_output_files_byte_identical": false,
+  "source_rows_preserved": true,
+  "historical_verification": {
+    "system": "h100_sxm",
+    "portable_merge_sha256": "f1d60e80493cb6a96d1c74ac58540ac6b1312c9f8938bf753988bb2fbcdb8d8f",
+    "input_labels": [
+      "tp1",
+      "tp2",
+      "tp4",
+      "tp8"
+    ],
+    "output_files": {
+      "collection_meta.yaml": "871d9da3aafd47d365e13ed5442c7cf0401eee0cd62b2ca52bd4553157fec6c7",
+      "dsa_context_module_perf.parquet": "225d4f16109eaae1f309fee460d69e74b41f4128013f2e9d6dc5f718e86c97b9",
+      "dsa_generation_module_perf.parquet": "f855ee59058e4b457d0de8abcff88b8274b60957d313eb5651e0bab89748df0b"
+    },
+    "all_three_output_files_byte_identical": true,
+    "canonical_provenance_api_source": "21b6c794896491c539d0ddde2c43ae31e4873ec3",
+    "scope": "Portable exact union reproduced; no new GPU timing or accuracy experiment.",
+    "executed_script_source": {
+      "repository": "https://github.com/ai-dynamo/aisim",
+      "revision": "27fce20ee92c27e883454c4924a4f6c97ce60bd8",
+      "path": "benchmarks/evidence/collector/kimi-k31-dsa-expanded-20261109/x86/tools/merge_formal_tables.py"
+    }
+  },
+  "scope": "Current portable tool re-executed locally; raw measurement inputs unchanged. Historical execution is retained separately; no new GPU collection."
 }

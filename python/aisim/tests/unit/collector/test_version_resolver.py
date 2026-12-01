@@ -506,6 +506,23 @@ class TestOpEntryValidation:
 # Registry integrity
 # ---------------------------------------------------------------------------
 @pytest.mark.unit
+@pytest.mark.parametrize("matches", [False, True])
+def test_unfiltered_sglang_excludes_other_native_builds(matches):
+    from collector.framework_manifest import platform_runtime_version
+    from collector.sglang.collect_kimi_k31_dsa_v1 import RUNTIME_VERSIONS
+    from collector.sglang.registry import REGISTRY
+
+    native = {entry.op for entry in REGISTRY if entry.op.startswith("kimi_k31_dsa_")}
+    version = platform_runtime_version({"platform_versions": RUNTIME_VERSIONS}) if matches else "0.0.0.dev1+other"
+    selected = {entry["type"] for entry in build_collections(REGISTRY, "sglang", version)}
+    assert selected & native == (native if matches else set())
+    assert "gemm" in selected  # Preserve legacy version normalization for stock operations.
+    if not matches:
+        with pytest.raises(RuntimeError, match="requires exactly"):
+            build_collections(REGISTRY, "sglang", version, ops=sorted(native))
+
+
+@pytest.mark.unit
 class TestRegistryIntegrity:
     """Validate structural invariants of all backend registries."""
 
