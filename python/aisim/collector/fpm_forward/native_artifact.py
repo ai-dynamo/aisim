@@ -1459,6 +1459,31 @@ def _glm_distinct_slots(
 def _glm_prefill_history_fits(
     steps: list[tuple[list[list[int]], list[set[int]], float]], requests: list[tuple[int, int]]
 ) -> bool:
+    # A forward's variance couples all its reachable prompt lengths. Disjoint sets have no
+    # request in common, even when their chunks visit the same offset in different forwards.
+    groups = {prompt: prompt for prompt, _ in requests}
+    count = len(groups)
+    for _, choices, _ in steps:
+        touched = {groups[p] for group in choices for p in group}
+        if len(touched) == count:
+            return _glm_prefill_group_history_fits(steps, requests)
+        if len(touched) > 1:
+            representative = min(touched)
+            groups = {p: representative if group in touched else group for p, group in groups.items()}
+            count -= len(touched) - 1
+
+    by_group = {group: [] for group in groups.values()}
+    for step in steps:
+        by_group[groups[next(iter(step[1][0]))]].append(step)
+    return all(
+        _glm_prefill_group_history_fits(part, [request for request in requests if groups[request[0]] == group])
+        for group, part in by_group.items()
+    )
+
+
+def _glm_prefill_group_history_fits(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], requests: list[tuple[int, int]]
+) -> bool:
     """Trace distinct requests backwards from their complete prompt lengths to their available cached prefixes."""
     requests = sorted(requests)
     prompts, prefixes = zip(*requests, strict=True)
@@ -1482,27 +1507,33 @@ def _glm_prefill_history_fits(
 
     positions = {prompts}
     alternatives = math.comb(MAX_BATCH, 2) - 1
+    skipped = 0
     for chunks, _, variance in reversed(steps):
         # Identical chunks have no order within a forward. Choose all requests taking the same move together.
         moves = list(Counter((start + size, start) for start, size in chunks).items())
         needed = Counter(start + size for start, size in chunks)
 
         following = set()
-        # A deterministic step costs one transition. Bound additional alternatives across the entire history.
-        remaining = alternatives + 1
         for state in positions:
             if not needed <= Counter(state):
                 continue
             for active, before in rewind(state, list(state), 0, ()):
-                remaining -= 1
-                if remaining < 0:
-                    return True  # The preceding capacity and variance bounds still apply.
                 if math.isclose(variance, _glm_population_variance([prompts[i] for i in active]), rel_tol=1e-9):
-                    following.add(tuple(p for group in peers.values() for p in sorted(before[i] for i in group)))
+                    predecessor = tuple(p for group in peers.values() for p in sorted(before[i] for i in group))
+                    if predecessor not in following:
+                        following.add(predecessor)
+                        if len(following) > alternatives + 1:
+                            return True
+                        continue
+                # Cap unsuccessful work across the history even when most choices fail the variance.
+                skipped += 1
+                if skipped > math.comb(MAX_BATCH, 2):
+                    return True
         if not following:
             return False
         positions = following
-        alternatives = remaining
+        # Only distinct predecessors compatible with the measurement cost an alternative.
+        alternatives -= len(following) - 1
     return any(all(start <= prefix for start, prefix in zip(state, prefixes, strict=True)) for state in positions)
 
 
@@ -1770,6 +1801,12 @@ def _glm_completed_prompts(
     return limits
 
 
+def _glm_decode_member_range(values: list[int], count: int, total: int) -> range:
+    # Any member and its count - 1 partners must reach total, even with the largest or smallest partners.
+    partners = count - 1
+    return range(total - sum(values[len(values) - partners :]), total - sum(values[:partners]) + 1)
+
+
 def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter[int]]], prompts: list[int]) -> bool:
     """Keep first and second reads on the same request across small unbalanced dispatches."""
     prompts = sorted(prompts)
@@ -1797,7 +1834,24 @@ def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter
             eligible = [
                 i for i in prepared if ages[i] < 2 and (observed is None or prompts[i] + ages[i] in allowed_contexts)
             ]
-            for active in _glm_distinct_slots(eligible, count, lambda i: (prompts[i], ages[i])):
+            if len(eligible) < count:
+                continue
+            required = ()
+            if observed is not None:
+                values = sorted(prompts[i] + ages[i] for i in eligible)
+                if not sum(values[:count]) <= total <= sum(values[-count:]):
+                    continue
+                if count < len(values):
+                    # Both the selected and unselected slots have a known sum. At an extremum
+                    # only ties can belong to either set, and their request ages still matter.
+                    read = _glm_decode_member_range(values, count, total)
+                    unused = _glm_decode_member_range(values, len(values) - count, sum(values) - total)
+                    required = tuple(i for i in eligible if prompts[i] + ages[i] not in unused)
+                    if len(required) > count or any(prompts[i] + ages[i] not in read for i in required):
+                        continue
+                    eligible = [i for i in eligible if prompts[i] + ages[i] in read and prompts[i] + ages[i] in unused]
+            for selected in _glm_distinct_slots(eligible, count - len(required), lambda i: (prompts[i], ages[i])):
+                active = required + selected
                 examined += 1
                 if examined > math.comb(MAX_BATCH, 2):
                     return True  # The forward and reverse bounds still apply to larger histories.

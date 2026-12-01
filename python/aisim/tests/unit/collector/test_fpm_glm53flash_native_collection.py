@@ -1294,7 +1294,7 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
 
 
 @pytest.mark.parametrize(("later_variance", "error"), [(4096, "variance"), (2304, None)])
-@pytest.mark.parametrize("padding", [0, 6, 12])
+@pytest.mark.parametrize("padding", [0, 6, 12, 16])
 def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
     tmp_path, later_variance, error, padding
 ):
@@ -1309,10 +1309,22 @@ def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
         [[64, 32]],
     ]
     variances = [256, 0, 0, 0, later_variance, 0, 0]
-    for _ in range(padding // 6):
-        chunks.append([[0, 4]] * 6)
-        variances.append(0)
-    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192] + [4] * padding, chunks, variances, error)
+    if padding == 16:
+        # These requests visit 0 and 16 too, but none ends at a core prompt length.
+        # Their sixteen starts at 0 require sixteen fresh requests, in ambiguous groups of three.
+        extra = [p for p in range(20, 88, 4) if p != 64]
+        for i in range(0, padding, 3):
+            group = extra[i : i + 3]
+            chunks.append([[0, 16]] * len(group))
+            variances.append(statistics.pvariance(group))
+        chunks.append([[16, p - 16] for p in extra])
+        variances.append(statistics.pvariance(extra))
+    else:
+        extra = [4] * padding
+        for _ in range(padding // 6):
+            chunks.append([[0, 4]] * 6)
+            variances.append(0)
+    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192] + extra, chunks, variances, error)
 
 
 def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
@@ -1975,9 +1987,18 @@ def test_pure_decode_can_reuse_a_context_only_after_its_first_read(tmp_path, eig
 
 
 @pytest.mark.parametrize("eight_read_first", [False, True])
-@pytest.mark.parametrize(("padding", "padding_first"), [(6, True), (6, False), (12, True)])
-def test_unrelated_decodes_preserve_the_required_read_order(tmp_path, eight_read_first, padding, padding_first):
-    _check_pure_decode_order(tmp_path, eight_read_first, padding=padding, padding_first=padding_first)
+@pytest.mark.parametrize(
+    ("padding", "padding_first", "shift"),
+    [
+        ([20] * 6, True, 0),
+        ([20] * 6, False, 0),
+        ([20] * 12, True, 0),
+        ([20, 21, 22, 23, 24, 100], True, 0),  # Maximum sum of six available contexts.
+        ([20, 90, 91, 92, 93, 94], True, 100),  # Minimum sum with the core prompts shifted up.
+    ],
+)
+def test_unrelated_decodes_preserve_the_required_read_order(tmp_path, eight_read_first, padding, padding_first, shift):
+    _check_pure_decode_order(tmp_path, eight_read_first, padding=padding, padding_first=padding_first, shift=shift)
 
 
 @pytest.mark.parametrize("prompts", [[4, 5, 6], [6, 5, 4]])
@@ -1987,13 +2008,13 @@ def test_discarded_decode_checks_each_possible_read_of_a_shared_context(tmp_path
     _check_pure_decode_reads(tmp_path, prompts, [(5,), (6,), (4, 7), (5,), (6,)])
 
 
-def _check_pure_decode_order(tmp_path, eight_read_first, padding=0, padding_first=False):
-    prompts = [8, 8, 9, 11, 13, 15] + [20] * padding
+def _check_pure_decode_order(tmp_path, eight_read_first, padding=(), padding_first=False, shift=0):
+    prompts = [p + shift for p in (8, 8, 9, 11, 13, 15)] + list(padding)
     # The first context 9 consumes the 9-token prompt. The next 9 must follow a read at 8.
     middle = [(8, 8), (9, 14, 16)] if eight_read_first else [(9, 14, 16), (8, 8)]
-    reads = [(9, 13, 15), *middle, (9, 10, 11), (12,)]
+    reads = [tuple(p + shift for p in step) for step in [(9, 13, 15), *middle, (9, 10, 11), (12,)]]
     if padding:
-        unrelated = [(context,) * 6 for context in (20, 21) for _ in range(padding // 6)]
+        unrelated = [tuple(p + age for p in padding[i : i + 6]) for age in (0, 1) for i in range(0, len(padding), 6)]
         reads = unrelated + reads if padding_first else reads + unrelated
     _check_pure_decode_reads(tmp_path, prompts, reads, None if eight_read_first else "decode")
 
