@@ -1484,7 +1484,83 @@ def _glm_prefill_history_fits(
 def _glm_prefill_group_history_fits(
     steps: list[tuple[list[list[int]], list[set[int]], float]], requests: list[tuple[int, int]]
 ) -> bool:
-    """Trace distinct requests backwards from their complete prompt lengths to their available cached prefixes."""
+    exact = _glm_trace_prefill_history(steps, requests)
+    if exact is not None:
+        return exact
+
+    # Flow conservation determines the occupied offsets before the first forward, even without request IDs.
+    initial = Counter(prompt for prompt, _ in requests)
+    for chunks, _, _ in steps:
+        initial.update(start for start, _ in chunks)
+        initial.subtract(start + size for start, size in chunks)
+    if any(n < 0 for n in initial.values()):
+        return False
+    waiting: dict[int, list[int]] = {}
+    for slot, start in enumerate(initial.elements()):
+        waiting.setdefault(start, []).append(slot)
+    groups = list(range(len(requests)))
+
+    def join(slots: list[int]) -> None:
+        linked = {groups[i] for i in slots}
+        if len(linked) > 1:
+            representative = min(linked)
+            groups[:] = [representative if g in linked else g for g in groups]
+
+    used = set()
+    forwards = []
+    for chunks, choices, _ in steps:
+        for start, count in Counter(start for start, _ in chunks).items():
+            waiting_here = waiting.get(start, [])
+            if len(waiting_here) < count:
+                return False
+            if not used.isdisjoint(waiting_here):
+                # Any waiting request can continue the earlier history. A fresh start at this offset
+                # is also interchangeable with those requests until the forward consumes all of them.
+                join(waiting_here)
+                used.update(waiting_here)
+        active = [waiting[start].pop() for start, _ in chunks]
+        used.update(active)
+        for (start, size), slot in zip(chunks, active, strict=True):
+            waiting.setdefault(start + size, []).append(slot)
+        # A chunk with a known final length contributes a constant to both measured moments.
+        join([i for i, lengths in zip(active, choices, strict=True) if len(lengths) > 1])
+        forwards.append(active)
+
+    if len(set(groups)) == 1:
+        return True
+    for group in set(groups):
+        part = []
+        fixed = {}
+        for (chunks, choices, variance), active in zip(steps, forwards, strict=True):
+            own = [j for j, i in enumerate(active) if groups[i] == group]
+            if not own:
+                continue
+            possible = [choices[j] for j in own]
+            if len(own) != len(active):
+                if all(len(lengths) == 1 for lengths in possible):
+                    variance = _glm_population_variance([next(iter(lengths)) for lengths in possible])
+                else:
+                    fixed[len(part)] = [next(iter(choices[j])) for j in range(len(active)) if j not in own]
+            part.append(([chunks[j] for j in own], possible, variance))
+        if part:
+            local = []
+            for end, slots in waiting.items():
+                count = sum(groups[i] == group for i in slots)
+                # Equal terminal lengths can have different stored prefixes. Give this part the most
+                # permissive eligible copies; a refusal then holds under every global allocation.
+                peers = sorted((item for item in requests if item[0] == end), reverse=True)
+                local.extend(peers[:count])
+            if _glm_trace_prefill_history(part, local, fixed) is False:
+                return False
+    return True
+
+
+def _glm_trace_prefill_history(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    requests: list[tuple[int, int]],
+    fixed: dict[int, list[int]] | None = None,
+) -> bool | None:
+    """Trace complete prompts back to their cached prefixes, returning None when ownership is ambiguous."""
     requests = sorted(requests)
     prompts, prefixes = zip(*requests, strict=True)
     peers: dict[tuple[int, int], list[int]] = {}
@@ -1508,7 +1584,8 @@ def _glm_prefill_group_history_fits(
     positions = {prompts}
     alternatives = math.comb(MAX_BATCH, 2) - 1
     skipped = 0
-    for chunks, _, variance in reversed(steps):
+    for index in reversed(range(len(steps))):
+        chunks, _, variance = steps[index]
         # Identical chunks have no order within a forward. Choose all requests taking the same move together.
         moves = list(Counter((start + size, start) for start, size in chunks).items())
         needed = Counter(start + size for start, size in chunks)
@@ -1518,17 +1595,20 @@ def _glm_prefill_group_history_fits(
             if not needed <= Counter(state):
                 continue
             for active, before in rewind(state, list(state), 0, ()):
-                if math.isclose(variance, _glm_population_variance([prompts[i] for i in active]), rel_tol=1e-9):
+                lengths = [prompts[i] for i in active]
+                if fixed:
+                    lengths.extend(fixed.get(index, ()))
+                if math.isclose(variance, _glm_population_variance(lengths), rel_tol=1e-9):
                     predecessor = tuple(p for group in peers.values() for p in sorted(before[i] for i in group))
                     if predecessor not in following:
                         following.add(predecessor)
                         if len(following) > alternatives + 1:
-                            return True
+                            return None
                         continue
                 # Cap unsuccessful work across the history even when most choices fail the variance.
                 skipped += 1
                 if skipped > math.comb(MAX_BATCH, 2):
-                    return True
+                    return None
         if not following:
             return False
         positions = following
@@ -1807,6 +1887,19 @@ def _glm_decode_member_range(values: list[int], count: int, total: int) -> range
     return range(total - sum(values[len(values) - partners :]), total - sum(values[:partners]) + 1)
 
 
+def _glm_split_decode_sum_possible(values: list[int], count: int, total: int) -> bool:
+    """Bound the sum for every number of selected contexts above the largest gap in sorted values."""
+    if not count or count == len(values):
+        return total == (sum(values) if count else 0)
+    split = max(range(1, len(values)), key=lambda i: values[i] - values[i - 1])
+    low, high = values[:split], values[split:]
+    for n in range(max(0, count - len(high)), min(count, len(low)) + 1):
+        m = count - n
+        if sum(low[:n]) + sum(high[:m]) <= total <= sum(low[len(low) - n :]) + sum(high[len(high) - m :]):
+            return True
+    return False
+
+
 def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter[int]]], prompts: list[int]) -> bool:
     """Keep first and second reads on the same request across small unbalanced dispatches."""
     prompts = sorted(prompts)
@@ -1814,8 +1907,10 @@ def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter
     for i, prompt in enumerate(prompts):
         slots.setdefault(prompt, []).append(i)
     states = {(0,) * len(prompts)}
+    uncertain = set()
     for count, observed, ready in reads:
         prepared = [i for p, group in slots.items() for i in group[: ready[p]]]
+        allowed_contexts = None
         if observed is not None:
             # One context's squared distance from the mean is at most (count - 1) times
             # the population variance. In particular, zero variance fixes every read.
@@ -1828,50 +1923,91 @@ def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter
                 if (squared := (count * (p + age) - total) ** 2) <= max_squared
                 or math.isclose(squared, max_squared, rel_tol=1e-9)
             }
-        following = set()
-        examined = 0
-        for ages in states:
-            eligible = [
-                i for i in prepared if ages[i] < 2 and (observed is None or prompts[i] + ages[i] in allowed_contexts)
-            ]
-            if len(eligible) < count:
+        possible = {
+            p
+            for p in slots
+            if ready[p] and (allowed_contexts is None or p in allowed_contexts or p + 1 in allowed_contexts)
+        }
+        if uncertain.isdisjoint(possible):
+            following = _glm_decode_step_states(states, prepared, slots, prompts, count, observed, allowed_contexts)
+            if following is not None:
+                if not following:
+                    return False
+                states = following
                 continue
-            required = ()
-            if observed is not None:
-                values = sorted(prompts[i] + ages[i] for i in eligible)
-                if not sum(values[:count]) <= total <= sum(values[-count:]):
-                    continue
-                if count < len(values):
-                    # Both the selected and unselected slots have a known sum. At an extremum
-                    # only ties can belong to either set, and their request ages still matter.
-                    read = _glm_decode_member_range(values, count, total)
-                    unused = _glm_decode_member_range(values, len(values) - count, sum(values) - total)
-                    required = tuple(i for i in eligible if prompts[i] + ages[i] not in unused)
-                    if len(required) > count or any(prompts[i] + ages[i] not in read for i in required):
-                        continue
-                    eligible = [i for i in eligible if prompts[i] + ages[i] in read and prompts[i] + ages[i] in unused]
-            for selected in _glm_distinct_slots(eligible, count - len(required), lambda i: (prompts[i], ages[i])):
-                active = required + selected
-                examined += 1
-                if examined > math.comb(MAX_BATCH, 2):
-                    return True  # The forward and reverse bounds still apply to larger histories.
-                if observed is not None:
-                    contexts = [prompts[i] + ages[i] for i in active]
-                    if sum(contexts) != observed["sum_decode_kv_tokens"] or not math.isclose(
-                        _glm_population_variance(contexts), observed["var_decode_kv_tokens"], rel_tol=1e-9
-                    ):
-                        continue
-                after = list(ages)
-                for i in active:
-                    after[i] += 1
-                # Ready counts refer to the earliest slots of each length. Keep progressed peers first.
-                following.add(
-                    tuple(age for group in slots.values() for age in sorted((after[i] for i in group), reverse=True))
-                )
-        if not following:
-            return False
-        states = following
+
+        # This forward exceeded the search bound or can use a request with unknown age. Only those
+        # requests lose their exact history. Disjoint later reads still start from their known ages.
+        uncertain.update(possible)
+        if len(uncertain) == len(slots):
+            return True
+        states = {tuple(0 if p in uncertain else a for p, a in zip(prompts, ages, strict=True)) for ages in states}
     return True
+
+
+def _glm_decode_step_states(
+    states: set[tuple[int, ...]],
+    prepared: list[int],
+    slots: dict[int, list[int]],
+    prompts: list[int],
+    count: int,
+    observed: dict | None,
+    allowed_contexts: set[int] | None,
+) -> set[tuple[int, ...]] | None:
+    following = set()
+    examined = 0
+    for ages in states:
+        eligible = [
+            i
+            for i in prepared
+            if ages[i] < 2 and (allowed_contexts is None or prompts[i] + ages[i] in allowed_contexts)
+        ]
+        if len(eligible) < count:
+            continue
+        required = ()
+        if observed is not None:
+            total = observed["sum_decode_kv_tokens"]
+            values = sorted(prompts[i] + ages[i] for i in eligible)
+            if not sum(values[:count]) <= total <= sum(values[-count:]):
+                continue
+            if count < len(values):
+                # Both the selected and unselected slots have a known sum. At an extremum
+                # only ties can belong to either set, and their request ages still matter.
+                read = _glm_decode_member_range(values, count, total)
+                unused = _glm_decode_member_range(values, len(values) - count, sum(values) - total)
+                if math.comb(len(values), count) > math.comb(MAX_BATCH, 2):
+                    # An isolated outlier can leave a hole between the minimum and maximum attainable sums.
+                    read, unused = {v for v in values if v in read}, {v for v in values if v in unused}
+                    for value in set(values):
+                        others = values.copy()
+                        others.remove(value)
+                        if not _glm_split_decode_sum_possible(others, count - 1, total - value):
+                            read.discard(value)
+                        if not _glm_split_decode_sum_possible(others, count, total):
+                            unused.discard(value)
+                required = tuple(i for i in eligible if prompts[i] + ages[i] not in unused)
+                if len(required) > count or any(prompts[i] + ages[i] not in read for i in required):
+                    continue
+                eligible = [i for i in eligible if prompts[i] + ages[i] in read and prompts[i] + ages[i] in unused]
+        for selected in _glm_distinct_slots(eligible, count - len(required), lambda i: (prompts[i], ages[i])):
+            active = required + selected
+            examined += 1
+            if examined > math.comb(MAX_BATCH, 2):
+                return None
+            if observed is not None:
+                contexts = [prompts[i] + ages[i] for i in active]
+                if sum(contexts) != observed["sum_decode_kv_tokens"] or not math.isclose(
+                    _glm_population_variance(contexts), observed["var_decode_kv_tokens"], rel_tol=1e-9
+                ):
+                    continue
+            after = list(ages)
+            for i in active:
+                after[i] += 1
+            # Ready counts refer to the earliest slots of each length. Keep progressed peers first.
+            following.add(
+                tuple(age for group in slots.values() for age in sorted((after[i] for i in group), reverse=True))
+            )
+    return following
 
 
 def _glm_decode_steps_fit(
@@ -2232,7 +2368,10 @@ def _validate_glm_repetitions(
     seed = record.get("seed", {})
     if not isinstance(seed, dict):
         raise ValueError(f"{error}: invalid prefix seed evidence: {path}")
-    expected_specs, seeds = _glm_request_lengths(record, point, seed, block, path, balanced_decode, context_limit)
+    try:
+        expected_specs, seeds = _glm_request_lengths(record, point, seed, block, path, balanced_decode, context_limit)
+    except ValueError as cause:
+        raise ValueError(f"{error}: {cause}") from cause
     # The writer skips the seed stage when no request has a prefix to seed.
     start = seed.get("started_unix_ns")
     if "started_unix_ns" in seed and (type(start) is not int or start <= 0):
@@ -2555,8 +2694,9 @@ def _validate_glm_provenance(
         raise lacks("serving_config.block_size")
     if serving.get("need_mamba_block_aligned_split") is not True:
         raise lacks("serving_config.need_mamba_block_aligned_split")
+    hash_error = None
     if expected_hash_block is not None and block != expected_hash_block:
-        raise _InvalidGlmMeasurement(
+        hash_error = (
             f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
             f"expected {expected_hash_block}, found {block}: {path}"
         )
@@ -2627,7 +2767,9 @@ def _validate_glm_provenance(
                     context_limit=context_limit or MAX_CONTEXT,
                 )
             except ValueError as error:
-                raise _InvalidGlmMeasurement(str(error)) from error
+                raise _InvalidGlmMeasurement(f"{hash_error}. {error}" if hash_error else str(error)) from error
+    if hash_error:
+        raise _InvalidGlmMeasurement(hash_error)
     for row in payload["results"]:
         point = row["point"]
         if not _is_hex(row.get("repetition_evidence_sha256"), 64):

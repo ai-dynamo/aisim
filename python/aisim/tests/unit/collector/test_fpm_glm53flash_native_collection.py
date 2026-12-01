@@ -1294,9 +1294,11 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
 
 
 @pytest.mark.parametrize(("later_variance", "error"), [(4096, "variance"), (2304, None)])
-@pytest.mark.parametrize("padding", [0, 6, 12, 16])
+@pytest.mark.parametrize(
+    ("padding", "variant"), [(0, ""), (6, ""), (12, ""), (16, ""), (16, "shared_end"), (16, "shared_forward")]
+)
 def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
-    tmp_path, later_variance, error, padding
+    tmp_path, later_variance, error, padding, variant
 ):
     # The first forward contains one 64 and one 96. The fourth needs its 64, leaving its 96 for the fifth.
     chunks = [
@@ -1310,15 +1312,19 @@ def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
     ]
     variances = [256, 0, 0, 0, later_variance, 0, 0]
     if padding == 16:
-        # These requests visit 0 and 16 too, but none ends at a core prompt length.
-        # Their sixteen starts at 0 require sixteen fresh requests, in ambiguous groups of three.
-        extra = [p for p in range(20, 88, 4) if p != 64]
+        # Sixteen fresh requests visit 0 and 16 in groups of three. They may share a final length
+        # or a forward with the earlier requests after all those earlier requests have left these offsets.
+        extra = [p for p in range(20, 88, 4) if p != (68 if variant == "shared_end" else 64)]
         for i in range(0, padding, 3):
             group = extra[i : i + 3]
             chunks.append([[0, 16]] * len(group))
             variances.append(statistics.pvariance(group))
         chunks.append([[16, p - 16] for p in extra])
         variances.append(statistics.pvariance(extra))
+        if variant == "shared_forward":
+            chunks[-1].extend(chunks.pop(6))
+            variances.pop(6)
+            variances[-1] = statistics.pvariance(extra + [96])
     else:
         extra = [4] * padding
         for _ in range(padding // 6):
@@ -2006,6 +2012,26 @@ def test_discarded_decode_checks_each_possible_read_of_a_shared_context(tmp_path
     # The first 6 can finish the 5-token prompt or start the 6-token prompt.
     # Only the latter makes 7 available alongside 4 in the next forward.
     _check_pure_decode_reads(tmp_path, prompts, [(5,), (6,), (4, 7), (5,), (6,)])
+
+
+@pytest.mark.parametrize("valid", [False, True])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_discarded_decode_preserves_the_order_of_independent_requests(tmp_path, valid, delayed):
+    short = [8, 8, 9, 11, 13, 15]
+    middle = [(8, 8), (9, 14, 16)] if valid else [(9, 14, 16), (8, 8)]
+    small_reads = [(9, 13, 15), *middle, (9, 10, 11), (12,)]
+    if delayed:
+        # The late 99/100 reads belong to their own request. Only one outlier fits in each early sum.
+        large = [20, 21, 22, 23, 24, 100]
+        reads = [large, [v + 1 for v in large], *small_reads, (99,), (100,)]
+        prompts = short + large + [99]
+    else:
+        # Each early variance excludes every short context, even when its subset is expensive to identify.
+        large = list(range(106, 154, 4))
+        reads = [part for group in (large[::2], large[1::2]) for part in (group, [v + 1 for v in group])]
+        reads.extend(small_reads)
+        prompts = short + large
+    _check_pure_decode_reads(tmp_path, prompts, reads, None if valid else "decode")
 
 
 def _check_pure_decode_order(tmp_path, eight_read_first, padding=(), padding_first=False, shift=0):
@@ -4960,3 +4986,37 @@ def test_glm_collection_carries_the_contract_of_its_cell(tmp_path):
     cell = glm_cell("prefill")
     write_glm_rank(_pod(tmp_path, cell), glm_native_payload("prefill", points=[PREFILL_COLD, PREFILL_CACHED]))
     assert _validate(tmp_path, cell).execution_mode == "native_graph_policy"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("bad_hash", [False, True])
+@pytest.mark.parametrize("fault", [None, "sidecar", "seed"])
+def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phase, bad_hash, fault):
+    cell = glm_cell(phase)
+    payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
+    _glm_producer_shape(tmp_path)(phase, payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+    if fault:
+        sidecar = artifact.with_suffix(".repetitions.jsonl")
+        record = json.loads(sidecar.read_bytes())
+        if fault == "sidecar":
+            record["repetitions"][0]["fpms"] = []
+        else:
+            record["seed"]["lengths"] = []
+        line = json.dumps(record).encode()
+        _rewrite_sidecar(payload, sidecar, [line])
+        payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
+        artifact.write_text(json.dumps(payload))
+
+    expected = 4352 if bad_hash else 2176
+    if fault is None and not bad_hash:
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=expected)
+        return
+    # Either fault invalidates an archived pass so --retry-failed can collect it again.
+    with pytest.raises(native_artifact._InvalidGlmMeasurement) as error:
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=expected)
+    if bad_hash:
+        assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
+    if fault:
+        assert "repetition_evidence" in str(error.value)
