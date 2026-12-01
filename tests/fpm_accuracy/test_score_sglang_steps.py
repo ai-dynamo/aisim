@@ -267,6 +267,29 @@ def test_merge_refuses_results_of_another_schema(tmp_path):
         scorer.main(["merge", "--result", str(old), "--label", "x", "--out", str(tmp_path / "m.json")])
 
 
+def test_records_received_inside_an_event_interval_are_dropped_with_their_reason(tmp_path):
+    path = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 4)  # received at 100 .. 103
+    intervals = [{"start": 100.5, "end": 102.5, "reason": "late kernel load"}]
+    skip = scorer.skip_reasons(scorer.read_shard_times(path), intervals)
+    assert skip == [None, "late kernel load", "late kernel load", None]
+    rows = scorer.score_window(Ratio(), scorer.read_shard(path), 1, drop_shifted=False, skip=skip)
+    assert [(r["status"], r.get("reason")) for r in rows] == [
+        ("scored", None),
+        ("dropped", "late kernel load"),
+        ("dropped", "late kernel load"),
+        ("scored", None),
+    ]
+    # In a speculative iteration the forward passes inherit the drop.
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    record = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+    forward = [
+        r
+        for r in scorer.score_window(WithParts(), [record], 4, drop_shifted=False, skip=["late kernel load"])
+        if "iteration_phase" in r
+    ]
+    assert {r["status"] for r in forward} == {"dropped"} and len(forward) == 3
+
+
 def test_summary_is_mape_with_standard_error_and_pools_exactly():
     rows = [
         {"status": "scored", "measured_ms": 10.0, "predicted_ms": p, "accept_length": a}

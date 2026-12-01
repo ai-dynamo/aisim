@@ -242,6 +242,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
   than the configuration's is `invalid`, not repriced. Configurations with attention DP above 1 are rejected.
+- `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside
+  an interval, for example the seconds around a late Triton kernel load or a CUDA allocator retry that the serving log
+  recorded inside a profiling window (a JIT compile inflated one decode step 30x). The drops are counted per reason.
 - Unavailable predictions, non-positive measurements and steps whose device time landed on an adjacent record
   (SGLang 0.5.20; target category `extend`, `target_verify` or `decode`) are counted next to the MAPE, never scored
   as zero. The builder keeps busy records with no `wall_time` so they show up as `invalid`, and counts the busy

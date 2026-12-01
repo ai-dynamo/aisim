@@ -141,6 +141,30 @@ def read_shard(path):
     return records
 
 
+def read_shard_times(path):
+    """The recorder's receive time (unix seconds) of each record of a shard, aligned with ``read_shard``."""
+    times = []
+    with gzip.open(path, "rt") as stream:
+        for line in stream:
+            raw = json.loads(line)
+            fpm = raw.get("fpm") or (raw.get("event") or {}).get("fpm")
+            if isinstance(fpm, dict) and "scheduled_requests" in fpm:
+                times.append(raw.get("received_unix_s"))
+    return times
+
+
+def skip_reasons(times, intervals):
+    """Per record: the reason of the first interval holding its receive time, or ``None``.
+
+    ``intervals`` is a list of ``{"start", "end", "reason"}`` in unix seconds, for example the seconds around a late
+    kernel load or an allocator retry that the serving log recorded inside a profiling window.
+    """
+    return [
+        next((i["reason"] for i in intervals or [] if t is not None and i["start"] <= t <= i["end"]), None)
+        for t in times
+    ]
+
+
 def shards(root, seeds, window, *, verify=True):
     """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
 
@@ -186,7 +210,7 @@ def spec_fields(fpm):
     }
 
 
-def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
+def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, skip=None):
     """Per-step rows for one shard; ``status`` is ``scored``, ``unavailable``, ``invalid`` or ``dropped``.
 
     ``width`` is the verification width ``nextn + 1`` of the timing configuration. A decode or mixed step whose
@@ -195,10 +219,12 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
     Without speculation each iteration is one forward pass and its row is at ``level`` ``forward``. With speculation
     the iteration row is at ``level`` ``iteration`` (the recorded ``wall_time``, which E2E latency is made of), and a
     scored prefill or decode iteration adds one ``forward`` row per forward pass it holds (see ``FORWARDS``).
+    ``skip`` holds, per record, a reason to drop it as an event-perturbed step (see ``skip_reasons``), or ``None``.
     """
+    skip = skip or [None] * len(records)
     flags = shifted(records, width > 1) if drop_shifted else [False] * len(records)
     rows = []
-    for index, (fpm, is_shifted) in enumerate(zip(records, flags, strict=True)):
+    for index, (fpm, is_shifted, skipped) in enumerate(zip(records, flags, skip, strict=True)):
         phase = classify(fpm)
         if phase is None:
             continue
@@ -223,7 +249,9 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None):
             **spec_fields(fpm),
         }
         outcome = ("scored", None)
-        if is_shifted:
+        if skipped:
+            outcome = ("dropped", skipped)
+        elif is_shifted:
             outcome = ("dropped", "device time attributed to an adjacent record")
         elif not (math.isfinite(measured) and measured > 0):
             outcome = ("invalid", "wall_time is not positive")
@@ -434,17 +462,19 @@ def score(args):
             "a decode gate would judge nothing. Gate those phases instead."
         )
     phase_ops = parse_phase_ops(args.mtp_phase_ops)
+    intervals = json.loads(Path(args.exclude_intervals).read_text()) if args.exclude_intervals else []
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
     manifest_hashes = {}
     for seed, conc, path in shards(args.shards, seeds, args.window):
         records = read_shard(path)
+        skip = skip_reasons(read_shard_times(path), intervals) if intervals else None
         drop = {"on": True, "off": False}.get(
             args.drop_shifted, any(r["scheduled_requests"].get("device_time_s_by_category") for r in records)
         )
         manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
-        for row in score_window(estimator, records, width, drop_shifted=drop, phase_ops=phase_ops):
+        for row in score_window(estimator, records, width, drop_shifted=drop, phase_ops=phase_ops, skip=skip):
             row.update(seed=seed, conc=conc, lanes=conc)
             name = row["phase"] if row["level"] == "forward" else f"iteration_{row['phase']}"
             row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{name}"
@@ -473,7 +503,7 @@ def score(args):
         "seeds": sorted(seeds),
         "held_out_seed": HELD_OUT_SEED,
         "window": args.window,
-        "inputs": {"shards": manifest_hashes, "timing_config": timing_config},
+        "inputs": {"shards": manifest_hashes, "timing_config": timing_config, "exclude_intervals": intervals},
         "runtime": {
             "estimator": type(estimator).__name__,
             "dataset_revisions": getattr(estimator, "dataset_revisions", None),
@@ -565,6 +595,11 @@ def main(argv=None):
         "--mtp-phase-ops",
         action="append",
         help="phase=regex of the operation names priced as that part of a speculative round (repeatable)",
+    )
+    one.add_argument(
+        "--exclude-intervals",
+        type=Path,
+        help="JSON list of {start, end, reason} (unix s): records received inside are dropped, with the reason counted",
     )
     one.add_argument("--min-steps", type=int, default=30, help="scored steps needed for a pass or fail")
     one.add_argument("--out", required=True, type=Path)

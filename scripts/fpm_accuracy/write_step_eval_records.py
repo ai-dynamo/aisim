@@ -90,11 +90,11 @@ def build_cases(rows):
         if row["level"] != "forward":
             continue
         if row["status"] in ("invalid", "dropped"):
-            drops[row["status"]] += 1
+            drops[f"{row['status']}: {(row.get('reason') or '')[:60]}"] += 1
             continue
         measured = row["measured_ms"]
         if not (measured is not None and math.isfinite(measured) and measured > 0):
-            drops["invalid"] += 1
+            drops["invalid: non-positive measurement"] += 1
             continue
         truth.append((row["case_id"], step_inputs(row), measured))
         predicted = row["predicted_ms"] if row["status"] == "scored" else None

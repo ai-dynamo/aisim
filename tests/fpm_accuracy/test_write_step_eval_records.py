@@ -103,7 +103,8 @@ def test_cases_keep_c3_inputs_and_report_every_exclusion_and_drop():
         "i0": "prediction_unsupported:mtp_phase_breakdown",
         "i1": "prediction_error:ValueError: no silicon data",
     }
-    assert drops == {"invalid": 1, "dropped": 1}  # the iteration row is not a forward pass
+    # the iteration row is not a forward pass
+    assert drops == {"invalid: no target_verify device time": 1, "dropped: shifted": 1}
 
 
 def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_table(tmp_path):
@@ -124,7 +125,7 @@ def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_ta
     assert (record.results.n_total, record.results.n_scored) == (5, 3)
     assert [e.reason for e in record.results.exclusions][0].startswith("prediction_")
     assumptions = {a.name: a for a in record.assumptions}
-    assert assumptions["truth_drops"].value == {"invalid": 1, "dropped": 1}
+    assert assumptions["truth_drops"].value == {"invalid: no target_verify device time": 1, "dropped: shifted": 1}
     assert assumptions["draft_decode_qsa_pricing"].status == "estimated"
     root = tmp_path / "eval-root"
     path = writer.write_record(root, record, sidecars=sidecars)
