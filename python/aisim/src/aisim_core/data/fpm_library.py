@@ -38,7 +38,8 @@ from aisim_core.fpm_profile import FpmDeploymentProfile, FpmResourceProfile
 
 LIBRARY_SCHEMA_NAME = "aic_fpm_forward_perf"
 LIBRARY_SCHEMA_ID = "aic_fpm_forward_perf/v6"
-SUPPORTED_LIBRARY_VERSIONS = (6,)
+SUPPORTED_LIBRARY_VERSIONS = (6, 7)
+LIBRARY_SCHEMA_IDS = tuple(f"{LIBRARY_SCHEMA_NAME}/v{version}" for version in SUPPORTED_LIBRARY_VERSIONS)
 LIBRARY_FILE = "fpm_forward_perf.parquet"
 METADATA_FILE = "fpm_forward_perf.metadata.json"
 
@@ -155,6 +156,16 @@ class FpmLibraryMetadata(BaseModel):
         return self
 
 
+class FpmLibraryMetadataV7(FpmLibraryMetadata):
+    """Schema 7 keeps the explicit execution identity read by the native loader."""
+
+    schema_version: Literal[7] = Field(description="Library schema version with explicit execution identity.")
+    coordinate_system: Literal["iteration_totals_balanced_v1"]
+    system: str
+    backend: str
+    backend_version: str
+
+
 class FpmLibraryRow(BaseModel):
     """Notes for one row of ``fpm_forward_perf.parquet`` (``aic_fpm_forward_perf/v6``).
 
@@ -199,6 +210,20 @@ class FpmLibraryRow(BaseModel):
 
 NATIVE_REQUIRED_COLUMNS: tuple[str, ...] = tuple(
     name for name, field_info in FpmLibraryRow.model_fields.items() if field_info.is_required()
+)
+
+
+class FpmLibraryRowV7(FpmLibraryRow):
+    """Schema-7 columns consumed in addition to the schema-6 row identity."""
+
+    model_config_sha256: str
+    execution_profile: str
+    engram_residency: str
+    input_modality: str
+
+
+NATIVE_REQUIRED_COLUMNS_V7 = tuple(
+    name for name, field_info in FpmLibraryRowV7.model_fields.items() if field_info.is_required()
 )
 
 
@@ -280,15 +305,15 @@ def read_library_metadata(path: Path) -> dict[str, Any]:
     version = raw.get("schema_version")
     if raw.get("schema_name") != LIBRARY_SCHEMA_NAME:
         raise FpmContractError(f"FPM sidecar {path} is not an {LIBRARY_SCHEMA_NAME} sidecar")
-    if type(version) is int and version >= 7:
+    if type(version) is int and version >= 8:
         raise FpmContractError(
-            f"FPM library schema v{version} is not supported yet (supported: v6); "
-            "v7 and v8 library support is a planned follow-up"
+            f"FPM library schema v{version} is not supported yet (supported: v6, v7); "
+            "v8 library support is a planned follow-up"
         )
-    if version not in SUPPORTED_LIBRARY_VERSIONS:
-        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6")
+    if type(version) is not int or version not in SUPPORTED_LIBRARY_VERSIONS:
+        raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7")
     try:
-        FpmLibraryMetadata.model_validate(raw)
+        (FpmLibraryMetadataV7 if version == 7 else FpmLibraryMetadata).model_validate(raw)
     except ValidationError as exc:
         raise FpmContractError(f"invalid FPM sidecar {path}: {_first_error(exc)}") from exc
     return raw

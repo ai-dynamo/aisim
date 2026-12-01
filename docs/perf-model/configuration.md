@@ -441,7 +441,7 @@ rejected; measured DCP profiles without `fpm_profile` retain their existing rout
 Profile/schema and precision conflicts fail before estimator fallback. Omitted precision fields are filled
 from the profile and preserved in the resolved canonical configuration.
 
-A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6`) may declare an
+A published FPM library (`fpm/fpm_forward_perf.parquet`, schema `aic_fpm_forward_perf/v6` or `/v7`) may declare an
 optional `resources` block in its `fpm_forward_perf.metadata.json` sidecar. The block uses the deployment
 `resources` schema (`runtime_memory`, `cache_layout`, `cache_groups`, `mamba_cache`, `max_num_tokens`,
 `max_batch_size`, `provenance`). When the data library loads an entry it resolves each deployment's resources as
@@ -453,6 +453,10 @@ A sidecar with no selector applies to the single deployment the load requests; i
 A selector's `system`, `backend` and `backend_version` must equal the library's verified identity; a contradicting
 selector leaves the resources pending. In a library that holds several models, the selector must name `model_path`,
 otherwise the sidecar resources attach to no model.
+Schema 7 additionally requires the table's `model_config_sha256`, `execution_profile`, `engram_residency` and
+`input_modality` columns. Its sidecar must record the coordinate system and runtime identity; it is never
+reconstructed using the historical schema-6 recovery policy. The manifest schema and sidecar version must agree.
+Schema-8 libraries remain unsupported by this data-library route.
 The selector and verified library identity must identify one distinct deployment. An absent or partial selector
 matching several deployments (for example, `tp: 1` matching both DEP4 and DEP8) leaves their resources pending.
 Supplying resources explicitly for one deployment does not disambiguate the sidecar evidence for the others.

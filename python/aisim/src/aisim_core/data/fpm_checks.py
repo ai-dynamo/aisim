@@ -28,9 +28,10 @@ from pydantic import ValidationError
 from aisim_core.data import Manifest, _file, _verify, configuration_id
 from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
-    LIBRARY_SCHEMA_ID,
+    LIBRARY_SCHEMA_IDS,
     MAX_WORKLOAD_COORDINATE,
     NATIVE_REQUIRED_COLUMNS,
+    NATIVE_REQUIRED_COLUMNS_V7,
     ROLE_LIBRARY,
     ROLE_METADATA,
     FpmContractError,
@@ -125,8 +126,8 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     if len(by_role.get(ROLE_LIBRARY, [])) != 1 or len(by_role.get(ROLE_METADATA, [])) != 1:
         return found
 
-    if library.artifact_schema != LIBRARY_SCHEMA_ID:
-        add("library-schema", f"library schema {library.artifact_schema!r}; supported: {LIBRARY_SCHEMA_ID!r}")
+    if library.artifact_schema not in LIBRARY_SCHEMA_IDS:
+        add("library-schema", f"library schema {library.artifact_schema!r}; supported: {LIBRARY_SCHEMA_IDS!r}")
     if library.format != "parquet" or library.rows is None:
         add("library-declaration", "fpm-library must declare format='parquet' and a row count")
         return found
@@ -151,8 +152,19 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     except (OSError, ValueError) as exc:
         add("library-columns", f"cannot read the library columns: {exc}")
         columns = None
-    if columns is not None and (absent := [c for c in NATIVE_REQUIRED_COLUMNS if c not in columns]):
+    required = NATIVE_REQUIRED_COLUMNS_V7 if library.artifact_schema.endswith("/v7") else NATIVE_REQUIRED_COLUMNS
+    if columns is not None and (absent := [c for c in required if c not in columns]):
         add("library-columns", f"library lacks columns the native loader requires: {', '.join(absent)}")
+    if columns is not None and library.artifact_schema.endswith("/v7"):
+        execution = [name for name in NATIVE_REQUIRED_COLUMNS_V7 if name not in NATIVE_REQUIRED_COLUMNS]
+        if set(execution) <= columns:
+            for batch in pq.ParquetFile(_file(root, library.path)).iter_batches(batch_size=4096, columns=execution):
+                for name in execution:
+                    values = batch.column(name)
+                    if values.null_count or not (
+                        pa.types.is_string(values.type) or pa.types.is_large_string(values.type)
+                    ):
+                        add("library-execution-identity", f"schema-7 {name} must contain recorded, non-null strings")
     coordinate_minima = {"batch_size": 1, "total_prefill_tokens": 0, "total_kv_read_tokens": 0}
     if columns is not None and coordinate_minima.keys() <= columns:
         try:
@@ -188,6 +200,8 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     except (FpmContractError, ValueError) as exc:
         add("invalid-sidecar", str(exc))
         return found
+    if library.artifact_schema != f"aic_fpm_forward_perf/v{metadata['schema_version']}":
+        add("library-schema", "sidecar schema_version differs from the library schema declared by the manifest")
     if metadata.get("parquet_sha256") != library.sha256:
         add("sidecar-hash", "sidecar parquet_sha256 differs from the library in the manifest")
     if library.rows is not None and metadata.get("row_count") != library.rows:

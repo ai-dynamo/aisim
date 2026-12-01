@@ -364,9 +364,17 @@ def _check_manifest(
             # Metrics, series, op tables, snapshot members/acquisition and eval
             # truth all have free-text columns. Scan every column, including
             # extension schemas, rather than exempting unmatched schema IDs.
+            from aisim_core.data.fpm_library import LIBRARY_SCHEMA_IDS
+
+            # Native FPM pairs predate the shared aisim.schema stamp. Their manifest pins the bytes and row
+            # count; the sidecar identifies the native schema. Inspect every physical field without rewriting
+            # the measured table just to add a stamp. Other table contracts still require their schema stamp.
+            native_fpm = manifest.category == "fpm" and artifact.artifact_schema in LIBRARY_SCHEMA_IDS
+            if native_fpm:
+                _verify(root, artifact)
             out.extend(
                 _check_table_text(
-                    read_parquet(root / artifact.path, artifact.artifact_schema),
+                    read_parquet(root / artifact.path, None if native_fpm else artifact.artifact_schema),
                     artifact.path,
                     policy,
                     "column",

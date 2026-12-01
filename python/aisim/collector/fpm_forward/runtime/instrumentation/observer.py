@@ -219,7 +219,7 @@ def _nixl_transfer(owner: Any, config: Any) -> dict:
             return evidence
         sources = evidence["source_files"] = {}
         for name in legacy.NIXL_TRANSFER_SOURCE_HASHES:
-            sources[name] = hashlib.sha256(_installed_file(name).read_bytes()).hexdigest()
+            sources[name] = hashlib.sha256(legacy._installed_file(name).read_bytes()).hexdigest()
         if sources != legacy.NIXL_TRANSFER_SOURCE_HASHES:
             return evidence
         from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout

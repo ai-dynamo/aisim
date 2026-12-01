@@ -135,7 +135,7 @@ def profile(profile_dict, monkeypatch):  # noqa: F811
     return profile_dict
 
 
-def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=False, sidecar_extra=None):
+def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=False, sidecar_extra=None, version=6):
     """Write one published-shaped entry. Measurement files exist only on request, to prove they are never needed."""
     directory = root / ENTRY / "fpm"
     directory.mkdir(parents=True, exist_ok=True)
@@ -146,6 +146,21 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
     sidecar = json.loads(source.with_suffix(".metadata.json").read_text())
     source.with_suffix(".metadata.json").unlink()
     parquet = directory / "fpm_forward_perf.parquet"
+    if version == 7:
+        table = pq.read_table(parquet)
+        for name, value in {
+            "model_config_sha256": "",
+            "execution_profile": "full",
+            "engram_residency": "none",
+            "input_modality": "text",
+        }.items():
+            values = pa.array([value] * len(table))
+            if name in table.column_names:
+                table = table.set_column(table.column_names.index(name), name, values)
+            else:
+                table = table.append_column(name, values)
+        pq.write_table(table, parquet)
+    sidecar["schema_version"] = version
     sidecar["parquet_sha256"] = _sha(parquet.read_bytes())
     sidecar["configuration_selector"] = {"tp": 4, "pp": 1, "dp": 1, "moe_tp": 4, "moe_ep": 1, "cp": 1}
     if resources is not None:
@@ -158,7 +173,7 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
             f"{ENTRY}/fpm/fpm_forward_perf.parquet",
             "fpm-library",
             "parquet",
-            "aic_fpm_forward_perf/v6",
+            f"aic_fpm_forward_perf/v{version}",
             rows=sidecar["row_count"],
         ),
         _artifact(root, f"{ENTRY}/fpm/fpm_forward_perf.metadata.json", "fpm-library-metadata", "json", "unversioned"),
@@ -238,8 +253,9 @@ def load(root, config, tmp_path, **kwargs):
 # ------------------------------------------------------------------ loader on library + metadata only
 
 
-def test_loader_builds_a_model_from_library_and_metadata_only(root, profile, tmp_path):
-    make_entry(root, profile, resources=RESOURCES)  # no measurement or legacy file exists on disk
+@pytest.mark.parametrize("version", [6, 7])
+def test_loader_builds_a_model_from_library_and_metadata_only(root, profile, tmp_path, version):
+    make_entry(root, profile, resources=RESOURCES, version=version)  # no measurement or legacy file exists on disk
     assert not (root / ENTRY / "measurements/manifest.json").exists()
     data = load(root, user_config(profile), tmp_path)
     assert data.kind == "library" and data.resource_sources == ("metadata",)
@@ -1202,11 +1218,47 @@ def test_library_schema_versions(tmp_path):
         return path
 
     assert read_library_metadata(sidecar(6))["schema_version"] == 6
-    for version in (7, 8):
+    version7 = sidecar(7)
+    document = json.loads(version7.read_text())
+    document.update(
+        coordinate_system="iteration_totals_balanced_v1", system="h200_sxm", backend="vllm", backend_version="1"
+    )
+    version7.write_text(json.dumps(document))
+    assert read_library_metadata(version7)["schema_version"] == 7
+    for version in (8, 9):
         with pytest.raises(FpmContractError, match=f"v{version} is not supported yet.*follow-up"):
             read_library_metadata(sidecar(version))
     with pytest.raises(FpmContractError, match="unsupported FPM library schema version 5"):
         read_library_metadata(sidecar(5))
+
+
+@pytest.mark.parametrize("missing", ["model_config_sha256", "execution_profile", "engram_residency", "input_modality"])
+def test_v7_library_requires_recorded_execution_columns(root, profile, missing):
+    make_entry(root, profile, version=7)
+    parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
+    pq.write_table(pq.read_table(parquet).drop([missing]), parquet)
+    sidecar = parquet.with_suffix(".metadata.json")
+    metadata = json.loads(sidecar.read_text())
+    metadata["parquet_sha256"] = _sha(parquet.read_bytes())
+    sidecar.write_text(json.dumps(metadata))
+    _refresh_prediction_manifest(root)
+    findings = check_fpm_entry(root, MANIFEST)
+    assert any(f.code == "library-columns" and missing in f.message for f in findings)
+
+
+@pytest.mark.parametrize("declared_version,sidecar_version", [(6, 7), (7, 6)])
+def test_library_schema_must_match_sidecar(root, profile, declared_version, sidecar_version):
+    make_entry(root, profile, version=7)
+    manifest_path = root / MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    manifest["artifacts"][0]["schema"] = f"aic_fpm_forward_perf/v{declared_version}"
+    manifest_path.write_text(json.dumps(manifest))
+    path = root / ENTRY / "fpm/fpm_forward_perf.metadata.json"
+    metadata = json.loads(path.read_text())
+    metadata["schema_version"] = sidecar_version
+    path.write_text(json.dumps(metadata))
+    _refresh_prediction_manifest(root)
+    assert any(f.code == "library-schema" for f in check_fpm_entry(root, MANIFEST))
 
 
 RECONSTRUCTED_ROW = {
@@ -1410,7 +1462,7 @@ def test_entry_checks_report_roles_hashes_and_sidecar_agreement(root, profile):
         "missing-role"
     }
     assert check(lambda d: d["artifacts"][0].update(sha256="0" * 64)) == {"hash-mismatch"}
-    assert check(lambda d: d["artifacts"][0].update(schema="aic_fpm_forward_perf/v7")) == {
+    assert check(lambda d: d["artifacts"][0].update(schema="aic_fpm_forward_perf/v8")) == {
         "library-schema",
         "hash-mismatch",  # an unstamped table is accepted only under the supported schema id
     }
@@ -1906,7 +1958,7 @@ def test_loader_checks_library_schema_even_with_matching_stamp(root, profile, tm
     ]
     path.write_text(json.dumps(document))
     if schema == "aic_fpm_forward_perf/v7":
-        with pytest.raises(ValueError, match="unsupported FPM library schema ID"):
+        with pytest.raises(ValueError, match="library schema differs from the sidecar"):
             load(root, user_config(profile), tmp_path)
         assert not (tmp_path / "staged").exists()
     else:
@@ -2111,8 +2163,9 @@ def test_stamp_exception_covers_only_the_supported_library_schema(tmp_path):
         )
 
     assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v6")) == path
+    assert _verify(tmp_path, artifact("aic_fpm_forward_perf/v7")) == path
     with pytest.raises(ValueError, match="schema ID"):
-        _verify(tmp_path, artifact("aic_fpm_forward_perf/v7"))
+        _verify(tmp_path, artifact("aic_fpm_forward_perf/v8"))
 
 
 def test_topology_aliases_select_like_their_canonical_names():
@@ -2541,7 +2594,7 @@ def test_library_declaration_is_validated_before_the_format_branch(root, profile
     manifest = Manifest.model_validate_json((root / MANIFEST).read_bytes())
     library = next(a for a in manifest.artifacts if a.role == "fpm-library")
     assert _verify(root, library).is_file()
-    for update in ({"format": "json"}, {"rows": None}, {"artifact_schema": "aic_fpm_forward_perf/v7"}):
+    for update in ({"format": "json"}, {"rows": None}, {"artifact_schema": "aic_fpm_forward_perf/v8"}):
         with pytest.raises(ValueError, match="fpm-library|FPM library schema"):
             _verify(root, library.model_copy(update=update))
 
