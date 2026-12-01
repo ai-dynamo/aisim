@@ -47,7 +47,7 @@ from aisim_core.data.eval import (
 )
 from aisim_core.data.parquet import write_parquet
 from aisim_core.data.systems import spec_sha256 as canonical_spec_sha256
-from scripts.fpm_accuracy.score_sglang_steps import estimation_mode, speculation_depth
+from scripts.fpm_accuracy.score_sglang_steps import SCHEMA, estimation_mode, speculation_depth
 
 CODE_PATH = "op_model_step"
 PER_CASE_SCHEMA = "aisim-eval-cases/v1"
@@ -153,6 +153,27 @@ def check_system_spec(timing_config, spec_path):
     data_dir = spec.get("data_dir") if isinstance(spec, dict) else None
     if system and isinstance(data_dir, str) and Path(data_dir).name != system:
         raise ValueError(f"--system-spec is for {Path(data_dir).name!r}, but the cell's system is {system!r}")
+
+
+def check_result(result):
+    """Refuse anything but the per-cell result of ``score_sglang_steps.py score`` before it is read any further.
+
+    A record describes one cell: its shards, timing configuration and pairs file. The output of ``merge`` pools several
+    cells (``pooled_from``) and holds none of those, so it cannot become a record.
+    """
+    if not isinstance(result, dict):
+        raise ValueError("--result must hold the JSON object that score_sglang_steps.py score wrote")
+    if "pooled_from" in result:
+        raise ValueError(
+            f"--result is a merged result (pooled from {result['pooled_from'][:3]}); only the per-cell result of "
+            "score_sglang_steps.py score becomes a record"
+        )
+    if result.get("schema") != SCHEMA:
+        raise ValueError(f"--result has schema {result.get('schema')!r}, expected {SCHEMA!r}")
+    missing = [key for key in ("label", "seeds", "window", "inputs", "gates_percent", "outputs") if key not in result]
+    if missing:
+        raise ValueError(f"--result is not a per-cell score result: it lacks {missing}")
+    return result
 
 
 def read_system_spec(path):
@@ -354,6 +375,7 @@ def build_record(
     result is refused, because the identity would name a spec that nothing ties to the predictions.
     """
     work = Path(work)
+    check_result(result)
     if not (
         isinstance(manifest.get("artifacts"), list) and manifest.get("identity") and manifest.get("configuration_id")
     ):
@@ -584,7 +606,7 @@ def main(argv=None):
     import tempfile
 
     pairs_bytes = args.pairs.read_bytes()  # one read: the exported rows are the bytes that were hashed
-    result = json.loads(args.result.read_text(encoding="utf-8"))
+    result = check_result(json.loads(args.result.read_text(encoding="utf-8")))
     spec, spec_digest = read_system_spec(
         args.system_spec
     )  # one read: the hardware check and the digest see the same file

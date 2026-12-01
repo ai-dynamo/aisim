@@ -83,6 +83,7 @@ MANIFEST = {
     ],
 }
 RESULT = {
+    "schema": scorer.SCHEMA,
     "label": "cell",
     "seeds": [7],
     "window": "profiling",
@@ -914,3 +915,64 @@ def test_the_writer_command_takes_assumptions_and_the_system_spec_assertion(tmp_
         )
         == 0
     )
+
+
+def test_only_the_per_cell_result_of_score_becomes_a_record(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    scorer_module, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
+    result = json.loads(out.read_text())
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    merged = {
+        "schema": result["schema"],
+        "label": "pool",
+        "seeds": [7],
+        "window": "profiling",
+        "pooled_from": ["a", "b"],
+    }
+    for bad, message in (
+        (merged, "merged result"),
+        ({k: v for k, v in result.items() if k != "schema"}, "schema"),
+        ({**result, "schema": "aisim.sglang-step-accuracy/v1"}, "schema"),
+        ({k: v for k, v in result.items() if k != "inputs"}, "lacks"),
+        ([result], "JSON object"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            writer.build_record(ROWS, bad, MANIFEST, **kwargs)
+    pooled = tmp_path / "merged.json"
+    pooled.write_text(json.dumps(merged))
+    command = [
+        "--pairs", str(pairs), "--manifest", str(tmp_path / "unused.json"), "--dataset-revision", SHA,
+        "--code-version", SHA,
+        "--op-latency-pin", str(tmp_path / "unused-pin.json"), "--evaluator-revision", SHA,
+        "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
+        "--root", str(tmp_path / "dataset"),
+    ]  # fmt: skip
+    with pytest.raises(ValueError, match="merged result"):  # refused before anything else is read
+        writer.main([*command, "--result", str(pooled)])
+
+
+def test_the_writer_command_builds_its_parquet_files_in_the_work_directory(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    scorer_module, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
+    manifest = tmp_path / "aisim-manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer_module.sha256_file(shard)}]}
+        )
+    )
+    pin = tmp_path / "op_latency_pin.json"
+    pin.write_bytes(PIN)
+    work = tmp_path / "scratch"
+    work.mkdir()
+    command = [
+        "--pairs", str(pairs), "--result", str(out), "--manifest", str(manifest), "--dataset-revision", SHA,
+        "--code-version", SHA, "--op-latency-pin", str(pin),
+        "--evaluator-revision", recorded_scorer_revision(json.loads(out.read_text())),
+        "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
+        "--root", str(tmp_path / "dataset"), "--work", str(work),
+    ]  # fmt: skip
+    assert writer.main(command) == 0
+    assert sorted(p.suffix for p in work.iterdir()) == [
+        ".parquet",
+        ".parquet",
+    ]  # the truth table and the per-case table

@@ -359,6 +359,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   pinned by the hash of its `config.json`) and the `--mtp-phase-ops` overrides, so a changed backend or phase
   pattern is a new prediction, not the same one. It also refuses a result that skipped a held-out shard the
   manifest lists.
+- The writer takes only the per-cell result of `score` (schema `aisim.sglang-step-accuracy/v2` with `inputs`, `outputs`, `gates_percent`); the output of `merge` (it has `pooled_from`) pools several cells and is refused with a clear `ValueError`.
 - Writer options: `--pairs`, `--result`, `--manifest`, `--dataset-revision`, `--code-version`, `--op-latency-pin`,
   `--system-spec`, `--evaluator-revision`, `--root` and `--producer-name` are required; `--work` (default: a temporary
   directory) holds the Parquet files while they are built; `--assumption NAME=TEXT` (repeatable, estimated calibration
