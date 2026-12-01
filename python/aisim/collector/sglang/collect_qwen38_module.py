@@ -248,9 +248,11 @@ def _ple_table_bytes(config: dict) -> int:
 
 
 # cgroup v2 unified mount, then the v1 memory controller mount.
+# memory.stat keys of the page cache and of its shared-memory part, which the kernel
+# cannot drop (cgroup v2 "file"/"shmem"; v1 "total_cache"/"total_shmem").
 _CGROUP_MOUNTS = (
-    ("v2", "/sys/fs/cgroup", "memory.max", "memory.current", "inactive_file"),
-    ("v1", "/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file"),
+    ("v2", "/sys/fs/cgroup", "memory.max", "memory.current", ("file", "shmem")),
+    ("v1", "/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", ("total_cache", "total_shmem")),
 )
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
@@ -283,14 +285,15 @@ def _cgroup_memory_headroom() -> float:
 
     The limit can sit on any ancestor of the process's own cgroup (Slurm puts it on
     the job or step cgroup), so every level from the process's cgroup up to the mount
-    root is read and the smallest ``limit - (usage - reclaimable page cache)`` wins. A
+    root is read and the smallest ``limit - (usage - reclaimable page cache)`` wins (the
+    page cache minus its shared-memory part; pinned host buffers are anonymous). A
     level without a limit (``max``, an unlimited v1 value, or no file) does not bound
     it. Inside a container with its own cgroup namespace the path is ``/`` and only
     the container root is read.
     """
     own = _own_cgroup_paths()
     headroom = float("inf")
-    for version, mount, limit_name, usage_name, inactive_key in _CGROUP_MOUNTS:
+    for version, mount, limit_name, usage_name, (cache_key, shmem_key) in _CGROUP_MOUNTS:
         path = own.get(version)
         if path is None or not os.path.isdir(mount):
             continue
@@ -299,11 +302,11 @@ def _cgroup_memory_headroom() -> float:
             limit, usage = _read_text(os.path.join(level, limit_name)), _read_text(os.path.join(level, usage_name))
             if limit is not None and usage is not None and limit.strip().isdigit() and usage.strip().isdigit():
                 stat = _read_text(os.path.join(level, "memory.stat")) or ""
-                inactive = next(
-                    (int(v) for k, _, v in (line.partition(" ") for line in stat.splitlines()) if k == inactive_key),
-                    0,
-                )
-                charged = max(0, int(usage) - inactive)
+                fields = {k: v for k, _, v in (line.partition(" ") for line in stat.splitlines())}
+                cache, shmem = (int(fields.get(key, "0") or 0) for key in (cache_key, shmem_key))
+                # Page cache other than shared memory is reclaimable: earlier rows'
+                # image and checkpoint reads must not count against the table.
+                charged = max(0, int(usage) - max(0, cache - shmem))
                 # v1 reports "no limit" as a page-rounded huge value.
                 if int(limit) < 2**62:
                     headroom = min(headroom, max(0.0, float(int(limit) - charged)))

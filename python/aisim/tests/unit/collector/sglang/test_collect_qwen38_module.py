@@ -240,7 +240,7 @@ def test_the_full_ple_table_build_is_refused_before_allocation_when_the_host_can
 
 
 def _cgroup_tree(tmp_path, levels):
-    """A cgroup v2 mount under tmp_path: {relative path: (memory.max, memory.current, inactive_file)}."""
+    """A cgroup v2 mount under tmp_path: {relative path: (memory.max, memory.current, page cache)}."""
     mount = tmp_path / "cgroup"
     for rel, (limit, usage, inactive) in levels.items():
         level = mount / rel if rel else mount
@@ -248,7 +248,7 @@ def _cgroup_tree(tmp_path, levels):
         if limit is not None:
             (level / "memory.max").write_text(f"{limit}\n")
             (level / "memory.current").write_text(f"{usage}\n")
-            (level / "memory.stat").write_text(f"anon 1\ninactive_file {inactive}\n")
+            (level / "memory.stat").write_text(f"anon 1\nfile {inactive + 2**30}\nshmem {2**30}\n")
     return mount
 
 
@@ -265,9 +265,9 @@ def test_the_cgroup_headroom_is_the_tightest_ancestor_limit(monkeypatch, tmp_pat
         },
     )
     (tmp_path / "self_cgroup").write_text("0::/system.slice/slurmstepd.scope/job_7/step_0\n")
-    monkeypatch.setattr(mod, "_CGROUP_MOUNTS", (("v2", str(mount), "memory.max", "memory.current", "inactive_file"),))
+    monkeypatch.setattr(mod, "_CGROUP_MOUNTS", (("v2", str(mount), "memory.max", "memory.current", ("file", "shmem")),))
     monkeypatch.setattr(mod, "_PROC_SELF_CGROUP", str(tmp_path / "self_cgroup"))
-    # 80 GiB limit - (30 GiB charged - 14 GiB reclaimable page cache).
+    # 80 GiB limit - (30 GiB charged - (15 GiB page cache - 1 GiB shared memory)).
     assert mod._cgroup_memory_headroom() == 64 * gib
     # A container with its own namespace sees "/" and an unlimited root.
     (tmp_path / "self_cgroup").write_text("0::/\n")

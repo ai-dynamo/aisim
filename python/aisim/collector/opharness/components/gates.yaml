@@ -21,7 +21,7 @@ ungated:
   dsv4_csa_topk_calib: calibration helper, not a serving op
   dsv41_module: the native runner times TP ranks in spawned processes; probe.trace_case refuses it
   kda:verify: the serving probe runs no speculative decoding
-  qwen38_module: module rows (QSA attention, PLE) of a truncated ModelRunner; registry marks it unverified until a targeted GPU run, gate it then
+  qwen38_module: module rows (QSA attention, PLE) timed on a truncated dummy-weight ModelRunner; the serving probe has no Qwen4-Exp trace to gate against yet
 gates:
 - gate: gemm_fp8block_DeepSeek-V3.2
   backend: vllm
