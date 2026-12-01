@@ -513,14 +513,14 @@ class Acquirer:
                 ):
                     raise IncompleteAcquisitionError(f"workflow-info {date}: malformed {key} entry")
             for run in info.get("runs", []):
-                if run.get("html_url") is None:
-                    continue
-                entry = runs.setdefault(run["html_url"], {})
                 attempt = run.get("run_attempt")
                 if attempt is not None and (type(attempt) is not int or attempt < 1):
                     raise IncompleteAcquisitionError(
                         f"workflow-info {date}: run_attempt must be a positive integer or null"
                     )
+                if run["html_url"] is None:
+                    continue
+                entry = runs.setdefault(run["html_url"], {})
                 if attempt is not None and entry.get("run_attempt") not in (None, attempt):
                     raise ContradictionError(
                         f"workflow-info {date}: run {run['html_url']} reports two run_attempt values"
@@ -528,11 +528,11 @@ class Acquirer:
                 if attempt is not None:
                     entry["run_attempt"] = attempt
             for config in info.get("runConfigs", []):
-                if config.get("html_url") is None:
-                    continue
                 sha = config.get("head_sha")
                 if sha is not None and (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha)):
                     raise IncompleteAcquisitionError(f"workflow-info {date}: head_sha must be a full hex SHA or null")
+                if config["html_url"] is None:
+                    continue
                 entry = runs.setdefault(config["html_url"], {})
                 if sha and entry.get("head_sha") not in (None, sha):
                     raise ContradictionError(f"workflow-info {date}: run {config['html_url']} reports two head_sha")

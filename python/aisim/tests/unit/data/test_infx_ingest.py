@@ -1707,3 +1707,18 @@ def test_tokenspeed_is_a_known_engine(root, tmp_path, spelling):
     assert result.status == "candidate"
     _, members = read_snapshot(root, infx_job.load_state(root)["candidate"]["snapshot_path"])
     assert {load_e2e(root, m.manifest_path).body.framework for m in members} == {"tokenspeed"}
+
+
+@pytest.mark.parametrize(
+    "key,entry,message",
+    [
+        ("runs", {"html_url": None, "run_attempt": 0}, "run_attempt"),
+        ("runs", {"html_url": None, "run_attempt": "2"}, "run_attempt"),
+        ("runConfigs", {"html_url": None, "head_sha": "zz"}, "head_sha"),
+        ("runConfigs", {"html_url": None, "head_sha": 12}, "head_sha"),
+    ],
+)
+def test_workflow_entries_without_a_url_still_validate_their_other_fields(root, tmp_path, key, entry, message):
+    workflow = {**WORKFLOW, key: [*WORKFLOW[key], entry]}
+    result, _ = make_run(tmp_path, FakeInfx(workflow=workflow))
+    assert result.status == "failed" and message in result.error
