@@ -2984,6 +2984,20 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
             assert requirement(names, peer) is None
         for names in (["A", "B", "C"], ["C", "D"]):
             assert "attention_backend" in requirement(names, peer)
+    # Older projections could flatten the two workers into one anonymous list. Their
+    # bytes also represent one unlabelled worker that actually saw all three backends.
+    historical = {key: value for key, value in compact[0].items() if key != "unphased_backend_sets"}
+    peer = {"worker_observations": [historical]}
+    for names in (["A", "B"], ["A", "C"], ["A", "B", "C"], ["A,B", "C"]):
+        assert requirement(names, peer) is None
+    assert "attention_backend" in requirement(["A", "D"], peer)
+
+    worker = {"kind": "worker", "attention_backend": ["A", "B", "C"]}
+    captured = {"artifacts": [{"evidence": worker}]}
+    saved = json.loads(_runtime.nixl_worker_observations(json.dumps(captured)))
+    for peer in (captured, {"worker_observations": saved}):
+        assert requirement(["A", "B", "C"], peer) is None
+        assert "attention_backend" in requirement(["A", "B"], peer)
     compact[0]["unphased_backend_sets"].append(["unobserved"])
     with pytest.raises(ValueError):
         observed("decode", {"worker_observations": compact})

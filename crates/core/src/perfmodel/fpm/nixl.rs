@@ -523,6 +523,9 @@ pub(crate) struct Worker {
     // Older summaries can omit the phase boundaries between several workers' backend lists.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unphased_backend_sets: BTreeSet<Vec<String>>,
+    // An old anonymous projection can contain only the union, with the worker boundaries lost.
+    #[serde(skip)]
+    unphased_backend_union: bool,
     kv_cache_layout: Option<Layouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_cache_layout: Option<Layouts>,
@@ -660,13 +663,14 @@ impl Worker {
             return Err(conflict("kv_cache_layout"));
         }
         let layout = named.or(physical);
-        Ok(Self {
+        let mut worker = Self {
             metadata,
             tp_rank: rank["tp_rank"].as_u64(),
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             backends: Self::names(&rank["attention_backend"]),
             unphased_backend_sets: BTreeSet::new(),
+            unphased_backend_union: false,
             gpu_cache_layout: layout.clone(),
             host_buffer: host,
             kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
@@ -699,7 +703,23 @@ impl Worker {
                         .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
                         .and_then(Value::as_bool)
                         == Some(false)),
-        })
+        };
+        if worker.is_bare_backend_list() {
+            // Fresh raw evidence identifies this as one worker, even without its coordinates.
+            worker.unphased_backend_sets.insert(worker.backends.clone());
+        }
+        Ok(worker)
+    }
+
+    fn is_bare_backend_list(&self) -> bool {
+        self.backends.len() > 1
+            && self.phase.is_none()
+            && self.tp_rank.is_none()
+            && self
+                == &Self {
+                    backends: self.backends.clone(),
+                    ..Self::default()
+                }
     }
 
     fn named_layout(rank: &Value) -> Result<Option<Layouts>, AicError> {
@@ -829,13 +849,42 @@ impl Worker {
         hashes
     }
 
+    fn legacy_union_can_hash_to(&self, hash: &str) -> bool {
+        if !self.unphased_backend_union {
+            return false;
+        }
+        // Any sorted subset could have belonged to one worker. Match the joined hash key
+        // directly, preserving commas in custom names without enumerating subsets.
+        let mut suffixes = BTreeSet::from([hash]);
+        for name in &self.backends {
+            let mut next = Vec::new();
+            for suffix in &suffixes {
+                if let Some(rest) = suffix.strip_prefix(name.as_str()) {
+                    if rest.is_empty() {
+                        return true;
+                    }
+                    if let Some(rest) = rest.strip_prefix(',') {
+                        next.push(rest);
+                    }
+                }
+            }
+            suffixes.extend(next);
+        }
+        false
+    }
+
     fn excludes_backend(&self, peer: &Self, push_hash: bool) -> bool {
         if self.backends.is_empty() || peer.backends.is_empty() {
             return false;
         }
         if push_hash && (self.backends.len() > 1 || peer.backends.len() > 1) {
-            self.push_backend_hashes()
-                .is_disjoint(&peer.push_backend_hashes())
+            let local = self.push_backend_hashes();
+            let remote = peer.push_backend_hashes();
+            local.is_disjoint(&remote)
+                && !remote
+                    .iter()
+                    .any(|hash| self.legacy_union_can_hash_to(hash))
+                && !local.iter().any(|hash| peer.legacy_union_can_hash_to(hash))
         } else {
             !self
                 .backends
@@ -1307,6 +1356,7 @@ impl NixlIdentity {
                 })?;
                 worker.backends.sort_unstable();
                 worker.backends.dedup();
+                worker.unphased_backend_union = worker.is_bare_backend_list();
                 if !worker.unphased_backend_sets.is_empty()
                     && (worker.phase.is_some()
                         || worker.tp_rank.is_some()
@@ -1386,8 +1436,7 @@ impl NixlIdentity {
                 }
                 possibilities.sort_unstable();
                 possibilities.dedup();
-                // A single observed set is already represented exactly by the ordinary backend list.
-                if packed.len() == 1 {
+                if possibilities.len() <= 1 {
                     packed.clear();
                 }
                 self.workers.push(Worker {
