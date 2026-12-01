@@ -393,7 +393,7 @@ def test_a_stated_host_cpu_with_a_measured_deployment_records_the_host_cost_the_
     assert result["outcome"] == "completed"
     assert result["host_cost"] == {
         "serving_host_cpu": "Intel(R) Xeon(R) Platinum 8559C",
-        "from_lookup": True,
+        "from_lookup": ["tokenization", "extra_cpu_overhead"],
         "tokenization": TOKENIZATION,
         "extra_cpu_overhead": EXTRA,
     }
@@ -417,14 +417,14 @@ def test_a_stated_host_cpu_is_not_silently_dropped_by_a_wheel_without_the_lookup
     assert result["outcome"] == "unsupported" and result["reason"] == "host_cost_lookup_unavailable"
 
 
-def test_a_caller_set_tokenization_wins_over_the_lookup_and_is_reported_as_such(tmp_path, monkeypatch):
+def test_a_caller_set_tokenization_wins_over_the_lookup_and_is_not_reported_as_looked_up(tmp_path, monkeypatch):
     result = stubbed_host_cost_predict(
         tmp_path,
         monkeypatch,
         compiled={"tokenization": TOKENIZATION, "extra_cpu_overhead": None},
         engine={"tokenization": {"workers": 6, "base_ms": 0.0, "per_input_token_us": 1.4}},
     )
-    assert result["outcome"] == "completed" and result["host_cost"]["from_lookup"] is False
+    assert result["outcome"] == "completed" and result["host_cost"]["from_lookup"] == []
 
 
 @pytest.mark.parametrize("missing", ["utils", "common", "lookup"])

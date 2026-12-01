@@ -808,7 +808,7 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
 
 def test_run_point_records_the_serving_host_cpu_and_the_host_cost_the_prediction_used(tmp_path, monkeypatch):
     root = fetched(tmp_path / "fetched")
-    used = {"serving_host_cpu": "Neoverse-V2", "from_lookup": True, "tokenization": {"workers": 6}}
+    used = {"serving_host_cpu": "Neoverse-V2", "from_lookup": ["tokenization"], "tokenization": {"workers": 6}}
     fake_replay(tmp_path, monkeypatch, extra={"host_cost": used})
     result = cache.run_point(
         root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5, serving_host_cpu=" Neoverse-V2 "

@@ -135,7 +135,11 @@ def predict(config_path, output):
             return {"outcome": "unsupported", "reason": "host_cost_unavailable", "prediction_backend_version": version}
         host_cost = {
             "serving_host_cpu": host_cpu,
-            "from_lookup": engine.get("tokenization") is None,
+            "from_lookup": [
+                name
+                for name in ("tokenization", "extra_cpu_overhead")
+                if engine.get(name) is None and compiled["backend_deployment"].get(name) is not None
+            ],
             "tokenization": stage,
             "extra_cpu_overhead": compiled["backend_deployment"].get("extra_cpu_overhead"),
         }
