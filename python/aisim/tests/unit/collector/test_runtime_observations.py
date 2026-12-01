@@ -1061,7 +1061,7 @@ def _shared_stride_fixture(root, *, stride=8, offsets=(0, 32), storage_bytes=64,
     return path, launches
 
 
-@pytest.mark.parametrize("field", [None, "size", "offset", "block_stride"])
+@pytest.mark.parametrize("field", [None, "size", "offset", "block_stride", "duplicate_owner", "unknown_owner"])
 def test_shared_by_raw_allocations_bind_retained_geometry(tmp_path, field):
     from aisim import _runtime
 
@@ -1075,16 +1075,27 @@ def test_shared_by_raw_allocations_bind_retained_geometry(tmp_path, field):
                 {k: a[k] for k in ("shared_by", "size", "offset", "block_stride")}
                 for a in record["cache"]["tensor_allocations"]
             ]
-            if field:
+            for row in rows:
+                row["shared_by"] = list(reversed(row["shared_by"]))
+            aliases = next(row["shared_by"] for row in rows if len(row["shared_by"]) > 1)
+            if field == "duplicate_owner":
+                aliases[0] = aliases[1]
+            elif field == "unknown_owner":
+                aliases[0] = "unowned-layer"
+            elif field:
                 rows[0][field] += 2
             record.setdefault("raw_cache_config", {})["tensor_allocations"] = list(reversed(rows))
 
     _mutate(path, edit, derive=False)
     result = validate_observations(path, launches)["tp2"]
     assert (result["status"] == "complete") == (field is None), result["diagnostics"]
-    for artifact in original["provenance"]["artifacts"]:
-        edit(artifact["evidence"])
-    args = "decode", (json.dumps(original["provenance"]), None, "auto")
+    provenance = original["provenance"]
+    if "observations_index" in provenance:
+        provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    args = "decode", (json.dumps(provenance), None, "auto")
     if field:
         with pytest.raises(ValueError, match="kv_cache_bytes"):
             _runtime.GroupedPdObservation(*args)
@@ -6801,7 +6812,8 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase):
+@pytest.mark.parametrize("peer", ["different", "unmeasured"])
+def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase, peer):
     from aisim import _runtime
 
     path, launches = observation_fixture(tmp_path, layout="glm_tp4")
@@ -6811,7 +6823,20 @@ def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, 
     groups = resources["cache_groups"]
     provenance = json.loads(resources["runtime_memory"]["provenance"])
     shift = _shift_group(3)
-    _mutate(path, lambda row: shift(row) if row["dp_rank"] == 1 else None)
+
+    def change_peer(row):
+        if row["kind"] == "worker" and row["dp_rank"] == 1:
+            if peer == "different":
+                shift(row)
+            else:
+                row["cache"].pop("nixl_transfer", None)
+
+    _mutate(path, change_peer)
+    if peer == "unmeasured":
+        imported = runtime_observations.validate_observation_phase(
+            path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+        )["resources"]
+        assert all("transfer_bytes_per_block" not in group for group in imported["cache_groups"])
     provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     for artifact in provenance["artifacts"]:
         data = (path.parent / artifact["path"]).read_bytes()
@@ -6821,8 +6846,11 @@ def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, 
     _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(legacy))
     for widths in [LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]]:
         declared = [{**group, "transfer_bytes_per_block": n} for group, n in zip(legacy, widths, strict=True)]
-        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        if peer == "unmeasured" and widths == LIVE_TRANSFER_BYTES:
             _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
+        else:
+            with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
 
 
 def _stock_probe_record(observer, kind):

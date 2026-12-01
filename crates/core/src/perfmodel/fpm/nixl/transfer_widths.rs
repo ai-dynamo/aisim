@@ -18,30 +18,22 @@ const MLA: &str = "vllm.v1.kv_cache_interface.MLAAttentionSpec";
 // SHA-256 of the collector's NIXL_TRANSFER_SOURCE_HASHES, as sorted compact JSON.
 const SOURCE_DIGEST: &str = "163b1582ab2e20200794774cd48560982952a9768fdd05119150117cfc252281";
 
-/// The importer can infer a shared transfer vector only from a complete set of
-/// enabled workers. Two different measured vectors disprove any shared declaration.
+/// Every measured warm worker constrains an explicitly declared shared vector.
+/// Two distinct measurements suffice to disprove every such declaration.
 pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Vec<Vec<u64>> {
     let mut first = None;
-    let mut complete = true;
     for rank in records.filter(|r| r["kind"] == "worker") {
         let cache = &rank["cache"];
         let groups = cache["groups"].as_array();
         if rank["runtime"]["version"] != "0.33.0"
             || !groups.is_some_and(|g| g.iter().any(|group| group.get("layer_specs").is_some()))
         {
-            complete = false;
             continue;
         }
-        match cache["prefix_caching"]["enable_prefix_caching"].as_bool() {
-            Some(false) => continue,
-            Some(true) => {}
-            None => {
-                complete = false;
-                continue;
-            }
+        if cache["prefix_caching"]["enable_prefix_caching"].as_bool() != Some(true) {
+            continue;
         }
         let Some(widths) = groups.and_then(|groups| worker(cache, groups)) else {
-            complete = false;
             continue;
         };
         if let Some(saved) = first.take()
@@ -51,7 +43,7 @@ pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Vec<Vec<
         }
         first = Some(widths);
     }
-    first.filter(|_| complete).into_iter().collect()
+    first.into_iter().collect()
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {

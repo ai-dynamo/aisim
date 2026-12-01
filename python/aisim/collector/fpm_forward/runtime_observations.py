@@ -1199,7 +1199,9 @@ def _validate_raw_cache(worker: dict[str, Any]) -> None:
     if not layered and not rows:
         return
     owner, other = ("layers", "shared_by") if layered else ("shared_by", "layers")
-    unmatched = {tuple(row[owner]): row for row in cache["tensor_allocations"] if owner in row}
+    # shared_by lists aliases of one allocation; only layers has a physical position for each name.
+    owner_key = tuple if layered else frozenset
+    unmatched = {owner_key(row[owner]): row for row in cache["tensor_allocations"] if owner in row}
     fields = ("offset", "layer_stride", "block_stride", "size")
     anonymous = []
     for raw in rows:
@@ -1214,7 +1216,9 @@ def _validate_raw_cache(worker: dict[str, Any]) -> None:
         names = raw.get(owner)
         if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
             raise ValueError("raw cache allocation lacks a valid layer list")
-        bound = unmatched.pop(tuple(names), None)
+        if len(set(names)) != len(names):
+            raise ValueError("raw cache allocation repeats a layer name")
+        bound = unmatched.pop(owner_key(names), None)
         if bound is None or any(
             raw.get(field) != bound.get(field) for field in fields if complete_plan or field in raw
         ):

@@ -1750,6 +1750,7 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
             selected["decode"],
             backend_version=backend_version,
             architecture=profile.architecture,
+            model=profile.model,
             kv_transfer=engine.kv_transfer,
             prefix_caching=(
                 engine.workers.prefill.kv_cache.prefix_caching,
@@ -1898,7 +1899,7 @@ class GroupedObservationError(ValueError):
     """A selected deployment contains conflicting observations of its own runtime."""
 
 
-def grouped_pd_observation(role, deployment, architecture=None):
+def grouped_pd_observation(role, deployment, architecture=None, model=None):
     from aisim import _runtime
 
     memory = deployment.resources.runtime_memory
@@ -1917,6 +1918,7 @@ def grouped_pd_observation(role, deployment, architecture=None):
             architecture,
             memory.model_dump_json(exclude={"provenance"}, exclude_none=True) if memory else None,
             (deployment.resources.max_num_tokens, deployment.resources.max_batch_size),
+            model,
         )
     except ValueError as error:
         raise GroupedObservationError(str(error)) from error
@@ -1956,6 +1958,7 @@ def grouped_pd_requirements(
     kv_transfer,
     prefix_caching=(False, False),
     architecture: str | None = None,
+    model: str | None = None,
 ) -> None:
     """Check a prefill and a decode FPM deployment with a grouped cache for P/D replay.
 
@@ -1967,7 +1970,7 @@ def grouped_pd_requirements(
         prefill_deployment,
         decode_deployment,
         prefix_caching=prefix_caching,
-        observe=partial(grouped_pd_observation, architecture=architecture),
+        observe=partial(grouped_pd_observation, architecture=architecture, model=model),
     ):
         raise ValueError(f"grouped FPM cache P/D requires prefill and decode deployments with {requirement}")
     grouped_pd_transfer_requirements(
