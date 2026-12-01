@@ -9,16 +9,14 @@
 //! <https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5>
 //! See THIRD_PARTY_NOTICES.md for upstream paths and the Apache-2.0 license.
 
+mod backend_names;
 mod heads;
 mod layout;
 mod registry;
 mod roster;
 mod transfer_widths;
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use heads::{Decoder, HeadGeometry, UniformAttention};
 use layout::Layouts;
@@ -519,10 +517,17 @@ pub(crate) struct Worker {
     #[serde(skip_serializing_if = "Option::is_none")]
     dp_rank: Option<u64>,
     phase: Option<String>,
+    // The old compact format lowercased these names. Keep them for configured backend selectors.
     backends: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    recorded_backend_sets: BTreeSet<Vec<String>>,
+    #[serde(skip)]
+    first_backend_names: Option<BTreeSet<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_version: Option<String>,
     // A repeated worker can narrow the possible first backend without changing its recorded packed hash.
     #[serde(skip)]
-    packed_backend_hash: Option<String>,
+    packed_backends: Option<Vec<String>>,
     // Older summaries can omit the phase boundaries between several workers' backend lists.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unphased_backend_sets: BTreeSet<Vec<String>>,
@@ -555,11 +560,39 @@ impl Worker {
             else {
                 return Vec::new();
             };
-            names.push(name.to_ascii_lowercase());
+            names.push(name.to_owned());
         }
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    fn with_backend_sets(sets: BTreeSet<Vec<String>>, unphased: bool) -> Self {
+        let first: BTreeSet<_> = sets.iter().flatten().cloned().collect();
+        let backends: Vec<_> = backend_names::folded(first.iter());
+        let unphased_backend_sets = if unphased && first.len() > 1 {
+            sets.iter()
+                .map(|s| backend_names::folded(s.iter()))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        Self {
+            backends,
+            recorded_backend_sets: sets,
+            first_backend_names: (!first.is_empty()).then_some(first),
+            unphased_backend_sets,
+            ..Default::default()
+        }
+    }
+
+    fn with_backends(value: &Value) -> Self {
+        let names = Self::names(value);
+        if names.is_empty() {
+            Self::default()
+        } else {
+            Self::with_backend_sets(BTreeSet::from([names]), false)
+        }
     }
 
     fn observed(rank: &Value, architecture: Option<&str>) -> Result<Self, AicError> {
@@ -671,10 +704,6 @@ impl Worker {
             tp_rank: rank["tp_rank"].as_u64(),
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
-            backends: Self::names(&rank["attention_backend"]),
-            packed_backend_hash: None,
-            unphased_backend_sets: BTreeSet::new(),
-            unphased_backend_union: false,
             gpu_cache_layout: layout.clone(),
             host_buffer: host,
             kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
@@ -707,6 +736,7 @@ impl Worker {
                         .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
                         .and_then(Value::as_bool)
                         == Some(false)),
+            ..Self::with_backends(&rank["attention_backend"])
         };
         if worker.is_bare_backend_list() {
             // Fresh raw evidence identifies this as one worker, even without its coordinates.
@@ -716,12 +746,17 @@ impl Worker {
     }
 
     fn is_bare_backend_list(&self) -> bool {
-        self.backends.len() > 1
+        self.first_backend_names
+            .as_ref()
+            .map_or(self.backends.len(), BTreeSet::len)
+            > 1
             && self.phase.is_none()
             && self.tp_rank.is_none()
             && self
                 == &Self {
                     backends: self.backends.clone(),
+                    recorded_backend_sets: self.recorded_backend_sets.clone(),
+                    first_backend_names: self.first_backend_names.clone(),
                     ..Self::default()
                 }
     }
@@ -775,6 +810,17 @@ impl Worker {
 
     fn combine(&mut self, other: &Self) -> Result<(), AicError> {
         self.metadata.merge(&other.metadata)?;
+        if let Some(first) = &mut self.first_backend_names {
+            first.retain(|name| other.could_be_first(name));
+        } else if let Some(first) = &other.first_backend_names {
+            self.first_backend_names = Some(
+                first
+                    .iter()
+                    .filter(|n| self.could_be_first(n))
+                    .cloned()
+                    .collect(),
+            );
+        }
         if self.backends.is_empty() {
             self.backends.clone_from(&other.backends);
         } else if !other.backends.is_empty() {
@@ -816,125 +862,86 @@ impl Worker {
         Ok(())
     }
 
-    fn hashes_for_packed_peer(&self) -> BTreeSet<Cow<'_, str>> {
-        if let Some(hash) = &self.packed_backend_hash {
-            return BTreeSet::from([Cow::Borrowed(hash.as_str())]);
-        }
-        if self.unphased_backend_sets.is_empty() {
-            return BTreeSet::from([Cow::Owned(self.backends.join(","))]);
-        }
-        let mut hashes: BTreeSet<_> = self
-            .unphased_backend_sets
-            .iter()
-            .map(|names| Cow::Owned(names.join(",")))
-            .collect();
-        // The old unphased summary does not bind these workers to the peer's
-        // GPU layout. A worker using a layer-outer layout hashes its first backend.
-        if layout::possible_gpu(self) & layout::LAYER_FIRST != 0 {
-            hashes.extend(
-                self.backends
-                    .iter()
-                    .map(|name| Cow::Borrowed(name.as_str())),
-            );
-        }
-        hashes
+    fn could_be_first(&self, name: &str) -> bool {
+        self.first_backend_names.as_ref().map_or_else(
+            || {
+                self.backends.is_empty()
+                    || self.backends.iter().any(|s| s.eq_ignore_ascii_case(name))
+            },
+            |first| first.contains(name),
+        )
     }
 
-    fn legacy_union_can_hash_to(&self, hash: &str) -> bool {
-        if !self.unphased_backend_union {
-            return false;
-        }
-        // Any sorted subset could have belonged to one worker. Match the joined hash key
-        // directly, preserving commas in custom names without enumerating subsets.
-        let mut suffixes = BTreeSet::from([hash]);
-        for name in &self.backends {
-            let mut next = Vec::new();
-            for suffix in &suffixes {
-                if let Some(rest) = suffix.strip_prefix(name.as_str()) {
-                    if rest.is_empty() {
-                        return true;
-                    }
-                    if let Some(rest) = rest.strip_prefix(',') {
-                        next.push(rest);
-                    }
-                }
+    fn excludes_first(&self, peer: &Self, checked: bool) -> bool {
+        if checked {
+            if let Some(first) = &self.first_backend_names {
+                return !first.iter().any(|name| peer.could_be_first(name));
             }
-            suffixes.extend(next);
-        }
-        false
-    }
-
-    // Two old writers may have lost different worker boundaries. The Push hash joins sorted
-    // backend names with unescaped commas, so even disjoint name sets can have a common key.
-    fn legacy_unions_overlap(&self, peer: &Self) -> bool {
-        if !(self.unphased_backend_union && peer.unphased_backend_union)
-            || !self
-                .backends
-                .iter()
-                .chain(&peer.backends)
-                .any(|s| s.contains(','))
-        {
-            return false;
-        }
-        fn parts(names: &[String]) -> Vec<Vec<&str>> {
-            names.iter().map(|name| name.split(',').collect()).collect()
-        }
-        let left = parts(&self.backends);
-        let right = parts(&peer.backends);
-        let mut pending = vec![(0_usize, 0_usize, 0_usize, 0_usize)];
-        let mut visited = BTreeSet::new();
-        while let Some(pos @ (i, a, j, b)) = pending.pop() {
-            let (Some(l), Some(r)) = (left.get(i), right.get(j)) else {
-                continue;
-            };
-            if !visited.insert(pos) {
-                continue;
-            }
-            // A subset can omit a whole name, but never a component inside a name.
-            if a == 0 {
-                pending.push((i + 1, 0, j, b));
-            }
-            if b == 0 {
-                pending.push((i, a, j + 1, 0));
-            }
-            if l[a] == r[b] {
-                let left_end = a + 1 == l.len();
-                let right_end = b + 1 == r.len();
-                if left_end && right_end {
-                    return true;
-                }
-                let (i, a) = if left_end { (i + 1, 0) } else { (i, a + 1) };
-                let (j, b) = if right_end { (j + 1, 0) } else { (j, b + 1) };
-                pending.push((i, a, j, b));
+            if let Some(first) = &peer.first_backend_names {
+                return !first.iter().any(|name| self.could_be_first(name));
             }
         }
-        false
-    }
-
-    fn excludes_backend(&self, peer: &Self, packed: bool) -> bool {
-        if self.backends.is_empty() || peer.backends.is_empty() {
-            return false;
-        }
-        if packed
-            && (self.backends.len() > 1
-                || peer.backends.len() > 1
-                || self.packed_backend_hash.is_some()
-                || peer.packed_backend_hash.is_some())
-        {
-            let local = self.hashes_for_packed_peer();
-            let remote = peer.hashes_for_packed_peer();
-            local.is_disjoint(&remote)
-                && !remote
-                    .iter()
-                    .any(|hash| self.legacy_union_can_hash_to(hash))
-                && !local.iter().any(|hash| peer.legacy_union_can_hash_to(hash))
-                && !self.legacy_unions_overlap(peer)
-        } else {
-            !self
+        !self.backends.is_empty()
+            && !peer.backends.is_empty()
+            && !self
                 .backends
                 .iter()
                 .any(|name| peer.backends.contains(name))
+    }
+
+    fn packed_keys(&self) -> Vec<backend_names::Key<'_>> {
+        use backend_names::Key;
+        let exact = !self.recorded_backend_sets.is_empty();
+        let sets = if exact {
+            &self.recorded_backend_sets
+        } else {
+            &self.unphased_backend_sets
+        };
+        let mut keys = if sets.is_empty() {
+            vec![Key {
+                names: self.packed_backends.as_ref().unwrap_or(&self.backends),
+                exact: false,
+                subset: self.unphased_backend_union,
+            }]
+        } else {
+            sets.iter()
+                .map(|names| Key {
+                    names,
+                    exact,
+                    subset: false,
+                })
+                .collect()
+        };
+        // An unidentified historical peer could use a layer-outer layout and hash its first backend.
+        if !self.unphased_backend_sets.is_empty()
+            && layout::possible_gpu(self) & layout::LAYER_FIRST != 0
+        {
+            if let Some(first) = &self.first_backend_names {
+                keys.extend(first.iter().map(|n| Key {
+                    names: std::slice::from_ref(n),
+                    exact: true,
+                    subset: false,
+                }));
+            } else {
+                keys.extend(self.backends.iter().map(|n| Key {
+                    names: std::slice::from_ref(n),
+                    exact: false,
+                    subset: false,
+                }));
+            }
         }
+        keys
+    }
+
+    fn excludes_packed(&self, peer: &Self) -> bool {
+        if self.backends.is_empty() || peer.backends.is_empty() {
+            return false;
+        }
+        let remote = peer.packed_keys();
+        !self
+            .packed_keys()
+            .iter()
+            .any(|key| remote.iter().any(|other| key.overlaps(other)))
     }
 
     fn accepts_layout(
@@ -1197,15 +1204,7 @@ impl NixlIdentity {
         }
         let engine = |row: &'a Value| {
             let runtime = &row["runtime"];
-            let version = runtime["version"]
-                .as_str()
-                .or(row["backend_version"].as_str())
-                .or_else(|| source?["runtime"]["version"].as_str())
-                .or_else(|| source?["backend_version"].as_str())?;
-            if !matches!(
-                FpmRuntimeMemoryConfig::modeled_release(version),
-                "0.31.0" | "0.32.0" | "0.33.0"
-            ) || !matches!(row["phase"].as_str(), Some("prefill" | "decode"))
+            if !matches!(row["phase"].as_str(), Some("prefill" | "decode"))
                 || !(row["tp_rank"].is_null() || row["tp_rank"].is_u64())
                 || ["framework", "name"]
                     .iter()
@@ -1219,13 +1218,23 @@ impl NixlIdentity {
                 field(row, "bundle_sha256")?,
                 row["phase"].as_str()?,
                 row["dp_rank"].as_u64()?,
-                version,
             ))
         };
         let mut broadcasts = BTreeMap::<_, Layouts>::new();
         let mut workers = Vec::new();
+        let mut versions = BTreeMap::new();
         for row in records.filter(|r| r["kind"] != "scheduler") {
             let mut worker = Worker::observed(row, architecture)?;
+            let engine = engine(row);
+            let installed = row["runtime"]["version"].as_str().filter(|s| known(s));
+            if let (Some(id), Some(version)) = (engine, installed) {
+                record(
+                    versions.entry(id).or_default(),
+                    Some(version),
+                    "vllm_version",
+                )?;
+                worker.runtime_version = Some(version.to_owned());
+            }
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
                     .gpu_cache_layout
@@ -1238,7 +1247,16 @@ impl NixlIdentity {
             }
             // Stock EngineCore broadcasts one GPU layout to every TP worker in its executor.
             // A different phase, DP engine or capture cannot supply that fact.
-            let key = engine(row);
+            let version = installed
+                .or(row["backend_version"].as_str())
+                .or_else(|| source?["runtime"]["version"].as_str())
+                .or_else(|| source?["backend_version"].as_str());
+            let key = engine.zip(version.filter(|v| {
+                matches!(
+                    FpmRuntimeMemoryConfig::modeled_release(v),
+                    "0.31.0" | "0.32.0" | "0.33.0"
+                )
+            }));
             if let (Some(key), Some(layout)) = (key, &worker.gpu_cache_layout) {
                 let saved = broadcasts.entry(key).or_insert_with(|| layout.clone());
                 if saved != layout {
@@ -1384,6 +1402,30 @@ impl NixlIdentity {
             data["runtime_framework_version"].as_str(),
             "vllm_version",
         )
+    }
+
+    fn checked_backend_sets(worker: &Worker) -> Result<BTreeSet<String>, AicError> {
+        let sets = &worker.recorded_backend_sets;
+        let first: BTreeSet<_> = sets.iter().flatten().cloned().collect();
+        if sets.iter().any(|set| {
+            set.is_empty()
+                || set.windows(2).any(|p| p[0] >= p[1])
+                || set
+                    .iter()
+                    .any(|n| !known(n) || n.eq_ignore_ascii_case("auto"))
+        }) || backend_names::folded(first.iter()) != worker.backends
+            || if worker.unphased_backend_sets.is_empty() {
+                sets.len() != 1 && worker.backends.len() > 1
+            } else {
+                sets.iter()
+                    .map(|s| backend_names::folded(s.iter()))
+                    .collect::<BTreeSet<_>>()
+                    != worker.unphased_backend_sets
+            }
+        {
+            return Err(roster::invalid());
+        }
+        Ok(first)
     }
 
     fn observation(
@@ -1537,7 +1579,17 @@ impl NixlIdentity {
                 })?;
                 worker.backends.sort_unstable();
                 worker.backends.dedup();
-                worker.unphased_backend_union = worker.is_bare_backend_list();
+                worker.unphased_backend_union =
+                    worker.recorded_backend_sets.is_empty() && worker.is_bare_backend_list();
+                if !worker.recorded_backend_sets.is_empty() {
+                    let recorded = Self::checked_backend_sets(&worker)?;
+                    worker.first_backend_names = Some(recorded);
+                }
+                record(
+                    &mut self.version,
+                    worker.runtime_version.as_deref(),
+                    "vllm_version",
+                )?;
                 if !worker.unphased_backend_sets.is_empty()
                     && (worker.phase.is_some()
                         || worker.tp_rank.is_some()
@@ -1578,8 +1630,7 @@ impl NixlIdentity {
                 self.workers
                     .extend(names.iter().enumerate().map(|(i, name)| Worker {
                         phase: Some(if i < prefill { "prefill" } else { "decode" }.to_owned()),
-                        backends: Worker::names(name),
-                        ..Default::default()
+                        ..Worker::with_backends(name)
                     }));
             } else if let Some(width) = v1_phase_width.and_then(|n| usize::try_from(n).ok()) {
                 if width == 0
@@ -1596,35 +1647,22 @@ impl NixlIdentity {
                         Worker {
                             phase: (names.len() > width)
                                 .then(|| if i < width { "prefill" } else { "decode" }.to_owned()),
-                            backends: Worker::names(name),
-                            ..Default::default()
+                            ..Worker::with_backends(name)
                         }
                     }));
             } else {
                 // Without phase boundaries a worker may belong to another phase. Only an
                 // exclusion shared by all possible workers is definitive.
-                let mut possibilities = Vec::new();
-                let mut packed = BTreeSet::new();
+                let mut sets = BTreeSet::new();
                 for name in names {
                     let recorded = Worker::names(name);
                     if recorded.is_empty() {
-                        possibilities.clear();
-                        packed.clear();
+                        sets.clear();
                         break;
                     }
-                    possibilities.extend(recorded.iter().cloned());
-                    packed.insert(recorded);
+                    sets.insert(recorded);
                 }
-                possibilities.sort_unstable();
-                possibilities.dedup();
-                if possibilities.len() <= 1 {
-                    packed.clear();
-                }
-                self.workers.push(Worker {
-                    backends: possibilities,
-                    unphased_backend_sets: packed,
-                    ..Default::default()
-                });
+                self.workers.push(Worker::with_backend_sets(sets, true));
             }
         }
         if let Some(artifacts) = entry["artifacts"].as_array() {
@@ -2336,9 +2374,14 @@ impl NixlIdentity {
         {
             if let Some(matched) = worker.coordinate(single_dp).and_then(|k| by_rank.get(&k)) {
                 let packed = (!worker.backends.is_empty() && worker.backends != matched.backends)
-                    .then(|| worker.backends.join(","));
+                    .then(|| worker.backends.clone());
+                let recorded = std::mem::take(&mut worker.recorded_backend_sets);
+                let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
-                worker.packed_backend_hash = packed;
+                if had_names {
+                    worker.recorded_backend_sets = recorded;
+                }
+                worker.packed_backends = packed;
             }
         }
         Ok(identity)
@@ -2847,13 +2890,13 @@ impl NixlIdentity {
         let check_hash = push && self.metadata.enforce_handshake_compat != Some(false);
         let excludes_backend = |p: &Worker, d: &Worker| {
             if !check_hash {
-                return p.excludes_backend(d, false);
+                return p.excludes_first(d, false);
             }
             let only_mla = p.single_head_mla && d.single_head_mla;
             let common = layout::push_gpu(p, only_mla) & layout::push_gpu(d, only_mla);
             common != 0
-                && (common & layout::LAYER_FIRST == 0 || p.excludes_backend(d, false))
-                && (common & layout::BLOCK_FIRST == 0 || p.excludes_backend(d, true))
+                && (common & layout::LAYER_FIRST == 0 || p.excludes_first(d, true))
+                && (common & layout::BLOCK_FIRST == 0 || p.excludes_packed(d))
         };
         if incompatible(&excludes_backend) {
             return Some((
@@ -2930,9 +2973,7 @@ impl NixlIdentity {
                 .chain(&decode.rosters)
                 .map(Vec::as_slice)
                 .collect();
-            if !roster::backends_fit(&rosters, tp as usize, |worker, slot| {
-                worker.tp_rank.is_none_or(|rank| rank == slot as u64)
-            }) {
+            if !roster::handoff_backends_fit(&rosters, tp as usize, check_hash) {
                 return Some((
                     "attention_backend",
                     "prefill workers".into(),

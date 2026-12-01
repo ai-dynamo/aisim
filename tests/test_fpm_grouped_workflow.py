@@ -3022,6 +3022,129 @@ def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version
             assert requirement(unrelated, compact=compact) is None
 
 
+@pytest.mark.parametrize("form", ["raw", "compact", "historical"])
+def test_grouped_push_every_dp_peer_at_a_tp_rank_needs_a_common_first_backend(form):
+    from aisim import _runtime
+
+    def observe(phase, backends):
+        rows = [
+            {
+                "kind": "worker",
+                "phase": phase,
+                "tp_rank": 0,
+                "dp_rank": dp,
+                "attention_backend": names,
+                "cache": {"kv_cache_layout": "LBHNC"},
+                "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            }
+            for dp, names in enumerate(backends)
+        ]
+        data = {
+            "source": "runtime_observations",
+            "rank_capacities": [{"phase": phase} for _ in rows],
+            "artifacts": [{"evidence": r} for r in rows],
+        }
+        if form != "raw":
+            compact = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            if form == "historical":
+                for w in compact:
+                    w.pop("recorded_backend_sets", None)
+            del data["artifacts"]
+            data["worker_observations"] = compact
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps(data), None, "auto"), ("bf16", None, None, len(rows)), 1
+        )
+
+    for names in (None, ["Fast", "FAST"]):
+        d = observe("decode", [names])
+        assert (observe("prefill", ["Fast", "FAST"]).requirement(d) is None) == (form == "historical")
+        assert observe("prefill", ["Fast", "Fast"]).requirement(d) is None
+        assert "attention_backend" in observe("prefill", ["Fast", "Foreign"]).requirement(d)
+
+
+def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
+    from aisim import _runtime
+
+    def measured(phase, names):
+        worker = {
+            "kind": "worker",
+            "phase": phase,
+            "tp_rank": 0,
+            "dp_rank": 0,
+            "attention_backend": names,
+            "cache": {"kv_cache_layout": "BLHNC"},
+            "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+        }
+        evidence = {
+            "source": "runtime_observations",
+            "rank_capacities": [{"phase": phase}],
+            "artifacts": [{"evidence": worker}],
+        }
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"), ("bf16", None, None, 1), 1)
+
+    p = measured("prefill", ["Z", "a,b"])
+    assert p.requirement(measured("decode", ["Z,a", "b"])) is None
+    assert "attention_backend" in p.requirement(measured("decode", ["Z,a", "c"]))
+
+
+@pytest.mark.parametrize("form", ["raw", "compact", "historical", "legacy-list"])
+def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(form):
+    from aisim import _runtime
+
+    def observed(phase, names, layout="BLHNC", *, selector="auto", enforce=True, form=form):
+        transfer = {
+            "kv_connector": "NixlPushConnector",
+            "kv_connector_extra_config": {"enforce_handshake_compat": enforce},
+        }
+        worker = {
+            "kind": "worker",
+            "phase": phase,
+            "tp_rank": 0,
+            "dp_rank": 0,
+            "attention_backend": names,
+            "cache": {"kv_cache_layout": layout},
+            "resolved_config": {"kv_transfer_config": transfer},
+        }
+        data = {"artifacts": [{"evidence": worker}]}
+        if form in ("compact", "historical"):
+            rows = json.loads(_runtime.nixl_worker_observations(json.dumps(data)))
+            assert rows[0]["recorded_backend_sets"] == [sorted(set(names))]
+            if form == "historical":
+                rows[0].pop("recorded_backend_sets")
+                # Reopening and projecting a former summary cannot restore its spelling.
+                rows = json.loads(
+                    _runtime.nixl_worker_observations(json.dumps({"worker_observations": rows, "artifacts": []}))
+                )
+                assert "recorded_backend_sets" not in rows[0]
+            data = {"worker_observations": rows}
+        if form == "legacy-list":
+            data = {"worker_attention_backends": [names], "runtime_settings": {"kv_transfer_config": transfer}}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, selector))
+
+    def requirement(left, right, **kwargs):
+        return observed("prefill", left, **kwargs).requirement(observed("decode", right, **kwargs))
+
+    historical = form == "historical"
+    # The legacy-list format has no GPU layout of its own, so both peers may hash their first name.
+    assert (requirement(["Fast", "INDEXER"], ["FAST", "INDEXER"]) is None) == (historical or form == "legacy-list")
+    assert (requirement(["fast"], ["Fast"], selector="FAST") is None) == historical
+    assert requirement(["Fast"], ["Fast"], selector="fast") is None
+    assert requirement(["Fast"], ["FAST"], enforce=False) is None
+    assert (requirement(["Fast"], ["FAST"], layout="LBHNC") is None) == historical
+    assert requirement(["Z", "a,b"], ["Z,a", "b"]) is None
+    assert "attention_backend" in requirement(["Z", "a,b"], ["Z,a", "c"])
+    if historical:
+        shared = ["Shared,Custom"]
+        assert "attention_backend" in requirement([*shared, "Kv,Index"], [*shared, "Index,Kv"])
+        assert requirement([*shared, "Kv,Index"], [*shared, "KV,index"]) is None
+    # A known packed peer also tests the legacy list's original case and sort order.
+    left = observed("prefill", ["Z", "a,b"], form="raw")
+    assert left.requirement(observed("decode", ["Z,a", "b"])) is None
+    assert "attention_backend" in left.requirement(observed("decode", ["Z,a", "c"]))
+    mixed = observed("prefill", ["Fast", "INDEXER"], form="raw")
+    assert (mixed.requirement(observed("decode", ["FAST", "INDEXER"])) is None) == historical
+
+
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(version):
     from aisim import _runtime
@@ -3049,7 +3172,9 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
             assert "attention_backend" in requirement(names, peer)
     # Older projections could flatten the two workers into one anonymous list. Their
     # bytes also represent one unlabelled worker that actually saw all three backends.
-    historical = {key: value for key, value in compact[0].items() if key != "unphased_backend_sets"}
+    historical = {
+        key: value for key, value in compact[0].items() if key not in ("unphased_backend_sets", "recorded_backend_sets")
+    }
     peer = {"worker_observations": [historical]}
     for names in (["A", "B"], ["A", "C"], ["A", "B", "C"], ["A,B", "C"]):
         assert requirement(names, peer) is None

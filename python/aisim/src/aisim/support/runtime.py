@@ -395,6 +395,16 @@ def _worker_attention_backends(evidence: dict[str, Any]) -> list:
     ]
 
 
+# The original v2 compact writer retained lowercase backend selectors and omitted the installed worker version.
+_LATER_WORKER_FIELDS = ("recorded_backend_sets", "runtime_version")
+
+
+def _old_worker_projection(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and not any(key in row for key in _LATER_WORKER_FIELDS) for row in rows
+    )
+
+
 def _worker_observations(
     evidence: dict[str, Any],
     architecture: str | None = None,
@@ -402,6 +412,7 @@ def _worker_observations(
     checkpoint: Path | None = None,
     kv_cache_bytes: int | None = None,
     cache_groups: list[dict[str, Any]] | None = None,
+    old_projection: bool = False,
 ) -> list:
     from aisim import _runtime
 
@@ -417,7 +428,7 @@ def _worker_observations(
             launch = {**record["launch"], "model_config": {**reference, "path": str(checkpoint)}}
             record = {**record, "launch": launch}
         records.append({**item, "evidence": record})
-    return json.loads(
+    workers = json.loads(
         _runtime.nixl_worker_observations(
             json.dumps({**evidence, "artifacts": records}),
             architecture,
@@ -425,6 +436,11 @@ def _worker_observations(
             json.dumps(cache_groups) if cache_groups is not None else None,
         )
     )
+    if old_projection:
+        for worker in workers:
+            for key in _LATER_WORKER_FIELDS:
+                worker.pop(key, None)
+    return workers
 
 
 def _worker_observation_digest(
@@ -470,7 +486,9 @@ def _probe_sources(index: Path, evidence: dict[str, Any], digests: dict[Path, st
     ]
 
 
-def _observed_transfer_settings(evidence: dict[str, Any], *, schema: str, inventory: dict[str, Any]) -> dict[str, Any]:
+def _observed_transfer_settings(
+    evidence: dict[str, Any], *, schema: str, inventory: dict[str, Any], old_projection: bool = False
+) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
     sections = {"model_config": ("model", "dtype"), "cache_config": ("cache_dtype",)}
@@ -494,6 +512,7 @@ def _observed_transfer_settings(evidence: dict[str, Any], *, schema: str, invent
             checkpoint=staged if staged.is_file() else None,
             kv_cache_bytes=inventory["observed_resources"]["runtime_memory"]["kv_cache_bytes"],
             cache_groups=inventory["observed_resources"]["cache_groups"],
+            old_projection=old_projection,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -695,6 +714,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 evidence,
                 source_references="observation_provenance" in finalized,
                 observation_format=finalized.get("observation_provenance", "source_references"),
+                saved_manifest=finalized,
             )
             actual = request.profile_deployment().resources.model_dump(mode="json")
             if _ordered_runtime_evidence(actual) != _ordered_runtime_evidence(expected):
@@ -741,7 +761,12 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             manifest["source_artifacts"], key=_json
         ) != sorted(_probe_sources(index, result["provenance"], covered), key=_json):
             raise ValueError("runtime probe provenance differs from its immutable source artifacts")
-        fresh = _observed_transfer_settings(result["provenance"], schema=manifest["schema_version"], inventory=manifest)
+        fresh = _observed_transfer_settings(
+            result["provenance"],
+            schema=manifest["schema_version"],
+            inventory=manifest,
+            old_projection=_old_worker_projection(saved.get("worker_observations", [])),
+        )
         if "worker_observations" in saved and "worker_observations" in fresh:
             for sample in (saved, fresh):
                 sample["worker_observations"].sort(key=_json)

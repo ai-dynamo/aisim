@@ -109,11 +109,14 @@ For a measured deployment, the literal `ModelConfig.model` and
 `CacheConfig.cache_dtype` enter the handshake. The installed vLLM version must match the modeled release. The handshake
 compares the full installed version strings, including any local build suffix.
 Grouped prefix caching also requires the full recorded version to match its profile row.
-The probe records backend names per TP rank. It sorts mixed layers, so the
-first registered backend is unknown. Two disjoint sets cannot match through
-either the first backend or the packed transfer's joined names. For block-outer
-Push peers with handshake compatibility enabled, the complete sorted sets
-must agree. A complete anonymous phase retains one slot per worker, including unknown backends.
+The probe records each TP worker's attention backend names. Its sorted list of
+mixed layers leaves the first registered backend unknown. For a checked Push
+handoff, a layer-outer worker hashes the first backend name. A block-outer worker
+hashes the complete list sorted by the original case-sensitive names and joined
+with unescaped commas. For example, `["A", "B,C"]` and `["A,B", "C"]` both
+produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different
+hashes. Older compact records lowercased these names. A match that depends on
+their original capitalization remains possible. A complete anonymous phase retains one slot per worker, including unknown backends.
 When a collected launch is bound to a single role, selecting its deployment
 for the other role produces an error. In historical shared deployments, a
 worker with no recorded phase can supply evidence for either role. A worker

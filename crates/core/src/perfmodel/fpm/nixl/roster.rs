@@ -2805,6 +2805,77 @@ pub(super) fn workers_fit(rosters: &[&[Worker]]) -> bool {
     }
 }
 
+/// All DP routes at one TP rank must admit the same checked Push hash.
+pub(super) fn handoff_backends_fit(rosters: &[&[Worker]], slots: usize, check_hash: bool) -> bool {
+    let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
+    if !check_hash {
+        return backends_fit(rosters, slots, at_slot);
+    }
+    let workers = rosters.iter().flat_map(|r| r.iter());
+    let mut first = BTreeSet::new();
+    let mut packed = BTreeSet::new();
+    for w in workers {
+        let layouts = super::layout::possible_gpu(w);
+        if layouts & super::layout::LAYER_FIRST != 0 {
+            if let Some(observed) = &w.first_backend_names {
+                first.extend(observed.iter());
+            } else {
+                first.extend(&w.backends);
+            }
+        }
+        if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
+            packed.extend(w.packed_keys());
+        }
+    }
+    let mut choices = Vec::new();
+    for roster in rosters {
+        let mut row = Vec::new();
+        for w in *roster {
+            let mut names = Vec::new();
+            if !w.backends.is_empty() {
+                let layouts = super::layout::possible_gpu(w);
+                if layouts & super::layout::LAYER_FIRST != 0 {
+                    names.extend(
+                        first
+                            .iter()
+                            .filter(|n| w.could_be_first(n))
+                            .map(|n| format!("first:{n}")),
+                    );
+                }
+                if layouts & super::layout::BLOCK_FIRST != 0 {
+                    let own = w.packed_keys();
+                    // A lossy candidate can stand for several incompatible exact strings.
+                    // Only workers lacking an exact spelling can share that anonymous candidate.
+                    names.extend(
+                        packed
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, k)| {
+                                own.iter().any(|a| (!a.exact || k.exact) && a.overlaps(k))
+                            })
+                            .map(|(i, _)| format!("packed:{i}")),
+                    );
+                }
+                if names.is_empty() {
+                    return false;
+                }
+            }
+            row.push(Worker {
+                backends: names,
+                tp_rank: w.tp_rank,
+                dp_rank: w.dp_rank,
+                ..Default::default()
+            });
+        }
+        choices.push(row);
+    }
+    backends_fit(
+        &choices.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        slots,
+        at_slot,
+    )
+}
+
 /// Each slot needs one possible initialized backend. On one deployment a slot is a physical
 /// TP/DP worker. Across a handoff it is a TP rank shared by every routable DP peer.
 pub(super) fn backends_fit(
@@ -2901,7 +2972,7 @@ pub(super) fn backends_fit(
             }
             if !can_pair(a, b, |x, y| {
                 (x.tp_rank.is_none() || y.tp_rank.is_none() || x.tp_rank == y.tp_rank)
-                    && !x.excludes_backend(y, false)
+                    && !x.excludes_first(y, false)
             }) {
                 return false;
             }

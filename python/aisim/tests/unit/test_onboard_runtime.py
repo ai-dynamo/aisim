@@ -4533,6 +4533,54 @@ def _finalized(tmp_path, capsys, request, root):
     return SupportRequest.from_yaml(target / "request.yaml")
 
 
+def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(tmp_path, capsys, monkeypatch):
+    from aisim.support import runtime
+
+    project = runtime._worker_observations
+    with monkeypatch.context() as old:
+        old.setattr(runtime, "_worker_observations", lambda *a, **kw: project(*a, **{**kw, "old_projection": True}))
+        _, draft, _, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
+        final = _finalized(tmp_path, capsys, draft, root)
+    assert runtime.verify_runtime_profile(draft)["status"] == "complete"
+    assert runtime.verify_runtime_profile(final) is None
+    manifest = runtime.runtime_probe_manifest(draft)
+    rows = manifest["nixl_observation"]["worker_observations"]
+    assert all("recorded_backend_sets" not in row and "runtime_version" not in row for row in rows)
+    rows[0]["backends"] = ["altered"]
+    draft.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+    with pytest.raises(ValueError, match="saved NIXL settings differ"):
+        runtime.verify_runtime_profile(draft)
+
+
+def test_identified_detached_workers_retain_their_installed_version():
+    from aisim import _runtime
+
+    worker = {
+        "kind": "worker",
+        "phase": "prefill",
+        "dp_rank": 0,
+        "configuration": "tp2",
+        "attempt_id": "run",
+        "bundle_sha256": "b" * 64,
+        "runtime": {"name": "vllm", "version": "0.33.1"},
+    }
+    sibling = {**worker, "tp_rank": 1}
+
+    def project(*rows):
+        return json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+
+    with pytest.raises(ValueError, match="vllm_version conflicts"):
+        project(worker, {**sibling, "runtime": {"name": "vllm", "version": "0.33.0"}})
+    rows = project(worker, sibling)
+    assert [r["runtime_version"] for r in rows] == ["0.33.1", "0.33.1"]
+    evidence = (json.dumps({"worker_observations": rows}), None, "auto")
+    with pytest.raises(ValueError, match="observed vllm_version"):
+        _runtime.GroupedPdObservation("prefill", evidence, ("bf16", "0.33.0", None, 2), 2)
+    for r in (worker, sibling):
+        del r["attempt_id"]
+    assert all("runtime_version" not in r for r in project(worker, sibling))
+
+
 def test_a_finalized_profile_without_the_group_marks_verifies(tmp_path, capsys, monkeypatch):
     from aisim.support.runtime import verify_runtime_profile
 

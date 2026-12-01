@@ -652,6 +652,7 @@ def _check_replay(path: Path, original: SupportRequest, collection: dict[str, An
             verified_manifest,
             source_references="observation_provenance" in manifest,
             observation_format=manifest.get("observation_provenance", "source_references"),
+            saved_manifest=manifest,
         )
         actual_resources = request.profile_deployment().resources.model_dump(mode="json")
         if _ordered_runtime_evidence(actual_resources) != _ordered_runtime_evidence(expected_resources):
