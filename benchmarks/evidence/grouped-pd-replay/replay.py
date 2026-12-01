@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+TRACE_NAMES = ("warm", "cold", "kimi")
 WALL = {"wall_time_ms", "processed_tokens_per_s", "processed_output_tokens_per_s"}
 STAGE_SOURCES = {
     "aggregate": ("48d70f8ce", "366606e69", "178c225c8", "1fd677fe6", "4c830ee59"),
@@ -50,7 +51,7 @@ def prepare(root, checkout):
     import pyarrow.parquet as pq
 
     root.mkdir(parents=True, exist_ok=True)
-    for name in ("warm", "cold", "kimi"):
+    for name in TRACE_NAMES:
         with gzip.open(HERE / f"inputs/{name}.jsonl.gz", "rb") as src, (root / f"{name}.jsonl").open("wb") as dst:
             shutil.copyfileobj(src, dst)
     checkpoint = root / "checkpoint"
@@ -291,11 +292,47 @@ def verify_stages(suite, name, payload, row, predictions, short_masks, diagnosti
         raise ValueError(error)
 
 
+def verify_workload_inputs(manifest):
+    traces = manifest.get("traces")
+    if not isinstance(traces, dict) or traces.keys() != set(TRACE_NAMES):
+        raise ValueError("workload trace inventory differs")
+    files = ["checkpoint.json", "configs.json.gz", "forward-timings.json.gz", "short.json.gz"]
+    files.extend(f"{name}.jsonl.gz" for name in TRACE_NAMES)
+    for filename in files:
+        if f"inputs/{filename}" not in manifest["hashes"]:
+            raise ValueError(f"missing workload file checksum for {filename}")
+
+    for name, trace in traces.items():
+        filename = f"inputs/{name}.jsonl.gz"
+        if not isinstance(trace, dict) or trace.get("file") != filename:
+            raise ValueError(f"workload trace file differs for {name}")
+        checksum = hashlib.sha256()
+        requests = 0
+        with gzip.open(HERE / filename, "rb") as stream:
+            for line in stream:
+                checksum.update(line)
+                requests += 1
+        if checksum.hexdigest() != trace.get("uncompressed_sha256"):
+            raise ValueError(f"uncompressed workload digest differs for {name}")
+        if type(trace.get("requests")) is not int or trace["requests"] != requests:
+            raise ValueError(f"workload request count differs for {name}")
+
+    with gzip.open(HERE / "inputs/short.json.gz", "rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != manifest.get("native_short_input_sha256"):
+            raise ValueError("uncompressed workload digest differs for the short inputs")
+    timings = read(HERE / "inputs/forward-timings.json.gz")
+    rows = timings["rows"]
+    counts = (timings["metadata"].get("row_count"), manifest["portable_forward_fixture"].get("rows_per_version"))
+    if not isinstance(rows, list) or any(type(count) is not int or count != len(rows) for count in counts):
+        raise ValueError("forward timing row count differs from the recorded fixture")
+
+
 def verify(_args):
     manifest = read(HERE / "manifest.json")
     for name, expected in manifest["hashes"].items():
         if hashlib.sha256((HERE / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"file digest differs for {name}")
+    verify_workload_inputs(manifest)
     results = read(HERE / "predictions.json.gz")
     comparisons = read(HERE / "comparisons.json.gz")
     diagnostics = read(HERE / "controls/stage-diagnostics.json")["cases"]

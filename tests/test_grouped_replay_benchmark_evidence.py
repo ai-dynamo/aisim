@@ -117,6 +117,97 @@ def test_rehashed_evidence_must_still_match_the_recorded_runs(tmp_path, file, fa
     assert error in result.stderr
 
 
+@pytest.mark.parametrize("filename", ["kimi.jsonl.gz", "short.json.gz"])
+@pytest.mark.parametrize("edit", [False, True])
+def test_recompressed_workload_matches_the_recorded_bytes(tmp_path, filename, edit):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    path = copied / "inputs" / filename
+    payload = gzip.decompress(path.read_bytes())
+    if edit and filename == "kimi.jsonl.gz":
+        changed = payload.replace(b'"output_length": 7', b'"output_length": 2', 1)
+        assert changed != payload and len(changed) == len(payload)
+        payload = changed
+    elif edit:
+        payload += b"\n"
+    path.write_bytes(gzip.compress(payload, compresslevel=1, mtime=1))
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["hashes"]["inputs/" + filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    if edit:
+        assert result.returncode == 1
+        assert "uncompressed workload digest differs" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing trace", "wrong path", "missing file and checksum", "wrong count", "missing raw checksum"],
+)
+def test_verify_requires_the_recorded_trace_and_request_count(tmp_path, fault):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    trace = manifest["traces"]["warm"]
+    if fault == "missing trace":
+        del manifest["traces"]["warm"]
+    elif fault == "wrong path":
+        trace["file"] = manifest["traces"]["cold"]["file"]
+    elif fault == "missing file and checksum":
+        (copied / trace["file"]).unlink()
+        del manifest["hashes"][trace["file"]]
+    elif fault == "wrong count":
+        trace["requests"] -= 1
+    else:
+        del trace["uncompressed_sha256"]
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "workload" in result.stderr
+
+
+@pytest.mark.parametrize("filename", ["inputs/checkpoint.json", "inputs/forward-timings.json.gz"])
+def test_verify_requires_the_packaged_replay_input(tmp_path, filename):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    (copied / filename).unlink()
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    del manifest["hashes"][filename]
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "missing workload file checksum" in result.stderr
+
+
+@pytest.mark.parametrize("refresh_row_count", [False, True])
+def test_verify_checks_the_number_of_archived_forward_timings(tmp_path, refresh_row_count):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    filename = "inputs/forward-timings.json.gz"
+    path = copied / filename
+    timings = json.loads(gzip.decompress(path.read_bytes()))
+    timings["rows"].pop()
+    if refresh_row_count:
+        timings["metadata"]["row_count"] = len(timings["rows"])
+    path.write_bytes(gzip.compress(json.dumps(timings).encode(), mtime=0))
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["hashes"][filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "forward timing row count differs" in result.stderr
+
+
 def test_short_matrix_verifies_without_separate_cli_runs():
     result = subprocess.run([sys.executable, EVIDENCE / "replay.py", "verify"], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
