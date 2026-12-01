@@ -21,6 +21,7 @@ import stat
 import statistics
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -1403,6 +1404,85 @@ def test_discarded_prefill_reserves_completed_lengths_in_a_shared_origin(
         chunks.append([[first_end, later_end - first_end]])
         variances.append(0)
     _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+@pytest.mark.parametrize(("pair", "later", "valid"), [(256, 256, False), (256, 0, True), (0, 256, True)])
+def test_discarded_prefill_repeated_group_keeps_its_split_chunk_lengths(tmp_path, repeats, pair, later, valid):
+    extra = [100, 104, 108, 112, 116, 120, 136, 140]
+    final = [64, 96, *extra]
+    prompts = [64, 96, 160, *final]
+    # The split's first chunk can end at 64 or 160. A pair with variance 256 can use only
+    # 64 here, forcing its partner to be 96 when it later meets another 96.
+    start = 4 * repeats
+    chunks = [
+        *([[[0, 32]]] * len(extra)),
+        *([[offset, 4]] * 2 for offset in range(0, start, 4)),
+        [[start, 64 - start], [start, 16 - start]],
+        [[16, 16], [0, 96]],
+        [[0, 32]],
+        [[32, p - 32] for p in final],
+        [[0, 64]],
+        [[64, 96]],
+    ]
+    variances = [*([0] * len(extra)), *([pair] * (repeats + 1)), later, 0, statistics.pvariance(final), 0, 0]
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
+
+
+@pytest.mark.parametrize("length", [2, 4])
+@pytest.mark.parametrize("equal_at", [None, 0, 1, -1])
+def test_discarded_prefill_propagates_lengths_between_measured_forwards(tmp_path, length, equal_at):
+    final = [64] * length + [96] * length + [100, 104, 108, 112, 116, 120, 136, 140]
+    # Each pair of variance 256 must differ by 32. Both ends of this chain meet a
+    # completed 96. An odd number of unequal pairs between them cannot close the chain.
+    offsets = [4 * (i + 2) for i in range(length)]
+    chain = [
+        [[0, offsets[0]], [0, 96]],
+        *([[a, 32 - a], [0, b]] for a, b in pairwise(offsets)),
+        [[offsets[-1], 32 - offsets[-1]], [0, 96]],
+    ]
+    variances = [256] * len(chain)
+    if equal_at is not None:
+        variances[equal_at] = 0
+    # The other requests join the final forward at 32. They can have many assignments
+    # while each intermediate offset along the measured chain has a single waiting request.
+    padding = len(final) - length
+    chunks = [*([[[0, 32]]] * padding), *chain, [[32, p - 32] for p in final]]
+    _check_discarded_cold_prefill(
+        tmp_path,
+        [96, 96, *final],
+        chunks,
+        [*([0] * padding), *variances, statistics.pvariance(final)],
+        "variances" if equal_at is None else None,
+        publish=True,
+    )
+
+
+@pytest.mark.parametrize("equal_at", [None, 0, 1, 2])
+def test_discarded_prefill_reuses_the_same_lengths_around_a_cycle(tmp_path, equal_at):
+    prompts = [64, 64, 96, 96, 100, 104, 108, 112, 116, 120, 136, 140]
+    padding = len(prompts) - 3
+    # X meets Y, Y meets Z, then Z meets X. Three lengths cannot all differ by 32
+    # pairwise. If two are equal, the third can be 32 tokens away from both.
+    chunks = [
+        *([[[0, 32]]] * padding),
+        [[0, 8], [0, 12]],
+        [[12, 4], [0, 20]],
+        [[20, 12], [8, 24]],
+        [[16, 16]],
+        [[32, p - 32] for p in prompts],
+    ]
+    variances = [256, 256, 256]
+    if equal_at is not None:
+        variances[equal_at] = 0
+    _check_discarded_cold_prefill(
+        tmp_path,
+        prompts,
+        chunks,
+        [*([0] * padding), *variances, 0, statistics.pvariance(prompts)],
+        "variances" if equal_at is None else None,
+        publish=True,
+    )
 
 
 @pytest.mark.parametrize(

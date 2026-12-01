@@ -1337,6 +1337,110 @@ def _glm_project_prefill_groups(
     return options
 
 
+def _glm_measured_prefill_groups(
+    population: Counter[int], choices: list[set[int]], variance: float
+) -> tuple[list[int], set[tuple[int, ...]] | None]:
+    if variance == 0:
+        return [], {
+            (p,) * len(choices)
+            for p, n in population.items()
+            if n >= len(choices) and all(p in group for group in choices)
+        }
+    pool = sorted((population & Counter(p for group in choices for p in group)).elements())
+    known, _, subsets = _glm_prefill_subsets(pool, choices)
+    return known, None if subsets is None else set(_glm_matching_prefill_groups(subsets, known, choices, variance))
+
+
+def _glm_linked_prefill_lengths_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int], population: Counter[int]
+) -> bool:
+    """A sole request waiting at an offset keeps its length in every forward that uses it."""
+    waiting = initial.copy()
+    sole: dict[int, int] = {}
+    lengths: list[set[int]] = []
+    forwards: list[list[int]] = []
+    slots: list[list[int]] = []
+    linked = set()
+    for i, (chunks, choices, _) in enumerate(steps):
+        active = []
+        for (start, _), choice in zip(chunks, choices, strict=True):
+            request = sole.pop(start, None)
+            if request is None:
+                request = len(lengths)
+                lengths.append(choice)
+                forwards.append([])
+            else:
+                linked.add(request)
+                lengths[request] = lengths[request] & choice
+                if not lengths[request]:
+                    return False
+            if len(chunks) > 1:
+                forwards[request].append(i)
+            active.append(request)
+        slots.append(active)
+        waiting.subtract(start for start, _ in chunks)
+        for request, (start, width) in zip(active, chunks, strict=True):
+            end = start + width
+            if waiting[end]:
+                sole.pop(end, None)
+            else:
+                sole[end] = request
+            waiting[end] += 1
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def groups(i: int) -> set[tuple[int, ...]] | None:
+        return _glm_measured_prefill_groups(population, [lengths[r] for r in slots[i]], steps[i][2])[1]
+
+    if any(groups(i) == set() for i in {i for request in linked for i in forwards[request]}):
+        return False
+    assigned: dict[int, set[int]] = {}
+
+    def possible(request: int) -> set[int]:
+        choices = lengths[request]
+        for i in forwards[request]:
+            if (options := groups(i)) is not None:
+                other = [assigned.get(r, lengths[r]) for r in slots[i] if r != request]
+                projected = _glm_project_prefill_groups(options, [choices], other)
+                if projected is not None:
+                    choices = {p for (p,) in projected}
+                    if not choices:
+                        break
+        return choices
+
+    # Only requests shared by measurements need a joint assignment. All other chunks can
+    # use any locally compatible length. Disjoint measured components have independent budgets.
+    pending = {r for r in linked if len(lengths[r]) > 1 and len(forwards[r]) > 1}
+    while pending:
+        component = [pending.pop()]
+        for request in component:
+            for i in forwards[request]:
+                neighbours = pending.intersection(slots[i])
+                component.extend(neighbours)
+                pending.difference_update(neighbours)
+        component.sort(key=lambda r: len(possible(r)))
+        remaining = math.comb(MAX_BATCH, 2)
+
+        def fits(index: int) -> bool:
+            nonlocal remaining
+            if index == len(component):
+                return True
+            request = component[index]
+            for p in possible(request):
+                if not remaining:
+                    return True  # The larger anonymous component remains ambiguous.
+                remaining -= 1
+                assigned[request] = {p}
+                if fits(index + 1):
+                    return True
+            assigned.pop(request, None)
+            return False
+
+        if not fits(0):
+            return False
+        assigned.clear()
+    return True
+
+
 def _glm_continuing_prefill_variances_fit(
     steps: list[tuple[list[list[int]], list[set[int]], float]],
     initial: Counter[int],
@@ -1589,11 +1693,12 @@ def _glm_prefill_group_history_fits(
         return exact
 
     # Flow conservation determines the occupied offsets before the first forward, even without request IDs.
-    initial = Counter(prompt for prompt, _ in requests)
+    population = Counter(prompt for prompt, _ in requests)
+    initial = population.copy()
     for chunks, _, _ in steps:
         initial.update(start for start, _ in chunks)
         initial.subtract(start + size for start, size in chunks)
-    if any(n < 0 for n in initial.values()):
+    if any(n < 0 for n in initial.values()) or not _glm_linked_prefill_lengths_fit(steps, initial, population):
         return False
     waiting: dict[int, list[int]] = {}
     for slot, start in enumerate(initial.elements()):
@@ -1759,18 +1864,9 @@ def _glm_prefill_partitions_fit(
     @functools.lru_cache(maxsize=MAX_BATCH)
     def measured(step: int) -> tuple[Counter[int], set[tuple[int, ...]] | None]:
         _, choices, variance = steps[step]
-        if variance == 0:
-            possible = {
-                (p,) * len(choices)
-                for p, n in population.items()
-                if n >= len(choices) and all(p in group for group in choices)
-            }
-        else:
-            pool = sorted((population & Counter(p for group in choices for p in group)).elements())
-            known, _, subsets = _glm_prefill_subsets(pool, choices)
-            if subsets is None:
-                return (Counter(known), None) if fits_prefixes(step, Counter(known)) else (Counter(), set())
-            possible = set(_glm_matching_prefill_groups(subsets, known, choices, variance))
+        known, possible = _glm_measured_prefill_groups(population, choices, variance)
+        if possible is None:
+            return (Counter(known), None) if fits_prefixes(step, Counter(known)) else (Counter(), set())
         if seed_limits:
             possible = {group for group in possible if fits_prefixes(step, Counter(group))}
         return _glm_common_lengths(possible) if possible else Counter(), possible
