@@ -368,16 +368,10 @@ impl ReplayRoleConfig {
         if let (Some(declared), Some(actual)) =
             (model.filter(known), observed.model.as_deref().filter(known))
         {
-            // Sparse receipts can retain only the mounted path and omit its public model ID.
-            if observed.model_from_launch
-                || (!std::path::Path::new(declared).is_absolute()
-                    && !std::path::Path::new(actual).is_absolute())
-            {
-                ensure!(
-                    declared == actual,
-                    "grouped timing model ({declared}) must match the observed model ({actual})"
-                );
-            }
+            ensure!(
+                observed.accepts_declared_model(declared),
+                "grouped timing model ({declared}) must match the observed model ({actual})"
+            );
         }
         observed.model_dtype = source(
             "model_dtype",

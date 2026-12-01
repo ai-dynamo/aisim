@@ -949,6 +949,36 @@ def _imported(
     return checkpoint, index, request, result["configurations"]["tp2"]
 
 
+def test_public_worker_model_and_its_snapshot_alias_survive_finalization(tmp_path, capsys):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import runtime_probe_manifest
+
+    name = "example/model"
+    checkpoint, index, launch = _campaign(tmp_path, model=name)
+    snapshot = f"/worker/cache/models--example--model/snapshots/{launch['identity']['model_revision']}"
+    _mutate(index, lambda row: row["resolved_config"]["model_config"].update(model=snapshot))
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    request = SupportRequest.from_yaml(result["request"])
+    probe = runtime_probe_manifest(request)
+    assert probe["nixl_observation"]["runtime_settings"]["model_config"]["model"] == snapshot
+    assert "launch" not in probe["nixl_observation"]
+    evidence = validate_observations(index, {"tp2": launch})["tp2"]
+    assert evidence["status"] == "complete", evidence["diagnostics"]
+    assert evidence["provenance"]["launch"]["identity"]["model"] == name
+    resources = evidence["resources"]
+    receipts = [json.dumps(probe), resources["runtime_memory"]["provenance"]]
+    for compact in (False, True):
+        combined = _merge_resources([resources], {"runtime_probe": probe}, source_references=compact)
+        receipts.append(combined["runtime_memory"]["provenance"])
+    for phase in ("prefill", "decode"):
+        for receipt in receipts:
+            _runtime.GroupedPdObservation(phase, (receipt, None, "auto"))
+
+
 @pytest.mark.parametrize(
     ("configured", "launched", "flag"),
     [(0, 0, ["--fpm-warmup-iterations", "0"]), (None, 5, None)],

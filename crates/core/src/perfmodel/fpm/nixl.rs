@@ -806,7 +806,8 @@ enum Capture {
 pub(crate) struct NixlIdentity {
     pub(crate) metadata: TransferMetadata,
     pub model: Option<String>,
-    pub(crate) model_from_launch: bool,
+    // A bound launch can name the same checkpoint by its public ID and its worker-side path.
+    pub(crate) model_aliases: BTreeSet<String>,
     pub architecture: Option<String>,
     pub kv_cache_dtype: Option<String>,
     pub attention_backend: Option<String>,
@@ -939,22 +940,58 @@ impl NixlIdentity {
         roster::digest(entry, Some(source), inventory, draft, cell)
     }
 
-    fn settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {
-        let actual = config
-            .pointer("/model_config/model")
-            .and_then(Value::as_str);
-        let launch = &source["launch"];
-        let public = launch
+    fn record_model(&mut self, actual: Option<&str>, launch: &Value) -> Result<(), AicError> {
+        let actual = actual.filter(|s| known(s));
+        let Some(public) = launch
             .pointer("/identity/model")
             .and_then(Value::as_str)
-            .filter(|name| known(name));
-        if let (Some(actual), Some(public)) = (actual.filter(|s| known(s)), public)
-            && !matches_launched_model(actual, public, launch)
+            .filter(|s| known(s))
+        else {
+            if actual.is_none_or(|s| !self.model_aliases.contains(s)) {
+                record(&mut self.model, actual, "model")?;
+            }
+            return Ok(());
+        };
+        if actual.is_some_and(|s| !matches_launched_model(s, public, launch))
+            || self.model.as_deref().is_some_and(|prior| {
+                prior != public
+                    && (!self.model_aliases.is_empty()
+                        || !matches_launched_model(prior, public, launch))
+            })
         {
             return Err(conflict("model"));
         }
-        self.model_from_launch |= public.is_some();
-        record(&mut self.model, public.or(actual), "model")?;
+        // A compact probe can precede the cell that binds its initialized path.
+        if self.model.as_deref() != Some(public) {
+            if let Some(prior) = self.model.take() {
+                self.model_aliases.insert(prior);
+            }
+            self.model = Some(public.to_owned());
+        }
+        self.model_aliases.insert(public.to_owned());
+        if let Some(actual) = actual {
+            self.model_aliases.insert(actual.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accepts_declared_model(&self, declared: &str) -> bool {
+        self.model.as_deref().is_none_or(|actual| {
+            declared == actual
+                || self.model_aliases.contains(declared)
+                || self.model_aliases.is_empty()
+                    && (std::path::Path::new(declared).is_absolute()
+                        || std::path::Path::new(actual).is_absolute())
+        })
+    }
+
+    fn settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {
+        self.record_model(
+            config
+                .pointer("/model_config/model")
+                .and_then(Value::as_str),
+            &source["launch"],
+        )?;
         record(
             &mut self.kv_cache_dtype,
             config
@@ -2331,8 +2368,14 @@ impl NixlIdentity {
                 }
             }
         }
+        if let (Some(a), Some(b)) = (&self.model, &decode.model)
+            && a != b
+            && !(self.model_aliases.is_empty() && decode.model_aliases.contains(a)
+                || decode.model_aliases.is_empty() && self.model_aliases.contains(b))
+        {
+            return Some(("model", a.clone(), b.clone()));
+        }
         for (field, a, b) in [
-            ("model", &self.model, &decode.model),
             (
                 "kv_cache_dtype",
                 &self.kv_cache_dtype,
@@ -3024,6 +3067,41 @@ mod tests {
             let mut corrupt = raw.clone();
             corrupt["artifacts"][0]["evidence"]["resolved_config"][section][key] = json!(value);
             assert!(NixlIdentity::observed(None, &corrupt.to_string(), None, None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn model_bindings_accept_only_the_verified_aliases_in_both_receipt_orders() {
+        let path = "/mnt/checkpoint";
+        let launch = |model| {
+            json!({"identity":{"model":model},
+            "deployment":{"executor":"kubernetes","model_cache":"cache:/mnt:checkpoint"}})
+        };
+        let sparse = |actual| {
+            let mut id = NixlIdentity::default();
+            id.record_model(Some(actual), &Value::Null).unwrap();
+            id
+        };
+        for bound_first in [false, true] {
+            let mut bound = NixlIdentity::default();
+            if !bound_first {
+                bound.record_model(Some(path), &Value::Null).unwrap();
+            }
+            bound.record_model(Some(path), &launch("org/A")).unwrap();
+            bound.record_model(Some(path), &Value::Null).unwrap();
+            assert!(bound.accepts_declared_model("org/A") && bound.accepts_declared_model(path));
+            assert!(!bound.accepts_declared_model("/mnt/other"));
+            for name in [path, "org/A"] {
+                let peer = sparse(name);
+                assert!(bound.mismatch(&peer).is_none() && peer.mismatch(&bound).is_none());
+            }
+            assert_eq!(bound.mismatch(&sparse("/mnt/other")).unwrap().0, "model");
+            let mut different = NixlIdentity::default();
+            different
+                .record_model(Some(path), &launch("org/B"))
+                .unwrap();
+            assert_eq!(bound.mismatch(&different).unwrap().0, "model");
+            assert!(bound.record_model(Some(path), &launch("org/B")).is_err());
         }
     }
 
