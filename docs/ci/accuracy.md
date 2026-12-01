@@ -227,10 +227,25 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   The point must record `SGLANG_SIMULATE_ACC_METHOD=match-expected`, the only method for
   which the pinned length is the mean accepted length. A missing or out-of-range length, or
   another method, fails the point.
+- KV precision is the dtype the worker allocated its KV pools with (the
+  `KV Cache is allocated. dtype:` line, recorded under `server.effective.kv_cache`), mapped to
+  `engine.kvcache_quant_mode` (`bfloat16` or `fp8`; `kv_cache_dtype: auto` resolves to what
+  the worker used). AISim would otherwise infer FP8 for every quantized checkpoint. A dtype
+  other than those two, or one that disagrees with a non-`auto` `kv_cache_dtype`, fails the
+  point.
+- HiCache maps to `kv_cache.hicache` with the host KV pool the worker allocated (the
+  `Allocating kv hierarchical KV host pool: N tokens, X GB` line, recorded under
+  `server.effective.hicache`): `num_host_blocks` is `N / page_size`, the write policy is
+  the resolved `hicache_write_policy` (`write_through`, `write_through_selective` or
+  `write_back`) and `kv_cache.bytes_per_token` is `X / N`, the measured page geometry. The
+  recorded KV, Mamba-state and indexer pools must add up to `hicache_size` within 2%. Only
+  one rank without external storage and with the radix cache is mapped. The Mamba-state and
+  indexer host pools (the Mamba slots may cap host prefix reuse) and the transfer path
+  (replay default bandwidth and latency) are listed under `not_modeled`.
 - A point with a setting the replay cannot represent fails before any process starts:
-  HiCache (its host capacity needs the model's KV bytes per token), data or pipeline
-  parallelism, attention data parallelism, and speculation other than a top-1 NEXTN/EAGLE
-  chain. Every other resolved setting that no mapping reads, such as `kv_cache_dtype`,
+  data or pipeline parallelism, attention data parallelism, HiCache on several ranks or with
+  external storage, and speculation other than a top-1 NEXTN/EAGLE chain. Every other
+  resolved setting that no mapping reads, such as `kv_cache_dtype`,
   `quantization` or the hybrid-state settings like `mamba_ssm_dtype`, is listed under
   `not_modeled` in the result.
 - A point may carry `runtime_caveat` (the measured build ran fast paths the reference
@@ -244,8 +259,8 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
 - `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
   IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
   their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,
-  standard error, median) and `request_metrics`' request-mean and quantile errors with
-  bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted. Its `result.json` (schema
+  analytic and bootstrap standard errors, median) and `request_metrics`' request-mean and
+  quantile errors with bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted. Its `result.json` (schema
   `aisim.inferencex-agentx-point-result/draft`) is an intermediate record, not the
   published `aisim-eval/v1` record.
 

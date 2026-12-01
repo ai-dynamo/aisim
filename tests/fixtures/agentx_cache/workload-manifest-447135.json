@@ -258,6 +258,9 @@
   "container": "lmsysorg/sglang:nightly-dev-cu13-20261028-586355a8@sha256:b4f09a2ccbcfcc262d49600c3cd7f8581a793ea7d104947257b6a95500953b90",
   "driver": "580.159.03",
   "effective": {
+   "kv_cache": {
+    "allocated_dtype": "bfloat16"
+   },
    "server_args": {
     "attention_backend": "trtllm_mha",
     "chunked_prefill_size": 16384,

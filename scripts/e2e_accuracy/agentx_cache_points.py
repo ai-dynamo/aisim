@@ -20,8 +20,10 @@ import gzip
 import hashlib
 import json
 import math
+import random
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -29,7 +31,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.e2e_accuracy.agentx_contract import canonical, native_completion_qualified, score
 from scripts.e2e_accuracy.agentx_inputs import checked
-from scripts.e2e_accuracy.agentx_metrics import REQUEST_METRICS, request_metrics, scored_pairs
+from scripts.e2e_accuracy.agentx_metrics import (
+    BOOTSTRAP_RESAMPLES,
+    BOOTSTRAP_SEED,
+    REQUEST_METRICS,
+    request_metrics,
+    scored_pairs,
+)
 
 CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 BASE = "data/e2e/inferencex-agentic"
@@ -56,6 +64,11 @@ CONSUMED_ARGS = frozenset(
         "context_length",
         "disable_radix_cache",
         "enable_hierarchical_cache",
+        "kv_cache_dtype",
+        "hicache_size",
+        "hicache_ratio",
+        "hicache_write_policy",
+        "hicache_storage_backend",
         "enable_dp_attention",
         "speculative_algorithm",
         "speculative_num_steps",
@@ -63,6 +76,14 @@ CONSUMED_ARGS = frozenset(
         "speculative_num_draft_tokens",
     }
 )
+# The dtype the worker allocated its KV pools with (torch name) -> the engine's KV precision. Only these are mapped.
+KV_DTYPE_MODES = {"bfloat16": "bfloat16", "float8_e4m3fn": "fp8"}
+KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
+HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
+# The worker's host pools (KV, Mamba state, indexer) must add up to the configured host size within this fraction.
+HICACHE_SIZE_TOLERANCE = 0.02
+HICACHE_POOL_FIELDS = ("host_kv_pool_tokens", "host_mamba_state_slots", "host_indexer_pages")
+HICACHE_POOL_GB_FIELDS = ("host_kv_pool_gb", "host_mamba_gb", "host_indexer_gb")
 FETCH_RECORD = "fetch-record.json"
 FETCH_SCHEMA = "aisim.inferencex-agentic-fetch/v1"
 SHA40 = re.compile(r"[0-9a-f]{40}")
@@ -86,6 +107,7 @@ REQUIRED_ARGS = (
     "max_running_requests",
     "disable_radix_cache",
     "enable_hierarchical_cache",
+    "kv_cache_dtype",
     "enable_dp_attention",
     "speculative_algorithm",
 )
@@ -288,7 +310,39 @@ def validate_workload(workload, document, point_id):
         or startup["max_total_num_tokens_per_rank"] != kv["pool_tokens_per_rank"]
     ):
         raise ValueError("Resolved server settings disagree with the worker startup record")
+    validate_kv_dtype(args, effective.get("kv_cache"))
+    validate_hicache(args, effective.get("hicache"))
     validate_provenance(workload)
+
+
+def validate_kv_dtype(args, kv_cache):
+    """The KV pool dtype the worker allocated (``auto`` is resolved by the engine), which must be mapped and agree."""
+    dtype = kv_cache.get("allocated_dtype") if isinstance(kv_cache, dict) else None
+    if dtype not in KV_DTYPE_MODES:
+        raise ValueError("The KV pool dtype the worker allocated is missing or not mapped")
+    requested = args.get("kv_cache_dtype")
+    if requested != "auto" and KV_ARG_DTYPES.get(requested) != dtype:
+        raise ValueError("The resolved kv_cache_dtype disagrees with the KV pool dtype the worker allocated")
+
+
+def validate_hicache(args, pools):
+    """The worker's HiCache host pools, which must be recorded exactly when HiCache is on and add up to its size."""
+    if not args["enable_hierarchical_cache"]:
+        if pools is not None:
+            raise ValueError("HiCache host pools are recorded for a point without HiCache")
+        return
+    if (
+        not isinstance(pools, dict)
+        or any(not positive_int(pools.get(name)) for name in HICACHE_POOL_FIELDS)
+        or any(not positive_number(pools.get(name)) for name in HICACHE_POOL_GB_FIELDS)
+    ):
+        raise ValueError("HiCache host pools are not recorded")
+    size = args.get("hicache_size")
+    total = sum(pools[name] for name in HICACHE_POOL_GB_FIELDS)
+    if not positive_number(size) or abs(total - size) > size * HICACHE_SIZE_TOLERANCE:
+        # The worker splits the configured host size across the pools; a gap means a host size set by ratio or a
+        # log from another run.
+        raise ValueError("HiCache host pools disagree with the configured host size")
 
 
 def validate_provenance(workload):
@@ -392,8 +446,24 @@ def silicon_observations(point):
 
 def not_modeled(workload):
     """Resolved server settings no mapping consumes, with their values, for the report."""
-    args = workload["server"]["effective"]["server_args"]
-    return {name: value for name, value in sorted(args.items()) if name not in CONSUMED_ARGS}
+    effective = workload["server"]["effective"]
+    result = {name: value for name, value in sorted(effective["server_args"].items()) if name not in CONSUMED_ARGS}
+    pools = effective.get("hicache")
+    if pools is not None:
+        # The replay models the host KV pool only; the other pools and the transfer path use replay defaults.
+        # A host prefix is restorable only up to a node that still has a Mamba state, so the slots can cap host reuse
+        # below the KV pool's capacity.
+        result["hicache_host_mamba_state_slots"] = {
+            "slots": pools["host_mamba_state_slots"],
+            "host_kv_tokens_per_slot": round(pools["host_kv_pool_tokens"] / pools["host_mamba_state_slots"]),
+            "note": "not modeled; may cap host prefix reuse below the host KV pool",
+        }
+        result["hicache_host_indexer_pages"] = pools["host_indexer_pages"]
+        result["hicache_transfer"] = (
+            "replay default bandwidth and latency (page bytes = measured host KV bytes per token, without the "
+            "indexer and Mamba-state bytes the benchmark also moved); the benchmark's io backend is not modeled"
+        )
+    return result
 
 
 def same_number(recorded, expected):
@@ -404,15 +474,41 @@ def same_number(recorded, expected):
         return False
 
 
+def hicache_config(args, pools, block):
+    """``(kv_cache.hicache, kv_cache.bytes_per_token)`` from the host KV pool the worker allocated.
+
+    The capacity is the pool's token count, not a recomputed size; the page byte size is its measured bytes per token.
+    """
+    policy = args.get("hicache_write_policy")
+    if (
+        args["tp_size"] != 1
+        or args.get("hicache_storage_backend") is not None
+        or args["disable_radix_cache"]
+        or policy not in HICACHE_WRITE_POLICIES
+    ):
+        # Several ranks' host pool sizing, external storage and a missing radix cache are not mapped.
+        raise ValueError(
+            "Unsupported HiCache: only one rank without external storage, with the radix cache and a known write "
+            "policy is mapped"
+        )
+    tokens = pools["host_kv_pool_tokens"]
+    if tokens % block:
+        raise ValueError("The HiCache host KV pool is not a whole number of pages")
+    # The worker's host pool holds the packed target and draft layers; its bytes per token is the transferred page
+    # geometry (the model-derived value would count other layers and a precision the worker did not use).
+    # The pool size is logged in GB to two decimals, which resolves bytes per token to within one byte at these pool
+    # sizes (0.005 GB over millions of tokens).
+    bytes_per_token = round(pools["host_kv_pool_gb"] * 1e9 / tokens)
+    if bytes_per_token < 1:
+        raise ValueError("The HiCache host KV pool holds less than one byte per token")
+    return {"num_host_blocks": tokens // block, "write_policy": policy}, bytes_per_token
+
+
 def replay_config(point, *, corpus_path, database_version, model=None, op_data_probe=None):
     """Replay configuration from the point's resolved settings; raises for what the replay cannot represent."""
     workload = point["workload"]
     identity, server = workload["point"], workload["server"]
     args = server["effective"]["server_args"]
-    if args["enable_hierarchical_cache"]:
-        raise ValueError(
-            "HiCache points need a reviewed host capacity mapping (hicache size semantics, KV bytes per token)"
-        )
     tensor, expert = args["tp_size"], args["ep_size"]
     if (
         any(type(args[k]) is not int for k in ("tp_size", "ep_size", "dp_size", "pp_size"))
@@ -430,6 +526,9 @@ def replay_config(point, *, corpus_path, database_version, model=None, op_data_p
     model = model or server.get("model_repo") or server["args"].get("served-model-name")
     if not model:
         raise ValueError("The served model identity is not recorded; pass it explicitly")
+    hicache = bytes_per_token = None
+    if args["enable_hierarchical_cache"]:
+        hicache, bytes_per_token = hicache_config(args, server["effective"].get("hicache"), block)
     context_length = server["effective"]["startup"]["context_len"]
     algorithm = args["speculative_algorithm"]
     engine = {
@@ -444,6 +543,8 @@ def replay_config(point, *, corpus_path, database_version, model=None, op_data_p
         "fallback_policy": "deny",
         "estimator_config": {"correction": {"enabled": False}},
         "context_length": context_length,
+        # The silicon's KV precision is explicit: AISim would otherwise infer FP8 for every quantized checkpoint.
+        "kvcache_quant_mode": KV_DTYPE_MODES[server["effective"]["kv_cache"]["allocated_dtype"]],
         "nextn": 0,
     }
     if algorithm is not None:
@@ -474,15 +575,18 @@ def replay_config(point, *, corpus_path, database_version, model=None, op_data_p
         "attention_data": 1,
         "replicas": 1,
     }
+    kv_cache = {
+        "block_size": block,
+        "prefix_caching": not args["disable_radix_cache"],
+        "capacity": {"type": "fixed", "blocks": workload["kv"]["pool_tokens_per_rank"] // block},
+    }
+    if hicache is not None:
+        kv_cache.update(hicache=hicache, bytes_per_token=bytes_per_token)
     engine["workers"] = {
         "aggregated": {
             "parallelism": parallel,
             "timing": {"type": "default"},
-            "kv_cache": {
-                "block_size": block,
-                "prefix_caching": not args["disable_radix_cache"],
-                "capacity": {"type": "fixed", "blocks": workload["kv"]["pool_tokens_per_rank"] // block},
-            },
+            "kv_cache": kv_cache,
             "scheduler": {
                 "max_batched_tokens": args["chunked_prefill_size"],
                 "max_sequences": args["max_running_requests"],
@@ -532,8 +636,11 @@ def per_request_errors(pairs):
     """Unsigned per-request error (APE, percent) with its standard error, per metric over the matched requests.
 
     Silicon TPOT under 1 ms is burst delivery and is excluded and counted, as in ``request_metrics``. The standard
-    error is the sample standard deviation over sqrt(n); it is None below two requests.
+    error is the sample standard deviation over sqrt(n). The bootstrap standard error is the spread of the mean over
+    resampled errors (the seed and resample count of ``request_metrics``, deterministic). Both are None below two
+    requests.
     """
+    generator = random.Random(BOOTSTRAP_SEED)
     result = {}
     for metric in REQUEST_METRICS:
         rows, excluded = scored_pairs(pairs, metric)
@@ -546,11 +653,19 @@ def per_request_errors(pairs):
         median = (
             None if not errors else (errors[middle] if len(errors) % 2 else (errors[middle - 1] + errors[middle]) / 2)
         )
+        bootstrap = (
+            None
+            if len(errors) < 2
+            else statistics.stdev(
+                math.fsum(generator.choices(errors, k=len(errors))) / len(errors) for _ in range(BOOTSTRAP_RESAMPLES)
+            )
+        )
         result[metric] = {
             "n": len(errors),
             "excluded": excluded,
             "mean_ape": mean,
             "se": None if spread is None else spread / math.sqrt(len(errors)),
+            "bootstrap_se": bootstrap,
             "median_ape": median,
         }
     return result

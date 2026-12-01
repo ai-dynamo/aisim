@@ -104,6 +104,7 @@ def workload(**changes):
                     "max_running_requests": 16,
                     "disable_radix_cache": False,
                     "enable_hierarchical_cache": False,
+                    "kv_cache_dtype": "auto",
                     "enable_dp_attention": False,
                     "speculative_algorithm": "EAGLE",
                     "speculative_num_steps": 3,
@@ -111,6 +112,7 @@ def workload(**changes):
                     "speculative_num_draft_tokens": 4,
                     "mamba_ssm_dtype": "float32",
                 },
+                "kv_cache": {"allocated_dtype": "bfloat16"},
                 "startup": {
                     "max_total_num_tokens_per_rank": 6400,
                     "chunked_prefill_size": 8192,
@@ -351,6 +353,7 @@ def test_replay_config_follows_the_reviewed_glm_policy_for_the_same_facts(tmp_pa
         config_["traffic"]["source"]["paths"] = ["traces.jsonl"]
         config_["engine"]["backend_version"] = "x"
     assert actual.pop("op_data_probe") is None
+    assert actual["engine"].pop("kvcache_quant_mode") == "bfloat16"
     assert actual["engine"].pop("nextn_accepted") == pytest.approx(expected["engine"].pop("nextn_accepted"))
     assert actual == expected
 
@@ -391,6 +394,153 @@ def test_replay_config_refuses_what_the_replay_cannot_represent(tmp_path, path, 
         config(point)
 
 
+def hicache_changes():
+    """Workload changes that turn the fixture into a single-rank HiCache point with the worker's host pools."""
+    args = "server.effective.server_args."
+    return {
+        args + "tp_size": 1,
+        args + "ep_size": 1,
+        args + "enable_hierarchical_cache": True,
+        args + "hicache_size": 200,
+        args + "hicache_ratio": 2.0,
+        args + "hicache_write_policy": "write_back",
+        args + "hicache_storage_backend": None,
+        args + "hicache_io_backend": "kernel",
+        "server.effective.hicache": {
+            "host_kv_pool_tokens": 8977536,
+            "host_kv_pool_gb": 119.51,
+            "host_mamba_state_slots": 1227,
+            "host_mamba_gb": 72.42,
+            "host_indexer_pages": 130000,
+            "host_indexer_gb": 7.47,
+        },
+    }
+
+
+def test_a_hicache_point_maps_the_host_kv_pool_the_worker_allocated(tmp_path):
+    point = loaded(tmp_path, **hicache_changes())
+    engine = config(point)["engine"]["workers"]["aggregated"]["kv_cache"]
+    # 8,977,536 host tokens in 64-token pages; the device capacity is unchanged.
+    assert engine["hicache"] == {"num_host_blocks": 140274, "write_policy": "write_back"}
+    assert engine["capacity"] == {"type": "fixed", "blocks": 100}
+    # 119.51 GB over 8,977,536 tokens: the packed target and draft layers' FP8 K and V, 13 layers of 1,024 bytes.
+    assert engine["bytes_per_token"] == 13312
+    modeled = cache.not_modeled(point["workload"])
+    assert modeled["hicache_host_mamba_state_slots"] == {
+        "slots": 1227,
+        "host_kv_tokens_per_slot": 7317,
+        "note": "not modeled; may cap host prefix reuse below the host KV pool",
+    }
+    assert modeled["hicache_host_indexer_pages"] == 130000
+    assert "page bytes = measured host KV bytes per token" in modeled["hicache_transfer"]
+    assert "without the indexer and Mamba-state bytes" in modeled["hicache_transfer"]
+    assert set(modeled) == {
+        "hicache_io_backend",
+        "hicache_host_mamba_state_slots",
+        "hicache_host_indexer_pages",
+        "hicache_transfer",
+        "mamba_ssm_dtype",
+    }
+
+
+def test_a_point_without_hicache_has_no_hicache_block_or_fixed_bytes_per_token(tmp_path):
+    kv_cache = config(loaded(tmp_path))["engine"]["workers"]["aggregated"]["kv_cache"]
+    assert "hicache" not in kv_cache and "bytes_per_token" not in kv_cache
+
+
+@pytest.mark.parametrize(
+    "allocated,requested,mode",
+    [
+        ("bfloat16", "auto", "bfloat16"),
+        ("bfloat16", "bfloat16", "bfloat16"),
+        ("float8_e4m3fn", "fp8_e4m3", "fp8"),
+        ("float8_e4m3fn", "auto", "fp8"),
+    ],
+)
+def test_the_engine_kv_precision_is_the_dtype_the_worker_allocated(tmp_path, allocated, requested, mode):
+    changes = {
+        "server.effective.kv_cache.allocated_dtype": allocated,
+        "server.effective.server_args.kv_cache_dtype": requested,
+    }
+    assert config(loaded(tmp_path, **changes))["engine"]["kvcache_quant_mode"] == mode
+
+
+@pytest.mark.parametrize(
+    "path,value,message",
+    [
+        ("server.effective.kv_cache", None, "missing or not mapped"),
+        ("server.effective.kv_cache", {}, "missing or not mapped"),
+        ("server.effective.kv_cache.allocated_dtype", "float16", "missing or not mapped"),
+        ("server.effective.kv_cache.allocated_dtype", None, "missing or not mapped"),
+        ("server.effective.server_args.kv_cache_dtype", "fp8_e4m3", "disagrees with the KV pool dtype"),
+        ("server.effective.server_args.kv_cache_dtype", "fp8_e5m2", "disagrees with the KV pool dtype"),
+    ],
+)
+def test_loading_refuses_an_unmapped_or_inconsistent_kv_pool_dtype(tmp_path, path, value, message):
+    with pytest.raises(ValueError, match=message):
+        loaded(tmp_path, **{path: value})
+
+
+@pytest.mark.parametrize("policy", sorted(cache.HICACHE_WRITE_POLICIES))
+def test_every_supported_hicache_write_policy_is_passed_through(tmp_path, policy):
+    point = loaded(tmp_path, **{**hicache_changes(), "server.effective.server_args.hicache_write_policy": policy})
+    assert config(point)["engine"]["workers"]["aggregated"]["kv_cache"]["hicache"]["write_policy"] == policy
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("server.effective.server_args.tp_size", 2),
+        ("server.effective.server_args.hicache_storage_backend", "file"),
+        ("server.effective.server_args.disable_radix_cache", True),
+        ("server.effective.server_args.hicache_write_policy", "write_around"),
+        ("server.effective.server_args.hicache_write_policy", None),
+        ("server.effective.hicache.host_kv_pool_tokens", 8977537),
+    ],
+)
+def test_a_hicache_point_the_replay_cannot_map_is_refused(tmp_path, path, value):
+    point = loaded(tmp_path, **hicache_changes())
+    target = point["workload"]
+    *parents, last = path.split(".")
+    for name in parents:
+        target = target[name]
+    target[last] = value
+    with pytest.raises(ValueError, match="HiCache"):
+        config(point)
+
+
+@pytest.mark.parametrize(
+    "path,value,message",
+    [
+        ("server.effective.hicache", None, "not recorded"),
+        ("server.effective.hicache.host_kv_pool_tokens", 0, "not recorded"),
+        ("server.effective.hicache.host_mamba_state_slots", 1.5, "not recorded"),
+        ("server.effective.hicache.host_indexer_gb", None, "not recorded"),
+        ("server.effective.hicache.host_kv_pool_gb", float("nan"), "not recorded"),
+        # The pools add up to 199.4 GB of the 200 GB host size; 5% off is another run's log.
+        ("server.effective.hicache.host_kv_pool_gb", 129.51, "disagree with the configured host size"),
+        ("server.effective.server_args.hicache_size", None, "disagree with the configured host size"),
+        ("server.effective.server_args.hicache_size", 0, "disagree with the configured host size"),
+    ],
+)
+def test_loading_refuses_host_pools_that_are_missing_or_disagree_with_the_host_size(tmp_path, path, value, message):
+    with pytest.raises(ValueError, match=message):
+        loaded(tmp_path, **{**hicache_changes(), path: value})
+
+
+def test_a_host_pool_of_less_than_a_byte_per_token_is_refused(tmp_path):
+    point = loaded(tmp_path, **hicache_changes())
+    point["workload"]["server"]["effective"]["hicache"]["host_kv_pool_gb"] = 1e-4
+    with pytest.raises(ValueError, match="less than one byte per token"):
+        config(point)
+
+
+def test_loading_refuses_host_pools_recorded_for_a_point_without_hicache(tmp_path):
+    changes = {"server.effective.hicache": hicache_changes()["server.effective.hicache"]}
+    with pytest.raises(ValueError, match="without HiCache"):
+        loaded(tmp_path, **changes)
+
+
 def test_replay_config_accepts_an_explicit_model_identity(tmp_path):
     point = loaded(tmp_path)
     point["workload"]["server"]["args"] = {}
@@ -401,14 +551,12 @@ def test_every_resolved_setting_no_mapping_consumes_is_reported_not_modeled(tmp_
     point = loaded(tmp_path)
     assert cache.not_modeled(point["workload"]) == {"mamba_ssm_dtype": "float32"}
     point["workload"]["server"]["effective"]["server_args"].update(
-        kv_cache_dtype="fp8_e4m3",
         quantization="modelopt_mixed",
         attention_backend="trtllm_mha",
         mem_fraction_static=0.88,
     )
     assert set(cache.not_modeled(point["workload"])) == {
         "attention_backend",
-        "kv_cache_dtype",
         "mamba_ssm_dtype",
         "mem_fraction_static",
         "quantization",
@@ -571,7 +719,9 @@ def test_the_real_manifest_satisfies_the_contract_and_maps_to_a_config():
         "weka:fffc8b0f1578cbcf:play:002001296e8a8c38ad9d7cc436d691afc602"
     )
     # Hybrid-state settings the replay cannot represent yet stay visible instead of being dropped.
-    assert {"mamba_ssm_dtype", "kv_cache_dtype", "mem_fraction_static"} <= set(cache.not_modeled(real))
+    assert {"mamba_ssm_dtype", "mem_fraction_static"} <= set(cache.not_modeled(real))
+    # The KV precision is the dtype the worker allocated (``auto`` resolved to bfloat16 here), not a dropped setting.
+    assert engine["kvcache_quant_mode"] == "bfloat16" and "kv_cache_dtype" not in cache.not_modeled(real)
 
 
 def fake_replay(tmp_path, monkeypatch, *, outcome="completed", status="completed", returncode=0):
@@ -675,9 +825,9 @@ def test_run_point_reports_a_replay_timeout(tmp_path, monkeypatch):
 
 
 def test_run_point_refuses_a_config_it_cannot_build_before_starting_any_process(tmp_path, monkeypatch):
-    root = fetched(tmp_path / "fetched", **{"server.effective.server_args.enable_hierarchical_cache": True})
+    root = fetched(tmp_path / "fetched", **{"server.effective.server_args.dp_size": 2})
     monkeypatch.setattr(cache.subprocess, "run", lambda *a, **k: pytest.fail("replay must not start"))
-    with pytest.raises(ValueError, match="HiCache"):
+    with pytest.raises(ValueError, match="parallelism"):
         cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5)
     assert not (tmp_path / "out").exists()
 
@@ -733,7 +883,35 @@ def test_per_request_errors_are_unsigned_with_a_standard_error_and_exclude_burst
 
 def test_per_request_errors_without_enough_requests_have_no_standard_error():
     errors = cache.per_request_errors([])
-    assert errors["ttft_ms"] == {"n": 0, "excluded": 0, "mean_ape": None, "se": None, "median_ape": None}
+    assert errors["ttft_ms"] == {
+        "n": 0,
+        "excluded": 0,
+        "mean_ape": None,
+        "se": None,
+        "bootstrap_se": None,
+        "median_ape": None,
+    }
+
+
+def test_the_bootstrap_standard_error_is_deterministic_and_matches_the_analytic_one_for_many_requests():
+    pairs = [
+        {
+            "status": "matched",
+            "silicon_ttft_ms": 100.0,
+            "predicted_ttft_ms": 100.0 + (index % 17),
+            "ttft_ms_ape": float(index % 17),
+            "silicon_tpot_ms": 10.0,
+            "predicted_tpot_ms": 10.0 + (index % 5) / 10,
+            "tpot_ms_ape": (index % 5) * 1.0,
+        }
+        for index in range(400)
+    ]
+    first, second = cache.per_request_errors(pairs), cache.per_request_errors(pairs)
+    assert first == second
+    for metric in ("ttft_ms", "tpot_ms"):
+        assert first[metric]["bootstrap_se"] == pytest.approx(first[metric]["se"], rel=0.15)
+    one = cache.per_request_errors(pairs[:1])
+    assert one["ttft_ms"]["bootstrap_se"] is None and one["ttft_ms"]["se"] is None
 
 
 def test_a_corpus_fetched_by_hand_or_edited_later_is_rejected_before_any_run(tmp_path, monkeypatch):

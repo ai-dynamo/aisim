@@ -191,6 +191,9 @@
   "container": "lmsysorg/sglang:v0.5.23-cu130@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f",
   "driver": "580.173.02",
   "effective": {
+   "kv_cache": {
+    "allocated_dtype": "bfloat16"
+   },
    "server_args": {
     "attention_backend": "flashinfer",
     "chunked_prefill_size": 8192,
