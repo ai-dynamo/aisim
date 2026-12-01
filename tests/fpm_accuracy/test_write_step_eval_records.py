@@ -977,3 +977,21 @@ def test_the_writer_command_builds_its_parquet_files_in_the_work_directory(tmp_p
         ".parquet",
         ".parquet",
     ]  # the truth table and the per-case table
+
+
+def test_a_linked_root_is_read_where_it_points(tmp_path):
+    named = tmp_path / f"ai-dynamo__aisim-data-{SHA}-0123456789ab"
+    named.mkdir()  # a real directory named after the revision
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = tmp_path / f"ai-dynamo__aisim-data-{SHA}-linked"
+    link.symlink_to(elsewhere)  # named after the revision, reads another directory
+
+    def checked(root):
+        return writer.check_op_revision({"systems_paths": [str(root)]}, SHA)
+
+    assert checked(named) == ["systems_paths"]
+    assert checked(link) == []  # the estimator reads `elsewhere`, which names no revision: the pin is asserted
+    assert checked(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [
+        "systems_paths"
+    ]  # a path not on this machine

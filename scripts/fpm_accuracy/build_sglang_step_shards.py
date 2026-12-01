@@ -61,6 +61,8 @@ def client_windows(log):
         return None  # a later attempt began (its markers come after the last stats) but did not finish
     if len(stats) > 1 and warm[-1] < stats[-2]:
         return None  # the last attempt has no warm-up marker of its own: that one belongs to an earlier attempt
+    if sum(1 for marker in prof if marker > warm[-1]) != 1:
+        return None  # two profiling markers follow the warm-up marker: an interrupted attempt and its retry are mixed
     start = int(re.search(r"start_ns=(\d+)", lines[stats[-1]]).group(1)) / 1e9
     end = int(re.search(r"requests_end_ns=(\d+)", lines[stats[-1]]).group(1)) / 1e9
     offset = _clock_seconds(lines[prof[-1]]) - _clock_seconds(lines[warm[-1]])
@@ -272,7 +274,17 @@ def build(run, out, manifest_path=None):
         raise
     finally:
         if not keep_staging:
-            shutil.rmtree(staging, ignore_errors=True)
+            active = sys.exc_info()[1]  # the install error that is propagating, if any (not the handler's own)
+            try:
+                shutil.rmtree(staging)
+            except OSError as cleanup_error:
+                note = (
+                    f"the staging directory {staging} could not be removed ({cleanup_error}), so a scorer refuses this "
+                    "tree. Confirm that no builder is running, then remove it or build into a fresh --out."
+                )
+                if active is None:
+                    raise RuntimeError(f"The shards and their manifest are published, but {note}") from cleanup_error
+                active.add_note(note[0].upper() + note[1:])  # the install error stays the error
     return summary
 
 

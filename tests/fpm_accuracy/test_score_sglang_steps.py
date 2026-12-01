@@ -1579,6 +1579,9 @@ def test_a_failed_publication_removes_the_shards_before_the_manifest(tmp_path, m
     monkeypatch.undo()
     summary = builder.build(run, out, manifest)  # an identical build into the same output scores
     assert len(summary["shards"]) == 4 and len(scorer.shards(out, {7}, "profiling")) == 2
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    result = json.loads(score_root(out, monkeypatch, config).read_text())
+    assert len(result["cells"]) == 2 and all(cell["scored"] >= 1 for cell in result["cells"])  # both tiers contribute
 
 
 def test_the_result_records_the_system_spec_digest(tmp_path, monkeypatch):
@@ -1722,7 +1725,7 @@ def test_a_prediction_beyond_the_supported_range_is_unavailable_and_keeps_its_me
     assert (decode["unavailable"], decode["invalid"], decode["scored"], decode["coverage"]) == (1, 0, 1, 0.5)
     rows = scorer.score_window(Ratio(), [tiny], 1, drop_shifted=False)
     assert rows[0]["status"] == "unavailable" and "supported range" in rows[0]["reason"]
-    assert rows[0]["measured_ms"] == pytest.approx(1e-157) and rows[0]["predicted_ms"] is None
+    assert rows[0]["measured_ms"] == pytest.approx(1e-157, abs=0) and rows[0]["predicted_ms"] is None
     assert scorer.within_error_range(11.0, 10.0) and not scorer.within_error_range(10.0, 1e-157)
     # at the forward level too: the finite part estimate is out of range, the device time stays in truth
     forward = scorer.score_window(Ratio(), [forward_round()], 4, drop_shifted=False)
@@ -2002,13 +2005,12 @@ def score_root(root, monkeypatch, config, *extra, estimator=None, out=None):
 @pytest.mark.parametrize("spelling", ["estimation_mode", "forward_model"])
 def test_both_spellings_of_the_estimation_mode_select_the_same_query_convention(tmp_path, monkeypatch, spelling):
     records = [fpm(prefill=1, tokens=64, kv=70, past_kv_lengths=[6])] * 3
-    for policy in ("allow", "deny"):
-        learned = Ratio()
-        root = tmp_path / f"learned-{policy}"
-        write_shard(root, 7, 8, "profiling", records)
-        config = {spelling: scorer.LEARNED, "fallback_policy": policy, "nextn": 0}
-        score_root(root, monkeypatch, config, estimator=learned)
-        assert learned.queries[0]["scheduled_requests"]["past_kv_lengths"] == [6]  # the capture as recorded
+    learned = Ratio()  # the native configuration accepts fpm_learned only with fallback_policy deny
+    root = tmp_path / "learned-deny"
+    write_shard(root, 7, 8, "profiling", records)
+    config = {spelling: scorer.LEARNED, "fallback_policy": "deny", "nextn": 0}
+    score_root(root, monkeypatch, config, estimator=learned)
+    assert learned.queries[0]["scheduled_requests"]["past_kv_lengths"] == [6]  # the capture as recorded
     packed = Ratio()
     root = tmp_path / "op-level"
     write_shard(root, 7, 8, "profiling", records)
@@ -2240,6 +2242,9 @@ def test_a_retry_without_a_warm_up_marker_of_its_own_has_no_finished_window(tmp_
     assert builder.client_windows(log) == (4700.0, 5000.0, 6000.0)  # a complete retry is accepted
     log.write_text("\n".join(first) + "\n")
     assert builder.client_windows(log) == (0.0, 1200.0, 3000.0)  # and so is a single attempt
+    # an interrupted attempt's profiling marker and its retry's, with one stats line and one warm-up marker between them
+    log.write_text("\n".join([first[0], first[1], *retry]) + "\n")
+    assert builder.client_windows(log) is None
 
 
 def test_a_speculative_iteration_with_an_invalid_wall_time_keeps_its_forward_passes():
@@ -2265,7 +2270,7 @@ def test_a_forward_estimate_beyond_the_error_range_is_unavailable_with_its_measu
     rows = scorer.score_window(WithParts(), [tiny], 4, drop_shifted=False)
     verify = next(r for r in rows if "iteration_phase" in r and r["phase"] == "verify")
     assert (verify["status"], verify["reason"]) == ("unavailable", scorer.OUT_OF_RANGE)
-    assert verify["measured_ms"] == pytest.approx(1e-157) and verify["predicted_ms"] is None
+    assert verify["measured_ms"] == pytest.approx(1e-157, abs=0) and verify["predicted_ms"] is None
     draft = next(r for r in rows if "iteration_phase" in r and r["phase"] == "draft")
     assert draft["status"] == "scored"  # the other forward passes are judged on their own
 
@@ -2368,3 +2373,163 @@ def test_a_configuration_without_explicit_roots_needs_no_runtime_to_name_no_syst
         assert scorer.system_spec_sha256(config) is None
     with pytest.raises(ModuleNotFoundError):  # explicit roots do need it, to hash the spec they hold
         scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": ["/x"]})
+
+
+def test_a_tree_that_changes_while_its_shards_are_scored_is_refused(tmp_path, monkeypatch):
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(5)])
+    real_parse = scorer.parse_shard
+
+    def installs_a_peer(data, name="the shard"):
+        parsed = real_parse(data, name)  # a build publishes a second shard while the first is being scored
+        write_shard(root, 7, 16, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=30.0)])
+        return parsed
+
+    monkeypatch.setattr(scorer, "parse_shard", installs_a_peer)
+    with pytest.raises(ValueError, match="changed while they were scored"):
+        score_root(root, monkeypatch, config)
+    (root / "step-capture/seed7/c16/profiling.jsonl.gz").unlink()
+    (root / "step-capture/seed7/c16").rmdir()
+
+    def replaces_it(data, name="the shard"):
+        parsed = real_parse(data, name)  # a failed attempt rolled back and a retry put other bytes at the same path
+        write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=99.0)])
+        return parsed
+
+    monkeypatch.setattr(scorer, "parse_shard", replaces_it)
+    with pytest.raises(ValueError, match="changed while they were scored"):
+        score_root(root, monkeypatch, config)
+
+    def removes_it(data, name="the shard"):
+        parsed = real_parse(data, name)
+        (root / "step-capture/seed7/c8/profiling.jsonl.gz").unlink()
+        return parsed
+
+    monkeypatch.setattr(scorer, "parse_shard", removes_it)
+    with pytest.raises(ValueError, match="changed while they were scored"):
+        score_root(root, monkeypatch, config)
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(5)])
+    monkeypatch.setattr(scorer, "parse_shard", real_parse)
+    assert json.loads(score_root(root, monkeypatch, config).read_text())["phases"]["decode"]["scored"] == 5
+
+
+def test_a_scorer_that_changes_while_scoring_is_not_attributed_to_a_commit(tmp_path, monkeypatch):
+    calls = []
+
+    def moving():
+        calls.append(1)
+        return {"sha256": "a" * 64, "git_revision": "b" * 40 if len(calls) == 1 else "c" * 40, "file_modified": False}
+
+    monkeypatch.setattr(scorer, "scorer_identity", moving)
+    out = score_cell(tmp_path, monkeypatch, "moving", [fpm(decode=1, decode_kv=3)] * 3, {"nextn": 0})
+    identity = json.loads(out.read_text())["runtime"]["scorer"]
+    assert (identity["git_revision"], identity["file_modified"], identity["changed_during_scoring"]) == (
+        None,
+        None,
+        True,
+    )
+    assert identity["sha256"] == "a" * 64  # what the run started with
+    steady = {"sha256": "a" * 64, "git_revision": "b" * 40, "file_modified": False}
+    monkeypatch.setattr(scorer, "scorer_identity", lambda: steady)
+    out = score_cell(tmp_path, monkeypatch, "steady", [fpm(decode=1, decode_kv=3)] * 3, {"nextn": 0})
+    assert json.loads(out.read_text())["runtime"]["scorer"] == steady
+
+
+def test_the_pairs_digest_is_that_of_the_bytes_this_run_wrote(tmp_path, monkeypatch):
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(5)])
+    pairs, expected = root / "pairs.jsonl.gz", root / "expected.jsonl.gz"
+    first = json.loads(
+        score_root(root, monkeypatch, config, "--pairs-out", str(expected), out=root / "a.json").read_text()
+    )
+    real_write = Path.write_bytes
+
+    def replaced_afterwards(self, data):
+        written = real_write(self, data)
+        if self.name == "pairs.jsonl.gz":
+            real_write(self, b"the pairs of another run")  # another run replaces the file once this run has written it
+        return written
+
+    monkeypatch.setattr(Path, "write_bytes", replaced_afterwards)
+    second = json.loads(
+        score_root(root, monkeypatch, config, "--pairs-out", str(pairs), out=root / "b.json").read_text()
+    )
+    assert second["outputs"] == first["outputs"]  # the digest of what this run wrote
+    assert scorer.sha256_file(pairs) != second["outputs"]["pairs_sha256"]  # so a replaced file no longer matches it
+
+
+def test_an_idle_heartbeat_without_a_usable_time_is_not_compared_with_the_intervals(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    shard = write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    lines = gzip.decompress(shard.read_bytes()).decode().splitlines()
+    idle = json.dumps({"sequence": 9, "received_unix_s": "unknown", "fpm": fpm()})
+    shard.write_bytes(gzip.compress(("\n".join([*lines, idle]) + "\n").encode(), mtime=0))
+    intervals = tmp_path / "intervals.json"
+    intervals.write_text(json.dumps([{"start": 0.0, "end": 1.0, "reason": "kernel load"}]))
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    result = json.loads(score_root(root, monkeypatch, config, "--exclude-intervals", str(intervals)).read_text())
+    assert result["phases"]["decode"]["scored"] == 3  # the busy records keep their reasons, the heartbeat is no step
+
+
+def test_an_aggregate_that_overflows_is_computed_on_a_common_scale_or_left_null():
+    rows = [
+        {"status": "scored", "predicted_ms": 1e308, "measured_ms": 1e308}
+    ] * 2  # each row is exact, their sum is not finite
+    assert scorer.total_error_percent(rows) == 0.0
+    ordinary = [
+        {"status": "scored", "predicted_ms": 11.0, "measured_ms": 10.0},
+        {"status": "scored", "predicted_ms": 9.0, "measured_ms": 10.0},
+    ]
+    assert scorer.total_error_percent(ordinary) == (20.0 / 20.0 - 1) * 100
+    assert scorer.total_error_percent([{"status": "scored", "predicted_ms": 1e308, "measured_ms": 1e-300}]) is None
+
+
+def test_a_fractional_verify_width_is_not_a_plain_decode():
+    estimator = Ratio()
+    rows = scorer.score_window(
+        estimator, [fpm(decode=1, decode_kv=3, spec_num_draft_tokens=0.5)], 1, drop_shifted=False
+    )
+    assert rows[0]["status"] == "invalid" and "differs from the configured 1" in rows[0]["reason"]
+    assert estimator.queries == []  # never reached the estimator
+    plain = [fpm(decode=1, decode_kv=3, spec_num_draft_tokens=width) for width in (0, 1)] + [fpm(decode=1, decode_kv=3)]
+    assert [r["status"] for r in scorer.score_window(Ratio(), plain, 1, drop_shifted=False)] == ["scored"] * 3
+
+
+def test_an_iteration_wall_time_beyond_the_error_range_keeps_its_forward_passes():
+    record = forward_round()
+    record["wall_time"] = 1e-160  # seconds: the 10 ms iteration estimate misses it by 1e160 percent
+    rows = scorer.score_window(WithParts(), [record], 4, drop_shifted=False)
+    iteration = next(r for r in rows if "iteration_phase" not in r)
+    assert (iteration["status"], iteration["reason"]) == ("unavailable", scorer.OUT_OF_RANGE)
+    assert {r["status"] for r in rows if "iteration_phase" in r} == {"scored"}  # their device timers are fine
+
+
+def test_a_staging_directory_that_cannot_be_removed_is_reported(tmp_path, monkeypatch):
+    real_rmtree = shutil.rmtree
+
+    def busy(path, *args, **kwargs):
+        if ".staging" in str(path):
+            raise OSError(16, "Device or resource busy")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(builder.shutil, "rmtree", busy)
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="published, but the staging directory"):
+        builder.build(make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)]), out)
+    with pytest.raises(ValueError, match="in progress"):  # what was published is not ready to score
+        scorer.shards(out, {7}, "profiling")
+    # an install error that is already propagating stays the error and carries the cleanup failure
+    real_link, linked = builder.os.link, []
+
+    def second_fails(source, target):
+        linked.append(target)
+        if len(linked) == 2:
+            raise FileExistsError("another builder")
+        return real_link(source, target)
+
+    monkeypatch.setattr(builder.os, "link", second_fails)
+    with pytest.raises(FileExistsError) as failure:
+        builder.build(make_run(tmp_path / "two", [(10.0, 1.0, True), (1500.0, 1.0, True)]), tmp_path / "out2")
+    assert "could not be removed" in " ".join(failure.value.__notes__)

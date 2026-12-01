@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import time
 from collections import Counter
@@ -120,7 +121,9 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
         return ["data pin"]
     # a ``..`` component can remove the component that names the revision (``/cache/aisim-data-<sha>/../other``), so a
     # path that has one names no revision: which directory it resolves to is not known from the string
-    roots = [str(p) for p in timing_config.get("systems_paths") or []]
+    # a root that exists is read where it really is (a link named after the revision can point anywhere); one that does
+    # not exist on this machine can only be read by its name
+    roots = [os.path.realpath(p) if os.path.exists(p) else str(p) for p in timing_config.get("systems_paths") or []]
     versioned = [p for p in roots if ".." not in Path(p).parts]
     named = {m for path in versioned for m in OP_REVISION_IN_PATH.findall(path)}
     unversioned = [p for p in roots if p not in versioned or not OP_REVISION_IN_PATH.search(p)]

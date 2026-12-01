@@ -247,7 +247,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - `score` options and defaults: `--seeds` 7, `--window` `profiling` (`warmup` for diagnosis), `--drop-shifted` `auto` (`auto` drops
   steps whose device time landed on an adjacent record when the shard's records carry device-time categories, `on` always,
   `off` never; the resolved mode of each shard is `inputs.drop_shifted`), `--min-steps` 30, `--gate` none (`measured, no
-  threshold`), `--mtp-phase-ops` none, `--exclude-intervals` none, `--pairs-out` none. A result records `schema`
+  threshold`), `--mtp-phase-ops` none, `--exclude-intervals` none, `--pairs-out` none (its digest is that of the bytes this run wrote; the scorer also refuses a tree whose shards or manifests change while they are scored, and records the scorer commit it started with, none if the checkout changed meanwhile). A result records `schema`
   `aisim.sglang-step-accuracy/v2`.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
@@ -345,8 +345,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   a `..` component names no revision. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
   otherwise `evaluator_revision_check` is a producer assertion, and `code_version_check` always records `--code-version`
   as asserted beside the distribution the result evaluated (a result scored before this evidence existed asserts both;
-  score it again to verify). A model path is local when the scorer recorded `model_local` (an older result: when it
-  starts with `/`, `./` or `../`), and a local model needs the recorded `config.json` digest. The pairs
+  score it again to verify). A result that names a model but has no `inputs.model_local` (it was scored before the scorer recorded it) must be scored again
+  before export: the writer does not infer a local directory from a path prefix. A local model needs the recorded `config.json` digest. The pairs
   file is read once for the rows and its digest. Only an `op_level` result with `fallback_policy` `deny` and, when a state snapshot was restored, its
   `estimator_config.state_snapshot.sha256` pinned is written (the runtime does not report which estimator
   it selected, and a `fpm_learned`, `fpm_interpolation` or `auto` result depends
@@ -369,9 +369,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   assumption says; without it such a result is refused, because nothing would tie the spec to the predictions. Example:
 
   ```bash
+  # set each variable to the full 40-hex revision: the aisim-data commit, the aisim commit the predictions ran at, the scorer commit
   python -m scripts.fpm_accuracy.write_step_eval_records --pairs pairs.jsonl.gz --result result.json \
-      --manifest aisim-manifest.json --dataset-revision <aisim-data commit> --code-version <aisim commit> \
-      --op-latency-pin op_latency_pin.json --system-spec h200_sxm.yaml --evaluator-revision <scorer commit> \
+      --manifest aisim-manifest.json --dataset-revision "$DATASET_REVISION" --code-version "$CODE_VERSION" \
+      --op-latency-pin op_latency_pin.json --system-spec h200_sxm.yaml --evaluator-revision "$EVALUATOR_REVISION" \
       --producer-name q38-step --assumption pricing="a shortcut of the op model" --root dataset/
   ```
 

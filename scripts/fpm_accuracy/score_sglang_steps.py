@@ -359,6 +359,22 @@ def _manifest_paths(root):
     return sorted(root.glob("step-capture/manifest*.json")) + sorted(root.glob("aisim-manifest.json"))
 
 
+def tree_state(root):
+    """What a reader of ``root`` depends on: staging markers, every manifest with its bytes, every shard file name."""
+    root = Path(root)
+    manifests = {}
+    for path in _manifest_paths(root):
+        try:
+            manifests[path.relative_to(root).as_posix()] = path.read_bytes()
+        except FileNotFoundError:
+            manifests[path.relative_to(root).as_posix()] = None  # removed by a rollback
+    return {
+        "building": [path.name for path in _building(root)],
+        "manifests": manifests,
+        "shards": sorted(path.relative_to(root).as_posix() for path in root.glob("step-capture/seed*/c*/*.jsonl.gz")),
+    }
+
+
 def _manifests_unchanged(root, manifests, snapshots):
     """Whether the manifests are the same files with the bytes that were read, and no build is publishing."""
     if _building(root) or _manifest_paths(root) != manifests:
@@ -497,8 +513,9 @@ def judge_iteration(estimator, fpm, row, width, op_level, *, skipped, is_shifted
 
     A dropped step, an unusable verify width and an unknown cached prefix decide the status as they are; otherwise the
     estimator prices the step. ``wall_time_matters`` False judges it without the iteration's own measurement (a missing
-    or non-positive ``wall_time``), which is how the forward passes of a speculative iteration are judged: each has
-    its own device timer, and the iteration's invalid ``wall_time`` must not take them out of the truth table.
+    or non-positive ``wall_time``, or one the estimate misses by more than the error limit), which is how the forward
+    passes of a speculative iteration are judged: each has its own device timer, and the iteration's ``wall_time`` must
+    not take them out of the truth table.
     """
     s = fpm["scheduled_requests"]
     measured = row["measured_ms"]
@@ -514,7 +531,9 @@ def judge_iteration(estimator, fpm, row, width, op_level, *, skipped, is_shifted
         return ("invalid", f"recorded verify width {raw!r} is not a finite number"), None
     if row["verify_width"] is not None and row["verify_width"] < 0:
         return ("invalid", f"recorded verify width {row['verify_width']} is negative"), None
-    if row["kind"] != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
+    # only the explicit zero is the plain-decode sentinel (one token per request); a fractional width is not a width
+    recorded_width = None if row["verify_width"] is None else (1 if row["verify_width"] == 0 else row["verify_width"])
+    if row["kind"] != "prefill" and recorded_width is not None and recorded_width != width:
         return ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}"), None
     if op_level and needs_prefix_lengths(fpm):
         return ("invalid", "prefill step without usable past_kv_lengths: its cached prefix is unknown"), None
@@ -524,7 +543,7 @@ def judge_iteration(estimator, fpm, row, width, op_level, *, skipped, is_shifted
         return ("unavailable", f"{type(error).__name__}: {error}"[:200]), None
     if predicted is None or not (math.isfinite(predicted) and predicted > 0):
         return ("unavailable", f"estimate {predicted!r} is not positive"), None
-    if usable and not within_error_range(predicted, measured):
+    if wall_time_matters and usable and not within_error_range(predicted, measured):
         # the measurement is usable; only the prediction cannot be scored, so it stays in truth and coverage
         return ("unavailable", OUT_OF_RANGE), None
     return ("scored", None), predicted
@@ -578,7 +597,7 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         rows.append({**row, "status": status, **({"reason": reason} if reason else {})})
         if width > 1 and phase in FORWARDS:
             forward_outcome = outcome
-            if outcome == ("invalid", WALL_TIME_INVALID):
+            if outcome in (("invalid", WALL_TIME_INVALID), ("unavailable", OUT_OF_RANGE)):
                 # the iteration's wall_time is its own measurement: the forward passes carry their own device timers
                 forward_outcome, _ = judge_iteration(
                     estimator,
@@ -723,6 +742,18 @@ def coverage(counts):
     return counts["scored"] / priced if priced else None
 
 
+def total_error_percent(scored):
+    """``(sum predicted / sum measured - 1) * 100`` of scored rows, on a common scale when a plain sum overflows, and
+    None when even that is not representable (the per-row scores and the coverage stay)."""
+    predicted, measured = sum(r["predicted_ms"] for r in scored), sum(r["measured_ms"] for r in scored)
+    if not (math.isfinite(predicted) and math.isfinite(measured)):
+        scale = max(max(r["predicted_ms"], r["measured_ms"]) for r in scored)
+        predicted = math.fsum(r["predicted_ms"] / scale for r in scored)
+        measured = math.fsum(r["measured_ms"] / scale for r in scored)
+    error = (predicted / measured - 1) * 100 if measured > 0 else None
+    return error if error is not None and math.isfinite(error) else None
+
+
 def summarize(rows):
     """Counts, MAPE with standard error, bias and tails for one group of step rows."""
     by_status = defaultdict(int)
@@ -755,7 +786,7 @@ def summarize(rows):
             signed_bias=sum(signed) / len(signed),
             median_ape=percentile(ordered, 50),
             p90_ape=percentile(ordered, 90),
-            total_error=(sum(r["predicted_ms"] for r in scored) / sum(r["measured_ms"] for r in scored) - 1) * 100,
+            total_error=total_error_percent(scored),
             measured_p50_ms=percentile(sorted(r["measured_ms"] for r in scored), 50),
         )
         summary = step_summary(out["accumulator"])
@@ -874,6 +905,7 @@ def _reject_duplicate_keys(pairs):
 
 
 def score(args):
+    scorer_start = scorer_identity()  # captured before anything is priced: this is the code the run starts with
     timing_config = json.loads(
         Path(args.timing_config).read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
     )
@@ -918,6 +950,7 @@ def score(args):
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
     manifest_hashes, content_hashes, drop_modes, content_owner = {}, {}, {}, {}
+    before = tree_state(args.shards)
     selected = shards(args.shards, seeds, args.window, digests=True)
     missing = sorted(seeds - {item[0] for item in selected})
     if missing:
@@ -940,7 +973,9 @@ def score(args):
             )
         if intervals:
             require_receive_times(records, times, relative)
-        skip = skip_reasons(times, intervals) if intervals else None
+        # an idle heartbeat needs no time, so it is not compared with the intervals (its entry stays None, aligned)
+        busy_times = [t if classify(r) is not None else None for r, t in zip(records, times, strict=True)]
+        skip = skip_reasons(busy_times, intervals) if intervals else None
         drop = {"on": True, "off": False}.get(args.drop_shifted, any(categories_of(r) for r in records))
         manifest_hashes[relative] = digest
         content_hashes[relative] = content
@@ -954,6 +989,23 @@ def score(args):
             row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{name}"
             groups[(row["level"], seed, conc, row["phase"])].append(row)
             pairs.append(row)
+    replaced = []
+    for relative, digest in manifest_hashes.items():
+        try:
+            if sha256_file(Path(args.shards) / relative) != digest:
+                replaced.append(relative)
+        except FileNotFoundError:
+            replaced.append(relative)
+    if replaced or tree_state(args.shards) != before:
+        # a build published, rolled back or retried while the shards were read: part of one is not a capture to score
+        raise ValueError(
+            f"The shards or their manifests changed while they were scored ({replaced[:3] or 'the tree'}); "
+            "try again once the build has finished"
+        )
+    scorer_end = scorer_identity()
+    if scorer_end != scorer_start:
+        # the checkout was updated while scoring: which code priced the steps is not known, so no commit is attributed
+        scorer_start = {**scorer_start, "git_revision": None, "file_modified": None, "changed_during_scoring": True}
     cells = []
     for (level, seed, conc, phase), rows in sorted(groups.items()):
         cells.append({"level": level, "seed": seed, "conc": conc, "phase": phase, **summarize(rows)})
@@ -992,7 +1044,7 @@ def score(args):
             "estimator": type(estimator).__name__,
             "dataset_revisions": getattr(estimator, "dataset_revisions", None),
             "distribution": runtime_distribution(),
-            "scorer": scorer_identity(),
+            "scorer": scorer_start,
         },
         "gates_percent": gates,
         "min_steps": args.min_steps,
@@ -1003,14 +1055,15 @@ def score(args):
         "outputs": {"pairs_sha256": None, "pairs_rows": None},
     }
     if args.pairs_out:
-        # no file name and a fixed time in the gzip header: the same rows hash the same wherever they are written
-        with (
-            Path(args.pairs_out).open("wb") as raw,
-            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as stream,
-        ):
+        # no file name and a fixed time in the gzip header: the same rows hash the same wherever they are written; the
+        # digest is that of these bytes, not of whatever sits at the path when it is read again
+        buffer = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as stream:
             for row in pairs:
                 stream.write((json.dumps(row, default=str, allow_nan=False) + "\n").encode())
-        result["outputs"] = {"pairs_sha256": sha256_file(args.pairs_out), "pairs_rows": len(pairs)}
+        data = buffer.getvalue()
+        Path(args.pairs_out).write_bytes(data)
+        result["outputs"] = {"pairs_sha256": hashlib.sha256(data).hexdigest(), "pairs_rows": len(pairs)}
     Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False), encoding="utf-8")
     return result
 
