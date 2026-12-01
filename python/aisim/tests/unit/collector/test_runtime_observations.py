@@ -4196,7 +4196,8 @@ _SPEC_OF = {
         # A spec inside a uniform group (kv_cache_interface.py:1291-1298).
         ("kernel_view", "latent", None, False),
         ("glm_tp4", "mamba", None, False),
-        ("kernel_view", "latent", "1/4", True),
+        # floor(64 / (129/130)) remains 64, the state extent of this kernel view.
+        ("kernel_view", "latent", "129/130", True),
         ("kernel_view", "latent", "garbage", False),
         ("kernel_view", "latent", "1/0", False),
         ("kernel_view", "latent", True, False),
@@ -7197,33 +7198,39 @@ def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observe
 
 
 @pytest.mark.parametrize(
-    "value,accepted",
+    "value,states,accepted",
     [
-        (-(1 << 63), True),
-        ((1 << 64) - 1, True),
-        (-(1 << 63) - 1, False),
-        (1 << 64, False),
-        (0, True),
-        (-1, True),
-        ("0", True),
-        ("-2", True),
-        ("-1/3", True),
-        ("9223372036854775809/9223372036854775811", True),
-        ("18446744073709551617/18446744073709551619", True),
-        ("-18446744073709551617", True),
-        ("18446744073709551618/18446744073709551620", False),
-        ("0/3", False),
-        ("2/1", False),
-        ("-0", False),
-        ("+2", False),
-        ("02/3", False),
-        ("1e1000", False),
-        ("1/0", False),
-        (1.0, False),
-        (True, False),
+        (-(1 << 63), 1, True),
+        ((1 << 64) - 1, 2176, False),
+        (-(1 << 63) - 1, 2176, False),
+        (1 << 64, 2176, False),
+        (0, 1, True),
+        (-1, 1, True),
+        (-1, 2176, False),
+        (2, 2176, False),
+        (2, 1088, True),
+        ("2361183241434822606849/1180591620717411303427", 2176, False),
+        ("2361183241434822606849/1180591620717411303427", 1088, True),
+        ("-1180591620717411303425/1180591620717411303427", 2176, False),
+        ("0", 1, True),
+        ("-2", 1, True),
+        ("-1/3", 1, True),
+        ("9223372036854775809/9223372036854775811", 2176, True),
+        ("18446744073709551617/18446744073709551619", 2176, True),
+        ("-18446744073709551617", 1, True),
+        ("18446744073709551618/18446744073709551620", 2176, False),
+        ("0/3", 2176, False),
+        ("2/1", 2176, False),
+        ("-0", 2176, False),
+        ("+2", 2176, False),
+        ("02/3", 2176, False),
+        ("1e1000", 2176, False),
+        ("1/0", 2176, False),
+        (1.0, 2176, False),
+        (True, 2176, False),
     ],
 )
-def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, accepted):
+def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, states, accepted):
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
 
@@ -7238,6 +7245,8 @@ def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(
                 name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
             )
             group["layer_specs"][layer]["tokens_per_state"] = value
+            # The 512-byte rows can occupy the whole page or only its unpadded prefix.
+            record["cache"]["layer_tensors"][layer][0]["shape"][1] = states
 
     _mutate(index, edit)
     result = validate_observations(index, launches)["tp2"]

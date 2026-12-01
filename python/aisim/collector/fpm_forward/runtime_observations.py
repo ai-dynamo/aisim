@@ -722,10 +722,10 @@ def _layer_views(
     tokens = spec.get("tokens_per_state")
     if spec.get("spec_type") == _MAMBA_SPEC:
         expected = (block, 0) if group_kernel == block else None
-    elif type(tokens) is not int or tokens <= 1:
-        expected = (group_kernel, 0)
-    else:
+    elif kernel == (group_kernel, 0) or runtime_memory._kernel_state_count(tokens, 1) == 0:
         expected = kernel
+    else:
+        expected = (group_kernel, 0)
     if expected != kernel or any(
         (view.get("kernel_block_size_tokens"), view["kernel_block_stride"]) != kernel for view in entries
     ):
@@ -737,6 +737,18 @@ def _layer_views(
         kernel = _positive(view.get("kernel_block_size_tokens"), "kernel block tokens")
         stride = _nonnegative(view["kernel_block_stride"], "kernel block stride")
         ratio = block // kernel
+        # The stock MLA and indexer layers bind [B, 1, N, C] as [B, N, C], including on padded pages.
+        if (
+            (group.get("layer_classes", {}).get(name), spec.get("cache_role"))
+            in {
+                ("vllm.model_executor.layers.attention.mla_attention.MLAAttention", "SPARSE"),
+                ("vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache", "INDEXER"),
+                ("vllm.models.glm5next.common.attention.Glm5NextIndexerCache", "INDEXER"),
+            }
+            and spec.get("spec_type") == _SPEC_MODULE + "MLAAttentionSpec"
+            and (len(entries) != 1 or len(shape) != 3 or shape[1] != runtime_memory._kernel_state_count(tokens, kernel))
+        ):
+            raise ValueError(f"layer view shape contradicts its sparse MLA kernel states: {name}")
         if view.get("block_axis") != 0 or block % kernel:
             raise ValueError("kernel tensor block coverage contradicts pool block geometry")
         if stride and stride < ratio:

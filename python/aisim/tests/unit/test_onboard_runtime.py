@@ -3792,7 +3792,7 @@ def test_runtime_import_and_compact_finalization_bind_initialized_transfer_evide
                 with pytest.raises(ValueError, match="worker roster"):
                     _runtime.observed_model_dtype(json.dumps(saved))
             memory["provenance"] = "{"
-            with pytest.raises(ValueError, match="worker roster"):
+            with pytest.raises(ValueError, match="invalid structured runtime memory provenance"):
                 _runtime.observed_model_dtype(json.dumps(saved))
             continue
         assert all(set(artifact) == {"kind", "path", "sha256"} for artifact in compact["artifacts"])

@@ -786,14 +786,7 @@ impl Worker {
             if let Some(theirs) = theirs {
                 *ours = Some(match ours {
                     None => theirs.clone(),
-                    Some(ours) => Layouts::from_names(
-                        ours.names()
-                            .iter()
-                            .filter(|n| theirs.names().contains(n))
-                            .cloned()
-                            .collect(),
-                    )
-                    .ok_or_else(|| conflict("kv_cache_layout"))?,
+                    Some(ours) => ours.intersect(theirs)?,
                 });
             }
         }
@@ -873,6 +866,53 @@ impl Worker {
         false
     }
 
+    // Two old writers may have lost different worker boundaries. The Push hash joins sorted
+    // backend names with unescaped commas, so even disjoint name sets can have a common key.
+    fn legacy_unions_overlap(&self, peer: &Self) -> bool {
+        if !(self.unphased_backend_union && peer.unphased_backend_union)
+            || !self
+                .backends
+                .iter()
+                .chain(&peer.backends)
+                .any(|s| s.contains(','))
+        {
+            return false;
+        }
+        fn parts(names: &[String]) -> Vec<Vec<&str>> {
+            names.iter().map(|name| name.split(',').collect()).collect()
+        }
+        let left = parts(&self.backends);
+        let right = parts(&peer.backends);
+        let mut pending = vec![(0_usize, 0_usize, 0_usize, 0_usize)];
+        let mut visited = BTreeSet::new();
+        while let Some(pos @ (i, a, j, b)) = pending.pop() {
+            let (Some(l), Some(r)) = (left.get(i), right.get(j)) else {
+                continue;
+            };
+            if !visited.insert(pos) {
+                continue;
+            }
+            // A subset can omit a whole name, but never a component inside a name.
+            if a == 0 {
+                pending.push((i + 1, 0, j, b));
+            }
+            if b == 0 {
+                pending.push((i, a, j + 1, 0));
+            }
+            if l[a] == r[b] {
+                let left_end = a + 1 == l.len();
+                let right_end = b + 1 == r.len();
+                if left_end && right_end {
+                    return true;
+                }
+                let (i, a) = if left_end { (i + 1, 0) } else { (i, a + 1) };
+                let (j, b) = if right_end { (j + 1, 0) } else { (j, b + 1) };
+                pending.push((i, a, j, b));
+            }
+        }
+        false
+    }
+
     fn excludes_backend(&self, peer: &Self, push_hash: bool) -> bool {
         if self.backends.is_empty() || peer.backends.is_empty() {
             return false;
@@ -885,6 +925,7 @@ impl Worker {
                     .iter()
                     .any(|hash| self.legacy_union_can_hash_to(hash))
                 && !local.iter().any(|hash| peer.legacy_union_can_hash_to(hash))
+                && !self.legacy_unions_overlap(peer)
         } else {
             !self
                 .backends
@@ -1095,25 +1136,28 @@ impl NixlIdentity {
         Ok(serde_json::json!(Self::project_workers(
             records.iter(),
             architecture,
-            false,
+            None,
         )?))
     }
 
     fn project_workers<'a>(
         records: impl Iterator<Item = &'a Value> + Clone,
         architecture: Option<&str>,
-        single_capture: bool,
+        envelope: Option<&'a Value>,
     ) -> Result<Vec<Worker>, AicError> {
+        let source = envelope.filter(|entry| roster::identified_source(entry));
+        let field = |row: &'a Value, key: &str| {
+            row[key]
+                .as_str()
+                .or_else(|| source?[key].as_str())
+                .filter(|s| known(s))
+        };
         let capture = |row: &'a Value| {
-            ["configuration", "attempt_id", "bundle_sha256"].map(|field| {
-                row[field]
-                    .as_str()
-                    .filter(|label| !single_capture && known(label))
-            })
+            ["configuration", "attempt_id", "bundle_sha256"].map(|key| field(row, key))
         };
         let pool = |row: &'a Value| (row["phase"].as_str(), row["dp_rank"].as_u64());
         let mut pools: BTreeMap<_, SchedulerLayouts> = BTreeMap::new();
-        if !single_capture && records.clone().any(|row| capture(row).contains(&None)) {
+        if records.clone().any(|row| capture(row).contains(&None)) {
             for row in records.clone() {
                 pools
                     .entry(pool(row))
@@ -1133,23 +1177,65 @@ impl NixlIdentity {
                     .record(capture(row), layout)?;
             }
         }
-        records
-            .filter(|r| r["kind"] != "scheduler")
-            .map(|row| {
-                let mut worker = Worker::observed(row, architecture)?;
-                if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
-                    if worker
-                        .gpu_cache_layout
-                        .as_ref()
-                        .is_some_and(|gpu| !gpu.names().contains(&layout.names()[0]))
-                    {
-                        return Err(conflict("kv_cache_layout"));
-                    }
+        let engine = |row: &'a Value| {
+            let runtime = &row["runtime"];
+            let version = runtime["version"]
+                .as_str()
+                .or(row["backend_version"].as_str())
+                .or_else(|| source?["runtime"]["version"].as_str())
+                .or_else(|| source?["backend_version"].as_str())?;
+            if !matches!(version, "0.31.0" | "0.32.0" | "0.33.0")
+                || !matches!(row["phase"].as_str(), Some("prefill" | "decode"))
+                || !row["tp_rank"].is_u64()
+                || ["framework", "name"]
+                    .iter()
+                    .any(|key| runtime[key].as_str().is_some_and(|name| name != "vllm"))
+            {
+                return None;
+            }
+            Some((
+                field(row, "configuration")?,
+                field(row, "attempt_id")?,
+                field(row, "bundle_sha256")?,
+                row["phase"].as_str()?,
+                row["dp_rank"].as_u64()?,
+                version,
+            ))
+        };
+        let mut broadcasts = BTreeMap::<_, Layouts>::new();
+        let mut workers = Vec::new();
+        for row in records.filter(|r| r["kind"] != "scheduler") {
+            let mut worker = Worker::observed(row, architecture)?;
+            if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
+                if worker
+                    .gpu_cache_layout
+                    .as_ref()
+                    .is_some_and(|gpu| !gpu.names().contains(&layout.names()[0]))
+                {
+                    return Err(conflict("kv_cache_layout"));
+                }
+                worker.gpu_cache_layout = Some(layout.clone());
+            }
+            // Stock EngineCore broadcasts one GPU layout to every TP worker in its executor.
+            // A different phase, DP engine or capture cannot supply that fact.
+            let key = engine(row);
+            if let (Some(key), Some(layout)) = (key, &worker.gpu_cache_layout) {
+                let saved = broadcasts.entry(key).or_insert_with(|| layout.clone());
+                if saved != layout {
+                    *saved = saved.intersect(layout)?;
+                }
+            }
+            workers.push((key, worker));
+        }
+        Ok(workers
+            .into_iter()
+            .map(|(key, mut worker)| {
+                if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
-                Ok(worker)
+                worker
             })
-            .collect()
+            .collect())
     }
 
     pub(crate) fn bound_cell_digests(digests: Vec<String>) -> Result<Vec<String>, AicError> {
@@ -1595,7 +1681,7 @@ impl NixlIdentity {
                     .map(|a| &a["evidence"])
                     .filter(|r| matches!(r["kind"].as_str(), Some("worker" | "scheduler"))),
                 self.architecture.as_deref(),
-                true,
+                Some(entry),
             )?);
         }
         let count = self.workers.len() - start;

@@ -609,10 +609,17 @@ pub(super) fn checkpoint(
     // a historical writer may not have captured the serving overrides.
     let overrides = model.get("hf_overrides").filter(|v| v.is_object())?;
     let captured = &model["hf_config"];
+    // The stock loader's default is trust_remote_code=false. Reapplying an empty recorded
+    // map to its initialized config cannot change which class supplied the geometry.
+    let unchanged_stock_map = model["trust_remote_code"] != true
+        && overrides["auto_map"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && overrides["auto_map"] == captured["auto_map"];
     if captured.is_object()
         && (!overrides["model_type"].is_string()
             || overrides["model_type"] == captured["model_type"])
-        && !overrides["auto_map"].is_object()
+        && (!overrides["auto_map"].is_object() || unchanged_stock_map)
     {
         return None;
     }

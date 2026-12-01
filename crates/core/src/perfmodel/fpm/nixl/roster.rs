@@ -858,6 +858,41 @@ fn check_tensor_blocks(
             let mut mapping = None;
             let mut intervals = Vec::new();
             let spec = &group["layer_specs"][name];
+            if stock_layers
+                && spec["spec_type"] == "vllm.v1.kv_cache_interface.MLAAttentionSpec"
+                && matches!(
+                    (
+                        group["layer_classes"][name].as_str(),
+                        spec["cache_role"].as_str()
+                    ),
+                    (
+                        Some("vllm.model_executor.layers.attention.mla_attention.MLAAttention"),
+                        Some("SPARSE")
+                    ) | (
+                        Some(
+                            "vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache"
+                                | "vllm.models.glm5next.common.attention.Glm5NextIndexerCache"
+                        ),
+                        Some("INDEXER")
+                    )
+                )
+            {
+                // The stock layer squeezes the single head from [B, H, N, C]. Padding may
+                // extend the allocated page but does not change the bound [B, N, C] view.
+                let [view] = views else {
+                    return Err(capacity_conflict());
+                };
+                let shape = view["shape"]
+                    .as_array()
+                    .filter(|s| s.len() == 3)
+                    .ok_or_else(capacity_conflict)?;
+                let states = super::positive(&shape[1]).ok_or_else(capacity_conflict)?;
+                let kernel = super::positive(&view["kernel_block_size_tokens"])
+                    .ok_or_else(capacity_conflict)?;
+                if !kernel_states_match(&spec["tokens_per_state"], kernel, states) {
+                    return Err(capacity_conflict());
+                }
+            }
             if stock_layers {
                 if spec["spec_type"] == "vllm.v1.kv_cache_interface.MambaSpec" {
                     stock_mamba_views(&group["state"], views, start)
@@ -939,8 +974,8 @@ fn check_tensor_blocks(
                             .is_some_and(|old| old != (kernel, spacing))
                         || mamba && (group_kernel != block || kernel != block || spacing != 0)
                         || !mamba
-                            && spec["tokens_per_state"].as_u64().unwrap_or(1) <= 1
                             && (kernel != group_kernel || spacing != 0)
+                            && !kernel_states_match(&spec["tokens_per_state"], 1, 0)
                     {
                         return Err(capacity_conflict());
                     }
@@ -1068,6 +1103,38 @@ fn recorded_token_state(value: &Value) -> bool {
     let n = BigUint::parse_bytes(magnitude.as_bytes(), 10).expect("checked decimal numerator");
     let d = BigUint::parse_bytes(denominator.as_bytes(), 10).expect("checked decimal denominator");
     n.gcd(&d) == BigUint::from(1u8)
+}
+
+// vLLM 0.33 KVCacheSpec::get_num_kernel_states gives floor(kernel / tokens_per_state)
+// for a positive ratio and one state for any nonpositive ratio.
+fn kernel_states_match(tokens: &Value, kernel: u64, states: u64) -> bool {
+    if let Some(n) = tokens.as_u64() {
+        return kernel.checked_div(n).unwrap_or(1) == states;
+    }
+    let Some(text) = tokens.as_str() else {
+        return tokens.is_i64() && states == 1;
+    };
+    if text == "0" || text.starts_with('-') {
+        return states == 1;
+    }
+    let Some((num, den)) = text.split_once('/') else {
+        // A canonical positive integer too large for u64 exceeds every recorded kernel.
+        return text
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| kernel.checked_div(n))
+            .unwrap_or(0)
+            == states;
+    };
+    let (Some(num), Some(den)) = (
+        BigUint::parse_bytes(num.as_bytes(), 10),
+        BigUint::parse_bytes(den.as_bytes(), 10),
+    ) else {
+        return false;
+    };
+    let scaled = den * kernel;
+    let lower = &num * states;
+    lower <= scaled && scaled < lower + num
 }
 
 fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value, worker: bool) -> bool {
@@ -2918,6 +2985,15 @@ pub(super) fn backends_fit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sparse_kernel_states_use_the_entire_numeric_wire_range() {
+        let maximum = serde_json::json!(u64::MAX);
+        assert!(recorded_token_state(&maximum));
+        assert!(kernel_states_match(&maximum, u64::MAX, 1));
+        assert!(!kernel_states_match(&maximum, 2176, 2176));
+        assert!(kernel_states_match(&serde_json::json!(i64::MIN), 2176, 1));
+    }
 
     #[test]
     fn finalized_pool_keeps_its_captured_scheduler_and_context_limits() {

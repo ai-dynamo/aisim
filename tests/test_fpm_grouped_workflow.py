@@ -1805,10 +1805,10 @@ def test_grouped_pd_prediction_with_prefix_caching_on_both_ranks(grouped_case, t
     assert [row["decode_reused_input_tokens"] for row in rows] == [0, 512]
     # The first transfer moves 9 full-attention blocks, 9 window blocks and 1 state block, 64 bytes each: 1,216
     # bytes. The 512-token window skips 519 - 512 + 1 = 8 of the 519 tokens, less than a block, so all 9 window
-    # blocks lie inside it. The decode rank keeps the 8 full blocks that the first load cached, so the second moves
-    # 1 full block and the same fixed bytes: 704 bytes. At 1 GB/s a byte takes 1e-6 ms.
+    # blocks lie inside it. The decode rank retains 8 full and 8 window blocks from the first load. The second
+    # moves one full block, one window block and the state block, totaling 192 bytes. At 1 GB/s a byte takes 1e-6 ms.
     delays = [row["destination_activated_ms"] - row["destination_reserved_ms"] for row in rows]
-    assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(704e-6, abs=1e-9)]
+    assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(192e-6, abs=1e-9)]
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
@@ -2867,6 +2867,7 @@ def test_grouped_checkpoint_uses_initialized_geometry_after_file_replacement(tmp
     path = tmp_path / "config.json"
     hf = {
         "model_type": "qwen2_vl",
+        "auto_map": {},
         "architectures": ["Qwen2VLForConditionalGeneration"],
         "text_config": {"model_type": "qwen2", "num_attention_heads": 8, "hidden_size": 512, "num_key_value_heads": 8},
     }
@@ -2907,10 +2908,23 @@ def test_grouped_checkpoint_uses_initialized_geometry_after_file_replacement(tmp
             path.write_bytes(contents)
         for model in (
             {"hf_config": hf, "hf_overrides": {"model_type": "qwen2_vl"}, "trust_remote_code": False},
+            {"hf_config": hf, "hf_overrides": {"auto_map": {}}, "trust_remote_code": False},
+            {"hf_config": hf, "hf_overrides": {"auto_map": {}}},
             {"model_arch_config": resolved, "hf_overrides": {}},
         ):
             assert requirement(model, 64) is None
             assert "head_size" in requirement(model, 128)
+        if contents == b"{}":
+            trusted = {**hf, "auto_map": {"AutoConfig": "custom.Config"}}
+            with pytest.raises(ValueError, match="checkpoint config digest"):
+                requirement(
+                    {
+                        "hf_config": trusted,
+                        "hf_overrides": {"auto_map": trusted["auto_map"]},
+                        "trust_remote_code": True,
+                    },
+                    64,
+                )
         sparse = {"hf_overrides": {}}
         if contents == b"{}":
             with pytest.raises(ValueError, match="checkpoint config digest"):
@@ -2960,6 +2974,49 @@ def test_grouped_push_compares_possible_backend_hashes(version, packed_role):
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version):
+    from aisim import _runtime
+
+    def requirement(change=None, *, layout="BLHNC", compact=False):
+        pair = []
+        for phase, extra in (("prefill", "FLASHINFER"), ("decode", "TRITON_ATTN")):
+            common = {
+                "kind": "worker",
+                "configuration": "tp2",
+                "attempt_id": phase,
+                "bundle_sha256": "a" * 64,
+                "phase": phase,
+                "dp_rank": 0,
+                "runtime": {"version": version},
+                "resolved_config": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+            }
+            sibling = {**common, "tp_rank": 0, "cache": {"kv_cache_layout": layout}}
+            target = {
+                **common,
+                "tp_rank": 1,
+                "attention_backend": ["FLASH_ATTN", extra],
+            }
+            if change:
+                sibling.update(change)
+            evidence = {"artifacts": [{"evidence": row} for row in (target, sibling)]}
+            if compact:
+                evidence = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))}
+            pair.append(_runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto")))
+        return pair[0].requirement(pair[1])
+
+    for compact in (False, True):
+        assert "attention_backend" in requirement(compact=compact)
+        assert requirement(layout="LBNHC", compact=compact) is None
+        for unrelated in (
+            {"attempt_id": "other"},
+            {"phase": None},
+            {"dp_rank": None},
+            {"runtime": {}},
+        ):
+            assert requirement(unrelated, compact=compact) is None
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(version):
     from aisim import _runtime
 
@@ -2991,6 +3048,21 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
     for names in (["A", "B"], ["A", "C"], ["A", "B", "C"], ["A,B", "C"]):
         assert requirement(names, peer) is None
     assert "attention_backend" in requirement(["A", "D"], peer)
+
+    def historical_pair(left, right):
+        def archive(names):
+            return {"worker_observations": [{**historical, "backends": names}]}
+
+        local = {
+            **archive(left),
+            "runtime_settings": {"kv_transfer_config": {"kv_connector": "NixlPushConnector"}},
+        }
+        return observed("prefill", local).requirement(observed("decode", archive(right)))
+
+    # Joining any sorted subset was possible before the historical writer flattened workers.
+    assert historical_pair(["a", "b,c", "x"], ["a,b", "c", "y"]) is None
+    assert historical_pair(["a", "b,c", "x"], ["a,b", "d", "y"]) is not None
+    assert historical_pair(["a", "x,b", "z"], ["a,x", "b,z"]) is None
 
     worker = {"kind": "worker", "attention_backend": ["A", "B", "C"]}
     captured = {"artifacts": [{"evidence": worker}]}

@@ -55,6 +55,17 @@ impl Layouts {
         }
     }
 
+    pub(super) fn intersect(&self, other: &Self) -> Result<Self, AicError> {
+        Self::from_names(
+            self.names()
+                .iter()
+                .filter(|n| other.names().contains(n))
+                .cloned()
+                .collect(),
+        )
+        .ok_or_else(|| conflict("kv_cache_layout"))
+    }
+
     pub(super) fn host(self, permute: Option<bool>) -> Option<Self> {
         if !self.names().iter().any(|n| n == "LBNHC") {
             return Some(self);

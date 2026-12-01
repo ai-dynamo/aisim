@@ -576,6 +576,19 @@ def _recorded_token_state(value: object) -> bool:
     return numerator != "0" and denominator != "1" and math.gcd(int(Decimal(numerator)), int(Decimal(denominator))) == 1
 
 
+def _kernel_state_count(tokens: int | str, kernel: int) -> int:
+    """Read a validated token-state value using the vLLM 0.33 kernel-state rule."""
+    if type(tokens) is int:
+        return kernel // tokens if tokens > 0 else 1
+    if tokens == "0" or tokens.startswith("-"):
+        return 1
+    numerator, _, denominator = tokens.partition("/")
+    if not denominator:
+        # A longer canonical positive integer exceeds the kernel without a bigint conversion.
+        return 0 if len(numerator) > len(str(kernel)) else kernel // int(numerator)
+    return kernel * int(Decimal(denominator)) // int(Decimal(numerator))
+
+
 def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list[str]:
     """The spec class of every layer of a group: the inner classes of a uniform group, else its own.
 
