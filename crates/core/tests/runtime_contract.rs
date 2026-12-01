@@ -2067,9 +2067,20 @@ fn grouped_sampled_pass_commits_all_recomputed_prompt_tokens_at_completion() {
         spec.max_sim_time_ms = cutoff;
         let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
             .unwrap()
+            .with_telemetry_capture(1.0)
+            .unwrap()
             .run()
             .unwrap();
         assert_eq!(report.committed_prefill_tokens, prompt_tokens, "{cutoff:?}");
+        let observed_work: u64 = report
+            .telemetry
+            .as_ref()
+            .unwrap()
+            .samples
+            .iter()
+            .map(|row| row.sample.traffic.committed_prefill_tokens)
+            .sum();
+        assert_eq!(observed_work, prompt_tokens, "{cutoff:?}");
         if cutoff.is_none() {
             assert_eq!(report.request_counts.total_output_tokens, 36);
             assert_eq!(record(&report, "second").readmission_count, 1);

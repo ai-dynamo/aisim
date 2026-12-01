@@ -7199,6 +7199,10 @@ def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observe
 @pytest.mark.parametrize(
     "value,accepted",
     [
+        (-(1 << 63), True),
+        ((1 << 64) - 1, True),
+        (-(1 << 63) - 1, False),
+        (1 << 64, False),
         (0, True),
         (-1, True),
         ("0", True),
