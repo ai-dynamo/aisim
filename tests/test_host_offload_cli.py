@@ -466,6 +466,7 @@ def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
             "system": "h200_sxm",
             "systems_paths": None,
             "kvcache_quant_mode": None,
+            "nextn": 0,
         }
     ]
 

@@ -202,6 +202,7 @@ def _engine_args_payload(
                 moe_ep_size=moe_ep,
                 **_profile_kv_args(sample, role, backend_version),
                 **({"kvcache_quant_mode": sample["kvcache_quant_mode"]} if sample.get("kvcache_quant_mode") else {}),
+                nextn=int(sample.get("aic_nextn") or 0),
             )
             if configured_bytes == "auto"
             else int(configured_bytes)
@@ -217,6 +218,7 @@ def _engine_args_payload(
                 moe_ep_size=int(sample["prefill_moe_ep"]),
                 **_profile_kv_args(sample, "prefill", backend_version),
                 **({"kvcache_quant_mode": sample["kvcache_quant_mode"]} if sample.get("kvcache_quant_mode") else {}),
+                nextn=int(sample.get("aic_nextn") or 0),
             )
             if transfer_geometry == "auto"
             else int(transfer_geometry)

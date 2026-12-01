@@ -1344,6 +1344,7 @@ def _resolve_kv_bytes_per_token(
             else {}
         ),
         kvcache_quant_mode=worker.timing.kvcache_quant_mode or engine.kvcache_quant_mode,
+        nextn=engine.nextn or 0,
     )
 
 

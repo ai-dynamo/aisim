@@ -264,6 +264,31 @@ def test_nvidia_nvfp4_reads_both_block_fp8_names_for_mtp_experts(checkpoint, hf_
     assert model._projection_gemm_quant_mode == common.GEMMQuantMode.bfloat16
 
 
+@pytest.mark.parametrize(
+    ("tp", "nextn", "kv", "expected"),
+    [
+        # The SGLang worker's token pool at TP1 with MTP on and an FP8 cache:
+        # 13 layers (12 QSA + the MTP layer) x 2 (K, V) x 2 KV heads x 256 x 1 B.
+        (1, 3, "fp8", 13_312),
+        (1, 0, "fp8", 12 * 2 * 2 * 256),
+        (1, 3, "bfloat16", 2 * 13_312),
+        # TP2 and TP4 shard the two KV heads to one per rank.
+        (2, 3, "fp8", 13 * 2 * 1 * 256),
+        (4, 3, "fp8", 13 * 2 * 1 * 256),
+    ],
+)
+def test_kv_bytes_per_token_counts_only_the_qsa_and_mtp_layers(checkpoint, tp, nextn, kv, expected):
+    # GDN state, the compressed indexer keys and the PLE state are separate pools,
+    # so the 36 GDN layers carry no per-token K/V (48 layers would read 49,152 B at TP1 FP8).
+    from aisim.capacity import estimate_kv_bytes_per_token
+
+    path = checkpoint()
+    value = estimate_kv_bytes_per_token(
+        path, tp_size=tp, pp_size=1, kvcache_quant_mode=kv, backend="sglang", backend_version="0.5.23", nextn=nextn
+    )
+    assert value == expected
+
+
 def test_kv_and_state_memory(checkpoint):
     model = build(checkpoint(), tp=2)
     # 12 QSA layers x (2 x 1 KV head x 256 x 2 B + 128 x 2 B / 4).

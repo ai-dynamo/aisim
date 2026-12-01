@@ -88,6 +88,7 @@ from aisim_core.sdk.common import (
     GEMMQuantMode,
     KVCacheQuantMode,
     MoEQuantMode,
+    Qwen38FlashConfig,
     indexer_cache_entry_bytes,
     parse_support_matrix_version,
 )
@@ -2876,6 +2877,11 @@ class NaiveKVCacheEstimator:
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
+                **(
+                    {"qsa_layers": types.count("full_attention"), "mtp_layers": extra.mtp_num_hidden_layers}
+                    if isinstance(extra, Qwen38FlashConfig)
+                    else {}
+                ),
                 **({"recurrent_cache": True} if "linear_attention" in types else {}),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
@@ -2993,6 +2999,13 @@ class NaiveKVCacheEstimator:
             if self._v4_cache_mode not in (None, KVCacheQuantMode.fp8):
                 raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
+        if "qsa_layers" in geom:
+            # Qwen3.8-Flash-Next on SGLang: the token pool holds the full K/V of the QSA
+            # (full_attention) layers only (QSATokenToKVPool on HybridLinearKVPool,
+            # mem_cache/qsa_kv_pool.py). GDN state, the compressed indexer keys and the
+            # PLE state live in their own pools; the MTP draft layer adds
+            # draft_kv_bytes_per_token() under speculation.
+            return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * geom["qsa_layers"]
         if not layers:
             return None
 
@@ -3009,6 +3022,15 @@ class NaiveKVCacheEstimator:
         if (geom.get("swa_kv_heads") or geom.get("swa_head_dim")) and geom.get("num_swa_layers") is not None:
             return sum(self._attention_group_rates())
         return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(layers)
+
+    def draft_kv_bytes_per_token(self) -> float:
+        """Per-token K/V of the MTP draft layers a speculative worker also keeps, beyond
+        :meth:`kv_bytes_per_token`; 0 for a model whose draft KV this estimator does not
+        model (only Qwen3.8-Flash-Next's QSA MTP layer today)."""
+        geom = self.geometry
+        if "qsa_layers" not in geom:
+            return 0.0
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * geom["mtp_layers"]
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry

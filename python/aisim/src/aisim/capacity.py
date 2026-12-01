@@ -575,8 +575,12 @@ def estimate_kv_bytes_per_token(
     backend_version: str | None = None,
     systems_paths: list[str] | None = None,
     attention_dp_size: int = 1,
+    nextn: int = 0,
 ) -> int:
-    """Derive per-rank KV bytes/token from the resolved Hugging Face config."""
+    """Derive per-rank KV bytes/token from the resolved Hugging Face config.
+
+    ``nextn > 0`` adds the draft layers' K/V where the estimator models them
+    (``NaiveKVCacheEstimator.draft_kv_bytes_per_token``)."""
 
     if fpm_profile is not None:
         from aisim_core.sdk.fpm_profile import load_fpm_profile
@@ -627,6 +631,8 @@ def estimate_kv_bytes_per_token(
     value = estimator.kv_bytes_per_token()
     if value is None or value <= 0:
         raise ValueError(f"could not derive KV bytes per token for model {model_name!r}")
+    if nextn:
+        value += estimator.draft_kv_bytes_per_token()
     return int(value)
 
 
