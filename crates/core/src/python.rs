@@ -3296,20 +3296,23 @@ fn validate_aic_state_cache(
     if let Some(resources) = resources {
         resources.validate()?;
         resources.require_memory()?;
-        if resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::Grouped
-            && resources
-                .cache_groups
-                .iter()
-                .any(|group| group.kind == crate::perfmodel::fpm::FpmCacheKind::State)
+        if resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::MambaAlign
+            || (resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::Grouped
+                && resources
+                    .cache_groups
+                    .iter()
+                    .any(|group| group.kind == crate::perfmodel::fpm::FpmCacheKind::State))
         {
             // Canonical profile validation and materialize_aic_capacity retain
             // their deployment-identity, envelope, and allocation checks.
+            // MambaAlign materialization derives the request-state geometry
+            // from the validated shared pool before replay starts.
             return Ok(());
         }
     }
     bail!(
         "Replay of a recurrent or unregistered fitted decoder requires explicit state_cache geometry (vLLM G1 only) \
-         or a qualified grouped FPM memory profile containing per-request state; \
+         or a qualified grouped or mamba_align FPM memory profile containing per-request state; \
          num_gpu_blocks and token-only KV capacity do not account for per-request state"
     )
 }

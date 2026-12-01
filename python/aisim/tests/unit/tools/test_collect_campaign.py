@@ -23,13 +23,14 @@ def _load():
     return mod
 
 
-def _publish_native_table(directory, phase):
+def _publish_native_table(directory, phase, plan, shard):
     """Synthetic committed publication; no GPU measurement evidence."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     from collector.provenance import render_collection_meta
     from collector.sglang.collect_kimi_k31_dsa_v1 import RUNTIME_VERSION
 
+    (directory / "native-shard-plan.json").write_text(json.dumps(_load()._native_plan_identity(plan, shard)))
     table = f"dsa_{phase}_module_perf"
     pq.write_table(pa.table({"latency": [1.0]}), directory / f"{table}.parquet")
     (directory / "collection_meta.yaml").write_bytes(
@@ -310,7 +311,9 @@ def test_k31_campaign_preserves_tp1_shards(monkeypatch, tmp_path, phase, mode, t
 
             directory = c.shard_dir(tmp_path / "out", shard)
             (directory / c._native_phase_table(shard.op)).touch()
-            (directory / SIDECAR_TRANSACTION_FILENAME).touch()
+            (directory / SIDECAR_TRANSACTION_FILENAME).write_text(
+                json.dumps({"output_root": "/out", "checkpoint_root": "/out/.ckpt/sglang"})
+            )
             assert c.shard_state(tmp_path / "out", shard, plan.backend) == "pending-publication"
 
     commands = []
@@ -542,7 +545,7 @@ def test_campaign_recovers_pending_native_case_despite_older_parquet(
     tracker.mark_passed(task_id)
     tracker.flush(force=True)
     checkpoint_bytes = tracker._path.read_bytes()
-    _publish_native_table(out, phase)
+    _publish_native_table(out, phase, plan, shard)
     (out / "DONE").touch()
     if staged_event is not None:
         (out / f"dsa_{phase}_module_perf.txt").write_text("recovered row\n")
@@ -581,7 +584,7 @@ def test_native_shard_done_requires_its_phase_table(tmp_path, monkeypatch, publi
     out.mkdir(parents=True)
     (out / ".ckpt").mkdir()
     (out / "DONE").touch()
-    _publish_native_table(out, "generation")
+    _publish_native_table(out, "generation", plan, shard)
     if publication == "missing-phase":
         (out / "dsa_generation_module_perf.parquet").rename(out / "other.parquet")
     elif publication == "missing-meta":
@@ -622,7 +625,7 @@ def test_native_publication_requires_exact_model_runtime(tmp_path, monkeypatch, 
     plan = c.Plan("sglang", 103, (shard,))
     out = c.shard_dir(tmp_path, shard)
     out.mkdir(parents=True)
-    _publish_native_table(out, phase)
+    _publish_native_table(out, phase, plan, shard)
     (out / "DONE").touch()
     version = {
         "stock": resolve_op_runtime(plan.backend, shard.op).version,
@@ -687,7 +690,7 @@ def test_finalize_reports_unrecoverable_native_provenance(
         tracker.flush(force=True)
         # A closed event's cumulative passes cannot attest staged rows.
         (out / f"dsa_{phase}_module_perf.txt").write_text("closed event row\n")
-    _publish_native_table(out, phase)
+    _publish_native_table(out, phase, plan, shard)
     (out / "DONE").touch()
     sidecar = out / "collection_meta.yaml"
     if publication == "missing-meta":
@@ -730,3 +733,132 @@ def test_finalize_rejects_empty_native_case_selection(tmp_path):
     checkpoint.touch()
     with pytest.raises(SystemExit, match="no qualified native cases"):
         c._validate_shard_allocation(c.Plan("sglang", 103, (shard,)), shard, finalize_checkpoint=checkpoint)
+
+
+@pytest.mark.parametrize("mode", ["run", "finalize"])
+@pytest.mark.parametrize("change", ["matching", "case-filter", "sm", "model", "long-context", "missing"])
+def test_native_completion_is_bound_to_requested_plan(tmp_path, monkeypatch, mode, change):
+    from dataclasses import replace
+
+    c = _load()
+    shard = c.Shard(
+        "kimi_k31_dsa_generation_module", "tp1", model_path="moonshotai/Kimi-K3.1-Pro", case_filter=", 96, 'fp8',"
+    )
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    out.mkdir(parents=True)
+    _publish_native_table(out, "generation", plan, shard)
+    (out / "DONE").touch()
+    if change == "case-filter":
+        shard = replace(shard, case_filter="a different unmeasured TP1 case")
+    elif change == "sm":
+        plan = replace(plan, sm=100)
+    elif change == "model":
+        shard = replace(shard, model_path="other/model")
+    elif change == "long-context":
+        shard = replace(shard, include_long_context=True)
+    elif change == "missing":
+        (out / c.NATIVE_PLAN_FILENAME).unlink()
+    plan = replace(plan, shards=(shard,))
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    monkeypatch.setattr(c, "collector_ref", lambda _: "0" * 40)
+    monkeypatch.setattr(
+        c, "image_digest", lambda _: pytest.fail("completed or mismatched plan must not inspect images")
+    )
+    monkeypatch.setattr(c.subprocess, "Popen", lambda _: pytest.fail("must not launch Docker"))
+
+    def run():
+        return c.run_campaign(plan, root=tmp_path, gpus=[0], checkout=tmp_path, image_override="test", mode=mode)
+
+    if change == "matching":
+        assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "finalized"
+        assert run() == 0
+    else:
+        assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "plan-mismatch"
+        with pytest.raises(SystemExit, match="plan mismatch.*new output directory"):
+            run()
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("mode", ["run", "finalize"])
+@pytest.mark.parametrize("journal_kind", ["perf", "sidecar"])
+@pytest.mark.parametrize("namespace", ["host", "container", "wrong-checkpoint"])
+def test_native_publication_journal_namespace_is_checked_before_launch(
+    tmp_path, monkeypatch, mode, journal_kind, namespace
+):
+    from types import SimpleNamespace
+
+    from collector.helper import PERF_TRANSACTION_FILENAME, SIDECAR_TRANSACTION_FILENAME
+
+    c = _load()
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", model_path="moonshotai/Kimi-K3.1-Pro")
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    checkpoint = out / ".ckpt/sglang/sglang.kimi_k31_dsa_generation_module.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.touch()
+    journal_path = out / (PERF_TRANSACTION_FILENAME if journal_kind == "perf" else SIDECAR_TRANSACTION_FILENAME)
+    journal_path.write_text(
+        json.dumps(
+            {
+                "output_root": str(out) if namespace == "host" else "/out",
+                "checkpoint_root": "/out/.ckpt/sglang" if namespace == "container" else str(checkpoint.parent),
+            }
+        )
+    )
+    original = journal_path.read_bytes()
+    commands = []
+    monkeypatch.setattr(c, "collector_ref", lambda _: "0" * 40)
+    monkeypatch.setattr(c, "image_digest", lambda _: "sha256:test")
+
+    def launch(argv):
+        commands.append(argv)
+        return SimpleNamespace(returncode=0, poll=lambda: 0, wait=lambda: 0)
+
+    monkeypatch.setattr(c.subprocess, "Popen", launch)
+
+    def run():
+        return c.run_campaign(plan, root=tmp_path, gpus=[0], checkout=tmp_path, image_override="test", mode=mode)
+
+    if namespace == "container":
+        assert run() == 0
+        assert len(commands) == 1
+    else:
+        with pytest.raises(SystemExit, match="original namespace.*output_root=.*checkpoint_root="):
+            run()
+        assert commands == []
+    assert journal_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("phase", ["context", "generation"])
+def test_native_worker_records_plan_before_collection(tmp_path, monkeypatch, phase):
+    from types import SimpleNamespace
+
+    c = _load()
+    shard = c.Shard(
+        f"kimi_k31_dsa_{phase}_module", "tp1", model_path="moonshotai/Kimi-K3.1-Pro", case_filter=", 96, 'fp8',"
+    )
+    plan = c.Plan("sglang", 103, (shard,))
+    out = c.shard_dir(tmp_path, shard)
+    expected = {
+        "backend": "sglang",
+        "sm": 103,
+        "shard": {
+            "op": shard.op,
+            "name": "tp1",
+            "model_path": shard.model_path,
+            "case_filter": ", 96, 'fp8',",
+            "include_long_context": False,
+        },
+    }
+    monkeypatch.setattr(c, "image_digest", lambda _: "sha256:test")
+
+    def collect(*args, **kwargs):
+        assert json.loads((out / c.NATIVE_PLAN_FILENAME).read_text()) == expected
+        _publish_native_table(out, phase, plan, shard)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(c.subprocess, "run", collect)
+    assert c.run_shard(plan, shard, root=tmp_path, gpu=0, checkout=tmp_path, image="test", collector_ref="0" * 40) == 0
+    assert (out / "DONE").exists()
+    assert c.shard_state(tmp_path, shard, plan.backend, sm=103) == "finalized"

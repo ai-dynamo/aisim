@@ -66,6 +66,7 @@ if str(PKG_ROOT) not in sys.path:
 FINALIZE_DEPS = ("pyarrow", "pandas")  # collector/helper.py finalize_perf_files imports
 CONTAINER_CHECKOUT = "/ais"
 CONTAINER_OUT = "/out"
+NATIVE_PLAN_FILENAME = "native-shard-plan.json"
 
 
 @dataclass(frozen=True)
@@ -328,13 +329,51 @@ def _native_committed_table(directory: Path, shard: Shard, backend: str) -> bool
     return entry["rows"] > 0 and pq.read_metadata(directory / f"{table}.parquet").num_rows == entry["rows"]
 
 
-def shard_state(root: Path, shard: Shard, backend: str | None = None) -> str:
+def _native_plan_identity(plan: Plan, shard: Shard) -> dict:
+    # case_filter selects the TP width as well as shapes. Bind the complete
+    # request, including SM, before any DONE shortcut can bypass the collector.
+    return {"backend": plan.backend, "sm": plan.sm, "shard": asdict(shard)}
+
+
+def _native_plan_matches(directory: Path, shard: Shard, backend: str, sm: int | None) -> bool:
+    path = directory / NATIVE_PLAN_FILENAME
+    if not path.is_file():
+        return False
+    identity = json.loads(path.read_text())
+    return (
+        identity.get("backend") == backend
+        and identity.get("shard") == asdict(shard)
+        and (sm is None or identity.get("sm") == sm)
+    )
+
+
+def _validate_native_journal_namespace(directory: Path, shard: Shard, backend: str) -> None:
+    """Common journals use absolute paths, unlike native per-case receipts."""
+    from collector.helper import PERF_TRANSACTION_FILENAME, SIDECAR_TRANSACTION_FILENAME
+
+    expected = {"output_root": CONTAINER_OUT, "checkpoint_root": f"{CONTAINER_OUT}/.ckpt/{backend}"}
+    for filename in (PERF_TRANSACTION_FILENAME, SIDECAR_TRANSACTION_FILENAME):
+        path = directory / filename
+        if path.is_file():
+            journal = json.loads(path.read_text())
+            if any(journal.get(key) != value for key, value in expected.items()):
+                raise SystemExit(
+                    f"{shard.key}: publication journal {path} cannot recover under {CONTAINER_OUT}; "
+                    f"resume collector/collect.py in its original namespace "
+                    f"(output_root={journal.get('output_root')!r}, checkpoint_root={journal.get('checkpoint_root')!r}) "
+                    "before rerunning the campaign"
+                )
+
+
+def shard_state(root: Path, shard: Shard, backend: str | None = None, *, sm: int | None = None) -> str:
     d = shard_dir(root, shard)
     if not d.exists():
         return "pending"
     native = backend is not None and _native_k31(backend, shard.op)
     published = (d / _native_phase_table(shard.op)).is_file() if native else any(d.glob("*.parquet"))
     if native:
+        if (d / NATIVE_PLAN_FILENAME).exists() and not _native_plan_matches(d, shard, backend, sm):
+            return "plan-mismatch"
         from collector.helper import PERF_TRANSACTION_FILENAME, SIDECAR_TRANSACTION_FILENAME
 
         perf_filename = Path(_native_phase_table(shard.op)).with_suffix(".txt").name
@@ -354,7 +393,7 @@ def shard_state(root: Path, shard: Shard, backend: str | None = None) -> str:
                 if _checkpoint_case_ids(state, "done") & _checkpoint_case_ids(state, "attempted"):
                     return "pending-publication"
     if published and (not native or _native_committed_table(d, shard, backend)):
-        return "finalized"
+        return "finalized" if not native or _native_plan_matches(d, shard, backend, sm) else "plan-mismatch"
     if native and published:
         return "incomplete-provenance"
     if (d / "DONE").exists():
@@ -382,6 +421,14 @@ def run_shard(
 ) -> int:
     d = shard_dir(root, shard)
     (d / ".cache").mkdir(parents=True, exist_ok=True)
+    if _native_k31(plan.backend, shard.op):
+        _validate_native_journal_namespace(d, shard, plan.backend)
+        if shard_state(root, shard, plan.backend, sm=plan.sm) == "plan-mismatch":
+            raise SystemExit(f"{shard.key}: native shard plan mismatch or missing identity; use a new output directory")
+        identity_path = d / NATIVE_PLAN_FILENAME
+        if not identity_path.exists():
+            with identity_path.open("x") as stream:
+                json.dump(_native_plan_identity(plan, shard), stream, sort_keys=True)
     name = f"{'f' if mode == 'finalize' else 'c'}_{plan.backend}_{shard.op}_{shard.name}"
     cmd = docker_argv(
         plan,
@@ -413,7 +460,11 @@ def run_shard(
         rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
         log.write(f"### {time.strftime('%FT%T')} exit={rc}\n")
     parquets = sorted(p.name for p in d.glob("*.parquet"))
-    if rc == 0 and _native_k31(plan.backend, shard.op) and shard_state(root, shard, plan.backend) != "finalized":
+    if (
+        rc == 0
+        and _native_k31(plan.backend, shard.op)
+        and shard_state(root, shard, plan.backend, sm=plan.sm) != "finalized"
+    ):
         rc = 1
         (d / "DONE").unlink(missing_ok=True)
         with (d / "run.log").open("a") as log:
@@ -485,7 +536,11 @@ def run_campaign(
     todo = []
     shard_modes = {}
     for s in plan.shards:
-        st = shard_state(root, s, plan.backend)
+        st = shard_state(root, s, plan.backend, sm=plan.sm)
+        if _native_k31(plan.backend, s.op):
+            _validate_native_journal_namespace(shard_dir(root, s), s, plan.backend)
+            if st == "plan-mismatch":
+                raise SystemExit(f"{s.key}: native shard plan mismatch or missing identity; use a new output directory")
         completed = st == "finalized" or (st == "done-no-parquet" and not _native_k31(plan.backend, s.op))
         if mode == "run" and completed and (shard_dir(root, s) / "DONE").exists():
             continue
@@ -572,7 +627,7 @@ def status(plan: Plan, root: Path) -> None:
             last = next(
                 (ln for ln in reversed(tail) if "it/s" in ln or "s/it" in ln or "Completed" in ln or "exit=" in ln), ""
             )
-        print(f"{s.op:28s} {s.name:20s} {shard_state(root, s, plan.backend):16s} {last[:100]}")
+        print(f"{s.op:28s} {s.name:20s} {shard_state(root, s, plan.backend, sm=plan.sm):16s} {last[:100]}")
 
 
 def main() -> int:

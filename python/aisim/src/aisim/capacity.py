@@ -615,12 +615,14 @@ def estimate_kv_bytes_per_token(
 
     from aisim_core.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY
     from aisim_core.sdk.memory import NaiveKVCacheEstimator
-    from aisim_core.sdk.utils import _load_model_config_from_model_path
+    from aisim_core.sdk.utils import _load_model_config_documents
 
     raw_config = (
         NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
         if Path(model_name).is_dir()
-        else _load_model_config_from_model_path(model_name, include_processor=False)
+        # Memory needs the original serving declaration, before the timing
+        # parser normalizes ModelOpt sidecar fields and loses their scope.
+        else _load_model_config_documents(model_name, include_processor=False)[1]
     )
     if raw_config is None:
         raise ValueError(f"could not load checkpoint geometry for model {model_name!r}")
