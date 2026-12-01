@@ -64,6 +64,17 @@ from aisim_core.sdk.utils import _get_language_quantization_config
 _DRAFT_EXTEND_GLUE_KERNELS = 26
 _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 
+# Framework kernels of one MTP draft decode that no priced module covers. The
+# draft decodes run in one CUDA graph (eagle_draft_cuda_graph_runner.py); each
+# decode runs 3 kernels of the top-1 draft sampling (``_draft_topk1_partial_argmax_kernel``,
+# ``_draft_topk1_finalize_kernel`` and the logits copy) and 5 input and buffer
+# kernels (the step's position and token copies, the MTP input-fusion add, a
+# buffer copy in the MoE block). Its 10-kernel selection lookup, which replaces
+# the indexer, is priced with the QSA call (``Qwen38QsaOp`` role ``mtp_draft``).
+# nsys of the v0.5.23 graph counts these 8 per decode at TP1 and TP4 (B200,
+# GB300, B300; more on H200 TP2). AISIM-2537 evidence as above.
+_DRAFT_DECODE_GLUE_KERNELS = 8
+
 # Qwen3.5 per-layer ops the Qwen3.8 layer does not run: its RMSNorms live in
 # the hyper-connections, and full attention is one QSA module.
 _REPLACED_SUFFIXES = (
@@ -443,6 +454,7 @@ class Qwen38FlashModel(Qwen35Model):
         if nextn > 1:
             decode = self._mtp_layer_ops("draft_mtp_decode", context=False, role="mtp_draft", count=nextn - 1)
             draft.extend(self._token_scaled(op, 1, width) for op in decode)
+            draft.append(ops.ElementWise("draft_mtp_decode_glue", _DRAFT_DECODE_GLUE_KERNELS * (nextn - 1), 0, 0))
         return draft
 
     # ------------------------------------------------------------------

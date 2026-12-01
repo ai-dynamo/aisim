@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use crate::common::enums::{DatabaseMode, GemmQuantMode, KvCacheQuantMode};
 use crate::common::error::AicError;
 use crate::common::system_spec::{SystemSpec, quant_tc_flops};
+use crate::operators::attention::query_mem_op;
 use crate::operators::base::{PerformanceResult, SolComponents, Source};
+use crate::operators::gemm::GemmOp;
 use crate::operators::op::RuntimeContext;
 use crate::perf_database::PerfDatabase;
 
@@ -301,19 +303,59 @@ impl Qwen38QsaOp {
         let measured = db.qwen38.query_qsa(self, batch, prefix, x, &|b, p, w| {
             Ok(self.sol(spec, b, p, w)?.latency_ms)
         })?;
-        // The MTP draft decode borrows the target decode rows (an upper
-        // bound that includes the skipped indexer): report it as estimated.
-        let source = if db.qwen38.borrows_target_rows(self)? {
+        // The MTP draft decode borrows the target decode rows, read at the
+        // indexer budget, and adds its selection lookup: report it as estimated.
+        let borrowed = db.qwen38.borrows_target_rows(self)?;
+        let source = if borrowed {
             Source::Estimated
         } else {
             Source::Silicon
         };
         match measured {
-            Some(latency) => Ok(PerformanceResult::new(latency * self.scale_factor, source)),
+            Some(latency) => {
+                let lookup = if borrowed {
+                    self.draft_lookup_exposed_ms(db, batch)?
+                } else {
+                    0.0
+                };
+                Ok(PerformanceResult::new(
+                    (latency + lookup) * self.scale_factor,
+                    source,
+                ))
+            }
             None => miss(db, "QSA attention", analytical),
         }
     }
 }
+
+impl Qwen38QsaOp {
+    /// Exposed time of the MTP draft decode's selection lookup. In place of the
+    /// indexer the draft reads the selection its draft extend captured
+    /// (qwen_sparse_attn_backend.py `lookup_mtp_sparse_indices`,
+    /// `QSAMTPSharedSparseIndices.lookup`: two index gathers, dtype copies, the
+    /// tail add and compare, `where` and the tail write). These launch-bound
+    /// kernels, each at the system's constant memory-op latency, run on the
+    /// indexer's side stream while the main stream runs the q/k/v projection,
+    /// and the KV write waits for both; the part beyond the projection is
+    /// exposed. The borrowed target row covers the projection.
+    fn draft_lookup_exposed_ms(&self, db: &PerfDatabase, batch: u32) -> Result<f64, AicError> {
+        let lookup = DRAFT_LOOKUP_KERNELS * query_mem_op(db, 0.0).latency_ms;
+        let (qkv, _, _) = self.projection_values();
+        let projection = GemmOp::new(
+            format!("{}.qkv_proj", self.name),
+            qkv as u32,
+            self.hidden_size,
+            self.projection_quant_mode,
+        )
+        .query(db, batch, None)?
+        .latency_ms;
+        Ok((lookup - projection).max(0.0))
+    }
+}
+
+/// Kernels of the MTP draft decode's selection lookup (see
+/// `Qwen38QsaOp::draft_lookup_exposed_ms`).
+const DRAFT_LOOKUP_KERNELS: f64 = 10.0;
 
 /// The PLE (per-layer n-gram embedding) forward on gathered rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -690,6 +732,77 @@ pub(crate) mod tests {
         fp8.kv_cache_dtype = KvCacheQuantMode::Fp8;
         fp8.indexer_dtype = "fp8_e4m3".into();
         assert_eq!(fp8.kv_bytes_per_token(), 512.0 + 32.0);
+    }
+
+    #[test]
+    fn mtp_draft_decode_reads_budget_rows_and_adds_the_exposed_lookup() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        use crate::perf_database::qwen38::tests::write_rows;
+
+        // A systems root with the b200_sxm spec, QSA decode rows and the q/k/v
+        // projection GEMM of the TP2 test geometry ((2*12 + 2*1) * 256 wide).
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        let data = root.path().join("data/b200_sxm");
+        let qwen38 = data.join("qwen38/sglang/0.5.23");
+        std::fs::create_dir_all(&qwen38).unwrap();
+        write_rows(
+            &qwen38.join(crate::perf_database::qwen38::BASENAME),
+            &[
+                ("qsa", "generation", "target", 1, 0, 2048, 0.040),
+                ("qsa", "generation", "target", 1, 0, 65536, 0.090),
+                ("qsa", "generation", "target", 8, 0, 2048, 0.050),
+                ("qsa", "generation", "target", 8, 0, 65536, 0.150),
+            ],
+        );
+        let gemm = data.join("gemm/sglang/0.5.23");
+        std::fs::create_dir_all(&gemm).unwrap();
+        write_parquet(
+            &gemm.join("gemm_perf.parquet"),
+            &[
+                Col::Str("gemm_dtype", vec!["bfloat16", "bfloat16"]),
+                Col::I64("m", vec![1, 8]),
+                Col::I64("n", vec![6656, 6656]),
+                Col::I64("k", vec![2560, 2560]),
+                Col::F64("latency", vec![0.010, 0.040]),
+            ],
+        );
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+        let mut draft = qsa(false);
+        draft.role = "mtp_draft".into();
+        draft.scale_factor = 2.0;
+        let at = |batch, s| {
+            let ctx = RuntimeContext {
+                batch_size: batch,
+                s,
+                ..RuntimeContext::default()
+            };
+            draft.query(&db, &ctx).unwrap()
+        };
+        // Ten lookup kernels at 3 us (b200_sxm.yaml) = 0.030 ms against a 0.010 ms
+        // projection: 0.020 ms exposed, added to the budget row, per layer.
+        let one = at(1, 65536);
+        assert_eq!(one.source, Source::Estimated);
+        assert!((one.latency_ms - 2.0 * (0.040 + 0.020)).abs() < 1e-9);
+        // The context does not matter past the budget.
+        assert!((at(1, 4096).latency_ms - one.latency_ms).abs() < 1e-9);
+        // A 0.040 ms projection hides the lookup.
+        assert!((at(8, 65536).latency_ms - 2.0 * 0.050).abs() < 1e-9);
+        // The target decode reads its own rows at the full context, no lookup.
+        let target = qsa(false);
+        let ctx = RuntimeContext {
+            batch_size: 1,
+            s: 65536,
+            ..RuntimeContext::default()
+        };
+        assert!(
+            (target.query(&db, &ctx).unwrap().latency_ms - 0.090 * target.scale_factor).abs()
+                < 1e-9
+        );
     }
 
     #[test]
