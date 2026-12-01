@@ -8595,7 +8595,9 @@ mod tests {
                 serde_json::to_vec(&serde_json::json!({
                     "architectures": [architecture],
                     "text_config": if architecture == "KimiK3ForConditionalGeneration" {
-                        serde_json::json!({})
+                        // A valid decoder without its own architecture still
+                        // inherits the wrapper's recurrent-state requirement.
+                        serde_json::json!({"model_type": "kimi_linear"})
                     } else {
                         serde_json::json!({"architectures": ["KimiLinearForCausalLM"]})
                     }
@@ -8681,6 +8683,12 @@ mod tests {
                 "ambiguous-nested",
                 serde_json::json!({"architectures": ["Qwen3ForCausalLM"],
                     "text_config": {"text_config": {"architectures": ["KimiLinearForCausalLM"]}}}),
+                None,
+            ),
+            (
+                "empty-k3-decoder",
+                serde_json::json!({"architectures": ["KimiK3ForConditionalGeneration"],
+                    "text_config": {}}),
                 None,
             ),
             (
