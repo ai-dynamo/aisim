@@ -39,6 +39,19 @@ fn known(value: &str) -> bool {
     !value.trim().is_empty() && !value.eq_ignore_ascii_case("unknown")
 }
 
+fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError> {
+    let text = provenance
+        .unwrap_or_default()
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    match serde_json::from_str(text) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if text.starts_with(['{', '[']) => Err(AicError::InvalidEngineConfig(format!(
+            "invalid structured runtime memory provenance: {error}"
+        ))),
+        Err(_) => Ok(None), // Archived provenance may be free text.
+    }
+}
+
 /// Match the importer’s Kubernetes mount and revision-bound Hugging Face snapshot aliases.
 fn matches_launched_model(actual: &str, public: &str, launch: &Value) -> bool {
     use std::path::{Component, Path};
@@ -923,19 +936,21 @@ impl NixlIdentity {
         architecture: Option<&str>,
         single_capture: bool,
     ) -> Result<Vec<Worker>, AicError> {
-        let pool = |row: &'a Value, dp_rank| {
-            (
-                roster::capture(row, single_capture),
-                row["phase"].as_str(),
-                dp_rank,
-            )
+        let capture = |row: &'a Value| {
+            ["configuration", "attempt_id", "bundle_sha256"].map(|field| {
+                row[field]
+                    .as_str()
+                    .filter(|label| !single_capture && known(label))
+            })
         };
         let mut schedulers = BTreeMap::new();
         for row in records.clone().filter(|r| r["kind"] == "scheduler") {
             if let Some(layout) = Worker::named_layout(row)? {
-                let key = pool(row, row["dp_rank"].as_u64());
+                let pool = (row["phase"].as_str(), row["dp_rank"].as_u64());
                 if schedulers
-                    .insert(key, layout.clone())
+                    .entry(pool)
+                    .or_insert_with(BTreeMap::new)
+                    .insert(capture(row), layout.clone())
                     .is_some_and(|old| old != layout)
                 {
                     return Err(conflict("kv_cache_layout"));
@@ -946,7 +961,17 @@ impl NixlIdentity {
             .filter(|r| r["kind"] != "scheduler")
             .map(|row| {
                 let mut worker = Worker::observed(row, architecture)?;
-                if let Some(layout) = schedulers.get(&pool(row, worker.dp_rank)) {
+                let pool = (row["phase"].as_str(), worker.dp_rank);
+                let identity = capture(row);
+                for (scheduler, layout) in schedulers.get(&pool).into_iter().flatten() {
+                    // A detached row may omit a label, but any two known labels must agree.
+                    if identity
+                        .iter()
+                        .zip(scheduler)
+                        .any(|(a, b)| a.zip(*b).is_some_and(|(a, b)| a != b))
+                    {
+                        continue;
+                    }
                     if worker
                         .gpu_cache_layout
                         .as_ref()
@@ -1756,9 +1781,7 @@ impl NixlIdentity {
                         ranks.iter().map(|r| r["phase"].as_str()),
                     )?;
                 }
-                if let Some(nested) = memory["provenance"].as_str()
-                    && let Ok(direct) = serde_json::from_str(nested)
-                {
+                if let Some(direct) = parse_provenance(memory["provenance"].as_str())? {
                     self.probe(&direct, selected_phase)?;
                 }
             }
@@ -1804,14 +1827,8 @@ impl NixlIdentity {
             model_dtype: FpmRuntimeMemoryConfig::initialized_model_dtype(recorded_dtype)?,
             ..Self::default()
         };
-        let evidence = match serde_json::from_str::<Value>(provenance) {
-            Ok(value) => value,
-            Err(error) if provenance.trim_start().starts_with(['{', '[']) => {
-                return Err(AicError::InvalidEngineConfig(format!(
-                    "invalid structured runtime memory provenance: {error}"
-                )));
-            }
-            Err(_) => return Ok(identity),
+        let Some(evidence) = parse_provenance(Some(provenance))? else {
+            return Ok(identity);
         };
         identity.probe(&evidence, selected_phase)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
@@ -1869,10 +1886,7 @@ impl NixlIdentity {
             for cell in cells {
                 let memory = &cell["runtime_memory"];
                 identity.memory(memory)?;
-                let nested = memory["provenance"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str(s).ok());
-                let nested: Value = nested.unwrap_or_default();
+                let nested = parse_provenance(memory["provenance"].as_str())?.unwrap_or_default();
                 if capture != Capture::Full
                     && (!roster::identified_source(&nested)
                         || nested["runtime_settings"]
@@ -3282,6 +3296,40 @@ mod tests {
         assert!(workers[2]["gpu_cache_layout"].is_null());
         records[2]["attempt_id"] = json!("one");
         assert!(NixlIdentity::compact_workers(&records, None).is_err());
+    }
+
+    #[test]
+    fn bare_array_preserves_known_capture_identity_fields() {
+        let scheduler = json!({"kind":"scheduler","phase":"prefill","dp_rank":0,"cache":{"kv_cache_layout":"HND"}});
+        let worker = json!({"kind":"worker","phase":"prefill","dp_rank":0});
+        let fields = ["configuration", "attempt_id", "bundle_sha256"];
+        for conflicting in fields {
+            for missing in fields.into_iter().filter(|field| field != &conflicting) {
+                let mut rows = [scheduler.clone(), worker.clone(), worker.clone()];
+                for row in &mut rows {
+                    for field in fields.into_iter().filter(|field| field != &missing) {
+                        row[field] = json!("one");
+                    }
+                }
+                rows[2][conflicting] = json!("two");
+                let layouts = NixlIdentity::compact_workers(&rows, None).unwrap();
+                assert_eq!(layouts[0]["gpu_cache_layout"], "LBHNC");
+                assert!(
+                    layouts[1]["gpu_cache_layout"].is_null(),
+                    "{conflicting}, missing {missing}"
+                );
+                // A missing label on just one side supplies no contradictory identity.
+                rows[2].as_object_mut().unwrap().remove(conflicting);
+                assert_eq!(
+                    NixlIdentity::compact_workers(&rows, None).unwrap()[1]["gpu_cache_layout"],
+                    "LBHNC"
+                );
+            }
+        }
+        assert_eq!(
+            NixlIdentity::compact_workers(&[scheduler, worker], None).unwrap()[0]["gpu_cache_layout"],
+            "LBHNC"
+        );
     }
 
     #[test]

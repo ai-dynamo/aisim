@@ -400,6 +400,12 @@ class RandomBranchSampler:
 
     def __init__(self, branch: BranchSpace, *, seed: int) -> None:
         self.branch = branch
+        self._retries: deque[Suggestion] = deque()
+        self._retry_turn = True
+        self._stalled = False
+        self._arms = self._make_arms(branch, seed)
+
+    def _make_arms(self, branch: BranchSpace, seed: int) -> deque:
         self._rng = random.Random(seed)
         self._projector = ParallelConfigProjector(branch)
         self._parallel_pinned = len(branch.parallel_configs) == 1 and not branch.parallel_independent_choices
@@ -435,10 +441,7 @@ class RandomBranchSampler:
         self._rng.shuffle(pairs)
         if branch.prefer_smallest:
             pairs.sort(key=lambda pair: pair[1].total_gpus)
-        self._arms = deque((backend, config, _UnseenIndices(size), set()) for backend, config in pairs)
-        self._retries: deque[Suggestion] = deque()
-        self._retry_turn = True
-        self._stalled = False
+        return deque((backend, config, _UnseenIndices(size), set(), self._draw) for backend, config in pairs)
 
     @property
     def exhausted(self) -> bool:
@@ -474,6 +477,36 @@ class RandomBranchSampler:
                 selection[name] = self._rng.uniform(minimum, maximum)
         return selection
 
+    def _draw(self, backend, parallel, pool, seen) -> Suggestion | None:
+        if self._continuous:
+            for _ in range(64):
+                selection = self._selection(backend, self._weighted_index())
+                key = canonical_json(selection)
+                if key not in seen:
+                    seen.add(key)
+                    break
+            else:
+                return None
+        else:
+            index = None
+            if self._weighted:
+                for _ in range(32):
+                    index = pool.take(self._rng, self._weighted_index())
+                    if index is not None:
+                        break
+            if index is None:
+                # Near exhaustion, a sparse uniform draw guarantees progress.
+                index = pool.take(self._rng)
+            if index is None:
+                return None
+            selection = self._selection(backend, index)
+        return Suggestion(
+            selection=selection,
+            parallel_config=parallel,
+            handle=None,
+            projection=None if self._parallel_pinned else self._projector.for_config(parallel),
+        )
+
     def suggest(self, count: int) -> list[Suggestion]:
         if count <= 0:
             return []
@@ -486,40 +519,16 @@ class RandomBranchSampler:
         else:
             self._retry_turn = True
         while self._arms and len(suggestions) < count:
-            backend, parallel, pool, seen = self._arms.popleft()
-            if self._continuous:
-                for _ in range(64):
-                    selection = self._selection(backend, self._weighted_index())
-                    key = canonical_json(selection)
-                    if key not in seen:
-                        seen.add(key)
-                        break
-                else:
-                    self._stalled = True
-                    continue
-            else:
-                index = None
-                if self._weighted:
-                    for _ in range(32):
-                        index = pool.take(self._rng, self._weighted_index())
-                        if index is not None:
-                            break
-                if index is None:
-                    # Near exhaustion, a sparse uniform draw guarantees progress.
-                    index = pool.take(self._rng)
-                if index is None:
-                    continue
-                selection = self._selection(backend, index)
-            suggestions.append(
-                Suggestion(
-                    selection=selection,
-                    parallel_config=parallel,
-                    handle=None,
-                    projection=None if self._parallel_pinned else self._projector.for_config(parallel),
-                )
-            )
-            if self._continuous or pool.remaining:
-                self._arms.append((backend, parallel, pool, seen))
+            arm = self._arms.popleft()
+            backend, parallel, pool, seen, draw = arm
+            suggestion = draw(backend, parallel, pool, seen)
+            if suggestion is None:
+                # A continuous arm can run out of distinct draws before its pool is exhausted.
+                self._stalled |= bool(pool.remaining)
+                continue
+            suggestions.append(suggestion)
+            if pool.remaining:
+                self._arms.append(arm)
         while self._retries and len(suggestions) < count:
             suggestions.append(self._retries.popleft())
         return suggestions
@@ -558,13 +567,29 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
     topology alone needs more than ``n`` GPUs cannot improve the result and is
     no longer suggested or retried. The topology count is a lower bound: other
     choices, such as an encoder pool, can only add GPUs. The bound comes from the
-    observed objective (``-used_gpus``), and samplers built for the conditional
-    arms of one branch share it.
+    observed objective (``-used_gpus``) across all conditional arms of the branch.
     """
 
     def __init__(self, branch: BranchSpace, *, seed: int, bound: _QualifyingBound | None = None) -> None:
         super().__init__(replace(branch, prefer_smallest=True), seed=seed)
         self._bound = bound if bound is not None else _QualifyingBound()
+
+    def _make_arms(self, branch: BranchSpace, seed: int) -> deque:
+        if not (branch.scheduler_domains or branch.conditional_dimensions):
+            return super()._make_arms(branch, seed)
+        # Keep each flat domain's legal backend/topology pairs and its own knob
+        # draws. Interleave domains for ties, then visit all pairs in GPU order.
+        domains = deque(
+            RandomBranchSampler(arm, seed=(seed + int(arm_id[:8], 16)) % (2**31 - 1))._arms
+            for arm_id, arm in _expand_conditional_arms(branch)
+        )
+        pairs = []
+        while domains:
+            domain = domains.popleft()
+            pairs.append(domain.popleft())
+            if domain:
+                domains.append(domain)
+        return deque(sorted(pairs, key=lambda arm: arm[1].total_gpus))
 
     @property
     def best_gpus(self) -> int | None:
@@ -950,13 +975,10 @@ def make_branch_sampler(
     """Construct the default (Vizier) sampler for a branch. ``objectives`` (name, maximize)
     pairs default to a single maximized ``"objective"``; pass >=2 for a Pareto study."""
 
-    # Conditional arms of one min_gpus branch share the smallest qualifying count.
-    bound = _QualifyingBound()
+    if branch.prefer_smallest:
+        return SmallestFirstBranchSampler(branch, seed=seed)
 
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
-        if flat_branch.prefer_smallest:
-            # min_gpus: ascending GPU-count search, whatever optimizer was requested.
-            return SmallestFirstBranchSampler(flat_branch, seed=flat_seed, bound=bound)
         if algorithm == "random":
             return RandomBranchSampler(flat_branch, seed=flat_seed)
         if algorithm == "bayesian":

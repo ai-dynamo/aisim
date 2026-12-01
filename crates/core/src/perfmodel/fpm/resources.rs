@@ -415,6 +415,8 @@ pub struct FpmRuntimeMemoryConfig {
 }
 
 impl FpmRuntimeMemoryConfig {
+    pub(crate) const KV_CACHE_BYTE_RANGE: std::ops::RangeInclusive<u64> = 1..=MAX_EXACT_BYTES;
+
     /// FPM tables name the release. The NIXL handshake also compares the installed local build suffix.
     pub(crate) fn modeled_release(installed: &str) -> &str {
         installed
@@ -467,8 +469,7 @@ impl FpmRuntimeMemoryConfig {
     }
 
     pub fn validate(&self) -> Result<(), AicError> {
-        if self.kv_cache_bytes == 0
-            || self.kv_cache_bytes > MAX_EXACT_BYTES
+        if !Self::KV_CACHE_BYTE_RANGE.contains(&self.kv_cache_bytes)
             || !self.gpu_memory_utilization.is_finite()
             || self.gpu_memory_utilization <= 0.0
             || self.gpu_memory_utilization > 1.0

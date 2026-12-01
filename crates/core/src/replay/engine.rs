@@ -328,7 +328,13 @@ impl ReplayRoleConfig {
                     "grouped replay rank max_model_len exceeds runtime memory max_model_len={limit}"
                 );
             }
-            if let Some(recorded) = memory["kv_cache_bytes"].as_u64() {
+            if let Some(value) = memory.get("kv_cache_bytes") {
+                let recorded = value
+                    .as_u64()
+                    .filter(|bytes| FpmRuntimeMemoryConfig::KV_CACHE_BYTE_RANGE.contains(bytes))
+                    .context(
+                        "runtime memory kv_cache_bytes must be a positive integer at most 2**53",
+                    )?;
                 ensure!(
                     self.rank.kv_cache_capacity_bytes == Some(recorded),
                     "grouped replay rank kv_cache_capacity_bytes must match runtime memory kv_cache_bytes={recorded}"
@@ -514,9 +520,8 @@ impl ReplayEngineConfig {
                         "state_cache must be set on both prefill and decode roles".to_string(),
                     ));
                 }
-                // A grouped rank counts the handoff in full-attention blocks of
-                // its groups and a linear rank in tokens, so both roles need
-                // the same groups. Two linear roles have none.
+                // Both roles must price the same cache representation. Grouped
+                // ranks report payload bytes and linear ranks report tokens.
                 if prefill.kv_cache_groups != decode.kv_cache_groups {
                     return Err(ReplayError::InvalidSpec(
                         "kv_cache_groups must be identical on the prefill and decode roles"
@@ -1308,6 +1313,55 @@ mod disaggregated_tests {
                 let err = run_engine_replay_with_timing(changed, timing.clone()).unwrap_err();
                 assert!(err.to_string().contains(expected), "{err}");
             }
+        }
+        for phase in ["prefill", "decode"] {
+            let mut changed = spec.clone();
+            let memory =
+                "/rank/timing_model/config/fpm_profile/deployments/0/resources/runtime_memory";
+            changed.engine[phase]
+                .pointer_mut(memory)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("kv_cache_bytes");
+            assert_eq!(
+                run_engine_replay_with_timing(changed.clone(), timing.clone())
+                    .unwrap()
+                    .request_counts
+                    .completed_requests,
+                1,
+            );
+            for value in [
+                json!("2048"),
+                json!(2048.0),
+                json!(2048.25),
+                json!(-1),
+                json!(true),
+                json!(null),
+                json!(0),
+                json!((1_u64 << 53) + 1),
+            ] {
+                changed.engine[phase].pointer_mut(memory).unwrap()["kv_cache_bytes"] =
+                    value.clone();
+                let error =
+                    run_engine_replay_with_timing(changed.clone(), timing.clone()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("kv_cache_bytes must be a positive integer"),
+                    "{phase} {value}: {error}"
+                );
+            }
+            // An exact upper-bound allocation is well typed and reaches the rank comparison.
+            changed.engine[phase].pointer_mut(memory).unwrap()["kv_cache_bytes"] =
+                json!(1_u64 << 53);
+            let error = run_engine_replay_with_timing(changed, timing.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must match runtime memory kv_cache_bytes="),
+                "{error}"
+            );
         }
     }
 

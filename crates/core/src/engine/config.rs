@@ -3893,7 +3893,7 @@ mod tests {
                 },
                 "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
             ),
-            // The handoff timing counts in one full-attention block.
+            // Full-attention groups must agree on the block size used to count missing pages.
             (
                 |wire| {
                     wire["kv_cache_groups"]

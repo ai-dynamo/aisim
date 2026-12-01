@@ -678,6 +678,26 @@ def test_smallest_first_visits_gpu_counts_in_ascending_order():
     assert first_pass == [1, 2, 4, 8]
 
 
+def test_min_gpus_visits_every_measured_domain_in_order_across_batches():
+    branch = _replica_branch(4, 2, 1, 3)
+    four, two, one, three = branch.parallel_configs
+    branch = replace(
+        branch,
+        scheduler_domains=(
+            ((four, two), {"agg_max_num_seqs": (128, 256)}),
+            ((one, three), {"agg_max_num_seqs": (64, 128)}),
+        ),
+    )
+    sampler = make_branch_sampler(branch, study_id="ordered", seed=3)
+    proposals = sampler.suggest(1) + sampler.suggest(2) + sampler.suggest(5)
+    assert [row.parallel_config.total_gpus for row in proposals] == [1, 2, 3, 4] * 2
+    assert sampler.exhausted
+    sampler.retry(proposals[0])
+    sampler.retry(proposals[3])
+    sampler.observe(proposals[1], {"objective": -2})
+    assert [row.parallel_config.total_gpus for row in sampler.suggest(2)] == [1]
+
+
 def test_smallest_first_drops_larger_shapes_after_a_qualifying_one():
     sampler = SmallestFirstBranchSampler(_replica_branch(8, 1, 4, 2), seed=7)
     one, two = sampler.suggest(2)

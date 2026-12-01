@@ -2146,10 +2146,7 @@ pub(super) fn selected_memory(evidence: &Value) -> Result<Value, AicError> {
         let recorded = memory["kv_cache_bytes"].as_u64();
         // The released draft writers strip raw provenance from observed_resources. If an
         // archive also carries it, validate that measurement before applying a user override.
-        if let Some(direct) = memory["provenance"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        {
+        if let Some(direct) = super::parse_provenance(memory["provenance"].as_str())? {
             let measured = selected_memory(&direct)?;
             for (key, value) in measured.as_object().into_iter().flatten() {
                 if !matches!(key.as_str(), "kv_cache_bytes" | "kv_cache_bytes_limit") {

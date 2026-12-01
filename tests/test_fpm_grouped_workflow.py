@@ -2662,6 +2662,65 @@ def test_warm_grouped_pd_search_compares_transfer_peers_before_installed_build(
             candidates(flags)
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "text, archived, error",
+    [
+        ('{"schema_version":"aisimulate-onboarding-runtime-probe/v2"', True, "structured runtime memory provenance"),
+        ('{"schema_version":"aisimulate-onboarding-runtime-probe/v2"}', True, "missing its NIXL observation"),
+        (" \ufeff[", False, "structured runtime memory provenance"),
+        (' \ufeff{"runtime_settings":{"model_config":{"dtype":"torch.float16"}}}', False, "matching model_dtype"),
+        ('\ufeff{"runtime_settings":{"model_config":{"dtype":"torch.bfloat16"}}}', True, None),
+        ("historical worker memory log", True, None),
+    ],
+)
+def test_grouped_pd_runtime_provenance_reaches_predict_and_search(
+    grouped_case, tmp_path, capsys, role, text, archived, error
+):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    row = profile["deployments"][0]
+    profile["deployments"] = [row]
+    _write_timings(root, profile, version="0.31.0")
+    profile["deployments"] = [dict(deepcopy(row), worker_type=phase) for phase in ("prefill", "decode")]
+    for deployment in profile["deployments"]:
+        provenance = json.dumps({"runtime_settings": {"model_config": {"dtype": "torch.bfloat16"}}})
+        if deployment["worker_type"] == role:
+            provenance = text
+            if archived:
+                provenance = json.dumps(
+                    {
+                        "schema_version": "aisimulate-onboarding-finalization/v1",
+                        "cell_observations": [{"runtime_memory": {"provenance": text}}],
+                    }
+                )
+        deployment["resources"]["runtime_memory"]["provenance"] = provenance
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = 1024
+    raw["traffic"]["source"]["input_tokens"] = 128
+    path = tmp_path / "predict.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    output = tmp_path / "prediction"
+    args = ["predict", "-c", str(path), "--output-dir", str(output)]
+    search = SmartSearchConfig(
+        search_space=_pd_search(profile, root), workload=Workload(isl=128, osl=2, request_count=2, concurrency=1)
+    )
+    if error:
+        with pytest.raises(SystemExit) as rejected:
+            cli.main(args)
+        assert rejected.value.code == 2
+        assert error in capsys.readouterr().err
+        with pytest.raises(ValueError, match=error):
+            enumerate_branches(search, max_seq_len=1024)
+    else:
+        assert cli.main(args) == 0
+        assert json.loads((output / "prediction.json").read_text())["completed_requests"] == 2
+        assert enumerate_branches(search, max_seq_len=1024)[0].parallel_configs
+
+
 @pytest.mark.parametrize("observed_role", ["prefill", "decode"])
 @pytest.mark.parametrize("finalized", [False, True])
 def test_grouped_pd_checks_dtype_when_only_one_role_has_runtime_memory(grouped_case, observed_role, finalized):
@@ -3429,6 +3488,53 @@ def test_grouped_pd_recommendation_replays_every_candidate(
     exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
     assert exported.engine.kv_transfer.bandwidth_gb_per_second == 1.0
     assert exported.engine.workers.prefill.kv_cache.prefix_caching is prefix_caching
+
+
+@reads_saved_config
+@pytest.mark.parametrize(
+    "cheap_first, pinned_tp, expected", [(False, None, 2), (True, None, 2), (False, 1, 2), (False, 2, 4)]
+)
+def test_grouped_min_gpus_recommendation_tries_the_smallest_measured_domain_first(
+    grouped_case, tmp_path, monkeypatch, cheap_first, pinned_tp, expected
+):
+    from aisim.recommend import _run_recommendation
+
+    monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
+    original, root = grouped_case
+    profile = _with_transfer_markers(original)
+    profile["deployments"][1].update(dp=1, moe_ep=1)
+    profile["deployments"][1]["resources"]["max_num_tokens"] = 256
+    if cheap_first:
+        profile["deployments"].reverse()
+    _write_timings(root, profile, version="0.31.0", prefill_tokens=(16, 32, 64, 96, 128, 256))
+    raw = _pd_prediction(profile, root, bandwidth=1.0)
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = (
+            {"preset": "default"}
+            if pinned_tp is None
+            else {
+                "preset": False,
+                "replicas": 1,
+                "tensor": pinned_tp,
+                "pipeline": 1,
+                "attention_data": 1,
+                "moe_tensor": pinned_tp,
+                "moe_expert": 1,
+            }
+        )
+        worker["scheduler"] = {"max_sequences": 4, "max_batched_tokens": 128}
+        worker["kv_cache"]["prefix_caching"] = False
+    raw["engine"]["context_length"] = 512
+    raw["evaluation"] = {"sla": {"e2e_ms": 100_000.0}}
+    raw["optimization"] = {"target": "min_gpus", "constraints": {"max_candidate_gpus": 4}}
+    raw["traffic"]["source"].update(input_tokens=32, output_tokens=2)
+    raw["traffic"]["load"] = {"type": "concurrency", "concurrency": 1}
+    raw["optimizer"] = {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 5}
+    path = tmp_path / "min-gpus.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    assert cli.main(["recommend", "-c", str(path), "--output-dir", str(tmp_path / "out")]) == 0
+    (candidate,) = json.loads((tmp_path / "out/recommendation.json").read_text())["candidates"]
+    assert (candidate["status"], candidate["used_gpus"]) == ("feasible", expected)
 
 
 def _prefix_search(profile, root, version):
