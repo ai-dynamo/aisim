@@ -2491,7 +2491,8 @@ def test_kubernetes_recovery_keeps_evidence_through_second_interruption(tmp_path
 
 
 @pytest.mark.parametrize("retry_fails", [False, True])
-def test_slurm_probe_retries_publication_without_relaunching_workers(tmp_path, monkeypatch, retry_fails):
+@pytest.mark.parametrize("legacy_index", [False, True])
+def test_slurm_probe_retries_publication_without_relaunching_workers(tmp_path, monkeypatch, retry_fails, legacy_index):
     from collector.fpm_forward import runner, runtime_probe
     from collector.fpm_forward.private_inputs import RECEIPT
 
@@ -2527,6 +2528,12 @@ def test_slurm_probe_retries_publication_without_relaunching_workers(tmp_path, m
     assert original["phases"]["prefill"]["status"] == "publication_pending"
     assert deliveries[0].exists() and not deliveries[1].exists()
     assert len(list(output.rglob(RECEIPT))) == 1
+    if legacy_index:
+        index_path = output / "observations.json"
+        index = json.loads(index_path.read_text())
+        for phase in index["configurations"]["tp4"]["attempts"][0]["phases"].values():
+            phase.pop("collection_succeeded", None)
+        index_path.write_text(json.dumps(index))
     if retry_fails:
 
         def fail_again(*args, **kwargs):
@@ -2556,7 +2563,11 @@ def test_slurm_probe_retries_publication_without_relaunching_workers(tmp_path, m
         assert any(item["kind"] == "observation" for item in phase["artifacts"])
 
 
-def test_slurm_failed_collection_retries_publication_without_accepting_failed_phase(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["execute", "collect"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_slurm_failed_collection_retries_publication_without_accepting_failed_phase(
+    tmp_path, monkeypatch, failure, cleanup_fails
+):
     from collector.fpm_forward import runner, runtime_probe
     from collector.fpm_forward.private_inputs import RECEIPT
 
@@ -2567,8 +2578,16 @@ def test_slurm_failed_collection_retries_publication_without_accepting_failed_ph
     class Executor(_SyntheticExecutor):
         def execute(self, pods):
             super().execute(pods)
-            if len(executions) == 1:
+            if failure == "execute" and len(executions) == 1:
                 raise RuntimeError("failed initial collection")
+
+        def collect(self, pods, *, require_benchmark=True):
+            if failure == "collect" and len(executions) == 1:
+                raise RuntimeError("failed initial collection")
+
+        def cleanup(self):
+            if cleanup_fails and len(executions) == 1:
+                raise OSError("teardown denied")
 
     publish = runtime_probe._publish_probe_diagnostics
 
@@ -2583,6 +2602,7 @@ def test_slurm_failed_collection_retries_publication_without_accepting_failed_ph
     assert first["status"] == "failed"
     assert first["configurations"]["tp4"]["phases"]["prefill"]["status"] == "cleanup_failed"
     assert len(list(output.rglob(RECEIPT))) == 1
+    cleanup_fails = False
     monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", publish)
     resumed = runtime_probe.probe_runtime(
         {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
@@ -2594,6 +2614,89 @@ def test_slurm_failed_collection_retries_publication_without_accepting_failed_ph
     assert any(ref["kind"] == "observation" for ref in attempts[0]["phases"]["prefill"]["recovery_artifacts"])
     assert not list(output.rglob(RECEIPT))
     assert not list((tmp_path / "shared-private-delivery").iterdir())
+
+
+@pytest.mark.parametrize("worker_type", ["prefill", "aggregated"])
+@pytest.mark.parametrize("failure", ["worker_cleanup", "private_cleanup"])
+def test_slurm_probe_reuses_successful_collection_after_cleanup_failure(tmp_path, monkeypatch, worker_type, failure):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = worker_type
+    token = "synthetic-cleanup-recovery-endpoint"
+    launch["deployment"]["extra_env"] = [{"name": "PRIVATE_ENDPOINT", "value": token}]
+    executions, deliveries = [], {}
+    blocked = True
+
+    class Executor(_SyntheticExecutor):
+        def execute(self, pods):
+            super().execute(pods)
+            deliveries[self.cell.workload_kind] = self.output_dir.parent
+            self.runtime_dir.mkdir(exist_ok=True)
+            (self.runtime_dir / "debug.json").write_text(json.dumps({"endpoint": token}))
+
+        def cleanup(self):
+            if blocked and failure == "worker_cleanup" and self.cell.workload_kind == "prefill" and executions:
+                raise OSError("teardown denied")
+
+    cleanup = private_inputs.SlurmDelivery.cleanup
+
+    def private_cleanup(delivery):
+        if blocked and failure == "private_cleanup" and delivery.cell_dir.name == "prefill":
+            raise OSError("private deletion denied")
+        cleanup(delivery)
+
+    monkeypatch.setattr(private_inputs.SlurmDelivery, "cleanup", private_cleanup)
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *args: None)
+    output = tmp_path / "probe"
+    kwargs = {"instrumentation": manifest, "output_dir": output, "execute": True}
+    first = runtime_probe.probe_runtime({"tp4": launch}, **kwargs)
+    assert first["status"] == "failed", first
+    original = first["configurations"]["tp4"]
+    assert original["phases"]["prefill"]["status"] == "cleanup_failed"
+    expected_executions = [("tp4", "prefill")]
+    if worker_type == "aggregated":
+        expected_executions.append(("tp4", "decode"))
+    assert executions == expected_executions
+    receipt = next(output.glob("attempts/*/*/*/" + private_inputs.RECEIPT))
+    assert deliveries["prefill"].exists()
+    # Recovery must retain diagnostics written after the first host-side copy.
+    (deliveries["prefill"] / "slurm-runtime/debug.json").write_text(json.dumps({"endpoint": token, "recovered": True}))
+    if failure == "worker_cleanup":
+        retry = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+        assert retry["status"] == "failed", retry
+        assert executions == expected_executions
+        assert deliveries["prefill"].exists() and receipt.exists()
+    blocked = False
+
+    def no_worker_launch(*args):
+        pytest.fail("successful collection must be reused after cleanup recovery")
+
+    resumed = runtime_probe.probe_runtime({"tp4": launch}, resume=True, before_worker_launch=no_worker_launch, **kwargs)
+    assert resumed["status"] == "completed", resumed
+    current = resumed["configurations"]["tp4"]
+    assert current["resumed"] and current["attempt_id"] == original["attempt_id"]
+    assert executions == expected_executions
+    attempts = json.loads((output / "observations.json").read_text())["configurations"]["tp4"]["attempts"]
+    assert len(attempts) == 1 and attempts[0]["status"] == "completed"
+    assert not any(path.exists() for path in deliveries.values())
+    # Immutable evidence retains historical receipts; phase-level receipts
+    # identify private staging that still needs reclamation.
+    assert not list(output.glob("attempts/*/*/*/" + private_inputs.RECEIPT))
+    for phase in current["phases"].values():
+        assert phase["status"] == "completed"
+        assert any(item["kind"] == "observation" for item in phase["artifacts"])
+        for artifact in phase["artifacts"]:
+            assert hashlib.sha256((output / artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
+    references = current["phases"]["prefill"]["artifacts"]
+    logs = [output / ref["path"] for ref in references if ref["path"].endswith("slurm-runtime/debug.json")]
+    assert len(logs) == 1
+    assert json.loads(logs[0].read_text()) == {"endpoint": "<redacted>", "recovered": True}
+    monkeypatch.setattr(runner, "_cell_runner", no_worker_launch)
+    repeated = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+    assert repeated["status"] == "completed", repeated
+    assert repeated["configurations"]["tp4"]["attempt_id"] == original["attempt_id"]
 
 
 def test_slurm_publication_index_failure_still_tears_down_worker(tmp_path, monkeypatch):

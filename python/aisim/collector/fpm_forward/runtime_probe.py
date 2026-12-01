@@ -1019,7 +1019,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
                     publish()
             reclaim_delivery(phase_dir)
         phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
-        if phase["status"] == "publication_pending":
+        if phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True:
             phase.update(status="completed", artifacts=phase["recovery_artifacts"])
             phase.pop("diagnostic_error", None)
             recovered_publication = True
@@ -1329,7 +1329,9 @@ def probe_runtime(
                         # Publication is retryable from the receipt-backed private
                         # delivery, without launching another GPU worker. Keep
                         # this write inside the try so teardown runs if it fails.
-                        phase["status"] = "publication_pending"
+                        # Cleanup may replace the status, but must not erase the
+                        # successful collection when recovery decides to reuse it.
+                        phase.update(status="publication_pending", collection_succeeded=True)
                         runner._atomic_json(index_path, index)
                 except KeyboardInterrupt:
                     phase["status"] = "interrupted"
