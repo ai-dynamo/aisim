@@ -616,6 +616,8 @@ def assemble(manifest, files, output, controls=None):
     def reference(value):
         if "row_sha256" in value:
             key = "row-" + value["row_sha256"][:12]
+        elif "rows" in value:
+            key = f"rows-{value['rows']}"
         else:
             key = "reject-" + digest(json.dumps(value, sort_keys=True).encode())[:12]
         assert key not in outcomes or outcomes[key] == value
@@ -631,7 +633,22 @@ def assemble(manifest, files, output, controls=None):
             check_case_outcome(label, case, result)
             case[label] = reference(result)
     for archive in manifest["archives"]:
-        archive["aggregate_cell"] = {}
+        rank = archive["rank_sha256"]
+        cells = {role: run["archives"][rank]["aggregate_cell"] for role, run in runs.items()}
+        for role, cell in cells.items():
+            if not (
+                isinstance(cell, dict)
+                and (
+                    (cell.keys() == {"rows"} and type(cell["rows"]) is int and cell["rows"] >= 0)
+                    or (cell.keys() == {"reject"} and isinstance(cell["reject"], str))
+                )
+            ):
+                raise ValueError(f"invalid {role} aggregate_cell result for archive {rank}")
+        if cells["base"] != manifest["outcomes"][archive["aggregate_cell"]["base"]]:
+            raise ValueError(f"base aggregate_cell differs from the recorded result for archive {rank}")
+        if cells["source"] != cells["wheel"]:
+            raise ValueError(f"source and wheel aggregate_cell results differ for archive {rank}")
+        archive["aggregate_cell"] = {role: reference(cell) for role, cell in cells.items()}
         # Every role reads the same sealed rank and sidecar. Their benchmark IDs, phases and
         # upper medians are fixed by those input bytes, including when regenerating the comparison.
         expected = {p["benchmark_id"]: (p["phase"], p["base_seconds"]) for p in archive["points"]}
@@ -647,7 +664,6 @@ def assemble(manifest, files, output, controls=None):
             data = run["archives"][archive["rank_sha256"]]
             assert data["sidecar_sha256"] == archive["sidecar_sha256"]
             assert data["provenance"] == archive["provenance"]
-            archive["aggregate_cell"][label] = reference(data["aggregate_cell"])
             observed = data["points"]
             actual = {p["benchmark_id"]: (p["phase"], p["seconds"]) for p in observed}
             if len(actual) != len(observed) or actual != expected or any(type(i) is not int for i in actual):

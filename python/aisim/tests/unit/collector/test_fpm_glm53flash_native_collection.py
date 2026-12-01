@@ -1499,6 +1499,61 @@ def test_discarded_prefill_reuses_the_same_lengths_around_a_cycle(tmp_path, vari
     )
 
 
+@pytest.mark.parametrize("copies", [1, 2])
+def test_discarded_prefill_measured_in_separate_forwards_needs_distinct_live_prompts(tmp_path, copies):
+    # Both requests meet a completed 96 twice, so both must have length 64. The first
+    # waits at 40 while the second starts at 0, then the second waits at 8 for the first.
+    final = [64, 64 if copies == 2 else 100, 104, 108, 112, 116, 120, 136, 140, 144]
+    chunks = [
+        [[0, 40]],
+        [[0, 8], [0, 96]],
+        [[40, 4], [0, 96]],
+        [[44, 4], [0, 96]],
+        [[8, 8], [0, 96]],
+        [[16, 32]],
+        *([[[0, 48]]] * (len(final) - 2)),
+        [[48, p - 48] for p in final],
+    ]
+    variances = [0, 256, 256, 256, 256, 0, *([0] * (len(final) - 2)), statistics.pvariance(final)]
+    _check_discarded_cold_prefill(
+        tmp_path, [*final, 96, 96, 96, 96], chunks, variances, "variances" if copies == 1 else None, publish=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("split", "before", "later_end"), [(True, True, None), (True, False, None), (False, True, 160), (False, True, 64)]
+)
+@pytest.mark.parametrize("middle", [0, 256])
+def test_discarded_prefill_uses_only_eligible_departures_at_a_shared_offset(tmp_path, split, before, later_end, middle):
+    extra = [100, 104, 108, 112, 116, 120, 136, 140]
+    final = [64, 64, 96, *extra]
+    prompts = [*final, 96, 96, 8]
+    # Each outer pair with a completed 96 forces its other prompt to be 64. A
+    # singleton hop to 8 preserves that length. A later chunk ending at 160 cannot
+    # continue it, while a later chunk ending at 64 can leave the middle pair a 96.
+    outer = [[[0, 4 if split else 8], [0, 96]]]
+    if split:
+        outer.append([[4, 4]])
+    variances = [256] + [0] * int(split)
+    index = 0 if before else len(outer)
+    outer.insert(index, [[0, 8]])
+    variances.insert(index, 0)
+    chunks = [
+        *outer,
+        [[8, 24], [0, 16]],
+        [[16, 16], [0, 96]],
+        *([[[0, 32]]] * (len(final) - 2)),
+        [[32, p - 32] for p in final],
+    ]
+    variances.extend([middle, 256, *([0] * (len(final) - 2)), statistics.pvariance(final)])
+    if later_end is not None:
+        prompts.append(later_end)
+        chunks.extend([[[0, 8]], [[8, later_end - 8]]])
+        variances.extend([0, 0])
+    valid = middle == 0 or later_end == 64
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
+
+
 def test_discarded_prefill_can_reuse_one_request_after_anonymous_continuation(tmp_path):
     final = [64, 100, 104, 108, 112, 116, 120, 136, 140]
     # Two requests reach 16. The same 64-token prompt can take both pairs before

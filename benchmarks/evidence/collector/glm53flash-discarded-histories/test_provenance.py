@@ -257,13 +257,11 @@ def test_source_native_inventory_matches_all_build_inputs(tmp_path, monkeypatch,
         native_source_digest(runtime, tmp_path)
 
 
-@pytest.mark.parametrize("role", ["base", "source", "wheel", "reference"])
-@pytest.mark.parametrize("change", ["missing", "extra", "duplicate", "phase", "time", "boolean_id"])
-def test_assemble_requires_each_archived_median_once_in_every_role(tmp_path, manifest, role, change):
+def _archive_reports(tmp_path, manifest):
     original = json.loads(Path(__file__).with_name("comparison.json").read_bytes())
     archive = original["archives"][0]
     rank = archive["rank_sha256"]
-    manifest.update(cases=[], archives=[archive])
+    manifest.update(cases=[], archives=[archive], outcomes=original["outcomes"])
     files = []
     for label in ("base", "source", "wheel"):
         version = "base" if label == "base" else "source"
@@ -279,11 +277,57 @@ def test_assemble_requires_each_archived_median_once_in_every_role(tmp_path, man
             },
             "wheel_sha256": manifest["release_wheel_sha256"],
             "cases": {},
-            "archives": {rank: {**archive, "aggregate_cell": {"rows": 0}, "points": points}},
+            "archives": {
+                rank: {
+                    **archive,
+                    "aggregate_cell": original["outcomes"][archive["aggregate_cell"][label]],
+                    "points": points,
+                }
+            },
         }
         path = tmp_path / (label + ".json")
         path.write_text(json.dumps(report))
         files.append(path)
+    return archive, files
+
+
+@pytest.mark.parametrize(
+    ("roles", "cell", "error"),
+    [
+        (("base",), {"rows": 1}, "base aggregate_cell"),
+        (("source",), {"rows": 1}, "source and wheel"),
+        (("wheel",), {"rows": 1}, "source and wheel"),
+        (("source", "wheel"), {"rows": True}, "invalid source"),
+        (("source", "wheel"), {"rows": 1}, None),
+    ],
+)
+def test_assemble_checks_archived_publication_results(tmp_path, manifest, roles, cell, error):
+    archive, files = _archive_reports(tmp_path, manifest)
+    original = manifest["outcomes"][archive["aggregate_cell"]["base"]]
+    for role in roles:
+        path = tmp_path / (role + ".json")
+        report = json.loads(path.read_bytes())
+        report["archives"][archive["rank_sha256"]]["aggregate_cell"] = cell
+        path.write_text(json.dumps(report))
+    output = tmp_path / "comparison.json"
+    if error:
+        with pytest.raises(ValueError, match=error):
+            assemble(manifest, files, output)
+        assert not output.exists()
+    else:
+        assemble(manifest, files, output)
+        result = json.loads(output.read_bytes())
+        cells = result["archives"][0]["aggregate_cell"]
+        assert result["outcomes"][cells["base"]] == original
+        assert cells["source"] == cells["wheel"] == "rows-1"
+        assert result["outcomes"]["rows-1"] == cell
+
+
+@pytest.mark.parametrize("role", ["base", "source", "wheel", "reference"])
+@pytest.mark.parametrize("change", ["missing", "extra", "duplicate", "phase", "time", "boolean_id"])
+def test_assemble_requires_each_archived_median_once_in_every_role(tmp_path, manifest, role, change):
+    archive, files = _archive_reports(tmp_path, manifest)
+    rank = archive["rank_sha256"]
     if role == "reference":
         points = archive["points"]
         seconds_key = "base_seconds"

@@ -1351,70 +1351,86 @@ def _glm_measured_prefill_groups(
     return known, None if subsets is None else set(_glm_matching_prefill_groups(subsets, known, choices, variance))
 
 
-def _glm_linked_prefill_lengths_fit(
-    steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int], population: Counter[int]
-) -> bool:
-    """A request with a known continuation keeps its prompt length across those forwards."""
+def _glm_prefill_slot_lengths(options: set[tuple[int, ...]], choice: set[int], other: list[set[int]]) -> set[int]:
+    if all(peer == choice for peer in other):
+        return {p for group in options if all(p in choice for p in group) for p in group}
+    projected = _glm_project_prefill_groups(options, [choice], other)
+    return choice if projected is None else {p for (p,) in projected}
+
+
+def _glm_prefill_request_spans(
+    steps: list[tuple[list[list[int]], list[set[int]], float]],
+    domains: list[list[set[int]]],
+    departures: dict[int, list[tuple[int, int]]],
+    initial: Counter[int],
+    population: Counter[int],
+) -> tuple[list[list[int]], list[set[int]], list[range], list[list[int]]] | None:
     waiting = initial.copy()
-    departures = Counter(start for chunks, _, _ in steps for start, _ in chunks)
     sole: dict[int, int] = {}
-    required: dict[int, int] = {}
+    required: dict[tuple[int, int], int] = {}
     lengths: list[set[int]] = []
     spans: list[range] = []
     forwards: list[list[int]] = []
     slots: list[list[int]] = []
-    linked = set()
-    for i, (chunks, choices, variance) in enumerate(steps):
+    for i, (chunks, _, variance) in enumerate(steps):
         active = []
-        for (start, _), choice in zip(chunks, choices, strict=True):
+        for j, ((start, _), choice) in enumerate(zip(chunks, domains[i], strict=True)):
             request = sole.pop(start, None)
-            request = required.pop(start, request)
+            if (owner := required.pop((i, j), None)) is not None:
+                if request is not None and request != owner:
+                    return None
+                request = owner
             if request is None:
                 request = len(lengths)
                 lengths.append(choice)
                 spans.append(range(i, i + 1))
                 forwards.append([])
             else:
-                linked.add(request)
                 spans[request] = range(spans[request].start, i + 1)
                 lengths[request] = lengths[request] & choice
                 if not lengths[request]:
-                    return False
+                    return None
             if len(chunks) > 1:
                 forwards[request].append(i)
             active.append(request)
         slots.append(active)
         waiting.subtract(start for start, _ in chunks)
-        departures.subtract(start for start, _ in chunks)
         for slot, (request, (start, width)) in enumerate(zip(active, chunks, strict=True)):
             end = start + width
-            # A terminal prompt can share this offset. If this slot cannot end here, it
-            # must supply the only future departure, even when other arrivals come first.
-            if population[end] and departures[end] == 1 and lengths[request] != {end}:
-                terminal = [lengths[r] if j != slot else {end} for j, r in enumerate(active)]
-                if (
-                    end not in lengths[request]
-                    or _glm_measured_prefill_groups(population, terminal, variance)[1] == set()
-                ):
-                    if end in required:
-                        return False
-                    required[end] = request
+            if lengths[request] != {end}:
+                # Only a later chunk that can reach one of these full prompts can continue it.
+                following = [
+                    (j, k)
+                    for j, k in departures.get(end, ())
+                    if j > i and (j, k) not in required and not lengths[request].isdisjoint(domains[j][k])
+                ]
+                if not following:
+                    if end not in lengths[request]:
+                        return None
+                    lengths[request] = {end}
+                elif len(following) == 1:
+                    terminal = [lengths[r] if j != slot else {end} for j, r in enumerate(active)]
+                    if (
+                        end not in lengths[request]
+                        or _glm_measured_prefill_groups(population, terminal, variance)[1] == set()
+                    ):
+                        required[following[0]] = request
             if waiting[end]:
                 sole.pop(end, None)
             else:
                 sole[end] = request
             waiting[end] += 1
+    return slots, lengths, spans, forwards
 
-    @functools.lru_cache(maxsize=MAX_BATCH)
-    def groups(i: int) -> set[tuple[int, ...]] | None:
-        return _glm_measured_prefill_groups(population, [lengths[r] for r in slots[i]], steps[i][2])[1]
 
-    if any(groups(i) == set() for i in {i for request in linked for i in forwards[request]}):
-        return False
-    assigned: dict[int, set[int]] = {}
-    # Between linked chunks this request stays at their common offset. Every overlapping
-    # span therefore needs a distinct request ID, including when one request is waiting.
-    occupied: list[Counter[int]] = [Counter() for _ in steps]
+def _glm_linked_prefill_lengths_fit(
+    steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int], population: Counter[int]
+) -> bool:
+    """A request with a known continuation keeps its prompt length across those forwards."""
+    departures: dict[int, list[tuple[int, int]]] = {}
+    for i, (chunks, _, _) in enumerate(steps):
+        for slot, (start, _) in enumerate(chunks):
+            departures.setdefault(start, []).append((i, slot))
 
     def available(request: int, p: int) -> bool:
         return all(occupied[i][p] < population[p] for i in spans[request])
@@ -1423,28 +1439,70 @@ def _glm_linked_prefill_lengths_fit(
         for i in spans[request]:
             occupied[i][p] += count
 
-    for request, choices in enumerate(lengths):
-        if len(choices) == 1:
-            (p,) = choices
-            if not available(request, p):
+    domains = [choices for _, choices, _ in steps]
+    while True:
+        runs = _glm_prefill_request_spans(steps, domains, departures, initial, population)
+        if runs is None:
+            return False
+        slots, lengths, spans, forwards = runs
+        for i, active in enumerate(slots):
+            if len(active) == 1:
+                continue
+            row = [lengths[r] for r in active]
+            _, options = _glm_measured_prefill_groups(population, row, steps[i][2])
+            if options == set():
                 return False
-            reserve(request, p, 1)
+            if options is not None:
+                # Slots with the same domain are interchangeable within this measurement.
+                projected = {}
+                for j, r in enumerate(active):
+                    if len(row[j]) > 1:
+                        key = frozenset(row[j])
+                        if key not in projected:
+                            projected[key] = _glm_prefill_slot_lengths(options, row[j], row[:j] + row[j + 1 :])
+                        lengths[r] = projected[key]
+
+        # Even requests identified by different measurements need distinct prompt copies
+        # while their spans overlap. After the last linked chunk the same copy can be reused.
+        occupied: list[Counter[int]] = [Counter() for _ in steps]
+        for request, choices in enumerate(lengths):
+            if len(choices) == 1:
+                (p,) = choices
+                if not available(request, p):
+                    return False
+                reserve(request, p, 1)
+        for request, choices in enumerate(lengths):
+            if len(choices) > 1:
+                lengths[request] = {p for p in choices if available(request, p)}
+            if not lengths[request]:
+                return False
+
+        narrowed = [[lengths[r] for r in active] for active in slots]
+        if narrowed == domains:
+            break
+        # Each pass removes lengths. A newly forced length can identify the next chunk
+        # at a shared offset, including after an intervening singleton forward.
+        domains = narrowed
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def groups(i: int) -> set[tuple[int, ...]] | None:
+        return _glm_measured_prefill_groups(population, [lengths[r] for r in slots[i]], steps[i][2])[1]
+
+    assigned: dict[int, set[int]] = {}
 
     def possible(request: int) -> set[int]:
         choices = lengths[request]
         for i in forwards[request]:
             if (options := groups(i)) is not None:
                 other = [assigned.get(r, lengths[r]) for r in slots[i] if r != request]
-                projected = _glm_project_prefill_groups(options, [choices], other)
-                if projected is not None:
-                    choices = {p for (p,) in projected}
-                    if not choices:
-                        break
+                choices = _glm_prefill_slot_lengths(options, choices, other)
+                if not choices:
+                    break
         return choices
 
-    # Only requests shared by measurements need a joint assignment. All other chunks can
-    # use any locally compatible length. Disjoint measured components have independent budgets.
-    pending = {r for r in linked if len(lengths[r]) > 1 and len(forwards[r]) > 1}
+    # Only requests shared by measurements still need a joint assignment. Each
+    # measured component has its own search budget and uses the remaining prompt copies.
+    pending = {r for r in range(len(lengths)) if len(lengths[r]) > 1 and len(forwards[r]) > 1}
     while pending:
         component = [pending.pop()]
         for request in component:
