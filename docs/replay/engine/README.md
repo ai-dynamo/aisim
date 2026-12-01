@@ -218,7 +218,11 @@ in by naming the request endpoint and the serving nodes' host CPU model, for
 example `prediction_to_replay_spec(config, cpu_overhead_endpoint="chat",
 cpu_overhead_host_cpu="Intel(R) Xeon(R) Platinum 8559C")`; the AgentX accuracy
 harness does this when run with `--serving-host-cpu`. The two arguments go together: a system name does
-not say which CPU its hosts have. Replay then reads the
+not say which CPU its hosts have. State the CPU as `lscpu` reports its `Model name`, the string the
+collector records. On Arm hosts that is the core name: on Grace nodes (GB200, GB300) `lscpu` from
+util-linux 2.39 or later reads `Neoverse-V2`, which it derives from `CPU implementer 0x41` and
+`CPU part 0xd4f` in `/proc/cpuinfo`; older versions print no `Model name` for that core. State
+`Neoverse-V2`, not those IDs. Replay then reads the
 [host-cost data](../../reference/host-cost-schema.md) of the dataset revision
 pinned in `aisim_core/data/host_cost_pin.json`, keyed by backend, backend
 version, endpoint, host CPU and tokenizer:
