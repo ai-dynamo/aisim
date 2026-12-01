@@ -126,10 +126,10 @@ The grouped scheduler tests exercise individual cache states and event transitio
 
 ## Source-bound tests
 
-The local source build at `4c830ee59` passed the 557-test vLLM scheduler suite, the 98-test NIXL suite and the three SDK peak-budget tests named below. The checkout and native SHA-256 used for the replay matrix are in the manifest. The evidence-only commit can be checked against its product parent by comparing all tracked paths outside this directory.
+The local source build at `4c830ee59` passed the 557-test vLLM scheduler suite, the 98-test NIXL suite and the three SDK peak-budget tests named below. The checkout and native SHA-256 used for the replay matrix are in the manifest. The first command checks that the original evidence export at `47e305740` matches its product parent on every tracked path outside this directory.
 
 ```bash
-git -C "$repo" diff --exit-code "$product" HEAD -- . ':(exclude)benchmarks/evidence/grouped-pd-replay/**'
+git -C "$repo" diff --exit-code "$product" 47e305740ac40a14fb559785736b1276ac1638ec -- . ':(exclude)benchmarks/evidence/grouped-pd-replay/**'
 cargo test --manifest-path "$scratch/current/Cargo.toml" -p aisim-core --locked --lib engine::scheduler::vllm
 cargo test --manifest-path "$scratch/current/Cargo.toml" -p aisim-core --locked --lib perfmodel::fpm::nixl
 uv run --project "$scratch/current/python/aisim" --extra dev python -m pytest -q \
