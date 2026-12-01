@@ -668,6 +668,7 @@ impl SglangCore {
             request_id,
             transferable_prompt_tokens,
             full_local_hit: false,
+            retained_window_bytes: None,
         }]
     }
 

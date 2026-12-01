@@ -73,6 +73,14 @@ impl DestinationReservation {
         self.inner.fresh_source_reads()
     }
 
+    pub(crate) fn local_resume(&self) -> Option<usize> {
+        self.inner.local_resume()
+    }
+
+    pub(crate) fn retained_window_bytes(&self) -> Option<u64> {
+        self.inner.retained_window_bytes()
+    }
+
     pub(crate) fn full_local_hit(&self) -> bool {
         self.inner.full_local_hit()
     }
@@ -98,6 +106,11 @@ pub(crate) struct G1Manager {
 impl G1Manager {
     pub(crate) fn set_grouped_cache(&mut self, groups: GroupedKvPool) {
         self.inner.set_grouped_cache(groups);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grouped_mut(&mut self) -> &mut GroupedKvPool {
+        self.inner.grouped_mut()
     }
 
     pub(crate) fn grouped(&self) -> Option<&GroupedKvPool> {

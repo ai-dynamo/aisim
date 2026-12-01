@@ -2003,6 +2003,7 @@ fn grouped_destination_rejects_an_empty_prompt_before_reserving() {
                 request_id,
                 transferable_prompt_tokens: 0,
                 full_local_hit: false,
+                retained_window_bytes: None,
             }]
         );
         assert_eq!(effects.metrics.kv_cache_used_bytes, Some(100));
@@ -2129,7 +2130,7 @@ fn grouped_destination_waits_for_room_for_its_whole_prompt() {
 }
 
 #[test]
-fn grouped_destination_retries_when_an_activation_publishes_its_hit() {
+fn grouped_destination_retries_at_the_boundary_after_activation_publishes_its_hit() {
     // Two identical prompts of 81 tokens on a decode pool of 11 pages in
     // block mode. A prefill rank without prefix caching and with room for
     // both ends both prefills at 10 ms, so both loads arrive then. The first
@@ -2137,9 +2138,9 @@ fn grouped_destination_retries_when_an_activation_publishes_its_hit() {
     // free pages for its whole prompt without a hit and finds 5, so it
     // waits. The first load activates after the 1 ms handoff, at 11 ms, and
     // publishes its 5 attention blocks. The second prompt then hits them and
-    // needs 1 attention block and 1 state block, so it is reserved at 11 ms,
-    // not when the first request finishes at 27 ms (11 ms and 8 decode passes
-    // of 2 ms).
+    // needs 1 attention block and 1 state block. The first decode pass is
+    // already committed from 11 to 13 ms: admission must wait for its shared
+    // boundary at 13 ms, rather than waiting until the first finishes at 27 ms.
     let prompt: Vec<u32> = (0..81).collect();
     let requests = ["first", "second"].map(|id| {
         let mut request = request(id, 0.0, 81, 8);
@@ -2161,7 +2162,7 @@ fn grouped_destination_retries_when_an_activation_publishes_its_hit() {
     assert_eq!(second.source_held_ms, Some(10.0));
     assert_eq!(first.destination_activated_ms, Some(11.0));
     assert_eq!(first.terminal_time_ms, 27.0);
-    assert_eq!(second.destination_reserved_ms, Some(11.0));
+    assert_eq!(second.destination_reserved_ms, Some(13.0));
 }
 
 #[test]
@@ -5118,5 +5119,86 @@ fn telemetry_capture_reports_a_time_limited_run_without_claiming_completion() {
         assert_eq!(capture.units.timestamps, "ms");
         assert_eq!(capture.units.traffic_duration, "s");
         assert_eq!(capture.profile_start_ms, Some(0.0));
+    }
+}
+
+#[test]
+fn grouped_destination_cancel_retries_at_the_shared_engine_boundary() {
+    for in_flight in [false, true] {
+        let spec = small_grouped_pd_spec(Vec::new(), 6, None);
+        let mut rank = serde_json::from_value::<ReplayEngineConfig>(spec.engine)
+            .unwrap()
+            .rank;
+        rank.worker_type = WorkerType::Decode;
+        rank.kv_cache_groups.retain(|group| group.name == "full");
+        let mut engine = EngineFactory::new(rank)
+            .unwrap()
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let first = HandoffId::new(Uuid::from_u128(31000));
+        let second = HandoffId::new(Uuid::from_u128(31002));
+        let command = |value| SchedulerCommand::new(0, value);
+        let reserved = engine
+            .apply_command_effects(
+                command(Command::ReserveDestination {
+                    handoff_id: first,
+                    request: Request {
+                        max_output_tokens: 8,
+                        ..handoff_request(31001, 64)
+                    },
+                }),
+                0.0,
+            )
+            .unwrap();
+        assert_eq!(reserved.by_rank[0].effects.lifecycle_events.len(), 1);
+        engine
+            .apply_command_effects(
+                command(Command::ActivateDestination { handoff_id: first }),
+                0.0,
+            )
+            .unwrap();
+        let pass = engine.execute_pass(0.0).unwrap().unwrap();
+        if !in_flight {
+            engine.complete_pass(pass.pass_id, pass.end_ms).unwrap();
+        }
+        let now = if in_flight {
+            pass.end_ms / 2.0
+        } else {
+            pass.end_ms
+        };
+        let queued = engine
+            .apply_command_effects(
+                command(Command::ReserveDestination {
+                    handoff_id: second,
+                    request: handoff_request(31003, 64),
+                }),
+                now,
+            )
+            .unwrap();
+        assert!(queued.by_rank[0].effects.lifecycle_events.is_empty());
+        let cancel = engine
+            .apply_command_effects(
+                command(Command::CancelDestination { handoff_id: first }),
+                now,
+            )
+            .unwrap();
+        let events = if in_flight {
+            assert!(cancel.by_rank[0].effects.lifecycle_events.is_empty());
+            let boundary = engine.complete_pass(pass.pass_id, pass.end_ms).unwrap();
+            assert!(boundary.effects.by_rank[0].effects.outputs.is_empty());
+            boundary.effects.by_rank[0].effects.lifecycle_events.clone()
+        } else {
+            cancel.by_rank[0].effects.lifecycle_events.clone()
+        };
+        assert!(
+            matches!(events.as_slice(), [LifecycleEvent::DestinationReserved { handoff_id, .. }] if *handoff_id == second)
+        );
+        engine
+            .apply_command_effects(
+                command(Command::CancelDestination { handoff_id: second }),
+                pass.end_ms,
+            )
+            .unwrap();
+        assert!(engine.is_drained());
     }
 }

@@ -958,7 +958,7 @@ fn grouped_destination_reuses_the_full_attention_lookup_when_state_hits_deeper()
 }
 
 #[test]
-fn warm_destination_window_looks_up_only_the_common_hit() {
+fn warm_destination_window_retains_a_compact_overlapping_hit() {
     let groups = [attention("window", 4, Some(4))];
     let coordinator = with_limits(rules(&groups, 4));
     let mut kv = kv_pool(&groups, 3);
@@ -971,10 +971,16 @@ fn warm_destination_window_looks_up_only_the_common_hit() {
     pool.key_probes.set(0);
     let destination = coordinator.find_destination_hit(pool, &request, end + 1, end);
     assert_eq!((destination.tokens, destination.junction_tokens), (end, 0));
-    assert_eq!(destination.per_group, [GroupHitBlocks::None]);
-    // One resident page establishes the window hit. A destination takes a
-    // new window page instead of building the source's logical block list.
-    assert_eq!(pool.key_probes.get(), 1);
+    assert_eq!(
+        destination.per_group,
+        [GroupHitBlocks::Window {
+            first: end / 4 - 1,
+            keys: vec![last]
+        }]
+    );
+    // The common hit and the retained suffix each probe one page. Storage
+    // stays bounded by the window rather than the million-token prefix.
+    assert_eq!(pool.key_probes.get(), 2);
 
     let source = coordinator.find_longest_hit(pool, &request, end + 1);
     assert_eq!((source.tokens, source.junction_tokens), (end, 0));
@@ -1039,7 +1045,7 @@ fn decode_side_hit_of_a_state_model_is_its_full_attention_hit_floored_to_its_blo
     let (ends, tokens) =
         coordinator.full_attention_hit(pool, &request, &coordinator.rules.specs[0], 60);
     assert_eq!((ends, tokens), (vec![16, 32, 36], 36));
-    let (hit, matched) = coordinator.lookup_destination(pool, &request, 64, 63);
+    let (hit, matched, _) = coordinator.lookup_destination(pool, &request, 64, 63);
     assert_eq!((matched, hit.tokens), (36, 32));
     assert_eq!(hit.junction_tokens, 0);
     assert!(matches!(&hit.per_group[0], GroupHitBlocks::Attention(keys) if keys.len() == 2));
@@ -1049,7 +1055,7 @@ fn decode_side_hit_of_a_state_model_is_its_full_attention_hit_floored_to_its_blo
         coordinator
             .find_destination_hit(pool, &lease(33, 4), 33, 32)
             .tokens,
-        32
+        0
     );
     assert_eq!(
         coordinator
@@ -6546,8 +6552,8 @@ fn convolution_group_keeps_one_block_before_the_replay_boundary() {
 
 #[test]
 fn keeps_in_flight_hold_in_each_kind_of_layout() {
-    // A layout without a prefix-cacheable state group keeps the hold. A
-    // layout with one keeps it only if it has a prefix-cacheable
+    // Every window layout keeps the processed-progress hold. Without windows,
+    // a layout with a cacheable state group keeps it only if it has a prefix-cacheable
     // full-attention group and every prefix-cacheable group has a block
     // equal to the scheduler block, the least common multiple of the blocks
     // of all groups. Each layout lists its groups, its hash block, its
@@ -6622,7 +6628,7 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
                 state("s", 8, true, false),
             ],
             4,
-            false,
+            true,
         ),
         (
             "an opted-out full-attention group that divides the state block (8)",
@@ -6680,13 +6686,13 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
             "no prefix-cacheable full-attention group, a window group (8)",
             vec![attention("window", 8, Some(16)), state("s", 2, true, false)],
             2,
-            false,
+            true,
         ),
         (
             "no prefix-cacheable full-attention group, a convolution group (8)",
             vec![convolution.clone(), state("s", 2, true, false)],
             2,
-            false,
+            true,
         ),
         (
             "an opted-out full-attention group only, at the state block (4)",
@@ -6718,7 +6724,7 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
                 state("s", 2, true, false),
             ],
             2,
-            false,
+            true,
         ),
         (
             "state block below the scheduler block by an opted-out group (16)",
@@ -6745,7 +6751,7 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
         convolution.clone(),
         state("s", 2, true, false),
     ];
-    assert!(!rules(&groups, 2).keeps_in_flight_hold());
+    assert!(rules(&groups, 2).keeps_in_flight_hold());
     // A convolution group at the full-attention and state block (8).
     let groups = vec![
         attention("full", 8, None),
@@ -6772,4 +6778,24 @@ fn keeps_in_flight_hold_in_each_kind_of_layout() {
             );
         }
     }
+}
+
+#[test]
+fn divergent_no_read_keeps_the_common_prefix_before_connector_alignment() {
+    let groups = [
+        attention("full", 16, None),
+        state("s", 16, true, false),
+        state("ring", 24, false, false),
+    ];
+    let coordinator = with_limits(rules(&groups, 8));
+    let mut kv = kv_pool(&groups, 32);
+    let pool = kv.block_pool_mut().unwrap();
+    seed_many(pool, 0, 8, &[16, 32, 48, 64]);
+    seed(pool, key(1, 8, 32));
+    let (hit, matched, resume) = coordinator.lookup_destination(pool, &lease(65, 8), 65, 64);
+    assert_eq!(coordinator.rules.scheduler_block, 48);
+    // No connector read: its 48-token alignment must not erase a valid
+    // 32-token local state or associate that state's key with token zero.
+    assert_eq!((hit.tokens, matched, resume), (32, 32, Some(32)));
+    assert_eq!(hit.per_group[1], GroupHitBlocks::State(Some(key(1, 8, 32))));
 }

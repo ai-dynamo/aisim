@@ -205,6 +205,14 @@ replicas keep their domain. A width a [regression or learned snapshot](../perf-m
 records as `"unknown"` must be one explicit value, and its recorded `deployment_limits` fix the
 role's KV capacity and cap its scheduler domains.
 
+Grouped FPM scheduler domains stay attached to each selected topology through
+sampling and deployment. Measured memory requires the recorded token/sequence
+tuple; declared resources permit choices within their bounds. Rust's cache-budget
+check removes chunks that exceed startup capacity while retaining smaller fitting
+choices. An unpinned P/D pair missing transfer evidence can be skipped while a
+valid aggregated branch remains available. Conflicting or corrupt evidence still
+fails validation, as does missing transfer evidence for a P/D-only search.
+
 <a id="optimizer-controls"></a>
 
 ## Optimizer Controls

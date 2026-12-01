@@ -4326,3 +4326,22 @@ def test_glm_collection_carries_the_contract_of_its_cell(tmp_path):
     cell = glm_cell("prefill")
     write_glm_rank(_pod(tmp_path, cell), glm_native_payload("prefill", points=[PREFILL_COLD, PREFILL_CACHED]))
     assert _validate(tmp_path, cell).execution_mode == "native_graph_policy"
+
+
+@pytest.mark.unit
+def test_invalid_glm_repetitions_remain_retryable_with_a_hash_block_mismatch(tmp_path):
+    cell = glm_cell("prefill")
+    payload = glm_native_payload("prefill", points=[PREFILL_COLD])
+    _glm_producer_shape(tmp_path)("prefill", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+    sidecar = artifact.with_suffix(".repetitions.jsonl")
+    record = json.loads(sidecar.read_bytes())
+    record["repetitions"][0]["fpms"] = []
+    line = json.dumps(record).encode()
+    _rewrite_sidecar(payload, sidecar, [line])
+    payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
+    artifact.write_text(json.dumps(payload))
+    # This exception is what the runner uses to invalidate an unpublished pass
+    # and admit it again under --retry-failed. Metadata-only errors cannot mask it.
+    with pytest.raises(native_artifact._InvalidGlmMeasurement, match="repetition_evidence"):
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=4352)

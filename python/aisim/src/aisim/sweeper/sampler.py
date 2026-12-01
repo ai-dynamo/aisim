@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
@@ -132,6 +133,16 @@ class BranchSampler(Protocol):
     def observe(self, suggestion: Suggestion, metrics: dict[str, float]) -> None: ...
 
     def observe_infeasible(self, suggestion: Suggestion, reason: str) -> None: ...
+
+
+def _bind_scheduler_domain(branch, parallel, selection):
+    """Project scheduler coordinates onto the selected deployment's domain."""
+    for name, values in branch.scheduler_domains.get(parallel, {}).items():
+        value = selection[name]
+        if value not in values:
+            index = bisect_left(values, value)
+            choices = values[max(0, index - 1) : min(len(values), index + 1)]
+            selection[name] = min(choices, key=lambda candidate: abs(candidate - value))
 
 
 def _decoder_for(choices: list[Any]) -> Callable[[Any], Any]:
@@ -324,6 +335,7 @@ class VizierBranchSampler:
                 parallel_config, projection, infeasible_reason = _project_parallel(
                     self._parallel_projector, params, selection["backend"]
                 )
+            _bind_scheduler_domain(self.branch, parallel_config, selection)
             suggestions.append(
                 Suggestion(
                     selection=selection,
@@ -433,7 +445,17 @@ class RandomBranchSampler:
         self._rng.shuffle(pairs)
         if branch.prefer_smallest:
             pairs.sort(key=lambda pair: pair[1].total_gpus)
-        self._arms = deque((backend, config, _UnseenIndices(size), set()) for backend, config in pairs)
+        self._arm_domains = {}
+        arms = []
+        for backend, config in pairs:
+            allowed = branch.scheduler_domains.get(config, {})
+            domains = [
+                (name, allowed.get(name, values), len(allowed.get(name, values)), logarithmic)
+                for name, values, _, logarithmic in self._domains
+            ]
+            self._arm_domains[config] = domains
+            arms.append((backend, config, _UnseenIndices(math.prod(d[2] for d in domains)), set()))
+        self._arms = deque(arms)
         self._retries: deque[Suggestion] = deque()
         self._retry_turn = True
         self._stalled = False
@@ -442,9 +464,9 @@ class RandomBranchSampler:
     def exhausted(self) -> bool:
         return not self._arms and not self._retries and not self._stalled
 
-    def _weighted_index(self) -> int:
+    def _weighted_index(self, domains=None) -> int:
         index = 0
-        for _, values, size, logarithmic in self._domains:
+        for _, values, size, logarithmic in self._domains if domains is None else domains:
             if logarithmic and size > 1:
                 sampled = math.exp(self._rng.uniform(math.log(values[0]), math.log(values[-1])))
                 if isinstance(values, range):
@@ -458,9 +480,9 @@ class RandomBranchSampler:
             index = index * size + digit
         return index
 
-    def _selection(self, backend: str, index: int) -> dict[str, Any]:
+    def _selection(self, backend: str, index: int, domains=None) -> dict[str, Any]:
         selection = {"deployment_mode": self.branch.deployment_mode, "backend": backend}
-        for name, values, size, _ in reversed(self._domains):
+        for name, values, size, _ in reversed(self._domains if domains is None else domains):
             index, digit = divmod(index, size)
             selection[name] = values[digit]
         for name, (minimum, maximum) in self.branch.float_ranges.items():
@@ -485,9 +507,10 @@ class RandomBranchSampler:
             self._retry_turn = True
         while self._arms and len(suggestions) < count:
             backend, parallel, pool, seen = self._arms.popleft()
+            domains = self._arm_domains[parallel]
             if self._continuous:
                 for _ in range(64):
-                    selection = self._selection(backend, self._weighted_index())
+                    selection = self._selection(backend, self._weighted_index(domains), domains)
                     key = canonical_json(selection)
                     if key not in seen:
                         seen.add(key)
@@ -499,7 +522,7 @@ class RandomBranchSampler:
                 index = None
                 if self._weighted:
                     for _ in range(32):
-                        index = pool.take(self._rng, self._weighted_index())
+                        index = pool.take(self._rng, self._weighted_index(domains))
                         if index is not None:
                             break
                 if index is None:
@@ -507,7 +530,7 @@ class RandomBranchSampler:
                     index = pool.take(self._rng)
                 if index is None:
                     continue
-                selection = self._selection(backend, index)
+                selection = self._selection(backend, index, domains)
             suggestions.append(
                 Suggestion(
                     selection=selection,
@@ -744,6 +767,7 @@ class SeededBayesianBranchSampler:
                 parallel_config, projection, infeasible_reason = _project_parallel(
                     self._parallel_projector, params, selection["backend"]
                 )
+            _bind_scheduler_domain(self.branch, parallel_config, selection)
             suggestions.append(
                 Suggestion(
                     selection=selection,

@@ -856,11 +856,13 @@ fn map_lifecycle(event: CoreLifecycle) -> LifecycleEvent {
             request_id,
             transferable_prompt_tokens,
             full_local_hit,
+            retained_window_bytes,
         } => LifecycleEvent::DestinationReserved {
             handoff_id,
             request_id,
             transferable_prompt_tokens,
             full_local_hit,
+            retained_window_bytes,
         },
         CoreLifecycle::TtftMilestone {
             request_id,

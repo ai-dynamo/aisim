@@ -1799,9 +1799,9 @@ def test_grouped_pd_prediction_with_prefix_caching_on_both_ranks(grouped_case, t
     # The first transfer moves 9 full-attention blocks, 9 window blocks and 1 state block, 64 bytes each: 1,216
     # bytes. The 512-token window skips 519 - 512 + 1 = 8 of the 519 tokens, less than a block, so all 9 window
     # blocks lie inside it. The decode rank keeps the 8 full blocks that the first load cached, so the second moves
-    # 1 full block and the same fixed bytes: 704 bytes. At 1 GB/s a byte takes 1e-6 ms.
+    # 1 full block, 1 missing window block and 1 state block: 192 bytes. At 1 GB/s a byte takes 1e-6 ms.
     delays = [row["destination_activated_ms"] - row["destination_reserved_ms"] for row in rows]
-    assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(704e-6, abs=1e-9)]
+    assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(192e-6, abs=1e-9)]
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
@@ -5683,3 +5683,151 @@ def test_nixl_ds_connector_records_reproduce_every_group_on_the_four_decode_rank
                 measured = sum(int(length) * count for length, count in group["lengths"].items())
                 assert sum(group["lengths"].values()) == group["descs"]
                 assert measured == group["bytes"] == row["group_bytes"][name]
+
+
+def test_missing_pd_transfer_evidence_preserves_cold_aggregate_search(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    source, root = grouped_case
+    profile = _with_transfer_markers(source)
+    for deployment in profile["deployments"]:
+        for group in deployment["resources"]["cache_groups"]:
+            group.pop("transfer_bytes_per_block")
+    raw = {
+        **_pd_search(profile, root),
+        "deployment_mode": ["agg", "disagg"],
+        "agg_enable_prefix_caching": False,
+        "agg_max_num_batched_tokens": [128],
+        "agg_max_num_seqs": [4],
+    }
+    config = SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=2, concurrency=1, request_count=2))
+    with pytest.warns(UserWarning, match="transfer_bytes_per_block"):
+        branches = enumerate_branches(config, max_seq_len=128)
+    assert [branch.deployment_mode for branch in branches] == ["agg"]
+    config.search_space.deployment_mode = ["disagg"]
+    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        enumerate_branches(config, max_seq_len=128)
+
+
+@pytest.mark.parametrize("transfer_evidence", [False, True])
+def test_decode_plain_error_survives_prefill_cold_evidence(grouped_case, transfer_evidence):
+    from aisim.sweeper.config import SearchSpace
+
+    source, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(source))
+    if not transfer_evidence:
+        for deployment in profile["deployments"]:
+            for group in deployment["resources"]["cache_groups"]:
+                group.pop("transfer_bytes_per_block")
+    profile["architecture"] = "Glm5NextForConditionalGeneration"
+    shared = profile["deployments"][0]
+    profile["deployments"] = [{**deepcopy(shared), "worker_type": role} for role in ("prefill", "decode")]
+    profile["deployments"][0]["resources"].pop("runtime_memory")
+    profile["deployments"][1]["resources"]["max_num_tokens"] = 130
+    raw = {**_pd_search(profile, root), "prefill_enable_prefix_caching": True, "decode_enable_prefix_caching": True}
+    with pytest.raises(ValueError, match="multiples of 4"):
+        SearchSpace.model_validate(raw)
+
+
+@pytest.mark.parametrize("provenance", ['{"schema_version":"aisimulate-onboarding-runtime-probe/v2",', " [ "])
+def test_grouped_pair_selection_rejects_truncated_structured_provenance(grouped_case, provenance):
+    from aisim.sweeper.config import SearchSpace
+
+    source, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(source))
+    profile["deployments"][0]["resources"]["runtime_memory"]["provenance"] = provenance
+    with pytest.raises(ValueError, match="structured runtime memory provenance"):
+        SearchSpace.model_validate(_pd_search(profile, root))
+
+
+def _materialize_grouped_suggestion(space, suggestion):
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.sample import unroll_sample
+
+    return build_backend_deployment(
+        unroll_sample(search_space=space, selection=suggestion.selection, parallel_config=suggestion.parallel_config),
+        backend_version=space.requested_backend_version("vllm"),
+    )
+
+
+def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.sampler import RandomBranchSampler, SeededBayesianBranchSampler, VizierBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    for deployment in profile["deployments"]:
+        tokens, sequences = (128, 8) if deployment["tp"] == 2 else (256, 16)
+        deployment["resources"].update(max_num_tokens=tokens, max_batch_size=sequences)
+    raw = {**_pd_search(profile, root), "context_length": 512}
+    for role in ("prefill", "decode"):
+        raw[f"{role}_max_num_batched_tokens"] = [128, 256]
+        raw[f"{role}_max_num_seqs"] = [8, 16]
+    config = SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=3, concurrency=1, request_count=2))
+    (branch,) = enumerate_branches(config, max_seq_len=512)
+    for sampler in (
+        RandomBranchSampler(branch, seed=42),
+        SeededBayesianBranchSampler(branch, objectives=None, seed=42),
+        VizierBranchSampler(branch, study_id="measured-domains"),
+    ):
+        suggestions = sampler.suggest(32)
+        assert suggestions
+        if isinstance(sampler, RandomBranchSampler):
+            assert {row.parallel_config.prefill.shape.tp for row in suggestions} == {1, 2}
+        for suggestion in suggestions:
+            tokens, sequences = (128, 8) if suggestion.parallel_config.prefill.shape.tp == 2 else (256, 16)
+            for role in ("prefill", "decode"):
+                assert suggestion.selection[f"{role}_max_num_batched_tokens"] == tokens
+                assert suggestion.selection[f"{role}_max_num_seqs"] == sequences
+            deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
+            assert deployment.prefill_engine_args["max_num_batched_tokens"] == tokens
+            assert deployment.decode_engine_args["max_num_seqs"] == sequences
+
+
+def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(original, version="0.33.0")
+    shared = profile["deployments"][0]
+    shared.update(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    resources = shared["resources"]
+    resources.update(
+        weights_bytes=2688,
+        activations_bytes=0,
+        runtime_overhead_bytes=0,
+        comm_overhead_bytes=0,
+        max_num_tokens=128,
+        max_batch_size=4,
+    )
+    resources["cache_groups"] = [
+        dict(
+            name=name,
+            kind="attention",
+            num_layers=1,
+            block_size_tokens=64,
+            page_size_bytes=64,
+            prefix_cacheable=True,
+            transfer_bytes_per_block=64,
+            **({"sliding_window": 128} if name == "window" else {}),
+        )
+        for name in ("full", "window")
+    ]
+    profile.update(context_length=1024, deployments=[shared])
+    raw = {**_pd_search(profile, root), "context_length": 1024}
+    for role in ("prefill", "decode"):
+        raw[f"{role}_max_num_batched_tokens"] = [64, 128]
+        raw[f"{role}_gpu_memory_utilization"] = [1.0]
+    config = SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=3, concurrency=1, request_count=2))
+    (branch,) = enumerate_branches(config, max_seq_len=1024)
+    suggestions = RandomBranchSampler(branch, seed=42).suggest(16)
+    assert suggestions
+    for suggestion in suggestions:
+        assert suggestion.selection["prefill_max_num_batched_tokens"] == 64
+        assert suggestion.selection["decode_max_num_batched_tokens"] == 64
+        deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
+        assert deployment.prefill_engine_args["max_num_batched_tokens"] == 64

@@ -724,6 +724,7 @@ impl DisaggFlowState {
                     request_id,
                     transferable_prompt_tokens,
                     full_local_hit,
+                    retained_window_bytes,
                 } => {
                     let uuid = self.uuid_for_handoff(handoff_id)?;
                     if uuid != request_id {
@@ -745,6 +746,7 @@ impl DisaggFlowState {
                             handoff_id,
                             transferable_prompt_tokens,
                             full_local_hit,
+                            retained_window_bytes,
                         },
                         now_ms,
                         collector,

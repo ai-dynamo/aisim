@@ -175,6 +175,8 @@ pub enum LifecycleEvent {
         request_id: Uuid,
         transferable_prompt_tokens: usize,
         full_local_hit: bool,
+        /// Local window payload omitted from destination-missing transfers.
+        retained_window_bytes: Option<u64>,
     },
     /// A host-aware scheduler reached a scheduler-thread stage for one request.
     TtftMilestone {

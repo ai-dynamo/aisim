@@ -1689,11 +1689,6 @@ def _validate_glm_provenance(
         raise lacks("serving_config.block_size")
     if serving.get("need_mamba_block_aligned_split") is not True:
         raise lacks("serving_config.need_mamba_block_aligned_split")
-    if expected_hash_block is not None and block != expected_hash_block:
-        raise ValueError(
-            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
-            f"expected {expected_hash_block}, found {block}: {path}"
-        )
     # The producer record must be the one that the supported producer writes, field by field and with the same JSON
     # types. A field that the record lacks or adds is refused too.
     producer = payload.get("producer")
@@ -1762,6 +1757,11 @@ def _validate_glm_provenance(
                 )
             except ValueError as error:
                 raise _InvalidGlmMeasurement(str(error)) from error
+    if expected_hash_block is not None and block != expected_hash_block:
+        raise ValueError(
+            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+            f"expected {expected_hash_block}, found {block}: {path}"
+        )
     for row in payload["results"]:
         point = row["point"]
         if not _is_hex(row.get("repetition_evidence_sha256"), 64):

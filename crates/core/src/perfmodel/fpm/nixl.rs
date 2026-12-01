@@ -1159,7 +1159,7 @@ impl NixlIdentity {
                 && let Some(widths) =
                     transfer_widths::observed(artifacts.iter().map(|a| &a["evidence"]))
             {
-                self.raw_transfer_widths.push(widths);
+                self.raw_transfer_widths.extend(widths);
             }
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
@@ -1641,8 +1641,14 @@ impl NixlIdentity {
             model_dtype: recorded_dtype.and_then(FpmRuntimeMemoryConfig::normalize_model_dtype),
             ..Self::default()
         };
-        let Ok(evidence) = serde_json::from_str::<Value>(provenance) else {
-            return Ok(identity);
+        let evidence = match serde_json::from_str::<Value>(provenance) {
+            Ok(value) => value,
+            Err(error) if provenance.trim_start().starts_with(['{', '[']) => {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "invalid structured runtime memory provenance: {error}"
+                )));
+            }
+            Err(_) => return Ok(identity),
         };
         identity.probe(&evidence, selected_phase)?;
         identity.recorded_memory = roster::selected_memory(&evidence)?;
@@ -2340,7 +2346,24 @@ impl NixlIdentity {
             }) || has_no_peer(&self.workers, &decode.workers, test)
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
-        if incompatible(&Worker::excludes_backend) {
+        let push = self
+            .metadata
+            .transfer_mode
+            .or(decode.metadata.transfer_mode)
+            == Some(TransferMode::Push);
+        let packed = |worker: &Worker| {
+            worker
+                .gpu_cache_layout
+                .as_ref()
+                .is_some_and(|layouts| layouts.names().iter().all(|name| name.starts_with('B')))
+        };
+        if incompatible(&|p, d| {
+            if push && packed(p) && packed(d) && !p.backends.is_empty() && !d.backends.is_empty() {
+                p.backends != d.backends
+            } else {
+                p.excludes_backend(d)
+            }
+        }) {
             return Some((
                 "attention_backend",
                 "prefill workers".into(),
@@ -2354,11 +2377,6 @@ impl NixlIdentity {
             .map(FpmRuntimeMemoryConfig::modeled_release);
         // Pull performs the full handshake on decode. Push performs it on prefill and does
         // not run Pull's receive-side cache permutation. Model Push with one common GPU layout.
-        let push = self
-            .metadata
-            .transfer_mode
-            .or(decode.metadata.transfer_mode)
-            == Some(TransferMode::Push);
         let (remote, local) = if push { (decode, self) } else { (self, decode) };
         let common_gpu = || {
             let workers = self.workers.iter().chain(&decode.workers);
@@ -2484,6 +2502,54 @@ mod tests {
     fn artifacts(names: &[Value], phase: &str) -> Value {
         json!({"artifacts": names.iter().enumerate().map(|(i,n)|
             json!({"evidence":{"kind":"worker","phase":phase,"tp_rank":i,"attention_backend":n}})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn malformed_structured_provenance_is_not_historical_absence() {
+        assert!(
+            NixlIdentity::observed(None, "historical manual capture", None, None, None).is_ok()
+        );
+        for text in [
+            r#"{"schema_version":"aisimulate-onboarding-runtime-probe/v2","#,
+            " [ ",
+        ] {
+            assert!(
+                NixlIdentity::observed(None, text, None, None, None)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("structured")
+            );
+        }
+    }
+
+    #[test]
+    fn packed_push_compares_the_entire_backend_set() {
+        let identity = |names: Vec<String>| NixlIdentity {
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Push),
+                ..Default::default()
+            },
+            workers: vec![Worker {
+                backends: names,
+                gpu_cache_layout: Layouts::named("BLHNC"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prefill = identity(vec!["a".into(), "b".into()]);
+        assert!(
+            prefill
+                .mismatch(&identity(vec!["a".into(), "b".into()]))
+                .is_none()
+        );
+        assert_eq!(
+            prefill
+                .mismatch(&identity(vec!["a".into(), "c".into()]))
+                .unwrap()
+                .0,
+            "attention_backend"
+        );
     }
 
     #[test]

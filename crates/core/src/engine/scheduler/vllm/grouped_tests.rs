@@ -4219,7 +4219,7 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
         while !core.is_drained() {
             async_step(&mut core, &mut now);
         }
-        for (prompt, reused) in [(37, 36), (41, 32)] {
+        for (prompt, reused) in [(37, 32), (41, 32)] {
             let mut tokens = prefix[..36].to_vec();
             tokens.resize(prompt, prompt as u32);
             let handoff_id = HandoffId::new(Uuid::from_u128(prompt as u128));
@@ -4227,22 +4227,35 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
                 tokens,
                 ..pd_request(3000, prompt, 2)
             };
-            // Both reservations hold two local blocks. A complete hit keeps the
-            // 36-token local prefix. A transfer past it reloads the partial tail.
+            // Both reservations hold two local blocks. A complete attention hit
+            // rechecks state and resumes at 32; a transfer reloads the partial tail.
             assert_eq!(reserve_grouped(&mut core, handoff_id, request), Some(1));
             assert_eq!(core.kv_manager.grouped_copy_source_count(), 0, "{version}");
             activate(&mut core, handoff_id);
             assert_eq!(block_pool(&core).active_blocks(), 4, "{version}");
             block_pool(&core).reset_peak_active_blocks();
-            let pass = async_step(&mut core, &mut now);
+            let mut pass = async_step(&mut core, &mut now);
             assert_eq!(pass.admissions[0].reused_input_tokens, reused, "{version}");
+            if prompt == 37 {
+                // Attention reaches 36, but the common state only 32. The
+                // local recomputation first stops at the old junction (36).
+                assert_eq!(pass.fpm.as_ref().unwrap().sum_prefill_tokens, 4);
+                assert!(pass.output_signals.is_empty());
+                pass = async_step(&mut core, &mut now);
+            }
             assert_eq!(pass.output_signals.len(), 1, "{version}");
             assert_eq!(
                 pass.output_signals[0].cached_tokens,
                 Some(reused),
                 "{version}"
             );
-            assert_eq!(block_pool(&core).peak_active_blocks(), 5, "{version}");
+            // Recomputing across the old junction holds an additional state
+            // copy; a remote load still only recomputes its final token.
+            assert_eq!(
+                block_pool(&core).peak_active_blocks(),
+                if prompt == 37 { 6 } else { 5 },
+                "{version}"
+            );
             let next = async_step(&mut core, &mut now);
             assert_eq!(next.output_signals[0].cached_tokens, None, "{version}");
         }
@@ -10402,4 +10415,199 @@ fn grouped_state_partial_hit_with_different_attention_and_state_blocks() {
         );
         assert_eq!(peaks, [3, 5, 5, 6, 6, 0, 7, 7, 8, 8]);
     }
+}
+
+fn seed_destination_page(core: &mut VllmCore, group: u16, end: usize, tokens: &[u32], unit: usize) {
+    use crate::engine::cache::vllm_block_pool::CacheKey;
+    let key = CacheKey::Grouped {
+        group,
+        hash: hash_of(tokens, unit, end),
+    };
+    let pool = core.kv_manager.grouped_mut().block_pool_mut().unwrap();
+    let mut reservation = pool.reserve(&[], 1).unwrap();
+    let id = pool.take_private(&mut reservation);
+    assert!(pool.cache(id, key));
+    pool.release(id);
+}
+
+#[test]
+fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
+    let mut core = one_token_load_core("0.33.0", 16, 32, 1);
+    let tokens: Vec<u32> = (0..65).collect();
+    for end in [16, 32, 48, 64] {
+        seed_destination_page(&mut core, 0, end, &tokens, 16);
+    }
+    seed_destination_page(&mut core, 1, 32, &tokens, 16);
+    let handoff_id = HandoffId::new(Uuid::from_u128(30001));
+    let effects = core
+        .apply_command_effects(
+            SchedulerCommand::ReserveDestination {
+                handoff_id,
+                request: DirectRequest {
+                    tokens,
+                    ..pd_request(30000, 65, 2)
+                },
+            },
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        effects.lifecycle_events.as_slice(),
+        [SchedulerLifecycleEvent::DestinationReserved {
+            full_local_hit: true,
+            ..
+        }]
+    ));
+    activate(&mut core, handoff_id);
+    let request = &core.state.requests[&Uuid::from_u128(30000)];
+    assert_eq!(
+        (request.num_computed_tokens, request.recompute_tokens),
+        (32, 33)
+    );
+    let mut trace = TraceCollector::default();
+    let mut now = 0.0;
+    let mut recomputed = 0;
+    for _ in 0..4 {
+        let pass = core.execute_pass(&mut trace, now);
+        core.complete_engine_boundary(pass.end_ms);
+        now = pass.end_ms;
+        recomputed += pass.fpm.unwrap().sum_prefill_tokens;
+        if core.is_drained() {
+            break;
+        }
+    }
+    assert_eq!(recomputed, 33);
+}
+
+#[test]
+fn grouped_destination_retains_only_overlapping_window_hits() {
+    for warm in [false, true] {
+        let mut full = group("full", 16, 100, None);
+        full.prefix_cacheable = Some(true);
+        full.transfer_bytes_per_block = Some(100);
+        let mut window = group("window", 16, 100, Some(33));
+        window.prefix_cacheable = Some(true);
+        window.transfer_bytes_per_block = Some(100);
+        let mut args = prefix_core(vec![full, window], 3200, 128, 16, "0.33.0").args;
+        args.worker_type = WorkerType::Decode;
+        let mut core = VllmCore::new(args);
+        let tokens: Vec<u32> = (0..49).collect();
+        if warm {
+            for group in [0, 1] {
+                for end in [16, 32] {
+                    seed_destination_page(&mut core, group, end, &tokens, 16);
+                }
+            }
+        }
+        let handoff_id = HandoffId::new(Uuid::from_u128(30003));
+        let retained_hash = hash_of(&tokens, 16, 32);
+        let events = core
+            .apply_command_effects(
+                SchedulerCommand::ReserveDestination {
+                    handoff_id,
+                    request: DirectRequest {
+                        tokens,
+                        ..pd_request(30002, 49, 2)
+                    },
+                },
+                true,
+            )
+            .unwrap()
+            .lifecycle_events;
+        assert_eq!(core.destination_block_count(handoff_id), 7);
+        if warm {
+            assert!(
+                block_pool(&core)
+                    .key_hit(1, retained_hash)
+                    .is_some_and(|page| page.is_active)
+            );
+        }
+        assert!(
+            matches!(events.as_slice(), [SchedulerLifecycleEvent::DestinationReserved {
+            transferable_prompt_tokens, retained_window_bytes, full_local_hit:false, ..
+        }] if *transferable_prompt_tokens == if warm {2} else {4}
+            && *retained_window_bytes == if warm {Some(100)} else {None})
+        );
+        core.apply_command(SchedulerCommand::CancelDestination { handoff_id })
+            .unwrap();
+        assert_eq!(block_pool(&core).active_blocks(), 0);
+    }
+}
+
+#[test]
+fn grouped_mid_pass_destination_cancel_defers_admission_until_the_boundary() {
+    for in_flight in [false, true] {
+        let mut groups = full_transfer_group();
+        groups[0].block_size_tokens = 16;
+        let mut core = pd_core(groups, 600, 128, WorkerType::Decode, None);
+        let first = HandoffId::new(Uuid::from_u128(30005));
+        let second = HandoffId::new(Uuid::from_u128(30007));
+        assert_eq!(
+            reserve_grouped(&mut core, first, pd_request(30004, 64, 8)),
+            Some(4)
+        );
+        activate(&mut core, first);
+        let mut trace = TraceCollector::default();
+        let pass = core.execute_pass(&mut trace, 0.0);
+        assert_eq!(
+            reserve_grouped(&mut core, second, pd_request(30006, 64, 2)),
+            None
+        );
+        let events = core
+            .apply_command_effects(
+                SchedulerCommand::CancelDestination { handoff_id: first },
+                !in_flight,
+            )
+            .unwrap()
+            .lifecycle_events;
+        if in_flight {
+            assert!(events.is_empty());
+            core.complete_engine_boundary(pass.end_ms);
+            assert_eq!(
+                reserved_units(&core.retry_pending_destinations(), second),
+                Some(4)
+            );
+            assert!(core.retry_pending_destinations().is_empty());
+        } else {
+            assert_eq!(reserved_units(&events, second), Some(4));
+        }
+    }
+}
+
+#[test]
+fn grouped_mixed_width_convolution_retirement_uses_processed_progress() {
+    let run = |in_flight: bool| {
+        let mut full = group("full", 64, 64, None);
+        full.prefix_cacheable = Some(true);
+        let mut recurrent = glm_state("state", 64, true, false);
+        recurrent.page_size_bytes = 64;
+        recurrent.prefill_checkpoint_blocks = Some(0);
+        let mut conv = group("conv", 16, 64, Some(16));
+        conv.kind = FpmCacheKind::Convolution;
+        conv.prefix_cacheable = Some(true);
+        let mut args = prefix_core(vec![full, recurrent, conv], 6400, 64, 16, "0.33.0").args;
+        args.max_concurrent_batches = 2;
+        args.max_model_len = Some(512);
+        let mut core = VllmCore::new(args);
+        submit_tokens(&mut core, 30008, (0..256).collect(), 4);
+        let mut now = 0.0;
+        async_step(&mut core, &mut now);
+        async_step(&mut core, &mut now);
+        if !in_flight {
+            now += 1.0;
+        }
+        async_step(&mut core, &mut now);
+        let held = block_pool(&core).active_blocks();
+        now += 1.0;
+        async_step(&mut core, &mut now);
+        (held, block_pool(&core).active_blocks())
+    };
+    let pending = run(true);
+    let completed = run(false);
+    assert_eq!(
+        pending.0,
+        completed.0 + 4,
+        "convolution pages 3 through 6 belong to the outstanding forward"
+    );
+    assert_eq!(pending.1, completed.1);
 }

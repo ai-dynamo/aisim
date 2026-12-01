@@ -188,18 +188,20 @@ holds the per-group measurements and the connector's region table.
 [Memory accounting](../../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
 describes how to obtain the transfer bytes of a group.
 
+In `destination_missing` mode, the destination retains local window pages that
+still overlap the loaded window. Their per-group transfer widths are subtracted
+from `fixed_bytes`. The optional `retained_window_bytes` destination lifecycle
+fact carries that credit to the handoff coordinator; an omitted credit means
+zero. `full_prompt` mode continues to price the full payload.
+
 Replay differs from vLLM in these known ways for a grouped profile:
 
-- On a complete local hit the replay destination still reserves blocks for
-  its load and rounds its held full-attention prefix down to the scheduler
-  block. It can wait for these blocks even when the Pull notification carries
+- On a complete local hit with matching state, the replay destination still
+  reserves blocks for its load and rounds its held full-attention prefix down
+  to the scheduler block. It can wait for these blocks even when the Pull notification carries
   zero KV bytes. If the decode worker lacks the state of the transferred
-  tokens, vLLM can recompute from the hit shared by every group. Replay
-  recomputes one token. See [grouped caches](kv-cache.md#other-cache-modes).
-- On a partial hit, `fixed_bytes` charges every block of a sliding-window or `convolution`
-  group inside the window, whatever the decode worker caches. vLLM moves only
-  the window blocks that the decode worker does not cache. GLM-5.3-Flash has
-  no such group.
+  tokens, replay recomputes from the hit shared by every group without that
+  flooring. See [grouped caches](kv-cache.md#other-cache-modes).
 - When one full-attention group is prefix-cacheable and another is not, replay
   moves every full-attention block of both groups. vLLM moves only the blocks
   that the decode worker does not hold, so it does not move the cached hit

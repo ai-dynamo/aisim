@@ -2824,11 +2824,12 @@ fn grouped_decode_only_cache_reports_the_destination_hit(#[values(false, true)] 
             .unwrap();
     let report = collector.finish();
     // The repeat keeps two full blocks. The shorter prompt hits all 2,176
-    // transferable tokens. All three prefill admissions computed cold.
+    // transferable tokens in attention, but lacks their state, so it recomputes
+    // from zero. All three prefill admissions computed cold.
     assert_eq!(report.request_counts.completed_requests, 3);
     if capture {
         assert_eq!(report.per_request.len(), 3);
-        for (record, decode) in report.per_request.iter().zip([0, 4_352, 2_176]) {
+        for (record, decode) in report.per_request.iter().zip([0, 4_352, 0]) {
             assert_eq!(record.reused_input_tokens, 0);
             assert_eq!(record.first_admission_reused_input_tokens, 0);
             assert_eq!(record.decode_reused_input_tokens, Some(decode));

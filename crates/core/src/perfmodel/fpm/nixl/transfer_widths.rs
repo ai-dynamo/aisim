@@ -20,8 +20,8 @@ const SOURCE_DIGEST: &str = "163b1582ab2e20200794774cd48560982952a9768fdd0511915
 
 /// The importer skips prefix-disabled hybrid ranks. Every remaining worker must
 /// support the same region table byte counts before they apply to this capture.
-pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Option<Vec<u64>> {
-    let mut result = None;
+pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Option<Vec<Vec<u64>>> {
+    let mut result = Vec::new();
     for rank in records.filter(|r| r["kind"] == "worker") {
         let cache = &rank["cache"];
         let groups = cache["groups"].as_array()?;
@@ -34,12 +34,11 @@ pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Option<V
             continue;
         }
         let widths = worker(cache, groups)?;
-        if result.as_ref().is_some_and(|saved| *saved != widths) {
-            return None;
-        }
-        result = Some(widths);
+        // Keep every proved vector: disagreement is not missing evidence.
+        // The consumer checks each vector when a profile declares widths.
+        result.push(widths);
     }
-    result
+    Some(result)
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {

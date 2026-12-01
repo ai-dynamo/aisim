@@ -7175,3 +7175,21 @@ def test_import_of_a_decode_phase_without_prefix_caching_gives_the_phase_text(tm
     )
     assert (decode["status"], decode["diagnostics"]) == ("complete", [])
     assert decode["transfer_bytes_reason"] == _TRANSFER_REFUSALS[5]
+
+
+@pytest.mark.unit
+def test_detached_selection_rejects_conflicting_rank_transfer_vectors(tmp_path):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    move = _shift_group(3)
+    _mutate(path, lambda record: move(record) if record["dp_rank"] == 1 else None)
+    result = validate_observations(path, launches)["tp2"]
+    resources = result["resources"]
+    evidence = (resources["runtime_memory"]["provenance"], None, "auto")
+    groups = resources["cache_groups"]
+    _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(groups))
+    for widths in (LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]):
+        declared = [{**group, "transfer_bytes_per_block": width} for group, width in zip(groups, widths, strict=True)]
+        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+            _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))

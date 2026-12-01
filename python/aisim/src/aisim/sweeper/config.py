@@ -1243,7 +1243,7 @@ class SearchSpace(BaseModel):
         profile = load_fpm_profile(self.fpm_profile)
         if not any(deployment.resources.cache_layout == "grouped" for deployment in profile.deployments):
             return self
-        from .model_hw import NoViableParallelConfig, NoWarmParallelConfig
+        from .model_hw import NoTransferParallelConfig, NoViableParallelConfig, NoWarmParallelConfig
         from .search_space import _fpm_parallel_configs, _role_runtime
 
         backend_version = self.requested_backend_version("vllm")
@@ -1277,7 +1277,7 @@ class SearchSpace(BaseModel):
             try:
                 _fpm_parallel_configs(self, mode, validate_grouped_role=validate_role)
             except NoViableParallelConfig as error:
-                if isinstance(error, NoWarmParallelConfig) and (
+                if isinstance(error, (NoWarmParallelConfig, NoTransferParallelConfig)) and (
                     len(set(self.deployment_mode)) == 1
                     or self.parallel_configs_by_mode.get(mode, self.parallel_configs)
                     or self.parallel_custom_configs_by_mode.get(mode)

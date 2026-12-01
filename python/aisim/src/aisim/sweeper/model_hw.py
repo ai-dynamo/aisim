@@ -62,6 +62,10 @@ class NoWarmParallelConfig(NoViableParallelConfig):
     """Every compatible deployment in the requested domain lacks the requested prefix policy."""
 
 
+class NoTransferParallelConfig(NoViableParallelConfig):
+    """Every compatible pair lacks required transfer evidence."""
+
+
 @dataclass(frozen=True)
 class ModelHardware:
     """Per-(model, hardware, backend) facts that bound the parallel search."""
@@ -381,6 +385,7 @@ def _profile_parallel_configs(
     """Enumerate only declared deployment shapes; replicas do not change a cell."""
     from aisim.config.engine import (
         GroupedPrefixEvidenceError,
+        GroupedTransferEvidenceError,
         grouped_pd_observation,
         grouped_pd_pair_requirement,
         grouped_pd_transfer_geometry,
@@ -521,8 +526,10 @@ def _profile_parallel_configs(
         prefill_shapes = shapes_for(hardware_sku, "prefill")
         decode_shapes = shapes_for(decode_hardware_sku or hardware_sku, "decode")
         requirements = {}
+        transfer_error = None
 
         def compatible(prefill_shape, decode_shape):
+            nonlocal transfer_error
             prefill, decode = prefill_shapes[prefill_shape], decode_shapes[decode_shape]
             requirement = grouped_pd_pair_requirement(prefill, decode, observe=observe)
             if requirement:
@@ -537,13 +544,21 @@ def _profile_parallel_configs(
             if validate_grouped_role is not None:
                 validate_role("prefill", prefill_shape)
                 validate_role("decode", decode_shape)
-            if validate_transfer:
-                grouped_pd_transfer_requirements(
-                    prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
-                )
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
-            unavailable = next((e for e in errors if isinstance(e, GroupedPrefixEvidenceError)), None)
-            if not supports_prefix(unavailable or errors[0] or errors[1]):
+            # Evaluate both roles: missing warm evidence cannot hide corrupt input.
+            supported = [supports_prefix(error) for error in errors]
+            if validate_transfer:
+                try:
+                    grouped_pd_transfer_requirements(
+                        prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
+                    )
+                except GroupedTransferEvidenceError as error:
+                    if require_pinned_pairs:
+                        raise
+                    transfer_error = transfer_error or error
+                    requirements[str(error)] = None
+                    return False
+            if not all(supported):
                 return False
             for role, deployment, warm in zip(("prefill", "decode"), (prefill, decode), prefix_caching, strict=True):
                 if warm:
@@ -604,6 +619,8 @@ def _profile_parallel_configs(
                         minimum = max(1, (needed + width - 1) // width)
                         for count in range(minimum, available // width + 1):
                             configs.append(DisaggParallelConfig(prefill=replica, decode=decode_replica(dest, count)))
+        if not configs and transfer_error is not None:
+            raise NoTransferParallelConfig(str(transfer_error)) from transfer_error
         if requirements and not configs and first_prefix_error is None:
             raise NoViableParallelConfig(f"no prefill/decode deployment pair with {' and '.join(requirements)}")
     else:

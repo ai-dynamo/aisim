@@ -136,6 +136,8 @@ class BranchSpace:
     conditional_dimensions: tuple[ConditionalDimensionSpace, ...] = ()
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
+    # Scheduler choices stay attached to the deployment topology that proved them.
+    scheduler_domains: dict[_ParallelConfig, dict[str, Any]] = field(default_factory=dict)
 
 
 def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
@@ -326,7 +328,7 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         ),
         validate_grouped_role=validate_grouped_role,
         # SearchSpace validates every in-domain pair before warm filtering. Its later enumeration reuses that check.
-        validate_transfer=validate_grouped_role is not None,
+        validate_transfer=True,
         kv_transfer=(
             KvTransferConfig.model_construct(bytes_per_token=search_space.kv_transfer_bytes_per_token)
             if search_space.kv_transfer_bytes_per_token is not None
@@ -542,7 +544,7 @@ def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRan
     return IntegerRangeUnion(tuple(merged))
 
 
-def _fpm_scheduler_domains(space, mode, candidates):
+def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
     """Intersect each selected deployment's measured scheduler settings or declared limits with the search domain."""
     from aisim.fpm_profile import load_fpm_profile
 
@@ -575,12 +577,72 @@ def _fpm_scheduler_domains(space, mode, candidates):
             )
         )
 
+    @cache
+    def capacity_options(role, shape, tokens, sequences):
+        deployment = profile.select(
+            model=space.model_name,
+            worker_type="aggregated" if role == "agg" else role,
+            system=space.hardware_sku_for(role),
+            backend="vllm",
+            backend_version=space.requested_backend_version("vllm"),
+            tp_size=shape.tp,
+            pp_size=shape.pp,
+            attention_dp_size=shape.dp,
+            moe_tp_size=shape.moe_tp,
+            moe_ep_size=shape.moe_ep,
+        )
+        if deployment.resources.cache_layout != "grouped":
+            return tokens
+        from .kv_estimate import estimate_grouped_cache_budget
+
+        context = (
+            (space.context_length if role == "agg" else getattr(space, f"{role}_context_length"))
+            or max_seq_len
+            or profile.context_length
+        )
+
+        def fits(index):
+            try:
+                budget = estimate_grouped_cache_budget(
+                    shape,
+                    model_name=space.model_name,
+                    hardware_sku=space.hardware_sku_for(role),
+                    backend="vllm",
+                    backend_version=space.requested_backend_version("vllm"),
+                    fpm_profile=space.fpm_profile,
+                    worker_type="aggregated" if role == "agg" else role,
+                    context_length=context,
+                    max_num_tokens=tokens[index],
+                    max_batch_size=sequences[-1],
+                    memory_fraction=_role_runtime(space, "vllm", role)[2],
+                    **_estimator_root_kwargs(space, role),
+                    **_engine_memory_kwargs(space),
+                )
+            except ValueError as error:
+                if "no KV budget" in str(error):
+                    return False
+                raise
+            return budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]
+
+        # Startup storage is monotone in the chunk budget. Find its last fitting
+        # choice without enumerating a potentially large integer log range.
+        if fits(len(tokens) - 1):
+            return tokens
+        low, high = 0, len(tokens) - 1
+        while low < high:
+            middle = (low + high) // 2
+            if fits(middle):
+                low = middle + 1
+            else:
+                high = middle
+        return tokens[:low]
+
     groups = {}
     for candidate in candidates:
         settings = tuple(item for role in roles for item in limits(role, _parallel_role(candidate, role).shape))
         groups.setdefault(settings, []).append(candidate)
     result = []
-    mismatch = None
+    mismatch = "grouped cache startup exceeds the available KV pool for every scheduler choice"
     for settings, topologies in groups.items():
         updates = {}
         ranges = dict(space.engine_integer_log_ranges)
@@ -593,7 +655,7 @@ def _fpm_scheduler_domains(space, mode, candidates):
                     ranges[name] = [options.start, options[-1]]
                     updates[name] = [options.start]
             else:
-                options = tuple(n for n in getattr(space, name) if n in envelope)
+                options = tuple(sorted({n for n in getattr(space, name) if n in envelope}))
                 updates[name] = list(options)
             if not options:
                 limit = envelope.stop - 1
@@ -604,9 +666,38 @@ def _fpm_scheduler_domains(space, mode, candidates):
                 break
             allowed[name] = options
         else:
-            result.append(
-                (space.model_copy(update={**updates, "engine_integer_log_ranges": ranges}), topologies, allowed)
-            )
+            by_capacity = {}
+            for candidate in topologies:
+                candidate_allowed = dict(allowed)
+                for role in roles:
+                    name, seq_name = f"{role}_max_num_batched_tokens", f"{role}_max_num_seqs"
+                    candidate_allowed[name] = capacity_options(
+                        role,
+                        _parallel_role(candidate, role).shape,
+                        candidate_allowed[name],
+                        candidate_allowed[seq_name],
+                    )
+                if any(not options for options in candidate_allowed.values()):
+                    continue
+                key = tuple(candidate_allowed.items())
+                by_capacity.setdefault(key, []).append(candidate)
+            for key, viable in by_capacity.items():
+                choices = dict(key)
+                domain_updates = {name: list(values) for name, values in choices.items() if name not in ranges}
+                domain_ranges = {name: [choices[name][0], choices[name][-1]] for name in ranges if name in choices}
+                result.append(
+                    (
+                        space.model_copy(
+                            update={
+                                **updates,
+                                **domain_updates,
+                                "engine_integer_log_ranges": {**ranges, **domain_ranges},
+                            }
+                        ),
+                        viable,
+                        choices,
+                    )
+                )
     if not result:
         raise NoViableParallelConfig(mismatch)
     return result
@@ -961,14 +1052,14 @@ def enumerate_branches(
             profile_configs = _fpm_parallel_configs(ss, deployment_mode) if ss.fpm_profile is not None else None
         except NoViableParallelConfig as exc:
             # No prefill deployment of the profile can hand off to a decode deployment.
-            if pinned is not None or custom_by_role:
+            if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
                 raise NoViableParallelConfig(f"deployment_mode={deployment_mode!r}: {exc}") from exc
             skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {exc}")
             skipped.append(deployment_mode)
             continue
         candidate_configs = profile_configs if profile_configs is not None else pinned
         try:
-            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs)
+            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs, max_seq_len)
         except NoViableParallelConfig as error:
             if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
                 raise
@@ -1160,6 +1251,12 @@ def enumerate_branches(
                     for name, bounds in ss.parallel_independent_log_ranges_by_mode.get(deployment_mode, {}).items()
                 },
                 parallel_custom_choices=custom_by_role,
+                scheduler_domains={
+                    candidate: allowed
+                    for _, topologies, allowed in scheduler_domains
+                    for candidate in topologies
+                    if candidate in support
+                },
             )
         )
 

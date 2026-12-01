@@ -1777,6 +1777,10 @@ def require_runtime_version(memory, *, backend_version: str | None, feature: str
 GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
 
 
+class GroupedTransferEvidenceError(ValueError):
+    """A P/D pair lacks the recorded transfer geometry needed for replay."""
+
+
 class GroupedPrefixEvidenceError(ValueError):
     """A measured grouped deployment cannot supply the requested warm prefix policy."""
 
@@ -1990,7 +1994,7 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
     require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
     groups = deployment.resources.cache_groups
     if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
-        raise ValueError(
+        raise GroupedTransferEvidenceError(
             "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
             "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
             "from evidence for each group, for the deployment's vLLM version"
