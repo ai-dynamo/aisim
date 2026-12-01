@@ -3195,13 +3195,16 @@ fn full_and_state_transfer_groups() -> Vec<FpmCacheGroup> {
 #[test]
 fn grouped_no_read_computes_the_suffix_after_a_divergent_local_hit() {
     for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        let mut groups = full_and_state_transfer_groups();
+        if version != "0.31.0" {
+            groups[1].prefill_checkpoint_blocks = Some(0);
+        }
         for (state_at, prompt, resumed, prefill_tokens, no_read) in [
             (32, 65, 32, &[32, 1][..], true),
             (64, 65, 64, &[1][..], true),
             (32, 113, 112, &[1][..], false),
         ] {
-            let mut args =
-                prefix_core(full_and_state_transfer_groups(), 16000, 128, 16, version).args;
+            let mut args = prefix_core(groups.clone(), 16000, 128, 16, version).args;
             args.worker_type = WorkerType::Decode;
             let mut core = VllmCore::new(args);
             let mut trace = TraceCollector::default();
