@@ -1327,6 +1327,7 @@ def _glm_continuing_prefill_variances_fit(
     measured: Callable[[int], tuple[Counter[int], set[tuple[int, ...]] | None]],
 ) -> bool:
     waiting = initial.copy()
+    remaining = Counter(start for chunks, _, _ in steps for start, _ in chunks)
     # Keep only earlier forwards that every request waiting at an offset is known to have taken.
     earlier: dict[int, set[int]] = {}
     ranges: dict[int, tuple[float, float]] = {}
@@ -1353,11 +1354,36 @@ def _glm_continuing_prefill_variances_fit(
                     return False
 
         waiting.subtract(start for start, _ in chunks)
+        remaining.subtract(start for start, _ in chunks)
         for (start, n), origins in zip(chunks, parents, strict=True):
             end = start + n
             lineage = origins if same else origins | {index}
             earlier[end] = earlier.get(end, set()) & lineage if waiting[end] else lineage
             waiting[end] += 1
+        earlier = {end: sources for end, sources in earlier.items() if waiting[end] and remaining[end] and sources}
+
+        # Earlier forwards that now cover the same live offsets remain together in every later chunk.
+        # Keep one representative when their sizes, variance bounds and possible prompt lengths also agree.
+        offsets: dict[int, list[int]] = {}
+        for end, sources in earlier.items():
+            for i in sources:
+                offsets.setdefault(i, []).append(end)
+        peers = {}
+        for i, live in offsets.items():
+            peers.setdefault((tuple(live), len(steps[i][0]), ranges[i]), []).append(i)
+        redundant = set()
+        for candidates in peers.values():
+            if len(candidates) > 1:
+                observed = set()
+                for i in candidates:
+                    groups = measured(i)[1]
+                    lengths = None if groups is None else frozenset(groups)
+                    if lengths in observed:
+                        redundant.add(i)
+                    observed.add(lengths)
+        if redundant:
+            for sources in earlier.values():
+                sources.difference_update(redundant)
     return True
 
 
@@ -1387,7 +1413,7 @@ def _glm_prefill_origins_fit(
         allowed = {p for group in groups for p in group}
         for i in slots:
             eligible[i] = eligible[i] & allowed
-    if len(constraints) < 2:
+    if not constraints:
         return True
 
     # A length that occurs once in the current multiset can serve only one of its chunks.
@@ -1711,7 +1737,7 @@ def _glm_completed_prompts(
 
 
 def _glm_unbalanced_decode_reads_fit(reads: list[tuple[int, dict | None, Counter[int]]], prompts: list[int]) -> bool:
-    """Keep first and second reads on the same request across small unbalanced mixed dispatches."""
+    """Keep first and second reads on the same request across small unbalanced dispatches."""
     slots: dict[int, list[int]] = {}
     for i, prompt in enumerate(prompts):
         slots.setdefault(prompt, []).append(i)
@@ -1781,8 +1807,6 @@ def _glm_decode_steps_fit(
                 available[end, 0] += n
     if not _glm_decode_successors_fit([(count, observed) for count, observed, _ in reads], population):
         return False
-    if all(observed is not None for _, observed, _ in reads):
-        return True
     if prompts[-1] - prompts[0] <= 1:
         low = prompts[0]
         return _glm_balanced_decode_reads_fit([(n, obs, ready[low], ready[low + 1]) for n, obs, ready in reads], low)

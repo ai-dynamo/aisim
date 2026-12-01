@@ -1490,6 +1490,31 @@ def test_discarded_prefill_matches_pairs_from_both_origins_in_one_forward():
     assert not fits({(4, 4, 4, 8)}, choices, parents, previous)
 
 
+def test_discarded_prefill_checks_equivalent_prior_forwards_once(monkeypatch):
+    block = 2176
+    requests = [(4 * block + 64, 4 * block)] * 30 + [(64, 0)] * 2
+    prompts = sorted(p for p, _ in requests)
+    chunks, variances = [], []
+    for start in range(0, 64, 4):
+        # The same thirty seeded requests share each large forward with one of the two short prompts.
+        chunks.extend(([[4 * block + start, 4]] * 30 + [[start, 4]], [[start, 4]]))
+        variances.extend((statistics.pvariance(prompts[1:]), 0))
+    choices = native_artifact._glm_chunk_prompt_lengths(chunks, prompts, requests)
+    compare = native_artifact._glm_prefill_origins_fit
+    checked = 0
+
+    def count_prior_forwards(current, choices, parents, previous):
+        nonlocal checked
+        checked += len(previous)
+        return compare(current, choices, parents, previous)
+
+    monkeypatch.setattr(native_artifact, "_glm_prefill_origins_fit", count_prior_forwards)
+    assert native_artifact._glm_prefill_partitions_fit(
+        list(zip(chunks, choices, variances, strict=True)), prompts, requests
+    )
+    assert checked <= len(chunks)
+
+
 def test_discarded_prefill_counts_distinct_length_multisets():
     prompts = sorted([64, 68, 72, 76] * 4)
     choices = [set(prompts)] * 4
@@ -1893,6 +1918,35 @@ def test_discarded_decode_shares_earlier_mixed_reads_between_distinct_prompts(tm
         _discard_decode_steps(record, chunks, [12, 5, 1, *middle, 1, 1], pure, "recorded 4 native FPMs, expected 2")
 
     _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if second_read_after_mixed else "decode")
+
+
+@pytest.mark.parametrize("eight_read_first", [False, True])
+def test_pure_decode_can_reuse_a_context_only_after_its_first_read(tmp_path, eight_read_first):
+    prompts = [8, 8, 9, 11, 13, 15]
+    contexts = [p + 1 for p in prompts]
+    cell = glm_cell("decode")
+    point = {**DECODE_POINTS[1], "batch_size": len(prompts), "total_kv_read_tokens": sum(contexts)}
+    payload = glm_native_payload("decode", points=[point])
+    payload["input_provenance"]["decode_contexts_sha256"] = hashlib.sha256(
+        json.dumps([[len(prompts), sum(contexts), contexts]]).encode()
+    ).hexdigest()
+    _glm_producer_shape(tmp_path)("decode", payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+
+    def prepare(record):
+        _set_glm_decode_contexts(record, payload, contexts, statistics.pvariance(contexts))
+        # The first context 9 consumes the 9-token prompt. The next 9 must follow a read at 8.
+        middle = [(8, 8), (9, 14, 16)] if eight_read_first else [(9, 14, 16), (8, 8)]
+        reads = [(9, 13, 15), *middle, (9, 10, 11), (12,)]
+        _discard_decode_steps(
+            record,
+            [[[0, p] for p in prompts]],
+            [sum(prompts), *map(len, reads)],
+            {i: (sum(step), statistics.pvariance(step)) for i, step in enumerate(reads, 1)},
+            "recorded 5 native FPMs, expected 2",
+        )
+
+    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if eight_read_first else "decode")
 
 
 @pytest.mark.parametrize("terminal", [4, 6])

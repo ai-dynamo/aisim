@@ -228,7 +228,8 @@ this producer. The cell selects these rules, not the artifact:
   A request can decode after its prompt completes and advances by one token
   between its two decode steps. When all decode reads appear in pure forwards,
   their combined context sum and sum of squares must account for both reads
-  of every prompt. For larger anonymous subsets the eligible lengths bound
+  of every prompt. The reader also checks that each first read precedes its
+  second read across small unbalanced batches. For larger anonymous subsets the eligible lengths bound
   the variance even when multiple assignments remain possible.
   Queue snapshots are optional. Every reported variance must be finite and
   nonnegative, and an empty or one-request population has zero variance.
