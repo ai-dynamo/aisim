@@ -489,6 +489,30 @@ def test_detached_partial_rows_reuse_their_identified_captures():
         assert [row.get("gpu_cache_layout") for row in projected] == ["LBNHC", "LBHNC", None, "LBHNC"]
 
 
+@pytest.mark.parametrize("bundle", [None, "d" * 64])
+def test_partial_worker_keeps_a_layout_independently_recorded_for_every_possible_capture(bundle):
+    from aisim import _runtime
+
+    common = {"kind": "worker", "phase": "decode", "dp_rank": 0, "bundle_sha256": bundle}
+    a = {**common, "configuration": "A", "attempt_id": "X", "tp_rank": 0}
+    b = {**common, "configuration": "B", "tp_rank": 0}
+    worker = {**common, "attempt_id": "X", "tp_rank": 1}
+    for left, right, expected in (
+        ("HND", "HND", "LBHNC"),
+        ("HND", "NHD", None),
+        ("HND", None, None),
+        (None, "HND", None),
+    ):
+        schedulers = [
+            {**row, "kind": "scheduler", "cache": {"kv_cache_layout": layout}}
+            for row, layout in ((a, left), (b, right))
+            if layout
+        ]
+        for rows in ([a, b, worker, *schedulers], [*schedulers, a, b, worker]):
+            projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+            assert projected[2].get("gpu_cache_layout") == expected
+
+
 def test_single_role_worker_capture_retains_its_role_after_compaction(tmp_path):
     from collector.fpm_forward.runtime_observations import validate_observations
 

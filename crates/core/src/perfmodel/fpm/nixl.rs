@@ -987,6 +987,12 @@ fn merge_capture_labels<'a>(
     Some(labels)
 }
 
+fn proper_capture_subsets(id: CaptureLabels<'_>) -> impl Iterator<Item = CaptureLabels<'_>> {
+    (0..7)
+        .map(move |mask| std::array::from_fn(|i| if mask & (1 << i) != 0 { id[i] } else { None }))
+        .filter(move |subset| *subset != id)
+}
+
 #[derive(Default)]
 struct SchedulerLayouts<'a> {
     captures: BTreeSet<CaptureLabels<'a>>,
@@ -998,12 +1004,8 @@ impl<'a> SchedulerLayouts<'a> {
         // Drop the proper subsets of each observed identity. A row missing some
         // of those three labels does not, by itself, establish another capture.
         for id in self.captures.iter().copied().collect::<Vec<_>>() {
-            for mask in 0..7 {
-                let subset =
-                    std::array::from_fn(|i| if mask & (1 << i) != 0 { id[i] } else { None });
-                if subset != id {
-                    self.captures.remove(&subset);
-                }
+            for subset in proper_capture_subsets(id) {
+                self.captures.remove(&subset);
             }
         }
     }
@@ -1036,16 +1038,29 @@ impl<'a> SchedulerLayouts<'a> {
         if let Some(layout) = self.layouts.get(&id) {
             return Some(layout);
         }
-        if self.layouts.is_empty() || !id.contains(&None) {
+        if self.layouts.is_empty() {
             return None;
         }
-        // An unidentified worker inherits a layout only when every possible capture
-        // independently supplies it. Each refinement fills at least one missing label.
-        let mut candidates = self.refinements(id);
-        let layout = self.layout(candidates.next()?)?;
-        candidates
-            .all(|candidate| self.layout(candidate) == Some(layout))
-            .then_some(layout)
+        if id.contains(&None) {
+            // An unidentified worker inherits a layout only when every possible capture
+            // independently supplies it. Each refinement fills at least one missing label.
+            let mut candidates = self.refinements(id);
+            if let Some(candidate) = candidates.next() {
+                let layout = self.layout(candidate)?;
+                return candidates
+                    .all(|candidate| self.layout(candidate) == Some(layout))
+                    .then_some(layout);
+            }
+        }
+        if self.captures.is_empty() || self.captures.contains(&id) {
+            return None;
+        }
+        // Combining two partial records can yield a more specific identity than either
+        // writer recorded. Its scheduler can still be bound to a subset of those labels.
+        let mut recorded =
+            proper_capture_subsets(id).filter_map(|subset| self.layouts.get(&subset));
+        let layout = recorded.next()?;
+        recorded.all(|other| other == layout).then_some(layout)
     }
 }
 
