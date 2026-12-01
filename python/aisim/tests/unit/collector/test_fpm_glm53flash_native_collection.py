@@ -770,6 +770,33 @@ def _rewrite_sidecar(payload: dict, sidecar: Path, lines: list[bytes]) -> None:
     manifest.update(sha256=hashlib.sha256(raw).hexdigest(), records=len(lines))
 
 
+def _oversize_first_warmup_wall_time(payload: dict, artifact: Path) -> None:
+    sidecar = artifact.with_suffix(".repetitions.jsonl")
+    lines = sidecar.read_bytes().splitlines()
+    first = json.loads(lines[0])
+    first["repetitions"][0]["fpms"][0]["wall_time"] = 10**400
+    lines[0] = json.dumps(first).encode()
+    _rewrite_sidecar(payload, sidecar, lines)
+    payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(lines[0]).hexdigest()
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("bad_hash", [False, True])
+def test_glm_oversized_warmup_wall_time_is_an_invalid_measurement(tmp_path, phase, bad_hash):
+    cell = glm_cell(phase)
+    payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
+    _glm_producer_shape(tmp_path)(phase, payload)
+    artifact = write_glm_rank(_pod(tmp_path, cell), payload)
+    _oversize_first_warmup_wall_time(payload, artifact)
+    artifact.write_text(json.dumps(payload))
+
+    with pytest.raises(native_artifact._InvalidGlmMeasurement) as error:
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=4352 if bad_hash else 2176)
+    assert "missing or invalid forward for warmup 0" in str(error.value)
+    if bad_hash:
+        assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
@@ -5486,16 +5513,8 @@ def test_glm_collection_carries_the_contract_of_its_cell(tmp_path):
 @pytest.mark.unit
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("bad_hash", [False, True])
-@pytest.mark.parametrize(
-    ("fault", "diagnostic"),
-    [
-        (None, None),
-        ("sidecar", "repetition_evidence"),
-        ("seed", "per-request lengths"),
-        ("oversized-warmup-wall", "missing or invalid forward for warmup 0"),
-    ],
-)
-def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phase, bad_hash, fault, diagnostic):
+@pytest.mark.parametrize("fault", [None, "sidecar", "seed"])
+def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phase, bad_hash, fault):
     cell = glm_cell(phase)
     payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
     _glm_producer_shape(tmp_path)(phase, payload)
@@ -5505,10 +5524,8 @@ def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phas
         record = json.loads(sidecar.read_bytes())
         if fault == "sidecar":
             record["repetitions"][0]["fpms"] = []
-        elif fault == "seed":
-            record["seed"]["lengths"] = []
         else:
-            record["repetitions"][0]["fpms"][0]["wall_time"] = 10**400
+            record["seed"]["lengths"] = []
         line = json.dumps(record).encode()
         _rewrite_sidecar(payload, sidecar, [line])
         payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
@@ -5523,7 +5540,8 @@ def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phas
         _validate_execution_provenance(cell, payload, artifact, expected_hash_block=expected)
     if bad_hash:
         assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
-    if diagnostic:
+    if fault:
+        diagnostic = "repetition_evidence" if fault == "sidecar" else "per-request lengths"
         assert diagnostic in str(error.value)
 
 
