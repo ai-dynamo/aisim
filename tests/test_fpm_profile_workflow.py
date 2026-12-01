@@ -1026,6 +1026,9 @@ def test_recommendation_preserves_profile_in_exported_prediction(
         "moe_kernel_source": None,
         "linear_attention_prefill_backend": None,
         "linear_attention_decode_backend": None,
+        "linear_attention_verify_backend": None,
+        # Absent from the identity like the other unset additive selectors.
+        "linear_attention_replayssm_spec": None,
         "enable_eplb": False,
         "wideep_num_slots": None,
     }

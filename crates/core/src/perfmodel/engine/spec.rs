@@ -1063,6 +1063,8 @@ pub(crate) mod tests {
             moe_kernel_source: None,
             linear_attention_prefill_backend: None,
             linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
             kv_block_size: Some(64),
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -1333,6 +1335,8 @@ pub(crate) mod tests {
         config.backend = crate::BackendKind::Sglang;
         config.linear_attention_prefill_backend = Some("triton".into());
         config.linear_attention_decode_backend = Some("flashinfer".into());
+        config.linear_attention_verify_backend = Some("triton".into());
+        config.linear_attention_replayssm_spec = true;
         let mut decode = gdn();
         decode.linear_attention_backend = Some("flashinfer".into());
         let mut context = gdn();
@@ -1359,6 +1363,8 @@ pub(crate) mod tests {
         let legacy: EngineSpec = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.engine.linear_attention_prefill_backend, None);
         assert_eq!(legacy.engine.linear_attention_decode_backend, None);
+        assert_eq!(legacy.engine.linear_attention_verify_backend, None);
+        assert!(!legacy.engine.linear_attention_replayssm_spec);
     }
 
     /// A version skew combined with an op-layout change must surface as a clear

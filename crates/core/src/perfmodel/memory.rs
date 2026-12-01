@@ -541,6 +541,8 @@ mod tests {
                 moe_kernel_source: None,
                 linear_attention_prefill_backend: None,
                 linear_attention_decode_backend: None,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
                 kv_block_size: None,
                 parallel: ParallelMapping {
                     tp_size: 1,

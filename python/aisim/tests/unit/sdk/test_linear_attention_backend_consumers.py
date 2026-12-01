@@ -399,3 +399,265 @@ def test_capacity_estimation_validates_lanes_through_the_model(monkeypatch):
             QWEN35, "h200_sxm", "sglang", max_num_tokens=1, max_batch_size=1, tp_size=4, moe_tp_size=4, **LANES
         )
     assert {field: getattr(captured["config"], field) for field in FIELDS} == LANES
+
+
+# --linear-attn-verify-backend and --enable-linear-replayssm-spec: carried to every
+# boundary the prefill and decode lanes reach; no operator reads them yet.
+VERIFY_FIELDS = ("linear_attention_verify_backend", "linear_attention_replayssm_spec")
+VERIFY = {"linear_attention_verify_backend": "flashinfer", "linear_attention_replayssm_spec": True}
+VERIFY_DEFAULTS = {"linear_attention_verify_backend": None, "linear_attention_replayssm_spec": False}
+
+
+def test_model_config_validates_the_verify_selectors():
+    assert {field: getattr(ModelConfig(), field) for field in VERIFY_FIELDS} == VERIFY_DEFAULTS
+    for lane in ("triton", "flashinfer"):
+        assert ModelConfig(linear_attention_verify_backend=lane).linear_attention_verify_backend == lane
+    for invalid in ("nv_cutedsl", "Triton", ""):
+        with pytest.raises(ValueError, match="linear_attention_verify_backend must be one of 'triton', 'flashinfer'"):
+            ModelConfig(linear_attention_verify_backend=invalid)
+    assert ModelConfig(linear_attention_replayssm_spec=True).linear_attention_replayssm_spec is True
+    for invalid in (1, "true", None):
+        with pytest.raises(ValueError, match="linear_attention_replayssm_spec must be a boolean"):
+            ModelConfig(linear_attention_replayssm_spec=invalid)
+
+
+@pytest.mark.parametrize("selectors", [{}, VERIFY])
+def test_compile_engine_carries_verify_selectors_in_the_engine_config_only(selectors):
+    spec = json.loads(
+        _native.engine_spec_json_from_bincode(
+            compile_engine(
+                QWEN35, "h200_sxm", "sglang", "0.5.23", tp_size=4, moe_tp_size=4, moe_ep_size=1, nextn=1, **selectors
+            )
+        )
+    )
+    assert {field: spec["engine"][field] for field in VERIFY_FIELDS} == VERIFY_DEFAULTS | selectors
+    # The GDN ops keep their phase lanes; nothing resolves a verify lane.
+    assert {gdn["linear_attention_backend"] for gdn in _gdn_specs(spec)} == {None}
+
+
+def test_best_available_preserves_verify_selectors_in_provenance_and_saved_config():
+    model = RustForwardPassPerfModel.best_available(_canonical(nextn=1, **VERIFY))
+    try:
+        config = model.diagnostics()["provenance"]["config"]
+        assert {field: config[field] for field in VERIFY_FIELDS} == VERIFY
+        restored = ForwardPassPerfModelConfig(**config)
+        assert {field: getattr(restored, field) for field in VERIFY_FIELDS} == VERIFY
+        assert {field: restored.to_dict()[field] for field in VERIFY_FIELDS} == VERIFY
+    finally:
+        model.close()
+    # Unset (or an explicit false) stays out of every serialized identity.
+    default = RustForwardPassPerfModel.best_available(_canonical(linear_attention_replayssm_spec=False))
+    try:
+        assert not set(VERIFY_FIELDS) & set(default.diagnostics()["provenance"]["config"])
+    finally:
+        default.close()
+    unset = ForwardPassPerfModelConfig(**_canonical(linear_attention_replayssm_spec=False))
+    assert not set(VERIFY_FIELDS) & set(unset.to_dict())
+
+
+@pytest.mark.parametrize(
+    ("controls", "message"),
+    [
+        ({"backend": "vllm", "linear_attention_verify_backend": "triton"}, "requires backend=sglang"),
+        ({"backend": "trtllm", "linear_attention_replayssm_spec": True}, "requires backend=sglang"),
+        ({"linear_attention_verify_backend": "nv_cutedsl"}, "unsupported linear_attention_verify_backend"),
+        (
+            {"estimation_mode": "fpm_interpolation", "linear_attention_replayssm_spec": True},
+            "fpm_interpolation does not support linear_attention_prefill_backend",
+        ),
+        (
+            {
+                "model": "Qwen/Qwen3-32B",
+                "tp": 1,
+                "moe_tp_size": None,
+                "moe_ep_size": None,
+                "linear_attention_replayssm_spec": True,
+            },
+            "linear_attention_replayssm_spec is not supported: the model has no Gated DeltaNet generation operator",
+        ),
+        (
+            # The bundled Qwen3.5 config pins a float32 SSM state; SGLang
+            # refuses an explicit FlashInfer verify for it on SM100+.
+            {"system": "b200_sxm", "linear_attention_verify_backend": "flashinfer"},
+            'linear_attention_verify_backend="flashinfer" on SM100\\+ requires mamba_ssm_dtype bfloat16',
+        ),
+    ],
+)
+def test_best_available_rejects_unsupported_verify_selectors(controls, message):
+    with pytest.raises(Exception, match=message):
+        RustForwardPassPerfModel.best_available(_canonical(**controls))
+
+
+def test_get_model_rejects_verify_selectors_outside_sglang_op_level():
+    for backend in ("vllm", "trtllm"):
+        with pytest.raises(InvalidEngineConfigurationError, match="linear_attention_verify_backend requires"):
+            get_model(QWEN35, _model_config(linear_attention_verify_backend="triton"), backend)
+    with pytest.raises(InvalidEngineConfigurationError, match="replayssm_spec is not supported with forward_model"):
+        get_model(QWEN35, _model_config(forward_model="fpm", linear_attention_replayssm_spec=True), "sglang")
+
+
+@pytest.mark.parametrize("selectors", [{}, VERIFY])
+def test_engine_yaml_saved_config_and_replay_preserve_verify_selectors(selectors):
+    engine = EnginePredictionConfig(
+        model=QWEN35,
+        hardware="h200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        workers={"aggregated": {"kv_cache": {"capacity": {"type": "fixed", "blocks": 100}}}},
+        **selectors,
+    )
+    restored = EnginePredictionConfig.model_validate_json(engine.model_dump_json())
+    payload = _worker_engine_args(restored, restored.workers.aggregated, "aggregated", transfer_bytes_per_token=None)
+    config = payload["timing_model"]["config"]
+    role = _materialize_engine_role("sglang", "0.5.23", {}, payload, "aggregated")
+    for field in VERIFY_FIELDS:
+        assert getattr(restored, field) == (VERIFY_DEFAULTS | selectors)[field]
+        assert (field in config) == (field in selectors)
+        assert config.get(field) == selectors.get(field)
+        assert role["rank"]["timing_model"]["config"].get(field) == selectors.get(field)
+
+
+def test_engine_yaml_rejects_invalid_verify_selectors_and_afd():
+    with pytest.raises(ValueError, match="linear_attention_verify_backend"):
+        EnginePredictionConfig(model=QWEN35, hardware="h200_sxm", linear_attention_verify_backend="nv_cutedsl")
+    with pytest.raises(ValueError, match="linear_attention_replayssm_spec"):
+        EnginePredictionConfig(model=QWEN35, hardware="h200_sxm", linear_attention_replayssm_spec="true")
+    with pytest.raises(ValueError, match="engine model controls require default timing"):
+        EnginePredictionConfig(
+            model=QWEN35,
+            hardware="h200_sxm",
+            linear_attention_replayssm_spec=True,
+            workers={"aggregated": {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}}},
+        )
+    from aisim.config.common import AFD_UNSUPPORTED_MODEL_CONTROLS, ENGINE_MODEL_CONTROL_FIELDS
+
+    assert set(VERIFY_FIELDS) <= set(ENGINE_MODEL_CONTROL_FIELDS)
+    assert set(VERIFY_FIELDS) <= AFD_UNSUPPORTED_MODEL_CONTROLS
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("linear_attention_verify_backend", "triton"),
+        ("aic_linear_attention_verify_backend", "flashinfer"),
+        ("linear_attention_replayssm_spec", True),
+        ("aic_linear_attention_replayssm_spec", True),
+    ],
+)
+def test_flat_replay_verify_selector_reaches_timing(field, value):
+    target = field.removeprefix("aic_")
+    role = _materialize_engine_role(
+        "sglang",
+        "0.5.23",
+        {},
+        {"aic_model_path": QWEN35, "aic_system": "h200_sxm", "num_gpu_blocks": 100, field: value},
+        "aggregated",
+    )
+    assert role["rank"]["timing_model"]["config"][target] == value
+    assert field not in role["rank"]
+
+
+def test_flat_replay_rejects_a_non_boolean_replayssm_switch():
+    with pytest.raises(ValueError, match="linear_attention_replayssm_spec must be a boolean"):
+        _materialize_engine_role(
+            "sglang",
+            "0.5.23",
+            {},
+            {
+                "aic_model_path": QWEN35,
+                "aic_system": "h200_sxm",
+                "num_gpu_blocks": 100,
+                "linear_attention_replayssm_spec": "yes",
+            },
+            "aggregated",
+        )
+
+
+def test_task_carries_verify_selectors_to_the_model_config_and_round_trips():
+    import yaml
+
+    from aisim.sdk.task_v1_compat import _CONFIG_SCALARS, _TOP_PASSTHROUGH
+
+    task = Task(
+        serving_mode="agg",
+        model_path=QWEN35,
+        system_name="h200_sxm",
+        backend_name="sglang",
+        backend_version="0.5.23",
+        **VERIFY,
+    )
+    restored = Task.from_yaml(yaml.safe_load(task.to_yaml()))
+    for field, value in VERIFY.items():
+        assert getattr(restored, field) == value
+        assert getattr(restored.build_model_config(role="agg"), field) == value
+    default = Task(serving_mode="agg", model_path=QWEN35, system_name="h200_sxm", backend_name="sglang")
+    assert {field: getattr(default.build_model_config(role="agg"), field) for field in VERIFY_FIELDS} == VERIFY_DEFAULTS
+    with pytest.raises(ValueError, match="linear_attention_verify_backend must be one of"):
+        Task(linear_attention_verify_backend="nv_cutedsl")
+    with pytest.raises(ValueError, match="linear_attention_replayssm_spec must be a boolean"):
+        Task(linear_attention_replayssm_spec=1)
+    assert set(VERIFY_FIELDS) <= _TOP_PASSTHROUGH
+    assert set(VERIFY_FIELDS) <= _CONFIG_SCALARS
+
+
+def test_sweeper_fixes_verify_selectors_for_every_candidate(monkeypatch):
+    space = SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang"], **VERIFY)
+    space = SearchSpace.model_validate_json(space.model_dump_json())
+    assert {field: getattr(space, field) for field in VERIFY_FIELDS} == VERIFY
+    resolver = ForwardPassEstimatorResolver(space)
+    sample = {
+        "backend": "sglang",
+        "deployment_mode": "agg",
+        "hardware_sku": "h200_sxm",
+        "tp": 4,
+        "pp": 1,
+        "attention_dp": 1,
+        "moe_tp": 4,
+        "moe_ep": 1,
+        "agg_block_size": 1,
+    }
+
+    def best_available(request):
+        resolved = request.to_dict() | {"backend_version": "0.5.23"}
+        return SimpleNamespace(
+            diagnostics=lambda: {"readiness": "ready", "provenance": {"config": resolved}}, close=lambda: None
+        )
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", best_available)
+    request = resolver._request(sample, "agg")
+    assert {field: getattr(request, field) for field in VERIFY_FIELDS} == VERIFY
+    config = resolver.resolve_candidate(sample)["agg"].config
+    assert {field: config[field] for field in VERIFY_FIELDS} == VERIFY
+
+
+@pytest.mark.parametrize(
+    "selector", [{"linear_attention_verify_backend": "triton"}, {"linear_attention_replayssm_spec": True}]
+)
+def test_sweeper_rejects_verify_selectors_outside_an_sglang_only_search(selector):
+    with pytest.raises(ValueError, match="require a search with backend=sglang only"):
+        SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang", "vllm"], **selector)
+    with pytest.raises(ValueError, match="linear_attention_verify_backend"):
+        SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", linear_attention_verify_backend="nv_cutedsl")
+    with pytest.raises(ValueError, match="linear_attention_replayssm_spec"):
+        SearchSpace(model_name=QWEN35, hardware_sku="h200_sxm", linear_attention_replayssm_spec=1)
+    SearchSpace(
+        model_name=QWEN35, hardware_sku="h200_sxm", backend=["sglang", "vllm"], linear_attention_replayssm_spec=False
+    )
+
+
+def test_capacity_estimation_carries_verify_selectors_to_the_model(monkeypatch):
+    from aisim_core.sdk import memory
+
+    captured = {}
+    original = memory.build_model_config
+
+    def build_config(**kwargs):
+        captured["config"] = original(**kwargs)
+        raise RuntimeError("stop before database access")
+
+    monkeypatch.setattr(memory, "build_model_config", build_config)
+    with pytest.raises(RuntimeError, match="stop before database access"):
+        memory.KVCacheEstimator.from_request(
+            QWEN35, "h200_sxm", "sglang", max_num_tokens=1, max_batch_size=1, tp_size=4, moe_tp_size=4, **VERIFY
+        )
+    assert {field: getattr(captured["config"], field) for field in VERIFY_FIELDS} == VERIFY

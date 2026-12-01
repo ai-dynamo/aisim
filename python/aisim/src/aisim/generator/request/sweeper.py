@@ -17,7 +17,7 @@ from dataclasses import asdict, is_dataclass, replace
 from typing import Any
 
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
-from ..linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params
+from ..linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params, worker_lanes
 from .schema import (
     BackendSpec,
     EmitTargets,
@@ -401,15 +401,23 @@ def from_sweeper_candidate(
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
 
     # The evaluated SGLang linear-attention lanes are engine-wide: every role
-    # launches with them (rendering checks that the template emits them).
+    # launches with them, except ReplaySSM verify on a prefill worker
+    # (rendering checks that the template emits them).
     try:
-        lanes = linear_attention_params(
-            backend=backend, **{field: config.get(field) for field in LINEAR_ATTENTION_FIELDS}
-        )
+        lanes = {
+            role: linear_attention_params(
+                backend=backend,
+                role=role,
+                **worker_lanes(role, {field: config.get(field) for field in LINEAR_ATTENTION_FIELDS}),
+            )
+            for role in roles
+        }
     except ValueError as exc:
         raise SweeperCandidateError(f"candidate.config: {exc}") from exc
-    if lanes:
-        roles = {role: replace(sizing, extra={**sizing.extra, **lanes}) for role, sizing in roles.items()}
+    roles = {
+        role: replace(sizing, extra={**sizing.extra, **lanes[role]}) if lanes[role] else sizing
+        for role, sizing in roles.items()
+    }
 
     if backend == "sglang":
         # Sweeper's backend-neutral scheduler limit is the SGLang prefill

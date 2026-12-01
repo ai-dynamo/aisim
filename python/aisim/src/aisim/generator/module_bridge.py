@@ -13,7 +13,7 @@ from aisim.sdk.task_v2 import Task
 
 from .aggregators import collect_generator_params
 from .context_parallel import ContextParallelUnsupportedError, context_parallel_params
-from .linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params
+from .linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params, worker_lanes
 from .rendering import apply_defaults
 
 
@@ -224,8 +224,10 @@ def task_config_to_generator_config(
             worker_payload["enable_encoder_dp"] = encoder_dp
         if attention_backend is not None:
             worker_payload["attention_backend"] = attention_backend
-        # Engine-wide lanes: every SGLang worker gets both, as the predicted engine did.
-        worker_payload.update({field: lane for field, lane in linear_attention_lanes.items() if lane is not None})
+        role = {"(p)": "prefill", "(d)": "decode"}.get(prefix, "agg")
+        # Engine-wide lanes: every SGLang worker gets them, as the predicted engine
+        # did, except ReplaySSM verify on a prefill worker.
+        worker_payload.update(worker_lanes(role, linear_attention_lanes))
 
         worker_payload = _deep_merge(worker_payload, extra_overrides)
         # Validated once on the effective values (task lanes, then overrides).
@@ -233,6 +235,7 @@ def task_config_to_generator_config(
         worker_payload.update(
             linear_attention_params(
                 backend=task_config.primary_backend_name,
+                role=role,
                 **{field: worker_payload.pop(field, None) for field in LINEAR_ATTENTION_FIELDS},
             )
         )

@@ -2684,8 +2684,9 @@ fn build_native_candidate(
         && config.has_linear_attention_backend()
     {
         return Err(AicError::UnsupportedModel(
-            "FPM interpolation does not support linear_attention_prefill_backend or \
-             linear_attention_decode_backend overrides"
+            "FPM interpolation does not support linear_attention_prefill_backend, \
+             linear_attention_decode_backend, linear_attention_verify_backend or \
+             linear_attention_replayssm_spec overrides"
                 .into(),
         ));
     }
@@ -3404,15 +3405,20 @@ mod fallback_errors {
         // Auto selection skips the interpolation candidate with this typed
         // error (the same path as an exact MoE source) instead of building
         // a whole-forward model that ignores the requested GDN lane.
-        for (prefill, decode) in [(Some("flashinfer"), None), (None, Some("triton"))] {
+        let selectors: [fn(&mut ForwardPassPerfModelConfig); 4] = [
+            |c| c.linear_attention_prefill_backend = Some("flashinfer".into()),
+            |c| c.linear_attention_decode_backend = Some("triton".into()),
+            |c| c.linear_attention_verify_backend = Some("triton".into()),
+            |c| c.linear_attention_replayssm_spec = true,
+        ];
+        for select in selectors {
             let mut config = ForwardPassPerfModelConfig::new(
                 "model",
                 "system",
                 crate::BackendKind::Sglang,
                 crate::ForwardPassWorkerType::Decode,
             );
-            config.linear_attention_prefill_backend = prefill.map(str::to_owned);
-            config.linear_attention_decode_backend = decode.map(str::to_owned);
+            select(&mut config);
             config.estimation_mode = EstimationMode::FpmInterpolation;
             let error = build_native_candidate(&config).err().unwrap();
             assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");

@@ -32,6 +32,8 @@ groups:
     - moe_kernel_source
     - linear_attention_prefill_backend
     - linear_attention_decode_backend
+    - linear_attention_verify_backend
+    - linear_attention_replayssm_spec
     - gemm_kernel_source
   SpeculativeConfig:
     - speculative_method

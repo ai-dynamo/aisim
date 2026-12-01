@@ -116,6 +116,8 @@ PERF_MODEL_FIELD_NAMES = (
     "moe_kernel_source",
     "linear_attention_prefill_backend",
     "linear_attention_decode_backend",
+    "linear_attention_verify_backend",
+    "linear_attention_replayssm_spec",
     "enable_shared_layer",
     "strict_provenance",
     "moe_backend",

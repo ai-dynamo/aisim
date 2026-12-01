@@ -47,6 +47,14 @@ boundary from v0.5.20 server_args.py (Struct form, no alias).
     template. Unset lanes emit nothing (SGLang's own default). -#}
 {%- if sglang['linear-attn-prefill-backend'] is defined and sglang['linear-attn-prefill-backend'] is not none -%}{%- set _ = args.append('--linear-attn-prefill-backend "' ~ sglang['linear-attn-prefill-backend'] ~ '"') -%}{%- endif -%}
 {%- if sglang['linear-attn-decode-backend'] is defined and sglang['linear-attn-decode-backend'] is not none -%}{%- set _ = args.append('--linear-attn-decode-backend "' ~ sglang['linear-attn-decode-backend'] ~ '"') -%}{%- endif -%}
+{#- Guard: SGLang has --linear-attn-verify-backend and --enable-linear-replayssm-spec from v0.5.17
+    (0.5.16 has only the older --enable-gdn-replayssm-spec), so cli_args.0.5.15.j2 renders neither and
+    rendering fails when a set value does not reach the launch line of the selected template
+    (generator/linear_attention.py require_rendered_lanes); keep these lines in every newer template.
+    linear_attention.py keeps --enable-linear-replayssm-spec off prefill workers, which SGLang refuses
+    on a PD prefill server. Unset values emit nothing (SGLang's own defaults). -#}
+{%- if sglang['linear-attn-verify-backend'] is defined and sglang['linear-attn-verify-backend'] is not none -%}{%- set _ = args.append('--linear-attn-verify-backend "' ~ sglang['linear-attn-verify-backend'] ~ '"') -%}{%- endif -%}
+{%- if sglang['enable-linear-replayssm-spec'] -%}{%- set _ = args.append('--enable-linear-replayssm-spec') -%}{%- endif -%}
 {%- if sglang['disaggregation-transfer-backend'] is defined and sglang['disaggregation-transfer-backend'] is not none -%}{%- set _ = args.append('--disaggregation-transfer-backend "' ~ sglang['disaggregation-transfer-backend'] ~ '"') -%}{%- endif -%}
 {%- if sglang['disaggregation-bootstrap-port'] is defined and sglang['disaggregation-bootstrap-port'] is not none -%}{%- set _ = args.append('--disaggregation-bootstrap-port "' ~ sglang['disaggregation-bootstrap-port'] ~ '"') -%}{%- endif -%}
 {%- if sglang['elastic-ep-backend'] is defined and sglang['elastic-ep-backend'] is not none -%}{%- set _ = args.append('--elastic-ep-backend "' ~ sglang['elastic-ep-backend'] ~ '"') -%}{%- endif -%}

@@ -294,6 +294,8 @@ ENGINE_MODEL_CONTROL_FIELDS = (
     "moe_kernel_source",
     "linear_attention_prefill_backend",
     "linear_attention_decode_backend",
+    "linear_attention_verify_backend",
+    "linear_attention_replayssm_spec",
     "attention_backend",
     "gemm_quant_mode",
     "moe_quant_mode",
@@ -313,6 +315,8 @@ AFD_UNSUPPORTED_MODEL_CONTROLS = frozenset(
         "moe_backend",
         "linear_attention_prefill_backend",
         "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
     }
 )
 
@@ -321,7 +325,7 @@ def is_active_engine_model_control(name: str, value: Any) -> bool:
     """Distinguish inactive defaults without treating invalid numeric zero as False."""
     if value is None:
         return False
-    if name == "enable_eplb":
+    if name in {"enable_eplb", "linear_attention_replayssm_spec"}:
         return value is not False
     if name == "moe_backend":
         return value != "default"
@@ -343,6 +347,8 @@ def omit_inactive_moe_controls(config: dict[str, Any]) -> dict[str, Any]:
         "moe_kernel_source",
         "linear_attention_prefill_backend",
         "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
         "wideep_num_slots",
         "enable_eplb",
         "encoder_parallel",

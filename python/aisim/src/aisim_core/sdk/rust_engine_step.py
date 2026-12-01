@@ -233,6 +233,10 @@ class ForwardPassPerfModelConfig:
     # SGLang's default lane. Rust validates and resolves them.
     linear_attention_prefill_backend: str | None = dataclass_field(default=None, kw_only=True)
     linear_attention_decode_backend: str | None = dataclass_field(default=None, kw_only=True)
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec; Rust validates them.
+    linear_attention_verify_backend: str | None = dataclass_field(default=None, kw_only=True)
+    linear_attention_replayssm_spec: bool = dataclass_field(default=False, kw_only=True)
     enable_shared_layer: bool | None = None
     strict_provenance: bool = False
     moe_backend: str | None = None
@@ -275,9 +279,13 @@ class ForwardPassPerfModelConfig:
             "afd_pool_role",
             "linear_attention_prefill_backend",
             "linear_attention_decode_backend",
+            "linear_attention_verify_backend",
         ):
             if payload[name] is None:
                 payload.pop(name)
+        # The Rust field is a plain boolean: an unset (None) switch is dropped like a false one.
+        if not payload["linear_attention_replayssm_spec"]:
+            payload.pop("linear_attention_replayssm_spec")
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
         if resolve_systems_paths and (
             self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
@@ -2035,6 +2043,8 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "moe_kernel_source": getattr(model_config, "moe_kernel_source", None),
         "linear_attention_prefill_backend": getattr(model_config, "linear_attention_prefill_backend", None),
         "linear_attention_decode_backend": getattr(model_config, "linear_attention_decode_backend", None),
+        "linear_attention_verify_backend": getattr(model_config, "linear_attention_verify_backend", None),
+        "linear_attention_replayssm_spec": bool(getattr(model_config, "linear_attention_replayssm_spec", False)),
         # Same identity built against different systems roots reads different
         # perf trees; the root is part of the engine identity.
         "systems_root": str(getattr(database, "systems_root", "") or ""),

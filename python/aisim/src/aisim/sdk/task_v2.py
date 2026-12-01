@@ -505,6 +505,11 @@ class Task:
     # role; they require the SGLang backend and a GDN model.
     linear_attention_prefill_backend: str | None = field(default=None, kw_only=True)
     linear_attention_decode_backend: str | None = field(default=None, kw_only=True)
+    # SGLang --linear-attn-verify-backend (the MTP verify lane; None follows
+    # the decode lane) and --enable-linear-replayssm-spec. Shared by every
+    # role, with the same requirements as the prefill and decode lanes.
+    linear_attention_verify_backend: str | None = field(default=None, kw_only=True)
+    linear_attention_replayssm_spec: bool = field(default=False, kw_only=True)
     wideep_num_slots: int | None = None  # EPLB slot count; defaults to num_experts when None
     gemm_quant_mode: common.GEMMQuantMode | None = None
     moe_quant_mode: common.MoEQuantMode | None = None
@@ -780,6 +785,12 @@ class Task:
         )
         self.linear_attention_decode_backend = config.normalize_linear_attention_backend(
             self.linear_attention_decode_backend, "linear_attention_decode_backend"
+        )
+        self.linear_attention_verify_backend = config.normalize_linear_attention_backend(
+            self.linear_attention_verify_backend, "linear_attention_verify_backend"
+        )
+        self.linear_attention_replayssm_spec = config.normalize_linear_attention_replayssm_spec(
+            self.linear_attention_replayssm_spec
         )
         # Canonicalize at construction so downstream config and routing see
         # exactly one spelling for the only supported engine-step backend.
@@ -1916,6 +1927,8 @@ class Task:
             moe_kernel_source=self.moe_kernel_source,
             linear_attention_prefill_backend=self.linear_attention_prefill_backend,
             linear_attention_decode_backend=self.linear_attention_decode_backend,
+            linear_attention_verify_backend=self.linear_attention_verify_backend,
+            linear_attention_replayssm_spec=self.linear_attention_replayssm_spec,
             wideep_num_slots=self.wideep_num_slots,
             forward_model=self.forward_model or "op_level",
             moe_comm_backend=None,

@@ -138,8 +138,10 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   module variants. The same unreleased schema also gives `GdnOp` a
 //   tail-appended `linear_attention_backend` (a positional bincode op-layout
 //   change; the serde default covers JSON only) and `EngineConfig` the
-//   engine-wide SGLang `linear_attention_prefill_backend` and
-//   `linear_attention_decode_backend` selectors for identity.
+//   engine-wide SGLang `linear_attention_prefill_backend`,
+//   `linear_attention_decode_backend`, `linear_attention_verify_backend` and
+//   `linear_attention_replayssm_spec` selectors for identity (JSON inside the
+//   bincode wire, so their serde defaults also read older payloads).
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
 
 /// Static engine identity and setup information carried by an
@@ -197,6 +199,15 @@ pub struct EngineConfig {
     /// `linear_attention_prefill_backend`.
     #[serde(default)]
     pub linear_attention_decode_backend: Option<String>,
+    /// SGLang `--linear-attn-verify-backend` (`"triton"` or `"flashinfer"`),
+    /// the MTP target-verify lane, carried for identity. `None` is SGLang's
+    /// own default, which follows the decode lane.
+    #[serde(default)]
+    pub linear_attention_verify_backend: Option<String>,
+    /// SGLang `--enable-linear-replayssm-spec` (ReplaySSM fold-every-commit
+    /// target verify), carried for identity; `false` is SGLang's default.
+    #[serde(default)]
+    pub linear_attention_replayssm_spec: bool,
 
     // KV
     pub kv_block_size: Option<u32>,

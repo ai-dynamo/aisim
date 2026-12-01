@@ -150,22 +150,25 @@ simulator workload assumption, supplied separately by the unified CLI as
 
 #### Linear-attention kernel lanes
 
-Two more engine-wide controls select the SGLang kernel lane of Gated DeltaNet
-(GDN) linear-attention layers:
+Four more engine-wide controls select the SGLang kernel lanes of Gated DeltaNet
+(GDN) linear-attention layers and how MTP verifies them:
 
 | Field | Default | Behavior |
 |---|---|---|
 | `linear_attention_prefill_backend` | absent | SGLang `--linear-attn-prefill-backend`: `triton` or `flashinfer` for the context scan of every GDN layer. Absent resolves SGLang's default lane (below). |
-| `linear_attention_decode_backend` | absent | SGLang `--linear-attn-decode-backend`: `triton` or `flashinfer` for the decode recurrence; MTP verification reads the same lane. Absent resolves SGLang's default lane. |
+| `linear_attention_decode_backend` | absent | SGLang `--linear-attn-decode-backend`: `triton` or `flashinfer` for the decode recurrence; MTP verification is priced on the same lane (see the verify controls below). Absent resolves SGLang's default lane. |
+| `linear_attention_verify_backend` | absent | SGLang `--linear-attn-verify-backend`: `triton` or `flashinfer` for MTP target verification. Absent keeps SGLang's default, which follows the decode lane: FlashInfer after a FlashInfer decode, Triton otherwise. AISim never stores the resolved value. SGLang's KDA-only `nv_cutedsl` is rejected. |
+| `linear_attention_replayssm_spec` | `false` | SGLang `--enable-linear-replayssm-spec`: ReplaySSM verification, which folds each accepted draft window into the recurrent state instead of snapshotting the state per draft token. |
 
-Both are omitted from the serialized configuration when unset and round-trip
-through saved configurations. An explicit value requires `backend: sglang` and
-a model with GDN layers (the Qwen3.5 family, including Qwen3.8-Flash-Next).
-Another backend, a model without GDN layers (dense models, Mamba2 models such as
-Nemotron-H, KDA models such as Kimi-K3), whole-forward FPM (`fpm_interpolation`,
-an `fpm_profile`, the legacy `forward_model: fpm`) and AFD reject it as invalid
-configuration. Collected FPM data does not record the GDN lane, so automatic
-estimator selection skips FPM interpolation when either field is set.
+All four are omitted from the serialized configuration when unset (`false` for
+`linear_attention_replayssm_spec`) and round-trip through saved configurations.
+An explicit value requires `backend: sglang` and a model with GDN layers (the
+Qwen3.5 family, including Qwen3.8-Flash-Next). Another backend, a model without
+GDN layers (dense models, Mamba2 models such as Nemotron-H, KDA models such as
+Kimi-K3), whole-forward FPM (`fpm_interpolation`, an `fpm_profile`, the legacy
+`forward_model: fpm`) and AFD reject it as invalid configuration. Collected FPM
+data does not record the GDN lane or the verify method, so automatic estimator
+selection skips FPM interpolation when any of these fields is set.
 
 Unset, AISim resolves SGLang v0.5.23's defaults from the system and the model:
 
@@ -200,6 +203,25 @@ An explicit value forces that lane. As in SGLang, an explicit `flashinfer`
 decode with a state other than `bfloat16` on SM major 10 or later fails when the
 engine is built, in every database mode.
 
+The two verify controls are carried and rendered, but no operation reads them
+yet: until GDN verify-phase pricing lands, MTP verification is priced on the
+decode lane with SGLang's recurrent verify, whatever they say. They reach the
+canonical configuration, the engine configuration, the model configuration, KV
+sizing requests, replay provenance and the generated launch arguments. The
+engine checks them when it is built, in every database mode: a set value needs
+a GDN generation operator in the model, and an explicit `flashinfer` verify with
+a state other than `bfloat16` on SM major 10 or later fails, as SGLang refuses
+it (like the decode check, AISim compares the model's `mamba_ssm_dtype` with
+`bfloat16`). SGLang also refuses `--enable-linear-replayssm-spec` with an EAGLE
+tree draft, with a decode backend other than Triton or FlashInfer, with
+`--enable-linear-replayssm` and on a PD prefill server. AISim's MTP is a linear
+draft chain, its decode lanes are Triton or FlashInfer, and it does not model
+`--enable-linear-replayssm`; the generator keeps the flag off prefill workers.
+With `--mamba-ssm-dtype` unset, SGLang serves ReplaySSM verification with a
+`float32` state, while AISim keeps reading the model's `mamba_ssm_dtype`.
+ReplaySSM also changes SGLang's mamba-pool memory budget, which AISim's KV sizing
+does not model.
+
 Each lane reads exactly one `gdn_perf.parquet` label at the model's state dtype,
 and never another lane because its rows exist:
 
@@ -215,14 +237,19 @@ operation at its SOL bound and `SILICON` readiness reports the missing label.
 vLLM and TRT-LLM keep their own physical-label resolution.
 
 The deployment generator, for Task results and Sweeper candidates alike,
-renders a set lane as SGLang's `--linear-attn-prefill-backend` or
-`--linear-attn-decode-backend` on every worker and emits nothing for an unset
-lane. It picks the launch template from the generated config version
-(`--generated-config-version`, the Dynamo version matrix, or
+renders a set lane as SGLang's `--linear-attn-prefill-backend`,
+`--linear-attn-decode-backend` or `--linear-attn-verify-backend` on every
+worker, and `linear_attention_replayssm_spec: true` as
+`--enable-linear-replayssm-spec` on aggregated and decode workers; it emits
+nothing for an unset value. It picks the launch template from the generated
+config version (`--generated-config-version`, the Dynamo version matrix, or
 `render-artifacts --version`), which can differ from the performance-data
-version the prediction used; templates render the flags from SGLang 0.5.11 on.
-Rendering fails, rather than dropping a lane, when the selected template has no
-such flag or the backend is not SGLang. `render-artifacts` and the Python API
+version the prediction used. Templates render the prefill and decode flags from
+SGLang 0.5.11 on, and the verify flags from 0.5.17 on, the first release with
+them (0.5.16 has only the older `--enable-gdn-replayssm-spec`). Rendering fails,
+rather than dropping a value, when the selected template has no such flag, the
+backend is not SGLang, or a prefill worker would receive
+`--enable-linear-replayssm-spec`. `render-artifacts` and the Python API
 raise; `aisim cli exp --save-dir` logs a warning naming the lane, flag and
 template and writes no artifacts for that row, as for any other render failure.
 
@@ -1316,7 +1343,7 @@ Identity keys use the perf-model field names, such as `tp`, not
 | Command | Keys an entry may state | Compared with |
 |---|---|---|
 | `predict` | Any `ForwardPassPerfModelConfig` field except `afd_routing_location` and `afd_pool_role` | The value the engine section gives that worker, or the field's default when the engine section does not set it. |
-| `recommend` | `model`, `system`, `backend`, `backend_version`, `nextn`, and the engine-wide precision and model controls: the five `*_quant_mode` fields, `attention_backend`, `moe_backend`, `moe_kernel_source`, `linear_attention_prefill_backend`, `linear_attention_decode_backend`, `enable_eplb` and `wideep_num_slots` | `engine.model`; `engine.workers.<role>.hardware`, else `engine.hardware`; `engine.backend`; the `engine` field of the same name, or its default. |
+| `recommend` | `model`, `system`, `backend`, `backend_version`, `nextn`, and the engine-wide precision and model controls: the five `*_quant_mode` fields, `attention_backend`, `moe_backend`, `moe_kernel_source`, `linear_attention_prefill_backend`, `linear_attention_decode_backend`, `linear_attention_verify_backend`, `linear_attention_replayssm_spec`, `enable_eplb` and `wideep_num_slots` | `engine.model`; `engine.workers.<role>.hardware`, else `engine.hardware`; `engine.backend`; the `engine` field of the same name, or its default. |
 | Search | `model`, `system`, `backend` | `model_name`; `prefill_hardware_sku` or `decode_hardware_sku` when set, else `hardware_sku`; `backend`. |
 
 - `predict` compares `backend_version` as written. An entry that states it
@@ -1742,6 +1769,7 @@ These additional public YAML fields are concrete controls:
 | `engine.moe_kernel_source` | Exact collected fused-MoE compute source, including AFD per-pool construction; unsupported with a large-EP MoE graph. |
 | `engine.moe_backend` | Runtime graph/backend selector, subject to canonical validation; nondefault overrides remain unsupported for AFD. |
 | `engine.linear_attention_prefill_backend`, `linear_attention_decode_backend` | SGLang Gated DeltaNet kernel lane (`triton` or `flashinfer`) per phase; omission resolves SGLang's default. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
+| `engine.linear_attention_verify_backend`, `linear_attention_replayssm_spec` | SGLang GDN MTP verify lane (`triton` or `flashinfer`; omission follows the decode lane) and ReplaySSM verification (default `false`). Carried and rendered; no operation prices them yet. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. |
 | `engine.nextn`, `nextn_accepted` | Compute-side MTP identity and separate expected acceptance assumption; both are required for explicit MTP. |
 | `engine.enable_chunked_prefill` | Override chunked prefill; omission preserves the backend default. |
@@ -1759,8 +1787,8 @@ requested overrides and the execution modes present in the compiled graph.
 
 These controls require default timing on ordinary language roles. AFD supports
 explicit precision, kernel selectors and MTP; EPLB, redundant slots, nondefault
-`moe_backend` and the linear-attention lanes remain unsupported in both public
-YAML and SDK searches. Encoder-pool
+`moe_backend` and the linear-attention lanes and verify controls remain
+unsupported in both public YAML and SDK searches. Encoder-pool
 configurations reject unsupported controls. Use `--stack engine`
 and the supported model/backend; an older external adapter can reject them at
 capability validation before Replay. Expected acceptance is workload behavior,

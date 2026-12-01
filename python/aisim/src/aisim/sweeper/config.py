@@ -651,6 +651,10 @@ class SearchSpace(BaseModel):
     # SGLang's default lane. They require an SGLang-only search.
     linear_attention_prefill_backend: str | None = None
     linear_attention_decode_backend: str | None = None
+    # SGLang --linear-attn-verify-backend (None follows the decode lane) and
+    # --enable-linear-replayssm-spec, fixed for every candidate; SGLang only.
+    linear_attention_verify_backend: str | None = None
+    linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -940,7 +944,9 @@ class SearchSpace(BaseModel):
 
         return normalize_kernel_source(value, "moe_kernel_source")
 
-    @field_validator("linear_attention_prefill_backend", "linear_attention_decode_backend")
+    @field_validator(
+        "linear_attention_prefill_backend", "linear_attention_decode_backend", "linear_attention_verify_backend"
+    )
     @classmethod
     def _validate_linear_attention_backend(cls, value, info):
         from aisim_core.sdk.config import normalize_linear_attention_backend
@@ -1078,8 +1084,13 @@ class SearchSpace(BaseModel):
         # accepts them: another searched backend would fail every candidate.
         lanes = [
             name
-            for name in ("linear_attention_prefill_backend", "linear_attention_decode_backend")
-            if getattr(self, name) is not None
+            for name in (
+                "linear_attention_prefill_backend",
+                "linear_attention_decode_backend",
+                "linear_attention_verify_backend",
+                "linear_attention_replayssm_spec",
+            )
+            if is_active_engine_model_control(name, getattr(self, name))
         ]
         if lanes and set(self.backend) != {"sglang"}:
             raise ValueError(f"{', '.join(lanes)} require a search with backend=sglang only, got {self.backend}")

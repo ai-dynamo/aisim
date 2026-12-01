@@ -112,6 +112,10 @@ are resident.
   Model a deployment that passes `--linear-attn-prefill-backend` or
   `--linear-attn-decode-backend` with `linear_attention_prefill_backend` or
   `linear_attention_decode_backend`.
+- `--linear-attn-verify-backend` and `--enable-linear-replayssm-spec` map to
+  `linear_attention_verify_backend` and `linear_attention_replayssm_spec`,
+  which are carried and rendered but not yet priced: GDN verification uses the
+  decode lane and the recurrent verify.
 - QSA and GDN verification are priced as `nextn + 1` decode tokens per request;
   their shared-KV verify kernels have no width channel.
 - Accuracy has not been measured.

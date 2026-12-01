@@ -2352,6 +2352,8 @@ OTHER_SHARED_ENGINE_FIELDS = {
     "kvcache_quant_mode",
     "linear_attention_decode_backend",
     "linear_attention_prefill_backend",
+    "linear_attention_replayssm_spec",
+    "linear_attention_verify_backend",
     "moe_backend",
     "moe_kernel_source",
     "moe_quant_mode",

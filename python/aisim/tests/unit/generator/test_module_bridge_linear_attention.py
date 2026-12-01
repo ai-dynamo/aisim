@@ -33,7 +33,16 @@ DISAGG_ROW = pd.Series(
 )
 
 
-def _task(*, backend="sglang", version="0.5.23", serving_mode="agg", prefill=None, decode=None):
+def _task(
+    *,
+    backend="sglang",
+    version="0.5.23",
+    serving_mode="agg",
+    prefill=None,
+    decode=None,
+    verify=None,
+    replayssm_spec=False,
+):
     return SimpleNamespace(
         primary_backend_name=backend,
         primary_system_name="gb200",
@@ -55,6 +64,8 @@ def _task(*, backend="sglang", version="0.5.23", serving_mode="agg", prefill=Non
         attention_backend=None,
         linear_attention_prefill_backend=prefill,
         linear_attention_decode_backend=decode,
+        linear_attention_verify_backend=verify,
+        linear_attention_replayssm_spec=replayssm_spec,
     )
 
 
@@ -229,3 +240,101 @@ def test_sweeper_candidate_rejects_a_lane_it_cannot_launch(overrides, message):
     lane = "cutedsl" if not overrides else "triton"
     with pytest.raises(SweeperCandidateError, match=message):
         _sweeper_request(linear_attention_decode_backend=lane, **overrides)
+
+
+VERIFY_FLAG = "--linear-attn-verify-backend"
+REPLAYSSM_FLAG = "--enable-linear-replayssm-spec"
+
+
+def _verify_flags(cli_args: str) -> dict[str, str | bool]:
+    tokens = shlex.split(cli_args)
+    flags: dict[str, str | bool] = {}
+    if VERIFY_FLAG in tokens:
+        flags[VERIFY_FLAG] = tokens[tokens.index(VERIFY_FLAG) + 1]
+    if REPLAYSSM_FLAG in tokens:
+        assert tokens.count(REPLAYSSM_FLAG) == 1
+        flags[REPLAYSSM_FLAG] = True
+    return flags
+
+
+# 0.5.17-0.5.19 floor-match cli_args.0.5.17.j2, 0.5.20 and later cli_args.0.5.20.j2.
+@pytest.mark.parametrize("version", ["0.5.17", "0.5.19", "0.5.21", "0.5.23"])
+def test_verify_selectors_render_sglang_flags_and_unset_renders_nothing(version):
+    result = task_config_to_generator_config(
+        _task(version=version, verify="flashinfer", replayssm_spec=True), AGG_ROW, num_gpus_per_node=4
+    )
+    agg = result["params"]["agg"]
+    assert (agg["linear_attention_verify_backend"], agg["linear_attention_replayssm_spec"]) == ("flashinfer", True)
+    artifacts = generate_backend_artifacts(result, "sglang", backend_version=version, deployment_target="dynamo-j2")
+    assert _verify_flags(artifacts["cli_args_agg"]) == {VERIFY_FLAG: "flashinfer", REPLAYSSM_FLAG: True}
+
+    unset = task_config_to_generator_config(_task(version=version), AGG_ROW, num_gpus_per_node=4)
+    assert not {"linear_attention_verify_backend", "linear_attention_replayssm_spec"} & set(unset["params"]["agg"])
+    artifacts = generate_backend_artifacts(unset, "sglang", backend_version=version, deployment_target="dynamo-j2")
+    assert _verify_flags(artifacts["cli_args_agg"]) == {}
+
+
+def test_replayssm_spec_stays_off_the_prefill_worker():
+    # SGLang refuses --enable-linear-replayssm-spec on a PD prefill server.
+    result = task_config_to_generator_config(
+        _task(serving_mode="disagg", verify="triton", replayssm_spec=True), DISAGG_ROW, num_gpus_per_node=4
+    )
+    assert "linear_attention_replayssm_spec" not in result["params"]["prefill"]
+    artifacts = generate_backend_artifacts(result, "sglang", backend_version="0.5.23", deployment_target="dynamo-j2")
+    assert _verify_flags(artifacts["cli_args_prefill"]) == {VERIFY_FLAG: "triton"}
+    assert _verify_flags(artifacts["cli_args_decode"]) == {VERIFY_FLAG: "triton", REPLAYSSM_FLAG: True}
+    # A saved generator config that puts it on the prefill worker fails to render.
+    result["params"]["prefill"]["linear_attention_replayssm_spec"] = True
+    with pytest.raises(ValueError, match="prefill worker: linear_attention_replayssm_spec=True .* PD prefill server"):
+        generate_backend_artifacts(result, "sglang", backend_version="0.5.23", deployment_target="dynamo-j2")
+
+
+# 0.5.15 and 0.5.16 floor-match cli_args.0.5.15.j2, which has neither flag (SGLang adds them in 0.5.17).
+@pytest.mark.parametrize("generated_version", ["0.5.16", "0.5.15", "0.5.11"])
+@pytest.mark.parametrize(
+    ("selectors", "flag"),
+    [({"verify": "triton"}, VERIFY_FLAG), ({"replayssm_spec": True}, REPLAYSSM_FLAG)],
+)
+def test_render_fails_when_the_template_predates_the_verify_flags(generated_version, selectors, flag):
+    result = task_config_to_generator_config(_task(**selectors), AGG_ROW, num_gpus_per_node=4)
+    with pytest.raises(ValueError, match=rf"was not rendered as {flag}.*from SGLang 0\.5\.17"):
+        generate_backend_artifacts(result, "sglang", backend_version=generated_version, deployment_target="dynamo-j2")
+    # The prefill and decode lanes still render on these templates.
+    lanes = task_config_to_generator_config(_task(prefill="triton"), AGG_ROW, num_gpus_per_node=4)
+    generate_backend_artifacts(lanes, "sglang", backend_version=generated_version, deployment_target="dynamo-j2")
+
+
+@pytest.mark.parametrize(
+    ("backend", "selectors", "message"),
+    [
+        ("vllm", {"verify": "triton"}, "linear_attention_verify_backend='triton' requires the SGLang backend"),
+        ("trtllm", {"replayssm_spec": True}, "linear_attention_replayssm_spec=True requires the SGLang backend"),
+        ("sglang", {"verify": "nv_cutedsl"}, "must be one of"),
+        ("sglang", {"replayssm_spec": "true"}, "must be a boolean"),
+    ],
+)
+def test_bridge_rejects_verify_selectors_no_backend_can_launch(backend, selectors, message):
+    with pytest.raises(ValueError, match=message):
+        task_config_to_generator_config(_task(backend=backend, **selectors), AGG_ROW, num_gpus_per_node=4)
+
+
+def test_rerendering_verify_selectors_for_another_backend_fails():
+    result = task_config_to_generator_config(_task(replayssm_spec=True), AGG_ROW, num_gpus_per_node=4)
+    with pytest.raises(ValueError, match="linear_attention_replayssm_spec=True requires the SGLang backend"):
+        generate_backend_artifacts(result, "vllm", backend_version="0.20.1", deployment_target="dynamo-j2")
+
+
+def test_sweeper_candidate_verify_selectors_reach_the_verifying_roles():
+    request = _sweeper_request(linear_attention_verify_backend="flashinfer", linear_attention_replayssm_spec=True)
+    agg = to_legacy_params(request)["params"]["agg"]
+    assert (agg["linear_attention_verify_backend"], agg["linear_attention_replayssm_spec"]) == ("flashinfer", True)
+    assert _verify_flags(generate_from_request(request)["cli_args_agg"]) == {
+        VERIFY_FLAG: "flashinfer",
+        REPLAYSSM_FLAG: True,
+    }
+    unset = _sweeper_request(linear_attention_replayssm_spec=False)
+    assert not {"linear_attention_verify_backend", "linear_attention_replayssm_spec"} & set(
+        to_legacy_params(unset)["params"]["agg"]
+    )
+    with pytest.raises(SweeperCandidateError, match="requires the SGLang backend"):
+        _sweeper_request(linear_attention_replayssm_spec=True, backend="vllm", backend_version="0.20.1")

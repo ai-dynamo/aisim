@@ -1305,6 +1305,10 @@ impl Engine {
                 "linear_attention_decode_backend",
                 &spec.engine.linear_attention_decode_backend,
             ),
+            (
+                "linear_attention_verify_backend",
+                &spec.engine.linear_attention_verify_backend,
+            ),
         ] {
             crate::perf_database::state_space::validate_linear_attention_backend(
                 field,
@@ -1312,8 +1316,18 @@ impl Engine {
                 spec.engine.backend == crate::BackendKind::Sglang,
             )?;
         }
+        crate::perf_database::state_space::validate_linear_attention_replayssm_spec(
+            spec.engine.linear_attention_replayssm_spec,
+            spec.engine.backend == crate::BackendKind::Sglang,
+        )?;
         super::readiness::validate_gdn_lanes(
             &db,
+            spec.context_ops.iter().chain(&spec.generation_ops),
+        )?;
+        super::readiness::validate_gdn_verify_selectors(
+            &db,
+            spec.engine.linear_attention_verify_backend.as_deref(),
+            spec.engine.linear_attention_replayssm_spec,
             spec.context_ops.iter().chain(&spec.generation_ops),
         )?;
         let pool_role = spec
@@ -4576,6 +4590,8 @@ pub(crate) mod tests {
             moe_kernel_source: None,
             linear_attention_prefill_backend: None,
             linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
             kv_block_size: None,
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -5722,6 +5738,131 @@ pub(crate) mod tests {
         assert_eq!(
             error.to_string(),
             "invalid engine config: linear_attention_decode_backend requires backend=sglang"
+        );
+    }
+
+    #[test]
+    fn build_checks_gdn_verify_selectors_in_every_database_mode() {
+        use crate::operators::GdnOp;
+        let gdn = |phase: &str, kernel: &str, dtype: &str| {
+            Op::Gdn(GdnOp {
+                name: format!("{phase}_gdn"),
+                scale_factor: 1.0,
+                kernel_source: kernel.into(),
+                phase: phase.into(),
+                d_model: 2048,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 32,
+                head_v_dim: 128,
+                mamba_ssm_dtype: dtype.into(),
+                linear_attention_backend: None,
+            })
+        };
+        let scan = |dtype: &str| gdn("context", "chunk_gated_delta_rule", dtype);
+        let recurrence = |dtype: &str| {
+            gdn(
+                "generation",
+                "fused_sigmoid_gating_delta_rule_update",
+                dtype,
+            )
+        };
+        let sglang = |system: &str, mode: DatabaseMode| {
+            let db = Arc::new(
+                PerfDatabase::load(&systems_root(), system, "sglang", "0.5.23")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::default()),
+            );
+            let mut config = fixture_engine_config(None);
+            config.system_name = system.into();
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.database_mode = mode;
+            (db, config)
+        };
+        let error_text = |result: Result<Engine, AicError>| match result {
+            Err(AicError::InvalidEngineConfig(message)) => message,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("engine built"),
+        };
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Sol] {
+            let (db, mut config) = sglang("b200_sxm", mode);
+            // SGLang refuses an explicit FlashInfer verify with an FP32 state
+            // on SM100+, as it refuses the decode lane; no table is read.
+            config.linear_attention_verify_backend = Some("flashinfer".into());
+            let spec = EngineSpec::new(
+                config.clone(),
+                vec![scan("float32")],
+                vec![recurrence("float32")],
+            );
+            assert_eq!(
+                error_text(Engine::build(spec, db.clone())),
+                "linear_attention_verify_backend=\"flashinfer\" on SM100+ requires \
+                 mamba_ssm_dtype bfloat16, got \"float32\" (SGLang refuses the same deployment)"
+            );
+            // A bfloat16 state, or a Triton verify lane, builds; so does
+            // ReplaySSM verify.
+            for (verify, dtype) in [("flashinfer", "bfloat16"), ("triton", "float32")] {
+                config.linear_attention_verify_backend = Some(verify.into());
+                config.linear_attention_replayssm_spec = true;
+                let spec =
+                    EngineSpec::new(config.clone(), vec![scan(dtype)], vec![recurrence(dtype)]);
+                Engine::build(spec, db.clone()).unwrap();
+            }
+            // Without a GDN generation op (dense, Mamba2, KDA graphs) either
+            // selector is rejected instead of discarded.
+            for (verify, replayssm, field) in [
+                (Some("triton"), false, "linear_attention_verify_backend"),
+                (None, true, "linear_attention_replayssm_spec"),
+            ] {
+                config.linear_attention_verify_backend = verify.map(str::to_owned);
+                config.linear_attention_replayssm_spec = replayssm;
+                let spec = EngineSpec::new(config.clone(), vec![scan("float32")], vec![]);
+                assert_eq!(
+                    error_text(Engine::build(spec, db.clone())),
+                    format!(
+                        "{field} is not supported: the model has no Gated DeltaNet generation \
+                         operator"
+                    )
+                );
+            }
+        }
+        // H200 (SM90) accepts an explicit FlashInfer verify with an FP32 state.
+        let (db, mut config) = sglang("h200_sxm", DatabaseMode::Sol);
+        config.linear_attention_verify_backend = Some("flashinfer".into());
+        let spec = EngineSpec::new(config, vec![scan("float32")], vec![recurrence("float32")]);
+        Engine::build(spec, db).unwrap();
+        // Both selectors are SGLang-only, and invalid lane names fail.
+        let db =
+            Arc::new(PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.24.0").unwrap());
+        let mut config = fixture_engine_config(None);
+        config.linear_attention_verify_backend = Some("triton".into());
+        assert_eq!(
+            error_text(Engine::build(
+                EngineSpec::new(config.clone(), vec![], vec![]),
+                db.clone()
+            )),
+            "linear_attention_verify_backend requires backend=sglang"
+        );
+        config.linear_attention_verify_backend = None;
+        config.linear_attention_replayssm_spec = true;
+        assert_eq!(
+            error_text(Engine::build(
+                EngineSpec::new(config.clone(), vec![], vec![]),
+                db.clone()
+            )),
+            "linear_attention_replayssm_spec requires backend=sglang"
+        );
+        let (db, mut config) = sglang("b200_sxm", DatabaseMode::Sol);
+        config.linear_attention_verify_backend = Some("nv_cutedsl".into());
+        assert_eq!(
+            error_text(Engine::build(
+                EngineSpec::new(config, vec![], vec![recurrence("bfloat16")]),
+                db
+            )),
+            "unsupported linear_attention_verify_backend \"nv_cutedsl\"; expected one of \
+             triton, flashinfer"
         );
     }
 

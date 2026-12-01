@@ -48,6 +48,8 @@ def build_model_config(
     moe_kernel_source: str | None = None,
     linear_attention_prefill_backend: str | None = None,
     linear_attention_decode_backend: str | None = None,
+    linear_attention_verify_backend: str | None = None,
+    linear_attention_replayssm_spec: bool = False,
     cp_size: int = 1,
     dcp_size: int | None = None,
     fpm_fmha_quant_mode: str | None = None,
@@ -82,6 +84,8 @@ def build_model_config(
         moe_kernel_source=moe_kernel_source,
         linear_attention_prefill_backend=linear_attention_prefill_backend,
         linear_attention_decode_backend=linear_attention_decode_backend,
+        linear_attention_verify_backend=linear_attention_verify_backend,
+        linear_attention_replayssm_spec=linear_attention_replayssm_spec,
         speculation=speculation,
     )
 

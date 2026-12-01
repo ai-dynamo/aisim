@@ -284,6 +284,77 @@ pub(super) fn validate_gdn_lanes<'a>(
     ops.into_iter().try_for_each(|op| visit(db, op))
 }
 
+/// Engine-construction guard for the engine-wide SGLang
+/// `linear_attention_verify_backend` and `linear_attention_replayssm_spec`
+/// selectors, shared by every entry point in every database mode. No op
+/// carries them yet. A set selector needs a Gated DeltaNet generation op
+/// (including a nested one), the layer whose state MTP verification updates;
+/// dense, Mamba2 and KDA graphs reject it instead of discarding it, as they
+/// reject the prefill and decode lanes. An explicit verify lane also obeys
+/// SGLang's SM100+ bfloat16-state rule for each such op
+/// (`StateSpaceTable::validate_gdn_verify_lane`). No table is read.
+pub(super) fn validate_gdn_verify_selectors<'a>(
+    db: &PerfDatabase,
+    verify_backend: Option<&str>,
+    replayssm_spec: bool,
+    ops: impl Iterator<Item = &'a Op>,
+) -> Result<(), AicError> {
+    fn visit(
+        db: &PerfDatabase,
+        verify: Option<&str>,
+        op: &Op,
+        found: &mut bool,
+    ) -> Result<(), AicError> {
+        match op {
+            Op::Gdn(o) if o.phase == "generation" => {
+                db.state_space
+                    .validate_gdn_verify_lane(verify, &o.mamba_ssm_dtype)?;
+                *found = true;
+                Ok(())
+            }
+            Op::TokenScale(o) => visit(db, verify, &o.op, found),
+            Op::Overlap(o) => o
+                .group_a
+                .iter()
+                .chain(&o.group_b)
+                .try_for_each(|c| visit(db, verify, c, found)),
+            Op::Fallback(o) => {
+                visit(db, verify, &o.primary, found)?;
+                o.fallback
+                    .iter()
+                    .try_for_each(|c| visit(db, verify, c, found))
+            }
+            Op::FpmForward(o) => o
+                .sol_ops
+                .iter()
+                .try_for_each(|c| visit(db, verify, c, found)),
+            Op::Dsv41Stage(o) => o
+                .children
+                .iter()
+                .try_for_each(|c| visit(db, verify, c, found)),
+            _ => Ok(()),
+        }
+    }
+    if verify_backend.is_none() && !replayssm_spec {
+        return Ok(());
+    }
+    let mut found = false;
+    for op in ops {
+        visit(db, verify_backend, op, &mut found)?;
+    }
+    if found {
+        return Ok(());
+    }
+    let field = if verify_backend.is_some() {
+        "linear_attention_verify_backend"
+    } else {
+        "linear_attention_replayssm_spec"
+    };
+    Err(AicError::InvalidEngineConfig(format!(
+        "{field} is not supported: the model has no Gated DeltaNet generation operator"
+    )))
+}
+
 /// Engine-construction guard shared by every entry point (forward-pass model,
 /// `InferenceSession`, CLI): a SILICON engine containing GLM-5.3-Flash ops
 /// must not load any of their tables from a borrowed source. Other models

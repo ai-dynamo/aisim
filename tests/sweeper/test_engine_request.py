@@ -25,6 +25,8 @@ CONTROLS = {
     "moe_kernel_source": "sglang_flashinfer_trtllm_moe",
     "linear_attention_prefill_backend": "flashinfer",
     "linear_attention_decode_backend": "triton",
+    "linear_attention_verify_backend": "flashinfer",
+    "linear_attention_replayssm_spec": True,
     "attention_backend": "fa3",
     "gemm_quant_mode": "fp8",
     "moe_quant_mode": "fp8",

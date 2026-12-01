@@ -89,6 +89,8 @@ _TOP_PASSTHROUGH: frozenset[str] = frozenset(
         "moe_kernel_source",
         "linear_attention_prefill_backend",
         "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
         "wideep_num_slots",
     }
 )
@@ -103,6 +105,8 @@ _CONFIG_SCALARS: frozenset[str] = frozenset(
         "moe_kernel_source",
         "linear_attention_prefill_backend",
         "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
         "wideep_num_slots",
     }
 )

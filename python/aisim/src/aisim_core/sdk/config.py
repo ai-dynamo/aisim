@@ -46,7 +46,7 @@ def normalize_kernel_source(value: str | None, field_name: str) -> str | None:
 
 
 def normalize_linear_attention_backend(value: str | None, field_name: str) -> str | None:
-    """Validate an optional SGLang ``--linear-attn-{prefill,decode}-backend`` lane selector.
+    """Validate an optional SGLang ``--linear-attn-{prefill,decode,verify}-backend`` lane selector.
 
     The lane names and their semantics are owned by the Rust core
     (``StateSpaceTable::gdn_lane``); every Python surface validates here.
@@ -58,6 +58,17 @@ def normalize_linear_attention_backend(value: str | None, field_name: str) -> st
     if value not in LINEAR_ATTENTION_BACKENDS:
         choices = ", ".join(repr(choice) for choice in LINEAR_ATTENTION_BACKENDS)
         raise ValueError(f"{field_name} must be one of {choices} or None, got {value!r}.")
+    return value
+
+
+def normalize_linear_attention_replayssm_spec(value: bool) -> bool:
+    """Validate the SGLang ``--enable-linear-replayssm-spec`` switch, a real ``bool``.
+
+    The Rust core owns its semantics and backend check; Python only keeps a
+    non-boolean (``1``, ``"true"``) from reaching the wire.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(f"linear_attention_replayssm_spec must be a boolean, got {value!r}.")
     return value
 
 
@@ -176,6 +187,14 @@ class ModelConfig:
     # state dtype. Explicit values require backend=sglang and a GDN model.
     linear_attention_prefill_backend: str | None = field(default=None, kw_only=True)
     linear_attention_decode_backend: str | None = field(default=None, kw_only=True)
+    # SGLang ``--linear-attn-verify-backend`` (the MTP target-verify lane of
+    # Gated DeltaNet layers, "triton" | "flashinfer") and
+    # ``--enable-linear-replayssm-spec`` (ReplaySSM fold-every-commit verify).
+    # ``None`` / ``False`` keep SGLang's defaults; an unset verify lane follows
+    # the decode lane. Explicit values require backend=sglang and a GDN model;
+    # the Rust engine validates them and carries them in EngineConfig.
+    linear_attention_verify_backend: str | None = field(default=None, kw_only=True)
+    linear_attention_replayssm_spec: bool = field(default=False, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks
@@ -223,6 +242,12 @@ class ModelConfig:
         )
         self.linear_attention_decode_backend = normalize_linear_attention_backend(
             self.linear_attention_decode_backend, "linear_attention_decode_backend"
+        )
+        self.linear_attention_verify_backend = normalize_linear_attention_backend(
+            self.linear_attention_verify_backend, "linear_attention_verify_backend"
+        )
+        self.linear_attention_replayssm_spec = normalize_linear_attention_replayssm_spec(
+            self.linear_attention_replayssm_spec
         )
 
     def resolve_moe_parallelism(self) -> tuple[int, int]:

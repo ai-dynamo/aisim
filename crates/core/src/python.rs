@@ -417,6 +417,10 @@ struct AicTimingConfig {
     #[serde(default)]
     linear_attention_decode_backend: Option<String>,
     #[serde(default)]
+    linear_attention_verify_backend: Option<String>,
+    #[serde(default)]
+    linear_attention_replayssm_spec: bool,
+    #[serde(default)]
     moe_backend: Option<String>,
     #[serde(default)]
     enable_eplb: bool,
@@ -522,6 +526,8 @@ impl AicTimingConfig {
             moe_kernel_source: self.moe_kernel_source.clone(),
             linear_attention_prefill_backend: self.linear_attention_prefill_backend.clone(),
             linear_attention_decode_backend: self.linear_attention_decode_backend.clone(),
+            linear_attention_verify_backend: self.linear_attention_verify_backend.clone(),
+            linear_attention_replayssm_spec: self.linear_attention_replayssm_spec,
             enable_shared_layer: self.enable_shared_layer,
             strict_provenance: self.strict_provenance,
             encoder_parallel: self.encoder_parallel,
@@ -6433,17 +6439,26 @@ mod tests {
                 .linear_attention_prefill_backend
                 .is_none()
         );
+        let request = config
+            .estimator_request(ForwardPassWorkerType::Aggregated)
+            .unwrap();
+        assert!(request.linear_attention_verify_backend.is_none());
+        assert!(!request.linear_attention_replayssm_spec);
         config.linear_attention_prefill_backend = Some("flashinfer".into());
         config.linear_attention_decode_backend = Some("triton".into());
+        config.linear_attention_verify_backend = Some("flashinfer".into());
+        config.linear_attention_replayssm_spec = true;
         let request = config
             .estimator_request(ForwardPassWorkerType::Aggregated)
             .unwrap();
         assert_eq!(
             (
                 request.linear_attention_prefill_backend.as_deref(),
-                request.linear_attention_decode_backend.as_deref()
+                request.linear_attention_decode_backend.as_deref(),
+                request.linear_attention_verify_backend.as_deref(),
+                request.linear_attention_replayssm_spec,
             ),
-            (Some("flashinfer"), Some("triton"))
+            (Some("flashinfer"), Some("triton"), Some("flashinfer"), true)
         );
     }
 
@@ -7833,6 +7848,8 @@ mod tests {
             moe_kernel_source: None,
             linear_attention_prefill_backend: None,
             linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
             enable_shared_layer: None,
             strict_provenance: false,
             systems_path: None,

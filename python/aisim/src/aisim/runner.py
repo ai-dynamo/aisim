@@ -111,6 +111,8 @@ _AIC_TIMING_FIELD_ALIASES = {
     "moe_kernel_source": ("moe_kernel_source", "aic_moe_kernel_source"),
     "linear_attention_prefill_backend": ("linear_attention_prefill_backend", "aic_linear_attention_prefill_backend"),
     "linear_attention_decode_backend": ("linear_attention_decode_backend", "aic_linear_attention_decode_backend"),
+    "linear_attention_verify_backend": ("linear_attention_verify_backend", "aic_linear_attention_verify_backend"),
+    "linear_attention_replayssm_spec": ("linear_attention_replayssm_spec", "aic_linear_attention_replayssm_spec"),
     "attention_backend": ("aic_attention_backend",),
     "enable_eplb": ("aic_enable_eplb",),
     "wideep_num_slots": ("aic_wideep_num_slots",),
@@ -123,7 +125,12 @@ _AIC_TIMING_FIELD_ALIASES = {
 _AIC_FORWARD_MODELS = frozenset({"op_level", "fpm"})
 # Optional kernel selectors whose explicit null aliases mean "unset".
 _OPTIONAL_AIC_SELECTORS = frozenset(
-    {"moe_kernel_source", "linear_attention_prefill_backend", "linear_attention_decode_backend"}
+    {
+        "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+    }
 )
 
 
@@ -1159,7 +1166,13 @@ def _pop_aic_timing_overrides(rank: dict[str, JSONValue], role: str) -> dict[str
             from aisim_core.sdk.fpm_profile import load_fpm_profile
 
             value = load_fpm_profile(value).model_dump(mode="json")
-        elif target in {"enable_eplb", "decoder_replay", "enable_shared_layer", "strict_provenance"}:
+        elif target in {
+            "enable_eplb",
+            "decoder_replay",
+            "enable_shared_layer",
+            "strict_provenance",
+            "linear_attention_replayssm_spec",
+        }:
             if not isinstance(value, bool):
                 raise ValueError(f"engine provider {role} {target} must be a boolean")
         elif not isinstance(value, str) or not value:

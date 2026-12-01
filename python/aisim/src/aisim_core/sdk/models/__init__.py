@@ -230,8 +230,14 @@ def get_model(
         )
     if getattr(model_config, "fpm_fmha_quant_mode", None) is not None and forward_model != "fpm":
         raise InvalidEngineConfigurationError("fpm_fmha_quant_mode requires forward_model='fpm'")
-    for field, _phase in _LINEAR_ATTENTION_PHASES:
-        if getattr(model_config, field, None) is None:
+    # The Rust engine checks that a set verify selector's graph has a GDN
+    # generation operator.
+    for field in (
+        *(name for name, _phase in _LINEAR_ATTENTION_PHASES),
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+    ):
+        if getattr(model_config, field, None) in (None, False):
             continue
         if backend_name != "sglang":
             raise InvalidEngineConfigurationError(f"{field} requires backend=sglang")

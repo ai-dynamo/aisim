@@ -147,9 +147,12 @@ impl GdnAliasProfile {
     }
 }
 
-/// The values of the SGLang `--linear-attn-prefill-backend` and
-/// `--linear-attn-decode-backend` selectors AISim models
-/// (`linear_attention_prefill_backend` / `linear_attention_decode_backend`).
+/// The values of the SGLang `--linear-attn-prefill-backend`,
+/// `--linear-attn-decode-backend` and `--linear-attn-verify-backend` selectors
+/// AISim models (`linear_attention_prefill_backend`,
+/// `linear_attention_decode_backend`, `linear_attention_verify_backend`).
+/// SGLang's verify selector also accepts the KDA-only `nv_cutedsl`, which no
+/// GDN lane uses.
 pub const LINEAR_ATTENTION_BACKENDS: [&str; 2] = ["triton", "flashinfer"];
 
 /// One SGLang GDN kernel lane: the backend that runs the context scan or the
@@ -196,6 +199,33 @@ pub fn validate_linear_attention_backend(
         return Err(AicError::InvalidEngineConfig(format!(
             "{field} requires backend=sglang"
         )));
+    }
+    Ok(())
+}
+
+/// Validate the engine-wide SGLang `--enable-linear-replayssm-spec` switch
+/// (`linear_attention_replayssm_spec`): only SGLang has it.
+///
+/// SGLang v0.5.23 `handle_linear_attn_backend`
+/// (srt/arg_groups/attention_hook.py:450-525) also refuses it with an EAGLE
+/// tree draft (`--speculative-eagle-topk` > 1), with a decode backend other
+/// than Triton or FlashInfer, with `--enable-linear-replayssm` and on a PD
+/// prefill server, and defaults an unset `--mamba-ssm-dtype` to float32.
+/// AISim's MTP is a linear chain, its decode lanes are Triton or
+/// FlashInfer, and it does not model `--enable-linear-replayssm`. The field is
+/// engine-wide, so a disaggregated prefill worker carries it although its
+/// server never verifies; the deployment generator renders the flag on the
+/// workers that run verify only. As for every GDN lane, AISim reads the
+/// model's resolved `mamba_ssm_dtype`, assuming the deployment's
+/// `--mamba-ssm-dtype` matches it.
+pub fn validate_linear_attention_replayssm_spec(
+    enabled: bool,
+    sglang: bool,
+) -> Result<(), AicError> {
+    if enabled && !sglang {
+        return Err(AicError::InvalidEngineConfig(
+            "linear_attention_replayssm_spec requires backend=sglang".into(),
+        ));
     }
     Ok(())
 }
@@ -582,6 +612,46 @@ impl StateSpaceTable {
         Ok(lane.and_then(|lane| {
             sglang_lane_label(kernel_source, phase, lane).map(|label| (lane, label))
         }))
+    }
+
+    /// SGLang's refusal of an explicit `--linear-attn-verify-backend
+    /// flashinfer` on SM major >= 10 unless the SSM state is bfloat16
+    /// (v0.5.23 `handle_linear_attn_backend`,
+    /// srt/arg_groups/attention_hook.py:347-377), the verify twin of the
+    /// decode check in [`Self::gdn_lane`]. `requested` is
+    /// `linear_attention_verify_backend` and `mamba_ssm_dtype` the state of a
+    /// generation-phase GDN layer. An unset verify lane follows a FlashInfer
+    /// decode lane in SGLang, which the decode check already covers. SGLang
+    /// compares the `--mamba-ssm-dtype` server flag; like the decode check,
+    /// AISim compares the model's resolved dtype. No other backend has the
+    /// selector.
+    pub fn validate_gdn_verify_lane(
+        &self,
+        requested: Option<&str>,
+        mamba_ssm_dtype: &str,
+    ) -> Result<(), AicError> {
+        const FIELD: &str = "linear_attention_verify_backend";
+        let Some(requested) = requested
+            .map(|value| GdnLane::parse(FIELD, value))
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        let Some(facts) = self.sglang_gdn_lanes else {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "{FIELD} requires backend=sglang"
+            )));
+        };
+        if requested == GdnLane::FlashInfer
+            && mamba_ssm_dtype != "bfloat16"
+            && facts.sm_major.is_some_and(|major| major >= 10)
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "{FIELD}=\"flashinfer\" on SM100+ requires mamba_ssm_dtype bfloat16, \
+                 got {mamba_ssm_dtype:?} (SGLang refuses the same deployment)"
+            )));
+        }
+        Ok(())
     }
 
     /// GDN latency for a layer instance. Same engine resolution as Mamba2

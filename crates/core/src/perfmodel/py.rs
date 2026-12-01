@@ -1241,6 +1241,8 @@ struct EngineBuildRequest {
     moe_kernel_source: Option<String>,
     linear_attention_prefill_backend: Option<String>,
     linear_attention_decode_backend: Option<String>,
+    linear_attention_verify_backend: Option<String>,
+    linear_attention_replayssm_spec: bool,
     nextn: u32,
     speculation: Option<crate::ForwardPassSpeculationConfig>,
     kv_block_size: Option<u32>,
@@ -1304,6 +1306,8 @@ impl AicEngineBuilder {
                 moe_kernel_source: None,
                 linear_attention_prefill_backend: None,
                 linear_attention_decode_backend: None,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
                 nextn: 0,
                 speculation: None,
                 kv_block_size: None,
@@ -1466,6 +1470,18 @@ impl AicEngineBuilder {
         self
     }
 
+    /// Select the SGLang GDN MTP verify kernel lane (`"triton"` or `"flashinfer"`).
+    pub fn linear_attention_verify_backend(mut self, value: impl Into<String>) -> Self {
+        self.request.linear_attention_verify_backend = Some(value.into());
+        self
+    }
+
+    /// Enable SGLang's ReplaySSM spec-verify (`--enable-linear-replayssm-spec`).
+    pub fn linear_attention_replayssm_spec(mut self, enabled: bool) -> Self {
+        self.request.linear_attention_replayssm_spec = enabled;
+        self
+    }
+
     /// Configure speculative decoding.
     pub fn speculative_decoding(mut self, nextn: u32) -> Self {
         self.request.nextn = nextn;
@@ -1508,6 +1524,8 @@ mod builder_tests {
         assert!(builder.request.moe_kernel_source.is_none());
         assert!(builder.request.linear_attention_prefill_backend.is_none());
         assert!(builder.request.linear_attention_decode_backend.is_none());
+        assert!(builder.request.linear_attention_verify_backend.is_none());
+        assert!(!builder.request.linear_attention_replayssm_spec);
         assert!(builder.request.kv_block_size.is_none());
         assert!(builder.request.fpm_parquet_path.is_none());
         assert!(builder.request.database_mode.is_none());
@@ -1528,6 +1546,8 @@ mod builder_tests {
             .moe_kernel_source("sglang_flashinfer_trtllm_moe")
             .linear_attention_prefill_backend("flashinfer")
             .linear_attention_decode_backend("triton")
+            .linear_attention_verify_backend("flashinfer")
+            .linear_attention_replayssm_spec(true)
             .database_mode(DatabaseMode::Empirical)
             .shared_layer(true)
             .transfer_policy(vec!["xshape".to_owned(), "xquant".to_owned()])
@@ -1552,9 +1572,11 @@ mod builder_tests {
         assert_eq!(
             (
                 builder.request.linear_attention_prefill_backend.as_deref(),
-                builder.request.linear_attention_decode_backend.as_deref()
+                builder.request.linear_attention_decode_backend.as_deref(),
+                builder.request.linear_attention_verify_backend.as_deref(),
+                builder.request.linear_attention_replayssm_spec,
             ),
-            (Some("flashinfer"), Some("triton"))
+            (Some("flashinfer"), Some("triton"), Some("flashinfer"), true)
         );
         assert_eq!(builder.request.database_mode.as_deref(), Some("EMPIRICAL"));
         assert_eq!(builder.request.shared_layer, Some(true));
@@ -1750,6 +1772,12 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         }
         if let Some(value) = request.linear_attention_decode_backend.as_deref() {
             kwargs.set_item("linear_attention_decode_backend", value)?;
+        }
+        if let Some(value) = request.linear_attention_verify_backend.as_deref() {
+            kwargs.set_item("linear_attention_verify_backend", value)?;
+        }
+        if request.linear_attention_replayssm_spec {
+            kwargs.set_item("linear_attention_replayssm_spec", true)?;
         }
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("fpm_profile", request.fpm_profile.as_deref())?;
@@ -1964,6 +1992,8 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         moe_kernel_source: config.moe_kernel_source.clone(),
         linear_attention_prefill_backend: config.linear_attention_prefill_backend.clone(),
         linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
+        linear_attention_verify_backend: config.linear_attention_verify_backend.clone(),
+        linear_attention_replayssm_spec: config.linear_attention_replayssm_spec,
         nextn: config.nextn,
         speculation: config.speculation.clone(),
         kv_block_size: config.kv_block_size,
@@ -2131,6 +2161,8 @@ fn engine_build_request(
         moe_kernel_source: config.moe_kernel_source.clone(),
         linear_attention_prefill_backend: config.linear_attention_prefill_backend.clone(),
         linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
+        linear_attention_verify_backend: config.linear_attention_verify_backend.clone(),
+        linear_attention_replayssm_spec: config.linear_attention_replayssm_spec,
         nextn,
         speculation: None,
         kv_block_size: config.kv_block_size,
@@ -2479,6 +2511,8 @@ impl PyForwardPassPerfModel {
             moe_kernel_source: request.moe_kernel_source,
             linear_attention_prefill_backend: request.linear_attention_prefill_backend,
             linear_attention_decode_backend: request.linear_attention_decode_backend,
+            linear_attention_verify_backend: request.linear_attention_verify_backend,
+            linear_attention_replayssm_spec: request.linear_attention_replayssm_spec,
             enable_shared_layer: request.shared_layer,
             strict_provenance: legacy.strict_provenance,
             encoder_parallel: None,
@@ -3048,6 +3082,8 @@ mod tests {
             moe_kernel_source: None,
             linear_attention_prefill_backend: None,
             linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
             kv_block_size: None,
             parallel: ParallelMapping {
                 dcp_size: None,

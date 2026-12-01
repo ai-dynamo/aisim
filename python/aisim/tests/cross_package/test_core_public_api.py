@@ -105,6 +105,8 @@ def test_stable_function_signatures() -> None:
         "moe_kernel_source: 'str | None' = None, "
         "linear_attention_prefill_backend: 'str | None' = None, "
         "linear_attention_decode_backend: 'str | None' = None, "
+        "linear_attention_verify_backend: 'str | None' = None, "
+        "linear_attention_replayssm_spec: 'bool' = False, "
         "moe_backend: 'str | None' = None, enable_eplb: 'bool' = False, wideep_num_slots: 'int | None' = None, "
         "nextn: 'int' = 0, "
         "speculation: 'dict | None' = None, "

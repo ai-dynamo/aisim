@@ -431,6 +431,15 @@ pub struct ForwardPassPerfModelConfig {
     /// `linear_attention_prefill_backend`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_attention_decode_backend: Option<String>,
+    /// SGLang `--linear-attn-verify-backend`, the MTP target-verify lane of
+    /// Gated DeltaNet layers: `"triton"` or `"flashinfer"`. `None` keeps
+    /// SGLang's own default, which follows the decode lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_attention_verify_backend: Option<String>,
+    /// SGLang `--enable-linear-replayssm-spec`: ReplaySSM fold-every-commit
+    /// target verify for Gated DeltaNet layers. `false` is SGLang's default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linear_attention_replayssm_spec: bool,
     #[serde(default)]
     pub moe_backend: Option<String>,
     #[serde(default)]
@@ -539,6 +548,8 @@ impl ForwardPassPerfModelConfig {
             moe_kernel_source: None,
             linear_attention_prefill_backend: None,
             linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
             enable_shared_layer: None,
             strict_provenance: false,
             encoder_parallel: None,
@@ -571,12 +582,14 @@ impl ForwardPassPerfModelConfig {
         .collect()
     }
 
-    /// Whether an explicit SGLang linear-attention lane is selected. Whole-
-    /// forward FPM data does not record the GDN kernel lane, so
-    /// interpolation cannot represent one.
+    /// Whether an explicit SGLang linear-attention lane or ReplaySSM verify
+    /// is selected. Whole-forward FPM data records neither, so interpolation
+    /// cannot represent one.
     pub(crate) fn has_linear_attention_backend(&self) -> bool {
         self.linear_attention_prefill_backend.is_some()
             || self.linear_attention_decode_backend.is_some()
+            || self.linear_attention_verify_backend.is_some()
+            || self.linear_attention_replayssm_spec
     }
 
     pub fn candidate_modes(&self) -> Vec<EstimationMode> {
@@ -890,8 +903,9 @@ impl ForwardPassPerfModelConfig {
             && self.has_linear_attention_backend()
         {
             return Err(invalid_config(
-                "AFD does not support linear_attention_prefill_backend or \
-                 linear_attention_decode_backend overrides",
+                "AFD does not support linear_attention_prefill_backend, \
+                 linear_attention_decode_backend, linear_attention_verify_backend or \
+                 linear_attention_replayssm_spec overrides",
             ));
         }
         if let Some(location) = self.afd_routing_location {
@@ -1035,6 +1049,10 @@ impl ForwardPassPerfModelConfig {
                 "linear_attention_decode_backend",
                 &self.linear_attention_decode_backend,
             ),
+            (
+                "linear_attention_verify_backend",
+                &self.linear_attention_verify_backend,
+            ),
         ] {
             crate::perf_database::state_space::validate_linear_attention_backend(
                 field,
@@ -1046,6 +1064,14 @@ impl ForwardPassPerfModelConfig {
                 other => other,
             })?;
         }
+        crate::perf_database::state_space::validate_linear_attention_replayssm_spec(
+            self.linear_attention_replayssm_spec,
+            self.backend == BackendKind::Sglang,
+        )
+        .map_err(|error| match error {
+            AicError::InvalidEngineConfig(message) => invalid_config(message),
+            other => other,
+        })?;
         if (self.estimation_mode == EstimationMode::FpmInterpolation || self.fpm_profile.is_some())
             && (self.enable_eplb
                 || self.moe_kernel_source.is_some()
@@ -1063,8 +1089,9 @@ impl ForwardPassPerfModelConfig {
             && self.has_linear_attention_backend()
         {
             return Err(invalid_config(
-                "fpm_interpolation does not support linear_attention_prefill_backend or \
-                 linear_attention_decode_backend overrides",
+                "fpm_interpolation does not support linear_attention_prefill_backend, \
+                 linear_attention_decode_backend, linear_attention_verify_backend or \
+                 linear_attention_replayssm_spec overrides",
             ));
         }
         if self.nextn > 5 {
@@ -1993,10 +2020,106 @@ mod tests {
     }
 
     #[test]
+    fn linear_attention_verify_selectors_round_trip_and_stay_out_when_unset() {
+        // Unset (and an explicit `false`) read as SGLang's defaults and stay
+        // out of the saved configuration; the verify lane is never resolved.
+        for unset in [
+            serde_json::json!({"backend": "sglang"}),
+            serde_json::json!({
+                "backend": "sglang",
+                "linear_attention_verify_backend": null,
+                "linear_attention_replayssm_spec": false
+            }),
+        ] {
+            let default = config(unset);
+            assert_eq!(default.linear_attention_verify_backend, None);
+            assert!(!default.linear_attention_replayssm_spec);
+            default.validate().unwrap();
+            let wire = serde_json::to_value(&default).unwrap();
+            assert!(wire.get("linear_attention_verify_backend").is_none());
+            assert!(wire.get("linear_attention_replayssm_spec").is_none());
+        }
+
+        for verify in ["triton", "flashinfer"] {
+            let pinned = config(serde_json::json!({
+                "backend": "sglang",
+                "linear_attention_verify_backend": verify,
+                "linear_attention_replayssm_spec": true
+            }));
+            pinned.validate().unwrap();
+            let wire = serde_json::to_value(&pinned).unwrap();
+            assert_eq!(wire["linear_attention_verify_backend"], verify);
+            assert_eq!(wire["linear_attention_replayssm_spec"], true);
+            let round_trip: ForwardPassPerfModelConfig = serde_json::from_value(wire).unwrap();
+            assert_eq!(round_trip, pinned);
+        }
+        // The switch is a boolean, not a lane name.
+        let error = serde_json::from_value::<ForwardPassPerfModelConfig>(serde_json::json!({
+            "model": "model", "system": "system", "backend": "sglang",
+            "worker_type": "decode", "linear_attention_replayssm_spec": "triton"
+        }))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("linear_attention_replayssm_spec"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn linear_attention_replayssm_spec_requires_sglang() {
+        config(serde_json::json!({
+            "backend": "sglang", "linear_attention_replayssm_spec": true
+        }))
+        .validate()
+        .unwrap();
+        for backend in ["vllm", "trtllm"] {
+            // `false` is the default every backend accepts.
+            config(serde_json::json!({
+                "backend": backend, "linear_attention_replayssm_spec": false
+            }))
+            .validate()
+            .unwrap();
+            let cfg = config(serde_json::json!({
+                "backend": backend, "linear_attention_replayssm_spec": true
+            }));
+            assert_eq!(
+                cfg.clone().validate().unwrap_err().to_string(),
+                "invalid engine config: invalid forward pass perf model config: \
+                 linear_attention_replayssm_spec requires backend=sglang"
+            );
+            for mode in [EstimationMode::Auto, EstimationMode::FpmRegression] {
+                let mut cfg = cfg.clone();
+                cfg.estimation_mode = mode;
+                let error = crate::ForwardPassPerfModel::best_available(cfg).unwrap_err();
+                assert!(
+                    error.to_string().contains("requires backend=sglang"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn linear_attention_lanes_are_validated_before_estimator_selection() {
+        // SGLang's verify selector also takes the KDA-only nv_cutedsl.
+        let error = config(serde_json::json!({
+            "backend": "sglang", "linear_attention_verify_backend": "nv_cutedsl"
+        }))
+        .validate()
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "unsupported linear_attention_verify_backend \"nv_cutedsl\"; \
+                 expected one of triton, flashinfer"
+            ),
+            "{error}"
+        );
         for field in [
             "linear_attention_prefill_backend",
             "linear_attention_decode_backend",
+            "linear_attention_verify_backend",
         ] {
             for value in ["triton", "flashinfer"] {
                 config(serde_json::json!({"backend": "sglang", field: value}))
@@ -2043,35 +2166,49 @@ mod tests {
             serde_json::json!({"afd_pool_role": "a"}),
             serde_json::json!({"afd_routing_location": "a"}),
         ] {
-            let mut value = serde_json::json!({
-                "backend": "sglang", "linear_attention_decode_backend": "triton"
-            });
-            value
-                .as_object_mut()
-                .unwrap()
-                .extend(afd.as_object().unwrap().clone());
-            let error = config(value).validate().unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("AFD does not support linear_attention"),
-                "{error}"
-            );
+            for selector in [
+                serde_json::json!({"linear_attention_decode_backend": "triton"}),
+                serde_json::json!({"linear_attention_verify_backend": "triton"}),
+                serde_json::json!({"linear_attention_replayssm_spec": true}),
+            ] {
+                let mut value = serde_json::json!({"backend": "sglang"});
+                let object = value.as_object_mut().unwrap();
+                object.extend(selector.as_object().unwrap().clone());
+                object.extend(afd.as_object().unwrap().clone());
+                let error = config(value).validate().unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("AFD does not support linear_attention"),
+                    "{error}"
+                );
+            }
         }
     }
 
     #[test]
     fn interpolation_rejects_linear_attention_lanes_before_fallback() {
         for fallback in ["deny", "allow"] {
-            for field in [
-                "linear_attention_prefill_backend",
-                "linear_attention_decode_backend",
+            for (field, value) in [
+                (
+                    "linear_attention_prefill_backend",
+                    serde_json::json!("flashinfer"),
+                ),
+                (
+                    "linear_attention_decode_backend",
+                    serde_json::json!("flashinfer"),
+                ),
+                (
+                    "linear_attention_verify_backend",
+                    serde_json::json!("flashinfer"),
+                ),
+                ("linear_attention_replayssm_spec", serde_json::json!(true)),
             ] {
                 let cfg = config(serde_json::json!({
                     "backend": "sglang",
                     "estimation_mode": "fpm_interpolation",
                     "fallback_policy": fallback,
-                    field: "flashinfer"
+                    field: value
                 }));
                 let error = crate::ForwardPassPerfModel::best_available(cfg).unwrap_err();
                 assert!(

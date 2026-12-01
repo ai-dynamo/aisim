@@ -253,6 +253,20 @@ parameters:
   sglang: linear-attn-decode-backend
   trtllm: null
 
+# SGLang MTP verify selectors (Task linear_attention_verify_backend and
+# linear_attention_replayssm_spec). SGLang has both flags from 0.5.17; the
+# templates render them from cli_args.0.5.17.j2 on, and rendering rejects a set
+# value on an older template or another backend (generator/linear_attention.py).
+- param_key: linear_attention_verify_backend
+  vllm: null
+  sglang: linear-attn-verify-backend
+  trtllm: null
+
+- param_key: linear_attention_replayssm_spec
+  vllm: null
+  sglang: enable-linear-replayssm-spec
+  trtllm: null
+
 - param_key: elastic_ep_backend
   vllm: null
   sglang: elastic-ep-backend
