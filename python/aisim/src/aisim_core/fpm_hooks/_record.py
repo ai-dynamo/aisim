@@ -129,7 +129,14 @@ def main(argv: list[str]) -> int:
         # The sidecar describes one run; appending would leave it covering only part of the file.
         parser.error(f"{args.output} already has records; use a new --output per capture run")
     started = time.time()
-    summary: dict[str, Any] = {}
+    # Defaults first: a failure opening the output must still leave a complete sidecar.
+    summary: dict[str, Any] = {
+        "messages": 0,
+        "undecodable": 0,
+        "first_sequence": None,
+        "last_sequence": None,
+        "gaps": [],
+    }
     failure: BaseException | None = None
     try:
         with args.output.open("ab", buffering=1 << 20) as out:

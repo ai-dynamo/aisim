@@ -887,3 +887,31 @@ def test_record_cli_writes_an_incomplete_summary_when_capture_fails(tmp_path, mo
             signal.signal(sig, handler)
     summary = json.loads((tmp_path / "fpm.jsonl.summary.json").read_text())
     assert summary["complete"] is False and summary["messages"] == 1 and "zmq failed" in summary["error"]
+
+
+def test_record_cli_propagates_an_unwritable_output_and_marks_the_summary_incomplete(tmp_path, monkeypatch):
+    import json
+    import signal
+    from pathlib import Path
+
+    from aisim_core.fpm_hooks import __main__ as cli
+
+    out = tmp_path / "fpm.jsonl"
+    out.write_bytes(b"")
+    real_open = Path.open
+
+    def deny(self, mode="r", *args, **kwargs):
+        if self == out:
+            raise PermissionError("read-only")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny)
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(PermissionError):
+            cli.main(["record", "--endpoint", "ipc:///x", "--output", str(out)])
+    finally:
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+    summary = json.loads((tmp_path / "fpm.jsonl.summary.json").read_text())
+    assert summary["complete"] is False and summary["messages"] == 0 and "read-only" in summary["error"]
