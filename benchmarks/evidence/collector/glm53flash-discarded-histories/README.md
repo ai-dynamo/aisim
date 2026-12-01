@@ -1,0 +1,51 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# GLM discarded prefill histories
+
+The vLLM GLM-5.3-Flash collector records chunks and prompt-length variance for a discarded prefill. Several requests can share the same offsets. These controls test whether one set of requests can account for the recorded forwards before the collector publishes a timing row.
+
+| Control | Base `b7bd9b984` | Source `096914a8f` | Installed wheel `096914a8f` |
+| --- | ---: | ---: | ---: |
+| 75 feasible synthetic histories, rows published | 75 | 75 | 75 |
+| 37 impossible synthetic histories, rows published | 37 | 0 | 0 |
+| Archived rank medians recovered | 15 | 15 | 15 |
+| Archived bundles eligible for formal publication | 0 of 6 | 0 of 6 | 0 of 6 |
+
+Each case has a stable ID, scenario, per-forward variance, expected result and three observed results. The scenario gives the prompt lengths, seeded prefix lengths and every dispatch’s list of `[start, width]` token pairs. The result keys resolve to the full rejection reason or the measured fixture row’s checksum, latency and column count. The 75 preserved rows have identical checksums on all three runs. The fixture supplies the synthetic 10.1 ms latency. [Complete comparison](comparison.json).
+
+The four-request oracle enumerates labelled assignments and checks each forward’s population variance. Its independent 32-request controls use a known assignment and two continuation offsets that only the first cohort can reach. The small perturbation case exercises the writer's floating-point variance tolerance. [Reproduction script](replay.py) · [Dynamo population variance](https://github.com/ai-dynamo/dynamo/blob/9abd2ef0d908c4bb323e1b8956ea76a5772a1d41/components/src/dynamo/common/forward_pass_metrics.py#L48-L81).
+
+## Run the synthetic controls
+
+Use Python 3.12 with the project’s runtime and developer test dependencies. The checkout supplies the public producer-shaped test fixture. For the wheel run, use a separate environment containing the wheel built from the reviewed revision. Set `wheel_python` to the Python executable in that environment and `base_checkout` to a checkout of the recorded base revision. Run these commands from the repository root. [Development environment](../../../../DEVELOPMENT.md) · [GLM test fixture](../../../../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py).
+
+```sh
+runner=benchmarks/evidence/collector/glm53flash-discarded-histories/replay.py
+python "$runner" --checkout . --compare source --output source.json
+"$wheel_python" "$runner" --checkout . --installed --compare wheel --output wheel.json
+python "$runner" --checkout "$base_checkout" --compare base --output base.json
+```
+
+The source run checks the collector loaded from the specified checkout, and the installed run checks the wheel implementation. The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Omit `--compare` when collecting results for another revision. The output records the loaded validator’s SHA-256.
+
+## Archived measurements
+
+The file records both SHA-256 digests for every original rank and repetition sidecar. Each of its 15 rows lists the benchmark ID, phase and three measured values in seconds. The rank validator accepted all 15 records. Recomputing the upper median of the producer-selected raw samples reproduced every retained wall time. The comparisons used the original six rank files from vLLM 0.33.0. [Measured values and SHA-256 digests](comparison.json).
+
+The archived plans name GB300. The ranks report GLM-5.3-Flash, vLLM 0.33.0, Dynamo 1.7.0.dev20261109, FP8 weights and KV cache, BF16 model dtype, TP4, PP1, DP1 and prefill/decode CP1. Expert parallelism was disabled. The measured times cover the scheduler’s whole-forward wall interval on DP rank 0. The configured bounds were 8,192 scheduled tokens and 256 requests. The attention backend was unresolved in these rank files. Total job GPU-seconds and setup and teardown times are unknown.
+
+Each run used synthetic tokens with seed 53 and prefix caching enabled. Each of the three prefill files contains single-request points with (new, cached) lengths of (64, 0), (64, 2,176) and (4,352, 2,176). The first two points use 64-token piecewise graph captures. The third uses eager execution. Each decode file contains full graph captures of sizes 1 and 2 with total KV reads of 4,096 and 8,192 tokens. Each point recorded five warmups and ten measurements. The upper median uses measurements 2 through 10. The six discarded attempts contribute zero timing samples.
+
+All six full collection bundles reached the same producer-manifest check on the base, source and wheel. Their recorded runtime manifest was `e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454`. Formal publication requires `8255d36806bfbcd757d0265eb507b2d8e3267a348acaafcba3be0226cfeebb10`.
+
+The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The importer expects the original collection layout, including each plan and pod provenance file. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
+
+With archive results in all three output files, regenerate the recorded comparison. The manifest contains the full base and source commit IDs, the source validator digest and the release wheel digest. The latter identifies the tested macOS wheel.
+
+```sh
+python "$runner" --assemble base.json source.json wheel.json --output regenerated.json
+cmp regenerated.json "$(dirname "$runner")/comparison.json"
+```

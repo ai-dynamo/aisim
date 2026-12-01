@@ -1,0 +1,359 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Replay the discarded GLM prefill controls and, when available, the archived rank inputs."""
+
+import argparse
+import hashlib
+import itertools
+import json
+import math
+import statistics
+import sys
+from copy import deepcopy
+from dataclasses import fields
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def oracle(scene, variances):
+    """Enumerate labelled four-request schedules, independently of the importer."""
+    prompts = scene["prompts"]
+    seeds = scene["seeds"]
+    steps = scene["dispatch_chunks"]
+    if len(prompts) == 32:
+        # Only the first 16 requests reach offsets 16 and 32. The same 16 must leave each.
+        assert prompts == list(range(100, 225, 4)) and seeds == [0] * 32
+        assert steps == [
+            [[0, 16]] * 16,
+            [[0, 96]] * 16,
+            [[16, 16]] * 16,
+            [[32, 64]] * 16,
+            [[96, p - 96] for p in prompts],
+        ]
+        outside = prompts[:8] + prompts[-8:]
+        witness = [outside, prompts[8:-8], outside, outside, prompts]
+        if all(
+            math.isclose(v, statistics.pvariance(group), rel_tol=1e-9)
+            for v, group in zip(variances, witness, strict=True)
+        ):
+            return True
+        assert not math.isclose(variances[0], variances[2], rel_tol=2e-9)
+        return False
+    assert len(prompts) == 4
+    states = {(-1,) * len(prompts)}
+    for chunks, variance in zip(steps, variances, strict=True):
+        following = set()
+        for slots in itertools.permutations(range(len(prompts)), len(chunks)):
+            if not math.isclose(statistics.pvariance(prompts[i] for i in slots), variance, rel_tol=1e-9):
+                continue
+            for state in states:
+                updated = list(state)
+                for i, (start, width) in zip(slots, chunks, strict=True):
+                    if not (state[i] == start or (state[i] < 0 and start <= seeds[i])) or start + width > prompts[i]:
+                        break
+                    updated[i] = start + width
+                else:
+                    following.add(tuple(updated))
+        states = following
+    return tuple(prompts) in states
+
+
+def prefill_record(root, fixtures, scene):
+    """Use the producer-shaped public fixture and add one discarded attempt."""
+    prompts, seeds = scene["prompts"], scene["seeds"]
+    rows = [[p - s, s] for p, s in zip(prompts, seeds, strict=True)]
+    cell = fixtures.glm_cell("prefill")
+    point = {
+        **(fixtures.PREFILL_CACHED if any(seeds) else fixtures.PREFILL_COLD),
+        "batch_size": len(prompts),
+        "rows": rows,
+        "total_prefill_tokens": sum(p[0] for p in rows),
+        "total_kv_read_tokens": sum(seeds),
+    }
+    payload = fixtures.glm_native_payload("prefill", points=[point])
+    fixtures._glm_producer_shape(root)("prefill", payload)
+    artifact = fixtures.write_glm_rank(fixtures._pod(root, cell), payload)
+    sidecar = artifact.with_suffix(".repetitions.jsonl")
+    record = json.loads(sidecar.read_bytes())
+    dropped = deepcopy(record["repetitions"][0])
+    del dropped["repetition"], dropped["role"]
+    record["rejected_repetitions"] = [dropped]
+    clock = 1795000000000000000
+    bi = record["benchmark_id"]
+    seeded = [i for i, prefix in enumerate(seeds) if prefix]
+    record["seed"] = {
+        "lengths": seeds,
+        "specs": [[[131 * i + 17 * bi, seeds[i]]] for i in seeded],
+        "request_ids": [f"run-seed-{j}" for j in range(len(seeded))],
+        "started_unix_ns": clock,
+    }
+    if seeded:
+        record["seed"].update(completed_unix_ns=clock + 100000, prefill_chunks=[[[0, seeds[i]] for i in seeded]])
+    for attempt, stage in enumerate([dropped, *record["repetitions"]]):
+        start = clock + 1000000 * (1 + attempt)
+        stage.update(attempt=attempt, started_unix_ns=start, ended_unix_ns=start + 300000)
+        for i, (fresh, prefix) in enumerate(rows):
+            token = 131 * i + 17 * bi
+            stage["prompt_specs"][i] = (
+                [[token, prefix], [token + prefix + 1 + 7 * (attempt + 1), fresh]]
+                if prefix
+                else [[token + 53 * attempt, fresh]]
+            )
+            stage["salts"][i] = f"run-p{bi}-s{i}" + ("" if prefix else f"-r{attempt}")
+        stage["request_ids"] = [
+            f"run-r{attempt}-{len(seeded) + attempt * len(prompts) + i}" for i in range(len(prompts))
+        ]
+    (template,) = dropped["fpms"]
+    chunks_by_step = scene["dispatch_chunks"]
+    dropped.update(
+        prefill_chunks=chunks_by_step,
+        fpms=[],
+        dispatches=[],
+        scheduled_token_counts=[],
+        rejection_reason=f"recorded {len(chunks_by_step)} native FPMs, expected 1",
+    )
+    for step, chunks in enumerate(chunks_by_step):
+        event = deepcopy(template)
+        count = sum(width for _, width in chunks)
+        event["scheduled_requests"].update(
+            num_prefill_requests=len(chunks),
+            sum_prefill_tokens=count,
+            sum_prefill_kv_tokens=sum(start for start, _ in chunks),
+        )
+        dispatch = {"runtime_mode": "FULL", "num_unpadded_tokens": count, "num_padded_tokens": count, "num_paddings": 0}
+        sample = event["benchmark_sample"]
+        sample.update(sample_index=step, forward_index=step, cudagraph={"status": "observed", **dispatch})
+        sample["timing"].update(start_monotonic=float(step), end_monotonic=step + event["wall_time"])
+        dropped["fpms"].append(event)
+        dropped["dispatches"].append(dispatch)
+        dropped["scheduled_token_counts"].append(count)
+    return cell, payload, artifact, record
+
+
+def publish(root, fixtures, database, template, case, output):
+    import pyarrow.parquet as pq
+
+    cell, payload, artifact, record = template
+    for event, value in zip(record["rejected_repetitions"][0]["fpms"], case["prefill_length_variances"], strict=True):
+        event["scheduled_requests"]["var_prefill_length"] = value
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    fixtures._rewrite_sidecar(payload, artifact.with_suffix(".repetitions.jsonl"), [line])
+    payload["results"][0]["repetition_evidence_sha256"] = digest(line)
+    artifact.write_text(json.dumps(payload, sort_keys=True))
+    plan = fixtures._glm_plan()
+    try:
+        rows = database.aggregate_cell(plan, cell, root, expected_attempt_id=fixtures.ATTEMPT_ID)
+    except ValueError as exc:
+        return {"reject": str(exc).partition(f": {root}")[0]}
+    assert len(rows) == 1
+    parquet, metadata, skipped = database.write_formal_database(plan, rows, systems_root=output)
+    commit = database.validate_formal_database_commit(parquet, metadata, plan, required_cells=(cell,))
+    assert not skipped and commit["measurement_policy"] == rows[0]["measurement_policy"]
+    assert pq.read_table(parquet).to_pylist() == rows
+    return {
+        "row_sha256": digest(json.dumps(rows, sort_keys=True).encode()),
+        "latency_ms": rows[0]["latency_ms"],
+        "columns": len(rows[0]),
+    }
+
+
+def replay_archives(archive_root, references, database, native):
+    from collector.fpm_forward.runtime_memory import saved_plan_identity
+
+    archive_root = archive_root.resolve()
+    expected = {r["rank_sha256"]: r["sidecar_sha256"] for r in references}
+    results = {}
+    for path in sorted(archive_root.rglob("benchmark.json")):
+        raw = path.read_bytes()
+        identity = digest(raw)
+        if identity not in expected or identity in results:
+            continue
+        sidecar = path.with_suffix(".repetitions.jsonl").read_bytes()
+        rank = json.loads(raw)
+        assert (
+            digest(sidecar) == expected[identity] == rank["input_provenance"]["repetition_evidence_manifest"]["sha256"]
+        )
+        rank_rows = {row["point"]["benchmark_id"]: row for row in rank["results"]}
+        boundary = (-1, -math.inf)
+        points = []
+        for line in sidecar.splitlines():
+            record = json.loads(line)
+            bench = record["benchmark_id"]
+            row = rank_rows[bench]
+            assert digest(line) == row["repetition_evidence_sha256"]
+            boundary = native._validate_glm_repetitions(
+                record,
+                row,
+                rank["dp"]["rank"],
+                rank["producer"],
+                path,
+                boundary,
+                rank["serving_config"]["block_size"],
+                balanced_decode=rank["input_provenance"].get("decode_contexts_sha256", "") is None,
+                context_limit=rank["kvwarm"]["max_context"],
+            )
+            (fpm,) = row["fpms"]
+            measurement = fpm["benchmark_measurement"]
+            estimate = measurement["estimate"]
+            assert estimate["method"] == "adjacent_upper_median"
+            selected = [measurement["raw_fpms"][i]["wall_time"] for i in estimate["raw_sample_indices"]]
+            seconds = statistics.median_high(selected)
+            assert seconds == fpm["wall_time"]
+            points.append({"benchmark_id": bench, "phase": record["point_type"], "seconds": seconds})
+        assert len(points) == len(rank_rows)
+        cell_dir = path.parents[2]
+        plan_input = json.loads((path.parents[4] / "collection-plan.json").read_bytes())
+        saved = saved_plan_identity(plan_input)
+        plan = SimpleNamespace(
+            **{f.name: getattr(saved, f.name) for f in fields(saved)}, aic_revision=plan_input["aic_revision"]
+        )
+        cell = next(c for c in plan.cells if c.cell_id == cell_dir.name)
+        attempt = json.loads((path.parent / "collector-provenance.json").read_bytes())["attempt_id"]
+        try:
+            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=attempt)
+        except ValueError as exc:
+            publication = {"reject": str(exc).partition(f": {archive_root}")[0]}
+        else:
+            publication = {"rows": len(rows)}
+        results[identity] = {"sidecar_sha256": expected[identity], "points": points, "aggregate_cell": publication}
+    assert expected.keys() == results.keys(), f"missing archive digests: {sorted(expected.keys() - results.keys())}"
+    return results
+
+
+def assemble(manifest, files, output):
+    """Regenerate recorded outcomes from independent base, source and installed-wheel runs."""
+    runs = {
+        label: json.loads(path.read_bytes()) for label, path in zip(("base", "source", "wheel"), files, strict=True)
+    }
+    assert (
+        runs["source"]["validator_sha256"] == runs["wheel"]["validator_sha256"] == manifest["source_validator_sha256"]
+    )
+    assert runs["base"]["validator_sha256"] == manifest["base_validator_sha256"]
+    outcomes = {}
+
+    def reference(value):
+        if "row_sha256" in value:
+            key = "row-" + value["row_sha256"][:12]
+        else:
+            key = "reject-" + digest(json.dumps(value, sort_keys=True).encode())[:12]
+        assert key not in outcomes or outcomes[key] == value
+        outcomes[key] = value
+        return key
+
+    for run in runs.values():
+        assert run["cases"].keys() == {case["id"] for case in manifest["cases"]}
+        assert run["archives"].keys() == {ref["rank_sha256"] for ref in manifest["archives"]}
+    for case in manifest["cases"]:
+        for label, run in runs.items():
+            case[label] = reference(run["cases"][case["id"]])
+    for archive in manifest["archives"]:
+        archive["aggregate_cell"] = {}
+        points = {}
+        for label, run in runs.items():
+            data = run["archives"][archive["rank_sha256"]]
+            assert data["sidecar_sha256"] == archive["sidecar_sha256"]
+            archive["aggregate_cell"][label] = reference(data["aggregate_cell"])
+            for point in data["points"]:
+                i = point["benchmark_id"]
+                row = points.setdefault(i, {"benchmark_id": i, "phase": point["phase"]})
+                assert row["phase"] == point["phase"]
+                row[label + "_seconds"] = point["seconds"]
+        archive["points"] = list(points.values())
+    manifest["outcomes"] = dict(sorted(outcomes.items()))
+    # One line per case or scenario keeps changes easy to inspect.
+    content = []
+    for key, data in manifest.items():
+        if key == "scenarios":
+            lines = [json.dumps(name) + ": " + json.dumps(scene, separators=(",", ":")) for name, scene in data.items()]
+            value = "{\n    " + ",\n    ".join(lines) + "\n  }"
+        elif key == "cases":
+            value = "[\n    " + ",\n    ".join(json.dumps(c, separators=(",", ":")) for c in data) + "\n  ]"
+        else:
+            value = json.dumps(data, indent=2).replace("\n", "\n  ")
+        content.append("  " + json.dumps(key) + ": " + value)
+    output.write_text("{\n" + ",\n".join(content) + "\n}\n")
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("Run with Python assertions enabled to verify the recorded outcomes.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--checkout", type=Path, default=Path.cwd(), help="AISim checkout supplying the public test fixtures"
+    )
+    parser.add_argument(
+        "--installed", action="store_true", help="use the collector installed in this Python environment"
+    )
+    parser.add_argument("--archives", type=Path, help="optional root of the six original collection bundles")
+    parser.add_argument(
+        "--compare", choices=("base", "source", "wheel"), help="compare against a recorded run in comparison.json"
+    )
+    parser.add_argument("--output", type=Path, help="write the complete observed outputs to a JSON file")
+    parser.add_argument(
+        "--assemble",
+        nargs=3,
+        type=Path,
+        metavar=("BASE", "SOURCE", "WHEEL"),
+        help="assemble three full run outputs into a reference comparison",
+    )
+    args = parser.parse_args()
+    inputs = json.loads(Path(__file__).with_name("comparison.json").read_bytes())
+    if args.assemble:
+        if not args.output:
+            parser.error("--assemble needs --output")
+        assemble(inputs, args.assemble, args.output)
+        return
+    package = args.checkout.resolve() / "python/aisim"
+    if not args.installed:
+        sys.path[:0] = [str(package / "src"), str(package)]
+    # Import the implementation before making the checkout's test helpers visible to an installed wheel.
+    from collector.fpm_forward import database, native_artifact
+
+    native_path = Path(native_artifact.__file__).resolve()
+    if args.installed:
+        assert native_path != (package / "collector/fpm_forward/native_artifact.py").resolve()
+    else:
+        assert native_path == (package / "collector/fpm_forward/native_artifact.py").resolve()
+    sys.path.insert(0, str(package))
+    from tests.unit.collector import test_fpm_glm53flash_native_collection as fixtures
+
+    assert (
+        Path(fixtures.__file__).resolve()
+        == (package / "tests/unit/collector/test_fpm_glm53flash_native_collection.py").resolve()
+    )
+    result = {"validator_sha256": digest(native_path.read_bytes()), "cases": {}}
+    for scene_id, scene in inputs["scenarios"].items():
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            template = prefill_record(root, fixtures, scene)
+            for index, case in enumerate(c for c in inputs["cases"] if c["scenario"] == scene_id):
+                assert oracle(scene, case["prefill_length_variances"]) == (case["expected"] == "accept"), case["id"]
+                actual = publish(root, fixtures, database, template, case, root / f"output-{index}")
+                result["cases"][case["id"]] = actual
+                if args.compare:
+                    assert actual == inputs["outcomes"][case[args.compare]], (case["id"], actual)
+    if args.archives:
+        result["archives"] = replay_archives(args.archives, inputs["archives"], database, native_artifact)
+        if args.compare:
+            for ref in inputs["archives"]:
+                actual = result["archives"][ref["rank_sha256"]]
+                assert actual["aggregate_cell"] == inputs["outcomes"][ref["aggregate_cell"][args.compare]]
+                points = [(p["benchmark_id"], p["phase"], p["seconds"]) for p in actual["points"]]
+                assert points == [(p["benchmark_id"], p["phase"], p[args.compare + "_seconds"]) for p in ref["points"]]
+    if args.output:
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    accepted = sum("row_sha256" in row for row in result["cases"].values())
+    print(f"{len(result['cases'])} controls: {accepted} accepted, {len(result['cases']) - accepted} rejected")
+    if args.archives:
+        count = sum(len(r["points"]) for r in result["archives"].values())
+        print(f"{len(result['archives'])} rank/sidecar pairs, {count} timing medians")
+
+
+if __name__ == "__main__":
+    main()
