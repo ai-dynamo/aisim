@@ -316,6 +316,21 @@ def _cgroup_memory_headroom() -> float:
     return headroom
 
 
+_PROC_MEMINFO = "/proc/meminfo"
+
+
+def _host_available_bytes() -> float:
+    """The host's MemAvailable (free plus reclaimable page cache), not MemFree: a
+    busy node's page cache would otherwise read as used."""
+    for line in (_read_text(_PROC_MEMINFO) or "").splitlines():
+        key, _, value = line.partition(":")
+        if key == "MemAvailable":
+            amount, _, unit = value.strip().partition(" ")
+            if amount.isdigit():
+                return float(int(amount) * (1024 if unit.strip() == "kB" else 1))
+    return float(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+
+
 def _refuse_host_table(config: dict) -> None:
     """Refuse a full-table build the host cannot hold, before allocating it.
 
@@ -324,7 +339,7 @@ def _refuse_host_table(config: dict) -> None:
     (model_loader/weight_utils.py:1758-1776): about four table sizes at peak.
     """
     needed = 4 * _ple_table_bytes(config)
-    available = min(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), _cgroup_memory_headroom())
+    available = min(_host_available_bytes(), _cgroup_memory_headroom())
     if needed > available:
         raise RuntimeError(
             f"{KERNEL_LIMIT}: does not fit: the full PLE table build needs ~{needed / 2**30:.1f} GiB of host "

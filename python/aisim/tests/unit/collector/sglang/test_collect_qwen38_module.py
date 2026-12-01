@@ -230,8 +230,7 @@ def test_the_mtp_draft_role_has_no_native_path(monkeypatch):
 
 def test_the_full_ple_table_build_is_refused_before_allocation_when_the_host_cannot_hold_it(monkeypatch):
     mod, timed = _runner(monkeypatch)
-    page = 4096
-    monkeypatch.setattr(mod.os, "sysconf", lambda name: page if name == "SC_PAGE_SIZE" else (10 * 2**30) // page)
+    monkeypatch.setattr(mod, "_host_available_bytes", lambda: 10 * 2**30)
     with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): does not fit"):
         mod.run_qwen38_module(
             "ple_gather", "context", "target", 1, "none", "none", "float8_e4m3fn", FP8, [[1, 0, 16]], 0
@@ -276,9 +275,8 @@ def test_the_cgroup_headroom_is_the_tightest_ancestor_limit(monkeypatch, tmp_pat
 
 def test_the_full_table_refusal_honours_the_cgroup_memory_limit(monkeypatch):
     mod, timed = _runner(monkeypatch)
-    page = 4096
-    # The node has 1 TiB free, but the job's cgroup has 64 GiB of headroom.
-    monkeypatch.setattr(mod.os, "sysconf", lambda name: page if name == "SC_PAGE_SIZE" else 2**40 // page)
+    # The node has 1 TiB available, but the job's cgroup has 64 GiB of headroom.
+    monkeypatch.setattr(mod, "_host_available_bytes", lambda: 2**40)
     monkeypatch.setattr(mod, "_cgroup_memory_headroom", lambda: 64 * 2**30)
     with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): does not fit"):
         mod.run_qwen38_module(
@@ -310,3 +308,12 @@ def test_rows_with_another_components_dtypes_are_rejected(monkeypatch, component
     mod = _import_module(monkeypatch)
     with pytest.raises(ValueError):
         mod._check_row_dtypes(component, *dtypes)
+
+
+def test_host_availability_counts_reclaimable_page_cache(monkeypatch, tmp_path):
+    mod = _import_module(monkeypatch)
+    meminfo = tmp_path / "meminfo"
+    # A node whose page cache holds most of its memory: MemFree is small, MemAvailable large.
+    meminfo.write_text("MemTotal: 2147483648 kB\nMemFree: 131072000 kB\nMemAvailable: 2056257536 kB\n")
+    monkeypatch.setattr(mod, "_PROC_MEMINFO", str(meminfo))
+    assert mod._host_available_bytes() == 2056257536 * 1024
