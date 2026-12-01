@@ -637,3 +637,28 @@ def test_a_pin_revision_must_be_a_string_commit():
     for revision in (["a"] * 40, ("a" * 40,), 123, None, {"a": "a" * 40}):
         with pytest.raises(ValueError, match="40-hex"):
             writer.op_latency_pin(json.dumps({"revision": revision}).encode())
+
+
+def test_a_data_pin_that_replaced_the_requested_roots_is_compared_with_the_resolved_revision(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    requested, resolved = SHA, "cd" * 20  # systems_paths named A; the data pin selected B before construction
+    timing = {
+        **RESULT["inputs"]["timing_config"],
+        "systems_paths": [f"/cache/ai-dynamo__aisim-data-{requested}-0123456789ab"],
+    }
+    result = {
+        **RESULT,
+        "inputs": {**RESULT["inputs"], "timing_config": timing},
+        "runtime": {"dataset_revisions": {"op-latency": resolved}},
+    }
+    pin_b = PIN.replace(SHA.encode(), resolved.encode())
+    record, _ = writer.build_record(ROWS, result, MANIFEST, **{**kwargs, "op_latency_pin_bytes": pin_b})
+    check = next(a for a in record.assumptions if a.name == "op_data_revision_check")
+    assert check.value == ["data pin"]  # the paths were not read, so only the resolved revision was compared
+    with pytest.raises(ValueError, match="differs from the data the estimator resolved"):
+        writer.build_record(ROWS, result, MANIFEST, **kwargs)  # the pin names A, the unused path
+    # without a runtime revision the configured roots are still the source
+    paths_only = {**result, "runtime": {"dataset_revisions": {}}}
+    writer.build_record(ROWS, paths_only, MANIFEST, **kwargs)
+    with pytest.raises(ValueError, match="differs from the data the result read"):
+        writer.build_record(ROWS, paths_only, MANIFEST, **{**kwargs, "op_latency_pin_bytes": pin_b})

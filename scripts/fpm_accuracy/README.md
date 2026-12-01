@@ -226,7 +226,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
   hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
   mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
-  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. A custom
+  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. `build()` and the command both install a manifest
+  (by default `manifest-<run>.json`). A custom
   `--manifest` must be a `manifest*.json` directly under `<out>/step-capture`, where the scorer looks (elsewhere it
   would score the shards without checking a hash). A client log whose last warm-up and profiling markers come after its
   last `PhaseRecordsStats` (a retry that did not finish) has no finished window. Shards have no time or name in their
@@ -275,7 +276,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `past_kv_lengths` (its cached prefix is unknown, or an entry the query sums is not a non-negative integer; a pure prefill needs exactly one entry per request, a mixed step
   at least one per prefill request). Only `estimation_mode` `op_level` and `fpm_learned` are scored (`auto`, unset, `fpm_interpolation` and `fpm_regression`
   may be selected or fallen back to by the runtime, which would read the packed query as counts). Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
-  estimator that reads the packed query as counts, and it does not report which). A configuration with `estimation_mode` `fpm_learned` is asked
+  estimator that reads the packed query as counts, and it does not report which). A timing file that lists a key twice in one object is refused (a plain JSON decode would keep the last). A
+  `device_time_s_by_category` that is not a mapping reads as no device times (the forward passes are `invalid`, or
+  `dropped` when an interval covers the record). A configuration with `estimation_mode` `fpm_learned` is asked
   with the capture as recorded (no prefix check applies to it), as `agentx_learned.score_steps` does. Configurations with attention DP above 1
   (`attention_dp` or `attention_dp_size`) are rejected.
 - `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside

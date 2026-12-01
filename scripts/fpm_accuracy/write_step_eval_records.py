@@ -92,10 +92,19 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
 
     Two sources can name the data the estimator read: the timing configuration's systems path (a data cache directory
     named after the dataset commit) and the revisions the scorer recorded from the data pin (``dataset_revisions``,
-    keyed by category: ``op-latency``). A pin can replace the paths, so both are checked. A result with neither (an
-    explicit path that names no revision, no pin) cannot be checked: its ``op`` pin is asserted by the producer.
-    Returns the sources that checked the pin (``systems_paths``, ``data pin``), empty when it was only asserted.
+    keyed by category: ``op-latency``). A data pin replaces the configured paths before the estimator is built, so when
+    the runtime reports the resolved revision it is the only source compared (the paths were not read); otherwise the
+    paths are checked. A result with neither (an explicit path that names no revision, no pin) cannot be checked: its
+    ``op`` pin is asserted by the producer. Returns the sources that checked the pin (``systems_paths``, ``data pin``),
+    empty when it was only asserted.
     """
+    resolved = (dataset_revisions or {}).get("op-latency")
+    if resolved is not None:
+        if resolved != op_revision:
+            raise ValueError(
+                f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
+            )
+        return ["data pin"]
     named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
     unversioned = [str(p) for p in timing_config.get("systems_paths") or [] if not OP_REVISION_IN_PATH.search(str(p))]
     if named and unversioned:
@@ -108,12 +117,7 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
         raise ValueError(
             f"The pinned operation data {op_revision} differs from the data the result read: {sorted(named)}"
         )
-    resolved = (dataset_revisions or {}).get("op-latency")
-    if resolved is not None and resolved != op_revision:
-        raise ValueError(
-            f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
-        )
-    return [name for name, used in (("systems_paths", bool(named)), ("data pin", resolved is not None)) if used]
+    return ["systems_paths"] if named else []
 
 
 def check_system_spec(timing_config, spec_path):

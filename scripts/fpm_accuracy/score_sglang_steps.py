@@ -82,8 +82,13 @@ def classify(fpm):
 
 
 def categories_of(fpm):
-    """The device-time seconds by category of a record (nested in the scheduled work, or at the top level)."""
-    return fpm["scheduled_requests"].get("device_time_s_by_category") or fpm.get("device_time_s_by_category")
+    """The device-time seconds by category of a record (nested in the scheduled work, or at the top level).
+
+    A value that is not a mapping is a malformed timer map and reads as no categories, so the record is reported as
+    lacking its device times instead of stopping the run.
+    """
+    value = fpm["scheduled_requests"].get("device_time_s_by_category") or fpm.get("device_time_s_by_category")
+    return value if isinstance(value, dict) else None
 
 
 def shifted(records, speculative):
@@ -733,8 +738,19 @@ def forward_phases(width):
     return ("prefill", "verify", "draft", "draft_extend") if width > 1 else ("prefill", "decode", "mixed")
 
 
+def _reject_duplicate_keys(pairs):
+    """``dict(pairs)``, but a key that appears twice in one object is an error (a plain decode keeps the last one)."""
+    keys = [key for key, _ in pairs]
+    duplicated = sorted({key for key in keys if keys.count(key) > 1})
+    if duplicated:
+        raise ValueError(f"The timing configuration lists {duplicated} more than once in one object")
+    return dict(pairs)
+
+
 def score(args):
-    timing_config = json.loads(Path(args.timing_config).read_text(encoding="utf-8"))
+    timing_config = json.loads(
+        Path(args.timing_config).read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
+    )
     # a local checkpoint is pinned by its config.json as it is when the estimator is built, not when a record is written
     model = timing_config.get("model")
     model_config = Path(model) / "config.json" if isinstance(model, str) and model.startswith("/") else None

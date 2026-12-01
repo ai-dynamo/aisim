@@ -136,7 +136,14 @@ def _install(source, target):
 
 
 def build(run, out, manifest_path=None):
+    """Split one capture run into shards under ``out`` and install them with their manifest; returns the summary.
+
+    The manifest goes to ``manifest_path`` (default ``<out>/step-capture/manifest-<run>.json``, where the scorer looks):
+    a build is never published without one, so a scorer that meets it half installed finds listed shards missing.
+    """
     run, out = Path(run), Path(out)
+    if manifest_path is None:
+        manifest_path = out / "step-capture" / f"manifest-{run.name}.json"
     identity = run_identity(run)
     found = tiers(run, identity)
     if not found:
@@ -218,14 +225,12 @@ def build(run, out, manifest_path=None):
             "windows": windows,
             "shards": entries,
         }
-        installs = []
-        if manifest_path is not None:
-            # The manifest goes first: a scorer that looks while shards are still being installed finds a listed shard
-            # missing and stops, instead of scoring a part of the capture without noticing.
-            document = {"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}
-            staged_manifest = staging / "manifest.json"
-            staged_manifest.write_text(json.dumps(document, indent=1), encoding="utf-8")
-            installs.append((staged_manifest, Path(manifest_path)))
+        # The manifest goes first: a scorer that looks while shards are still being installed finds a listed shard
+        # missing and stops, instead of scoring a part of the capture without noticing.
+        document = {"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}
+        staged_manifest = staging / "manifest.json"
+        staged_manifest.write_text(json.dumps(document, indent=1), encoding="utf-8")
+        installs = [(staged_manifest, Path(manifest_path))]
         installs += [(staging / (out / entry["path"]).relative_to(root), out / entry["path"]) for entry in entries]
         for source, target in installs:
             _install(source, target)

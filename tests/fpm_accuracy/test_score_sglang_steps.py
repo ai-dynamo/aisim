@@ -356,9 +356,11 @@ def test_a_phase_passes_up_to_its_gate_plus_one_point_and_reports_the_nominal_ga
 def write_shard(root, seed, conc, window, records):
     path = root / "step-capture" / f"seed{seed}" / f"c{conc}" / f"{window}.jsonl.gz"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, "wt") as stream:
+    # no time in the gzip header: two writes of the same rows are the same bytes, whichever second they happen in
+    with path.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as stream:
         for index, record in enumerate(records):
-            stream.write(json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": record}) + "\n")
+            line = json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": record}) + "\n"
+            stream.write(line.encode())
     return path
 
 
@@ -1227,6 +1229,8 @@ def test_a_shard_that_appears_while_a_build_runs_is_never_overwritten(tmp_path, 
     real_link = builder.os.link
 
     def raced(source, target):  # another builder created the shard after the early check
+        if Path(target).name.startswith("manifest"):
+            return real_link(source, target)  # this build's manifest goes in first
         Path(target).parent.mkdir(parents=True, exist_ok=True)
         Path(target).write_bytes(b"theirs")
         return real_link(source, target)
@@ -1235,6 +1239,7 @@ def test_a_shard_that_appears_while_a_build_runs_is_never_overwritten(tmp_path, 
     with pytest.raises(FileExistsError, match="own --out"):
         builder.build(run, tmp_path / "out")
     assert (tmp_path / "out/step-capture/seed7/c8/warmup.jsonl.gz").read_bytes() == b"theirs"
+    assert not list((tmp_path / "out/step-capture").glob("manifest*"))  # this attempt's manifest was rolled back
     assert not list((tmp_path / "out/step-capture").glob(".staging*"))
 
     # a file system without hard links cannot publish atomically: it is an error, and nothing is left behind
@@ -1754,6 +1759,7 @@ def test_merge_counts_a_shard_twice_across_old_and_new_results(tmp_path, monkeyp
         write_shard(root, 7, 8, "profiling", records)  # identical bytes: the file digests are equal too
         results.append(score_cell(tmp_path, monkeypatch, name, records, {"nextn": 0}))
     old, new = (json.loads(r.read_text()) for r in results)
+    assert old["inputs"]["shards"] == new["inputs"]["shards"]  # identical compressed bytes, so the file digests match
     del old["inputs"]["shard_content_sha256"]  # a result scored before the content digest existed
     (tmp_path / "old.json").write_text(json.dumps(old))
     merged = tmp_path / "m.json"
@@ -1881,3 +1887,81 @@ def test_a_custom_manifest_must_be_where_the_scorer_looks(tmp_path):
         == 0
     )
     assert len(scorer.shards(out, {7}, "profiling")) == 1  # the scorer finds it and verifies the shard
+
+
+def test_a_malformed_device_time_map_is_a_lack_of_timers_not_an_aborted_run():
+    spec = {"spec_num_draft_tokens": 4}
+    malformed = [
+        fpm(decode=2, decode_kv=40, device_time_s_by_category=["target_verify"], **spec),
+        fpm(decode=2, decode_kv=40, device_time_s_by_category="target_verify", **spec),
+        fpm(decode=2, decode_kv=40, device_time_s_by_category=7, **spec),
+    ]
+    good = forward_round()
+    for drop in (False, True):
+        rows = scorer.score_window(WithParts(), [*malformed, good], 4, drop_shifted=drop)
+        parts = [r for r in rows if "iteration_phase" in r]
+        assert {(r["index"], r["status"]) for r in parts[:9]} == {(0, "invalid"), (1, "invalid"), (2, "invalid")}
+        assert {r["status"] for r in parts[9:]} == {"scored"}  # the valid record after them still scores
+    # a malformed record inside an exclusion interval keeps its drop reason
+    skipped = scorer.score_window(WithParts(), malformed, 4, drop_shifted=False, skip=["late kernel load"] * 3)
+    assert {r["status"] for r in skipped if "iteration_phase" in r} == {"dropped"}
+    assert (
+        scorer.categories_of(malformed[0]) is None
+        and scorer.categories_of(good) == good["scheduled_requests"]["device_time_s_by_category"]
+    )
+
+
+def test_a_timing_configuration_with_a_repeated_key_is_refused(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3)] * 3
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+    base = '"estimation_mode": "op_level", "fallback_policy": "deny"'
+    cases = {
+        "top": '{"nextn": 3, "nextn": 0, ' + base + "}",
+        "nested": '{"nextn": 0, ' + base + ', "estimator_config": {"a": {"x": 1, "x": 2}}}',
+    }
+    for name, text in cases.items():
+        root = tmp_path / name
+        write_shard(root, 7, 8, "profiling", records)
+        (root / "timing.json").write_text(text)
+        with pytest.raises(ValueError, match="more than once"):
+            scorer.main(
+                [
+                    "score",
+                    "--shards",
+                    str(root),
+                    "--timing-config",
+                    str(root / "timing.json"),
+                    "--cell",
+                    name,
+                    "--out",
+                    str(root / "r.json"),
+                ]
+            )
+    root = tmp_path / "single"
+    write_shard(root, 7, 8, "profiling", records)
+    (root / "timing.json").write_text('{"nextn": 0, ' + base + ', "estimator_config": {"a": {"x": 1}, "b": {"x": 2}}}')
+    scorer.main(
+        [
+            "score",
+            "--shards",
+            str(root),
+            "--timing-config",
+            str(root / "timing.json"),
+            "--cell",
+            "single",
+            "--out",
+            str(root / "r.json"),
+        ]
+    )  # same key in two objects is fine
+
+
+def test_a_direct_build_publishes_a_manifest_the_scorer_verifies(tmp_path):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    out = tmp_path / "out"
+    builder.build(run, out)  # no manifest argument: the default one is installed
+    manifest = out / "step-capture" / "manifest-run.json"
+    assert manifest.is_file() and len(scorer.shards(out, {7}, "profiling")) == 1
+    shard = out / "step-capture" / "seed7" / "c8" / "profiling.jsonl.gz"
+    shard.write_bytes(gzip.compress(b"{}\n"))  # a shard changed after the build is caught by the manifest
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        scorer.shards(out, {7}, "profiling")
