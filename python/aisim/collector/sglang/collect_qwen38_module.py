@@ -247,11 +247,9 @@ def _ple_table_bytes(config: dict) -> int:
     return heads * int(config["ngram_vocab_size_base"]) * row
 
 
-# cgroup v2 unified mount, then the v1 memory controller mount.
-# memory.stat keys of the page cache and of its shared-memory part, which the kernel
-# cannot drop (cgroup v2 "file"/"shmem"; v1 "total_cache"/"total_shmem").
-# (version, mount, limit file, usage file, memory.stat keys: page cache, its shared
-# memory part, dirty and under-writeback pages).
+# The cgroup v2 unified mount, then the v1 memory controller mount: (version, mount,
+# limit file, usage file, memory.stat keys: page cache, its shared-memory part, dirty
+# and under-writeback pages).
 _CGROUP_MOUNTS = (
     ("v2", "/sys/fs/cgroup", "memory.max", "memory.current", ("file", "shmem", "file_dirty", "file_writeback")),
     (

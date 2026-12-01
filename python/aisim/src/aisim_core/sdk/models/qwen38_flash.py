@@ -35,7 +35,7 @@ import aisim_core._native as core
 import aisim_core.sdk.operations as ops
 from aisim_core.sdk import common
 from aisim_core.sdk.models.base import register_model
-from aisim_core.sdk.models.helpers import quant_exclude_patterns
+from aisim_core.sdk.models.helpers import _mixed_precision_layer_algo, quant_exclude_patterns
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 from aisim_core.sdk.utils import _get_language_quantization_config
 
@@ -117,7 +117,8 @@ def _mtp_moe_quant_mode(raw_config: dict, default: common.MoEQuantMode) -> commo
     """MTP routed-expert precision of the checkpoint.
 
     RadixArk NVFP4 excludes ``mtp.*`` (BF16); nvidia NVFP4 lists the MTP experts
-    as FP8_BLOCK_SCALES; the Qwen FP8 checkpoint block-quantizes every expert.
+    as block FP8 (FP8_PB_WO in config.json, FP8_BLOCK_SCALES in
+    hf_quant_config.json); the Qwen FP8 checkpoint block-quantizes every expert.
     """
     for pattern in quant_exclude_patterns(raw_config):
         p = str(pattern)
@@ -134,11 +135,12 @@ def _mtp_moe_quant_mode(raw_config: dict, default: common.MoEQuantMode) -> commo
             continue
         for target, metadata in layer_map.items():
             if str(target).startswith("mtp.") and str(target).endswith("mlp.experts"):
-                algo = str(metadata.get("quant_algo") if isinstance(metadata, dict) else metadata).upper()
-                # SGLang's _BLOCK_FP8_ALGOS (modelopt_quant.py:800-803).
-                if algo in ("FP8_BLOCK_SCALES", "FP8_PB_WO"):
+                # The shared normalizer folds FP8_PB_WO into FP8_BLOCK_SCALES,
+                # as SGLang's _BLOCK_FP8_ALGOS does (modelopt_quant.py:800-803).
+                algo = _mixed_precision_layer_algo(metadata)
+                if algo == "fp8_block_scales":
                     return common.MoEQuantMode.fp8_block
-                if algo == "NVFP4":
+                if algo == "nvfp4":
                     return common.MoEQuantMode.nvfp4
     if str(quant.get("quant_method", "")).lower() == "fp8" and quant.get("weight_block_size"):
         return common.MoEQuantMode.fp8_block

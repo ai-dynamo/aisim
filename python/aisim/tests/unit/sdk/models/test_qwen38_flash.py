@@ -252,10 +252,12 @@ NVFP4_NVIDIA_HF_QUANT = {
 }
 
 
-def test_nvidia_nvfp4_reads_both_block_fp8_names_for_mtp_experts(checkpoint):
+@pytest.mark.parametrize("hf_quant", [NVFP4_NVIDIA_HF_QUANT, None], ids=["both_files", "config_only"])
+def test_nvidia_nvfp4_reads_both_block_fp8_names_for_mtp_experts(checkpoint, hf_quant):
     # SGLang's _BLOCK_FP8_ALGOS treats FP8_PB_WO and FP8_BLOCK_SCALES as one
-    # layout, so the two files agree rather than conflict.
-    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, hf_quant=NVFP4_NVIDIA_HF_QUANT)
+    # layout, so the two files agree rather than conflict, and config.json's
+    # FP8_PB_WO alone (SGLang reads it without hf_quant_config.json) is block FP8.
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, hf_quant=hf_quant)
     model = build(path, tp=1, nextn=3)
     assert model.config.moe_quant_mode == common.MoEQuantMode.nvfp4
     assert model._mtp_moe_quant == common.MoEQuantMode.fp8_block
