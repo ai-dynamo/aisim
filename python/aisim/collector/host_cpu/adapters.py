@@ -116,41 +116,136 @@ class VllmAdapter:
 
 
 class SglangAdapter:
-    """SGLang 0.5.21 chat path (``OpenAIServingChat``): request validation, chat-template render, encode.
+    """SGLang chat path (``OpenAIServingChat``): request validation, chat-template render, encode.
 
-    Audited in the installed image: ``handle_request`` stamps ``received_time`` after FastAPI has parsed and
-    validated the body, ``_process_messages`` renders the template (``apply_chat_template(tokenize=False)``)
-    and ``tokenizer.encode`` turns it into ids (``_render_and_encode_chat_template``), and the tokenizer manager
-    then skips tokenizing because ``input_ids`` are present. SGLang hashes no prompt blocks before scheduling:
-    the radix-cache match runs in the scheduler. The template cache is off for text-only models
-    (``use_cache=is_multimodal``), so this is the cold path every request takes.
+    Audited against the installed 0.5.21 source and the 0.5.23 source (``benchmarks/evidence`` request-path map of
+    the Qwen3.8 campaign). ``handle_request`` stamps ``received_time`` after FastAPI has parsed and validated the
+    body; ``_process_messages`` renders the template (``apply_chat_template(tokenize=False)``) and
+    ``tokenizer.encode`` turns it into ids (``_render_and_encode_chat_template``); the tokenizer manager then skips
+    tokenizing because ``input_ids`` are present (for a multimodal model that needs the 0.5.23 prompt-ids reuse path).
+    SGLang hashes no prompt blocks before scheduling: the radix-cache
+    match runs in the scheduler.
+
+    A checkpoint whose architecture SGLang lists as multimodal (for example Qwen3.8-Flash-Next) takes extra
+    per-request work on the tokenizer worker: its tokenizer comes from the multimodal processor with tokenizer
+    parallelism off, and ``use_cache=is_multimodal`` makes every request serialize the whole conversation into a
+    template-cache key (``orjson``) and ``decode`` the prompt ids back to text before they are stored. This adapter
+    times both (the key inside ``template``, the decode inside ``encode``) and loads the tokenizer the way the
+    server does. It raises for a tokenizer whose text round trip is lossy (the server then encodes straight to ids,
+    a path this adapter does not run). Not timed: the thread hop of 0.5.23's executor, the tool-schema check, and
+    a ``tools`` field (the AgentX payloads carry none; ``normalize_messages`` folds tool turns into text), and the
+    per-message ``model_dump`` the server serializes into the cache key (this adapter serializes the normalized
+    messages, a slightly smaller key). It also refuses a multimodal model on a release without the prompt-ids reuse
+    path, or whose tokenizer auto-adds special tokens: the tokenizer manager would then encode the prompt a second
+    time, which is not timed. ``model`` is a local directory holding ``config.json`` and the tokenizer files.
+    ``tokenizer_workers`` is the deployment's ``--tokenizer-worker-num``, given by ``HOST_COST_TOKENIZER_WORKERS``
+    (default 1); it applies to the one key a job runs (see ``run_entries.sh``).
     """
 
     framework = "sglang"
 
     def __init__(self, model: str):
+        import os
+
         import sglang
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
         self._sglang = sglang
         self._request_type = ChatCompletionRequest
-        self._loader = "transformers.AutoTokenizer"
-        try:
+        self._workers = int(os.environ.get("HOST_COST_TOKENIZER_WORKERS", "1"))
+        if self._workers < 1:
+            raise ValueError("HOST_COST_TOKENIZER_WORKERS must be a positive integer")
+        self._multimodal = self._is_multimodal(model)
+        if self._multimodal:
+            from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
+            # Before the prompt-ids reuse path (0.5.23), a multimodal model's text prompt was encoded a second time
+            # by the tokenizer manager, which this adapter does not time.
+            if not hasattr(OpenAIServingChat, "_can_reuse_text_only_prompt_ids"):
+                raise NotImplementedError(
+                    f"SGLang {sglang.__version__} encodes a multimodal model's prompt a second time; not timed"
+                )
+        self._loader = None
+        if self._multimodal:
+            # TokenizerManager.init_tokenizer_and_processor: the tokenizer of a multimodal model comes from its
+            # processor, and the server then turns tokenizer parallelism off.
+            from sglang.srt.utils.hf_transformers import get_processor, get_tokenizer_from_processor
+
+            self._tokenizer = get_tokenizer_from_processor(get_processor(model, trust_remote_code=True))
+            os.environ["TOKENIZERS_PARALLELISM"] = "false"
+            self._loader = "sglang get_processor + get_tokenizer_from_processor"
+        else:
             try:
                 from sglang.srt.utils.hf_transformers_utils import get_tokenizer
             except ImportError:
                 from sglang.srt.hf_transformers_utils import get_tokenizer
+            # No fallback to another loader: the timed tokenizer must be the one the server builds.
             self._tokenizer = get_tokenizer(model, trust_remote_code=True)
             self._loader = "sglang get_tokenizer"
-        except Exception:
-            from transformers import AutoTokenizer
-
-            self._tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
         # SGLang adds ``add_special_tokens=False`` to the encode only when the tokenizer auto-adds specials.
         try:
             self._auto_adds_specials = len(self._tokenizer.encode("")) > 0
         except Exception:
             self._auto_adds_specials = True
+        if self._multimodal and self._auto_adds_specials:
+            raise NotImplementedError(
+                "the tokenizer auto-adds special tokens, so SGLang encodes the prompt a second time; not timed"
+            )
+        if self._round_trip_is_lossy():
+            raise NotImplementedError(
+                "the tokenizer's text round trip is lossy; SGLang encodes straight to ids for it, which this adapter "
+                "does not time"
+            )
+
+    # Architectures whose multimodal path SGLang 0.5.23 leaves off unless ``--enable-multimodal`` is given
+    # (``ModelConfig.__init__``); this adapter cannot tell which a deployment chose, so it refuses them.
+    _MULTIMODAL_OFF_BY_DEFAULT = (
+        "Gemma3ForConditionalGeneration",
+        "Llama4ForConditionalGeneration",
+        "Step3VLForConditionalGeneration",
+        "InklingForConditionalGeneration",
+    )
+
+    @classmethod
+    def _is_multimodal(cls, model: str) -> bool:
+        """Whether SGLang's ModelConfig treats the checkpoint as multimodal (``config.json`` beside the tokenizer
+        files, so ``model`` is a local directory). It raises for the cases it cannot decide from that file."""
+        from pathlib import Path
+
+        from sglang.srt.configs.model_config import multimodal_model_archs
+
+        config = json.loads((Path(model) / "config.json").read_text())
+        architectures = config.get("architectures") or []
+        if not architectures:
+            raise ValueError("config.json lists no architecture")
+        if architectures[0] in cls._MULTIMODAL_OFF_BY_DEFAULT or config.get("language_model_only"):
+            raise NotImplementedError(
+                f"{architectures[0]}: whether SGLang runs it as multimodal depends on server flags this adapter "
+                "cannot see (--enable-multimodal, --language-model-only)"
+            )
+        listed = any(architecture in multimodal_model_archs for architecture in architectures)
+        if not listed and config.get("vision_config"):
+            raise NotImplementedError(
+                f"{architectures[0]} has a vision config SGLang may also treat as multimodal; not timed"
+            )
+        return listed
+
+    def _round_trip_is_lossy(self) -> bool:
+        """SGLang's own probe (``_probe_prompt_text_round_trip``): rendering to text and re-encoding must equal
+        encoding the template straight to ids."""
+        probe = [{"role": "user", "content": "x"}]
+        tokenizer = self._tokenizer
+        try:
+            rendered = tokenizer.apply_chat_template(
+                probe, tokenize=False, add_generation_prompt=True, return_dict=False
+            )
+            encode_kwargs = {"add_special_tokens": False} if self._auto_adds_specials else {}
+            via_text = tokenizer.encode(rendered, **encode_kwargs)
+            via_ids = tokenizer.apply_chat_template(probe, tokenize=True, add_generation_prompt=True, return_dict=False)
+            return list(via_text) != list(via_ids)
+        except Exception:
+            # As in the server: a template that needs kwargs the probe lacks tells nothing; the text path is kept.
+            return False
 
     def environment(self) -> dict[str, Any]:
         import transformers
@@ -162,9 +257,10 @@ class SglangAdapter:
             "tokenizer_is_fast": bool(getattr(self._tokenizer, "is_fast", False)),
             "tokenizer_loader": self._loader,
             "encode_adds_special_tokens": not self._auto_adds_specials,
+            "multimodal_prompt_cache": self._multimodal,
             "hash_algorithm": None,
             "block_size": None,
-            "tokenizer_workers": 1,  # --tokenizer-worker-num default
+            "tokenizer_workers": self._workers,  # --tokenizer-worker-num of the deployment
         }
 
     def time_request(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -173,13 +269,35 @@ class SglangAdapter:
         obj, row["json"] = _timed(lambda: json.loads(raw))
         request = {**obj, "messages": normalize_messages(obj["messages"])}
         _, row["validate"] = _timed(lambda: self._request_type.model_validate(request))
-        text, row["template"] = _timed(
+        encode_kwargs = {"add_special_tokens": False} if self._auto_adds_specials else {}
+        key_ms = 0.0
+        if self._multimodal:
+            import orjson
+
+            # _render_and_encode_chat_template: the cache key serializes the whole conversation.
+            _, key_ms = _timed(
+                lambda: orjson.dumps(
+                    (
+                        getattr(self._tokenizer, "chat_template", None),
+                        request["messages"],
+                        None,
+                        {},
+                        encode_kwargs,
+                        True,
+                    )
+                )
+            )
+        text, template_ms = _timed(
             lambda: self._tokenizer.apply_chat_template(
                 request["messages"], tokenize=False, add_generation_prompt=True, return_dict=False
             )
         )
-        encode_kwargs = {"add_special_tokens": False} if self._auto_adds_specials else {}
+        row["template"] = key_ms + template_ms
         ids, row["encode"] = _timed(lambda: self._tokenizer.encode(text, **encode_kwargs))
+        if self._multimodal:
+            # The prompt ids are decoded back to text before the cache entry is stored.
+            _, decode_ms = _timed(lambda: self._tokenizer.decode(ids))
+            row["encode"] += decode_ms
         row["tokens"] = len(ids)
         row["body_kb"] = len(raw) / 1024
         return row

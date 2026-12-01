@@ -46,5 +46,15 @@
       "sglang": "pr664-cost-sglang0521-amd64-2dbe4c7f.sqsh",
       "trtllm": "pr664-cost-trtllmrc29-amd64-e9dab9fc.sqsh"
     }
+  },
+  "gb300": {
+    "login": "oci-jhb-slurm-1-login-01.nvidia.com",
+    "storage": "/lustre/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/simonec",
+    "account": "coreai_comparch_inferencex",
+    "partition": "batch",
+    "qos": "normal",
+    "images": {
+      "sglang": "sglang-0523-arm64-7f132b89.sqsh"
+    }
   }
 }

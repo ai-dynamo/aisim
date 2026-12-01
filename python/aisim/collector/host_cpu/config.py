@@ -12,6 +12,9 @@ FRAMEWORK_VERSIONS: dict[str, str] = {"vllm": "0.31.0", "sglang": "0.5.21", "trt
 # The family names are inferred from the model family; the harness records the real tokenizer class.
 TOKENIZER_MODELS: dict[str, str] = {
     "qwen2": "Qwen/Qwen3.5-397B-A17B",
+    # Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration). SGLang treats it as a multimodal model, so its tokenizer
+    # is built from the processor; the processor config files are fetched with the tokenizer files.
+    "qwen38": "Qwen/Qwen3.8-Flash-Next-FP8",
     # Ungated mirror of the Llama 3.1 tokenizer and chat template (the meta-llama repos are gated).
     "llama3": "NousResearch/Meta-Llama-3.1-70B-Instruct",
     "deepseek": "deepseek-ai/DeepSeek-V3",
@@ -21,8 +24,8 @@ TOKENIZER_MODELS: dict[str, str] = {
     "gpt-oss": "openai/gpt-oss-120b",
 }
 
-# Systems whose host CPU is measured (x86 hosts of the Blackwell and Hopper systems).
-SYSTEMS: tuple[str, ...] = ("b200_sxm", "b300_sxm", "h100_sxm", "h200_sxm")
+# Systems whose host CPU is measured (x86 hosts of the Blackwell and Hopper systems; GB300 has a Grace host).
+SYSTEMS: tuple[str, ...] = ("b200_sxm", "b300_sxm", "gb300", "h100_sxm", "h200_sxm")
 
 # Request components timed per request. ``hash`` exists only where the framework hashes the prompt
 # for prefix caching before scheduling (vLLM).
