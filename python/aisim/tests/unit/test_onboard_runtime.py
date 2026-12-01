@@ -4745,8 +4745,10 @@ def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker
     assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True)) is None
     assert sender.requirement(observation("decode", None)) is None
     assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True, registered="LBHNC")) is None
-    assert "kv_cache_layout" in sender.requirement(
-        observation("decode", "LBNHC", host=None, permute=True, registered="LBNHC")
+    assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True, registered="LBNHC")) is None
+    nhd_sender = observation("prefill", "LBNHC")
+    assert "kv_cache_layout" in nhd_sender.requirement(
+        observation("decode", "LBNHC", host=None, permute=True, registered="LBHNC")
     )
     with pytest.raises(ValueError, match="kv_cache_layout"):
         observation("decode", "LBNHC", registered="LBHNC")
