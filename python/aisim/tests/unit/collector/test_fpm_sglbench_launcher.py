@@ -2492,7 +2492,10 @@ def test_exit_code_64_without_an_artifact_when_the_output_path_names_no_file(tmp
 
 
 @pytest.mark.parametrize("named", ["the output path", "the file of another rank", "a link to the merged file"])
-def test_exit_code_64_and_nothing_deleted_when_the_points_file_is_a_result_file(tmp_path, monkeypatch, capsys, named):
+@pytest.mark.parametrize("points_source", [None, "manifest", "generated"], ids=["implicit", "manifest", "generated"])
+def test_exit_code_64_and_nothing_deleted_when_the_points_file_is_a_result_file(
+    tmp_path, monkeypatch, capsys, named, points_source
+):
     world = _FakeWorld()
     _install_fakes(monkeypatch, world)
     results = tmp_path / "results"
@@ -2509,16 +2512,17 @@ def test_exit_code_64_and_nothing_deleted_when_the_points_file_is_a_result_file(
     points_file.write_bytes(manifest)
     before = sorted(path.name for path in results.iterdir())
 
-    code = launcher.main(
-        [
-            "--benchmark-mode",
-            "prefill",
-            "--benchmark-output-path",
-            str(output),
-            "--benchmark-points-file",
-            str(points_file),
-        ]
-    )
+    flags = [
+        "--benchmark-mode",
+        "prefill",
+        "--benchmark-output-path",
+        str(output),
+        "--benchmark-points-file",
+        str(points_file),
+    ]
+    if points_source is not None:
+        flags.extend(["--benchmark-points-source", points_source])
+    code = launcher.main(flags)
 
     # Refused before the cleanup that would delete the file and before the failed artifact that would replace it.
     assert code == 64

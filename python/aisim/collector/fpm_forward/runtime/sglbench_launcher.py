@@ -994,22 +994,24 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
         points_file = flags.benchmark_points_file
         if variable in environ:
             _say(f"{variable} is set and not read: the command names its points with {POINTS_SOURCE_FLAG}")
-        if points_source == grid.SOURCE_GENERATED and points_file is not None:
-            problems.append(
-                f"{POINTS_SOURCE_FLAG} {grid.SOURCE_GENERATED} is given with --benchmark-points-file {points_file!r}"
-            )
-            points_file = None
-        elif points_source == grid.SOURCE_MANIFEST and points_file is None:
-            problems.append(f"{POINTS_SOURCE_FLAG} {grid.SOURCE_MANIFEST} is given without --benchmark-points-file")
+    # Even a rejected points file is an input: protect it from result cleanup and writes before rejecting.
+    declared_points_file = points_file
+    if points_source == grid.SOURCE_GENERATED and points_file is not None:
+        problems.append(
+            f"{POINTS_SOURCE_FLAG} {grid.SOURCE_GENERATED} is given with --benchmark-points-file {points_file!r}"
+        )
+        points_file = None
+    elif points_source == grid.SOURCE_MANIFEST and points_file is None:
+        problems.append(f"{POINTS_SOURCE_FLAG} {grid.SOURCE_MANIFEST} is given without --benchmark-points-file")
     manifest, points_sha256 = None, None
     if points_file is not None:
         try:
             manifest, points_sha256 = _read_points_file(points_file)
         except (OSError, ValueError) as error:
             problems.append(f"--benchmark-points-file {points_file!r}: {_one_line(error)}")
-        if dump_config_to and _same_file(points_file, dump_config_to):
-            # The dump is written after the points file was read, and would replace it.
-            problems.append(f"--dump-config-to {dump_config_to!r} is the points file of the run")
+    if declared_points_file is not None and dump_config_to and _same_file(declared_points_file, dump_config_to):
+        # The dump is written after the points file was read, and would replace it.
+        problems.append(f"--dump-config-to {dump_config_to!r} is the points file of the run")
     # The dataset file of a text run is an input like the points file: the local file, or the place of the
     # URL in the cache directory, where an earlier run may have left it.
     dataset_file = _dataset_file(dataset_environ)
@@ -1023,7 +1025,7 @@ def _read_options(argv: list[str], environ: Mapping[str, str]) -> _Options:
     # failed one for a refused launch too. An input file under one of those names, or a link to one, would
     # be lost, so such a launch is refused before anything is deleted or written.
     input_problem = None
-    inputs = [("--benchmark-points-file", points_file), (dataset_name, dataset_file)]
+    inputs = [("--benchmark-points-file", declared_points_file), (dataset_name, dataset_file)]
     inputs = [(name, path) for name, path in inputs if path is not None]
     if inputs and output_problem is None:
         try:
