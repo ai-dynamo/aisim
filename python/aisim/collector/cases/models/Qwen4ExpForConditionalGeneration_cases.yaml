@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: 1
+architecture: Qwen4ExpForConditionalGeneration
+model_path: Qwen/Qwen3.8-Flash-Next-FP8
+model_paths:
+  - Qwen/Qwen3.8-Flash-Next-FP8
+  - RadixArk/Qwen3.8-Flash-Next-NVFP4
+  - nvidia/Qwen3.8-Flash-Next-NVFP4
+include_base: true
+base_ops:
+  - gemm
+description: >
+  Qwen3.8-Flash-Next (SGLang models/qwen4_exp.py) model-centric collection plan
+  for the operations existing collectors produce: routed MoE (512 experts, top
+  10, intermediate 640, hidden 2560), small-width BF16 GEMMs and FP32-state GDN
+  (16 key / 48 value heads of 128). Checkpoint configs are read from the Hub
+  at run time, never packaged: Qwen/Qwen3.8-Flash-Next-FP8 routes FP8 block-128
+  experts (MTP experts too); RadixArk/Qwen3.8-Flash-Next-NVFP4 routes NVFP4
+  experts and leaves mtp.* BF16; nvidia/Qwen3.8-Flash-Next-NVFP4 routes NVFP4
+  experts with FP8 block-128 MTP experts. Attention, GDN and shared-expert
+  projections are BF16 in all three.
+
+model_case_values:
+  moe:
+    # Qwen4-Exp layers build Qwen2MoeSparseMoeBlock (models/qwen3_5.py, via
+    # models/qwen4_exp.py Qwen4ExpLinearDecoderLayer/AttentionDecoderLayer): softmax
+    # top-k with renormalize=norm_topk_prob, routing_method_type RenormalizeNaive
+    # (models/qwen2_moe.py). Blackwell serving passes --moe-runner-backend
+    # flashinfer_trtllm for the target and its MTP draft; H200 keeps the default
+    # (Triton for FP8 block). Each row declares every quant mode the checkpoint's
+    # MoE layers run (routed experts and MTP experts).
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      hidden_size: 2560
+      inter_size: 640
+      topk: 10
+      num_experts: 512
+      sglang_moe_routing_method_type: RenormalizeNaive
+      sglang_moe_backends:
+        fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [fp8_block]
+    # Routed experts NVFP4; mtp.* is excluded from quantization (BF16 MTP experts).
+    - model_path: RadixArk/Qwen3.8-Flash-Next-NVFP4
+      hidden_size: 2560
+      inter_size: 640
+      topk: 10
+      num_experts: 512
+      sglang_moe_routing_method_type: RenormalizeNaive
+      sglang_moe_backends:
+        nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+        bfloat16: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [nvfp4, bfloat16]
+    # Routed experts NVFP4; MTP experts FP8_BLOCK_SCALES (hf_quant_config.json
+    # quantized_layers mtp.layers.0.mlp.experts).
+    - model_path: nvidia/Qwen3.8-Flash-Next-NVFP4
+      hidden_size: 2560
+      inter_size: 640
+      topk: 10
+      num_experts: 512
+      sglang_moe_routing_method_type: RenormalizeNaive
+      sglang_moe_backends:
+        nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+        fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
+      quantization_modes: [nvfp4, fp8_block]
+  gemm:
+    # Exact widths below the base feature grid (min 32): the scalar shared-expert
+    # gate (hidden -> 1) and GDN in_proj_ba (2 * num_v_heads / tp for TP 4, 2, 1).
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      model_aliases:
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
+      output_feature_sizes: [1, 24, 48, 96]
+      input_feature_sizes: [2560]
+  gdn:
+    # Every checkpoint config declares mamba_ssm_dtype float32 (H200 serving).
+    # Blackwell serving passes --mamba-ssm-dtype bfloat16; its BF16-state rows
+    # need the persisted state-dtype key and are added with that collector change.
+    - model_path: Qwen/Qwen3.8-Flash-Next-FP8
+      model_aliases:
+        - RadixArk/Qwen3.8-Flash-Next-NVFP4
+        - nvidia/Qwen3.8-Flash-Next-NVFP4
+      d_model: 2560
+      d_conv: 4
+      num_k_heads: 16
+      head_k_dim: 128
+      num_v_heads: 48
+      head_v_dim: 128
+      tensor_parallel_sizes: [1, 2, 4]
+      mamba_ssm_dtype: float32
+
+all_frameworks_op_cases:
+  moe:
+    cases: all
+  gdn:
+    cases: all
