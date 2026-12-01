@@ -3152,9 +3152,11 @@ def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
 def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(form):
     from aisim import _runtime
 
-    def observed(phase, names, layout="BLHNC", *, selector="auto", enforce=True, form=form):
+    def observed(
+        phase, names, layout="BLHNC", *, selector="auto", enforce=True, form=form, connector="NixlPushConnector"
+    ):
         transfer = {
-            "kv_connector": "NixlPushConnector",
+            "kv_connector": connector,
             "kv_connector_extra_config": {"enforce_handshake_compat": enforce},
         }
         worker = {
@@ -3194,7 +3196,23 @@ def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(fo
     assert (requirement(["Fast"], ["FAST"], layout="LBHNC") is None) == historical
     assert requirement(["Z", "a,b"], ["Z,a", "b"]) is None
     assert "attention_backend" in requirement(["Z", "a,b"], ["Z,a", "c"])
+    for layout in ("LBHNC", "BLHNC"):
+        for sender_enabled, receiver_enabled in [(True, True), (False, True), (True, False)]:
+            p = observed("prefill", ["Fast"], layout, connector="NixlPullConnector", enforce=sender_enabled)
+            d = observed("decode", ["FAST"], layout, connector="NixlPullConnector", enforce=receiver_enabled)
+            assert (p.requirement(d) is None) == (historical or not receiver_enabled)
+            p = observed("prefill", ["Fast"], layout, enforce=sender_enabled)
+            d = observed("decode", ["FAST"], layout, enforce=receiver_enabled)
+            assert (p.requirement(d) is None) == historical
+        # Pull always hashes its first backend, which may be the common one.
+        assert requirement(["Fast", "common"], ["FAST", "common"], layout=layout, connector="NixlPullConnector") is None
     if historical:
+        for left, right in [(["a"], ["a", "a,a"]), (["kv,index"], ["index", "kv,index"])]:
+            for shared in ([], ["b"]):
+                assert "attention_backend" in requirement([*left, *shared], [*right, *shared])
+                assert "attention_backend" in requirement([*right, *shared], [*left, *shared])
+        assert "attention_backend" in requirement(["a,b"], ["a,b", "b,a"])
+        assert requirement(["a"], ["a,a"]) is None
         shared = ["Shared,Custom"]
         assert "attention_backend" in requirement([*shared, "Kv,Index"], [*shared, "Index,Kv"])
         assert requirement([*shared, "Kv,Index"], [*shared, "KV,index"]) is None

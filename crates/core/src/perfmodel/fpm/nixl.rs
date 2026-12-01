@@ -2926,14 +2926,20 @@ impl NixlIdentity {
             }) || has_no_peer(&self.workers, &decode.workers, test)
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
-        let push = self
+        let mode = self
             .metadata
             .transfer_mode
-            .or(decode.metadata.transfer_mode)
-            == Some(TransferMode::Push);
-        // A common layout of the two observed workers must also admit their backend hash.
-        // A different capture or an unbound sibling cannot determine this rank's hash.
-        let check_hash = push && self.metadata.enforce_handshake_compat != Some(false);
+            .or(decode.metadata.transfer_mode);
+        let push = mode == Some(TransferMode::Push);
+        // Push receives on prefill and also handshakes on decode before sending
+        // its registration. Pull receives on decode and always hashes the first backend.
+        let checked = mode.filter(|m| match m {
+            TransferMode::Push => {
+                self.metadata.enforce_handshake_compat != Some(false)
+                    || decode.metadata.enforce_handshake_compat != Some(false)
+            }
+            TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
+        });
         let by_class = self
             .version
             .as_deref()
@@ -2951,8 +2957,8 @@ impl NixlIdentity {
                 |v| v == "0.31.0",
             );
         let excludes_backend = |p: &Worker, d: &Worker| {
-            if !check_hash {
-                return p.excludes_first(d, false);
+            if checked != Some(TransferMode::Push) {
+                return p.excludes_first(d, checked == Some(TransferMode::Pull));
             }
             let only_mla = p.single_head_mla && d.single_head_mla;
             let common = layout::push_gpu(p, only_mla) & layout::push_gpu(d, only_mla);
@@ -3035,7 +3041,7 @@ impl NixlIdentity {
                 .chain(&decode.rosters)
                 .map(Vec::as_slice)
                 .collect();
-            if !roster::handoff_backends_fit(&rosters, tp as usize, check_hash, by_class) {
+            if !roster::handoff_backends_fit(&rosters, tp as usize, checked, by_class) {
                 return Some((
                     "attention_backend",
                     "prefill workers".into(),
@@ -3123,13 +3129,15 @@ mod tests {
         ] {
             let mut prefill = identity(layout, &["flash_attn", "flashinfer"], mode);
             let same = identity(layout, &["flash_attn", "flashinfer"], mode);
-            let overlapping = identity(layout, &["flash_attn", "other"], mode);
+            let mut overlapping = identity(layout, &["flash_attn", "other"], mode);
             assert!(prefill.mismatch(&same).is_none());
             assert_eq!(
                 prefill.mismatch(&overlapping).map(|r| r.0),
                 reject.then_some("attention_backend")
             );
             prefill.metadata.enforce_handshake_compat = Some(false);
+            assert_eq!(prefill.mismatch(&overlapping).is_some(), reject);
+            overlapping.metadata.enforce_handshake_compat = Some(false);
             assert!(prefill.mismatch(&overlapping).is_none());
         }
     }

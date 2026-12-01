@@ -2805,22 +2805,29 @@ pub(super) fn workers_fit(rosters: &[&[Worker]]) -> bool {
     }
 }
 
-/// All DP routes at one TP rank must admit the same checked Push hash.
+/// All DP routes at one TP rank must admit the same checked handshake hash.
 pub(super) fn handoff_backends_fit(
     rosters: &[&[Worker]],
     slots: usize,
-    check_hash: bool,
+    checked: Option<super::TransferMode>,
     by_class: bool,
 ) -> bool {
     let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
-    if !check_hash {
+    if checked.is_none() {
         return backends_fit(rosters, slots, at_slot);
     }
+    let hash_layouts = |w: &Worker| {
+        if checked == Some(super::TransferMode::Pull) {
+            super::layout::LAYER_FIRST
+        } else {
+            super::layout::possible_gpu(w)
+        }
+    };
     let workers = rosters.iter().flat_map(|r| r.iter());
     let mut first = BTreeSet::new();
     let mut packed = BTreeSet::new();
     for w in workers {
-        let layouts = super::layout::possible_gpu(w);
+        let layouts = hash_layouts(w);
         if layouts & super::layout::LAYER_FIRST != 0 {
             if let Some(observed) = &w.first_backend_names {
                 first.extend(observed.iter());
@@ -2832,13 +2839,33 @@ pub(super) fn handoff_backends_fit(
             packed.extend(w.packed_keys(by_class));
         }
     }
+    // Pairwise overlap does not guarantee one hash for three or more DP peers.
+    // Use every concrete wire of a bounded case or class inventory as a candidate.
+    let mut words = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
+    let mut budget = 65_536;
+    packed.retain(|key| {
+        if let Some(wires) = key.possible_wires(&mut budget) {
+            words.extend(wires);
+            expanded.insert(*key);
+            false
+        } else {
+            true
+        }
+    });
+    packed.extend(words.iter().map(|word| super::backend_names::Key {
+        names: std::slice::from_ref(word),
+        exact: true,
+        subset: false,
+        classes: None,
+    }));
     let mut choices = Vec::new();
     for roster in rosters {
         let mut row = Vec::new();
         for w in *roster {
             let mut names = Vec::new();
             if !w.backends.is_empty() {
-                let layouts = super::layout::possible_gpu(w);
+                let layouts = hash_layouts(w);
                 if layouts & super::layout::LAYER_FIRST != 0 {
                     names.extend(
                         first
@@ -2858,7 +2885,10 @@ pub(super) fn handoff_backends_fit(
                             .filter(|(_, k)| {
                                 own.iter().any(|a| {
                                     (!a.exact || k.exact)
-                                        && (!a.fixed() || k.fixed())
+                                        && (!(a.fixed() || expanded.contains(a)) || k.fixed())
+                                        && (!a.classes.is_some_and(|n| n.complete)
+                                            || k.fixed()
+                                            || k.classes.is_some_and(|n| n.complete))
                                         && a.overlaps(k)
                                 })
                             })
@@ -3073,6 +3103,47 @@ pub(super) fn backends_fit(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_dp_worker_must_admit_one_packed_wire_for_the_tp_rank() {
+        let worker = |dp, names: &[&str], count: Option<usize>| Worker {
+            tp_rank: Some(0),
+            dp_rank: Some(dp),
+            gpu_cache_layout: super::super::Layouts::named("BLHNC"),
+            backend_class_count: count.map(|count| super::super::backend_names::ClassCount {
+                count,
+                complete: true,
+            }),
+            ..Worker::with_backends(&json!(names))
+        };
+        let fits = |left: &[Worker], right: &[Worker]| {
+            handoff_backends_fit(
+                &[left, right],
+                1,
+                Some(super::super::TransferMode::Push),
+                true,
+            )
+        };
+        let two = worker(0, &["A", "B"], Some(3));
+        let three = worker(1, &["A", "B"], Some(4));
+        let unknown = worker(0, &["A", "B"], None);
+        assert!(fits(
+            std::slice::from_ref(&two),
+            std::slice::from_ref(&unknown)
+        ));
+        assert!(!fits(&[two, three], &[unknown]));
+        // Each pair can pick an assignment, but the three have no common joined key.
+        let a = worker(0, &["A", "A,a"], Some(4));
+        let b = worker(1, &["A,a", "A,A"], Some(3));
+        let c = worker(0, &["A", "a", "A,A"], Some(4));
+        for (left, right) in [(&a, &b), (&b, &c), (&a, &c)] {
+            assert!(fits(
+                std::slice::from_ref(left),
+                std::slice::from_ref(right)
+            ));
+        }
+        assert!(!fits(&[a, b], &[c]));
+    }
 
     #[test]
     fn sparse_kernel_states_use_the_entire_numeric_wire_range() {

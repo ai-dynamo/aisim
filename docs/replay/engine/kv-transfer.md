@@ -110,10 +110,17 @@ For a measured deployment, the literal `ModelConfig.model` and
 compares the full installed version strings, including any local build suffix.
 Grouped prefix caching also requires the full recorded version to match its profile row.
 The probe records each TP worker's attention backend names. Its sorted list of
-mixed layers leaves the first registered backend unknown. For a checked Push
-handoff, a layer-outer worker hashes the first backend name. A block-outer worker
-hashes the complete list sorted by the original case-sensitive names and joined
-with unescaped commas. For example, `["A", "B,C"]` and `["A,B", "C"]` both
+mixed layers leaves the first registered backend unknown. The receiving worker
+enforces the handshake hash by default. Decode receives for Pull, which hashes
+the first backend name for every layout. A Push request with remote blocks
+checks the handshake on decode before sending the registration and on prefill
+before transferring those blocks. A request with zero remote tokens skips the
+registration. The worker hashes the first backend name for a layer-outer cache. For a block-outer Push cache,
+vLLM 0.31 takes one name per distinct attention class. Versions 0.32 and 0.33
+take each distinct name once. Replay uses recorded class ownership when available
+and accepts older observations when multiple class counts remain possible.
+The worker sorts the case-sensitive names and joins them with unescaped commas.
+For example, `["A", "B,C"]` and `["A,B", "C"]` both
 produce `A,B,C`, while `Fast,INDEXER` and `FAST,INDEXER` produce different
 hashes. Older compact records lowercased these names. A match that depends on
 their original capitalization remains possible. A complete anonymous phase retains one slot per worker, including unknown backends.

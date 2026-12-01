@@ -103,6 +103,110 @@ impl Key<'_> {
             })
     }
 
+    /// Small former compact lists still have a finite set of possible original
+    /// strings. Every mandatory folded name contributed at least one spelling.
+    fn case_wires(&self, budget: &mut usize) -> Option<Vec<String>> {
+        if self.exact || self.subset || self.classes.is_some() {
+            return None;
+        }
+        if self.names.iter().map(|n| n.len() + 1).sum::<usize>() > *budget {
+            return None;
+        }
+        let mut possibilities = 1usize;
+        let mut spellings = Vec::new();
+        for name in self.names {
+            let letters = name.bytes().filter(u8::is_ascii_alphabetic).count();
+            // Four letters alone admit 65,535 nonempty subsets of spellings.
+            if letters >= 4 || name.len() > *budget {
+                return None;
+            }
+            let variants = 1usize << letters;
+            possibilities = possibilities.checked_mul((1 << variants) - 1)?;
+            if possibilities > 256 {
+                return None;
+            }
+            let mut group = vec![name.to_ascii_lowercase().into_bytes()];
+            for i in 0..name.len() {
+                if name.as_bytes()[i].is_ascii_alphabetic() {
+                    for id in 0..group.len() {
+                        let mut variant = group[id].clone();
+                        variant[i].make_ascii_uppercase();
+                        group.push(variant);
+                    }
+                }
+            }
+            spellings.push(
+                group
+                    .into_iter()
+                    .map(|v| String::from_utf8(v).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut remaining = *budget;
+        let mut wires = Vec::with_capacity(possibilities);
+        for mut choice in 0..possibilities {
+            let mut names = Vec::new();
+            for group in &spellings {
+                let members = (1 << group.len()) - 1;
+                let mask = (choice % members) + 1;
+                choice /= members;
+                for (i, name) in group.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        remaining = remaining.checked_sub(name.len() + 1)?;
+                        names.push(name.as_str());
+                    }
+                }
+            }
+            names.sort_unstable();
+            wires.push(names.join(","));
+        }
+        *budget = remaining;
+        Some(wires)
+    }
+
+    /// Enumerate assignments of extra classes to the observed names when the
+    /// complete count is known. Keep bulky or incomplete captures symbolic.
+    pub fn possible_wires(&self, budget: &mut usize) -> Option<Vec<String>> {
+        if self.classes.is_none() {
+            return self.case_wires(budget);
+        }
+        let classes = self.classes.filter(|c| c.complete && !self.fixed())?;
+        let extra = classes.count.checked_sub(self.names.len())?;
+        if !self.exact || extra > *budget || self.names.is_empty() {
+            return None;
+        }
+        let mut assignments = vec![0; extra];
+        let mut wires = Vec::new();
+        let mut remaining = *budget;
+        loop {
+            let mut ids = assignments.iter().peekable();
+            let mut wire = String::new();
+            for (i, name) in self.names.iter().enumerate() {
+                let mut copies = 1;
+                while ids.next_if_eq(&&i).is_some() {
+                    copies += 1;
+                }
+                for _ in 0..copies {
+                    remaining = remaining.checked_sub(name.len() + 1)?;
+                    if !wire.is_empty() {
+                        wire.push(',');
+                    }
+                    wire.push_str(name);
+                }
+            }
+            wires.push(wire);
+            let Some(i) = assignments.iter().rposition(|&j| j + 1 < self.names.len()) else {
+                *budget = remaining;
+                return Some(wires);
+            };
+            if wires.len() == 256 {
+                return None;
+            }
+            let next = assignments[i] + 1;
+            assignments[i..].fill(next);
+        }
+    }
+
     fn wire_names(&self) -> impl Iterator<Item = &str> {
         let count = self.classes.map_or(self.names.len(), |n| n.count);
         self.names.iter().cycle().take(count).map(String::as_str)
@@ -179,8 +283,127 @@ impl Key<'_> {
         {
             return true;
         }
-        compatible_ends(self, other) && possible_join(self, other)
+        if !component_counts_fit(self, other) || !compatible_ends(self, other) {
+            return false;
+        }
+        if let Some(equal) = historical_wires_overlap(self, other) {
+            return equal;
+        }
+        possible_join(self, other)
     }
+}
+
+fn historical_wires_overlap(left: &Key, right: &Key) -> Option<bool> {
+    if left.exact || right.exact {
+        return None;
+    }
+    let mut budget = 65_536;
+    let a = left.case_wires(&mut budget)?;
+    let mut b = right.case_wires(&mut budget)?;
+    b.sort_unstable();
+    Some(a.iter().any(|wire| b.binary_search(wire).is_ok()))
+}
+
+// Each required name contributes its comma-delimited components at least once.
+// With deduplication by display name, a folded name has at most two spellings
+// per ASCII letter. Bounds on a component survive unrelated names in the wire.
+fn component_counts_fit(left: &Key, right: &Key) -> bool {
+    fn bounds(key: &Key) -> BTreeMap<String, (usize, usize)> {
+        let mut bounds = BTreeMap::new();
+        for name in key.names {
+            let copies = match key.classes {
+                Some(c) if c.complete => c.count,
+                Some(_) => usize::MAX,
+                None if key.exact => 1,
+                None => {
+                    let letters = name.bytes().filter(u8::is_ascii_alphabetic).count();
+                    1usize
+                        .checked_shl(letters.min(usize::BITS as usize) as u32)
+                        .unwrap_or(usize::MAX)
+                }
+            };
+            for part in name.split(',') {
+                let (min, max) = bounds
+                    .entry(part.to_ascii_lowercase())
+                    .or_insert((0usize, 0usize));
+                *min += usize::from(!key.subset);
+                *max = max.saturating_add(copies);
+            }
+        }
+        bounds
+    }
+    let a = bounds(left);
+    let b = bounds(right);
+    let fits = |(part, (min, _)): (&String, &(usize, usize)),
+                other: &BTreeMap<String, (usize, usize)>| {
+        *min <= other.get(part).map_or(0, |(_, max)| *max)
+    };
+    a.iter().all(|entry| fits(entry, &b)) && b.iter().all(|entry| fits(entry, &a))
+}
+
+// Within an independent set of components, a singleton can contribute only
+// entire repeats of the same sequence. All names here are mandatory and folded.
+fn permits_single_name(one: &[&str], other: &[&str]) -> bool {
+    let [atom] = one else { return true };
+    let pattern: Vec<_> = atom.split(',').collect();
+    if pattern.len() == 1 {
+        return true;
+    }
+    let words: Vec<Vec<_>> = other.iter().map(|n| n.split(',').collect()).collect();
+    // The search below visits each (starting offset, component) at most once
+    // per name. Leave larger uncertain projections to the other linear checks.
+    if pattern
+        .len()
+        .saturating_mul(words.iter().map(Vec::len).sum())
+        > 8192
+    {
+        return true;
+    }
+    let mut forward = vec![Vec::new(); pattern.len()];
+    let mut reverse = forward.clone();
+    let mut offsets = Vec::new();
+    for word in words {
+        let mut starts = Vec::new();
+        for start in 0..pattern.len() {
+            if word
+                .iter()
+                .enumerate()
+                .all(|(i, part)| *part == pattern[(start + i) % pattern.len()])
+            {
+                let end = (start + word.len()) % pattern.len();
+                forward[start].push(end);
+                reverse[end].push(start);
+                starts.push((start, end));
+            }
+        }
+        if starts.is_empty() {
+            return false;
+        }
+        offsets.push(starts);
+    }
+    fn reachable(graph: &[Vec<usize>]) -> Vec<bool> {
+        let mut seen = vec![false; graph.len()];
+        seen[0] = true;
+        let mut pending = vec![0];
+        while let Some(node) = pending.pop() {
+            for &next in &graph[node] {
+                if !seen[next] {
+                    seen[next] = true;
+                    pending.push(next);
+                }
+            }
+        }
+        seen
+    }
+    // Every mandatory name must occur on a walk from the start of the
+    // singleton to another complete repetition. Its casing and order may be lost.
+    let from_start = reachable(&forward);
+    let to_start = reachable(&reverse);
+    offsets.iter().all(|edges| {
+        edges
+            .iter()
+            .any(|&(start, end)| from_start[start] && to_start[end])
+    })
 }
 
 // Removing an independent set of comma-delimited components from either wire
@@ -217,26 +440,65 @@ fn compatible_ends(left: &Key, right: &Key) -> bool {
         return true;
     }
     let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for name in a.iter().chain(&b) {
-        let mut parts = name.split(',');
-        let head = parts.next().unwrap();
-        links.entry(head).or_default();
-        for part in parts {
-            links.entry(head).or_default().push(part);
-            links.entry(part).or_default().push(head);
+    let mut names = [BTreeMap::new(), BTreeMap::new()];
+    for (index, workers) in names.iter_mut().zip([&a, &b]) {
+        for name in workers {
+            let mut parts = name.split(',');
+            let head = parts.next().unwrap();
+            index
+                .entry(head)
+                .or_insert_with(Vec::new)
+                .push(name.as_str());
+            links.entry(head).or_default();
+            for part in parts {
+                links.entry(head).or_default().push(part);
+                links.entry(part).or_default().push(head);
+            }
         }
     }
+    let mut differing = [Vec::new(), Vec::new()];
     while let Some((word, mut pending)) = links.pop_first() {
         let mut has_first = first.contains(word);
         let mut has_last = last.contains(word);
+        let mut component = vec![word];
         while let Some(next) = pending.pop() {
             if let Some(mut neighbors) = links.remove(next) {
                 pending.append(&mut neighbors);
                 has_first |= first.contains(next);
                 has_last |= last.contains(next);
+                component.push(next);
             }
         }
-        if !has_first || !has_last {
+        let [left, right] = names.each_mut().map(|index| {
+            component
+                .iter()
+                .filter_map(|word| index.remove(word))
+                .flatten()
+                .collect::<Vec<_>>()
+        });
+        if !has_first
+            || !has_last
+            || !permits_single_name(&left, &right)
+            || !permits_single_name(&right, &left)
+        {
+            return false;
+        }
+        if left != right {
+            differing[0].extend(left.into_iter().map(str::to_owned));
+            differing[1].extend(right.into_iter().map(str::to_owned));
+        }
+    }
+    if !left.exact
+        && !right.exact
+        && !differing[0].is_empty()
+        && (differing[0].len() < a.len() || differing[1].len() < b.len())
+    {
+        // Deleting disjoint complete names preserves the relative order and
+        // spelling of all remaining components in a possible shared wire.
+        let [a, b] = &differing;
+        let reduced_left = Key { names: a, ..*left };
+        let reduced_right = Key { names: b, ..*right };
+        if historical_wires_overlap(&reduced_left, &reduced_right) == Some(false) {
             return false;
         }
     }
