@@ -193,6 +193,14 @@ impl Qwen38ModuleTable {
         Ok(None)
     }
 
+    /// Whether this op is answered by another role's rows (the MTP draft
+    /// decode reading target decode rows).
+    pub fn borrows_target_rows(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
+        Ok(op.role == "mtp_draft"
+            && !self.grids()?.qsa.contains_key(&QsaKey::of(op))
+            && self.qsa_rows(op)?.is_some())
+    }
+
     /// Whether the table holds rows that answer this QSA op (see `qsa_rows`).
     pub fn covers_qsa(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
         Ok(self.qsa_rows(op)?.is_some())
@@ -561,6 +569,8 @@ pub(crate) mod tests {
         let mut draft = qsa(false);
         draft.role = "mtp_draft".into();
         assert!(table.covers_qsa(&draft).unwrap());
+        assert!(table.borrows_target_rows(&draft).unwrap());
+        assert!(!table.borrows_target_rows(&op).unwrap());
         assert!((table.query_qsa(&draft, 1, 0, 1024, &sol).unwrap().unwrap() - 0.10).abs() < 1e-12);
     }
 

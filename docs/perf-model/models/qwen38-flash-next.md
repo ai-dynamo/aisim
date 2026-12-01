@@ -79,7 +79,8 @@ are shared with the target and counted once.
 SGLang runs the `mtp_draft` QSA call only inside the draft worker, so the
 collector cannot time it on its own. When the table has no `mtp_draft` rows,
 the draft decode reads the target decode rows of the same geometry, which
-include the skipped indexer: a measured upper bound.
+include the skipped indexer: an upper bound, reported with source
+`estimated`.
 
 ## Memory
 

@@ -127,12 +127,14 @@ impl Qwen38QsaOp {
             || self.head_dim == 0
             || self.num_kv_heads == 0
             || self.num_heads == 0
-            || self.num_heads % self.tp_size != 0
+            || !self.num_heads.is_multiple_of(self.tp_size)
             || self.indexer_n_heads == 0
             || self.indexer_head_dim == 0
             || self.indexer_compress_ratio == 0
             || self.indexer_budget == 0
-            || self.indexer_budget % self.indexer_compress_ratio != 0
+            || !self
+                .indexer_budget
+                .is_multiple_of(self.indexer_compress_ratio)
         {
             return Err(config_error("invalid QSA geometry or tensor-parallel size"));
         }
@@ -299,11 +301,15 @@ impl Qwen38QsaOp {
         let measured = db.qwen38.query_qsa(self, batch, prefix, x, &|b, p, w| {
             Ok(self.sol(spec, b, p, w)?.latency_ms)
         })?;
+        // The MTP draft decode borrows the target decode rows (an upper
+        // bound that includes the skipped indexer): report it as estimated.
+        let source = if db.qwen38.borrows_target_rows(self)? {
+            Source::Estimated
+        } else {
+            Source::Silicon
+        };
         match measured {
-            Some(latency) => Ok(PerformanceResult::new(
-                latency * self.scale_factor,
-                Source::Silicon,
-            )),
+            Some(latency) => Ok(PerformanceResult::new(latency * self.scale_factor, source)),
             None => miss(db, "QSA attention", analytical),
         }
     }
@@ -341,7 +347,9 @@ impl Qwen38PleOp {
             || self.heads_per_ngram == 0
             || self.conv_kernel == 0
             || self.table_rows == 0
-            || self.embed_dim % ((self.ngram_size - 1) * self.heads_per_ngram) != 0
+            || !self
+                .embed_dim
+                .is_multiple_of((self.ngram_size - 1) * self.heads_per_ngram)
         {
             return Err(config_error("invalid PLE geometry"));
         }
@@ -501,11 +509,15 @@ impl Qwen38HcOp {
     /// The call SGLang actually makes at this shape. The norm-fused pair
     /// (`mix_prenormed` after `combine_and_normalize`) exists only when the
     /// read produced gate partials on the side stream: exactly one BF16 row
-    /// on a capability-major-10 GPU (`hyperconnection.py` `mix` and
-    /// `combine_and_normalize`). Every other shape runs a plain `combine`
-    /// and a `mix` that computes its own norm.
+    /// on a capability-major-10 GPU, for the 4-stream, 2560-wide geometry the
+    /// gate kernels are built for (`hyperconnection.py` gate stream, `mix`
+    /// and `combine_and_normalize`). Every other shape runs a plain
+    /// `combine` and a `mix` that computes its own norm.
     pub fn effective_role(&self, spec: &SystemSpec, tokens: u32) -> &str {
-        let gate_partials = tokens == 1 && spec.gpu.sm_version.is_some_and(|sm| sm / 10 == 10);
+        let gate_partials = tokens == 1
+            && self.hc_count == 4
+            && self.hidden_size == 2560
+            && spec.gpu.sm_version.is_some_and(|sm| sm / 10 == 10);
         match self.role.as_str() {
             "mix_prenormed" if !gate_partials => "mix",
             "combine_and_normalize" if !gate_partials => "combine",
