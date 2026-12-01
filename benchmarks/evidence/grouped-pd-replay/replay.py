@@ -6,7 +6,9 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -192,6 +194,28 @@ def compare(args):
     print(f"{sum(bool(row) for row in changes.values())} of {len(changes)} cases changed")
 
 
+def verify_cli_run(run, expected, case):
+    if not isinstance(run, dict) or run.get("output_sha256") != expected:
+        raise ValueError(f"CLI output digests differ for {case}")
+    checksums = run.get("raw_sha256")
+    if (
+        not isinstance(checksums, list)
+        or len(checksums) != len(expected)
+        or not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in checksums)
+    ):
+        raise ValueError(f"invalid raw CLI checksums for {case}")
+    metrics = run.get("host_metrics")
+    if not isinstance(metrics, list) or len(metrics) != len(expected):
+        raise ValueError(f"invalid CLI host metrics for {case}")
+    for sample in metrics:
+        if not isinstance(sample, dict) or not WALL.issubset(sample):
+            raise ValueError(f"missing CLI host metrics for {case}")
+        for key in WALL:
+            value = sample[key]
+            if type(value) is not int and not (isinstance(value, float) and math.isfinite(value)):
+                raise ValueError(f"invalid CLI host metric {key} for {case}")
+
+
 def verify(_args):
     manifest = read(HERE / "manifest.json")
     for name, expected in manifest["hashes"].items():
@@ -236,8 +260,8 @@ def verify(_args):
                 expected = [digest(predictions[name])] * matrix["repeats"]
                 if row["output_sha256"][revision] != expected:
                     raise ValueError(f"output digest differs for {suite} {revision} {name}")
-                if suite != "short" and cli[name][revision]["output_sha256"] != expected:
-                    raise ValueError(f"CLI output digests differ for {suite} {revision} {name}")
+                if suite != "short":
+                    verify_cli_run(cli[name][revision], expected, f"{suite} {revision} {name}")
             first = matrix["comparisons"].get("different_from_base", matrix["comparisons"]["different_from_archived"])
             accumulated = dict(results[suite][first][name])
             for stage in row["stages"]:
