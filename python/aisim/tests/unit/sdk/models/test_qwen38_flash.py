@@ -267,19 +267,22 @@ def test_nvidia_nvfp4_reads_both_block_fp8_names_for_mtp_experts(checkpoint, hf_
 @pytest.mark.parametrize(
     ("tp", "nextn", "kv", "expected"),
     [
-        # The SGLang worker's token pool at TP1 with MTP on and an FP8 cache:
-        # 13 layers (12 QSA + the MTP layer) x 2 (K, V) x 2 KV heads x 256 x 1 B.
-        (1, 3, "fp8", 13_312),
-        (1, 0, "fp8", 12 * 2 * 2 * 256),
-        (1, 3, "bfloat16", 2 * 13_312),
-        # TP2 and TP4 shard the two KV heads to one per rank.
-        (2, 3, "fp8", 13 * 2 * 1 * 256),
-        (4, 3, "fp8", 13 * 2 * 1 * 256),
+        # SGLang at TP1 with MTP on and an FP8 cache: 13 layers (12 QSA + the MTP
+        # layer), each with full K/V (2 x 2 KV heads x 256 x 1 B = 1,024, the 13,312
+        # B/token of the KV host pool) and one replicated BF16 compressed indexer key
+        # per 4 tokens (1 head x 128 x 2 B / 4 = 64, the indexer host pool).
+        (1, 3, "fp8", 13 * (1024 + 64)),
+        (1, 0, "fp8", 12 * (1024 + 64)),
+        (1, 3, "bfloat16", 13 * (2048 + 64)),
+        # TP2 and TP4 shard the two KV heads to one per rank; the indexer is replicated.
+        (2, 3, "fp8", 13 * (512 + 64)),
+        (4, 3, "fp8", 13 * (512 + 64)),
     ],
 )
 def test_kv_bytes_per_token_counts_only_the_qsa_and_mtp_layers(checkpoint, tp, nextn, kv, expected):
-    # GDN state, the compressed indexer keys and the PLE state are separate pools,
-    # so the 36 GDN layers carry no per-token K/V (48 layers would read 49,152 B at TP1 FP8).
+    # GDN and PLE state are per-request pools, so the 36 GDN layers carry no per-token
+    # bytes (48 layers of K/V alone would read 49,152 B at TP1 FP8). The value matches
+    # the model's own per-token QSA accounting.
     from aisim.capacity import estimate_kv_bytes_per_token
 
     path = checkpoint()
@@ -287,6 +290,8 @@ def test_kv_bytes_per_token_counts_only_the_qsa_and_mtp_layers(checkpoint, tp, n
         path, tp_size=tp, pp_size=1, kvcache_quant_mode=kv, backend="sglang", backend_version="0.5.23", nextn=nextn
     )
     assert value == expected
+    model = build(path, tp=tp, ep=1, nextn=nextn, kvcache_quant_mode=common.KVCacheQuantMode[kv])
+    assert model._qsa_kv_bytes_per_token() == expected
 
 
 def test_kv_and_state_memory(checkpoint):

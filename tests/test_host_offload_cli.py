@@ -434,6 +434,38 @@ def test_agentic_g2_public_config_preserves_role_scopes_through_native_payload(
                 assert offload["kv_layout_id"]
 
 
+@pytest.mark.parametrize(
+    "speculative",
+    [
+        {"nextn": 3, "nextn_accepted": 1.5},
+        {"speculation": {"kind": "mtp", "params": {"depth": 3}, "expected_accepted_tokens": 1.5}},
+    ],
+    ids=["nextn", "speculation_mtp"],
+)
+def test_hicache_auto_geometry_counts_the_mtp_depth_either_way(monkeypatch, speculative) -> None:
+    # `speculation: {kind: mtp}` is the documented equivalent of `nextn`; both must
+    # reach the estimate, which adds the draft layers' KV under speculation.
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    engine = _prediction_engine()
+    engine["backend"] = "sglang"
+    engine.update(speculative)
+    worker = engine["workers"]["aggregated"]
+    worker["kv_cache"]["hicache"] = {"num_host_blocks": 32}
+    worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 64}
+    worker["kv_cache"]["bytes_per_token"] = "auto"
+    worker["timing"] = {}  # MTP keeps the default timing that prices the draft
+    calls: list[dict] = []
+
+    def estimate(_model: str, **shape) -> int:
+        calls.append(shape)
+        return 444_444
+
+    monkeypatch.setattr("aisim.compiler.estimate_kv_bytes_per_token", estimate)
+    prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine}))
+
+    assert calls and all(call["nextn"] == 3 for call in calls)
+
+
 def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
     monkeypatch,
 ) -> None:

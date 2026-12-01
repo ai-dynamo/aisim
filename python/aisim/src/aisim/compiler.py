@@ -1344,8 +1344,16 @@ def _resolve_kv_bytes_per_token(
             else {}
         ),
         kvcache_quant_mode=worker.timing.kvcache_quant_mode or engine.kvcache_quant_mode,
-        nextn=engine.nextn or 0,
+        nextn=_mtp_depth(engine),
     )
+
+
+def _mtp_depth(engine: EnginePredictionConfig) -> int:
+    """MTP draft depth, from `nextn` or the equivalent `speculation: {kind: mtp}`."""
+    speculation = engine.speculation
+    if speculation is not None and getattr(speculation, "kind", None) == "mtp":
+        return speculation.num_speculative_tokens
+    return engine.nextn or 0
 
 
 def _traffic(

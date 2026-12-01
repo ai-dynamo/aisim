@@ -2878,7 +2878,14 @@ class NaiveKVCacheEstimator:
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
                 **(
-                    {"qsa_layers": types.count("full_attention"), "mtp_layers": extra.mtp_num_hidden_layers}
+                    {
+                        "qsa_layers": types.count("full_attention"),
+                        "mtp_layers": extra.mtp_num_hidden_layers,
+                        "qsa_index_key_bytes": extra.indexer_kv_heads
+                        * extra.indexer_head_dim
+                        * 2  # SGLang's default BF16 indexer cache (--qsa-indexer-dtype)
+                        / extra.indexer_compress_ratio,
+                    }
                     if isinstance(extra, Qwen38FlashConfig)
                     else {}
                 ),
@@ -3000,12 +3007,7 @@ class NaiveKVCacheEstimator:
                 raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
         if "qsa_layers" in geom:
-            # Qwen3.8-Flash-Next on SGLang: the token pool holds the full K/V of the QSA
-            # (full_attention) layers only (QSATokenToKVPool on HybridLinearKVPool,
-            # mem_cache/qsa_kv_pool.py). GDN state, the compressed indexer keys and the
-            # PLE state live in their own pools; the MTP draft layer adds
-            # draft_kv_bytes_per_token() under speculation.
-            return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * geom["qsa_layers"]
+            return self._qsa_layer_bytes() * geom["qsa_layers"]
         if not layers:
             return None
 
@@ -3030,7 +3032,18 @@ class NaiveKVCacheEstimator:
         geom = self.geometry
         if "qsa_layers" not in geom:
             return 0.0
-        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * geom["mtp_layers"]
+        return self._qsa_layer_bytes() * geom["mtp_layers"]
+
+    def _qsa_layer_bytes(self) -> float:
+        """Per-token bytes of one Qwen3.8-Flash-Next QSA layer on SGLang: its full K/V
+        (QSATokenToKVPool on HybridLinearKVPool, mem_cache/qsa_kv_pool.py) plus its
+        replicated compressed indexer key (one per compress-ratio tokens, :60-73). HiCache
+        keeps the indexer keys in their own host pool and P/D transfer sends them with
+        each KV page (mem_cache/hybrid_pool_assembler.py:1375-1391,
+        disaggregation/utils.py:1645-1697), so both move per token. GDN and PLE state are
+        per-request pools and are not counted here."""
+        geom = self.geometry
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) + geom["qsa_index_key_bytes"]
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry
