@@ -127,13 +127,13 @@ their receipt. Older archives support the structural checks their recorded
 coordinates and counts permit.
 
 On vLLM 0.33.0, indexed import checks that Mamba state tensors occupy
-consecutive bytes in the order recorded by the cache spec. Detached replay
-and profile finalization apply the same check to raw observations from the
-stock recorder and memory observer. Moving the second view forward four
-bytes fails that check even if both views still fit inside the page. With
-a custom recorder, detached replay and finalization can accept this gap.
-A `source_references_v2` receipt saved before finalization enforced this
-check can still replay because it omits the raw tensor views.
+consecutive bytes in the order recorded by the cache spec. Moving the second
+view forward four bytes fails that check even if both views fit inside the
+page. `aisim onboard finalize` validates the indexed observations before
+saving the profile and rejects the gap. Detached replay and compaction also
+reject the gap in raw observations from the stock recorder and memory observer.
+Both detached paths can accept it from a custom recorder. A previously saved
+`source_references_v2` receipt can still replay because it omits the raw views.
 
 For known non-MLA GPU caches, the decode worker checks the physical KV layout.
 When a probe omits the layout name, recorded layer and tensor byte strides narrow
