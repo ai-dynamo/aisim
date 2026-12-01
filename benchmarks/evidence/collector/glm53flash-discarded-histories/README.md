@@ -18,6 +18,8 @@ Each case has a stable ID, scenario, per-forward variance, expected result and t
 
 The four-request oracle enumerates labelled assignments and checks each forward’s population variance. Its independent 32-request controls use a known assignment and two continuation offsets that only the first cohort can reach. The small perturbation case exercises the writer's floating-point variance tolerance. [Reproduction script](replay.py) · [Dynamo population variance](https://github.com/ai-dynamo/dynamo/blob/9abd2ef0d908c4bb323e1b8956ea76a5772a1d41/components/src/dynamo/common/forward_pass_metrics.py#L48-L81).
 
+A separate collector test uses Dynamo’s Welford measurements for the same 31 integer prompt lengths with the shortest prompt first or last. It counts how many earlier forwards the collector checks under each ordering. The collector retains the smallest and largest measurements when continuing chunks share the same constraints. [Collector regression tests](../../../../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py).
+
 ## Run the synthetic controls
 
 Run these commands from the reviewed repository root. Each source checkout needs its own compiled native extension. The two `uv sync` commands build it and install the test dependencies in that checkout’s virtual environment. Set `wheel_python` to the Python executable in a third environment containing the reviewed wheel and its test dependencies. [Development environment](../../../../DEVELOPMENT.md) · [GLM test fixture](../../../../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py).
@@ -35,9 +37,9 @@ runner=benchmarks/evidence/collector/glm53flash-discarded-histories/replay.py
 "$base_python" "$runner" --checkout "$base_checkout" --compare base --output base.json
 ```
 
-The source run loads the validator and database writer from the selected checkout. The installed run verifies that both modules and the native extension belong to the installed AISim distribution and match its `RECORD` hashes. Each comparison checks the run mode and both Python module hashes before exercising the controls. Independent builds on other platforms can run the functional comparison with the same collector code. Omit `--compare` when collecting results for another revision.
+The source run loads the validator, database writer and native extension from the selected checkout. It compares the extension’s build-time inventory with the workspace and crate manifests, build script and every file under `crates/core/src`. The installed run verifies that both Python modules and the extension belong to the installed AISim distribution and match its `RECORD` hashes. Each comparison checks the run mode, both Python module hashes and the native source inventory digest. The inventory digest identifies the same source across independent builds on different platforms. Omit `--compare` when collecting results for another revision.
 
-The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Each result file records its source or installed mode and the validator and database SHA-256 values.
+The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Each result file records `mode`, `validator_sha256`, `database_sha256` and `native_source_sha256`.
 
 ## Archived measurements
 
@@ -51,7 +53,7 @@ Each run used synthetic tokens with seed 53 and prefix caching enabled. Each of 
 
 All six full collection bundles reached the same producer-manifest check on the base, source and wheel. Their recorded runtime manifest was `e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454`. Formal publication requires `8255d36806bfbcd757d0265eb507b2d8e3267a348acaafcba3be0226cfeebb10`.
 
-The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The runner uses the original collection layout to verify each plan, command record, run manifest, cell probe context, collector receipt and four worker observations. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
+The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The runner uses the original collection layout and records SHA-256 digests of the collector receipt, cell probe context, command record, run manifest and four worker observations for each rank. It checks the plan identity, matches the receipt’s Dynamo version to the rank and each worker’s instrumentation loader to the context. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
 
 To regenerate the recorded comparison, supply the six archived bundles to each run. For the installed run, also set `release_wheel` to the original macOS wheel file. The runner checks the wheel members against the installed files and records the compressed archive’s SHA-256. The assembler checks the two source reports, the installed report and its wheel digest.
 

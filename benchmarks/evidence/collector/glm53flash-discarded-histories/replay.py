@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import statistics
 import sys
 from copy import deepcopy
@@ -166,9 +167,12 @@ def publish(root, fixtures, database, template, case, output):
     }
 
 
-def archive_provenance(path, plan, receipt):
+def archive_provenance(path, plan):
     cell_dir = path.parents[2]
-    context = json.loads((cell_dir / "runtime-probe-context.json").read_bytes())
+    receipt_bytes = (path.parent / "collector-provenance.json").read_bytes()
+    receipt = json.loads(receipt_bytes)
+    context_bytes = (cell_dir / "runtime-probe-context.json").read_bytes()
+    context = json.loads(context_bytes)
     manifest_bytes = (path.parents[4] / "run-manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     assert receipt["plan_sha256"] == manifest["plan_sha256"] == plan["sha256"]
@@ -184,6 +188,9 @@ def archive_provenance(path, plan, receipt):
         raw = observation.read_bytes()
         worker = json.loads(raw)
         assert all(worker[k] == context[k] for k in ("attempt_id", "bundle_sha256", "phase", "configuration", "launch"))
+        assert (
+            worker["instrumentation_binding"]["loader_sha256"] == context["instrumentation_binding"]["loader_sha256"]
+        ), "worker instrumentation loader differs from the archived probe context"
         rank = tuple(worker[k] for k in ("dp_rank", "tp_rank", "pp_rank"))
         assert rank not in workers
         workers[rank] = digest(raw)
@@ -212,9 +219,12 @@ def archive_provenance(path, plan, receipt):
     ):
         assert argv[argv.index(flag) + 1] == str(options[key])
     assert context["launch"]["precision"]["attention_backend"] == options["attention_backend"]
-    return {
+    return receipt["attempt_id"], {
         "collection_revision": plan["aic_revision"],
         "plan_sha256": plan["sha256"],
+        "collector_provenance_sha256": digest(receipt_bytes),
+        "runtime_probe_context_sha256": digest(context_bytes),
+        "dynamo_version": receipt["runtime"]["dynamo_version"],
         "run_manifest_sha256": digest(manifest_bytes),
         "commands_sha256": digest(commands),
         "launch": {
@@ -286,9 +296,12 @@ def replay_archives(archive_root, references, database, native):
             **{f.name: getattr(saved, f.name) for f in fields(saved)}, aic_revision=plan_input["aic_revision"]
         )
         cell = next(c for c in plan.cells if c.cell_id == cell_dir.name)
-        receipt = json.loads((path.parent / "collector-provenance.json").read_bytes())
+        attempt_id, provenance = archive_provenance(path, plan_input)
+        assert provenance["dynamo_version"] == rank["engine"]["versions"]["dynamo"], (
+            "collector Dynamo version differs from the archived rank"
+        )
         try:
-            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=receipt["attempt_id"])
+            rows = database.aggregate_cell(plan, cell, cell_dir, expected_attempt_id=attempt_id)
         except ValueError as exc:
             publication = {"reject": str(exc).partition(f": {archive_root}")[0]}
         else:
@@ -297,18 +310,38 @@ def replay_archives(archive_root, references, database, native):
             "sidecar_sha256": expected[identity],
             "points": points,
             "aggregate_cell": publication,
-            "provenance": archive_provenance(path, plan_input, receipt),
+            "provenance": provenance,
         }
     assert expected.keys() == results.keys(), f"missing archive digests: {sorted(expected.keys() - results.keys())}"
     return results
 
 
-def run_provenance(package, database, validator, *, installed, wheel_file):
-    modules = {"collector/fpm_forward/database.py": database, "collector/fpm_forward/native_artifact.py": validator}
-    if installed:
-        from aisim import _runtime
+def native_source_digest(runtime, checkout):
+    identity = getattr(runtime, "_build_source_files_json", None)
+    if identity is None:
+        raise ValueError("the loaded native extension has no build-time source inventory")
+    built = json.loads(identity())
+    if checkout is not None:
+        # crates/core/build.rs records the workspace and crate manifests and every file under src.
+        crate = checkout / "crates/core"
+        files = [checkout / "Cargo.toml", checkout / "Cargo.lock", crate / "Cargo.toml", crate / "build.rs"]
+        for directory, _, names in os.walk(crate / "src", followlinks=True):
+            entries = (Path(directory, name) for name in names)
+            files.extend(path for path in entries if path.is_file())
+        current = {path.relative_to(checkout).as_posix(): digest(path.read_bytes()) for path in files}
+        if current != built:
+            raise ValueError("the loaded native extension was built from different sources than the selected checkout")
+    return digest(json.dumps(built, sort_keys=True).encode())
 
-        modules["aisim/" + Path(_runtime.__file__).name] = _runtime
+
+def run_provenance(package, database, validator, *, installed, wheel_file):
+    from aisim import _runtime
+
+    modules = {"collector/fpm_forward/database.py": database, "collector/fpm_forward/native_artifact.py": validator}
+    native_member = "aisim/" + Path(_runtime.__file__).name
+    modules[native_member if installed else "src/" + native_member] = _runtime
+
+    if installed:
         records = {str(entry): entry for entry in distribution("aisim").files or ()}
     for member, module in modules.items():
         path = Path(module.__file__).resolve()
@@ -326,6 +359,7 @@ def run_provenance(package, database, validator, *, installed, wheel_file):
         "mode": "installed" if installed else "source",
         "validator_sha256": digest(Path(validator.__file__).read_bytes()),
         "database_sha256": digest(Path(database.__file__).read_bytes()),
+        "native_source_sha256": native_source_digest(_runtime, None if installed else package.parents[1]),
     }
     if wheel_file is not None:
         with wheel_file.open("rb") as stream, ZipFile(stream) as wheel:
@@ -367,7 +401,7 @@ def check_provenance(manifest, label, run, *, assemble=False):
     if run.get("mode") != mode:
         raise ValueError(f"{label} comparison requires {mode} mode")
     revision = "base" if label == "base" else "source"
-    for module in ("validator", "database"):
+    for module in ("validator", "database", "native_source"):
         if run.get(f"{module}_sha256") != manifest[f"{revision}_{module}_sha256"]:
             raise ValueError(f"{label} {module} differs from the recorded implementation")
     if assemble and label == "wheel" and run.get("wheel_sha256") != manifest["release_wheel_sha256"]:
@@ -491,7 +525,7 @@ def main():
         if args.compare:
             for ref in inputs["archives"]:
                 actual = result["archives"][ref["rank_sha256"]]
-                assert actual["provenance"] == ref["provenance"]
+                assert actual["provenance"] == ref["provenance"], f"archive provenance differs for {ref['rank_sha256']}"
                 assert actual["aggregate_cell"] == inputs["outcomes"][ref["aggregate_cell"][args.compare]]
                 points = [(p["benchmark_id"], p["phase"], p["seconds"]) for p in actual["points"]]
                 assert points == [(p["benchmark_id"], p["phase"], p[args.compare + "_seconds"]) for p in ref["points"]]
