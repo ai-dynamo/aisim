@@ -3237,6 +3237,21 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
                 assert fits(phase, cells, peer_phase, other) == (count == 1 or version != "0.31.0")
             assert fits(phase, [selected, uncertain], peer_phase, other) == (count <= 2 or version != "0.31.0")
 
+        # Every singleton registers FLASH_ATTN. One unobserved name can supply
+        # TRITON_ATTN. On 0.31 repeated classes must appear together in the wire.
+        compound = cell(peer_phase, [("FLASH_ATTN,TRITON_ATTN", [])], "BLHNC")
+        split = cell(peer_phase, [(["FLASH_ATTN", "TRITON_ATTN"], [])], "BLHNC")
+        for copies in (1, 2, 4):
+            sizes = [2] + [1] * copies
+            repeated = cell(phase, [("FLASH_ATTN", sizes)], "BLHNC")
+            assert fits(phase, [repeated], peer_phase, compound) == (copies == 1 or version != "0.31.0")
+            assert fits(phase, [repeated], peer_phase, split)
+            # The dotted path can represent one registration for all these groups.
+            possible_alias = cell(
+                phase, [("FLASH_ATTN", sizes)], "BLHNC", classes=["ext.Pair"] + ["ext.same.Class"] * copies
+            )
+            assert fits(phase, [possible_alias], peer_phase, compound)
+
         # Two singletons select A. Only the multi-layer class can supply the declared A,A.
         physical = cell(phase, [("A", [2, 1, 1])], "BLHNC")
         selected = cell(phase, [(["A", "A,A"], [])], "BLHNC")
@@ -3281,6 +3296,16 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
             a = observe(phase, [cell(phase, [(first, [2, 1]), (longer, [2, 1])], "BLHNC")], 2)
             b = observe(peer_phase, [cell(peer_phase, [(last, [2, 1])], "BLHNC")])
             assert ((a.requirement(b) if phase == "prefill" else b.requirement(a)) is None) == allowed
+
+        if version != "0.31.0":
+            # Additional singleton classes with the same display name leave
+            # each worker's packed registration unchanged after deduplication.
+            for sizes in ([2, 1, 1], [2, 1, 1, 1, 1]):
+                for second, allowed in (("B,A", False), ("B,Z", True)):
+                    group = cell(phase, [("B", sizes), (second, [2, 1])], "BLHNC")
+                    a = observe(phase, [group], 2)
+                    b = observe(peer_phase, [cell(peer_phase, [("B,B", [2, 1])], "BLHNC")])
+                    assert ((a.requirement(b) if phase == "prefill" else b.requirement(a)) is None) == allowed
 
     # Each singleton class supplies one end. No shared packed wire has three distinct ends.
     prefill = observe("prefill", [cell("prefill", [("FLASH_ATTN", [2, 1]), ("FLASHINFER", [2, 1])], "BLHNC")], 2)

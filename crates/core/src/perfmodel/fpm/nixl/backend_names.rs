@@ -123,10 +123,19 @@ impl PhysicalSelection<'_> {
         self.selected.minimum_observed > 0 && self.selected.maximum_unobserved <= 1
     }
 
-    fn has_bounded_pair(&self) -> bool {
-        self.classes.1 <= 2
-            && self.selected.minimum_observed == 1
-            && self.selected.maximum_unobserved == 1
+    fn name_count(self, distinct: bool) -> (usize, usize) {
+        if distinct {
+            (
+                self.selected.minimum_observed.max(1),
+                self.classes.1.min(
+                    self.names
+                        .len()
+                        .saturating_add(self.selected.maximum_unobserved),
+                ),
+            )
+        } else {
+            self.classes
+        }
     }
 
     /// With at most two classes, the part beside a retained end is one literal
@@ -506,7 +515,7 @@ impl Key<'_> {
         }
         if self.exact
             && self.minimum_names.is_none()
-            && physical.has_bounded_pair()
+            && physical.requires_observed_end()
             && let Some(fits) = shared_class_wire(&[self], &[physical], distinct_names, 65_536)
         {
             return fits;
@@ -742,41 +751,125 @@ impl Key<'_> {
     }
 }
 
+// A complete physical inventory can force several registered classes to select
+// the same literal. At most one class can select an unobserved name here. Its
+// nearest known neighbors bound that name even when it contains a comma.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NameMatch {
-    First,
-    RightEqual,
-    Greater,
-    LeftEqual,
-    Less,
-    Last,
+    Known(usize, usize),
+    Other {
+        left: Option<usize>,
+        right: Option<usize>,
+        bytes: usize,
+        above_left: bool,
+        below_right: bool,
+    },
 }
 
-// The index and byte offset refer to the same observed literal through a match.
-type NamePosition = (usize, usize, NameMatch);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct NamePosition {
+    part: NameMatch,
+    count: usize,
+    seen: usize,
+    used_other: bool,
+}
 
 impl PhysicalSelection<'_> {
-    fn start_names(self) -> Vec<NamePosition> {
-        let mut positions = Vec::new();
-        for i in 0..self.names.len() {
-            positions.push((i, 0, NameMatch::First));
-            if self.classes.1 >= 2 {
-                positions.push((i, 0, NameMatch::LeftEqual));
+    /// Begin a new name after a separator or at the start of the wire.
+    fn next_names(
+        self,
+        prior: Option<(usize, NamePosition)>,
+        distinct: bool,
+        budget: &mut usize,
+        next: &mut Vec<NamePosition>,
+    ) -> Option<()> {
+        let (minimum, maximum) = self.name_count(distinct);
+        let previous = prior.map(|(i, _)| i);
+        let (count, seen, used_other) =
+            prior.map_or((0, 0, false), |(_, p)| (p.count, p.seen, p.used_other));
+        if count >= maximum {
+            return Some(());
+        }
+        let count = count + 1;
+        let first = previous.map_or(0, |i| i + usize::from(distinct));
+        for i in first..self.names.len() {
+            *budget = budget.checked_sub(1)?;
+            let observed = seen + usize::from(previous != Some(i));
+            if observed.saturating_add(maximum - count) >= self.selected.minimum_observed {
+                next.push(NamePosition {
+                    part: NameMatch::Known(i, 0),
+                    count,
+                    seen: observed,
+                    used_other,
+                });
             }
         }
-        positions
+        if !used_other && self.selected.maximum_unobserved > 0 {
+            // Guess the next known name, if any. The unobserved literal may
+            // contain separators, so try its legal end at each such byte.
+            for right in (first..self.names.len())
+                .map(Some)
+                .chain(std::iter::once(None))
+            {
+                *budget = budget.checked_sub(1)?;
+                if right.is_some()
+                    && (count == maximum
+                        || seen.saturating_add(maximum - count) < self.selected.minimum_observed)
+                    || right.is_none() && (count < minimum || seen < self.selected.minimum_observed)
+                {
+                    continue;
+                }
+                next.push(NamePosition {
+                    part: NameMatch::Other {
+                        left: previous,
+                        right,
+                        bytes: 0,
+                        above_left: previous.is_none(),
+                        below_right: right.is_none(),
+                    },
+                    count,
+                    seen,
+                    used_other: true,
+                });
+            }
+        }
+        Some(())
+    }
+
+    fn start_names(self, distinct: bool, budget: &mut usize) -> Option<Vec<NamePosition>> {
+        let mut starts = Vec::new();
+        self.next_names(None, distinct, budget, &mut starts)?;
+        Some(starts)
+    }
+
+    fn other_can_end(self, part: NameMatch, distinct: bool) -> bool {
+        let NameMatch::Other {
+            left,
+            right,
+            bytes,
+            above_left,
+            below_right,
+        } = part
+        else {
+            return false;
+        };
+        bytes != 0
+            && (above_left || left.is_some_and(|i| !distinct && bytes == self.names[i].len()))
+            && (below_right
+                || right.is_some_and(|i| {
+                    bytes < self.names[i].len() || !distinct && bytes == self.names[i].len()
+                }))
     }
 
     fn accepts_names(self, positions: &[NamePosition], distinct: bool) -> bool {
-        positions.iter().any(|&(i, n, state)| {
-            let complete = n == self.names[i].len();
-            match state {
-                NameMatch::First => complete && (distinct || self.classes.0 <= 1),
-                NameMatch::RightEqual => complete && !distinct,
-                NameMatch::Last => complete,
-                NameMatch::Greater => true,
-                _ => false,
-            }
+        positions.iter().any(|p| {
+            p.count >= self.name_count(distinct).0
+                && p.seen >= self.selected.minimum_observed
+                && match p.part {
+                    NameMatch::Known(i, bytes) => bytes == self.names[i].len(),
+                    NameMatch::Other { right: None, .. } => self.other_can_end(p.part, distinct),
+                    _ => false,
+                }
         })
     }
 
@@ -785,41 +878,72 @@ impl PhysicalSelection<'_> {
         positions: &[NamePosition],
         ch: char,
         distinct: bool,
-    ) -> Vec<NamePosition> {
-        use NameMatch::*;
+        budget: &mut usize,
+    ) -> Option<Vec<NamePosition>> {
         let mut next = Vec::new();
-        for &(i, n, state) in positions {
-            let expected = self.names[i][n..].chars().next();
-            match state {
-                First | Last if expected == Some(ch) => next.push((i, n + ch.len_utf8(), state)),
-                First if expected.is_none() && ch == ',' && self.classes.1 >= 2 => {
-                    next.push((i, 0, RightEqual));
+        for &p in positions {
+            *budget = budget.checked_sub(1)?;
+            match p.part {
+                NameMatch::Known(i, bytes) => {
+                    let name = &self.names[i];
+                    if name[bytes..].starts_with(ch) {
+                        next.push(NamePosition {
+                            part: NameMatch::Known(i, bytes + ch.len_utf8()),
+                            ..p
+                        });
+                    } else if bytes == name.len() && ch == ',' {
+                        self.next_names(Some((i, p)), distinct, budget, &mut next)?;
+                    }
                 }
-                RightEqual | LeftEqual => {
-                    if state == LeftEqual && ch == ',' && n > 0 && (expected.is_some() || !distinct)
+                NameMatch::Other {
+                    left,
+                    right,
+                    bytes,
+                    above_left,
+                    below_right,
+                } => {
+                    if let Some(i) = right
+                        && ch == ','
+                        && self.other_can_end(p.part, distinct)
                     {
-                        next.push((i, 0, Last));
+                        next.push(NamePosition {
+                            part: NameMatch::Known(i, 0),
+                            count: p.count + 1,
+                            seen: p.seen + usize::from(left != right),
+                            ..p
+                        });
                     }
-                    if expected == Some(ch) {
-                        next.push((i, n + ch.len_utf8(), state));
-                    } else if state == RightEqual && expected.is_none_or(|c| ch > c) {
-                        next.push((i, 0, Greater));
-                    } else if state == LeftEqual && expected.is_some_and(|c| ch < c) {
-                        next.push((i, 0, Less));
+                    let expected = |i: usize| self.names[i][bytes..].chars().next();
+                    let lower = left.filter(|_| !above_left).and_then(expected);
+                    let upper = right.filter(|_| !below_right).and_then(expected);
+                    if lower.is_some_and(|c| ch < c) || !below_right && upper.is_none_or(|c| ch > c)
+                    {
+                        continue;
                     }
+                    let above_left = above_left || lower.is_none_or(|c| ch > c);
+                    let below_right = below_right || upper.is_some_and(|c| ch < c);
+                    // Once both comparisons are settled, only nonemptiness matters.
+                    let bytes = if above_left && below_right {
+                        1
+                    } else {
+                        bytes + ch.len_utf8()
+                    };
+                    next.push(NamePosition {
+                        part: NameMatch::Other {
+                            left,
+                            right,
+                            bytes,
+                            above_left,
+                            below_right,
+                        },
+                        ..p
+                    });
                 }
-                Greater | Less => {
-                    next.push((i, 0, state));
-                    if state == Less && ch == ',' {
-                        next.push((i, 0, Last));
-                    }
-                }
-                _ => {}
             }
         }
         next.sort_unstable();
         next.dedup();
-        next
+        Some(next)
     }
 }
 
@@ -906,7 +1030,7 @@ pub(super) fn common_packed_wire(
         let partial: Vec<_> = physical
             .iter()
             .copied()
-            .filter(PhysicalSelection::has_bounded_pair)
+            .filter(PhysicalSelection::requires_observed_end)
             .collect();
         let declared: Vec<_> = keys
             .iter()
@@ -1013,9 +1137,9 @@ pub(super) fn common_packed_wire(
     shared_class_wire(&keys, &[], false, budget).unwrap_or(true)
 }
 
-/// A two-class capture retaining s permits s, s + "," + x for x >= s,
-/// or x + "," + s for x <= s. The release decides whether equal names
-/// collapse. Intersect these choices with the sorted declared class names.
+/// Intersect each physical worker's sorted names and optional unobserved
+/// literal with every declared inventory. The release decides whether equal
+/// names from different classes are retained.
 fn shared_class_wire(
     keys: &[&Key],
     physical: &[PhysicalSelection],
@@ -1060,7 +1184,10 @@ fn shared_class_wire(
         })
         .collect();
     // Each declared position is (name, next component, classes consumed).
-    let starts = physical.iter().map(|p| p.start_names()).collect::<Vec<_>>();
+    let starts = physical
+        .iter()
+        .map(|p| p.start_names(distinct, &mut budget))
+        .collect::<Option<Vec<_>>>()?;
     let mut pending = vec![(
         vec![vec![(0usize, 0usize, 1usize)]; keys.len()],
         starts,
@@ -1144,8 +1271,7 @@ fn shared_class_wire(
                     .into_iter()
                     .chain(part.chars())
                 {
-                    budget = budget.checked_sub(positions.len())?;
-                    positions = p.advance_names(&positions, ch, distinct);
+                    positions = p.advance_names(&positions, ch, distinct, &mut budget)?;
                     if positions.is_empty() {
                         break;
                     }
