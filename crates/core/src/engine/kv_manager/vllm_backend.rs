@@ -607,6 +607,16 @@ impl DestinationReservation {
         self.pool.fresh_source_reads()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_transfer_bytes(
+        &self,
+        rules: &super::GroupedTransferRules,
+        tokens: usize,
+    ) -> u64 {
+        let hit = self.grouped.as_ref().and_then(|g| g.hit.as_ref());
+        rules.fixed_bytes_after_hits(tokens, hit)
+    }
+
     /// The destination footprint in the source timing model's units:
     /// tokens for a linear cache and bytes for a grouped cache.
     pub(crate) fn transferable_prompt_tokens(&self, block_size: usize) -> usize {
@@ -2370,13 +2380,17 @@ impl VllmKvManager {
             pool,
             grouped: Some(Box::new(GroupedDestinationBlocks {
                 lease,
-                hit,
                 payload_bytes: if no_read {
                     0
                 } else {
-                    usize::try_from(rules.payload_bytes(transfer, local_full_blocks))
-                        .unwrap_or(usize::MAX)
+                    usize::try_from(rules.payload_bytes_after_hits(
+                        transfer,
+                        local_full_blocks,
+                        hit.as_ref(),
+                    ))
+                    .unwrap_or(usize::MAX)
                 },
+                hit,
                 loaded_tokens,
                 no_read,
             })),

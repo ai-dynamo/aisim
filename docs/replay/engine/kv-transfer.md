@@ -76,6 +76,8 @@ each group with a `sliding_window`. Such a group moves only the blocks of the
 transferred prompt inside the window of the next token. Block mode pads
 skipped pages with null blocks at the transferred position. A full load keeps
 that padding when the first decode pass recomputes the last prompt token.
+The sampled decode query contributes to the forward pass's decode count.
+Earlier prompt-only recomputation contributes to `committed_prefill_tokens`.
 Byte mode budgets that pass at the recompute position, which can include one
 earlier window page. With `T` transferred
 tokens, the connector moves
@@ -84,9 +86,10 @@ group's own `block_size_tokens`. The bytes of one block come from the profile's
 `transfer_bytes_per_block`. `bytes_per_full_block` adds them up over the
 full-attention groups. With `destination_missing`, a decode worker that already
 caches a prefix of the prompt does not receive the full-attention blocks of
-that prefix again. That prefix is the local prefix of the decode worker,
-which ends on a multiple of the scheduler block, the least common multiple
-of the group blocks (see [grouped caches](kv-cache.md#other-cache-modes)).
+that prefix again. For an external load, the local prefix ends on a multiple
+of the scheduler block, the least common multiple of the group blocks.
+The decode worker also reuses its cached pages where they overlap the loaded
+sliding window, reducing transfer bytes (see [grouped caches](kv-cache.md#other-cache-modes)).
 If a full-attention group is not prefix-cacheable, the
 decode worker receives every full-attention block, as one transfer unit holds
 a block of each full-attention group. No full-attention spec of vLLM 0.31.0,
@@ -99,7 +102,7 @@ or zero bandwidth uses its configured `handoff_latency_ms` for this handoff,
 as it does for other unpriced transfers.
 The two workers must agree on their model, KV dtype, attention backend and
 observed model dtype when those facts are available. The selected deployment's
-`runtime_memory.model_dtype` records vLLM's initialized `ModelConfig.dtype`.
+An optional `runtime_memory.model_dtype` names vLLM's concrete initialized `ModelConfig.dtype`. Omit it when the archive lacks a resolved dtype.
 Older observation and finalization records can retain it in their runtime settings.
 For a measured deployment, the literal `ModelConfig.model` and
 `CacheConfig.cache_dtype` enter the handshake. The installed vLLM version must match the modeled release. The handshake
@@ -107,8 +110,9 @@ compares the full installed version strings, including any local build suffix.
 Grouped prefix caching also requires the full recorded version to match its profile row.
 The probe records backend names per TP rank. It sorts mixed layers, so the
 first registered backend is unknown. Two disjoint sets cannot match through
-either the first backend or the packed transfer's joined names. A complete
-anonymous phase retains one slot per worker, including unknown backends.
+either the first backend or the packed transfer's joined names. For block-outer
+Push peers with handshake compatibility enabled, the complete sorted sets
+must agree. A complete anonymous phase retains one slot per worker, including unknown backends.
 When a collected launch is bound to a single role, selecting its deployment
 for the other role produces an error. In historical shared deployments, a
 worker with no recorded phase can supply evidence for either role. A worker

@@ -173,6 +173,8 @@ pub(crate) struct TransferMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_mode: Option<TransferMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    enforce_handshake_compat: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     num_hidden_layers: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     speculative: Option<bool>,
@@ -260,6 +262,17 @@ impl TransferMetadata {
             && text.fields["is_heterogeneous"] != true;
         let mut facts = Self {
             transfer_mode: TransferMode::configured(config),
+            // vLLM tests the JSON option directly in Python's `if enforce_compat_hash`.
+            enforce_handshake_compat: config
+                .pointer("/kv_transfer_config/kv_connector_extra_config/enforce_handshake_compat")
+                .map(|value| match value {
+                    Value::Null => false,
+                    Value::Bool(value) => *value,
+                    Value::Number(number) => number.as_f64() != Some(0.0),
+                    Value::String(value) => !value.is_empty(),
+                    Value::Array(value) => !value.is_empty(),
+                    Value::Object(value) => !value.is_empty(),
+                }),
             num_hidden_layers: resolved["total_num_hidden_layers"]
                 .as_u64()
                 .or(configured_layers)
@@ -370,6 +383,11 @@ impl TransferMetadata {
     }
 
     fn merge(&mut self, other: &Self) -> Result<(), AicError> {
+        merge_observed(
+            &mut self.enforce_handshake_compat,
+            other.enforce_handshake_compat,
+            "enforce_handshake_compat",
+        )?;
         merge_observed(
             &mut self.transfer_mode,
             other.transfer_mode,
@@ -753,15 +771,22 @@ impl Worker {
         Ok(())
     }
 
-    fn excludes_backend(&self, peer: &Self) -> bool {
+    fn excludes_backend(&self, peer: &Self, packed_push: bool) -> bool {
         // The probe sorts mixed layers, losing vLLM's first registered backend. Disjoint names
         // exclude both a common first backend and the packed connector's sorted, joined name.
         !self.backends.is_empty()
             && !peer.backends.is_empty()
-            && !self
+            && (!self
                 .backends
                 .iter()
                 .any(|name| peer.backends.contains(name))
+                || packed_push
+                    && [self, peer].iter().all(|w| {
+                        w.kv_cache_layout.as_ref().is_some_and(|layout| {
+                            layout.names().iter().all(|name| name.starts_with('B'))
+                        })
+                    })
+                    && self.backends != peer.backends)
     }
 
     fn accepts_layout(
@@ -1000,7 +1025,11 @@ impl NixlIdentity {
     }
 
     fn memory(&mut self, data: &Value) -> Result<(), AicError> {
-        let dtype = FpmRuntimeMemoryConfig::observed_model_dtype(data["model_dtype"].as_str())?;
+        let value = &data["model_dtype"];
+        if !value.is_null() && !value.is_string() {
+            return Err(conflict("model_dtype"));
+        }
+        let dtype = FpmRuntimeMemoryConfig::initialized_model_dtype(value.as_str())?;
         record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
         record(
             &mut self.version,
@@ -1395,6 +1424,14 @@ impl NixlIdentity {
         let Some(groups) = cache["groups"].as_array() else {
             return Ok(());
         };
+        if groups.iter().any(|group| {
+            group
+                .get("extra_retained_tokens")
+                .is_some_and(|count| !count.is_null() && count.as_u64() != Some(0))
+                || !group["attention_chunk_size"].is_null()
+        }) {
+            return Err(conflict("unsupported extra/chunk cache retention"));
+        }
         let mut names = BTreeSet::new();
         for layer in groups
             .iter()
@@ -1713,7 +1750,7 @@ impl NixlIdentity {
             phase_width,
             tp_size,
             architecture: architecture.map(str::to_owned),
-            model_dtype: FpmRuntimeMemoryConfig::observed_model_dtype(recorded_dtype)?,
+            model_dtype: FpmRuntimeMemoryConfig::initialized_model_dtype(recorded_dtype)?,
             ..Self::default()
         };
         let evidence = match serde_json::from_str::<Value>(provenance) {
@@ -2428,7 +2465,20 @@ impl NixlIdentity {
             }) || has_no_peer(&self.workers, &decode.workers, test)
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
-        if incompatible(&Worker::excludes_backend) {
+        let push = self
+            .metadata
+            .transfer_mode
+            .or(decode.metadata.transfer_mode)
+            == Some(TransferMode::Push);
+        // Push hashes the complete sorted backend set for block-outer allocations.
+        // A layer-outer capture records the possible first backend, and sparse layouts cannot prove this exclusion.
+        let excludes_backend = |p: &Worker, d: &Worker| {
+            p.excludes_backend(
+                d,
+                push && self.metadata.enforce_handshake_compat != Some(false),
+            )
+        };
+        if incompatible(&excludes_backend) {
             return Some((
                 "attention_backend",
                 "prefill workers".into(),
@@ -2442,11 +2492,6 @@ impl NixlIdentity {
             .map(FpmRuntimeMemoryConfig::modeled_release);
         // Pull performs the full handshake on decode. Push performs it on prefill and does
         // not run Pull's receive-side cache permutation. Model Push with one common GPU layout.
-        let push = self
-            .metadata
-            .transfer_mode
-            .or(decode.metadata.transfer_mode)
-            == Some(TransferMode::Push);
         let (remote, local) = if push { (decode, self) } else { (self, decode) };
         let common_gpu = || {
             let workers = self.workers.iter().chain(&decode.workers);
@@ -2527,7 +2572,7 @@ impl NixlIdentity {
                 }
                 let compatible = |a: &Worker, b: &Worker| {
                     (a.tp_rank.is_none() || b.tp_rank.is_none() || a.tp_rank == b.tp_rank)
-                        && !a.excludes_backend(b)
+                        && !excludes_backend(a, b)
                 };
                 if !roster::can_pair(p, d, |a, b| compatible(a, b) && !excludes(a, b)) {
                     let field = if roster::can_pair(p, d, compatible) {
@@ -2572,6 +2617,41 @@ mod tests {
     fn artifacts(names: &[Value], phase: &str) -> Value {
         json!({"artifacts": names.iter().enumerate().map(|(i,n)|
             json!({"evidence":{"kind":"worker","phase":phase,"tp_rank":i,"attention_backend":n}})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn packed_push_compares_concrete_backend_sets_in_the_handshake_hash() {
+        let identity = |layout: &str, backends: &[&str], mode| {
+            let worker = Worker {
+                kv_cache_layout: Layouts::named(layout),
+                backends: backends.iter().map(|s| (*s).to_owned()).collect(),
+                ..Default::default()
+            };
+            NixlIdentity {
+                metadata: TransferMetadata {
+                    transfer_mode: Some(mode),
+                    ..Default::default()
+                },
+                workers: vec![worker],
+                ..Default::default()
+            }
+        };
+        for (layout, mode, reject) in [
+            ("BLHNC", TransferMode::Push, true),
+            ("LBNHC", TransferMode::Push, false),
+            ("BLHNC", TransferMode::Pull, false),
+        ] {
+            let mut prefill = identity(layout, &["flash_attn", "flashinfer"], mode);
+            let same = identity(layout, &["flash_attn", "flashinfer"], mode);
+            let overlapping = identity(layout, &["flash_attn", "other"], mode);
+            assert!(prefill.mismatch(&same).is_none());
+            assert_eq!(
+                prefill.mismatch(&overlapping).map(|r| r.0),
+                reject.then_some("attention_backend")
+            );
+            prefill.metadata.enforce_handshake_compat = Some(false);
+            assert!(prefill.mismatch(&overlapping).is_none());
+        }
     }
 
     #[test]
@@ -3801,7 +3881,14 @@ mod tests {
             .uniform_attention.unwrap().rank_heads(2, arch).unwrap();
         assert_eq!((local.num_kv_heads, local.head_size), (Some(4), Some(64)));
         std::fs::write(&path, r#"{"model_type":"qwen2"}"#).unwrap();
-        assert_eq!(project(json!({"head_dim":128})).model_heads.head_size, None);
+        let needed = settings(json!({"head_dim":128}));
+        let error = TransferMetadata::configured(&needed, Some(false), arch, &source)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("checkpoint config digest"));
+        let saved = json!({"model_config":{"hf_config":{"model_type":"qwen2","head_dim":96},"hf_overrides":{}}});
+        let geometry = TransferMetadata::configured(&saved, Some(false), arch, &source).unwrap();
+        assert_eq!(geometry.model_heads.head_size, Some(96));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(project(json!({"head_dim":128})).model_heads.head_size, None);
 
@@ -3871,6 +3958,15 @@ mod tests {
             let mut source = json!({"launch":{"model_config":{"path":path,"sha256":format!("{:x}",Sha256::digest(bytes))}}});
             assert!(heads::checkpoint(&model, &source, None).unwrap().is_err());
             source["launch"]["model_config"]["sha256"] = json!("0".repeat(64));
+            assert!(
+                heads::checkpoint(&model, &source, None)
+                    .unwrap()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("digest")
+            );
+            std::fs::remove_file(&path).unwrap();
             assert!(heads::checkpoint(&model, &source, None).is_none());
         }
     }

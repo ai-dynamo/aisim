@@ -11,6 +11,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -558,6 +559,17 @@ def _scheduler_copy(group: dict[str, Any]) -> dict[str, Any]:
     return expected
 
 
+def _recorded_token_state(value: object) -> bool:
+    if type(value) is int:
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(Fraction(value)) == value
+    except (ValueError, ZeroDivisionError):
+        return False
+
+
 def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list[str]:
     """The spec class of every layer of a group: the inner classes of a uniform group, else its own.
 
@@ -578,7 +590,7 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
             or (not uniform and item.get("spec_type") != spec)
             # Every attention spec has a token state, 1 by default, and a MambaSpec has -1 (kv_cache_interface.py:569,
             # :1104). Without one the abstract property raises (:250-252). The observer records a fraction as a string.
-            or (hybrid and item.get("tokens_per_state") is None)
+            or (hybrid and not _recorded_token_state(item.get("tokens_per_state")))
             # An MLAAttentionSpec always has a role (:737, the roles at :196-198).
             or (
                 hybrid

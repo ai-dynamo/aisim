@@ -971,9 +971,14 @@ fn warm_destination_window_looks_up_only_the_common_hit() {
     pool.key_probes.set(0);
     let destination = coordinator.find_destination_hit(pool, &request, end + 1, end);
     assert_eq!((destination.tokens, destination.junction_tokens), (end, 0));
-    assert_eq!(destination.per_group, [GroupHitBlocks::None]);
-    // One resident page establishes the window hit. A destination takes a
-    // new window page instead of building the source's logical block list.
+    assert_eq!(
+        destination.per_group,
+        [GroupHitBlocks::Window {
+            first: end / 4 - 1,
+            keys: vec![Some(last)]
+        }]
+    );
+    // Retain the lone live page without materializing the skipped prefix.
     assert_eq!(pool.key_probes.get(), 1);
 
     let source = coordinator.find_longest_hit(pool, &request, end + 1);
@@ -984,6 +989,50 @@ fn warm_destination_window_looks_up_only_the_common_hit() {
     assert_eq!(keys.len(), end / 4);
     assert_eq!(keys.last(), Some(&Some(last)));
     assert!(keys[..keys.len() - 1].iter().all(Option::is_none));
+}
+
+#[test]
+fn grouped_destination_pins_and_prices_the_cached_suffix_of_a_window() {
+    let mut groups = [
+        attention("full", 16, None),
+        attention("window", 16, Some(33)),
+    ];
+    groups[0].transfer_bytes_per_block = Some(64);
+    groups[1].transfer_bytes_per_block = Some(96);
+    let transfer = crate::engine::kv_manager::GroupedTransferRules::new(&groups).unwrap();
+    for warm in [false, true] {
+        let mut coordinator = with_limits(rules(&groups, 16));
+        let mut kv = kv_pool(&groups, 16);
+        let pool = kv.block_pool_mut().unwrap();
+        if warm {
+            seed_many(pool, 0, 16, &[16, 32]);
+            seed_many(pool, 1, 16, &[16, 32]);
+        }
+        let (hit, matched, no_read) = coordinator.lookup_destination(pool, &lease(49, 16), 49, 49);
+        assert!(!no_read);
+        assert_eq!(matched, if warm { 32 } else { 0 });
+        let local = coordinator.kept_full_attention_tokens(&hit) / 16;
+        assert_eq!(
+            transfer.payload_bytes_after_hits(49, local, Some(&hit)),
+            if warm {
+                2 * 64 + 2 * 96
+            } else {
+                4 * 64 + 3 * 96
+            }
+        );
+        let mut held = coordinator.new_lease();
+        coordinator.pin_hit(pool, &mut held, &hit).unwrap();
+        assert_eq!(pool.active_blocks(), if warm { 3 } else { 0 });
+        assert!(coordinator.allocate(pool, &mut held, 49, 49, 49, 49, None));
+        assert_eq!(pool.active_blocks(), 7);
+        let GroupLease::Attention {
+            first_live, copies, ..
+        } = &held.groups[1]
+        else {
+            unreachable!()
+        };
+        assert_eq!((*first_live, copies.len()), (1, 3));
+    }
 }
 
 #[test]
@@ -1547,13 +1596,18 @@ fn decode_side_hit_floors_to_the_least_common_multiple_of_every_group_block() {
 
 #[test]
 fn decode_side_full_hit_pins_its_local_state_without_a_remote_read() {
-    let groups = [attention("full", 16, None), state("s", 16, true, false)];
+    let groups = [
+        attention("full", 16, None),
+        state("s", 16, true, false),
+        attention("window", 16, Some(33)),
+    ];
     let coordinator = with_limits(rules(&groups, 16));
     let mut kv = kv_pool(&groups, 16);
     let pool = kv.block_pool_mut().unwrap();
     seed_many(pool, 0, 16, &[16, 32, 48, 64]);
     let state_key = key(1, 16, 64);
     seed(pool, state_key);
+    seed_many(pool, 2, 16, &[48, 64]);
     let (hit, matched, no_read) = coordinator.lookup_destination(pool, &lease(65, 16), 65, 64);
     assert_eq!((hit.tokens, matched, no_read), (64, 64, true));
     // Mamba skips 63 / 16 = 3 blocks. The fourth holds the state at 64.
@@ -1561,6 +1615,16 @@ fn decode_side_full_hit_pins_its_local_state_without_a_remote_read() {
     let mut blocks = coordinator.new_lease();
     coordinator.pin_hit(pool, &mut blocks, &hit).unwrap();
     assert!(state_lease(&blocks, 1).hit.is_some());
+    assert_eq!(
+        hit.per_group[2],
+        GroupHitBlocks::Window {
+            first: 2,
+            keys: vec![Some(key(2, 16, 48)), Some(key(2, 16, 64))],
+        }
+    );
+    for end in [48, 64] {
+        assert!(!key_is_inactive(pool, key(2, 16, end)));
+    }
 }
 
 #[test]

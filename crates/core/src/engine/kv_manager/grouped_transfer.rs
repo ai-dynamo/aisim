@@ -263,6 +263,11 @@ impl GroupedTransferRules {
             .map_or(0, |block| transfer_tokens.div_ceil(block as usize))
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_bytes(&self, transfer_tokens: usize) -> u64 {
+        self.fixed_bytes_after_hits(transfer_tokens, None)
+    }
+
     /// The transfer bytes of one full-attention block, summed over the
     /// full-attention groups. vLLM does not clip the block list of a
     /// full-attention group (V31 `nixl/base_scheduler.py:282-297`, V32
@@ -295,10 +300,15 @@ impl GroupedTransferRules {
     /// (V31 `vllm/v1/engine/input_processor.py:516-517`, V32 and V33
     /// `:565-566`).
     /// The bytes saturate at `u64::MAX`, as in `bytes_per_full_block`.
-    pub(crate) fn fixed_bytes(&self, transfer_tokens: usize) -> u64 {
+    pub(super) fn fixed_bytes_after_hits(
+        &self,
+        transfer_tokens: usize,
+        hit: Option<&super::grouped_prefix::GroupedHit>,
+    ) -> u64 {
         self.groups
             .iter()
-            .map(|group| {
+            .enumerate()
+            .map(|(index, group)| {
                 let blocks = match group.kind {
                     TransferKind::Full => 0,
                     TransferKind::Window { window } => {
@@ -309,7 +319,9 @@ impl GroupedTransferRules {
                         // the prefill clip (V31 `nixl/base_worker.py:3488`,
                         // V32 `:3453`).
                         debug_assert!(blocks <= (window as usize).div_ceil(block) + 1);
-                        blocks
+                        blocks.saturating_sub(
+                            hit.map_or(0, |h| h.per_group[index].kept_window_blocks()),
+                        )
                     }
                     TransferKind::State => usize::from(transfer_tokens > 0),
                 };
@@ -328,12 +340,21 @@ impl GroupedTransferRules {
     /// moves nothing (V31, V32 and v0.33 `nixl/pull_scheduler.py:59-65`).
     /// A destination that needs no remote read reports zero bytes directly.
     pub(crate) fn payload_bytes(&self, transfer_tokens: usize, local_full_blocks: usize) -> u64 {
+        self.payload_bytes_after_hits(transfer_tokens, local_full_blocks, None)
+    }
+
+    pub(crate) fn payload_bytes_after_hits(
+        &self,
+        transfer_tokens: usize,
+        local_full_blocks: usize,
+        hit: Option<&super::grouped_prefix::GroupedHit>,
+    ) -> u64 {
         let missing = self
             .full_blocks(transfer_tokens)
             .saturating_sub(local_full_blocks);
         (missing as u64)
             .saturating_mul(self.bytes_per_full_block())
-            .saturating_add(self.fixed_bytes(transfer_tokens))
+            .saturating_add(self.fixed_bytes_after_hits(transfer_tokens, hit))
     }
 
     /// Use a byte as the common source and destination unit. The source reports

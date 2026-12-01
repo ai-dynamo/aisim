@@ -929,6 +929,9 @@ fn check_tensor_blocks(
                         .ok_or_else(capacity_conflict)?;
                     let mamba = spec["spec_type"] == "vllm.v1.kv_cache_interface.MambaSpec";
                     if axis != 0
+                        || spec
+                            .get("tokens_per_state")
+                            .is_some_and(|value| !recorded_token_state(value))
                         || mapping
                             .replace((kernel, spacing))
                             .is_some_and(|old| old != (kernel, spacing))
@@ -1032,9 +1035,42 @@ fn stock_raw_writer(record: &Value) -> bool {
         )
 }
 
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+// The observer writes an integer or str(Fraction), including an integral fraction as text.
+fn recorded_token_state(value: &Value) -> bool {
+    if value.is_i64() || value.is_u64() {
+        return true;
+    }
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let (n, d) = text
+        .split_once('/')
+        .map_or((text, None), |(n, d)| (n, Some(d)));
+    let Some(numerator) = n.parse::<i64>().ok().filter(|v| v.to_string() == n) else {
+        return false;
+    };
+    let Some(denominator) = d else {
+        return true;
+    };
+    let Some(divisor) = denominator
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 1 && v.to_string() == denominator)
+    else {
+        return false;
+    };
+    gcd(numerator.unsigned_abs(), divisor) == 1
+}
+
 fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value, worker: bool) -> bool {
     // The hybrid importer accepts a recorded fractional token state as a string.
-    if spec["tokens_per_state"].is_null() || super::positive(&spec["page_size_bytes"]).is_none() {
+    if !recorded_token_state(&spec["tokens_per_state"])
+        || super::positive(&spec["page_size_bytes"]).is_none()
+    {
         return false;
     }
     let (kind, window) = match spec["spec_type"]
@@ -1164,7 +1200,7 @@ fn stock_group_spec_matches(raw: &Value, group: &Value, worker: bool) -> bool {
         .iter()
         .all(|&k| raw[k] == group[k])
         && (!(window || raw.get("extra_retained_tokens").is_some())
-            || raw["extra_retained_tokens"].is_u64()
+            || raw["extra_retained_tokens"].as_u64() == Some(0)
                 && raw["extra_retained_tokens"] == group["extra_retained_tokens"])
 }
 
@@ -1787,9 +1823,6 @@ pub(super) fn bound_phases(
 }
 
 fn check_scheduler_hash(record: &Value) -> Result<(), AicError> {
-    fn gcd(a: u64, b: u64) -> u64 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
     let invalid = || super::conflict("hash_block_size_tokens");
     let cache = &record["cache"];
     let settings = &record["resolved_config"]["cache_config"];
@@ -2777,7 +2810,7 @@ pub(super) fn backends_fit(
             }
             if !can_pair(a, b, |x, y| {
                 (x.tp_rank.is_none() || y.tp_rank.is_none() || x.tp_rank == y.tp_rank)
-                    && !x.excludes_backend(y)
+                    && !x.excludes_backend(y, false)
             }) {
                 return false;
             }

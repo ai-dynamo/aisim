@@ -3514,6 +3514,27 @@ def test_capacity_revision_requires_acceptance_and_exact_formal_observations(tmp
         finalize(original, root, tmp_path / "superseded", memory_config=memory_config)
 
 
+def test_legacy_cell_without_selected_hash_block_still_binds_measured_glm_size(tmp_path, capsys):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import verify_runtime_profile
+
+    _, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    observed = verify_runtime_profile(request)["resources"]
+    selected = dict(observed["runtime_memory"])
+    assert selected["hash_block_size_tokens"] > 0
+    archive = {}
+    _merge_resources([observed], archive, source_references=True, observation_format="source_references")
+    (cell,) = archive["cell_observations"]
+    assert cell["runtime_memory"].pop("hash_block_size_tokens") == selected["hash_block_size_tokens"]
+    evidence = (json.dumps(archive), None, "auto")
+    selected.pop("provenance")
+    _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+    selected["hash_block_size_tokens"] *= 2
+    with pytest.raises(ValueError, match="hash_block_size_tokens"):
+        _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+
+
 def test_runtime_import_and_compact_finalization_bind_initialized_transfer_evidence(tmp_path, capsys):
     from aisim.support.finalization import _merge_resources
     from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile

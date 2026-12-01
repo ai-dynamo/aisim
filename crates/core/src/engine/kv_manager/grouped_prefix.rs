@@ -551,6 +551,11 @@ pub(crate) enum GroupHitBlocks {
     /// One entry per hit block. `None` is a null block below a sliding-window
     /// run.
     Attention(Vec<Option<CacheKey>>),
+    /// Locally cached pages in the loaded window. Older positions need no stored placeholders.
+    Window {
+        first: usize,
+        keys: Vec<Option<CacheKey>>,
+    },
     State(Option<CacheKey>),
     /// The own hit of a state group on a decode rank that loads a KV handoff:
     /// the cached block keyed at `tokens`, below the loaded tokens. vLLM
@@ -565,6 +570,23 @@ pub(crate) enum GroupHitBlocks {
         tokens: usize,
     },
     None,
+}
+
+impl GroupHitBlocks {
+    fn attention_keys(&self) -> (usize, &[Option<CacheKey>]) {
+        match self {
+            Self::Attention(keys) => (0, keys),
+            Self::Window { first, keys } => (*first, keys),
+            _ => (0, &[]),
+        }
+    }
+
+    pub(super) fn kept_window_blocks(&self) -> usize {
+        match self {
+            Self::Window { keys, .. } => keys.len(),
+            _ => 0,
+        }
+    }
 }
 
 /// The reconciled hit of every group (`coord:842-977`).
@@ -931,7 +953,7 @@ impl GroupedPrefixCoordinator {
         lease: &BlockRequestLease,
         num_tokens: usize,
     ) -> GroupedHit {
-        self.common_hit(pool, lease, num_tokens, None, true)
+        self.common_hit(pool, lease, num_tokens, None, None)
     }
 
     fn common_hit(
@@ -940,7 +962,7 @@ impl GroupedPrefixCoordinator {
         lease: &BlockRequestLease,
         num_tokens: usize,
         first_full: Option<(Vec<usize>, usize)>,
-        keep_window_blocks: bool,
+        loaded_tokens: Option<usize>,
     ) -> GroupedHit {
         let rules = &self.rules;
         let mut hit = GroupedHit {
@@ -958,6 +980,7 @@ impl GroupedPrefixCoordinator {
         if let Some(hit) = first_full {
             full_hits[0] = Some(hit);
         }
+        let mut window_hits = vec![None; rules.specs.len()];
         let mut longest = 0;
         loop {
             let before = candidate;
@@ -971,7 +994,9 @@ impl GroupedPrefixCoordinator {
                             .1
                     }
                     GroupRuleKind::SlidingWindow { window } => {
-                        self.window_hit(pool, lease, spec, window, candidate).0
+                        let found = self.window_hit(pool, lease, spec, window, candidate);
+                        window_hits[s] = Some(found);
+                        found.0
                     }
                     GroupRuleKind::State => self.state.grouped_hit(
                         pool,
@@ -989,6 +1014,16 @@ impl GroupedPrefixCoordinator {
                 break;
             }
         }
+        let destination = loaded_tokens.map(|loaded| {
+            if candidate < loaded || !self.full_attention_is_cacheable() {
+                (
+                    candidate / rules.scheduler_block * rules.scheduler_block,
+                    loaded,
+                )
+            } else {
+                (candidate, 0) // A local resume keeps its unrounded, common hit.
+            }
+        });
         for (s, spec) in rules.specs.iter().enumerate() {
             let block = spec.block;
             // The token end of each hit block of an attention spec. `None` is
@@ -1002,12 +1037,23 @@ impl GroupedPrefixCoordinator {
                         .map(Some)
                         .collect()
                 }
-                // A handoff destination takes new window pages. Its window
-                // constrains the common hit above, but supplies no keys to pin.
-                GroupRuleKind::SlidingWindow { .. } if !keep_window_blocks => continue,
                 GroupRuleKind::SlidingWindow { window } => {
-                    let (tokens, run) = self.window_hit(pool, lease, spec, window, candidate);
+                    let (tokens, run) = window_hits[s]
+                        .filter(|(end, _)| *end == candidate)
+                        .unwrap_or_else(|| self.window_hit(pool, lease, spec, window, candidate));
                     debug_assert_eq!(tokens, candidate);
+                    if let Some((prefix_end, loaded)) = destination {
+                        Self::keep_destination_window(
+                            &mut hit,
+                            lease,
+                            spec,
+                            window,
+                            (tokens, run),
+                            prefix_end,
+                            loaded,
+                        );
+                        continue;
+                    }
                     let blocks = tokens / block;
                     (0..blocks)
                         .map(|i| (i + run >= blocks).then_some((i + 1) * block))
@@ -1073,6 +1119,9 @@ impl GroupedPrefixCoordinator {
     /// (V31 `single:295-316`, `:1990-1995`, V32 `single:292-313`, `:1954-1959`,
     /// v0.33 `single:293-314`, `:1971-1976`).
     ///
+    /// Window groups pin only cached pages overlapping the connector load
+    /// (V31 `single:295-316`, V32 `single:292-313`, v0.33 `single:293-314`).
+    ///
     /// With no external read, preserve the common local hit, including its last
     /// state block and any sub-block tail. A divergent hit must be reconciled
     /// before local computation resumes (V31 `sched:996-1006`, V32
@@ -1106,7 +1155,21 @@ impl GroupedPrefixCoordinator {
             let (ends, tokens) = self.full_attention_hit(pool, lease, spec, max);
             let mut hit = self.empty_hit();
             for other in others {
-                let own = self.own_hit(pool, lease, other, max);
+                let own = if let GroupRuleKind::SlidingWindow { window } = other.kind {
+                    let found = self.window_hit(pool, lease, other, window, max);
+                    Self::keep_destination_window(
+                        &mut hit,
+                        lease,
+                        other,
+                        window,
+                        found,
+                        tokens / rules.scheduler_block * rules.scheduler_block,
+                        loaded_tokens,
+                    );
+                    found.0
+                } else {
+                    self.own_hit(pool, lease, other, max)
+                };
                 if own > tokens {
                     first_full = Some((ends, tokens));
                     return None;
@@ -1138,16 +1201,16 @@ impl GroupedPrefixCoordinator {
         });
         let mut hit = match local {
             Some(hit) => hit,
-            // Preserve the common state and full-attention keys. Destination
-            // lookup only needs the window's match length here.
+            // Rules 1 and 3 use the common hit. Only an external read drops its state.
             None => {
-                let mut hit = self.common_hit(pool, lease, num_tokens, first_full, false);
+                let remote = if full_no_read { 0 } else { loaded_tokens };
+                let mut hit = self.common_hit(pool, lease, num_tokens, first_full, Some(remote));
                 let tokens = hit.tokens;
                 if full_no_read || tokens >= loaded_tokens && self.full_attention_is_cacheable() {
                     return (hit, tokens, true);
                 }
                 for (blocks, rule) in hit.per_group.iter_mut().zip(&rules.groups) {
-                    if rule.kind != GroupRuleKind::FullAttention {
+                    if rule.kind == GroupRuleKind::State {
                         *blocks = match *blocks {
                             GroupHitBlocks::State(Some(key)) => {
                                 GroupHitBlocks::DroppedState { key, tokens }
@@ -1185,6 +1248,32 @@ impl GroupedPrefixCoordinator {
             }
         }
         (hit, matched_tokens, false)
+    }
+
+    /// vLLM drops a window group's null/skipped blocks before touching its local hits.
+    /// Keep only the cached suffix inside the loaded window and connector-aligned prefix.
+    fn keep_destination_window(
+        hit: &mut GroupedHit,
+        lease: &BlockRequestLease,
+        spec: &SpecGroup,
+        window: usize,
+        (tokens, run): (usize, usize),
+        prefix_end: usize,
+        loaded: usize,
+    ) {
+        let block = spec.block;
+        let end = (tokens / block).min(prefix_end / block);
+        let first = (tokens / block)
+            .saturating_sub(run)
+            .max(loaded.saturating_sub(window - 1) / block);
+        if first < end {
+            for &g in &spec.groups {
+                let keys = (first..end)
+                    .map(|index| grouped_key(g, lease.prefix_hash_at((index + 1) * block)))
+                    .collect();
+                hit.per_group[g] = GroupHitBlocks::Window { first, keys };
+            }
+        }
     }
 
     /// The hit of `spec` looked up alone at `max`, as vLLM's per-group lookup
@@ -1453,10 +1542,7 @@ impl GroupedPrefixCoordinator {
             let block = rule.block;
             total += match rule.kind {
                 GroupRuleKind::FullAttention | GroupRuleKind::SlidingWindow { .. } => {
-                    let keys: &[Option<CacheKey>] = match &hit.per_group[g] {
-                        GroupHitBlocks::Attention(keys) => keys,
-                        _ => &[],
-                    };
+                    let (first, keys) = hit.per_group[g].attention_keys();
                     let mut required = tokens.div_ceil(block);
                     let mut skipped_blocks = 0;
                     if let GroupRuleKind::SlidingWindow { window } = rule.kind {
@@ -1479,8 +1565,8 @@ impl GroupedPrefixCoordinator {
                         }
                         skipped_blocks = computed.saturating_sub(window - 1) / block;
                     }
-                    let new = required.saturating_sub(skipped_blocks.max(keys.len()));
-                    let inactive = keys[skipped_blocks.min(keys.len())..]
+                    let new = required.saturating_sub(skipped_blocks.max(first + keys.len()));
+                    let inactive = keys[skipped_blocks.saturating_sub(first).min(keys.len())..]
                         .iter()
                         .flatten()
                         .filter(|key| key_is_inactive(pool, **key))
@@ -1526,7 +1612,9 @@ impl GroupedPrefixCoordinator {
             .per_group
             .iter()
             .flat_map(|blocks| match blocks {
-                GroupHitBlocks::Attention(keys) => keys.iter().flatten().copied().collect(),
+                GroupHitBlocks::Attention(keys) | GroupHitBlocks::Window { keys, .. } => {
+                    keys.iter().flatten().copied().collect()
+                }
                 GroupHitBlocks::State(key) => key.iter().copied().collect(),
                 // A decode rank drops this block without holding it.
                 GroupHitBlocks::DroppedState { .. } | GroupHitBlocks::None => Vec::new(),
@@ -1550,10 +1638,12 @@ impl GroupedPrefixCoordinator {
                         first_live,
                         ..
                     },
-                    GroupHitBlocks::Attention(keys),
+                    GroupHitBlocks::Attention(_) | GroupHitBlocks::Window { .. },
                 ) => {
-                    *first_live = keys.iter().position(Option::is_some).unwrap_or(keys.len());
-                    for _ in *first_live..keys.len() {
+                    let (first, keys) = blocks.attention_keys();
+                    let leading = keys.iter().position(Option::is_some).unwrap_or(keys.len());
+                    *first_live = first + leading;
+                    for _ in leading..keys.len() {
                         held.push_back(copies.next().expect("one copy per hit key"));
                     }
                 }

@@ -1139,8 +1139,8 @@ fn grouped_prefix_request_that_preempts_itself_after_its_output_tokens_fill_a_bl
 fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_public_protocol() {
     // Both roles pass the configuration gate, so the replay runs. The prefill
     // rank holds its source after 999 of the 1,000 prompt tokens, because
-    // vLLM leaves the last one to the decode rank, which computes it in its
-    // first pass. The prompt is committed once, split across the two ranks.
+    // vLLM leaves the last one to the decode rank. Its first sampled
+    // query is recorded and priced as decode.
     let spec = disaggregated_grouped_spec(vec![request("grouped", 0.0, 1000, 4)]);
     let rank = serde_json::from_value::<ReplayEngineConfig>(spec.engine.clone())
         .unwrap()
@@ -1149,7 +1149,7 @@ fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_publ
         .unwrap()
         .run()
         .unwrap();
-    assert_eq!(report.committed_prefill_tokens, 1000);
+    assert_eq!(report.committed_prefill_tokens, 999);
     assert_eq!(report.request_counts.completed_requests, 1);
     assert_eq!(report.request_counts.total_output_tokens, 4);
     // A handoff is complete when its request carries every lifecycle
@@ -1400,7 +1400,7 @@ fn grouped_pd_accepts_equal_tensor_parallel_sizes() {
                 .unwrap();
             assert_eq!(report.request_counts.completed_requests, 1);
             assert_eq!(report.request_counts.total_output_tokens, 4);
-            assert_eq!(report.committed_prefill_tokens, 1000);
+            assert_eq!(report.committed_prefill_tokens, 999);
         }
     }
 }
@@ -1599,6 +1599,55 @@ fn linear_pd_accepts_unequal_tensor_parallel_sizes() {
         assert_eq!(report.request_counts.completed_requests, 1);
         assert_eq!(report.request_counts.total_output_tokens, 4);
         assert_eq!(report.committed_prefill_tokens, 32);
+    }
+}
+
+#[test]
+fn handoff_conformance_uses_the_same_grouped_block_geometry_on_both_roles() {
+    use aisim_core::replay::{DirectRequest, run_engine_handoff_conformance};
+
+    let mut spec = disaggregated_grouped_spec(vec![request("window", 0.0, 24, 2)]);
+    let rank = &mut spec.engine["rank"];
+    rank["block_size"] = 16.into();
+    rank["kv_cache_groups"] = serde_json::json!([{
+        "name":"full","kind":"attention","num_layers":1,"block_size_tokens":16,
+        "page_size_bytes":64,"transfer_bytes_per_block":64,"prefix_cacheable":true
+    }]);
+    rank["kv_cache_capacity_bytes"] = 2048.into();
+    rank["kv_transfer_timing_mode"] = "destination_missing".into();
+    let report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(report.request_counts.completed_requests, 1);
+    assert_eq!(report.request_counts.total_output_tokens, 2);
+
+    let direct = DirectRequest {
+        uuid: Some(Uuid::from_u128(42)),
+        tokens: (0..24).collect(),
+        max_output_tokens: 2,
+        arrival_timestamp_ms: Some(0.0),
+        ..Default::default()
+    };
+    for (block, expected) in [
+        // This Dynamo conformance fixture requires KV Stored events on activation.
+        (
+            16,
+            "kv_cache_groups currently do not support KV event or token-ID emission",
+        ),
+        (
+            8,
+            "kv_cache_groups must be identical on the prefill and decode roles",
+        ),
+    ] {
+        let mut decode = spec.engine["rank"].clone();
+        decode["kv_cache_groups"][0]["block_size_tokens"] = block.into();
+        spec.engine["decode"] = serde_json::json!({"rank":decode});
+        let config = serde_json::from_value(spec.engine.clone()).unwrap();
+        let err =
+            run_engine_handoff_conformance(config, ReplayEngineFactory::new(), direct.clone())
+                .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
     }
 }
 

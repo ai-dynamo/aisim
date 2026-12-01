@@ -182,7 +182,13 @@ impl ReplayRoleConfig {
         );
         // Injected providers may omit identity fields. Use the rank's geometry for
         // those defaults; parse recorded sizes and their aliases with the FPM types.
-        let model = timing_alias(config, "model", "model_path")?.and_then(Value::as_str);
+        let model = timing_alias(config, "model", "model_path")?
+            .map(|value| {
+                value
+                    .as_str()
+                    .context("grouped timing model must be a string")
+            })
+            .transpose()?;
         let mut selector = serde_json::json!({
             "model": model.unwrap_or_default(), "system": config["system"].as_str().unwrap_or_default(),
             "backend": config.get("backend").cloned().unwrap_or_else(|| "vllm".into()), "worker_type": role,
@@ -1026,6 +1032,17 @@ pub fn run_engine_handoff_conformance(
     factory: ReplayEngineFactory,
     request: DirectRequest,
 ) -> ReplayResult<crate::replay::NormalizedHandoffConformance> {
+    if [config.prefill.as_ref(), config.decode.as_ref()]
+        .into_iter()
+        .map(|role| role.map_or(&config.rank, |worker| &worker.rank))
+        .any(|rank| !rank.kv_cache_groups.is_empty())
+    {
+        config.validate_topology(&ReplayTopology::Disaggregated {
+            prefill: Default::default(),
+            decode: Default::default(),
+            handoff_latency_ms: 0.0,
+        })?;
+    }
     let prefill_factory = factory.role_factory(&config, WorkerStage::Prefill, true)?;
     let decode_factory = factory.role_factory(&config, WorkerStage::Decode, true)?;
     let backend = prefill_factory.backend();
@@ -1203,6 +1220,20 @@ mod disaggregated_tests {
             config.decode = role(timing);
             config.validate_topology(&topology).unwrap();
         }
+        for field in ["model", "model_path"] {
+            for id in [serde_json::json!(123), serde_json::json!([])] {
+                config.decode = role(aic(serde_json::json!({field:id})));
+                assert!(
+                    config
+                        .validate_topology(&topology)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("model must be a string")
+                );
+            }
+            config.decode = role(aic(serde_json::json!({field:null})));
+            config.validate_topology(&topology).unwrap();
+        }
         config.decode = role(aic(serde_json::json!({"model":"org/model"})));
         assert!(
             config
@@ -1211,6 +1242,13 @@ mod disaggregated_tests {
                 .to_string()
                 .contains("require matching model")
         );
+        let err = run_engine_handoff_conformance(
+            config.clone(),
+            ReplayEngineFactory::new(),
+            DirectRequest::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("require matching model"));
         for role in [&mut config.prefill, &mut config.decode] {
             role.as_mut().unwrap().rank.kv_cache_groups.clear();
         }
