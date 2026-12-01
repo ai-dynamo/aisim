@@ -2035,7 +2035,8 @@ fn grouped_prompt_work_counts_the_final_prompt_token_only_after_the_destination_
 #[test]
 fn grouped_sampled_pass_commits_all_recomputed_prompt_tokens_at_completion() {
     // The sources compute 40 + 38 tokens. The first two destination passes each
-    // recompute one. After preemption the next sampled pass recomputes 41 at once.
+    // recompute one. After preemption the next sampled pass recomputes the
+    // second request's 39 prompt tokens and its two previous outputs at once.
     let mut first = request("first", 0.0, 41, 24);
     first.input_token_ids = Some((0..41).collect());
     let mut second = request("second", 0.0, 39, 12);

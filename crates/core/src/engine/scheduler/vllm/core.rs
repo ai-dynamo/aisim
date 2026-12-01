@@ -4173,7 +4173,9 @@ impl VllmCore {
             if work.prompt_tokens > 0 {
                 committed_requests.push(uuid);
                 if work.decode_query {
-                    sampled_prompt_tokens += work.prompt_tokens as u64;
+                    // Readmission re-prefills the known sequence, including any earlier
+                    // outputs that have become context for this sampled query.
+                    sampled_prompt_tokens += (work.total_tokens - work.draft_tokens) as u64;
                 }
             }
         }
