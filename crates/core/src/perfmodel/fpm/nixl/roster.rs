@@ -2806,7 +2806,12 @@ pub(super) fn workers_fit(rosters: &[&[Worker]]) -> bool {
 }
 
 /// All DP routes at one TP rank must admit the same checked Push hash.
-pub(super) fn handoff_backends_fit(rosters: &[&[Worker]], slots: usize, check_hash: bool) -> bool {
+pub(super) fn handoff_backends_fit(
+    rosters: &[&[Worker]],
+    slots: usize,
+    check_hash: bool,
+    by_class: bool,
+) -> bool {
     let at_slot = |w: &Worker, i: usize| w.tp_rank.is_none_or(|rank| rank == i as u64);
     if !check_hash {
         return backends_fit(rosters, slots, at_slot);
@@ -2824,7 +2829,7 @@ pub(super) fn handoff_backends_fit(rosters: &[&[Worker]], slots: usize, check_ha
             }
         }
         if !w.backends.is_empty() && layouts & super::layout::BLOCK_FIRST != 0 {
-            packed.extend(w.packed_keys());
+            packed.extend(w.packed_keys(by_class));
         }
     }
     let mut choices = Vec::new();
@@ -2843,7 +2848,7 @@ pub(super) fn handoff_backends_fit(rosters: &[&[Worker]], slots: usize, check_ha
                     );
                 }
                 if layouts & super::layout::BLOCK_FIRST != 0 {
-                    let own = w.packed_keys();
+                    let own = w.packed_keys(by_class);
                     // A lossy candidate can stand for several incompatible exact strings.
                     // Only workers lacking an exact spelling can share that anonymous candidate.
                     names.extend(
@@ -2851,7 +2856,11 @@ pub(super) fn handoff_backends_fit(rosters: &[&[Worker]], slots: usize, check_ha
                             .iter()
                             .enumerate()
                             .filter(|(_, k)| {
-                                own.iter().any(|a| (!a.exact || k.exact) && a.overlaps(k))
+                                own.iter().any(|a| {
+                                    (!a.exact || k.exact)
+                                        && (!a.fixed() || k.fixed())
+                                        && a.overlaps(k)
+                                })
                             })
                             .map(|(i, _)| format!("packed:{i}")),
                     );

@@ -3087,6 +3087,67 @@ def test_grouped_packed_complete_worker_rosters_can_share_a_comma_key():
     assert "attention_backend" in p.requirement(measured("decode", ["Z,a", "c"]))
 
 
+@pytest.mark.parametrize("version", ["0.31.0", "0.31.0+local", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_grouped_packed_push_counts_observed_backend_classes(version, compact):
+    from aisim import _runtime
+
+    def observe(phase, names, classes, *, fast=False, incomplete=False, static=False):
+        worker = {
+            "kind": "worker",
+            "configuration": "tp1",
+            "attempt_id": "r1",
+            "bundle_sha256": "a" * 64,
+            "phase": phase,
+            "dp_rank": 0,
+            "tp_rank": 0,
+            "runtime": {"version": version},
+            "attention_backend": names,
+            "cache": {"kv_cache_layout": "BLHNC"},
+            "resolved_config": {
+                "cache_config": {"kv_sharing_fast_prefill": fast},
+                "kv_transfer_config": {"kv_connector": "NixlPushConnector"},
+            },
+        }
+        if classes:
+            worker["attention_groups"] = [
+                {
+                    "backend_class": f"example.{cls}",
+                    "kv_cache_group_id": 0,
+                    "layer_names": [f"layer{i}"],
+                }
+                for i, cls in enumerate(classes)
+            ]
+        if incomplete:
+            worker["raw_cache_config"] = {"groups": [{"layer_names": ["layer0", "layer1", "missing"]}]}
+        if static:
+            worker["resolved_config"]["compilation_config"] = {
+                "static_forward_context": {f"layer{i}": {} for i in range(len(classes))}
+            }
+        data = {"artifacts": [{"evidence": worker}]}
+        if compact:
+            data = {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(data)))}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"))
+
+    prefill = observe("prefill", ["INDEXER", "indexer"], ["A", "B"])
+    distinct = ("decode", "INDEXER,indexer", ["C", "D"])
+    # 0.31 hashes the name of each distinct class. 0.32 and 0.33 deduplicate the names.
+    assert (prefill.requirement(observe(*distinct)) is not None) == version.startswith("0.31.")
+    assert prefill.requirement(observe("decode", "INDEXER,indexer", ["C", "C"])) is None
+    for unknown in [
+        observe(*distinct, fast=True),
+        observe(*distinct, incomplete=True),
+        observe("decode", "INDEXER,indexer", []),
+    ]:
+        assert prefill.requirement(unknown) is None
+
+    # All three workers report X. Only a complete static inventory also bounds the class count above.
+    one = observe("prefill", "X", ["A"], static=True)
+    two = observe("decode", "X", ["C", "D"], static=True)
+    assert (one.requirement(two) is not None) == version.startswith("0.31.")
+    assert observe("prefill", "X", []).requirement(two) is None
+
+
 @pytest.mark.parametrize("form", ["raw", "compact", "historical", "legacy-list"])
 def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(form):
     from aisim import _runtime

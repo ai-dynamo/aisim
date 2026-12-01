@@ -521,6 +521,8 @@ pub(crate) struct Worker {
     backends: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     recorded_backend_sets: BTreeSet<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_class_count: Option<backend_names::ClassCount>,
     #[serde(skip)]
     first_backend_names: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -738,6 +740,15 @@ impl Worker {
                         == Some(false)),
             ..Self::with_backends(&rank["attention_backend"])
         };
+        if rank["runtime"]["version"]
+            .as_str()
+            .or(rank["backend_version"].as_str())
+            .map(FpmRuntimeMemoryConfig::modeled_release)
+            == Some("0.31.0")
+            && let Some(names) = worker.recorded_backend_sets.first()
+        {
+            worker.backend_class_count = backend_names::ClassCount::observed(rank, names);
+        }
         if worker.is_bare_backend_list() {
             // Fresh raw evidence identifies this as one worker, even without its coordinates.
             worker.unphased_backend_sets.insert(worker.backends.clone());
@@ -756,6 +767,7 @@ impl Worker {
                 == &Self {
                     backends: self.backends.clone(),
                     recorded_backend_sets: self.recorded_backend_sets.clone(),
+                    backend_class_count: self.backend_class_count,
                     first_backend_names: self.first_backend_names.clone(),
                     ..Self::default()
                 }
@@ -889,8 +901,17 @@ impl Worker {
                 .any(|name| peer.backends.contains(name))
     }
 
-    fn packed_keys(&self) -> Vec<backend_names::Key<'_>> {
+    fn packed_keys(&self, by_class: bool) -> Vec<backend_names::Key<'_>> {
         use backend_names::Key;
+        let classes = |min| {
+            by_class.then(|| {
+                self.backend_class_count
+                    .unwrap_or(backend_names::ClassCount {
+                        count: min,
+                        complete: false,
+                    })
+            })
+        };
         let exact = !self.recorded_backend_sets.is_empty();
         let sets = if exact {
             &self.recorded_backend_sets
@@ -902,6 +923,14 @@ impl Worker {
                 names: self.packed_backends.as_ref().unwrap_or(&self.backends),
                 exact: false,
                 subset: self.unphased_backend_union,
+                classes: classes(if self.unphased_backend_union {
+                    1
+                } else {
+                    self.packed_backends
+                        .as_ref()
+                        .unwrap_or(&self.backends)
+                        .len()
+                }),
             }]
         } else {
             sets.iter()
@@ -909,6 +938,7 @@ impl Worker {
                     names,
                     exact,
                     subset: false,
+                    classes: classes(names.len()),
                 })
                 .collect()
         };
@@ -919,12 +949,14 @@ impl Worker {
             if let Some(first) = &self.first_backend_names {
                 keys.extend(first.iter().map(|n| Key {
                     names: std::slice::from_ref(n),
+                    classes: None,
                     exact: true,
                     subset: false,
                 }));
             } else {
                 keys.extend(self.backends.iter().map(|n| Key {
                     names: std::slice::from_ref(n),
+                    classes: None,
                     exact: false,
                     subset: false,
                 }));
@@ -933,13 +965,13 @@ impl Worker {
         keys
     }
 
-    fn excludes_packed(&self, peer: &Self) -> bool {
+    fn excludes_packed(&self, peer: &Self, by_class: bool) -> bool {
         if self.backends.is_empty() || peer.backends.is_empty() {
             return false;
         }
-        let remote = peer.packed_keys();
+        let remote = peer.packed_keys(by_class);
         !self
-            .packed_keys()
+            .packed_keys(by_class)
             .iter()
             .any(|key| remote.iter().any(|other| key.overlaps(other)))
     }
@@ -1577,6 +1609,18 @@ impl NixlIdentity {
                         "invalid grouped worker observation: {e}"
                     ))
                 })?;
+                if let Some(n) = worker.backend_class_count
+                    && (worker.recorded_backend_sets.len() != 1
+                        || worker
+                            .recorded_backend_sets
+                            .first()
+                            .is_none_or(|names| names.is_empty() || n.count < names.len())
+                        || worker.runtime_version.as_deref().is_some_and(|v| {
+                            FpmRuntimeMemoryConfig::modeled_release(v) != "0.31.0"
+                        }))
+                {
+                    return Err(roster::invalid());
+                }
                 worker.backends.sort_unstable();
                 worker.backends.dedup();
                 worker.unphased_backend_union =
@@ -2376,10 +2420,12 @@ impl NixlIdentity {
                 let packed = (!worker.backends.is_empty() && worker.backends != matched.backends)
                     .then(|| worker.backends.clone());
                 let recorded = std::mem::take(&mut worker.recorded_backend_sets);
+                let classes = worker.backend_class_count;
                 let had_names = !worker.backends.is_empty();
                 worker.clone_from(matched);
                 if had_names {
                     worker.recorded_backend_sets = recorded;
+                    worker.backend_class_count = classes;
                 }
                 worker.packed_backends = packed;
             }
@@ -2888,6 +2934,22 @@ impl NixlIdentity {
         // A common layout of the two observed workers must also admit their backend hash.
         // A different capture or an unbound sibling cannot determine this rank's hash.
         let check_hash = push && self.metadata.enforce_handshake_compat != Some(false);
+        let by_class = self
+            .version
+            .as_deref()
+            .or(decode.version.as_deref())
+            .or(self.modeled_version.as_deref())
+            .or(decode.modeled_version.as_deref())
+            .map(FpmRuntimeMemoryConfig::modeled_release)
+            .map_or_else(
+                || {
+                    self.workers
+                        .iter()
+                        .chain(&decode.workers)
+                        .any(|w| w.backend_class_count.is_some())
+                },
+                |v| v == "0.31.0",
+            );
         let excludes_backend = |p: &Worker, d: &Worker| {
             if !check_hash {
                 return p.excludes_first(d, false);
@@ -2896,7 +2958,7 @@ impl NixlIdentity {
             let common = layout::push_gpu(p, only_mla) & layout::push_gpu(d, only_mla);
             common != 0
                 && (common & layout::LAYER_FIRST == 0 || p.excludes_first(d, true))
-                && (common & layout::BLOCK_FIRST == 0 || p.excludes_packed(d))
+                && (common & layout::BLOCK_FIRST == 0 || p.excludes_packed(d, by_class))
         };
         if incompatible(&excludes_backend) {
             return Some((
@@ -2973,7 +3035,7 @@ impl NixlIdentity {
                 .chain(&decode.rosters)
                 .map(Vec::as_slice)
                 .collect();
-            if !roster::handoff_backends_fit(&rosters, tp as usize, check_hash) {
+            if !roster::handoff_backends_fit(&rosters, tp as usize, check_hash, by_class) {
                 return Some((
                     "attention_backend",
                     "prefill workers".into(),

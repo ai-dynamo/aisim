@@ -3,6 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 pub(super) fn folded<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
     names
         .map(|s| s.to_ascii_lowercase())
@@ -11,23 +14,130 @@ pub(super) fn folded<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String>
         .collect()
 }
 
+/// On 0.31 NIXL takes one name per distinct static attention class. The GPU
+/// runner uses the same layer getter unless FastPrefill substitutes a wrapper.
+/// Group ownership can prove a minimum even when the full static context was lost.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) struct ClassCount {
+    pub count: usize,
+    pub complete: bool,
+}
+
+impl ClassCount {
+    pub fn observed(rank: &Value, names: &[String]) -> Option<Self> {
+        if names.is_empty()
+            || rank
+                .pointer("/resolved_config/cache_config/kv_sharing_fast_prefill")?
+                .as_bool()?
+        {
+            return None;
+        }
+        let groups = rank["attention_groups"].as_array()?;
+        let mut layers = BTreeMap::new();
+        let mut classes = BTreeSet::new();
+        for group in groups {
+            let class = group["backend_class"].as_str()?;
+            let id = group["kv_cache_group_id"].as_u64()?;
+            let group_layers = group["layer_names"].as_array()?;
+            if !class.contains('.') || group_layers.is_empty() {
+                return None;
+            }
+            for layer in group_layers {
+                let layer = layer.as_str().filter(|s| super::known(s))?;
+                if layers.insert(layer, id).is_some() {
+                    return None;
+                }
+            }
+            classes.insert(class);
+        }
+        if classes.len() < names.len() {
+            return None;
+        }
+        for path in ["/cache/groups", "/raw_cache_config/groups"] {
+            if let Some(groups) = rank.pointer(path) {
+                let mut physical = BTreeMap::new();
+                for (id, group) in groups.as_array()?.iter().enumerate() {
+                    for layer in group["layer_names"].as_array()? {
+                        if physical.insert(layer.as_str()?, id as u64).is_some() {
+                            return None;
+                        }
+                    }
+                }
+                if physical != layers {
+                    return None;
+                }
+            }
+        }
+        // NIXL inspects all attention layers in static_forward_context, including
+        // layers outside the physical cache. A complete static inventory bounds
+        // the count above. Physical group membership alone only bounds it below.
+        let context = rank
+            .pointer("/resolved_config/compilation_config/static_forward_context")
+            .and_then(Value::as_object);
+        if context.is_some_and(|ctx| layers.keys().any(|name| !ctx.contains_key(*name))) {
+            return None;
+        }
+        let complete = context.is_some_and(|ctx| ctx.len() == layers.len());
+        (complete || classes.len() > names.len()).then_some(Self {
+            count: classes.len(),
+            complete,
+        })
+    }
+}
+
 /// The oldest anonymous projection retained only the union of several workers' folded names.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key<'a> {
     pub names: &'a [String],
     pub exact: bool,
     pub subset: bool,
+    // None uses the distinct-name rule of 0.32 and 0.33.
+    pub classes: Option<ClassCount>,
 }
 
 impl Key<'_> {
+    pub fn fixed(&self) -> bool {
+        self.exact
+            && self.classes.is_none_or(|n| {
+                n.complete && (n.count == self.names.len() || self.names.len() == 1)
+            })
+    }
+
+    fn wire_names(&self) -> impl Iterator<Item = &str> {
+        let count = self.classes.map_or(self.names.len(), |n| n.count);
+        self.names.iter().cycle().take(count).map(String::as_str)
+    }
+
+    fn wire_bytes(&self) -> impl Iterator<Item = u8> {
+        self.wire_names()
+            .flat_map(|n| n.bytes().chain(std::iter::once(b',')))
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
-        if self.exact && other.exact {
-            return self.names.join(",") == other.names.join(",");
+        if self.fixed() && other.fixed() {
+            // Compare joined bytes, since display names can themselves contain commas.
+            if let ([a], [b]) = (self.names, other.names) {
+                let length = |k: &Self| {
+                    (k.names[0].len() as u128 + 1) * k.classes.map_or(1, |n| n.count) as u128
+                };
+                // Repeated strings of equal length match exactly when their periods commute.
+                return length(self) == length(other) && format!("{a},{b}") == format!("{b},{a}");
+            }
+            return self.wire_bytes().eq(other.wire_bytes());
         }
+        let case_known = self.exact && other.exact;
         let components = |names: &[String]| {
             names
                 .iter()
-                .flat_map(|n| n.split(',').map(str::to_ascii_lowercase))
+                .flat_map(|n| {
+                    n.split(',').map(|s| {
+                        if case_known {
+                            s.to_owned()
+                        } else {
+                            s.to_ascii_lowercase()
+                        }
+                    })
+                })
                 .collect::<BTreeSet<_>>()
         };
         let a = components(self.names);
@@ -39,16 +149,32 @@ impl Key<'_> {
             (false, true) => a.is_subset(&b),
             (false, false) => a == b,
         };
-        if !possible
-            || !self
-                .names
-                .iter()
-                .chain(other.names)
-                .any(|n| n.contains(','))
+        if !possible {
+            return false;
+        }
+        let same_count_possible = |a: &Self, b: &Self| {
+            // Only an exact wire or a verified complete class inventory sets an upper bound.
+            let max = if a.fixed() {
+                Some(a.classes.map_or(a.names.len(), |n| n.count))
+            } else {
+                a.classes.filter(|n| n.complete).map(|n| n.count)
+            };
+            let min = b
+                .classes
+                .map_or(if b.subset { 1 } else { b.names.len() }, |n| n.count);
+            max.is_none_or(|upper| upper >= min)
+        };
+        if !self
+            .names
+            .iter()
+            .chain(other.names)
+            .any(|n| n.contains(','))
         {
-            return possible;
+            return same_count_possible(self, other) && same_count_possible(other, self);
         }
         if self.names == other.names
+            && same_count_possible(self, other)
+            && same_count_possible(other, self)
             || self.subset && other.subset && self.names.iter().any(|n| other.names.contains(n))
         {
             return true;
@@ -122,12 +248,14 @@ struct Prefix {
     wire: String,
     last: usize,
     used: u64,
+    count: usize,
 }
 
 impl Prefix {
     fn complete(&self, key: &Key) -> bool {
         !self.wire.is_empty()
-            && (key.exact || key.subset || self.used.count_ones() as usize == key.names.len())
+            && (key.fixed() || key.subset || self.used.count_ones() as usize == key.names.len())
+            && key.classes.is_none_or(|n| self.count >= n.count)
     }
 }
 
@@ -140,15 +268,20 @@ fn possible_join(left: &Key, right: &Key) -> bool {
     let keys = [left, right];
     const MAX_WIRE: usize = 4096;
     if keys.iter().any(|k| {
-        (!k.exact && k.names.len() > 64)
+        (!k.fixed() && k.names.len() > 64)
+            || k.classes.is_some_and(|n| {
+                n.count > MAX_WIRE
+                    || k.names.len() == 1 && n.count.saturating_mul(k.names[0].len() + 1) > MAX_WIRE
+            })
             || k.names.iter().map(String::len).sum::<usize>() + k.names.len() > MAX_WIRE
     }) {
         return true;
     }
     let fixed = |k: &Key| {
-        if k.exact {
+        if k.fixed() {
             Prefix {
-                wire: k.names.join(","),
+                wire: k.wire_names().collect::<Vec<_>>().join(","),
+                count: k.classes.map_or(k.names.len(), |n| n.count),
                 ..Default::default()
             }
         } else {
@@ -161,7 +294,7 @@ fn possible_join(left: &Key, right: &Key) -> bool {
         if parts[0].wire == parts[1].wire && parts.iter().zip(keys).all(|(p, k)| p.complete(k)) {
             return true;
         }
-        let i = if left.exact || !right.exact && parts[1].wire.len() < parts[0].wire.len() {
+        let i = if left.fixed() || !right.fixed() && parts[1].wire.len() < parts[0].wire.len() {
             1
         } else {
             0
@@ -169,7 +302,11 @@ fn possible_join(left: &Key, right: &Key) -> bool {
         let current = &parts[i];
         let peer = &parts[1 - i];
         let start = current.wire.len() + usize::from(!current.wire.is_empty());
-        if keys[1 - i].exact && start >= peer.wire.len() {
+        if keys[i]
+            .classes
+            .is_some_and(|n| n.complete && current.count >= n.count)
+            || keys[1 - i].fixed() && start >= peer.wire.len()
+        {
             continue;
         }
         for (id, name) in keys[i].names.iter().enumerate() {
@@ -177,26 +314,34 @@ fn possible_join(left: &Key, right: &Key) -> bool {
             if steps > 8192 {
                 return true;
             }
-            let fixed_peer = keys[1 - i].exact;
+            let fixed_peer = keys[1 - i].fixed();
+            let case_known = keys.iter().all(|k| k.exact);
+            let folded;
             let candidate = if fixed_peer {
-                let Some(actual) = peer
-                    .wire
-                    .get(start..start + name.len())
-                    .filter(|s| s.eq_ignore_ascii_case(name))
-                else {
+                let Some(actual) = peer.wire.get(start..start + name.len()).filter(|s| {
+                    if keys[i].exact {
+                        *s == name
+                    } else {
+                        s.eq_ignore_ascii_case(name)
+                    }
+                }) else {
                     continue;
                 };
                 actual
-            } else {
+            } else if case_known {
                 name
+            } else {
+                folded = name.to_ascii_lowercase();
+                &folded
             };
             if !current.wire.is_empty() {
                 let last = &current.wire[current.last..];
-                if if fixed_peer {
-                    last >= candidate
+                let increasing = if fixed_peer || case_known {
+                    last.cmp(candidate)
                 } else {
-                    last.to_ascii_uppercase().as_str() >= candidate
-                } {
+                    last.to_ascii_uppercase().as_str().cmp(candidate)
+                };
+                if increasing.is_gt() || increasing.is_eq() && keys[i].classes.is_none() {
                     continue;
                 }
             }
@@ -207,6 +352,7 @@ fn possible_join(left: &Key, right: &Key) -> bool {
             next.last = start;
             next.wire.push_str(candidate);
             next.used |= 1 << id;
+            next.count += 1;
             let (short, long) = if next.wire.len() <= peer.wire.len() {
                 (&next.wire, &peer.wire)
             } else {
@@ -248,6 +394,7 @@ mod tests {
             names,
             exact: false,
             subset: false,
+            classes: None,
         };
         assert!(!old(&left).overlaps(&old(&right)));
         assert!(old(&left).overlaps(&old(&left)));
@@ -262,6 +409,7 @@ mod tests {
             names,
             exact: false,
             subset: false,
+            classes: None,
         };
         assert!(key(&left).overlaps(&key(&right)));
     }
