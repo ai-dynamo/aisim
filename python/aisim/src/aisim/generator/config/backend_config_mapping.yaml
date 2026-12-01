@@ -241,7 +241,8 @@ parameters:
   trtllm: null
 
 # SGLang Gated DeltaNet kernel lanes (Task linear_attention_{prefill,decode}_backend).
-# vLLM and TRT-LLM have no such selector; module_bridge rejects a set lane there.
+# vLLM and TRT-LLM have no such selector; rendering rejects a set lane there and
+# on an SGLang launch template without the flags (generator/linear_attention.py).
 - param_key: linear_attention_prefill_backend
   vllm: null
   sglang: linear-attn-prefill-backend

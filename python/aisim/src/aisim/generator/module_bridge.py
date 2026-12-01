@@ -6,48 +6,15 @@ import math
 from typing import Any
 
 import pandas as pd
-from packaging.version import Version
 
-from aisim.sdk.config import has_video_input, normalize_linear_attention_backend
+from aisim.sdk.config import has_video_input
 from aisim.sdk.perf_database import get_database
 from aisim.sdk.task_v2 import Task
 
 from .aggregators import collect_generator_params
-from .context_parallel import ContextParallelUnsupportedError, _parse_version, context_parallel_params
+from .context_parallel import ContextParallelUnsupportedError, context_parallel_params
+from .linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params
 from .rendering import apply_defaults
-
-# SGLang Gated DeltaNet kernel lanes, mapped to --linear-attn-{prefill,decode}-backend.
-LINEAR_ATTENTION_FIELDS = ("linear_attention_prefill_backend", "linear_attention_decode_backend")
-# Guard: SGLang added the flags in v0.5.10, but the generator renders them only
-# from cli_args.0.5.11.j2 on (the 0.5.10.post1 template is frozen without them)
-# and template selection is a floor match, so the floor is the first template
-# that emits them (the context_parallel._MIN_VERSIONS rule).
-_LINEAR_ATTENTION_MIN_SGLANG = Version("0.5.11")
-
-
-def linear_attention_params(*, backend: str, backend_version: str | None, **lanes: Any) -> dict[str, str]:
-    """Per-worker generator params for the SGLang linear-attention lanes; unset lanes are omitted.
-
-    A set lane that the backend/version cannot launch raises instead of being
-    dropped by a template with no line for it, so a deployment predicted on one
-    GDN kernel lane never launches on another.
-    """
-    params: dict[str, str] = {}
-    for field in LINEAR_ATTENTION_FIELDS:
-        value = lanes.get(field)
-        if value is None:
-            continue
-        value = normalize_linear_attention_backend(value, field)
-        if backend != "sglang":
-            raise ValueError(f"{field}={value!r} requires the SGLang backend; {backend} has no such launch flag")
-        parsed = _parse_version(backend_version)
-        if parsed is None or parsed < _LINEAR_ATTENTION_MIN_SGLANG:
-            raise ValueError(
-                f"{field}={value!r} requires sglang >= {_LINEAR_ATTENTION_MIN_SGLANG} to render "
-                f"--{field.replace('_attention_', '-attn-').replace('_', '-')}, got {backend_version!r}"
-            )
-        params[field] = value
-    return params
 
 
 def _msa_sparse_implementation(task_config) -> str | None:
@@ -262,10 +229,10 @@ def task_config_to_generator_config(
 
         worker_payload = _deep_merge(worker_payload, extra_overrides)
         # Validated once on the effective values (task lanes, then overrides).
+        # Rendering checks that the generated version's template emits them.
         worker_payload.update(
             linear_attention_params(
                 backend=task_config.primary_backend_name,
-                backend_version=getattr(task_config, "primary_backend_version", None),
                 **{field: worker_payload.pop(field, None) for field in LINEAR_ATTENTION_FIELDS},
             )
         )

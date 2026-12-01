@@ -214,11 +214,15 @@ either lane. A missing label behaves like any GDN miss: `HYBRID` prices the
 operation at its SOL bound and `SILICON` readiness reports the missing label.
 vLLM and TRT-LLM keep their own physical-label resolution.
 
-The deployment generator renders a set lane as SGLang's
-`--linear-attn-prefill-backend` or `--linear-attn-decode-backend` on every
-worker, from SGLang 0.5.11 on (its first launch template with the flags), and
-emits nothing for an unset lane. It rejects a set lane for another backend or
-an older SGLang instead of dropping it.
+The deployment generator, for Task results and Sweeper candidates alike,
+renders a set lane as SGLang's `--linear-attn-prefill-backend` or
+`--linear-attn-decode-backend` on every worker and emits nothing for an unset
+lane. It picks the launch template from the generated config version
+(`--generated-config-version`, the Dynamo version matrix, or
+`render-artifacts --version`), which can differ from the performance-data
+version the prediction used; templates render the flags from SGLang 0.5.11 on.
+Rendering fails, rather than dropping a lane, when the selected template has no
+such flag or the backend is not SGLang.
 
 ### Selection and fallback
 
