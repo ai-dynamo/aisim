@@ -895,9 +895,9 @@ def test_a_failing_breakdown_is_an_error_with_its_message_and_a_bug_in_its_shape
 
     class Reshaped(WithParts):
         def estimate_forward_pass_detailed(self, metrics):
-            return {"ranks": []}
+            return {"max_rank": 3, "ranks": [{"operations": []}]}  # a rank index outside the ranks: a bug
 
-    with pytest.raises(KeyError):
+    with pytest.raises(IndexError):
         scorer.score_window(Reshaped(), [forward_round()], 4, drop_shifted=False)
 
 
@@ -1093,3 +1093,52 @@ def test_the_model_config_digest_is_recorded_when_the_estimator_is_built(tmp_pat
     )
     hub = score_cell(tmp_path, monkeypatch, "hub", [fpm(decode=1, decode_kv=3)], {"nextn": 0, "model": "org/name"})
     assert json.loads(hub.read_text())["inputs"]["model_config_sha256"] is None
+
+
+def test_a_response_without_rank_or_operation_evidence_is_unsupported_not_a_crash():
+    class Evidence(WithParts):
+        def __init__(self, detail):
+            super().__init__()
+            self.detail = detail
+
+        def estimate_forward_pass_detailed(self, metrics):
+            return self.detail
+
+    # learned and regression estimators return no ranks and a null max_rank; whole-model FPM ranks omit operations
+    for detail in (
+        {"ranks": [], "max_rank": None},
+        {"max_rank": 0, "ranks": [{}]},
+        {"max_rank": 0, "ranks": [{"operations": []}]},
+    ):
+        rows = scorer.score_window(Evidence(detail), [forward_round()], 4, drop_shifted=False)
+        iteration = next(r for r in rows if "iteration_phase" not in r)
+        parts = [r for r in rows if "iteration_phase" in r]
+        assert iteration["status"] == "scored"  # the iteration's own estimate is kept
+        assert {(r["status"], r["reason"]) for r in parts} == {
+            ("unavailable", "prediction_unsupported:mtp_phase_breakdown")
+        }
+
+
+def test_the_correction_factor_of_the_estimate_scales_the_forward_passes():
+    class Corrected(WithParts):
+        def __init__(self, factor):
+            super().__init__()
+            self.factor = factor
+
+        def estimate_forward_pass_detailed(self, metrics):
+            detail = super().estimate_forward_pass_detailed(metrics)
+            return {**detail, "correction_factor": self.factor}
+
+    def predicted(estimator):
+        rows = scorer.score_window(estimator, [forward_round()], 4, drop_shifted=False)
+        return {r["phase"]: r["predicted_ms"] for r in rows if "iteration_phase" in r}, rows
+
+    plain, _ = predicted(WithParts())
+    assert plain == {"verify": 8.0, "draft": 1.5, "draft_extend": 0.5}
+    assert predicted(Corrected(None))[0] == plain  # an estimate without a factor is uncorrected
+    assert predicted(Corrected(1.0))[0] == plain
+    assert predicted(Corrected(2.0))[0] == {"verify": 16.0, "draft": 3.0, "draft_extend": 1.0}
+    for bad in (0, -1.0, math.nan, math.inf, "2", True):
+        values, rows = predicted(Corrected(bad))
+        assert set(values.values()) == {None}
+        assert {r["reason"] for r in rows if "iteration_phase" in r} == {f"invalid correction_factor {bad!r}"}

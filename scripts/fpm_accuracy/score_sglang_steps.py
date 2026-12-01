@@ -372,9 +372,13 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
     of its kind's patterns (its time would be missing from every forward pass) or more than one (it would be counted
     in several), beyond ``ASSIGNMENT_TOLERANCE`` of the estimate. An estimator without the breakdown
     (``AttributeError``) is ``prediction_unsupported``; one whose breakdown raises ``ValueError`` or ``RuntimeError``
-    after the iteration priced is a ``prediction_error`` carrying the message; a breakdown of another shape
-    (``KeyError``, ``TypeError``) is a bug and propagates. A forward pass without a usable measurement is ``invalid``
-    in every path (the writer drops those from the truth table), unless its iteration was ``dropped``. An iteration
+    after the iteration priced is a ``prediction_error`` carrying the message. A response without rank or operation
+    evidence (learned, regression and whole-model estimators, or no rank at all) is ``prediction_unsupported``; a
+    malformed one (a ``max_rank`` outside ``ranks``, a rank that is not a mapping) is a bug and propagates. The
+    estimate's ``correction_factor`` multiplies the phase sums, as it does the iteration's estimate (the operations
+    are uncorrected); one that is not a positive finite number leaves the forward passes ``unavailable``. A forward
+    pass without a usable measurement is ``invalid`` in every path (the writer drops those from the truth table),
+    unless its iteration was ``dropped``. An iteration
     that was not scored (``outcome`` is its status and reason) passes both on, so its forward passes are counted as
     dropped, invalid or unavailable, never omitted.
     """
@@ -382,14 +386,27 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
     categories = iteration["categories"] or {}
     status, reason = outcome
     operations = breakdown_error = None
-    if status == "scored":
+    correction = 1.0
+    detailed = getattr(estimator, "estimate_forward_pass_detailed", None)  # absent: unsupported, not an error
+    if status == "scored" and detailed is not None:
         try:
-            detail = estimator.estimate_forward_pass_detailed([query(fpm, width, op_level)])
-            operations = detail["ranks"][detail["max_rank"]]["operations"]
-        except AttributeError:
-            operations = None  # an estimator without the breakdown: unsupported, not an error
+            detail = detailed([query(fpm, width, op_level)])
         except (ValueError, RuntimeError) as error:
             breakdown_error = f"{type(error).__name__}: {error}"[:200]
+        else:
+            ranks, max_rank = detail.get("ranks"), detail.get("max_rank")
+            if ranks and max_rank is not None:  # learned, regression and whole-model estimators have no operations
+                operations = ranks[max_rank].get("operations") or None
+            # the operations sum to the uncorrected latency of the maximum rank; the model's estimate is that times
+            # the correction factor, so the forward passes carry it too
+            factor = detail.get("correction_factor")
+            correction = 1.0 if factor is None else factor
+            if (
+                isinstance(correction, bool)
+                or not isinstance(correction, int | float)
+                or not (math.isfinite(correction) and correction > 0)
+            ):
+                breakdown_error = f"invalid correction_factor {factor!r}"
     patterns = {
         phase: re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
         for phase, _, default in FORWARDS[iteration["kind"]]
@@ -434,7 +451,7 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
             elif not sum(matched) > 0:
                 rows.append({**part, "status": "unavailable", "reason": "estimate is not positive"})
             else:
-                rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
+                rows.append({**part, "status": "scored", "predicted_ms": sum(matched) * correction})
     return rows
 
 
