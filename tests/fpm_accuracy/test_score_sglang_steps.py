@@ -3,6 +3,7 @@
 """SGLang step scoring: phases, outcomes, pooled errors, gates, shard reading and splitting."""
 
 import gzip
+import hashlib
 import json
 import math
 import time
@@ -1518,7 +1519,7 @@ def test_a_time_that_overflows_to_infinity_in_milliseconds_is_an_invalid_measure
     assert json.loads(out.read_text())["phases"]["verify"]["invalid"] == 2
 
 
-def test_a_scorer_that_looks_during_publication_finds_a_listed_shard_missing(tmp_path, monkeypatch):
+def test_a_scorer_that_looks_during_publication_stops(tmp_path, monkeypatch):
     run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
     out = tmp_path / "out"
     manifest = out / "step-capture" / "manifest-run.json"
@@ -1534,10 +1535,111 @@ def test_a_scorer_that_looks_during_publication_finds_a_listed_shard_missing(tmp
 
     monkeypatch.setattr(builder.os, "link", watching)
     builder.build(run, out, manifest)
-    # after the manifest and after the warm-up shard (installed in time order) the profiling shard is still missing
-    assert len(seen) == 3 and all("not on disk" in message for message in seen[:2]), seen
-    assert seen[2] == "scoreable"  # the last shard completes the capture
-    assert len(scorer.shards(out, {7}, "profiling")) == 1
+    # after the manifest, the warm-up shard and the last shard the staging directory still marks the build as running
+    assert len(seen) == 3 and all("in progress" in message for message in seen), seen
+    assert len(scorer.shards(out, {7}, "profiling")) == 1  # once the build has finished the capture scores
+
+
+def test_a_scorer_never_scores_a_part_of_a_build_it_raced_with(tmp_path, monkeypatch):
+    first = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 40)
+    late = tmp_path / "step-capture" / "seed7" / "c16" / "profiling.jsonl.gz"
+    manifest = tmp_path / "step-capture" / "manifest-run.json"
+    late_bytes = gzip.compress(b'{"sequence": 0, "received_unix_s": 1.0, "fpm": {}}\n', mtime=0)
+    late_digest = hashlib.sha256(late_bytes).hexdigest()
+    shards = [
+        {"path": "step-capture/seed7/c8/profiling.jsonl.gz", "sha256": scorer.sha256_file(first)},
+        {"path": "step-capture/seed7/c16/profiling.jsonl.gz", "sha256": late_digest},
+    ]
+    manifest.write_text(json.dumps({"shards": shards}))
+    with pytest.raises(ValueError, match="not on disk"):
+        scorer.shards(tmp_path, {7}, "profiling")
+    # a shard that a build installs after the directory was listed but before the existence check
+    real_sha, calls = scorer.sha256_file, []
+
+    def installing(path):
+        if not calls:
+            late.parent.mkdir(parents=True, exist_ok=True)
+            late.write_bytes(late_bytes)
+        calls.append(path)
+        return real_sha(path)
+
+    monkeypatch.setattr(scorer, "sha256_file", installing)
+    with pytest.raises(ValueError, match="appeared after enumeration"):
+        scorer.shards(tmp_path, {7}, "profiling")
+    monkeypatch.setattr(scorer, "sha256_file", real_sha)
+    assert len(scorer.shards(tmp_path, {7}, "profiling")) == 2  # the finished build is read whole
+    # a manifest that appears after the scorer looked for one: the tree was not manifest-free
+    late_manifest = tmp_path / "other"
+    write_shard(late_manifest, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 40)
+    real_paths, looked = scorer._manifest_paths, []
+
+    def appearing(root):
+        found = real_paths(root)
+        if not looked:
+            (root / "step-capture" / "manifest-run.json").write_text(
+                json.dumps({"shards": [{"path": "step-capture/seed7/c8/profiling.jsonl.gz", "sha256": "0" * 64}]})
+            )
+        looked.append(found)
+        return found
+
+    monkeypatch.setattr(scorer, "_manifest_paths", appearing)
+    with pytest.raises(ValueError, match="changed while they were read"):
+        scorer.shards(late_manifest, {7}, "profiling")
+    # an interrupted build leaves its staging directory, and a capture beside it is not scored
+    (late_manifest / "step-capture" / ".staging-abc").mkdir()
+    monkeypatch.setattr(scorer, "_manifest_paths", real_paths)
+    with pytest.raises(ValueError, match="in progress or was interrupted"):
+        scorer.shards(late_manifest, {7}, "profiling")
+
+
+def test_a_negative_recorded_width_is_invalid_and_zero_is_a_valid_sentinel():
+    estimator = Ratio()
+    records = [fpm(decode=1, decode_kv=3, spec_num_draft_tokens=width) for width in (-1, 0, -4)]
+    rows = scorer.score_window(estimator, records, 1, drop_shifted=False)
+    assert [r["status"] for r in rows] == ["invalid", "scored", "invalid"]
+    assert "negative" in rows[0]["reason"] and len(estimator.queries) == 1
+
+
+def test_an_error_beyond_the_supported_range_is_an_invalid_measurement(tmp_path, monkeypatch):
+    tiny = fpm(decode=1, decode_kv=3)
+    tiny["wall_time"] = 1e-160  # seconds: 1e-157 ms, so a 10 ms prediction is an error of 1e160 percent
+    out = score_cell(tmp_path, monkeypatch, "tiny", [tiny, fpm(decode=1, decode_kv=3)], {"nextn": 0})
+    result = json.loads(out.read_text())  # strict JSON: the accumulator did not overflow
+    assert (result["phases"]["decode"]["invalid"], result["phases"]["decode"]["scored"]) == (1, 1)
+    rows = scorer.score_window(Ratio(), [tiny], 1, drop_shifted=False)
+    assert rows[0]["status"] == "invalid" and "supported range" in rows[0]["reason"]
+    assert scorer.within_error_range(11.0, 10.0) and not scorer.within_error_range(10.0, 1e-157)
+
+
+def test_a_corrected_estimate_that_overflows_is_unavailable_not_scored():
+    class Corrected(WithParts):
+        def estimate_forward_pass_detailed(self, metrics):
+            return {**super().estimate_forward_pass_detailed(metrics), "correction_factor": 1e308}
+
+    rows = scorer.score_window(Corrected(), [forward_round()], 4, drop_shifted=False)
+    parts = {r["phase"]: r for r in rows if "iteration_phase" in r}
+    assert (parts["verify"]["status"], parts["verify"]["reason"]) == (
+        "unavailable",
+        "corrected estimate is not positive and finite",  # 8 ms times 1e308 is infinite
+    )
+    assert "scored" not in {r["status"] for r in parts.values()}  # the finite ones are out of the error range
+
+
+def test_a_diagnostic_pool_says_what_it_accepted(tmp_path, monkeypatch):
+    plain = score_cell(tmp_path, monkeypatch, "plain", [fpm(decode=1, decode_kv=3)] * 40, {"nextn": 0})
+    spec = score_cell(tmp_path, monkeypatch, "spec", [fpm(decode=1, decode_kv=3, wall_ms=11.0)] * 40, {"nextn": 3})
+    other = score_cell(tmp_path, monkeypatch, "other", [fpm(decode=1, decode_kv=3, wall_ms=12.0)] * 40, {"nextn": 0})
+    merged = tmp_path / "m.json"
+    scorer.main(["merge", "--result", str(plain), "--result", str(other), "--label", "m", "--out", str(merged)])
+    assert json.loads(merged.read_text())["pooling"] == {
+        "diagnostic_allowed": False,
+        "mixed": {"phase_ops": False, "drop_shifted": False, "speculation": False},
+        "held_out": True,
+    }
+    args = ["merge", "--result", str(plain), "--result", str(spec), "--label", "m", "--out", str(merged)]
+    scorer.main([*args, "--allow-diagnostic"])
+    pooling = json.loads(merged.read_text())["pooling"]
+    assert pooling["diagnostic_allowed"] is True and pooling["mixed"]["speculation"] is True
 
 
 def test_merge_counts_a_shard_twice_across_old_and_new_results(tmp_path, monkeypatch):

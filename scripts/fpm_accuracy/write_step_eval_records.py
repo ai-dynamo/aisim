@@ -196,7 +196,7 @@ def op_latency_pin(pin_bytes):
     E2E record of one attempt carry the same pin). The revision it names must be a full commit.
     """
     revision = json.loads(pin_bytes)["revision"]
-    if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+    if not isinstance(revision, str) or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
         raise ValueError(f"op_latency_pin.json must name a full 40-hex commit, got {revision!r}")
     return hashlib.sha256(pin_bytes).hexdigest(), revision
 

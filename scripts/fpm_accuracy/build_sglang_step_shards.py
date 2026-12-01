@@ -155,7 +155,8 @@ def build(run, out, manifest_path=None):
     starts = [span[0] for span in spans]
     handles, counts, idle, outside = {}, {}, 0, 0
     # Shards and the manifest are written outside the discoverable tree and installed only once every window has passed
-    # validation (the manifest last); if an installation fails, the files this attempt installed are removed again.
+    # validation (the manifest first, then the shards); if an installation fails, the files this attempt installed are
+    # removed again. The staging directory exists until the end, which a scorer reads as "a build is in progress".
     root = out / "step-capture"
     root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))

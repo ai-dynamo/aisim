@@ -235,7 +235,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   checked on its own), several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose
   `version` is not 1; the rows are parsed from, and the recorded digest is computed over, the same bytes (the shard is read once more
   after the manifest check, and that second read is the one that is compared with the manifest). The hash and missing-file
-  checks apply to the selected seeds and window.
+  checks apply to the selected seeds and window. A shard directory with a `.staging*` directory beside it (a build that
+  is publishing, or was interrupted) is refused, as is a tree whose shards or manifests changed while they were read, or
+  that holds a listed shard which appeared after the directory was listed, so a part of a build is never scored.
 - `--timing-config` is the `ForwardPassPerfModelConfig` mapping a replay compiles (model, system, backend,
   version, parallelism, quantization, `nextn`). Using the replay's own file keeps step and E2E scores on one model.
 - Scoring defaults to the held-out seed 7 profiling window; seed 42 is for diagnosis. Prefill, decode (a speculative
@@ -288,8 +290,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `pending evidence` when there are too few steps; without a gate the result is `measured, no threshold`.
 - A `--gate` on a phase the configuration does not produce is refused: `prefill`, `verify`, `draft` and
   `draft_extend` when it speculates, `prefill`, `decode` and `mixed` when it does not. A gated phase with no steps is
-  `pending evidence`, not absent. A gate must be a finite percent. A recorded `spec_num_draft_tokens` that is not a finite number makes the step
-  `invalid`, with no NaN in the pairs file. A missing, null, non-finite, non-numeric or overflowing (`1e308` s is infinite in ms) `wall_time` or device time is an
+  `pending evidence`, not absent. A gate must be a finite percent. A recorded `spec_num_draft_tokens` that is not a finite number, or is negative, makes the
+  step `invalid` (zero is the plain-decode sentinel), with no NaN in the pairs file. An error beyond 1e100 percent (a
+  measurement of 1e-160 s) is `invalid` too, so the pooled sums stay finite, and a corrected estimate that is not
+  positive and finite is `unavailable`. A missing, null, non-finite, non-numeric or overflowing (`1e308` s is infinite in ms) `wall_time` or device time is an
   `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
   null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
   when the estimator was built (`inputs.model_config_sha256`, null for a hub id), the digest of the system spec the estimator resolves (the first
@@ -331,7 +335,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   the same shard under two labels (compared by the digest of the file, and by that of the decompressed rows where the
   result has one, so one capture built twice counts once; an older result is checked by the file digest alone), and inputs with different `--mtp-phase-ops` or shifted-step modes, or plain and
   speculative cells (their prefill is timed by the iteration wall time and by the `extend` device timer; pooling those
-  also needs `--allow-diagnostic`); a gated phase that no input has is `pending evidence`. The scorer refuses a
+  also needs `--allow-diagnostic`); a gated phase that no input has is `pending evidence`. The merged result records `pooling`: whether
+  `--allow-diagnostic` was given, which of the phase patterns, shifted-step modes and plain/speculative mix the inputs
+  differ in, and whether the pool is held-out profiling. The scorer refuses a
   shard that no manifest lists once any manifest exists, a manifest that lists no step shard, and a listed shard that
   is missing on disk. The builder never overwrites a shard.
 

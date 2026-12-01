@@ -630,3 +630,10 @@ def test_a_restored_state_snapshot_must_be_pinned_by_its_digest(tmp_path):
     for unpinned in ({"path": "/snap"}, {"path": "/snap", "sha256": None}, {"path": "/snap", "sha256": ""}):
         with pytest.raises(ValueError, match="state snapshot without its sha256"):
             writer.build_record(ROWS, result(unpinned), MANIFEST, **kwargs)
+
+
+def test_a_pin_revision_must_be_a_string_commit():
+    assert writer.op_latency_pin(PIN)[1] == SHA
+    for revision in (["a"] * 40, ("a" * 40,), 123, None, {"a": "a" * 40}):
+        with pytest.raises(ValueError, match="40-hex"):
+            writer.op_latency_pin(json.dumps({"revision": revision}).encode())

@@ -268,6 +268,15 @@ def skip_reasons(times, intervals):
     ]
 
 
+def _manifest_paths(root):
+    return sorted(root.glob("step-capture/manifest*.json")) + sorted(root.glob("aisim-manifest.json"))
+
+
+def _building(root):
+    """The staging directories of a shard build that is publishing, or was interrupted, under ``step-capture``."""
+    return sorted((root / "step-capture").glob(".staging*"))
+
+
 def shards(root, seeds, window, *, verify=True, digests=False):
     """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
 
@@ -277,11 +286,15 @@ def shards(root, seeds, window, *, verify=True, digests=False):
     ``root`` is the directory holding ``step-capture/``. When any ``step-capture/manifest*.json`` (written by
     ``build_sglang_step_shards.py``) or ``aisim-manifest.json`` envelope exists, it must list the shards, every shard
     read must be listed with a matching ``sha256``, and every listed shard of the selected seeds and window must be on
-    disk; a tree without a manifest is read unverified.
+    disk; a tree without a manifest is read unverified. A build that is publishing (its ``.staging*`` directory exists)
+    is not a manifest-free capture: the scorer refuses it, and refuses a tree whose shards or manifests changed while
+    it was read, so it never scores a part of a build.
     """
     root = Path(root)
     expected = {}
-    manifests = sorted(root.glob("step-capture/manifest*.json")) + sorted(root.glob("aisim-manifest.json"))
+    if _building(root):
+        raise ValueError(f"A shard build is in progress or was interrupted under {root / 'step-capture'}")
+    manifests = _manifest_paths(root)
     for manifest_path in manifests:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         listed = 0
@@ -318,6 +331,16 @@ def shards(root, seeds, window, *, verify=True, digests=False):
         absent = sorted(k for k in wanted if not (root / k).is_file())
         if absent:
             raise ValueError(f"Manifest lists shards that are not on disk: {absent[:3]}")
+        enumerated = {item[2].relative_to(root).as_posix() for item in found}
+        if set(wanted) - enumerated:
+            # on disk now but not when the directory was listed: a build installed them meanwhile
+            raise ValueError(
+                f"Manifest lists shards that appeared after enumeration: {sorted(set(wanted) - enumerated)[:3]}"
+            )
+    if _building(root) or _manifest_paths(root) != manifests:
+        raise ValueError(
+            "The shards or their manifests changed while they were read (a build is publishing); try again"
+        )
     if not found:
         raise ValueError(f"No {window} shards for seeds {sorted(seeds)} under {root / 'step-capture'}")
     return found if digests else [item[:3] for item in found]
@@ -327,6 +350,15 @@ def _finite(value):
     """``value`` if it is a finite number, else None (a missing, null, NaN or infinite measurement)."""
     ok = isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
     return value if ok else None
+
+
+# Squares and sums of errors must stay finite, so an error beyond this (a measurement of 1e-160 s) is not scored.
+MAX_ERROR_PERCENT = 1e100
+
+
+def within_error_range(predicted, measured):
+    """Whether ``predicted`` against ``measured`` is an error that the pooled statistics can hold."""
+    return math.isfinite(error := 100 * abs(predicted / measured - 1)) and error <= MAX_ERROR_PERCENT
 
 
 def _ms(seconds):
@@ -406,6 +438,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         ):
             raw = s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens"))
             outcome = ("invalid", f"recorded verify width {raw!r} is not a finite number")
+        elif row["verify_width"] is not None and row["verify_width"] < 0:
+            outcome = ("invalid", f"recorded verify width {row['verify_width']} is negative")
         elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
             outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
         elif op_level and needs_prefix_lengths(fpm):
@@ -418,6 +452,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
             else:
                 if predicted is None or not (math.isfinite(predicted) and predicted > 0):
                     outcome = ("unavailable", f"estimate {predicted!r} is not positive")
+                elif not within_error_range(predicted, measured):
+                    outcome = ("invalid", "the error against this measurement is outside the supported range")
                 else:
                     row["predicted_ms"] = predicted
         status, reason = outcome
@@ -526,6 +562,18 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:unassigned_operations"})
             elif not sum(matched) > 0:
                 rows.append({**part, "status": "unavailable", "reason": "estimate is not positive"})
+            elif not (math.isfinite(sum(matched) * correction) and sum(matched) * correction > 0):
+                rows.append(
+                    {**part, "status": "unavailable", "reason": "corrected estimate is not positive and finite"}
+                )
+            elif not within_error_range(sum(matched) * correction, measured):
+                rows.append(
+                    {
+                        **part,
+                        "status": "invalid",
+                        "reason": "the error against this measurement is outside the supported range",
+                    }
+                )
             else:
                 rows.append({**part, "status": "scored", "predicted_ms": sum(matched) * correction})
     return rows
@@ -815,18 +863,18 @@ def merge(args):
                 raise ValueError(
                     f"{path} was scored in both {owner[digest]} and {r['label']}; pooling would count it twice"
                 )
-    if not args.allow_diagnostic:
-        # cells that define a phase differently or select steps differently must not be pooled into one number
-        definitions = {json.dumps(r["inputs"].get("phase_ops") or {}, sort_keys=True) for r in results}
-        modes = {mode for r in results for mode in (r["inputs"].get("drop_shifted") or {None: None}).values()}
-        # a plain cell times a prefill by the iteration's wall time, a speculative one by the extend device timer
-        speculative = {speculation_depth(r["inputs"]["timing_config"]) > 0 for r in results}
-        if len(definitions) > 1 or len(modes) > 1 or len(speculative) > 1:
-            raise ValueError(
-                "Merge inputs define the forward-pass phases (--mtp-phase-ops) or drop shifted steps "
-                "(--drop-shifted) differently, or mix plain and speculative cells (their phases are measured "
-                "differently); pooling needs --allow-diagnostic"
-            )
+    # cells that define a phase differently or select steps differently must not be pooled into one number
+    definitions = {json.dumps(r["inputs"].get("phase_ops") or {}, sort_keys=True) for r in results}
+    modes = {mode for r in results for mode in (r["inputs"].get("drop_shifted") or {None: None}).values()}
+    # a plain cell times a prefill by the iteration's wall time, a speculative one by the extend device timer
+    speculative = {speculation_depth(r["inputs"]["timing_config"]) > 0 for r in results}
+    mixed = {"phase_ops": len(definitions) > 1, "drop_shifted": len(modes) > 1, "speculation": len(speculative) > 1}
+    if not args.allow_diagnostic and any(mixed.values()):
+        raise ValueError(
+            "Merge inputs define the forward-pass phases (--mtp-phase-ops) or drop shifted steps "
+            "(--drop-shifted) differently, or mix plain and speculative cells (their phases are measured "
+            "differently); pooling needs --allow-diagnostic"
+        )
     settings = {(tuple(r["seeds"]), r["window"]) for r in results}
     if len(settings) != 1:
         raise ValueError(f"Merge inputs scored different seeds or windows: {sorted(settings)}")
@@ -853,6 +901,12 @@ def merge(args):
         "seeds": list(seeds),
         "window": window,
         "pooled_from": labels,
+        # what a diagnostic pool accepted, so a verdict over mixed definitions is never mistaken for a plain one
+        "pooling": {
+            "diagnostic_allowed": bool(args.allow_diagnostic),
+            "mixed": mixed,
+            "held_out": seeds == (HELD_OUT_SEED,) and window == "profiling",
+        },
         "phases": pooled_level("phases", True),
         "iterations": pooled_level("iterations", False),
     }
