@@ -44,7 +44,7 @@ def test_gdn_state_dtype_is_part_of_the_case_identity():
     # TP 1, 2, 4 shard 16/48 heads to 16/48, 8/24, 4/12; each geometry once per state dtype.
     expected = {
         (phase, k, v, dtype): 1
-        for phase in ("context", "generation")
+        for phase in ("context", "generation", "verify")
         for k, v in ((16, 48), (8, 24), (4, 12))
         for dtype in ("float32", "bfloat16")
     }
@@ -94,14 +94,70 @@ def test_sglang_gdn_decode_dispatch_mirrors_serving(sm, dtype, dispatches):
 
 def test_sglang_gdn_rows_pass_the_state_dtype_and_the_decode_backend():
     rows = [row for row in plan("gdn", "sglang", 90).rows if row[9] == FP8]
-    # run_gdn_torch's fields: the case (state dtype last), then the decode backend.
+    # run_gdn_torch's fields: the case (state dtype last), then the decode backend or verify lane.
     assert {(row[0], row[10], row[11]) for row in rows} == {
         ("context", "float32", None),
         ("context", "bfloat16", None),
         ("generation", "float32", "triton"),
         ("generation", "float32", "flashinfer"),
         ("generation", "bfloat16", "triton"),
+        ("verify", "float32", "triton"),
+        ("verify", "float32", "flashinfer"),
+        ("verify", "float32", "replayssm"),
+        ("verify", "bfloat16", "triton"),
+        ("verify", "bfloat16", "replayssm"),
     }
+
+
+# SGLang's speculative CUDA-graph capture batch sizes up to 64 (arg_groups/cuda_graph_hook.py
+# generate_decode_cuda_graph_batch_sizes) and --speculative-num-draft-tokens 3 and 4.
+VERIFY_REQUESTS = (*range(1, 9), *range(10, 33, 2), *range(40, 65, 4))
+VERIFY_DRAFT_TOKENS = (3, 4)
+
+
+@pytest.mark.parametrize(
+    ("sm", "dtype", "lanes"),
+    [
+        (90, "float32", ("triton", "flashinfer", "replayssm")),
+        (90, "bfloat16", ("triton", "replayssm")),
+        (100, "bfloat16", ("flashinfer", "replayssm")),
+        (103, "bfloat16", ("flashinfer", "replayssm")),
+        (100, "float32", ("triton", "replayssm")),
+        (103, "float32", ("triton", "replayssm")),
+        (120, "bfloat16", ("triton", "replayssm")),
+    ],
+)
+def test_sglang_gdn_verify_dispatch_mirrors_serving(sm, dtype, lanes):
+    op_plan = plan("gdn", "sglang", sm)
+    by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
+    verify = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "verify" and case.mamba_ssm_dtype == dtype]
+    # TP 1, 2 and 4, each on the default lane first (it also times the split and the conv).
+    assert len(verify) == 3
+    assert {by_case[case] for case in verify} == {lanes}
+
+
+def test_sglang_gdn_verify_cases_sweep_requests_and_draft_tokens():
+    op_plan = plan("gdn", "sglang", 100)
+    verify = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "verify"]
+    assert {(case.num_k_heads, case.num_v_heads, case.mamba_ssm_dtype) for case in verify} == {
+        (k, v, dtype) for k, v in ((16, 48), (8, 24), (4, 12)) for dtype in ("float32", "bfloat16")
+    }
+    for case in verify:
+        assert (case.d_model, case.d_conv, case.head_k_dim, case.head_v_dim) == (2560, 4, 128, 128)
+        assert case.batch_sizes == VERIFY_REQUESTS
+        assert case.seq_lens == VERIFY_DRAFT_TOKENS
+    # The verify rows pass the requests and the draft tokens to run_gdn_torch as its two sweeps.
+    rows = [row for row in op_plan.rows if row[0] == "verify" and row[9] == FP8]
+    assert {(tuple(row[7]), tuple(row[8])) for row in rows} == {(VERIFY_REQUESTS, VERIFY_DRAFT_TOKENS)}
+    assert len(rows) == 12  # 3 TP shards x 2 state dtypes x 2 lanes on SM100
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+def test_backends_without_a_verify_collector_leave_gdn_verify_cases_out(backend):
+    op_plan = plan("gdn", backend, 100)
+    assert "verify" not in {case.phase for case in op_plan.cases}
+    entry = repr({"backend": ["trtllm", "vllm"], "op": "gdn", "phase": "verify"})
+    assert any(region.reason == entry and region.cases > 0 for region in op_plan.removed)
 
 
 @pytest.mark.parametrize("backend", ["trtllm", "vllm"])

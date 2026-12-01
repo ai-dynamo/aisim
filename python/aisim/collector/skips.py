@@ -462,6 +462,12 @@ SKIPS: list[dict] = [
     # float32 state (op_plans._gdn_rows_without_state_dtype), so a bfloat16-state
     # case would time the float32 state again under the bfloat16 case.
     {"backend": ["trtllm", "vllm"], "op": "gdn", "mamba_ssm_dtype": "bfloat16"},
+    # TRT-LLM's and vLLM's GDN collectors time context and generation only: their
+    # run_gdn_torch raises "Unknown phase" for a verify (speculative target-verify)
+    # case (vllm/collect_gdn.py at once; trtllm/collect_gdn.py after importing the
+    # framework's GDN modules), so every verify case fails as a block.
+    # Delete this entry when either collector times its framework's MTP verify path.
+    {"backend": ["trtllm", "vllm"], "op": "gdn", "phase": "verify"},
     # vLLM: mhc_module_perf has no architecture in its key, and DeepSeek-V4-Flash
     # shares (hc_mult, hidden_size) with GLM-5.3-Flash, whose rows vLLM
     # collects, so DeepSeek-V4 rows would merge with GLM's.

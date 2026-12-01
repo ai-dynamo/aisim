@@ -243,17 +243,24 @@ def test_qwen35_gdn_getters_expand_tp_local_physical_keys(
     monkeypatch, model_path, d_model, global_k_heads, global_v_heads, tp_sizes
 ):
     monkeypatch.setenv("COLLECTOR_MODEL_PATH", model_path)
-    expected = {
-        (phase, d_model, 4, global_k_heads // tp, 128, global_v_heads // tp, 128)
-        for phase in ("context", "generation")
-        for tp in tp_sizes
-    }
+
+    def expected(phases):
+        return {
+            (phase, d_model, 4, global_k_heads // tp, 128, global_v_heads // tp, 128)
+            for phase in phases
+            for tp in tp_sizes
+        }
 
     from collector.op_plans import plan_cases
 
-    for backend in ("sglang", "trtllm", "vllm"):
+    # Only SGLang times verify; TRT-LLM and vLLM leave it out (collector/skips.py).
+    for backend, phases in (
+        ("sglang", ("context", "generation", "verify")),
+        ("trtllm", ("context", "generation")),
+        ("vllm", ("context", "generation")),
+    ):
         cases = plan_cases("gdn", backend, 100)
-        assert {(case[0], case[1], case[2], case[3], case[4], case[5], case[6]) for case in cases} == expected
+        assert {(case[0], case[1], case[2], case[3], case[4], case[5], case[6]) for case in cases} == expected(phases)
 
 
 def test_gdn_tp_declarations_fail_loud_and_dedupe_on_loader_key(monkeypatch):
@@ -293,10 +300,11 @@ def test_gdn_tp_declarations_fail_loud_and_dedupe_on_loader_key(monkeypatch):
     monkeypatch.setattr(case_generator, "_model_case_values", lambda op_name: profiles)
     cases = case_generator.get_common_gdn_test_cases()
 
-    assert len(cases) == 4
+    assert len(cases) == 6
+    phases = ("context", "generation", "verify")
     assert {(case.phase, case.d_model, case.num_k_heads, case.num_v_heads, case.model_name) for case in cases} == {
-        (phase, 2048, 4, 8, "example/first") for phase in ("context", "generation")
-    } | {(phase, 4096, 4, 8, "example/distinct-d-model") for phase in ("context", "generation")}
+        (phase, 2048, 4, 8, "example/first") for phase in phases
+    } | {(phase, 4096, 4, 8, "example/distinct-d-model") for phase in phases}
 
 
 def test_gdn_case_generation_keys_the_state_dtype_and_rejects_unplanned_ones(monkeypatch):
@@ -322,6 +330,8 @@ def test_gdn_case_generation_keys_the_state_dtype_and_rejects_unplanned_ones(mon
         ("context", "float32"),
         ("generation", "bfloat16"),
         ("generation", "float32"),
+        ("verify", "bfloat16"),
+        ("verify", "float32"),
     ]
 
     profiles[:] = [{**profile, "mamba_ssm_dtype": "float16"}]
@@ -932,9 +942,9 @@ def test_cross_model_common_cases_expand_from_base_op_yaml_sweeps(monkeypatch):
     mamba_cases = get_common_mamba2_test_cases()
     assert len(mamba_cases) == 12
     assert {case.model_name for case in mamba_cases} >= {"MAMBA2_GENERIC_4K", "MAMBA2_GENERIC_1K"}
-    # Qwen3.8-Max adds context/generation at TP 1/2/4/8/16. Qwen3.8-Flash-Next
-    # adds context/generation at TP 1/2/4 for each SSM state dtype (float32, bfloat16).
-    assert len(get_common_gdn_test_cases()) == 96
+    # Qwen3.8-Max adds context/generation/verify at TP 1/2/4/8/16. Qwen3.8-Flash-Next
+    # adds context/generation/verify at TP 1/2/4 for each SSM state dtype (float32, bfloat16).
+    assert len(get_common_gdn_test_cases()) == 144
     mhc_cases = get_common_mhc_test_cases()
     # GLM-5.3-Flash adds one aliased (FP8/NVFP4) mHC row; Qwen3.8-Flash-Next one
     # aliased row (its GatedResidual sites come from op_plans._MHC_SITES).

@@ -799,7 +799,11 @@ def _expand_encoder_attention() -> list[EncoderAttentionCase]:
 
 
 class GdnCase(NamedTuple):
-    """One Gated DeltaNet case: a TP-local head geometry and its batch (and, for context, sequence) sweep."""
+    """One Gated DeltaNet case: a TP-local head geometry and its batch (and sequence) sweep.
+
+    ``seq_lens`` is the prefill sequence sweep of a context case, the draft
+    tokens per request of a verify case, and None for generation.
+    """
 
     phase: str
     d_model: int
@@ -833,7 +837,7 @@ def _expand_gdn() -> list[GdnCase]:
             case.num_v_heads,
             case.head_v_dim,
             _tuple_or_none(case.batch_size_list),
-            _tuple_or_none(case.seq_len_list) if case.phase == "context" else None,
+            _tuple_or_none(case.seq_len_list) if case.phase in ("context", "verify") else None,
             case.model_name,
             case.mamba_ssm_dtype,
         )
@@ -869,8 +873,38 @@ def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[s
     runs FlashInferGDNKernel.decode's gather/scatter path
     (kernels/gdn_flashinfer.py:207-208, 387-480), so a float32 SM90 case is
     timed on both kernels. Every other case runs Triton.
+
+    Verify (speculative target-verify, GDNAttnBackend.forward_extend in
+    TARGET_VERIFY mode, srt/layers/attention/linear/gdn_backend.py:948-1228): the
+    recurrence runs on one of three lanes.
+      * "replayssm": --enable-linear-replayssm-spec allocates the spec ring
+        (mem_cache/memory_pool.py MambaPool, :760-862) and verify runs
+        _replayssm_target_verify -> gdn_replayssm_spec_decode (:1104-1137,
+        :1441-1527), a Triton kernel on every SM and for either state dtype
+        (arg_groups/attention_hook.py:450-524 warns, not refuses, a non-fp32
+        state). B300/GB300 and H200 TP2 serving enable it.
+      * "flashinfer": FlashInferGDNKernel.target_verify, the FlashInfer MTP
+        kernel (gated_delta_rule_mtp; kernels/gdn_flashinfer.py:211, 600-730),
+        when the verify backend resolves to flashinfer: unset, it follows the
+        decode backend (layers/attention/linear/utils.py:96-99), so the SM100/103
+        bfloat16 default (decode flips to FlashInfer, attention_hook.py:288-307)
+        and an SM90 float32 server with --linear-attn-decode-backend flashinfer
+        (H200 serving without ReplaySSM) run it; on SM100+ it refuses a
+        non-bfloat16 state (attention_hook.py:367-377), and the kernel supports
+        verify on SM 9 and 10 only (gdn_flashinfer.py:211).
+      * "triton": TritonGDNKernel.target_verify (fused_sigmoid_gating_delta_rule_update
+        with per-draft intermediate states, kernels/gdn_triton.py:217-257), the
+        default everywhere else (GDNKernelDispatcher, gdn_backend.py:347-362).
+    The default lane is listed first; it also times the split and the Conv1D
+    update, which every lane runs the same way (collect_gdn.run_gdn_verify_benchmark).
     """
     major = None if sm_version is None else sm_version // 10
+    if case.phase == "verify":
+        if major == 10 and case.mamba_ssm_dtype == "bfloat16":
+            return ("flashinfer", "replayssm")
+        if major == 9 and case.mamba_ssm_dtype == "float32":
+            return ("triton", "flashinfer", "replayssm")
+        return ("triton", "replayssm")
     if case.phase != "generation":
         flashinfer_prefill = (
             major == 10 and case.mamba_ssm_dtype == "bfloat16" and case.head_k_dim == case.head_v_dim == 128
@@ -884,7 +918,7 @@ def _sglang_gdn_dispatch(case: GdnCase, sm_version: int | None) -> str | tuple[s
 
 
 def _sglang_gdn_rows(case: GdnCase, sm_version: int | None, runner: str | None) -> list[list]:
-    """SGLang's run_gdn_torch takes the case, then the kernel backend its dispatch names (None: auto)."""
+    """SGLang's run_gdn_torch takes the case, then the kernel backend or verify lane its dispatch names (None: auto)."""
     return [
         [*(list(value) if isinstance(value, tuple) else value for value in case), None if runner == "auto" else runner]
     ]

@@ -20,6 +20,7 @@ ungated:
   dsa_generation_module_skip_indexer: the sglang dsa_generation_module path without the indexer
   dsv4_csa_topk_calib: calibration helper, not a serving op
   dsv41_module: the native runner times TP ranks in spawned processes; probe.trace_case refuses it
+  gdn:verify: the serving probe runs no speculative decoding
   kda:verify: the serving probe runs no speculative decoding
   qwen38_module: the serving probe has no Qwen4-Exp trace yet; gate it once one exists
 gates:

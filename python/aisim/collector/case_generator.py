@@ -2137,15 +2137,15 @@ def get_common_mamba2_test_cases() -> list[Mamba2CommonTestCase]:
 class GdnCommonTestCase:
     """Test case configuration for GDN (Gated DeltaNet) kernel benchmarking."""
 
-    phase: str  # "context" or "generation"
+    phase: str  # "context", "generation" or "verify"
     d_model: int  # hidden_size
     d_conv: int  # Conv1d kernel size
     num_k_heads: int  # Number of GDN key heads
     head_k_dim: int  # Key head dimension
     num_v_heads: int  # Number of GDN value heads
     head_v_dim: int  # Value head dimension
-    batch_size_list: Optional[list[int]]
-    seq_len_list: Optional[list[int]]  # For context phase; None for generation
+    batch_size_list: Optional[list[int]]  # verify: requests per verify batch
+    seq_len_list: Optional[list[int]]  # context: prefill seq lens; verify: draft tokens per request; generation: None
     model_name: str
     # SSM state dtype the serving deployment runs (`--mamba-ssm-dtype`, else the
     # model config's `mamba_ssm_dtype`; serving default "float32" — sglang
@@ -2219,6 +2219,9 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
     executed by the runtime kernels. Batch/seq density comes from the base
     sweep grid only, like every other base op. The SSM state dtype is part of
     the case identity: a geometry declared with both states plans two cases.
+
+    Phases: context (prefill), generation (decode) and verify (speculative
+    target-verify: requests x draft tokens per request).
     """
     test_cases: list[GdnCommonTestCase] = []
     seen_model_keys: set[tuple[int, int, int, int, int, int, str]] = set()
@@ -2234,6 +2237,14 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
     generation_batch_sizes = _as_int_list(
         gdn_sweep.get("generation_batch_sizes"),
         field_name="gdn.generation_batch_sizes",
+    )
+    verify_batch_sizes = _as_int_list(
+        gdn_sweep.get("verify_batch_sizes"),
+        field_name="gdn.verify_batch_sizes",
+    )
+    verify_draft_token_nums = _as_int_list(
+        gdn_sweep.get("verify_draft_token_nums"),
+        field_name="gdn.verify_draft_token_nums",
     )
 
     model_config_list = _model_case_values("gdn")
@@ -2313,6 +2324,23 @@ def get_common_gdn_test_cases() -> list[GdnCommonTestCase]:
                     head_v_dim=head_v_dim,
                     batch_size_list=generation_batch_sizes,
                     seq_len_list=None,
+                    model_name=model_name,
+                    mamba_ssm_dtype=mamba_ssm_dtype,
+                )
+            )
+
+            # Verify (speculative target-verify) test case
+            test_cases.append(
+                GdnCommonTestCase(
+                    phase="verify",
+                    d_model=d_model,
+                    d_conv=d_conv,
+                    num_k_heads=local_num_k_heads,
+                    head_k_dim=head_k_dim,
+                    num_v_heads=local_num_v_heads,
+                    head_v_dim=head_v_dim,
+                    batch_size_list=verify_batch_sizes,
+                    seq_len_list=verify_draft_token_nums,
                     model_name=model_name,
                     mamba_ssm_dtype=mamba_ssm_dtype,
                 )

@@ -28,8 +28,8 @@ common_case_values:
     # up to it every compressed block is selected, so the grid brackets it.
     # The indexer's decode MQA kernel runs 256, 16 or 1 CTAs per query row,
     # the smallest level reaching 4 * SMs / rows (qsa/mqa.py
-    # _decode_ctas_per_row). 256 -> 16 falls at 33 rows on H200 (132 SMs) and
-    # 37 on B200/B300/GB300 (148), between 32 and 48. MTP verify runs 4 rows per
+    # _decode_ctas_per_row). 256 -> 16 falls at 33 rows on H200 (132 SMs), 37 on
+    # B200/B300 (148) and 38 on GB300 (152), between 32 and 48. MTP verify runs 4 rows per
     # request at the padded graph batch (10 for 9 or 10 requests,
     # arg_groups/cuda_graph_hook.py generate_decode_cuda_graph_batch_sizes), so
     # 40 rows is the first verify batch past the switch; 40 is also a captured
