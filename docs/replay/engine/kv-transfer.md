@@ -92,7 +92,11 @@ decode worker receives every full-attention block, as one transfer unit holds
 a block of each full-attention group. No full-attention spec of vLLM 0.31.0,
 0.32.0 or 0.33.0 opts out of prefix caching. Only a profile that describes no
 deployment of these versions has such a group. The state moves with every
-transfer that moves at least one token. When the local hit covers the entire remote prefill, `destination_missing` charges zero payload time and the source still receives its completion notification.
+transfer that reads any remote data. When the local hit covers the entire remote
+prefill, `destination_missing` transfers zero bytes and the source still receives
+its completion notification. A native disaggregated `ReplaySpec` with absent
+or zero bandwidth uses its configured `handoff_latency_ms` for this handoff,
+as it does for other unpriced transfers.
 The two workers must agree on their model, KV dtype, attention backend and
 observed model dtype when those facts are available. The selected deployment's
 `runtime_memory.model_dtype` records vLLM's initialized `ModelConfig.dtype`.

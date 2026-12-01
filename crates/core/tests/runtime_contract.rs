@@ -1136,7 +1136,7 @@ fn grouped_prefix_request_that_preempts_itself_after_its_output_tokens_fill_a_bl
 }
 
 #[test]
-fn grouped_prefill_rank_holds_its_source_and_reports_block_unit_timing() {
+fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_public_protocol() {
     // Both roles pass the configuration gate, so the replay runs. The prefill
     // rank holds its source after 999 of the 1,000 prompt tokens, because
     // vLLM leaves the last one to the decode rank, which computes it in its
@@ -1229,12 +1229,11 @@ fn grouped_prefill_rank_holds_its_source_and_reports_block_unit_timing() {
     // The 999 tokens fill one full-attention block of 13,045,120 bytes. The
     // state bytes are one block of each state group, 52,120,960 bytes. Their
     // sum is the 65,166,080 bytes that the live run measured for this prompt.
-    assert_eq!(timing.full_prompt_tokens, 1);
-    assert_eq!(timing.kv_bytes_per_token, Some(13_045_120));
-    assert_eq!(timing.state_bytes, 52_120_960);
-    assert_eq!(13_045_120 + timing.state_bytes, 65_166_080);
-    // The decode rank reserves every group for the 999 loaded tokens and
-    // reports the one full-attention block it lacks in the same unit.
+    assert_eq!(timing.full_prompt_tokens, 65_166_080);
+    assert_eq!(timing.kv_bytes_per_token, Some(1));
+    assert_eq!(timing.state_bytes, 0);
+    // Old adapter code forwards the footprint through the two-field fact.
+    use aisim_core::replay::HandoffFact;
     let destination = Command::ReserveDestination {
         handoff_id,
         request,
@@ -1248,12 +1247,28 @@ fn grouped_prefill_rank_holds_its_source_and_reports_block_unit_timing() {
         .iter()
         .find_map(|event| match event {
             LifecycleEvent::DestinationReserved {
+                handoff_id,
+                request_id,
                 transferable_prompt_tokens,
-                ..
-            } => Some(*transferable_prompt_tokens),
+            } => {
+                assert_eq!(*request_id, Uuid::from_u128(1));
+                let fact = HandoffFact::DestinationReserved {
+                    handoff_id: *handoff_id,
+                    transferable_prompt_tokens: *transferable_prompt_tokens,
+                };
+                let HandoffFact::DestinationReserved {
+                    handoff_id: held,
+                    transferable_prompt_tokens,
+                } = fact
+                else {
+                    unreachable!()
+                };
+                assert_eq!(held, *handoff_id);
+                Some(transferable_prompt_tokens)
+            }
             _ => None,
         });
-    assert_eq!(units, Some(1));
+    assert_eq!(units, Some(65_166_080));
 }
 
 #[test]
@@ -1962,6 +1977,76 @@ fn grouped_prefill_tests_the_original_length_before_mamba_backoff() {
 }
 
 #[test]
+fn grouped_cancellation_retry_waits_for_the_in_flight_pass_boundary() {
+    for in_flight in [true, false] {
+        let spec = small_grouped_pd_spec(Vec::new(), 6, None);
+        let mut rank = serde_json::from_value::<ReplayEngineConfig>(spec.engine)
+            .unwrap()
+            .rank;
+        rank.worker_type = WorkerType::Decode;
+        rank.kv_cache_groups.retain(|group| group.name != "state");
+        let mut engine = EngineFactory::new(rank)
+            .unwrap()
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let first = HandoffId::from(Uuid::from_u128(41));
+        let second = HandoffId::from(Uuid::from_u128(42));
+        let apply = |engine: &mut aisim_core::engine::Engine, command| {
+            engine
+                .apply_command_effects(SchedulerCommand::new(0, command), 0.0)
+                .unwrap()
+        };
+        apply(
+            &mut engine,
+            Command::ReserveDestination {
+                handoff_id: first,
+                request: handoff_request(51, 48),
+            },
+        );
+        let queued = apply(
+            &mut engine,
+            Command::ReserveDestination {
+                handoff_id: second,
+                request: handoff_request(52, 64),
+            },
+        );
+        assert!(queued.by_rank[0].effects.lifecycle_events.is_empty());
+        let pass = in_flight.then(|| {
+            apply(
+                &mut engine,
+                Command::ActivateDestination { handoff_id: first },
+            );
+            engine.execute_pass(0.0).unwrap().unwrap()
+        });
+        let canceled = apply(
+            &mut engine,
+            Command::CancelDestination { handoff_id: first },
+        );
+        let events = if let Some(pass) = pass {
+            assert!(canceled.by_rank[0].effects.lifecycle_events.is_empty());
+            engine
+                .complete_pass(pass.pass_id, pass.end_ms)
+                .unwrap()
+                .effects
+                .by_rank
+                .remove(0)
+                .effects
+                .lifecycle_events
+        } else {
+            canceled
+                .by_rank
+                .into_iter()
+                .next()
+                .unwrap()
+                .effects
+                .lifecycle_events
+        };
+        assert!(matches!(events.as_slice(),
+            [LifecycleEvent::DestinationReserved { handoff_id, .. }] if *handoff_id == second));
+    }
+}
+
+#[test]
 fn grouped_destination_rejects_an_empty_prompt_before_reserving() {
     let handoff_id = HandoffId::new(Uuid::from_u128(20));
     let request_id = Uuid::from_u128(21);
@@ -2011,8 +2096,7 @@ fn grouped_destination_rejects_an_empty_prompt_before_reserving() {
             [LifecycleEvent::DestinationReserved {
                 handoff_id,
                 request_id,
-                transferable_prompt_tokens: 0,
-                full_local_hit: false,
+                transferable_prompt_tokens: 100,
             }]
         );
         assert_eq!(effects.metrics.kv_cache_used_bytes, Some(100));

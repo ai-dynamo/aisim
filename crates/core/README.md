@@ -62,7 +62,8 @@ The replay engine models vLLM's attention-DP prefill cadence through
 
 `EngineConfig::async_scheduling` models vLLM's async-scheduling batch queue,
 which delays requests that arrive at a busy engine. It also frees a finished
-request's blocks for the pass after next. On an aggregated rank with cache
+request's blocks for the pass after next. A finished grouped prefill keeps the
+blocks needed by a pending handoff until source release or cancellation. On an aggregated rank with cache
 groups it frees the blocks that a running request no longer needs one pass
 later, on vLLM's processed token count, except, with prefix caching on,
 in the layouts that the known differences of

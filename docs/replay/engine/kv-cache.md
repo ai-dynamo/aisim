@@ -1777,11 +1777,13 @@ sub-block matching without an explicit full-state scratch count.
   layers, the profile has no full-attention group, or another group's own hit
   is deeper. The hit stops before the last prompt token. It also ends on a
   multiple of the scheduler block, the least common multiple of the group
-  blocks. If that hit covers
-  all transferred tokens but not their state, vLLM computes the prompt again
-  from the hit that every group agrees on. Replay computes one token. The
-  decode worker keeps the cached full-attention blocks of that hit and takes
-  new blocks for the rest. While no request holds the cached hit block of a
+  blocks for a remote load. If full attention covers all transferred tokens
+  and another cacheable group hits a shorter prefix, the connector skips the
+  remote read. The decode worker resumes at the prefix every group can reuse
+  and computes the remaining prompt tokens. For a 65-token prompt with
+  attention cached through 64 and state through 32, decode computes 33 tokens.
+  For a remote load, decode keeps the cached full-attention blocks of its
+  local hit and takes new blocks for the rest. While no request holds the cached hit block of a
   state group, both tests also count it, as in vLLM. The decode worker does
   not hold that block: the state and the blocks of the other groups arrive
   with the transfer. If the hit covers all transferred tokens, the two tests
@@ -1795,8 +1797,8 @@ sub-block matching without an explicit full-state scratch count.
   - When the local hit covers the transferred tokens, a vLLM Pull connector
     can notify the source without reading any remote blocks. In
     `destination_missing` mode replay charges zero payload time for that hit.
-    Its memory model still reserves the destination load and rounds the held
-    full-attention prefix down to a scheduler-block boundary. A request can
+    A complete matching prefix still uses a destination reservation whose
+    held full-attention prefix rounds down to a scheduler-block boundary. A request can
     therefore wait for destination capacity even though its transfer costs
     zero time. See [KV transfer](kv-transfer.md).
   - vLLM keeps the cached hit blocks of a sliding-window or `convolution`

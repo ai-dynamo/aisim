@@ -26,9 +26,8 @@ pub enum HandoffFact {
     },
     DestinationReserved {
         handoff_id: HandoffId,
+        /// Missing source timing units: tokens for linear caches, bytes for grouped caches.
         transferable_prompt_tokens: usize,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        full_local_hit: bool,
     },
     TransferCompleted {
         handoff_id: HandoffId,
@@ -242,7 +241,6 @@ struct DestinationProgress {
     accepted: bool,
     reserved: bool,
     transferable_prompt_tokens: Option<usize>,
-    full_local_hit: bool,
     activation_issued: bool,
     activation_applied: bool,
     cancel_issued: bool,
@@ -337,7 +335,6 @@ impl HandoffCoordinatorCore {
             }
             HandoffFact::DestinationReserved {
                 transferable_prompt_tokens,
-                full_local_hit,
                 ..
             } => {
                 if self.destination.reserved {
@@ -347,7 +344,6 @@ impl HandoffCoordinatorCore {
                     bail!("destination reserved before ownership was accepted");
                 }
                 self.destination.reserved = true;
-                self.destination.full_local_hit = full_local_hit;
                 self.destination.transferable_prompt_tokens = Some(transferable_prompt_tokens);
                 self.advance_active()
             }
@@ -475,18 +471,14 @@ impl HandoffCoordinatorCore {
                 .destination
                 .transferable_prompt_tokens
                 .expect("reserved destination must report its transferable footprint");
-            return Ok(vec![self.issue(HandoffAction::StartTransfer {
-                handoff_id: self.handoff_id,
-                delay_ms: if self.destination.full_local_hit
-                    && transfer_timing.mode == crate::engine::TransferTimingMode::DestinationMissing
-                {
-                    0.0
-                } else {
-                    transfer_timing
+            return Ok(vec![
+                self.issue(HandoffAction::StartTransfer {
+                    handoff_id: self.handoff_id,
+                    delay_ms: transfer_timing
                         .delay_ms(transferable_prompt_tokens)
-                        .unwrap_or(self.fallback_transfer_delay_ms)
-                },
-            })]);
+                        .unwrap_or(self.fallback_transfer_delay_ms),
+                }),
+            ]);
         }
         if self.transfer.completed && !self.destination.activation_issued {
             self.destination.activation_issued = true;
@@ -626,7 +618,11 @@ mod tests {
     use crate::engine::TransferTimingMode;
     use uuid::Uuid;
 
-    fn start_transfer_delay(timing: HandoffTransferTiming, fallback_ms: f64) -> f64 {
+    fn start_transfer_delay(
+        timing: HandoffTransferTiming,
+        fallback_ms: f64,
+        destination_units: usize,
+    ) -> f64 {
         let handoff_id = HandoffId::new(Uuid::from_u128(1));
         let mut coordinator = HandoffCoordinatorCore::new_with_fallback(
             handoff_id,
@@ -661,8 +657,7 @@ mod tests {
         let transfer = coordinator
             .on_fact(HandoffFact::DestinationReserved {
                 handoff_id,
-                transferable_prompt_tokens: 3,
-                full_local_hit: false,
+                transferable_prompt_tokens: destination_units,
             })
             .unwrap()
             .remove(0);
@@ -675,25 +670,18 @@ mod tests {
     #[test]
     fn destination_reserved_preserves_historical_json() {
         let handoff_id = HandoffId::new(Uuid::from_u128(1));
-        let mut historical = serde_json::json!({
-            "DestinationReserved": { "handoff_id": handoff_id, "transferable_prompt_tokens": 0 }
-        });
-        let fact = |full_local_hit| HandoffFact::DestinationReserved {
-            handoff_id,
-            transferable_prompt_tokens: 0,
-            full_local_hit,
-        };
-        for full_local_hit in [false, true] {
-            if full_local_hit {
-                historical["DestinationReserved"]["full_local_hit"] = true.into();
-            }
+        for transferable_prompt_tokens in [0, 37] {
+            let historical = serde_json::json!({
+                "DestinationReserved": { "handoff_id": handoff_id, "transferable_prompt_tokens": transferable_prompt_tokens }
+            });
+            let fact = HandoffFact::DestinationReserved {
+                handoff_id,
+                transferable_prompt_tokens,
+            };
+            assert_eq!(serde_json::to_value(&fact).unwrap(), historical);
             assert_eq!(
-                serde_json::to_value(fact(full_local_hit)).unwrap(),
-                historical
-            );
-            assert_eq!(
-                serde_json::from_value::<HandoffFact>(historical.clone()).unwrap(),
-                fact(full_local_hit)
+                serde_json::from_value::<HandoffFact>(historical).unwrap(),
+                fact
             );
         }
     }
@@ -708,7 +696,7 @@ mod tests {
             bandwidth_gb_s: None,
             pipeline_fill_ms: 0.0,
         };
-        assert_eq!(start_transfer_delay(missing, 7.5), 7.5);
+        assert_eq!(start_transfer_delay(missing, 7.5, 3), 7.5);
 
         let zero_bandwidth = HandoffTransferTiming {
             kv_bytes_per_token: Some(1024),
@@ -716,14 +704,25 @@ mod tests {
             ..missing
         };
         validate_transfer_timing(zero_bandwidth).unwrap();
-        assert_eq!(start_transfer_delay(zero_bandwidth, 7.5), 7.5);
+        assert_eq!(start_transfer_delay(zero_bandwidth, 7.5, 3), 7.5);
+
+        for unpriced in [missing, zero_bandwidth] {
+            assert_eq!(start_transfer_delay(unpriced, 7.5, 0), 7.5);
+        }
+        let priced = HandoffTransferTiming {
+            bandwidth_gb_s: Some(1.0),
+            kv_bytes_per_token: Some(1),
+            ..zero_bandwidth
+        };
+        assert_eq!(start_transfer_delay(priced, 7.5, 0), 0.0);
+        assert!((start_transfer_delay(priced, 7.5, 4096) - 0.004096).abs() < 1e-12);
 
         let filled = HandoffTransferTiming {
             pipeline_fill_ms: 2.0,
             ..missing
         };
         assert_eq!(
-            start_transfer_delay(filled, 7.5),
+            start_transfer_delay(filled, 7.5, 3),
             7.5,
             "the fill is not link work"
         );

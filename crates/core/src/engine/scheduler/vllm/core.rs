@@ -972,9 +972,9 @@ impl ReservedVllmDecode {
         let Self { mut request, kv } = self;
         let prompt_len = request.sequence.num_input_tokens();
         let owner = request.sequence.lease.owner();
-        if let Some(rules) = kv_manager.grouped_transfer() {
-            request.cached_prefix_tokens =
-                Some(kv.grouped_local_prefix_tokens(rules.transfer_tokens(prompt_len)));
+        let grouped = kv_manager.grouped_transfer().is_some();
+        if grouped {
+            request.cached_prefix_tokens = Some(kv.grouped_local_prefix_tokens());
         }
         kv_manager.activate_native_destination(
             owner,
@@ -984,10 +984,13 @@ impl ReservedVllmDecode {
         );
         // A grouped decode rank needs the final prompt token's logits even
         // when it loaded the whole prompt.
-        request.num_computed_tokens = kv_manager
-            .grouped_transfer()
-            .map_or(prompt_len, |rules| rules.computed_after_load(prompt_len));
-        request.recompute_tokens = prompt_len - request.num_computed_tokens;
+        request.num_computed_tokens = if grouped {
+            request.sequence.num_allocated_tokens()
+        } else {
+            prompt_len
+        };
+        // A longer suffix is real prefill work. Only a final prompt token is a decode query.
+        request.recompute_tokens = usize::from(prompt_len - request.num_computed_tokens == 1);
         request.status = RequestStatus::Waiting;
         request.is_decode_handoff = true;
         request
@@ -1519,7 +1522,11 @@ impl VllmCore {
                     SchedulerCommandResult::Noop
                 };
                 let effects = if allow_destination_admission {
-                    self.effects_after_capacity_change(result, mutation_now_ms)
+                    self.effects_after_capacity_change(
+                        result,
+                        mutation_now_ms,
+                        allow_destination_admission,
+                    )
                 } else {
                     SchedulerCommandEffects::new(result)
                 };
@@ -1582,7 +1589,11 @@ impl VllmCore {
                 } else {
                     SchedulerCommandResult::Noop
                 };
-                let effects = self.effects_after_capacity_change(result, mutation_now_ms);
+                let effects = self.effects_after_capacity_change(
+                    result,
+                    mutation_now_ms,
+                    allow_destination_admission,
+                );
                 Ok(if let Some(request_id) = retired {
                     effects.retire(request_id)
                 } else {
@@ -1597,7 +1608,11 @@ impl VllmCore {
                 } else {
                     SchedulerCommandResult::Noop
                 };
-                let effects = self.effects_after_capacity_change(result, mutation_now_ms);
+                let effects = self.effects_after_capacity_change(
+                    result,
+                    mutation_now_ms,
+                    allow_destination_admission,
+                );
                 Ok(if let Some(request_id) = retired {
                     effects.retire(request_id)
                 } else {
@@ -1678,6 +1693,7 @@ impl VllmCore {
                 Ok(self.effects_after_capacity_change(
                     SchedulerCommandResult::Applied,
                     mutation_now_ms,
+                    allow_destination_admission,
                 ))
             }
             SchedulerCommand::CancelDestination { handoff_id } => {
@@ -1687,6 +1703,7 @@ impl VllmCore {
                         .effects_after_capacity_change(
                             SchedulerCommandResult::Applied,
                             mutation_now_ms,
+                            allow_destination_admission,
                         )
                         .retire(request_id));
                 }
@@ -1697,6 +1714,7 @@ impl VllmCore {
                         .effects_after_capacity_change(
                             SchedulerCommandResult::Applied,
                             mutation_now_ms,
+                            allow_destination_admission,
                         )
                         .retire(request_id));
                 }
@@ -1706,7 +1724,11 @@ impl VllmCore {
                 };
                 self.drop_request_at(request_id, mutation_now_ms, command_now_ms);
                 Ok(self
-                    .effects_after_capacity_change(SchedulerCommandResult::Applied, mutation_now_ms)
+                    .effects_after_capacity_change(
+                        SchedulerCommandResult::Applied,
+                        mutation_now_ms,
+                        allow_destination_admission,
+                    )
                     .retire(request_id))
             }
         }
@@ -1716,6 +1738,7 @@ impl VllmCore {
         &mut self,
         result: SchedulerCommandResult,
         mutation_now_ms: Option<f64>,
+        allow_destination_admission: bool,
     ) -> SchedulerCommandEffects {
         let mut effects = SchedulerCommandEffects::new(result);
         if result == SchedulerCommandResult::Applied {
@@ -1726,9 +1749,11 @@ impl VllmCore {
             {
                 self.free_finished_if_idle(now_ms);
             }
-            effects
-                .lifecycle_events
-                .extend(self.retry_pending_destinations());
+            if allow_destination_admission {
+                effects
+                    .lifecycle_events
+                    .extend(self.retry_pending_destinations());
+            }
         }
         effects
     }
@@ -1779,7 +1804,13 @@ impl VllmCore {
         {
             self.bump_capacity_generation();
         }
-        let events = self.retry_front_destination(local_prefill_need);
+        let mut events = Vec::new();
+        while let Some(reservation) = self.retry_front_destination(local_prefill_need) {
+            events.push(reservation);
+            if self.kv_manager.grouped_transfer().is_none() {
+                break;
+            }
+        }
         // The changes of the attempt itself do not make the next retry due.
         // The attempt leaves the local prefills as they were.
         self.grouped_retry_epoch = self.kv_manager.grouped().map(GroupedKvPool::retry_epoch);
@@ -1808,19 +1839,20 @@ impl VllmCore {
             .fold(0, u64::saturating_add)
     }
 
-    fn retry_front_destination(&mut self, local_prefill_need: u64) -> Vec<SchedulerLifecycleEvent> {
+    fn retry_front_destination(
+        &mut self,
+        local_prefill_need: u64,
+    ) -> Option<SchedulerLifecycleEvent> {
         self.destination_retry_ready = false;
         let generation = self.capacity_generation;
         let max_num_running = self.args.max_num_seqs.unwrap_or(usize::MAX);
         if self.state.running_members.len() >= max_num_running {
             self.pending_destinations.mark_front_attempted(generation);
-            return Vec::new();
+            return None;
         }
 
         let reservation_mode = {
-            let Some((_, _, request)) = self.pending_destinations.front_due(generation) else {
-                return Vec::new();
-            };
+            let (_, _, request) = self.pending_destinations.front_due(generation)?;
             let to_completion_blocks = request.sequence.to_completion_blocks();
             let running = self
                 .state
@@ -1842,15 +1874,12 @@ impl VllmCore {
                 policy::DestinationAdmissionDecision::Reserve { mode } => mode,
                 policy::DestinationAdmissionDecision::Wait => {
                     self.pending_destinations.mark_front_attempted(generation);
-                    return Vec::new();
+                    return None;
                 }
             }
         };
 
-        let Some((_, request_id, request)) = self.pending_destinations.front_due_mut(generation)
-        else {
-            return Vec::new();
-        };
+        let (_, request_id, request) = self.pending_destinations.front_due_mut(generation)?;
         #[cfg(test)]
         {
             self.destination_reservation_attempts += 1;
@@ -1875,16 +1904,15 @@ impl VllmCore {
             {
                 self.kv_manager.cancel_destination(kv);
                 self.pending_destinations.mark_front_attempted(generation);
-                return Vec::new();
+                return None;
             }
             G1Acquire::Ready(kv) => kv,
             G1Acquire::CapacityExhausted => {
                 self.pending_destinations.mark_front_attempted(generation);
-                return Vec::new();
+                return None;
             }
         };
         self.pending_destinations.mark_front_attempted(generation);
-        let full_local_hit = kv.full_local_hit();
         let transferable_prompt_tokens = kv.transferable_prompt_tokens(self.args.block_size);
         let (handoff_id, request_id, request) = self
             .pending_destinations
@@ -1892,12 +1920,11 @@ impl VllmCore {
             .expect("attempted pending destination must remain at the head");
         self.destination_holds
             .insert(request_id, handoff_id, ReservedVllmDecode { request, kv });
-        vec![SchedulerLifecycleEvent::DestinationReserved {
+        Some(SchedulerLifecycleEvent::DestinationReserved {
             handoff_id,
             request_id,
             transferable_prompt_tokens,
-            full_local_hit,
-        }]
+        })
     }
 
     /// Completion tails already promised to destination handoffs that are not
@@ -3020,6 +3047,13 @@ impl VllmCore {
             .expect("pass-local prefill reservation accounting drifted below zero")
             .checked_add(after)
             .expect("pass-local prefill reservation accounting overflow");
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserved_destination_prompt_len(&self, handoff_id: HandoffId) -> Option<usize> {
+        self.destination_holds
+            .get(handoff_id)
+            .map(|held| held.request.sequence.num_input_tokens())
     }
 
     #[cfg(test)]
