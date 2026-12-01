@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import py_compile
+import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -51,6 +52,44 @@ def test_scheduler_snapshot_excludes_timestamp_valid_bytecode(tmp_path, monkeypa
     pinned = scheduler_prefill.snapshot_scheduler_sources(tmp_path, tmp_path / "snapshot")
     request.write_bytes(b"length = 32\n")
     assert imported_length(pinned["vllm.v1.request"]) == 96
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_replay_imports_writer_and_validator_from_source_with_stale_bytecode(tmp_path, monkeypatch, installed):
+    package = tmp_path / ("site" if installed else "python/aisim")
+    forward = package / "collector/fpm_forward"
+    forward.mkdir(parents=True)
+    (forward.parent / "__init__.py").touch()
+    (forward / "__init__.py").touch()
+    cache = str(tmp_path / "shared-cache")
+    monkeypatch.setattr(sys, "pycache_prefix", cache)
+    for name in ("database", "native_artifact"):
+        source = forward / f"{name}.py"
+        source.write_bytes(b"limit = 11\n")
+        stamp = source.stat().st_mtime_ns
+        py_compile.compile(str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        source.write_bytes(b"limit = 10\n")
+        os.utime(source, ns=(stamp, stamp))
+
+    env = {
+        **os.environ,
+        "PYTHONPYCACHEPREFIX": cache,
+        "PYTHONPATH": os.pathsep.join(map(str, (package, Path(replay.__file__).parent))),
+    }
+    plain = "from collector.fpm_forward import database, native_artifact; print(database.limit, native_artifact.limit)"
+    assert subprocess.check_output([sys.executable, "-B", "-c", plain], env=env, text=True).strip() == "11 11"
+    observe = """
+import replay
+def observe(package, database, validator, **kwargs):
+    print(database.limit, validator.limit)
+    raise SystemExit(0)
+replay.run_provenance = observe
+replay.main()
+"""
+    args = [sys.executable, "-B", "-c", observe, "--checkout", str(tmp_path)]
+    if installed:
+        args.append("--installed")
+    assert subprocess.check_output(args, env=env, text=True).strip() == "10 10"
 
 
 def test_source_report_cannot_replace_the_wheel_run(tmp_path, manifest):

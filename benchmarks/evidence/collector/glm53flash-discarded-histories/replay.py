@@ -15,6 +15,7 @@ import sys
 from copy import deepcopy
 from dataclasses import fields
 from importlib.metadata import distribution
+from importlib.util import cache_from_source
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -394,6 +395,8 @@ def run_provenance(package, database, validator, *, installed, wheel_file):
         records = {str(entry): entry for entry in distribution("aisim").files or ()}
     for member, module in modules.items():
         path = Path(module.__file__).resolve()
+        if member.endswith(".py") and getattr(module, "__cached__", None) != cache_from_source(module.__file__):
+            raise ValueError(f"loaded {member} predates the replay's private bytecode cache")
         if installed:
             entry = records.get(member)
             if entry is None or entry.hash is None or entry.locate().resolve() != path:
@@ -564,6 +567,18 @@ def main():
             parser.error("--assemble needs --output")
         assemble(inputs, args.assemble, args.output)
         return
+    # A timestamp-valid .pyc can contain different code from the .py whose hash we report.
+    # Import from source even when the caller has configured a shared bytecode cache.
+    with TemporaryDirectory() as cache:
+        previous = sys.pycache_prefix
+        sys.pycache_prefix = cache
+        try:
+            record_replay(args, inputs)
+        finally:
+            sys.pycache_prefix = previous
+
+
+def record_replay(args, inputs):
     package = args.checkout.resolve() / "python/aisim"
     if not args.installed:
         sys.path[:0] = [str(package / "src"), str(package)]
