@@ -336,11 +336,26 @@ def runtime_probe_manifest(request: SupportRequest) -> dict[str, Any] | None:
     return _probe_provenance(runtime.provenance)
 
 
-def _probe_provenance(provenance: Any) -> dict[str, Any] | None:
-    try:
-        value = json.loads(provenance)
-    except (TypeError, ValueError):
+def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
+    if not isinstance(provenance, str):
         return None
+    text = provenance.lstrip(" \t\r\n").removeprefix("\ufeff")
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        first = next((c for c in provenance if not c.isspace() and c != "\ufeff"), "")
+        if first in ("{", "["):
+            raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
+        return None
+    if not isinstance(value, (dict, list)):
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("structured runtime memory provenance must be an object")
+    return value
+
+
+def _probe_provenance(provenance: Any) -> dict[str, Any] | None:
+    value = _parse_runtime_provenance(provenance)
     schema = value.get("schema_version") if isinstance(value, dict) else None
     snapshot = value.get("nixl_observation") if isinstance(value, dict) else None
     if (
@@ -777,11 +792,15 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             }
             if metadata != finalized["runtime_probe"]["model_metadata"]:
                 raise ValueError("finalized model metadata changed; a compatible fresh probe is required")
-        elif finalized is not None and finalized.get("observation_provenance") == "source_references_v2":
+        elif finalized is not None:
             from aisim import _runtime
 
-            # The native reader verifies each formal cell and its bound worker digest before exposing the dtype.
-            _runtime.observed_model_dtype(request.profile_deployment().resources.runtime_memory.provenance)
+            resources = request.profile_deployment().resources
+            memory = resources.runtime_memory
+            selected = None
+            if finalized.get("observation_provenance") == "source_references_v2":
+                selected = resources.model_dump_json(exclude={"runtime_memory": {"provenance"}}, exclude_none=True)
+            _runtime.observed_model_dtype(memory.provenance, memory.model_dtype, selected)
         return None
     from collector.fpm_forward.runtime_instrumentation import read_json
     from collector.fpm_forward.runtime_observations import validate_observations

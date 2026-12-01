@@ -302,7 +302,13 @@ impl ReplayRoleConfig {
                 ("max_num_tokens", self.rank.max_num_batched_tokens),
                 ("max_batch_size", self.rank.max_num_seqs),
             ] {
-                if let Some(recorded) = resources[key].as_u64() {
+                if let Some(value) = resources.get(key) {
+                    let recorded = value
+                        .as_u64()
+                        .filter(|n| (1..=u64::from(u32::MAX)).contains(n))
+                        .with_context(|| {
+                            format!("selected deployment {key} must be a positive integer")
+                        })?;
                     if memory.is_some() {
                         ensure!(
                             rank as u64 == recorded,
@@ -1090,6 +1096,11 @@ fn pipeline_parallel_size(timing: &crate::engine::TimingModelConfig) -> Result<u
     let Some(value) = timing_alias(config, "pp", "pp_size")
         .map_err(|e| ReplayError::InvalidSpec(e.to_string()))?
     else {
+        if config.get("pp").is_some() || config.get("pp_size").is_some() {
+            return Err(ReplayError::InvalidSpec(
+                "timing provider pipeline size must be a positive integer".into(),
+            ));
+        }
         return Ok(1);
     };
     let key = if config["pp"].is_null() {
@@ -1391,6 +1402,42 @@ mod disaggregated_tests {
                 .to_string()
                 .contains("max_batch_size=32")
         );
+        for field in ["max_num_tokens", "max_batch_size"] {
+            for (value, valid) in [
+                (json!(null), false),
+                (json!(true), false),
+                (json!("32"), false),
+                (json!(-1), false),
+                (json!(0), false),
+                (json!(1.5), false),
+                (json!(u64::from(u32::MAX) + 1), false),
+                (json!(u32::MAX), true),
+            ] {
+                let mut changed = role.clone();
+                changed.rank.max_num_seqs = 32;
+                let TimingModelConfig::External { config, .. } = &mut changed.rank.timing_model
+                else {
+                    unreachable!()
+                };
+                config["fpm_profile"]["deployments"][0]["resources"][field] = value;
+                assert_eq!(
+                    changed.grouped_transfer_identity().is_ok(),
+                    valid,
+                    "{field}"
+                );
+            }
+        }
+        for (config, expected) in [
+            (json!({}), Some(1)),
+            (json!({"pp":null}), None),
+            (json!({"pp":null,"pp_size":2}), Some(2)),
+        ] {
+            let timing = TimingModelConfig::External {
+                provider: "ais".into(),
+                config,
+            };
+            assert_eq!(pipeline_parallel_size(&timing).ok(), expected);
+        }
     }
 
     #[test]

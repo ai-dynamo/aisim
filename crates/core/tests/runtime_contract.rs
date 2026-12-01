@@ -2877,8 +2877,24 @@ fn grouped_destination_burst_completes_without_readmission() {
         rank["kv_cache_capacity_bytes"] = (16 * page).into();
         let report = Replayer::new(spec, ReplayEngineFactory::new())
             .unwrap()
+            .with_telemetry_capture(1.0)
+            .unwrap()
             .run()
             .unwrap();
+        assert_eq!(
+            report.committed_prefill_tokens,
+            4 * 2177,
+            "{prefix_caching}"
+        );
+        let observed: u64 = report
+            .telemetry
+            .as_ref()
+            .unwrap()
+            .samples
+            .iter()
+            .map(|s| s.sample.traffic.committed_prefill_tokens)
+            .sum();
+        assert_eq!(observed, 4 * 2177, "{prefix_caching}");
         assert_eq!(
             report.request_counts.completed_requests, 4,
             "{prefix_caching}"

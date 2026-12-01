@@ -1248,9 +1248,13 @@ def test_grouped_pd_requires_equal_tp_identical_groups_and_markers(grouped_case,
 
     profile, root = grouped_case
     version = {"vllm_0320": "0.32.0", "vllm_0330": "0.33.0", "vllm_0300": "0.30.0"}.get(case, "0.31.0")
-    if case == "linear_decode":
-        profile = _mixed_profile(profile)
     profile = _with_transfer_markers(profile, version=version)
+    if case == "linear_decode":
+        prefill = {**profile["deployments"][0], "worker_type": "prefill"}
+        decode = {**deepcopy(prefill), "worker_type": "decode"}
+        decode["resources"].update(cache_layout="linear", kv_bytes_per_token=1)
+        decode["resources"].pop("cache_groups")
+        profile["deployments"] = [prefill, decode]
     dep = {"tensor": 1, "attention_data": 2, "moe_tensor": 1, "moe_expert": 2}
     if case == "no_markers":
         for deployment in profile["deployments"]:
@@ -1293,12 +1297,8 @@ def test_grouped_pd_requires_equal_tp_identical_groups_and_markers(grouped_case,
     if case == "unequal_tp":
         workers["decode"]["parallelism"] = dep
         search["parallel_configs_by_mode"] = {"disagg": [{"prefill": tensor_pin, "decode": dep_pin}]}
-    elif case in {"other_groups", "kv_dtype", "known_backend", "auto_backend", "matching_backend"}:
+    elif case in {"linear_decode", "other_groups", "kv_dtype", "known_backend", "auto_backend", "matching_backend"}:
         search["parallel_configs_by_mode"] = {"disagg": [{"prefill": tensor_pin, "decode": tensor_pin}]}
-    elif case == "linear_decode":
-        # The mixed profile groups the DEP deployment and keeps the tensor-parallel one linear.
-        workers["prefill"]["parallelism"] = dep
-        search["parallel_configs_by_mode"] = {"disagg": [{"prefill": dep_pin, "decode": tensor_pin}]}
     elif case == "transfer_bytes":
         raw["engine"]["kv_transfer"] = {"bytes_per_token": 7}
         search["kv_transfer_bytes_per_token"] = 7
@@ -2910,10 +2910,16 @@ def test_grouped_checkpoint_uses_initialized_geometry_after_file_replacement(tmp
             {"hf_config": hf, "hf_overrides": {"model_type": "qwen2_vl"}, "trust_remote_code": False},
             {"hf_config": hf, "hf_overrides": {"auto_map": {}}, "trust_remote_code": False},
             {"hf_config": hf, "hf_overrides": {"auto_map": {}}},
-            {"model_arch_config": resolved, "hf_overrides": {}},
         ):
             assert requirement(model, 64) is None
             assert "head_size" in requirement(model, 128)
+        converter_only = {"model_arch_config": resolved, "hf_overrides": {}}
+        if contents == b"{}":
+            with pytest.raises(ValueError, match="checkpoint config digest"):
+                requirement(converter_only, 64)
+        else:
+            assert requirement(converter_only, 64) is None
+            assert "head_size" in requirement(converter_only, 128)
         if contents == b"{}":
             trusted = {**hf, "auto_map": {"AutoConfig": "custom.Config"}}
             with pytest.raises(ValueError, match="checkpoint config digest"):
@@ -4381,8 +4387,7 @@ def test_grouped_pd_recommendation_replays_every_candidate(
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "-c", str(path), "--output-dir", str(output)]) == 0
     result = SweepResult.from_json((output / "recommendation.json").read_text())
-    # Both equal-TP pairs replay. A candidate that failed its build or the Rust gate would not be feasible.
-    assert len(result.candidates) == 2
+    assert sorted((c.config["prefill_tp"], c.config["decode_tp"]) for c in result.candidates) == [(1, 1), (2, 2)]
     assert all(candidate.status is CandidateStatus.FEASIBLE for candidate in result.candidates)
     exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
     assert exported.engine.kv_transfer.bandwidth_gb_per_second == 1.0
@@ -7024,6 +7029,117 @@ def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
                 assert engine_args["max_num_seqs"] == sequences
 
 
+def test_mixed_search_keeps_aggregate_when_only_grouped_pd_windows_are_unsupported(
+    grouped_case,
+):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(original)
+    for deployment in profile["deployments"]:
+        for group in deployment["resources"]["cache_groups"]:
+            if group.get("sliding_window"):
+                group["prefix_cacheable"] = False
+    raw = {
+        **_pd_search(profile, root),
+        "deployment_mode": ["agg", "disagg"],
+        "agg_enable_prefix_caching": False,
+        "agg_max_num_batched_tokens": [128],
+        "agg_max_num_seqs": [4],
+    }
+    workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
+    config = SmartSearchConfig(search_space=raw, workload=workload)
+    with pytest.warns(UserWarning, match="disagg.*skipped.*sliding-window"):
+        assert [b.deployment_mode for b in enumerate_branches(config, max_seq_len=128)] == ["agg"]
+    with pytest.raises(ValueError, match="sliding-window"):
+        SmartSearchConfig(search_space={**raw, "deployment_mode": ["disagg"]}, workload=workload)
+
+
+def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
+    grouped_case,
+):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.kv_load import InfeasibleKVCapacity, check_grouped_window_startup
+    from aisim.sweeper.sample import unroll_sample
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(original)
+    shared = profile["deployments"][0]
+    shared["resources"].update(
+        weights_bytes=0,
+        activations_bytes=0,
+        runtime_overhead_bytes=0,
+        comm_overhead_bytes=0,
+        max_num_tokens=128,
+        max_batch_size=4,
+        cache_groups=[
+            {
+                "name": "window",
+                "kind": "attention",
+                "num_layers": 1,
+                "block_size_tokens": 16,
+                "page_size_bytes": 160,
+                "sliding_window": 32,
+                "prefix_cacheable": True,
+                "transfer_bytes_per_block": 160,
+            }
+        ],
+    )
+    profile.update(context_length=4096, deployments=[shared])
+    system = root / "h200_sxm.yaml"
+    settings = yaml.safe_load(system.read_text())
+    settings["gpu"]["mem_capacity"] = 4096
+    system.write_text(yaml.safe_dump(settings))
+    raw = {
+        **_pd_search(profile, root),
+        "context_length": 4096,
+        "prefill_max_num_batched_tokens": [64, 128],
+        "decode_max_num_batched_tokens": [16],
+        "prefill_gpu_memory_utilization": [0.5, 1.0],
+        "decode_gpu_memory_utilization": [1.0],
+    }
+    workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
+    config = SmartSearchConfig(search_space=raw, workload=workload)
+    (branch,) = enumerate_branches(config)
+    seen = set()
+    for row in RandomBranchSampler(branch, seed=42).suggest(32):
+        sample = unroll_sample(
+            search_space=config.search_space,
+            selection=row.selection,
+            parallel_config=row.parallel_config,
+        )
+        key = (
+            sample["prefill_max_num_batched_tokens"],
+            sample["prefill_gpu_memory_utilization"],
+        )
+        seen.add(key)
+        if key == (128, 0.5):
+            with pytest.raises(InfeasibleKVCapacity):
+                check_grouped_window_startup(
+                    sample,
+                    config.search_space,
+                    row.parallel_config,
+                    shared["backend_version"],
+                )
+        else:
+            check_grouped_window_startup(
+                sample,
+                config.search_space,
+                row.parallel_config,
+                shared["backend_version"],
+            )
+    assert seen == {(64, 0.5), (64, 1.0), (128, 0.5), (128, 1.0)}
+    raw.update(
+        prefill_gpu_memory_utilization=[0.5],
+        engine_float_ranges={"prefill_gpu_memory_utilization": [0.5, 1.0]},
+    )
+    (continuous,) = enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload))
+    assert continuous.knob_choices["prefill_max_num_batched_tokens"] == [64, 128]
+
+
 def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.sampler import RandomBranchSampler
@@ -7055,13 +7171,13 @@ def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):
         )
         for name in ("full", "window")
     ]
-    profile.update(context_length=1024, deployments=[shared])
+    profile.update(context_length=2048, deployments=[shared])
     raw = {**_pd_search(profile, root), "context_length": 1024}
     for role in ("prefill", "decode"):
         raw[f"{role}_max_num_batched_tokens"] = [64, 128]
         raw[f"{role}_gpu_memory_utilization"] = [1.0]
     config = SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=3, concurrency=1, request_count=2))
-    (branch,) = enumerate_branches(config, max_seq_len=1024)
+    (branch,) = enumerate_branches(config)
     suggestions = RandomBranchSampler(branch, seed=42).suggest(16)
     assert suggestions
     for suggestion in suggestions:

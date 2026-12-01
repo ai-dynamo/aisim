@@ -929,6 +929,7 @@ impl GroupedPrefixCoordinator {
                 })
                 .collect(),
             allocated: false,
+            pending_local_hit: false,
             quiet_until: 0,
         }
     }
@@ -1722,6 +1723,7 @@ impl GroupedPrefixCoordinator {
                     }
                     copies.extend((0..new).map(|_| pool.take_private(&mut reservation)));
                 }
+                (Plan::HoldHit, GroupLease::State(_)) => {}
                 (Plan::State(plan), GroupLease::State(state)) => {
                     self.state.apply_group(
                         &mut pool.pool,
@@ -1743,6 +1745,7 @@ impl GroupedPrefixCoordinator {
         }
         pool.cancel(reservation);
         lease.allocated = true;
+        lease.pending_local_hit &= target == computed_before;
         true
     }
 
@@ -1759,7 +1762,8 @@ impl GroupedPrefixCoordinator {
         processed: usize,
         aggregate_step: Option<u64>,
     ) -> usize {
-        let first = !lease.allocated;
+        let first = !lease.allocated || lease.pending_local_hit;
+        let holding_hit = lease.pending_local_hit && target == computed_before;
         let mut fresh = 0;
         let releases = &mut self.releases;
         releases.clear();
@@ -1795,6 +1799,8 @@ impl GroupedPrefixCoordinator {
                     let logical_len = *first_live + copies.len();
                     let new = target.div_ceil(block).saturating_sub(logical_len);
                     let copy = first
+                        && !holding_hit
+                        && (!lease.pending_local_hit || rule.cacheable)
                         && !computed_before.is_multiple_of(block)
                         && logical_len == computed_before.div_ceil(block)
                         && !copies.is_empty();
@@ -1802,6 +1808,10 @@ impl GroupedPrefixCoordinator {
                     Plan::Attention { new, copy }
                 }
                 (GroupRuleKind::State, GroupLease::State(state)) => {
+                    if holding_hit && state.hit.is_some() {
+                        self.plan.push(Plan::HoldHit);
+                        continue;
+                    }
                     let group = self.state.group(g);
                     group.release_before_allocation(
                         state,
@@ -1889,12 +1899,24 @@ impl GroupedPrefixCoordinator {
                                 self.limits.max_model_len,
                             ));
                         }
-                        required.saturating_sub(first_live + copies.len())
+                        let held = first_live + copies.len();
+                        let partial_hit = lease.pending_local_hit
+                            && rule.cacheable
+                            && !computed.is_multiple_of(block)
+                            && held == computed.div_ceil(block)
+                            && !copies.is_empty();
+                        required.saturating_sub(held) + usize::from(partial_hit)
                     }
-                    (GroupRuleKind::State, GroupLease::State(state)) => self
-                        .state
-                        .group(rule_index)
-                        .remaining_blocks(state, computed, tokens, prompt),
+                    (GroupRuleKind::State, GroupLease::State(state)) => {
+                        let group = self.state.group(rule_index);
+                        if lease.pending_local_hit && state.hit.is_some() {
+                            group
+                                .plan(state, true, computed, tokens, prompt)
+                                .fresh_states()
+                        } else {
+                            group.remaining_blocks(state, computed, tokens, prompt)
+                        }
+                    }
                     (GroupRuleKind::Ring, GroupLease::Ring { copy }) => usize::from(copy.is_none()),
                     (kind, group) => unreachable!("rule {kind:?} with lease {group:?}"),
                 }
@@ -2086,12 +2108,14 @@ impl GroupedPrefixCoordinator {
         }
         pool.release_all(released);
         lease.allocated = false;
+        lease.pending_local_hit = false;
         lease.quiet_until = 0;
     }
 }
 
 #[derive(Debug)]
 enum Plan {
+    HoldHit,
     Attention { new: usize, copy: bool },
     State(StatePlan),
     Ring { take: bool },

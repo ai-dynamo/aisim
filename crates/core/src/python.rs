@@ -4831,11 +4831,35 @@ fn validate_grouped_prefix_geometry(
 
 /// Model dtype recorded by an initialized worker, if this profile has that evidence.
 #[pyfunction]
-#[pyo3(signature = (provenance, model_dtype=None))]
-fn observed_model_dtype(provenance: &str, model_dtype: Option<&str>) -> PyResult<Option<String>> {
-    crate::perfmodel::fpm::NixlIdentity::observed(model_dtype, provenance, None, None, None)
-        .map(|identity| identity.model_dtype)
-        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+#[pyo3(signature = (provenance, model_dtype=None, resources=None))]
+fn observed_model_dtype(
+    provenance: &str,
+    model_dtype: Option<&str>,
+    resources: Option<&str>,
+) -> PyResult<Option<String>> {
+    let invalid = |error: crate::perfmodel::AicError| {
+        pyo3::exceptions::PyValueError::new_err(error.to_string())
+    };
+    let mut identity =
+        crate::perfmodel::fpm::NixlIdentity::observed(model_dtype, provenance, None, None, None)
+            .map_err(invalid)?;
+    if let Some(resources) = resources {
+        let selected: serde_json::Value = serde_json::from_str(resources)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        identity
+            .selected_memory(
+                &selected["runtime_memory"],
+                Some((
+                    selected["max_num_tokens"].as_u64(),
+                    selected["max_batch_size"].as_u64(),
+                )),
+            )
+            .map_err(invalid)?;
+        identity
+            .selected_groups(&selected["cache_groups"])
+            .map_err(invalid)?;
+    }
+    Ok(identity.model_dtype)
 }
 
 /// Compact initialized worker fields for a hash-bound onboarding observation.

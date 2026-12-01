@@ -230,6 +230,20 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
                 raise ValueError("model_dtype must be nonempty")
             if dtype in ("auto", "unknown"):
                 raise ValueError("initialized model_dtype must be a concrete dtype")
+            if dtype not in (
+                "float16",
+                "half",
+                "fp16",
+                "bfloat16",
+                "bf16",
+                "float32",
+                "float",
+                "fp32",
+                "float64",
+                "double",
+                "fp64",
+            ):
+                raise ValueError("unsupported initialized model_dtype")
         return value
 
     @model_validator(mode="after")

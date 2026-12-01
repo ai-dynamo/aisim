@@ -2643,8 +2643,11 @@ fn grouped_prefill_rank_in_block_mode_readmits_a_held_request_when_a_held_source
             ..source_request(1653, 0)
         }))
         .unwrap();
-        assert_eq!(admitting_passes_at_0_ms(&mut core, 10), [1, 4], "{cancel}");
+        assert_eq!(admitting_passes_at_0_ms(&mut core, 3), [1], "{cancel}");
+        assert_eq!(core.mocker_metrics().vllm_preemptions_total, 1);
+        assert_eq!(admitting_passes_at_0_ms(&mut core, 2), [1], "{cancel}");
         assert_eq!(core.mocker_metrics().vllm_preemptions_total, 2);
+        assert!(admitting_passes_at_0_ms(&mut core, 5).is_empty());
         assert_eq!(block_pool(&core).active_blocks(), 2);
         // The held source is released or cancelled at the same time. The
         // next pass at that time admits the second request, and the pass
@@ -4461,6 +4464,91 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
 }
 
 #[test]
+fn no_read_destination_copies_partial_hits_in_its_first_forward() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for cancel in [false, true] {
+            let mut core = one_token_load_core(version, 4, 6, 1);
+            let cold = HandoffId::new(Uuid::from_u128(91001));
+            let warm = HandoffId::new(Uuid::from_u128(91002));
+            let mut now = 0.;
+            assert_eq!(
+                reserve_grouped(&mut core, cold, pd_request(90001, 37, 1)),
+                Some(3)
+            );
+            activate(&mut core, cold);
+            drain_async(&mut core, &mut now, "cold handoff");
+            async_step(&mut core, &mut now);
+            assert_eq!(
+                reserve_grouped(&mut core, warm, pd_request(90002, 37, 1)),
+                Some(0)
+            );
+            assert_eq!(core.destination_lookup.take().unwrap().matched_tokens, 36);
+            assert_eq!(block_pool(&core).active_blocks(), 4);
+            assert_eq!(core.kv_manager.grouped_inflight_need(), 2);
+            assert_eq!(core.kv_manager.grouped_copy_source_count(), 0);
+            async_step(&mut core, &mut now);
+            if cancel {
+                core.apply_command(SchedulerCommand::CancelDestination { handoff_id: warm })
+                    .unwrap();
+            } else {
+                activate(&mut core, warm);
+                block_pool(&core).reset_peak_active_blocks();
+                let pass = async_step(&mut core, &mut now);
+                assert_eq!(pass.output_signals.len(), 1);
+                assert_eq!(block_pool(&core).peak_active_blocks(), 6);
+                drain_async(&mut core, &mut now, "warm handoff");
+            }
+            assert_eq!(block_pool(&core).active_blocks(), 0);
+            assert_eq!(core.kv_manager.grouped_copy_source_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn destination_lookup_counts_every_retry_in_one_boundary() {
+    let mut core = one_token_load_core("0.33.0", 16, 7, 1);
+    let held = HandoffId::new(Uuid::from_u128(91003));
+    assert!(reserve_grouped(&mut core, held, pd_request(90003, 65, 1)).is_some());
+    let waiting = [4_u128, 5].map(|id| {
+        let handoff = HandoffId::new(Uuid::from_u128(91000 + id));
+        assert!(
+            reserve_grouped(
+                &mut core,
+                handoff,
+                DirectRequest {
+                    tokens: (0..17).map(|token| token + id as u32 * 100).collect(),
+                    ..pd_request(90000 + id, 17, 1)
+                }
+            )
+            .is_none()
+        );
+        handoff
+    });
+    core.destination_lookup.take();
+    let events = core
+        .apply_command_effects(
+            SchedulerCommand::CancelDestination { handoff_id: held },
+            true,
+        )
+        .unwrap()
+        .lifecycle_events;
+    for handoff in waiting {
+        assert!(reserved_full_blocks(&events, &core, handoff).is_some());
+    }
+    let counts = core.destination_lookup.take().unwrap();
+    assert_eq!(
+        (
+            counts.query_count,
+            counts.queried_tokens,
+            counts.matched_tokens
+        ),
+        (2, 34, 0)
+    );
+    assert!(core.retry_pending_destinations().is_empty());
+    assert!(core.destination_lookup.is_none());
+}
+
+#[test]
 fn grouped_destination_requires_room_for_its_own_partial_state_copy() {
     // Loading 20 of 21 tokens takes two attention blocks and one state
     // block. Activation publishes a partial state, so the first pass needs
@@ -4864,6 +4952,7 @@ fn grouped_destination_waits_for_the_cached_block_of_a_lagging_state_hit() {
     drain_pd(&mut core, &mut trace, &mut step, 5);
     assert_eq!(block_pool(&core).inactive_cached_blocks(), 4);
     // C: local prefix 48, state hit 32. Whole prompt 7 > 6 free blocks.
+    core.destination_lookup.take();
     let c = HandoffId::new(Uuid::from_u128(1775));
     let request = DirectRequest {
         tokens: (0..48).chain(1_000..1_017).collect(),
@@ -10738,7 +10827,7 @@ fn seed_destination_page(core: &mut VllmCore, group: u16, end: usize, tokens: &[
 fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
     for version in ["0.31.0", "0.32.0", "0.33.0"] {
         for budget in [16, 64, 128] {
-            let mut args = one_token_load_core(version, 16, 32, 1).args;
+            let mut args = one_token_load_core(version, 16, 8, 1).args;
             args.max_num_batched_tokens = Some(budget);
             let mut core = VllmCore::new(args);
             let tokens: Vec<u32> = (0..65).collect();
@@ -10776,6 +10865,18 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
                 (32, 33)
             );
             assert_eq!(request.sequence.lease.grouped_loaded_tokens(), 0);
+            let pending = HandoffId::new(Uuid::from_u128(30003));
+            assert_eq!(
+                reserve_grouped(
+                    &mut core,
+                    pending,
+                    DirectRequest {
+                        tokens: (1000..1081).collect(),
+                        ..pd_request(30002, 81, 1)
+                    }
+                ),
+                None
+            );
             let mut trace = TraceCollector::default();
             let mut now = 0.0;
             let mut recomputed = 0;
@@ -10790,10 +10891,15 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
                 core.complete_engine_boundary(pass.end_ms);
                 now = pass.end_ms;
                 recomputed += pass.fpm.unwrap().sum_prefill_tokens + core.sampled_prompt_tokens;
-                if core.is_drained() {
+                if !core.state.requests.contains_key(&Uuid::from_u128(30000)) {
                     break;
                 }
             }
+            assert!(!core.state.requests.contains_key(&Uuid::from_u128(30000)));
+            core.apply_command(SchedulerCommand::CancelDestination {
+                handoff_id: pending,
+            })
+            .unwrap();
             assert!(core.is_drained());
             assert_eq!(recomputed, 33);
             assert_eq!(block_pool(&core).active_blocks(), 0);

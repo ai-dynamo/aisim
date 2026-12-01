@@ -1778,7 +1778,11 @@ def require_runtime_version(memory, *, backend_version: str | None, feature: str
 GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
 
 
-class GroupedTransferEvidenceError(ValueError):
+class GroupedTransferUnsupported(ValueError):
+    """A valid grouped deployment cannot transfer its cache layout."""
+
+
+class GroupedTransferEvidenceError(GroupedTransferUnsupported):
     """A grouped role has no declared connector sizes for P/D replay."""
 
 
@@ -1818,7 +1822,7 @@ def grouped_prefix_caching_requirements(
             group.kind == "attention" and group.sliding_window is not None and group.prefix_cacheable is False
             for group in groups
         ):
-            raise ValueError(GROUPED_PD_REPLAY_WINDOW_TEXT)
+            raise GroupedTransferUnsupported(GROUPED_PD_REPLAY_WINDOW_TEXT)
     memory = deployment.resources.runtime_memory
     # The evidence: the runtime memory records prefix caching on and the hash block that replay must follow.
     if memory is None or memory.enable_prefix_caching is not True or memory.hash_block_size_tokens is None:
@@ -1997,6 +2001,14 @@ def grouped_pd_transfer_evidence(groups) -> None:
             "from evidence for each group, for the deployment's vLLM version"
         )
 
+    # A sliding-window attention group that opts out of prefix caching is a bounded replay window, whose transfer the
+    # Rust rules do not model. The Rust gate refuses it with this text, with prefix caching on or off.
+    if any(
+        group.kind == "attention" and group.sliding_window is not None and group.prefix_cacheable is False
+        for group in groups
+    ):
+        raise GroupedTransferUnsupported(GROUPED_PD_REPLAY_WINDOW_TEXT)
+
 
 def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> None:
     """Check the rank-local transfer requirements shared by selected P/D workers."""
@@ -2007,13 +2019,6 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
     require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
     groups = deployment.resources.cache_groups
     grouped_pd_transfer_evidence(groups)
-    # A sliding-window attention group that opts out of prefix caching is a bounded replay window, whose transfer the
-    # Rust rules do not model. The Rust gate refuses it with this text, with prefix caching on or off.
-    if any(
-        group.kind == "attention" and group.sliding_window is not None and group.prefix_cacheable is False
-        for group in groups
-    ):
-        raise ValueError(GROUPED_PD_REPLAY_WINDOW_TEXT)
     if any(group.kind == "state" and group.blocks_per_request != 1 for group in groups):
         raise ValueError("grouped FPM cache P/D requires blocks_per_request=1 for every state group")
     full_blocks = {

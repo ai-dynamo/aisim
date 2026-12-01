@@ -20,7 +20,9 @@ const SOURCE_DIGEST: &str = "163b1582ab2e20200794774cd48560982952a9768fdd0511915
 
 /// Every measured warm worker constrains an explicitly declared shared vector.
 /// Two distinct measurements suffice to disprove every such declaration.
-pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Vec<Vec<u64>> {
+pub(super) fn observed<'a>(
+    records: impl Iterator<Item = &'a Value>,
+) -> Result<Vec<Vec<u64>>, super::AicError> {
     let mut first = None;
     for rank in records.filter(|r| r["kind"] == "worker") {
         let cache = &rank["cache"];
@@ -33,17 +35,20 @@ pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Vec<Vec<
         if cache["prefix_caching"]["enable_prefix_caching"].as_bool() != Some(true) {
             continue;
         }
-        let Some(widths) = groups.and_then(|groups| worker(cache, groups)) else {
+        let Some(widths) = groups
+            .and_then(|groups| worker(cache, groups))
+            .transpose()?
+        else {
             continue;
         };
         if let Some(saved) = first.take()
             && saved != widths
         {
-            return vec![saved, widths];
+            return Ok(vec![saved, widths]);
         }
         first = Some(widths);
     }
-    first.into_iter().collect()
+    Ok(first.into_iter().collect())
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {
@@ -61,7 +66,7 @@ struct Region {
     ring: bool,
 }
 
-fn worker(cache: &Value, groups: &[Value]) -> Option<Vec<u64>> {
+fn worker(cache: &Value, groups: &[Value]) -> Option<Result<Vec<u64>, super::AicError>> {
     let split = &cache["nixl_transfer"];
     if split["conv_state_layout"] != "DS" || split.get("error").is_some() {
         return None;
@@ -119,8 +124,12 @@ fn worker(cache: &Value, groups: &[Value]) -> Option<Vec<u64>> {
         return None;
     };
     let sizes = [state_size(conv, conv_dtype)?, state_size(ssm, ssm_dtype)?];
-    if split["conv_shape"] != *conv || split["state_bytes"] != serde_json::json!(sizes) {
-        return None;
+    let conv_shape = split.get("conv_shape")?;
+    let state_bytes = split.get("state_bytes")?;
+    if conv_shape != conv || state_bytes != &serde_json::json!(sizes) {
+        return Some(Err(super::conflict(
+            "nixl_transfer state dimensions or bytes",
+        )));
     }
     let mut regions = BTreeMap::new();
     for allocation in allocations {
@@ -155,14 +164,12 @@ fn worker(cache: &Value, groups: &[Value]) -> Option<Vec<u64>> {
     let mla = regions
         .values()
         .try_fold(0u64, |s, r| s.checked_add(r.bytes))?;
-    Some(
-        classes
-            .into_iter()
-            .map(|class| match class {
-                MAMBA => mamba,
-                RING => ring,
-                _ => mla,
-            })
-            .collect(),
-    )
+    Some(Ok(classes
+        .into_iter()
+        .map(|class| match class {
+            MAMBA => mamba,
+            RING => ring,
+            _ => mla,
+        })
+        .collect()))
 }

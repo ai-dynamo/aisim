@@ -224,6 +224,42 @@ def test_seeded_bayesian_rejects_invalid_batch_before_registering_trials(monkeyp
     assert sampler._active == {}
 
 
+@pytest.mark.parametrize("top", [95, 100_000_000])
+def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
+    from aisim.sweeper.sampler import _expand_conditional_arms
+    from aisim.sweeper.search_space import IntegerRangeUnion
+
+    base = _branch()
+    varying, fixed = base.parallel_configs[:2]
+    name = "agg_max_num_batched_tokens"
+    domain, point = range(64, top + 1), range(10**9, 10**9 + 1)
+    branch = replace(
+        base,
+        parallel_configs=(varying, fixed),
+        knob_choices={"backend": ["trtllm"]},
+        integer_ranges={name: _union_scheduler_ranges([domain, point])},
+        log_integer_ranges=frozenset({name}),
+        scheduler_domains=(((varying,), {name: domain}), ((fixed,), {name: point})),
+    )
+    if top > 100:
+        from vizier import pyvizier as vz
+
+        arm = _expand_conditional_arms(branch)[0][1]
+        assert isinstance(arm.integer_ranges[name], IntegerRangeUnion)
+        space, decoders = vz.SearchSpace(), {}
+        _add_integer_parameters(space.root, vz, arm, decoders)
+        assert space.parameters[0].type == vz.ParameterType.DOUBLE
+        assert [decoders[name](n) for n in (0.0, 1.0)] == [64, top]
+    else:
+        sampler = make_branch_sampler(branch, study_id=f"pinned_{uuid.uuid4().hex}", algorithm="bayesian", seed=17)
+        first = sampler.suggest(4)
+        pinned = [s for s in first if s.parallel_config == fixed]
+        assert len(first) == 4 and len(pinned) == 1
+        assert all(s.parallel_config == varying for s in sampler.suggest(2))
+        sampler.observe(pinned[0], {"objective": 1.0})
+        assert pinned[0].handle.inner_suggestion.handle.final_measurement.metrics["objective"].value == 1.0
+
+
 def _conditional_branch() -> BranchSpace:
     parallel = ReplicaParallelConfig(
         ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1),

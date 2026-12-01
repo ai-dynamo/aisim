@@ -166,14 +166,14 @@ def _role_capacity_tokens(
     return per_rank_usable_tokens * config.shape.dp * config.replicas
 
 
-def _role_grouped_capacity(
+def _role_grouped_budget(
     sample: dict[str, Any],
     *,
     role: str,
     config: ReplicaParallelConfig,
     backend_version: str,
-    request_occupancy_tokens: int,
-) -> tuple[int, int, int] | None:
+    request_occupancy_tokens: int | None,
+) -> dict | None:
     resolved = sample.get("forward_pass_estimators", {}).get(role, {}).get("config")
     if resolved is None:
         timing = sample.get(f"{role}_timing_model")
@@ -207,6 +207,11 @@ def _role_grouped_capacity(
     if role != "agg" or deployment.resources.cache_layout == "grouped":
         validate_scheduler_envelope(deployment.resources, sample, role)
     if deployment.resources.cache_layout != "grouped":
+        return None
+    if request_occupancy_tokens is None and (
+        deployment.resources.runtime_memory is not None
+        or not any(group.sliding_window is not None for group in deployment.resources.cache_groups)
+    ):
         return None
     if sample.get(f"{role}_num_gpu_blocks") is not None:
         raise ValueError("grouped FPM cache requires replay without fixed scalar blocks")
@@ -246,10 +251,30 @@ def _role_grouped_capacity(
         if "no KV budget" in str(exc):
             raise InfeasibleKVCapacity(str(exc)) from exc
         raise
-    per_rank_bytes = budget["total_kv_size_bytes"]
-    per_request_bytes = budget["request_occupancy_cache_bytes"]
-    ranks = shape.dp * config.replicas
-    return per_rank_bytes * ranks, per_request_bytes, (per_rank_bytes // per_request_bytes) * ranks
+    return budget
+
+
+def check_grouped_window_startup(sample, space, parallel_config, backend_version):
+    if space.fpm_profile is None or sample["backend"] != "vllm":
+        return
+    if isinstance(parallel_config, ReplicaParallelConfig):
+        roles = [("agg", parallel_config)]
+    elif isinstance(parallel_config, DisaggParallelConfig):
+        roles = [("prefill", parallel_config.prefill), ("decode", parallel_config.decode)]
+    else:
+        return
+    for role, config in roles:
+        name = f"{role}_gpu_memory_utilization"
+        choices = getattr(space, name)
+        if name not in space.engine_float_ranges and not (isinstance(choices, list) and len(choices) > 1):
+            continue
+        budget = _role_grouped_budget(
+            sample, role=role, config=config, backend_version=backend_version, request_occupancy_tokens=None
+        )
+        if budget and budget["request_peak_cache_bytes"] > budget["total_kv_size_bytes"]:
+            raise InfeasibleKVCapacity(
+                f"{role} grouped cache cannot fit the selected prefill chunk at its memory fraction"
+            )
 
 
 def resolve_kv_load(
@@ -310,7 +335,7 @@ def resolve_kv_load(
     request_bytes = {}
     request_capacities = {}
     for role, config in role_configs.items():
-        grouped = _role_grouped_capacity(
+        grouped = _role_grouped_budget(
             sample,
             role=role,
             config=config,
@@ -318,7 +343,11 @@ def resolve_kv_load(
             request_occupancy_tokens=isl if role == "prefill" else expected_tokens_per_request,
         )
         if grouped is not None:
-            capacity_bytes[role], request_bytes[role], request_capacities[role] = grouped
+            per_rank = grouped["total_kv_size_bytes"]
+            ranks = config.shape.dp * config.replicas
+            capacity_bytes[role] = per_rank * ranks
+            request_bytes[role] = grouped["request_occupancy_cache_bytes"]
+            request_capacities[role] = (per_rank // request_bytes[role]) * ranks
         else:
             capacities[role] = _role_capacity_tokens(
                 sample,

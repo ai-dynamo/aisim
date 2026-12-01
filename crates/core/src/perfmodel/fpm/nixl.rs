@@ -87,6 +87,9 @@ fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError>
         .strip_prefix('\u{feff}')
         .unwrap_or(text);
     match serde_json::from_str(json) {
+        Ok(Value::Array(_)) => Err(AicError::InvalidEngineConfig(
+            "structured runtime memory provenance must be an object".into(),
+        )),
         Ok(value) => Ok(Some(value)),
         Err(error)
             if text
@@ -757,22 +760,8 @@ impl Worker {
             tp_rank: rank["tp_rank"].as_u64(),
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
-            gpu_cache_layout: layout.clone(),
+            gpu_cache_layout: layout,
             host_buffer: host,
-            kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
-                layout.and_then(|v| {
-                    // An unknown buffer device or MLA status also permits the unchanged GPU layout.
-                    let permute = if (use_mla.is_none() || host.is_none()) && permute == Some(true)
-                    {
-                        None
-                    } else {
-                        permute
-                    };
-                    v.host(permute)
-                })
-            } else {
-                layout
-            },
             use_mla,
             single_head_mla,
             permit_permute: permute,
@@ -795,11 +784,27 @@ impl Worker {
                     .unwrap_or(&rank["cache"]["attention_backends"]),
             )
         };
+        worker.kv_cache_layout = worker.registration_layout();
         if worker.is_bare_backend_list() {
             // Fresh raw evidence identifies this as one worker, even without its coordinates.
             worker.unphased_backend_sets.insert(worker.backends.clone());
         }
         Ok(worker)
+    }
+
+    fn registration_layout(&self) -> Option<Layouts> {
+        let layout = self.gpu_cache_layout.clone()?;
+        if self.host_buffer == Some(false) || self.use_mla == Some(true) {
+            return Some(layout);
+        }
+        let permute = if (self.use_mla.is_none() || self.host_buffer.is_none())
+            && self.permit_permute == Some(true)
+        {
+            None
+        } else {
+            self.permit_permute
+        };
+        layout.host(permute)
     }
 
     fn is_bare_backend_list(&self) -> bool {
@@ -1405,6 +1410,7 @@ impl<'a> SchedulerLayouts<'a> {
 pub(crate) struct NixlIdentity {
     pub(crate) metadata: TransferMetadata,
     pub model: Option<String>,
+    pub(crate) initialized_model: Option<String>,
     // A bound launch can name the same checkpoint by its public ID and its worker-side path.
     pub(crate) model_aliases: BTreeSet<String>,
     pub architecture: Option<String>,
@@ -1419,6 +1425,7 @@ pub(crate) struct NixlIdentity {
     pub(crate) recorded_groups: Option<Vec<Value>>,
     // A measured warm worker can rule out a declared transfer size even if another lacks one.
     pub(crate) raw_transfer_widths: Vec<Vec<u64>>,
+    pub(crate) contradictory_transfer_widths: bool,
     pub(crate) complete_pp1_groups: bool,
     pub(crate) rank_page_size: Option<u64>,
     pub(crate) recorded_memory: Value,
@@ -1439,6 +1446,11 @@ impl NixlIdentity {
         cache_groups: Option<&Value>,
     ) -> Result<Value, AicError> {
         if let Some(records) = entry.as_array() {
+            if kv_cache_bytes.is_some() || cache_groups.is_some() {
+                return Err(AicError::InvalidEngineConfig(
+                    "checking resource constraints requires an observation envelope".into(),
+                ));
+            }
             return Self::compact_workers(records, architecture);
         }
         // As in a raw cell, reconcile the stated groups with all worker phases before
@@ -1553,17 +1565,25 @@ impl NixlIdentity {
         let mut broadcasts = BTreeMap::<_, Layouts>::new();
         let mut workers = Vec::new();
         let mut versions = BTreeMap::new();
-        for row in records.filter(|r| r["kind"] != "scheduler") {
-            let mut worker = Worker::observed(row, architecture)?;
-            let engine = engine(row);
-            let installed = row["runtime"]["version"].as_str().filter(|s| known(s));
-            if let (Some(id), Some(version)) = (engine, installed) {
+        for row in records.clone().filter(|r| r["kind"] != "scheduler") {
+            if let (Some(id), Some(version)) = (
+                engine(row),
+                row["runtime"]["version"].as_str().filter(|s| known(s)),
+            ) {
                 record(
                     versions.entry(id).or_default(),
                     Some(version),
                     "vllm_version",
                 )?;
             }
+        }
+        for row in records.filter(|r| r["kind"] != "scheduler") {
+            let mut worker = Worker::observed(row, architecture)?;
+            let engine = engine(row);
+            let installed = row["runtime"]["version"]
+                .as_str()
+                .filter(|s| known(s))
+                .or_else(|| engine.and_then(|id| versions.get(&id)?.as_deref()));
             worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
@@ -1580,7 +1600,8 @@ impl NixlIdentity {
             let version = installed
                 .or(row["backend_version"].as_str())
                 .or_else(|| source?["runtime"]["version"].as_str())
-                .or_else(|| source?["backend_version"].as_str());
+                .or_else(|| source?["backend_version"].as_str())
+                .or(observed_version);
             let key = engine.zip(version.filter(|v| {
                 matches!(
                     FpmRuntimeMemoryConfig::modeled_release(v),
@@ -1641,6 +1662,7 @@ impl NixlIdentity {
                 if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
+                worker.kv_cache_layout = worker.registration_layout();
                 worker
             })
             .collect())
@@ -1662,6 +1684,7 @@ impl NixlIdentity {
 
     fn record_model(&mut self, actual: Option<&str>, launch: &Value) -> Result<(), AicError> {
         let actual = actual.filter(|s| known(s));
+        record(&mut self.initialized_model, actual, "initialized model")?;
         let Some(public) = launch
             .pointer("/identity/model")
             .and_then(Value::as_str)
@@ -1733,7 +1756,7 @@ impl NixlIdentity {
                 .and_then(Value::as_str),
             "kv_cache_dtype",
         )?;
-        let dtype = FpmRuntimeMemoryConfig::observed_model_dtype(
+        let dtype = FpmRuntimeMemoryConfig::initialized_model_dtype(
             config
                 .pointer("/model_config/dtype")
                 .and_then(Value::as_str),
@@ -2100,9 +2123,10 @@ impl NixlIdentity {
             }
             let mut phase_groups: BTreeMap<Option<&str>, Self> = BTreeMap::new();
             if identified {
-                self.raw_transfer_widths.extend(transfer_widths::observed(
-                    artifacts.iter().map(|a| &a["evidence"]),
-                ));
+                match transfer_widths::observed(artifacts.iter().map(|a| &a["evidence"])) {
+                    Ok(widths) => self.raw_transfer_widths.extend(widths),
+                    Err(_) => self.contradictory_transfer_widths = true,
+                }
             }
             for artifact in artifacts {
                 let rank = &artifact["evidence"];
@@ -2386,13 +2410,14 @@ impl NixlIdentity {
         // Before the transfer writer existed, saved profiles omitted every width even for
         // measurable DS records. Once a profile declares bytes, it must match the whole vector.
         if groups.iter().any(|g| !g[FIELD].is_null())
-            && self.raw_transfer_widths.iter().any(|widths| {
-                groups.len() != widths.len()
-                    || groups
-                        .iter()
-                        .zip(widths)
-                        .any(|(g, &n)| g[FIELD].as_u64() != Some(n))
-            })
+            && (self.contradictory_transfer_widths
+                || self.raw_transfer_widths.iter().any(|widths| {
+                    groups.len() != widths.len()
+                        || groups
+                            .iter()
+                            .zip(widths)
+                            .any(|(g, &n)| g[FIELD].as_u64() != Some(n))
+                }))
         {
             return Err(conflict(FIELD));
         }
@@ -3389,6 +3414,13 @@ impl NixlIdentity {
             }
             TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
         });
+        if checked.is_some()
+            && let (Some(local), Some(remote)) =
+                (&self.initialized_model, &decode.initialized_model)
+            && local != remote
+        {
+            return Some(("initialized model", local.clone(), remote.clone()));
+        }
         let rule = match self
             .version
             .as_deref()
@@ -3675,6 +3707,7 @@ mod tests {
         for text in [
             r#"{"schema_version":"aisimulate-onboarding-runtime-probe/v2","#,
             " [ ",
+            r#"[{"schema_version":"aisimulate-onboarding-runtime-probe/v2"}]"#,
         ] {
             assert!(
                 NixlIdentity::observed(None, text, None, None, None)
@@ -3684,6 +3717,35 @@ mod tests {
                     .contains("structured")
             );
         }
+    }
+
+    #[test]
+    fn pull_uses_scheduler_layout_and_checked_initialized_model() {
+        let role = |phase, mount: &str, layout, check| {
+            let config = json!({
+                "model_config":{"model":format!("{mount}/checkpoint"),"use_mla":false},
+                "kv_transfer_config":{"kv_connector":"NixlConnector","kv_buffer_device":"cuda",
+                    "enable_permute_local_kv":false,"kv_connector_extra_config":{"enforce_handshake_compat":check}}
+            });
+            observe(
+                json!({"runtime_settings":config,"backend_version":"0.33.0",
+                "launch":{"identity":{"model":"org/M"},"deployment":{"executor":"kubernetes","model_cache":format!("cache:{mount}:checkpoint")}},
+                "artifacts":[{"evidence":{"kind":"scheduler","phase":phase,"cache":{"kv_cache_layout":layout}}},
+                    {"evidence":{"kind":"worker","phase":phase,"runtime":{"version":"0.33.0"},"resolved_config":config}}]}),
+                phase,
+            )
+        };
+        let p = role("prefill", "/p", "HND", true);
+        assert!(p.mismatch(&role("decode", "/p", "HND", true)).is_none());
+        assert_eq!(
+            p.mismatch(&role("decode", "/d", "HND", true)).unwrap().0,
+            "initialized model"
+        );
+        assert!(p.mismatch(&role("decode", "/d", "HND", false)).is_none());
+        assert_eq!(
+            p.mismatch(&role("decode", "/p", "NHD", true)).unwrap().0,
+            "kv_cache_layout"
+        );
     }
 
     #[test]

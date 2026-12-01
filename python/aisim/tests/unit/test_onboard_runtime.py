@@ -317,6 +317,13 @@ def test_draft_verifies_bound_geometry_from_its_staged_checkpoint(tmp_path, lega
     assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
     request = SupportRequest.model_validate(_load(checkpoint).configurations["tp2"].draft_request)
     manifest = runtime_probe_manifest(request)
+    from aisim.support.runtime import _probe_provenance
+
+    assert _probe_provenance("\ufeff" + json.dumps(manifest)) == manifest
+    for raw in (json.dumps(manifest)[:-1], "\ufeff\ufeff" + json.dumps(manifest), "\u00a0" + json.dumps(manifest)):
+        with pytest.raises(ValueError, match="structured runtime memory provenance"):
+            _probe_provenance(raw)
+    assert _probe_provenance("archived operator note") is None
     workers = manifest["nixl_observation"]["worker_observations"]
     assert any(row.get("model_heads", {}).get("num_kv_heads") == 4 for row in workers)
     expected = verify_runtime_profile(request)
@@ -392,6 +399,9 @@ def test_compact_worker_observations_check_physical_block_ids(tmp_path, omit_sch
     projected = json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
     saved = _worker_observations(evidence)
     assert len(projected) == 1 and saved
+    for bounds in ({"kv_cache_bytes": 1}, {"cache_groups": "[]"}):
+        with pytest.raises(ValueError, match="observation envelope"):
+            _runtime.nixl_worker_observations(json.dumps([worker]), **bounds)
     if omit_schema:
         del worker["schema_version"]
         assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None)) == projected
@@ -433,6 +443,31 @@ def test_measured_worker_checks_its_record_identity(tmp_path, field, value):
         _worker_observations(evidence)
     with pytest.raises(ValueError, match="worker roster"):
         _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+
+
+def test_pinned_ds_state_split_checks_declared_transfer_widths(tmp_path):
+    from aisim import _runtime
+    from collector.fpm_forward import runtime_observations
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    resources = runtime_observations.validate_observation_phase(
+        path,
+        "tp2",
+        launches["tp2"],
+        phase="prefill",
+        attempt_id="attempt-001",
+    )["resources"]
+    groups = resources["cache_groups"]
+    evidence = json.loads(resources["runtime_memory"]["provenance"])
+    for artifact in evidence["artifacts"]:
+        rank = artifact["evidence"]
+        if rank["kind"] == "worker":
+            rank["cache"]["nixl_transfer"]["state_bytes"][-1] += 1
+            artifact["sha256"] = hashlib.sha256((json.dumps(rank, sort_keys=True) + "\n").encode()).hexdigest()
+    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+        _runtime.GroupedPdObservation("prefill", (json.dumps(evidence), None, "auto"), groups=json.dumps(groups))
+    omitted = [{key: value for key, value in group.items() if key != "transfer_bytes_per_block"} for group in groups]
+    _runtime.GroupedPdObservation("prefill", (json.dumps(evidence), None, "auto"), groups=json.dumps(omitted))
 
 
 @pytest.mark.parametrize("discriminator", ["configuration", "attempt_id", "bundle_sha256"])
@@ -487,6 +522,27 @@ def test_detached_partial_rows_reuse_their_identified_captures():
     for rows in [workers + schedulers, schedulers[::-1] + workers]:
         projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
         assert [row.get("gpu_cache_layout") for row in projected] == ["LBNHC", "LBHNC", None, "LBHNC"]
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_compact_tp_workers_share_layout_when_one_omits_its_release(version):
+    from aisim import _runtime
+
+    common = {
+        "configuration": "c",
+        "attempt_id": "a",
+        "bundle_sha256": "1" * 64,
+        "kind": "worker",
+        "phase": "decode",
+        "dp_rank": 0,
+    }
+    left = {**common, "tp_rank": 0, "runtime": {"version": version}, "cache": {"kv_cache_layout": "HND"}}
+    right = {**common, "tp_rank": 1, "cache": {"kv_cache_layout": "NHD"}}
+    for records in ([left, right], [right, left]):
+        with pytest.raises(ValueError, match="kv_cache_layout"):
+            _runtime.nixl_worker_observations(json.dumps(records))
+    right["dp_rank"] = 1
+    assert len(json.loads(_runtime.nixl_worker_observations(json.dumps([left, right])))) == 2
 
 
 @pytest.mark.parametrize("bundle", [None, "d" * 64])
@@ -1871,6 +1927,22 @@ def test_plan_admits_a_glm_capacity_only_from_the_startup_count(tmp_path, capsys
         plan = json.loads((tmp_path / "collection" / "support-plan.json").read_text())
         assert plan["resources"]["request_peak_cache_bytes"] == 495 * 13_516_800
         assert plan["resources"]["total_kv_size_bytes"] == 495 * 13_516_800
+
+
+def test_saved_490_block_plan_verifies_with_the_historical_startup_bound(tmp_path, capsys):
+    from aisim.support import plan
+
+    checkpoint, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    earlier = _capacity_override(checkpoint, request, 490 * 13_516_800)
+    root = tmp_path / "collection"
+    manifest, files = plan._plan_documents(earlier, root, planner=plan._PlannerVersion.BEFORE_STATE_STARTUP_BOUND)
+    assert manifest["resources"]["request_peak_cache_bytes"] == 487 * 13_516_800
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    plan.check_plan(earlier, root)
+    assert all((root / name).read_bytes() == data for name, data in files.items())
 
 
 def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):

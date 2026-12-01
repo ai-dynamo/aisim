@@ -445,6 +445,7 @@ impl FpmRuntimeMemoryConfig {
                 "half" | "fp16" => "float16",
                 "bf16" => "bfloat16",
                 "float" | "fp32" => "float32",
+                "double" | "fp64" => "float64",
                 other => other,
             }
             .to_owned(),
@@ -455,6 +456,12 @@ impl FpmRuntimeMemoryConfig {
         let dtype = Self::observed_model_dtype(value)?;
         if value.is_some() && dtype.is_none() {
             return Err(invalid("initialized model_dtype must be a concrete dtype"));
+        }
+        if dtype
+            .as_deref()
+            .is_some_and(|name| !matches!(name, "float16" | "bfloat16" | "float32" | "float64"))
+        {
+            return Err(invalid("unsupported initialized model_dtype"));
         }
         Ok(dtype)
     }
@@ -1205,6 +1212,9 @@ mod tests {
         for (dtype, valid) in [
             (None, true),
             (Some("torch.bfloat16"), true),
+            (Some("float7"), false),
+            (Some("double"), true),
+            (Some("torch.float64"), true),
             (Some("auto"), false),
             (Some("unknown"), false),
             (Some("torch."), false),
@@ -1212,6 +1222,12 @@ mod tests {
         ] {
             memory.model_dtype = dtype.map(str::to_owned);
             assert_eq!(memory.validate().is_ok(), valid);
+            let evidence = serde_json::json!({"runtime_settings":{"model_config":{"dtype":dtype}}});
+            assert_eq!(
+                super::super::NixlIdentity::observed(None, &evidence.to_string(), None, None, None)
+                    .is_ok(),
+                valid
+            );
         }
     }
 

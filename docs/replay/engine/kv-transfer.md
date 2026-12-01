@@ -294,15 +294,16 @@ unlimited, so only the prefill ranks' sending links are shared.
    layers stops the prefill one token short, as vLLM does. The prefill of a
    one-token prompt computes that token, and the decode worker computes it
    again.
-2. The request is handed to a decode worker at the same virtual time. KV
-   transfer starts, and the prefill worker's copy stays reserved until the
-   transfer finishes.
-3. After the transfer completes, the decode worker admits the request. Its
-   first step produces the first token. On vLLM, that step computes the last
-   prompt token. Later steps generate the remaining tokens.
+2. At the source handoff time, the decode worker attempts to reserve its destination
+   pages. Transfer starts when that reservation succeeds. The prefill worker holds
+   its pages through the wait and the transfer.
+3. After activation, the decode worker schedules any remaining prompt work.
+   A grouped worker can take several passes to reach the final prompt token.
+   The first sampling step produces the first output token. On vLLM that step
+   processes the last prompt token. Later steps produce the remaining outputs.
 
-The reported TTFT includes prefill queueing, prefill compute, the transfer, the
-decode worker's queue and its first step.
+TTFT includes prefill queueing and compute, the destination reservation wait,
+transfer time, decode queueing and all decode-worker passes through the first sample.
 Transfer events share one virtual clock with compute and arrivals.
 
 Backends order the handoff differently:

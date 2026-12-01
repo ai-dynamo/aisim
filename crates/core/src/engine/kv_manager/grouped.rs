@@ -79,6 +79,8 @@ pub(crate) struct GroupedBlockLease {
     /// Whether the request has allocated once. The copy blocks of a partial
     /// hit come with the first allocation only.
     pub(crate) allocated: bool,
+    /// A no-read destination owns its resident hit. Its first forward copies any partial pages.
+    pub(crate) pending_local_hit: bool,
     /// The token count below which a step of the request finds nothing to
     /// allocate, publish or release, so that its `allocate` and `finalize`
     /// can be skipped (see `GroupedPrefixRules::quiet_until`). 0 when the
@@ -1006,6 +1008,7 @@ mod tests {
                     }),
                 ],
                 allocated: true,
+                pending_local_hit: false,
                 quiet_until: 0,
             }),
             ..GroupedLease::default()

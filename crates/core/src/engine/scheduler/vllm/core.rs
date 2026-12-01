@@ -143,6 +143,11 @@ impl VllmRequestState {
             && self.sequence.num_allocated_tokens() + self.recompute_tokens >= prompt
     }
 
+    fn holds_destination_kv(&self) -> bool {
+        self.prompt_is_prebuilt()
+            || self.is_decode_handoff && self.sequence.lease.resident_block_count() > 0
+    }
+
     fn debug_assert_invariants(&self, _uuid: Uuid) {
         #[cfg(debug_assertions)]
         {
@@ -327,7 +332,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::prompt_is_prebuilt)
+            .is_some_and(VllmRequestState::holds_destination_kv)
         {
             self.materialized_waiting.push_back(uuid);
         }
@@ -385,7 +390,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::prompt_is_prebuilt)
+            .is_some_and(VllmRequestState::holds_destination_kv)
         {
             let materialized_index = self.insertion_index_for_waiting_order(
                 &self.materialized_waiting,
@@ -406,7 +411,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::prompt_is_prebuilt)
+            .is_some_and(VllmRequestState::holds_destination_kv)
         {
             self.materialized_waiting.push_front(uuid);
         }
@@ -481,7 +486,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::prompt_is_prebuilt)
+            .is_some_and(VllmRequestState::holds_destination_kv)
         {
             self.materialized_waiting.push_front(uuid);
         }
@@ -517,7 +522,7 @@ impl SchedulerState {
                 || self
                     .requests
                     .get(uuid)
-                    .is_none_or(|request| !request.prompt_is_prebuilt())
+                    .is_none_or(|request| !request.holds_destination_kv())
         }) {
             self.materialized_waiting.pop_front();
         }
@@ -3578,7 +3583,7 @@ impl VllmCore {
                     ) || !self
                         .kv_manager
                         .accepts_sequence_length(request.sequence.len()),
-                    match admission.stage_for(request.prompt_is_prebuilt()) {
+                    match admission.stage_for(request.holds_destination_kv()) {
                         AdmissionStage::PendingDestinationHead if g1_owner.is_some() => {
                             AdmissionStage::FreshKv
                         }

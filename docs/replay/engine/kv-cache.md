@@ -227,9 +227,9 @@ what Replay actually reused. A readmission after preemption can reuse KV the
 request itself computed, which raises `reused_input_tokens` but not
 `first_admission_reused_input_tokens`; the summary's
 `first_admission_prefix_cache_reused_ratio` aggregates the latter. On a vLLM
-worker with prefix caching, with or without a
-[grouped cache](#other-cache-modes), that KV can hold output tokens of the
-request, so `reused_input_tokens` can exceed the input length. The summary's
+worker with a linear prefix cache, that KV can hold output tokens of the
+request, so `reused_input_tokens` can exceed the input length. A
+[grouped cache](#other-cache-modes) caps the reported reuse at the input length. The summary's
 `prefix_cache_reused_ratio` is the sum of `reused_input_tokens` over the sum
 of the input tokens, so it can exceed 1 in a run with preemptions.
 

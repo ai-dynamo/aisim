@@ -580,7 +580,16 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         resources = deployment.resources
         measured = resources.runtime_memory is not None
         token_limit = resources.max_num_tokens
+        memory_name = f"{role}_gpu_memory_utilization"
+        capacity_fraction = None
         if not measured and any(group.sliding_window is not None for group in resources.cache_groups):
+            memory = getattr(space, memory_name)
+            values = memory if isinstance(memory, list) else [memory]
+            capacity_fraction = (
+                space.engine_float_ranges[memory_name][1]
+                if memory_name in space.engine_float_ranges
+                else max(0.9 if value is None else value for value in values)
+            )
             # The declared window startup footprint grows monotonically with the prefill chunk.
             # Limit this shape's scheduler domain before larger choices can discard a viable topology.
             from .kv_estimate import grouped_request_fits
@@ -591,7 +600,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
             else:
                 options = tuple(sorted({n for n in getattr(space, name) if n <= token_limit}))
             if len(options) > 1:
-                _, batch, memory, _ = _role_runtime(space, "vllm", role)
+                _, batch, _, _ = _role_runtime(space, "vllm", role)
 
                 def exceeds(n):
                     return not grouped_request_fits(
@@ -606,10 +615,11 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
                             space.context_length if role == "agg" else getattr(space, f"{role}_context_length")
                         )
                         or max_seq_len
+                        or space.context_length
                         or profile.context_length,
                         max_num_tokens=n,
                         max_batch_size=min(batch, resources.max_batch_size),
-                        memory_fraction=memory,
+                        memory_fraction=capacity_fraction,
                         **_estimator_root_kwargs(space, role),
                         **_engine_memory_kwargs(space),
                     )
@@ -626,9 +636,11 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
             )
         )
 
+        if capacity_fraction is not None:
+            return (*scheduler, (memory_name, capacity_fraction, False))
         if not measured:
             return scheduler
-        return (*scheduler, (f"{role}_gpu_memory_utilization", resources.runtime_memory.gpu_memory_utilization, True))
+        return (*scheduler, (memory_name, resources.runtime_memory.gpu_memory_utilization, True))
 
     groups = {}
     for candidate in candidates:
@@ -642,6 +654,11 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         allowed = {}
         for name, envelope, measured in settings:
             if name.endswith("_gpu_memory_utilization"):
+                if not measured:
+                    # Topology enumeration asks whether any allowed memory fraction can fit the chunk.
+                    # Each concrete candidate later checks its own capacity.
+                    updates[name] = envelope
+                    continue
                 choices = getattr(space, name)
                 if bounds := space.engine_float_ranges.get(name):
                     present = bounds[0] <= envelope <= bounds[1]
@@ -684,6 +701,8 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
 
 
 def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
+    if deployment_mode == "disagg" and max_seq_len is None:
+        max_seq_len = search_space.context_length
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -964,8 +983,9 @@ def enumerate_branches(
     for which *no* backend is viable is skipped with a warning (so a viable mode still
     runs); only if **no** mode is viable does it raise :class:`NoViableParallelConfig`. A
     *pinned* config that is legal for no backend is a hard error (fail fast — the pin is
-    wrong). ``max_seq_len`` is forwarded to :func:`parallel_configs_for` (``None`` -> the
-    model's max context length).
+    wrong). Each P/D role uses its role-specific context length, then ``max_seq_len``,
+    then the shared search-space context length. If all three are absent, the selected
+    profile or model supplies its maximum context length.
     """
     ss = config.search_space
     branches: list[BranchSpace] = []

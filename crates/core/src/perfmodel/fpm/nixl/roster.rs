@@ -227,6 +227,15 @@ fn measured_rank_capacity(
             "kv_cache_bytes",
         )?;
     }
+    if let (Some(allocated), Some(usable), Some(reserved)) = (allocated, bytes, reserved) {
+        let retained = allocated
+            .checked_sub(usable)
+            .ok_or_else(capacity_conflict)?;
+        if retained == 0 || !retained.is_multiple_of(reserved) {
+            return Err(capacity_conflict());
+        }
+        super::merge_observed(&mut page, Some(retained / reserved), "kv_cache_bytes")?;
+    }
     if let (Some(bytes), Some(free)) = (bytes, free) {
         if !bytes.is_multiple_of(free) {
             return Err(capacity_conflict());
@@ -3703,6 +3712,15 @@ mod tests {
 
     #[test]
     fn measured_rank_bytes_agree_with_retained_block_accounting() {
+        for (bytes, consistent) in [(95, false), (96, true), (98, true), (100, false)] {
+            let row =
+                json!({"allocated_cache_bytes":100, "kv_cache_bytes":bytes, "reserved_blocks":2});
+            assert_eq!(
+                measured_rank_capacity(&row, &Value::Null, &Value::Null, None, &mut (None, None))
+                    .is_ok(),
+                consistent
+            );
+        }
         let mut rows = json!({"rank_capacities":[{"initial_free_blocks":98,"num_blocks":100,
             "page_size_bytes":32768,"kv_cache_bytes":3211264,"allocated_cache_bytes":3276800}]});
         assert_eq!(rank_capacity(&rows).unwrap(), Some(3211264));

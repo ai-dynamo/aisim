@@ -703,15 +703,6 @@ pub(super) fn checkpoint(
         .flatten()?;
     let saved = match saved {
         Ok(fields) => fields,
-        // An initialized converter already supplies the handshake geometry. A verified
-        // checkpoint may add physical layer details, but a replacement cannot supply them.
-        Err(WRONG_DIGEST)
-            if ["head_size", "total_num_kv_heads", "total_num_hidden_layers"]
-                .iter()
-                .all(|key| model["model_arch_config"][key].is_u64()) =>
-        {
-            return None;
-        }
         Err(message) => return Some(Err(AicError::InvalidEngineConfig(message.into()))),
     };
     let decoder = stock_decoder(&saved, stock_only);

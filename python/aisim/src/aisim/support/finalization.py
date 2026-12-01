@@ -83,11 +83,10 @@ def finalization_manifest(request: SupportRequest) -> dict[str, Any] | None:
     runtime = deployment.resources.runtime_memory if deployment is not None else None
     if runtime is None:
         return None
-    try:
-        value = json.loads(runtime.provenance)
-    except ValueError:
-        return None
-    if not isinstance(value, dict):
+    from .runtime import _parse_runtime_provenance
+
+    value = _parse_runtime_provenance(runtime.provenance)
+    if value is None:
         return None
     if value.get("schema_version") != _SCHEMA:
         schema = value.get("schema_version")

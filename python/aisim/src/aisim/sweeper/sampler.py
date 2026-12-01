@@ -855,7 +855,10 @@ def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace
             ]
             for name, values in allowed.items():
                 if name in integers and len(values) > 1:
-                    integers[name] = (values[0], values[-1])
+                    if isinstance(values, range) and len(values) > _MAX_DISCRETE_UNION_SIZE:
+                        integers[name] = IntegerRangeUnion((values,))
+                    else:
+                        integers[name] = (values[0], values[-1])
                 else:
                     integers.pop(name, None)
                     floats.pop(name, None)
@@ -926,7 +929,16 @@ class ConditionalBranchSampler:
         self.branch = branch
         self._cursor = 0
         self._samplers: list[BranchSampler] = []
+        self._fixed_arms: set[int] = set()
+        self._used_fixed_arms: set[int] = set()
         for arm_id, arm in _expand_conditional_arms(branch):
+            if (
+                len(arm.parallel_configs) == 1
+                and all(len(values) == 1 for values in arm.knob_choices.values())
+                and not arm.integer_ranges
+                and not arm.float_ranges
+            ):
+                self._fixed_arms.add(len(self._samplers))
             arm_seed = (seed + int(arm_id[:8], 16)) % (2**31 - 1)
             self._samplers.append(sampler_factory(arm, f"{study_id}_conditional_{arm_id}", arm_seed))
         if not self._samplers:
@@ -935,11 +947,21 @@ class ConditionalBranchSampler:
     def suggest(self, count: int) -> list[Suggestion]:
         if count <= 0:
             return []
-        active = [index for index, sampler in enumerate(self._samplers) if not getattr(sampler, "exhausted", False)]
-        if not active:
-            return []
-        arm_order = [active[(self._cursor + index) % len(active)] for index in range(count)]
-        self._cursor = (self._cursor + count) % len(active)
+        size = len(self._samplers)
+        active = deque(
+            index
+            for offset in range(size)
+            if (index := (self._cursor + offset) % size) not in self._used_fixed_arms
+            and not getattr(self._samplers[index], "exhausted", False)
+        )
+        arm_order = []
+        while active and len(arm_order) < count:
+            index = active.popleft()
+            arm_order.append(index)
+            if index not in self._fixed_arms:
+                active.append(index)
+        if arm_order:
+            self._cursor = (arm_order[-1] + 1) % size
         counts = [arm_order.count(index) for index in range(len(self._samplers))]
         batches = [
             iter(sampler.suggest(counts[index]) if counts[index] else [])
@@ -950,6 +972,8 @@ class ConditionalBranchSampler:
             inner = next(batches[arm_index], None)
             if inner is None:
                 continue
+            if arm_index in self._fixed_arms:
+                self._used_fixed_arms.add(arm_index)
             suggestions.append(
                 Suggestion(
                     selection=inner.selection,
@@ -963,7 +987,10 @@ class ConditionalBranchSampler:
 
     @property
     def exhausted(self) -> bool:
-        return all(getattr(sampler, "exhausted", False) for sampler in self._samplers)
+        return all(
+            index in self._used_fixed_arms or getattr(sampler, "exhausted", False)
+            for index, sampler in enumerate(self._samplers)
+        )
 
     @staticmethod
     def _inner(suggestion: Suggestion) -> _ConditionalSuggestionHandle:
@@ -982,6 +1009,7 @@ class ConditionalBranchSampler:
 
     def retry(self, suggestion: Suggestion) -> None:
         handle = self._inner(suggestion)
+        self._used_fixed_arms.discard(handle.arm_index)
         retry = getattr(self._samplers[handle.arm_index], "retry", None)
         if retry is not None:
             retry(handle.inner_suggestion)

@@ -2258,11 +2258,10 @@ impl VllmKvManager {
                 let (hit, matched_tokens, no_read) = if reuse {
                     let (hit, matched, no_read) =
                         coordinator.lookup_destination(pool, lease, prompt, transfer);
-                    *lookup = Some(crate::engine::PrefixCacheLookupCounts {
-                        query_count: 1,
-                        queried_tokens: prompt as u64,
-                        matched_tokens: matched as u64,
-                    });
+                    lookup
+                        .get_or_insert_with(Default::default)
+                        .record(prompt, matched)
+                        .expect("destination lookup counters fit in u64");
                     (hit, matched, no_read)
                 } else {
                     (coordinator.empty_hit(), 0, false)
@@ -2270,7 +2269,11 @@ impl VllmKvManager {
                 // A local resume may leave part of the prompt for decode.
                 let loaded = if no_read { matched_tokens } else { transfer };
                 let free = pool.capacity_blocks() - pool.active_blocks();
-                let state_copy = coordinator.destination_state_copy_blocks(lease, prompt, loaded);
+                let state_copy = if no_read {
+                    0
+                } else {
+                    coordinator.destination_state_copy_blocks(lease, prompt, loaded)
+                };
                 // Both admission checks and the physical load use the transferred position.
                 // vLLM backs off one token for logits only after the load completes.
                 if coordinator.destination_admission_blocks(pool, &hit, loaded, prompt) > free
@@ -2283,6 +2286,7 @@ impl VllmKvManager {
                     return VllmAcquire::CapacityExhausted;
                 }
                 let mut block_lease = coordinator.new_lease();
+                block_lease.pending_local_hit = no_read && matched_tokens != 0;
                 if coordinator.pin_hit(pool, &mut block_lease, &hit).is_err() {
                     return VllmAcquire::CapacityExhausted;
                 }
@@ -2733,15 +2737,17 @@ impl VllmKvManager {
                 .expect("a block-mode reservation carries its blocks");
             // The block lease leaves the request lease for the call, which
             // reads the request's prefix hashes.
-            coordinator.finalize(
-                grouped.block_pool_mut().expect("block mode"),
-                &mut block_lease,
-                lease,
-                prompt,
-                transfer,
-                &hit,
-                None,
-            );
+            if !block_lease.pending_local_hit {
+                coordinator.finalize(
+                    grouped.block_pool_mut().expect("block mode"),
+                    &mut block_lease,
+                    lease,
+                    prompt,
+                    transfer,
+                    &hit,
+                    None,
+                );
+            }
             // vLLM counts what the load still needs again at each test, and
             // a state published here inside its running block adds the block
             // of its copy (V31 `single:1770-1777`, V32 `single:1732-1739`).
