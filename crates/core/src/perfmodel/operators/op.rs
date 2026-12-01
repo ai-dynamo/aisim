@@ -224,6 +224,13 @@ pub enum Op {
     AfdFReduceScatter(AfdFCollectiveOp),
     /// AFD A-side cross-EP local HBM reduce-add (Python `AFDCombine`).
     AfdCombine(AfdCombineOp),
+    /// Qwen3.8-Flash-Next QSA full-attention layer (`self_attention` module,
+    /// excluding the TP all-reduce). Appended; schema 31.
+    Qwen38Qsa(crate::operators::qwen38::Qwen38QsaOp),
+    /// Qwen3.8-Flash-Next PLE forward on gathered n-gram rows. Appended.
+    Qwen38Ple(crate::operators::qwen38::Qwen38PleOp),
+    /// Qwen3.8-Flash-Next gated hyper-connection call site. Appended.
+    Qwen38Hc(crate::operators::qwen38::Qwen38HcOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -320,6 +327,9 @@ impl Op {
             Op::Dsv41Linear(o) => o.weight_bytes(),
             Op::Glm53Attention(o) => o.weight_bytes(),
             Op::Glm53Mhc(o) => o.weight_bytes(),
+            Op::Qwen38Qsa(o) => o.weight_bytes(),
+            Op::Qwen38Ple(o) => o.weight_bytes(),
+            Op::Qwen38Hc(o) => o.weight_bytes(),
             Op::Glm53Router(o) => o.weight_bytes(),
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
@@ -392,6 +402,9 @@ impl Op {
             Op::Dsv41Linear(o) => &o.name,
             Op::Glm53Attention(o) => &o.name,
             Op::Glm53Mhc(o) => &o.name,
+            Op::Qwen38Qsa(o) => &o.name,
+            Op::Qwen38Ple(o) => &o.name,
+            Op::Qwen38Hc(o) => &o.name,
             Op::Glm53Router(o) => &o.name,
             Op::Glm53Ffn(o) => &o.name,
             Op::MeasuredComposite(o) => &o.name,
@@ -451,6 +464,9 @@ impl Op {
             Op::Dsv41Linear(o) => o.name = name,
             Op::Glm53Attention(o) => o.name = name,
             Op::Glm53Mhc(o) => o.name = name,
+            Op::Qwen38Qsa(o) => o.name = name,
+            Op::Qwen38Ple(o) => o.name = name,
+            Op::Qwen38Hc(o) => o.name = name,
             Op::Glm53Router(o) => o.name = name,
             Op::Glm53Ffn(o) => o.name = name,
             Op::MeasuredComposite(o) => o.name = name,
@@ -554,6 +570,9 @@ impl Op {
             Op::AfdFAllGather(o) => o.scale_factor = scale_factor,
             Op::AfdFReduceScatter(o) => o.scale_factor = scale_factor,
             Op::AfdCombine(o) => o.scale_factor = scale_factor,
+            Op::Qwen38Qsa(o) => o.scale_factor = scale_factor,
+            Op::Qwen38Ple(o) => o.scale_factor = scale_factor,
+            Op::Qwen38Hc(o) => o.scale_factor = scale_factor,
         }
     }
 
@@ -588,14 +607,18 @@ impl Op {
     /// they are classified by their explicit phase instead (see
     /// [`Self::is_glm53_attention`]).
     pub fn is_context_attention(&self) -> bool {
-        self.is_glm53_attention(true) || self.name() == "context_attention"
+        self.is_glm53_attention(true)
+            || self.is_qwen38_qsa(true)
+            || self.name() == "context_attention"
     }
 
     /// True if this op's name matches Python's mix-step filter for the
     /// generation-attention bucket (`"generation_attention"`), or it is a
     /// generation-phase GLM-5.3-Flash attention op.
     pub fn is_generation_attention(&self) -> bool {
-        self.is_glm53_attention(false) || self.name() == "generation_attention"
+        self.is_glm53_attention(false)
+            || self.is_qwen38_qsa(false)
+            || self.name() == "generation_attention"
     }
 
     /// GLM-5.3-Flash per-layer attention of the given phase. Mixed steps must
@@ -603,6 +626,13 @@ impl Op {
     /// token-major pass.
     fn is_glm53_attention(&self, context: bool) -> bool {
         matches!(self, Op::Glm53Attention(o) if o.is_context == context)
+    }
+
+    /// Qwen3.8-Flash-Next QSA module of the given phase. The module includes
+    /// its projections, so a mixed step prices each phase's QSA once at that
+    /// phase's own shape (projections are not repeated in the shared pass).
+    fn is_qwen38_qsa(&self, context: bool) -> bool {
+        matches!(self, Op::Qwen38Qsa(o) if o.is_context == context)
     }
 
     /// Identifies the logits projection GEMM by name. Python special-cases
@@ -648,6 +678,8 @@ impl Op {
             | Op::CustomAllReduce(_)
             | Op::Nccl(_)
             | Op::P2P(_)
+            | Op::Qwen38Ple(_)
+            | Op::Qwen38Hc(_)
             | Op::Mhc(_) => Some(MemoField::NumTokens),
             Op::MlaBmm(_) => Some(MemoField::BatchSize),
             Op::TokenScale(op) if op.numerator <= op.denominator => op.op.memo_field(),
@@ -672,6 +704,9 @@ impl Op {
             Op::Dsv41Linear(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Attention(op) => op.query(db, ctx),
             Op::Glm53Mhc(op) => op.query(db, ctx),
+            Op::Qwen38Qsa(op) => op.query(db, ctx),
+            Op::Qwen38Ple(op) => op.query(db, ctx.num_tokens),
+            Op::Qwen38Hc(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),

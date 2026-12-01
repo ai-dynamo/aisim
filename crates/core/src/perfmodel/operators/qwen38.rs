@@ -1,0 +1,709 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`) module operators.
+//!
+//! Three model-specific boundaries, priced from measured SGLang tables:
+//!
+//! - [`Qwen38QsaOp`]: one full-attention layer's `self_attention` call —
+//!   fused QKV(+gate) projection, Q/K norm and partial RoPE, the QSA indexer
+//!   (replicated Q/K projection, compressed-key update, block top-k), sparse
+//!   GQA attention over the selected tokens, sigmoid output gate and `o_proj`.
+//!   The TP all-reduce is excluded (`o_proj` uses `reduce_results=False`; the
+//!   layer boundary reduces). Rows: `qwen38_module_perf` component `qsa`.
+//! - [`Qwen38PleOp`]: the PLE layer's forward on already gathered n-gram rows
+//!   (key/value projections, grouped norms, gate, dilated short convolution).
+//!   The host-to-device gather of offloaded rows is prefetched on a side
+//!   stream during the previous layer and is not priced here. Rows:
+//!   `qwen38_module_perf` component `ple`.
+//! - [`Qwen38HcOp`]: one `GatedResidual` hyper-connection read (`mix`) or
+//!   write (`combine`), fused with the next norm when serving fuses it. Rows:
+//!   `mhc_module_perf` tagged with this architecture.
+//!
+//! Execution boundaries follow sgl-project/sglang v0.5.23
+//! (297e54fd105e974cdf401e5b4d20253a22c16f90, Apache-2.0):
+//! `python/sglang/srt/models/qwen4_exp.py`, `srt/layers/hyperconnection.py`,
+//! `srt/layers/attention/qsa/`. The analytical formulas below are payload and
+//! roofline bounds used as SOL and as interpolation anchors; they are not
+//! kernel predictions.
+
+use serde::{Deserialize, Serialize};
+
+use crate::common::enums::{DatabaseMode, GemmQuantMode, KvCacheQuantMode};
+use crate::common::error::AicError;
+use crate::common::system_spec::{SystemSpec, quant_tc_flops};
+use crate::operators::base::{PerformanceResult, SolComponents, Source};
+use crate::operators::op::RuntimeContext;
+use crate::perf_database::PerfDatabase;
+
+/// `architecture` value of Qwen3.8-Flash-Next rows in shared tables.
+pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
+
+/// Valid QSA indexer score precisions (`--qsa-indexer-dtype`).
+const INDEXER_DTYPES: [&str; 2] = ["bfloat16", "fp8_e4m3"];
+/// Valid HC call sites.
+pub const HC_ROLES: [&str; 4] = ["mix", "combine", "mix_prenormed", "combine_and_normalize"];
+/// Valid PLE n-gram table placements (`--ple-offload-embedding`,
+/// `--ple-offload-backend`).
+pub const PLE_PLACEMENTS: [&str; 3] = ["resident", "pinned", "file"];
+/// Valid PLE n-gram table dtypes.
+const PLE_TABLE_DTYPES: [&str; 2] = ["bfloat16", "float8_e4m3fn"];
+
+fn leaf(spec: &SystemSpec, flops: f64, bytes: f64, rate: f64) -> PerformanceResult {
+    PerformanceResult::sol(SolComponents::new(
+        flops / rate * 1e3,
+        bytes / spec.gpu.mem_bw * 1e3,
+    ))
+}
+
+fn bf16_rate(spec: &SystemSpec) -> Result<f64, AicError> {
+    quant_tc_flops(spec, GemmQuantMode::Bfloat16.mapping())
+}
+
+fn config_error(message: impl Into<String>) -> AicError {
+    AicError::ModelConfig(format!("Qwen3.8-Flash-Next: {}", message.into()))
+}
+
+/// SILICON reports a missing measurement; HYBRID answers with the analytical
+/// result (tagged SOL); EMPIRICAL has no qualified anchor for these modules.
+fn miss(
+    db: &PerfDatabase,
+    component: &str,
+    analytical: PerformanceResult,
+) -> Result<PerformanceResult, AicError> {
+    match db.database_mode {
+        DatabaseMode::Hybrid => Ok(analytical),
+        DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented(format!(
+            "Qwen3.8-Flash-Next {component} has no empirical transfer; collect its measured rows"
+        ))),
+        _ => Err(AicError::PerfDatabase(format!(
+            "Qwen3.8-Flash-Next {component} has no measured rows for this geometry at {}",
+            db.data_root.display()
+        ))),
+    }
+}
+
+/// One QSA (sparse attention with an indexer) full-attention layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38QsaOp {
+    pub name: String,
+    /// Number of identical QSA layers this op stands for.
+    pub scale_factor: f64,
+    pub is_context: bool,
+    /// `target` (a model layer) or `mtp_draft` (the MTP head's decode, which
+    /// reuses the target's top-k and skips the indexer).
+    pub role: String,
+    pub tp_size: u32,
+    pub hidden_size: u32,
+    /// Global attention heads; local heads are `num_heads / tp_size`.
+    pub num_heads: u32,
+    /// Global KV heads; replicated when `tp_size` exceeds them.
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub indexer_n_heads: u32,
+    pub indexer_head_dim: u32,
+    /// Selected tokens per query (`indexer_budget`).
+    pub indexer_budget: u32,
+    /// Tokens pooled into one compressed indexer key.
+    pub indexer_compress_ratio: u32,
+    pub kv_cache_dtype: KvCacheQuantMode,
+    pub indexer_dtype: String,
+    pub projection_quant_mode: GemmQuantMode,
+}
+
+impl Qwen38QsaOp {
+    pub fn validate(&self) -> Result<(), AicError> {
+        if !matches!(self.role.as_str(), "target" | "mtp_draft")
+            || (self.role == "mtp_draft" && self.is_context)
+        {
+            return Err(config_error(format!(
+                "QSA role {:?} is not a valid phase/role pair",
+                self.role
+            )));
+        }
+        if self.tp_size == 0
+            || self.hidden_size == 0
+            || self.head_dim == 0
+            || self.num_kv_heads == 0
+            || self.num_heads == 0
+            || self.num_heads % self.tp_size != 0
+            || self.indexer_n_heads == 0
+            || self.indexer_head_dim == 0
+            || self.indexer_compress_ratio == 0
+            || self.indexer_budget == 0
+            || self.indexer_budget % self.indexer_compress_ratio != 0
+        {
+            return Err(config_error("invalid QSA geometry or tensor-parallel size"));
+        }
+        if !INDEXER_DTYPES.contains(&self.indexer_dtype.as_str()) {
+            return Err(config_error(format!(
+                "QSA indexer dtype {:?} is not one of {INDEXER_DTYPES:?}",
+                self.indexer_dtype
+            )));
+        }
+        if !matches!(
+            self.kv_cache_dtype,
+            KvCacheQuantMode::Bfloat16 | KvCacheQuantMode::Fp8
+        ) {
+            return Err(config_error("QSA KV cache must be BF16 or FP8"));
+        }
+        if self.projection_quant_mode != GemmQuantMode::Bfloat16 {
+            return Err(config_error(
+                "QSA projections are BF16 in every supported checkpoint",
+            ));
+        }
+        Ok(())
+    }
+
+    fn local_heads(&self) -> (f64, f64) {
+        let tp = f64::from(self.tp_size);
+        let q = f64::from(self.num_heads) / tp;
+        let kv = (f64::from(self.num_kv_heads) / tp).ceil().max(1.0);
+        (q, kv)
+    }
+
+    /// Projection widths per token: fused QKV with the output gate
+    /// (`2*q + 2*kv` head slices), `o_proj` and the replicated indexer Q/K.
+    fn projection_values(&self) -> (f64, f64, f64) {
+        let (q, kv) = self.local_heads();
+        let hd = f64::from(self.head_dim);
+        let qkv = (2.0 * q + 2.0 * kv) * hd;
+        let out = q * hd;
+        // indexer_kv_heads is 1 in every QSA profile (qsa/config.py).
+        let index = (f64::from(self.indexer_n_heads) + 1.0) * f64::from(self.indexer_head_dim);
+        (qkv, out, index)
+    }
+
+    /// Resident per-rank weights of one layer times `scale_factor`.
+    pub fn weight_bytes(&self) -> f64 {
+        let h = f64::from(self.hidden_size);
+        let (qkv, out, index) = self.projection_values();
+        let index_weights = if self.role == "mtp_draft" { 0.0 } else { index };
+        h * (qkv + out + index_weights)
+            * self.projection_quant_mode.mapping().memory
+            * self.scale_factor
+    }
+
+    /// Per-request cached bytes per token in one layer: full K/V plus the
+    /// compressed BF16 (or FP8) indexer key every `indexer_compress_ratio`.
+    pub fn kv_bytes_per_token(&self) -> f64 {
+        let (_, kv) = self.local_heads();
+        let full = 2.0 * kv * f64::from(self.head_dim) * self.kv_cache_dtype.mapping().memory;
+        let index_bytes = if self.indexer_dtype == "fp8_e4m3" {
+            1.0
+        } else {
+            2.0
+        };
+        full + f64::from(self.indexer_head_dim) * index_bytes
+            / f64::from(self.indexer_compress_ratio)
+    }
+
+    /// Roofline of one layer: `batch` requests, each with `prefix` cached
+    /// tokens and `x` new tokens (context) or an absolute KV length `x`
+    /// with one new token (decode).
+    pub fn sol(
+        &self,
+        spec: &SystemSpec,
+        batch: f64,
+        prefix: f64,
+        x: f64,
+    ) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        if batch <= 0.0 || x <= 0.0 {
+            return Ok(PerformanceResult::sol(SolComponents::new(0.0, 0.0)));
+        }
+        let (q, kv) = self.local_heads();
+        let h = f64::from(self.hidden_size);
+        let hd = f64::from(self.head_dim);
+        let ratio = f64::from(self.indexer_compress_ratio);
+        let budget = f64::from(self.indexer_budget);
+        let index_heads = f64::from(self.indexer_n_heads);
+        let index_dim = f64::from(self.indexer_head_dim);
+        let draft = self.role == "mtp_draft";
+        // (new tokens per request, key positions summed over its queries,
+        // selected positions summed over its queries, keys read once)
+        let (new_tokens, positions, selected, keys) = if self.is_context {
+            // Query i (1-based) sees prefix + i positions.
+            let positions = x * prefix + x * (x + 1.0) / 2.0;
+            let selected = if prefix + x <= budget {
+                positions
+            } else if prefix >= budget {
+                x * budget
+            } else {
+                let under = budget - prefix;
+                under * prefix + under * (under + 1.0) / 2.0 + (x - under) * budget
+            };
+            (x, positions, selected, prefix + x)
+        } else {
+            (1.0, x, x.min(budget), x)
+        };
+        let tokens = batch * new_tokens;
+        let (qkv, out, index) = self.projection_values();
+        let index_proj = if draft { 0.0 } else { index };
+        let projection_flops = 2.0 * tokens * h * (qkv + out + index_proj);
+        let attention_flops = 4.0 * batch * selected * q * hd;
+        let indexer_flops = if draft {
+            0.0
+        } else {
+            2.0 * batch * positions / ratio * index_heads * index_dim
+        };
+        let rate = bf16_rate(spec)?;
+        let kv_bytes = self.kv_cache_dtype.mapping().memory;
+        let index_bytes = if self.indexer_dtype == "fp8_e4m3" {
+            1.0
+        } else {
+            2.0
+        };
+        let weights = self.weight_bytes() / self.scale_factor.max(f64::EPSILON);
+        let selected_keys = if self.is_context {
+            keys.min(budget.max(x))
+        } else {
+            keys.min(budget)
+        };
+        let traffic = weights
+            + tokens * (h + qkv + out) * 2.0
+            + batch * selected_keys * 2.0 * kv * hd * kv_bytes
+            + if draft {
+                0.0
+            } else {
+                batch * keys / ratio * index_dim * index_bytes
+            };
+        Ok(leaf(
+            spec,
+            projection_flops + attention_flops + indexer_flops,
+            traffic,
+            rate,
+        ))
+    }
+
+    pub fn query(
+        &self,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+    ) -> Result<PerformanceResult, AicError> {
+        // Context: per-request new tokens over a cached prefix. Decode: the
+        // absolute per-request KV length with prefix 0.
+        let prefix = if self.is_context { ctx.prefix } else { 0 };
+        let (batch, x) = (ctx.batch_size, ctx.s);
+        let spec = &db.system_spec;
+        let analytical = self
+            .sol(spec, f64::from(batch), f64::from(prefix), f64::from(x))?
+            .scaled(self.scale_factor);
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return Ok(analytical);
+        }
+        if batch == 0 || x == 0 {
+            return Ok(PerformanceResult::zero());
+        }
+        let measured = db.qwen38.query_qsa(self, batch, prefix, x, &|b, p, w| {
+            Ok(self.sol(spec, b, p, w)?.latency_ms)
+        })?;
+        match measured {
+            Some(latency) => Ok(PerformanceResult::new(
+                latency * self.scale_factor,
+                Source::Silicon,
+            )),
+            None => miss(db, "QSA attention", analytical),
+        }
+    }
+}
+
+/// The PLE (per-layer n-gram embedding) forward on gathered rows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38PleOp {
+    pub name: String,
+    /// Number of PLE layers this op stands for.
+    pub scale_factor: f64,
+    pub is_context: bool,
+    pub tp_size: u32,
+    pub hidden_size: u32,
+    pub embed_dim: u32,
+    pub hc_count: u32,
+    pub ngram_size: u32,
+    pub heads_per_ngram: u32,
+    pub conv_kernel: u32,
+    /// Padded rows of one layer's n-gram table (sum of per-head prime vocab
+    /// sizes, rounded up to the configured multiple).
+    pub table_rows: u64,
+    pub table_dtype: String,
+    pub placement: String,
+}
+
+impl Qwen38PleOp {
+    pub fn validate(&self) -> Result<(), AicError> {
+        if self.tp_size == 0
+            || self.hidden_size == 0
+            || self.embed_dim == 0
+            || self.hc_count == 0
+            || self.ngram_size < 2
+            || self.heads_per_ngram == 0
+            || self.conv_kernel == 0
+            || self.table_rows == 0
+            || self.embed_dim % ((self.ngram_size - 1) * self.heads_per_ngram) != 0
+        {
+            return Err(config_error("invalid PLE geometry"));
+        }
+        if !PLE_TABLE_DTYPES.contains(&self.table_dtype.as_str()) {
+            return Err(config_error(format!(
+                "PLE table dtype {:?} is not one of {PLE_TABLE_DTYPES:?}",
+                self.table_dtype
+            )));
+        }
+        if !PLE_PLACEMENTS.contains(&self.placement.as_str()) {
+            return Err(config_error(format!(
+                "PLE placement {:?} is not one of {PLE_PLACEMENTS:?}",
+                self.placement
+            )));
+        }
+        Ok(())
+    }
+
+    fn table_element_bytes(&self) -> f64 {
+        if self.table_dtype == "float8_e4m3fn" {
+            1.0
+        } else {
+            2.0
+        }
+    }
+
+    /// Width of one table row: each n-gram head owns its own rows of
+    /// `embed_dim / ((ngram_size - 1) * heads_per_ngram)` values.
+    fn row_width(&self) -> f64 {
+        f64::from(self.embed_dim) / f64::from((self.ngram_size - 1) * self.heads_per_ngram)
+    }
+
+    /// Per-rank bytes of one layer's n-gram table. The table is sharded
+    /// over vocabulary rows by tensor parallelism (`VocabParallelEmbedding`).
+    pub fn table_bytes(&self) -> f64 {
+        (self.table_rows as f64 / f64::from(self.tp_size)).ceil()
+            * self.row_width()
+            * self.table_element_bytes()
+    }
+
+    /// Projection, conv and norm weights (BF16), plus the table when it is
+    /// resident in device memory, times `scale_factor`.
+    pub fn weight_bytes(&self) -> f64 {
+        let width = f64::from(self.hc_count) * f64::from(self.hidden_size);
+        let e = f64::from(self.embed_dim);
+        let dense = e * (width + f64::from(self.hidden_size))
+            + width * f64::from(self.conv_kernel)
+            + 3.0 * width;
+        let table = if self.placement == "resident" {
+            self.table_bytes()
+        } else {
+            0.0
+        };
+        (dense * 2.0 + table) * self.scale_factor
+    }
+
+    /// Per-rank bytes kept outside device memory (pinned host or file).
+    pub fn host_table_bytes(&self) -> f64 {
+        if self.placement == "resident" {
+            0.0
+        } else {
+            self.table_bytes() * self.scale_factor
+        }
+    }
+
+    pub fn sol(&self, spec: &SystemSpec, tokens: f64) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        if tokens <= 0.0 {
+            return Ok(PerformanceResult::sol(SolComponents::new(0.0, 0.0)));
+        }
+        let width = f64::from(self.hc_count) * f64::from(self.hidden_size);
+        let e = f64::from(self.embed_dim);
+        let flops = 2.0 * tokens * e * (width + f64::from(self.hidden_size))
+            + 2.0 * tokens * width * f64::from(self.conv_kernel);
+        let weights = self.weight_bytes() / self.scale_factor.max(f64::EPSILON)
+            - if self.placement == "resident" {
+                self.table_bytes()
+            } else {
+                0.0
+            };
+        // Gathered rows in, key/value/conv activations and the stream update.
+        let traffic = weights
+            + tokens * e * self.table_element_bytes()
+            + tokens * (4.0 * width + f64::from(self.hidden_size)) * 2.0;
+        Ok(leaf(spec, flops, traffic, bf16_rate(spec)?))
+    }
+
+    pub fn query(&self, db: &PerfDatabase, tokens: u32) -> Result<PerformanceResult, AicError> {
+        let spec = &db.system_spec;
+        let analytical = self.sol(spec, f64::from(tokens))?.scaled(self.scale_factor);
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return Ok(analytical);
+        }
+        if tokens == 0 {
+            return Ok(PerformanceResult::zero());
+        }
+        let measured = db
+            .qwen38
+            .query_ple(self, tokens, &|t| Ok(self.sol(spec, t)?.latency_ms))?;
+        match measured {
+            Some(latency) => Ok(PerformanceResult::new(
+                latency * self.scale_factor,
+                Source::Silicon,
+            )),
+            None => miss(db, "PLE", analytical),
+        }
+    }
+}
+
+/// One Qwen gated hyper-connection call site.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38HcOp {
+    pub name: String,
+    /// Number of identical call sites this op stands for.
+    pub scale_factor: f64,
+    /// `mix`, `combine`, `mix_prenormed` or `combine_and_normalize`.
+    pub role: String,
+    pub hidden_size: u32,
+    pub hc_count: u32,
+    pub hc_lowrank: u32,
+}
+
+impl Qwen38HcOp {
+    pub fn validate(&self) -> Result<(), AicError> {
+        if !HC_ROLES.contains(&self.role.as_str())
+            || self.hidden_size == 0
+            || self.hc_count < 2
+            || self.hc_lowrank == 0
+        {
+            return Err(config_error(format!(
+                "invalid hyper-connection site {:?}",
+                self.role
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_mix(&self) -> bool {
+        self.role.starts_with("mix")
+    }
+
+    /// Replicated BF16 weights of one call site times `scale_factor`:
+    /// mix = norm gain + down (width x lowrank) + up (lowrank x width);
+    /// combine = gate (width x hc_count) plus the next norm gain when fused.
+    pub fn weight_bytes(&self) -> f64 {
+        let width = f64::from(self.hc_count) * f64::from(self.hidden_size);
+        let r = f64::from(self.hc_lowrank);
+        let values = if self.is_mix() {
+            width + 2.0 * width * r
+        } else {
+            width * f64::from(self.hc_count)
+        };
+        values * 2.0 * self.scale_factor
+    }
+
+    pub fn sol(&self, spec: &SystemSpec, tokens: f64) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        if tokens <= 0.0 {
+            return Ok(PerformanceResult::sol(SolComponents::new(0.0, 0.0)));
+        }
+        let width = f64::from(self.hc_count) * f64::from(self.hidden_size);
+        let h = f64::from(self.hidden_size);
+        let r = f64::from(self.hc_lowrank);
+        let (flops, activations) = match self.role.as_str() {
+            // Norm, down, up, sigmoid gate and the stream average.
+            "mix" => (
+                4.0 * tokens * width * r + 6.0 * tokens * width,
+                2.0 * width + h,
+            ),
+            "mix_prenormed" => (
+                4.0 * tokens * width * r + 3.0 * tokens * width,
+                2.0 * width + h,
+            ),
+            // Gate GEMM and the gated injection into each stream.
+            "combine" => (
+                2.0 * tokens * width * f64::from(self.hc_count) + 2.0 * tokens * width,
+                2.0 * width + h,
+            ),
+            _ => (
+                2.0 * tokens * width * f64::from(self.hc_count) + 5.0 * tokens * width,
+                3.0 * width + h,
+            ),
+        };
+        let bytes =
+            self.weight_bytes() / self.scale_factor.max(f64::EPSILON) + tokens * activations * 2.0;
+        Ok(leaf(spec, flops, bytes, bf16_rate(spec)?))
+    }
+
+    pub fn query(&self, db: &PerfDatabase, tokens: u32) -> Result<PerformanceResult, AicError> {
+        let spec = &db.system_spec;
+        let analytical = self.sol(spec, f64::from(tokens))?.scaled(self.scale_factor);
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return Ok(analytical);
+        }
+        if tokens == 0 {
+            return Ok(PerformanceResult::zero());
+        }
+        // Only rows tagged with this architecture answer: other models'
+        // mHC rows of a matching shape time different call sites.
+        let anchor = |_: &str, t: f64| {
+            self.sol(spec, t)
+                .map_or(f64::NAN, |result| result.latency_ms)
+        };
+        match db.mhc.query_architecture_module(
+            ARCHITECTURE,
+            &self.role,
+            tokens,
+            self.hc_count,
+            self.hidden_size,
+            &anchor,
+        ) {
+            Ok(Some(row)) => Ok(PerformanceResult::with_energy(
+                row.latency * self.scale_factor,
+                row.energy * self.scale_factor,
+                Source::Silicon,
+            )),
+            Ok(None) => miss(db, "hyper-connection", analytical),
+            Err(err) if db.database_mode == DatabaseMode::Hybrid && err.is_missing_perf_data() => {
+                Ok(analytical)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn qsa(is_context: bool) -> Qwen38QsaOp {
+        Qwen38QsaOp {
+            name: "qsa".into(),
+            scale_factor: 12.0,
+            is_context,
+            role: "target".into(),
+            tp_size: 2,
+            hidden_size: 2560,
+            num_heads: 24,
+            num_kv_heads: 2,
+            head_dim: 256,
+            indexer_n_heads: 4,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            kv_cache_dtype: KvCacheQuantMode::Bfloat16,
+            indexer_dtype: "bfloat16".into(),
+            projection_quant_mode: GemmQuantMode::Bfloat16,
+        }
+    }
+
+    pub(crate) fn ple(placement: &str) -> Qwen38PleOp {
+        Qwen38PleOp {
+            name: "ple".into(),
+            scale_factor: 1.0,
+            is_context: true,
+            tp_size: 2,
+            hidden_size: 2560,
+            embed_dim: 2560,
+            hc_count: 4,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            conv_kernel: 4,
+            table_rows: 320_001_536,
+            table_dtype: "float8_e4m3fn".into(),
+            placement: placement.into(),
+        }
+    }
+
+    pub(crate) fn hc(role: &str) -> Qwen38HcOp {
+        Qwen38HcOp {
+            name: format!("hc_{role}"),
+            scale_factor: 1.0,
+            role: role.into(),
+            hidden_size: 2560,
+            hc_count: 4,
+            hc_lowrank: 320,
+        }
+    }
+
+    #[test]
+    fn qsa_weights_follow_tp_sharding_and_replicated_indexer() {
+        // TP2: 12 q heads, 1 kv head, head 256. qkv=(24+2)*256=6656,
+        // o=12*256=3072, indexer=(4+1)*128=640 -> 2560*10368*2 bytes.
+        let op = qsa(true);
+        assert_eq!(op.weight_bytes(), 12.0 * 2560.0 * 10368.0 * 2.0);
+        // TP4: kv head replicated (ceil(2/4)=1).
+        let mut tp4 = qsa(true);
+        tp4.tp_size = 4;
+        assert_eq!(tp4.local_heads(), (6.0, 1.0));
+        // The MTP draft decode skips the indexer projection.
+        let mut draft = qsa(false);
+        draft.role = "mtp_draft".into();
+        assert_eq!(
+            draft.weight_bytes(),
+            12.0 * 2560.0 * (6656.0 + 3072.0) * 2.0
+        );
+    }
+
+    #[test]
+    fn qsa_kv_bytes_count_full_kv_and_compressed_index_key() {
+        // TP2 BF16: 2 * 1 * 256 * 2 + 128 * 2 / 4.
+        assert_eq!(qsa(false).kv_bytes_per_token(), 1024.0 + 64.0);
+        let mut fp8 = qsa(false);
+        fp8.kv_cache_dtype = KvCacheQuantMode::Fp8;
+        fp8.indexer_dtype = "fp8_e4m3".into();
+        assert_eq!(fp8.kv_bytes_per_token(), 512.0 + 32.0);
+    }
+
+    #[test]
+    fn qsa_decode_attention_saturates_at_the_budget() {
+        let spec = crate::perf_database::energy_test_fixtures::energy_test_spec();
+        let op = qsa(false);
+        let at = |kv: f64| op.sol(&spec, 8.0, 0.0, kv).unwrap().latency_ms;
+        assert!(at(1024.0) < at(2048.0));
+        // Beyond the budget only the indexer scan grows.
+        let growth_after = at(65536.0) - at(32768.0);
+        let growth_before = at(2048.0) - at(1024.0);
+        assert!(growth_after > 0.0 && growth_after < 16.0 * growth_before);
+    }
+
+    #[test]
+    fn qsa_rejects_invalid_identity() {
+        let mut op = qsa(true);
+        op.role = "mtp_draft".into();
+        assert!(op.validate().is_err());
+        let mut op = qsa(false);
+        op.indexer_dtype = "fp4".into();
+        assert!(op.validate().is_err());
+        let mut op = qsa(false);
+        op.tp_size = 5;
+        assert!(op.validate().is_err());
+    }
+
+    #[test]
+    fn ple_table_bytes_depend_on_placement() {
+        let resident = ple("resident");
+        let pinned = ple("pinned");
+        // 16 heads of 160 values, FP8, half the rows per TP2 rank.
+        let table = (320_001_536.0_f64 / 2.0).ceil() * 160.0;
+        assert_eq!(resident.table_bytes(), table);
+        assert_eq!(resident.weight_bytes() - pinned.weight_bytes(), table);
+        assert_eq!(pinned.host_table_bytes(), table);
+        assert_eq!(resident.host_table_bytes(), 0.0);
+        let mut bad = ple("dram");
+        assert!(bad.validate().is_err());
+        bad.placement = "pinned".into();
+        bad.table_dtype = "int8".into();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn hc_weights_and_roles() {
+        // mix: width 10240, lowrank 320 -> (10240 + 2*10240*320) * 2 bytes.
+        assert_eq!(hc("mix").weight_bytes(), (10240.0 + 6_553_600.0) * 2.0);
+        assert_eq!(hc("combine").weight_bytes(), 10240.0 * 4.0 * 2.0);
+        assert!(hc("pre").validate().is_err());
+        let spec = crate::perf_database::energy_test_fixtures::energy_test_spec();
+        for role in HC_ROLES {
+            let small = hc(role).sol(&spec, 1.0).unwrap().latency_ms;
+            let large = hc(role).sol(&spec, 4096.0).unwrap().latency_ms;
+            assert!(small > 0.0 && large > small);
+        }
+    }
+}

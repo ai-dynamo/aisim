@@ -979,6 +979,10 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
+            // Appended AFTER AfdCombine (schema 31): Qwen3.8-Flash-Next modules.
+            OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
+            OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
+            OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1035,6 +1039,9 @@ pub(crate) mod tests {
                 | OpSpec::AfdFAllGather(_)
                 | OpSpec::AfdFReduceScatter(_)
                 | OpSpec::AfdCombine(_)
+                | OpSpec::Qwen38Qsa(_)
+                | OpSpec::Qwen38Ple(_)
+                | OpSpec::Qwen38Hc(_)
                 | OpSpec::TokenScale(_) => {}
             }
         }
@@ -1164,13 +1171,24 @@ pub(crate) mod tests {
             all_op_variants()
                 .iter()
                 .skip(47)
+                .take(4)
                 .map(index_of)
                 .collect::<Vec<_>>(),
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
+        // Qwen3.8-Flash-Next modules append after the AFD variants.
         assert_eq!(
-            51,
+            all_op_variants()
+                .iter()
+                .skip(51)
+                .map(index_of)
+                .collect::<Vec<_>>(),
+            vec![51, 52, 53],
+            "Qwen3.8 appended indices moved"
+        );
+        assert_eq!(
+            54,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
@@ -1831,13 +1849,13 @@ pub(crate) mod tests {
         let start = bytes.windows(op.len()).position(|x| x == op).unwrap();
         // The baseline v27 P2P op has neither span Option tag nor force-scale-out bool.
         bytes.drain(start + op.len() - 2..start + op.len());
-        for version in [27_u32, 28, 29, 31] {
+        for version in [27_u32, 28, 29, 30, 32] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
             assert!(matches!(
                 EngineSpec::from_bincode(&bytes),
                 Err(AicError::UnsupportedSchemaVersion {
                     got,
-                    expected: 30,
+                    expected: 31,
                     ..
                 }) if got == version
             ));

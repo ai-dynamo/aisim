@@ -48,6 +48,7 @@ _MOE_MODEL_FAMILIES = {
     "QWEN3VL_MOE",
     "GEMMA4MIX",
     "MINIMAXM3",
+    "QWEN38FLASH",
     "STEP3P7",
 }
 
@@ -1010,6 +1011,14 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.fp8
         if kv_cache_algo not in ("fp8", "nvfp4"):
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
+
+    # Qwen3.8-Flash-Next checkpoints declare no KV quantization, and SGLang's
+    # default --kv-cache-dtype auto keeps the model dtype (BF16) for the QSA
+    # cache whatever the expert precision. FP8 KV is an explicit deployment
+    # choice (kvcache_quant_mode=fp8).
+    if architecture == "Qwen4ExpForConditionalGeneration" and kv_cache_algo is None:
+        overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
+        overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
 
     return overrides
 

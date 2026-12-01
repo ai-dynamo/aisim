@@ -1523,9 +1523,10 @@ class KVCacheEstimator:
             resident_weights = weight_memory()
             if resident_weights is not None:
                 weights_bytes = float(resident_weights)
-        if colocated_encoder:
+        if colocated_encoder and not getattr(model, "encoder_weights_resident", False):
             # The language worker loads the vision tower; its weights never enter
-            # the context-op inventory above.
+            # the context-op inventory above (unless the model's own resident
+            # inventory already holds them, as for Qwen3.8-Flash-Next).
             weights_bytes += float(sum(op.get_weights() for op in getattr(model, "encoder_ops", ())))
         activations_bytes = float(memory["activations"]) * _ONE_GIB
         runtime_overhead_bytes = float(memory["others"]) * _ONE_GIB

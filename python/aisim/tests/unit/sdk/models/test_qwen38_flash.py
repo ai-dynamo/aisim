@@ -1,0 +1,286 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3.8-Flash-Next graph, precision, MTP and memory contracts.
+
+The Qwen checkpoints are gated under the Qwen Community License and are not
+vendored; these tests write a synthetic config with the published geometry.
+"""
+
+import json
+from collections import Counter
+
+import pytest
+
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common
+from aisim_core.sdk.config import ModelConfig
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models.qwen38_flash import Qwen38FlashModel, ple_table_rows
+
+pytestmark = pytest.mark.unit
+
+LAYERS = 48
+
+
+def _text_config(**overrides):
+    config = {
+        "hidden_size": 2560,
+        "num_hidden_layers": LAYERS,
+        "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(LAYERS)],
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "partial_rotary_factor": 0.25,
+        "vocab_size": 248320,
+        "max_position_embeddings": 262144,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "mamba_ssm_dtype": "float32",
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "moe_intermediate_size": 640,
+        "shared_expert_intermediate_size": 640,
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 2560,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ngram_vocab_size_base": 20_000_000,
+        "make_ngram_vocab_size_divisible_by": 128,
+        "mtp_num_hidden_layers": 1,
+        "mtp": {"layer_types": ["full_attention"], "num_hidden_layers": 1},
+        "rms_norm_eps": 1e-6,
+    }
+    config.update(overrides)
+    return config
+
+
+VISION = {
+    "depth": 2,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_heads": 4,
+    "out_hidden_size": 2560,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2,
+    "in_channels": 3,
+    "num_position_embeddings": 2304,
+    "hidden_act": "gelu_pytorch_tanh",
+    "deepstack_visual_indexes": [],
+}
+
+FP8_QUANT = {
+    "quant_method": "fp8",
+    "activation_scheme": "dynamic",
+    "weight_block_size": [128, 128],
+    "modules_to_not_convert": [
+        "lm_head",
+        "model.language_model.embed_tokens",
+        *[f"model.language_model.layers.{i}.linear_attn.in_proj_qkv" for i in range(LAYERS)],
+        *[f"model.language_model.layers.{i}.self_attn.q_proj" for i in range(LAYERS)],
+        *[f"model.language_model.layers.{i}.mlp.shared_expert.gate_proj" for i in range(LAYERS)],
+        *[f"model.language_model.layers.{i}.mlp.gate" for i in range(LAYERS)],
+    ],
+}
+
+# Synthetic ModelOpt NVFP4 layout: experts quantized; attention, GDN, shared
+# experts and the whole MTP head excluded.
+NVFP4_RADIX_QUANT = {
+    "quant_method": "modelopt",
+    "quant_algo": "NVFP4",
+    "config_groups": {"group_0": {"targets": ["Linear"]}},
+    "ignore": ["mtp.*", "*.self_attn.*", "*.linear_attn.*", "*.mlp.shared_expert.*", "lm_head"],
+}
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    def write(quant=FP8_QUANT, text=None, vision=VISION, name="ckpt"):
+        path = tmp_path / name
+        path.mkdir()
+        config = {
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "model_type": "qwen4_exp",
+            "text_config": text or _text_config(),
+        }
+        if vision is not None:
+            config["vision_config"] = vision
+        if quant is not None:
+            config["quantization_config"] = quant
+        (path / "config.json").write_text(json.dumps(config))
+        return str(path)
+
+    return write
+
+
+def build(path, tp=2, ep=1, nextn=0, **kwargs):
+    moe_tp = tp // ep
+    config = ModelConfig(tp_size=tp, moe_tp_size=moe_tp, moe_ep_size=ep, nextn=nextn, **kwargs)
+    return get_model(path, config, "sglang")
+
+
+def _specs(ops):
+    return [json.loads(op._spec_json()) for op in ops]
+
+
+def _kinds(ops, kind):
+    return [spec[kind] for spec in _specs(ops) if kind in spec]
+
+
+def test_fp8_checkpoint_graph_replaces_attention_norms_and_adds_modules(checkpoint):
+    model = build(checkpoint(), tp=2)
+    assert isinstance(model, Qwen38FlashModel)
+    assert model.model_family == "QWEN38FLASH"
+    names = {op._name for op in model.context_ops}
+    for removed in ("context_attention", "context_qkv_gemm", "context_proj_gemm", "context_gdn_norm"):
+        assert removed not in names
+    assert not any(name.endswith("_ffn_norm") for name in names)
+    (qsa,) = _kinds(model.context_ops, "Qwen38Qsa")
+    assert qsa["scale_factor"] == 12 and qsa["is_context"] and qsa["role"] == "target"
+    assert (qsa["num_heads"], qsa["num_kv_heads"], qsa["head_dim"], qsa["tp_size"]) == (24, 2, 256, 2)
+    assert qsa["indexer_dtype"] == "bfloat16" and qsa["kv_cache_dtype"] == "bfloat16"
+    # Routed experts FP8 block; everything the checkpoint excludes stays BF16.
+    assert model.config.moe_quant_mode == common.MoEQuantMode.fp8_block
+    assert model._projection_gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    assert model._shared_expert_gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    gdn = [op for op in model.context_ops if op._name.startswith("context_gdn_") and "GDN" in type(op).__name__]
+    assert {op._mamba_ssm_dtype for op in gdn} == {"float32"}
+    (ple,) = _kinds(model.context_ops, "Qwen38Ple")
+    assert ple["placement"] == "pinned" and ple["table_dtype"] == "float8_e4m3fn"
+    assert ple["table_rows"] == 320_001_536
+
+
+def test_hyper_connection_sites_follow_norm_fusion(checkpoint):
+    path = checkpoint()
+    fused = Counter()
+    for spec in _kinds(build(path, tp=2, ep=1).generation_ops, "Qwen38Hc"):
+        fused[spec["role"]] += spec["scale_factor"]
+    # 2 reads and 2 writes per layer plus the final mix. The stack's first
+    # read and the PLE layer's attention read are not prenormalized.
+    assert fused == {"mix": 2, "mix_prenormed": 2 * LAYERS - 1, "combine_and_normalize": 2 * LAYERS}
+    unfused = Counter()
+    for spec in _kinds(build(path, tp=2, ep=2).generation_ops, "Qwen38Hc"):
+        unfused[spec["role"]] += spec["scale_factor"]
+    assert unfused == {"mix": 2 * LAYERS + 1, "combine": 2 * LAYERS}
+
+
+def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
+    model = build(checkpoint(), tp=2, nextn=3)
+    # No uniform Qwen3.5 layer scaling.
+    (qsa,) = [s for s in _kinds(model.generation_ops, "Qwen38Qsa") if s["name"] == "generation_qsa"]
+    assert qsa["scale_factor"] == 12
+    draft = [spec for spec in _specs(model.generation_ops) if json.dumps(spec).count('"draft_mtp_') > 0]
+    extend_qsa = [s["Qwen38Qsa"] for s in draft if "Qwen38Qsa" in s]
+    assert extend_qsa == [dict(extend_qsa[0], role="target", scale_factor=1.0)]
+    decodes = [s["TokenScale"] for s in draft if "TokenScale" in s and "Qwen38Qsa" in s["TokenScale"]["op"]]
+    (decode,) = decodes
+    assert (decode["numerator"], decode["denominator"]) == (1, 4)
+    assert decode["op"]["Qwen38Qsa"]["role"] == "mtp_draft"
+    assert decode["op"]["Qwen38Qsa"]["scale_factor"] == 2
+    # The MTP experts of the FP8 checkpoint are FP8 block (the routed MoE
+    # sits inside the decode shared/routed overlap).
+    assert model._mtp_moe_quant == common.MoEQuantMode.fp8_block
+    overlap = [op for op in model.generation_ops if op._name == "draft_mtp_extend_moe_overlap"]
+    assert len(overlap) == 1 and '"quant_mode":"fp8_block"' in overlap[0]._spec_json().replace(" ", "")
+    # Draft prefill extends over the prompt.
+    assert any(op._name == "draft_mtp_prefill_qsa" for op in model.context_ops)
+
+
+def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):
+    text = _text_config(ple_embedding_dtype="float8_e4m3fn")
+    model = build(checkpoint(quant=NVFP4_RADIX_QUANT, text=text), tp=1, nextn=3)
+    assert model.config.moe_quant_mode == common.MoEQuantMode.nvfp4
+    assert model._mtp_moe_quant == common.MoEQuantMode.bfloat16
+    assert model._projection_gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    (ple,) = _kinds(model.context_ops, "Qwen38Ple")
+    assert ple["table_dtype"] == "float8_e4m3fn"
+
+
+def test_kv_and_state_memory(checkpoint):
+    model = build(checkpoint(), tp=2)
+    # 12 QSA layers x (2 x 1 KV head x 256 x 2 B + 128 x 2 B / 4).
+    assert model._qsa_kv_bytes_per_token() == 12 * (1024 + 64)
+    assert model.get_kvcache_bytes_per_sequence(1000) - model.get_kvcache_bytes_per_sequence(0) == 1000 * 13056
+    with_mtp = build(checkpoint(name="mtp"), tp=2, nextn=3)
+    assert with_mtp._qsa_kv_bytes_per_token() == 13 * (1024 + 64)
+    # GDN state: 36 layers x (24 v heads x 128 x 128 x 4 B + conv (2*2048+6144)/2 x 3 x 2 B).
+    gdn = 36 * (24 * 128 * 128 * 4 + (2 * 2048 + 6144) // 2 * 3 * 2)
+    assert model._gdn_state_bytes_per_request() == gdn
+    # PLE conv state: 4 x 2560 channels x 9 (conv 4, dilation 3) x 2 B + n-gram context.
+    assert model._ple_state_bytes_per_request() == 4 * 2560 * 9 * 2 + 16
+    # Pending QSA ring: ratio x (12 layers x 128 x 2 B + 3 x 8 B RoPE).
+    assert model._qsa_state_bytes_per_request() == 4 * (12 * 128 * 2 + 24)
+
+
+def test_pinned_ple_table_stays_off_device_and_vision_is_resident(checkpoint):
+    model = build(checkpoint(), tp=2)
+    table = (320_001_536 // 2) * 160  # FP8, 16 heads x 160 values per row
+    assert model.ple_host_table_bytes() == table
+    (ple,) = [op for op in model.context_ops if op._name.startswith("context_ple_")]
+    assert ple.get_weights() < 1e8
+    encoder = sum(op.get_weights() for op in model.encoder_ops)
+    assert encoder > 0
+    target = sum(op.get_weights() for op in model.context_ops)
+    assert model.get_resident_weights_bytes() == pytest.approx(target + encoder)
+    assert model.encoder_weights_resident
+
+
+def test_ple_table_rows_follow_the_per_head_primes():
+    cfg = common.Qwen38FlashConfig(
+        layer_types=(),
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=48,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        ngram_vocab_size_base=100,
+        heads_per_ngram=2,
+        make_ngram_vocab_size_divisible_by=8,
+    )
+    # Primes after 99: 101, 103, 107, 109 | 113, 127, 131, 137.
+    assert ple_table_rows(cfg, 0) == 424  # 420 padded to 8
+    assert ple_table_rows(cfg, 1) == 512  # 508 padded to 8
+
+
+def test_unsupported_topologies_fail_explicitly(checkpoint):
+    path = checkpoint()
+    with pytest.raises(NotImplementedError, match="SGLang"):
+        get_model(path, ModelConfig(tp_size=2, moe_tp_size=2), "vllm")
+    with pytest.raises(NotImplementedError, match="data-parallel"):
+        get_model(path, ModelConfig(tp_size=1, attention_dp_size=2, moe_tp_size=1, moe_ep_size=2), "sglang")
+    with pytest.raises(NotImplementedError, match="BF16"):
+        build(path, tp=2, gemm_quant_mode=common.GEMMQuantMode.fp8_block)
+
+
+@pytest.mark.parametrize("nextn", [0, 3])
+def test_canonical_sol_constructor_prices_prefill_and_decode(checkpoint, nextn):
+    config = ForwardPassPerfModelConfig(
+        model=checkpoint(),
+        system="b200_sxm",
+        backend="sglang",
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        nextn=nextn,
+        database_mode="SOL",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        prefill = model.static_phase_latency(batch_size=1, input_tokens=4096, output_tokens=2, prefill=True)
+        decode = model.static_phase_latency(batch_size=8, input_tokens=8192, output_tokens=2, prefill=False)
+        assert prefill > 0 and decode > 0
+    finally:
+        model.close()

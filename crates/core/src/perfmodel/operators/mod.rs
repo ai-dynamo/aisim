@@ -68,3 +68,4 @@ pub use wideep_mla::{WideEpContextMlaOp, WideEpGenerationMlaOp};
 
 pub mod glm53flash;
 pub use glm53flash::{Glm53AttentionOp, Glm53FfnOp, Glm53MhcOp, Glm53PrimitiveOp, Glm53RouterOp};
+pub mod qwen38;

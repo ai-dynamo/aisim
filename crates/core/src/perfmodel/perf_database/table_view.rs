@@ -819,6 +819,14 @@ fn view_gdn_like(
     let mut root = ViewNode::branch();
     let found = fold_sources(sources, |ctx| {
         let r = ctx.reader;
+        // The raw GDN view keeps its historical untyped key, which is FP32
+        // state: rows typed with another `mamba_ssm_dtype` never enter it.
+        if alias && r.col_optional("mamba_ssm_dtype").is_some() {
+            let dtype = str_cell_or_empty(ctx, "mamba_ssm_dtype")?;
+            if dtype != "float32" {
+                return Ok(());
+            }
+        }
         let raw_ks = str_cell_or_empty(ctx, "kernel_source")?;
         // The alias map is the query loader's (state_space.rs) — one home
         // for the sglang decode-kernel rename drift.

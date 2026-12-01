@@ -452,6 +452,66 @@ impl Availability<'_> {
         )))
     }
 
+    /// SILICON rule for the Qwen3.8-Flash-Next modules: the exact-runtime
+    /// table must hold rows for the op's key (QSA/PLE) or this architecture's
+    /// hyper-connection role (HC). Other models' rows never count.
+    fn qwen38_silicon(&mut self, op: &Op) -> Result<(), AicError> {
+        use crate::operators::qwen38::ARCHITECTURE;
+        use crate::perf_database::qwen38::BASENAME;
+        let module_file = || {
+            self.db
+                .qwen38
+                .primary_path()
+                .is_some_and(|path| path.is_file())
+        };
+        let (covered, what) = match op {
+            Op::Qwen38Hc(o) => (
+                self.db.mhc.has_architecture_rows(
+                    ARCHITECTURE,
+                    &o.role,
+                    o.hc_count,
+                    o.hidden_size,
+                )?,
+                format!(
+                    "{ARCHITECTURE} mhc_module_perf rows for role {} (hc_count={}, hidden_size={})",
+                    o.role, o.hc_count, o.hidden_size
+                ),
+            ),
+            Op::Qwen38Qsa(o) => (
+                module_file() && self.db.qwen38.covers_qsa(o)?,
+                format!(
+                    "{BASENAME} QSA rows for {} (role={}, tp_size={}, is_context={}, \
+                     kv_cache_dtype={}, indexer_dtype={})",
+                    o.name,
+                    o.role,
+                    o.tp_size,
+                    o.is_context,
+                    o.kv_cache_dtype.mapping().name,
+                    o.indexer_dtype
+                ),
+            ),
+            Op::Qwen38Ple(o) => (
+                module_file() && self.db.qwen38.covers_ple(o)?,
+                format!(
+                    "{BASENAME} PLE rows for {} (tp_size={}, is_context={}, table_dtype={})",
+                    o.name, o.tp_size, o.is_context, o.table_dtype
+                ),
+            ),
+            _ => return Ok(()),
+        };
+        if covered {
+            Ok(())
+        } else {
+            Err(AicError::PerfDatabase(format!(
+                "Qwen3.8-Flash-Next SILICON has no {what} on the exact runtime {}/{} under {}; \
+                 earlier-version and cross-backend module tables are not admitted",
+                self.db.backend,
+                self.db.version,
+                self.db.data_root.display(),
+            )))
+        }
+    }
+
     fn glm53_silicon(&mut self, op: &Op) -> Result<(), AicError> {
         use Op::*;
         let (name, measured) = match op {
@@ -784,6 +844,14 @@ impl Availability<'_> {
                     _ => Ok(()),
                 }
             }
+            Qwen38Qsa(_) | Qwen38Ple(_) | Qwen38Hc(_) => match self.db.database_mode {
+                DatabaseMode::Silicon => self.qwen38_silicon(op),
+                DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented(format!(
+                    "Qwen3.8-Flash-Next {} has no empirical anchor",
+                    op.name()
+                ))),
+                _ => Ok(()),
+            },
             Dsv41Attention(_) | Dsv41Mhc(_) | Dsv41Engram(_) | Dsv41Linear(_) => {
                 match self.db.database_mode {
                     DatabaseMode::Silicon => self.any(&["dsv41_module_perf.parquet"]),

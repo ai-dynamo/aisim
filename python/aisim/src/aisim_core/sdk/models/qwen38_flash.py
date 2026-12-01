@@ -1,0 +1,494 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3.8-Flash-Next (``Qwen4ExpForConditionalGeneration``) text graph for SGLang.
+
+Execution boundaries follow sgl-project/sglang v0.5.23
+(297e54fd105e974cdf401e5b4d20253a22c16f90, Apache-2.0):
+``srt/models/qwen4_exp.py``, ``srt/models/qwen4_exp_mtp.py``,
+``srt/layers/hyperconnection.py`` and ``srt/layers/attention/qsa/``.
+
+Relative to Qwen3.5 (whose GDN and MoE blocks are reused unchanged):
+
+* full-attention layers are QSA modules (projections, indexer, sparse GQA
+  attention, output gate) priced by ``qwen38_module_perf``;
+* the per-layer RMSNorms are replaced by gated hyper-connections over
+  ``hc_count`` residual streams (a read ``mix`` and a write ``combine`` around
+  every attention/linear and MLP block, plus one final ``mix``), priced by
+  this architecture's ``mhc_module_perf`` rows;
+* the layers in ``ple_layer_ids`` add a per-layer n-gram embedding (PLE). Its
+  table is offloaded to pinned host memory by default for a BF16 model on
+  CUDA (``arg_groups/model_overrides/qwen4_exp.py``); the host gather is
+  prefetched during the previous layer and is not priced;
+* the MTP head is one QSA + MoE layer with hyper-connections and no PLE. Each
+  speculative round runs one draft extend over the verified width and
+  ``nextn - 1`` single-token draft decodes (``speculative/eagle_worker_v2.py``
+  ``draft`` and ``_draft_extend_for_decode``); the decodes reuse the target
+  top-k and skip the indexer (``qwen4_exp.py`` ``_compute_qsa_topk_indices``).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+
+import aisim_core._native as core
+import aisim_core.sdk.operations as ops
+from aisim_core.sdk import common
+from aisim_core.sdk.models.base import register_model
+from aisim_core.sdk.models.helpers import quant_exclude_patterns
+from aisim_core.sdk.models.qwen35 import Qwen35Model
+from aisim_core.sdk.utils import _get_language_quantization_config
+
+# SGLang defaults the PLE table to pinned host memory for a BF16 model on CUDA.
+DEFAULT_PLE_PLACEMENT = "pinned"
+
+# Qwen3.5 per-layer ops the Qwen3.8 layer does not run: its RMSNorms live in
+# the hyper-connections, and full attention is one QSA module.
+_REPLACED_SUFFIXES = (
+    "_gdn_norm",
+    "_full_attn_norm",
+    "_qkv_gemm",
+    "_attention",
+    "_proj_gemm",
+    "_ffn_norm",
+)
+
+
+def _native(kind: str, **values):
+    return core.op_from_spec_json(json.dumps({kind: values}))
+
+
+def _is_prime(value: int) -> bool:
+    if value < 2:
+        return False
+    if value % 2 == 0:
+        return value == 2
+    divisor = 3
+    while divisor * divisor <= value:
+        if value % divisor == 0:
+            return False
+        divisor += 2
+    return True
+
+
+def ple_table_rows(cfg: common.Qwen38FlashConfig, ple_layer_index: int) -> int:
+    """Padded rows of one PLE layer's n-gram table.
+
+    Head ``h`` of PLE layer ``i`` holds the ``(i * heads + h + 1)``-th prime
+    after ``ngram_vocab_size_base - 1`` rows; the layer total is padded to
+    ``make_ngram_vocab_size_divisible_by`` (sglang ``Qwen4ExpPLEEmbedding.
+    _build_head_vocab_and_offsets``).
+    """
+    heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+    prime = cfg.ngram_vocab_size_base - 1
+    skip = ple_layer_index * heads
+    total = 0
+    for index in range(skip + heads):
+        prime += 1
+        while not _is_prime(prime):
+            prime += 1
+        if index >= skip:
+            total += prime
+    multiple = cfg.make_ngram_vocab_size_divisible_by
+    return math.ceil(total / multiple) * multiple
+
+
+def _ple_table_dtype(cfg: common.Qwen38FlashConfig, raw_config: dict) -> str:
+    """SGLang ``_ple_table_is_fp8``: declared by config, an FP8 checkpoint, or
+    a ModelOpt MIXED_PRECISION FP8 entry for the n-gram table."""
+    if cfg.ple_embedding_dtype == "float8_e4m3fn":
+        return "float8_e4m3fn"
+    quant = _get_language_quantization_config(raw_config)
+    quant = quant if isinstance(quant, dict) else {}
+    if str(quant.get("quant_method", "")).lower() == "fp8":
+        return "float8_e4m3fn"
+    hf_quant = raw_config.get("hf_quant_config")
+    layer_maps = [quant.get("quantized_layers")]
+    if isinstance(hf_quant, dict) and isinstance(hf_quant.get("quantization"), dict):
+        layer_maps.append(hf_quant["quantization"].get("quantized_layers"))
+    for layer_map in layer_maps:
+        if not isinstance(layer_map, dict):
+            continue
+        for target, metadata in layer_map.items():
+            algo = metadata.get("quant_algo") if isinstance(metadata, dict) else metadata
+            if "ngram_embedding" in str(target) and str(algo).upper() == "FP8":
+                return "float8_e4m3fn"
+    return "bfloat16"
+
+
+def _mtp_moe_quant_mode(raw_config: dict, default: common.MoEQuantMode) -> common.MoEQuantMode:
+    """MTP routed-expert precision of the checkpoint.
+
+    RadixArk NVFP4 excludes ``mtp.*`` (BF16); nvidia NVFP4 lists the MTP experts
+    as FP8_BLOCK_SCALES; the Qwen FP8 checkpoint block-quantizes every expert.
+    """
+    for pattern in quant_exclude_patterns(raw_config):
+        p = str(pattern)
+        if p in ("mtp.*", "model.mtp.*") or (p.startswith("mtp.layers") and "experts" in p):
+            return common.MoEQuantMode.bfloat16
+    quant = _get_language_quantization_config(raw_config)
+    quant = quant if isinstance(quant, dict) else {}
+    hf_quant = raw_config.get("hf_quant_config")
+    layer_maps = [quant.get("quantized_layers")]
+    if isinstance(hf_quant, dict) and isinstance(hf_quant.get("quantization"), dict):
+        layer_maps.append(hf_quant["quantization"].get("quantized_layers"))
+    for layer_map in layer_maps:
+        if not isinstance(layer_map, dict):
+            continue
+        for target, metadata in layer_map.items():
+            if str(target).startswith("mtp.") and str(target).endswith("mlp.experts"):
+                algo = str(metadata.get("quant_algo") if isinstance(metadata, dict) else metadata).upper()
+                if algo == "FP8_BLOCK_SCALES":
+                    return common.MoEQuantMode.fp8_block
+                if algo == "NVFP4":
+                    return common.MoEQuantMode.nvfp4
+    if str(quant.get("quant_method", "")).lower() == "fp8" and quant.get("weight_block_size"):
+        return common.MoEQuantMode.fp8_block
+    return default
+
+
+@register_model("QWEN38FLASH")
+class Qwen38FlashModel(Qwen35Model):
+    """Text-only Qwen3.8-Flash-Next on SGLang (QSA + GDN + MoE + HC + PLE + MTP)."""
+
+    def __init__(self, *args, raw_config: dict | None = None, backend_name: str, **kwargs) -> None:
+        if backend_name != common.BackendName.sglang.value:
+            raise NotImplementedError("Qwen3.8-Flash-Next is modeled for the SGLang backend only")
+        self._qwen38_raw_config = raw_config or {}
+        super().__init__(*args, raw_config=raw_config, backend_name=backend_name, **kwargs)
+
+    # Qwen35Model.__init__ builds the graphs; these hooks run inside it.
+    def _qwen38_setup(self) -> None:
+        if getattr(self, "_qwen38_ready", False):
+            return
+        cfg = self.extra_params
+        if not isinstance(cfg, common.Qwen38FlashConfig):
+            raise TypeError("Qwen38FlashModel requires Qwen38FlashConfig extra_params")
+        model_config = self.config
+        if (
+            model_config.pp_size != 1
+            or model_config.cp_size != 1
+            or model_config.attention_dp_size != 1
+            or model_config.moe_backend is not None
+        ):
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next is modeled with TP attention (DP=PP=CP=1) and the standard "
+                "local-expert MoE; data-parallel attention, PP, CP and DeepEP/large-EP are not supported"
+            )
+        if self._nextn and cfg.mtp_num_hidden_layers != 1:
+            raise NotImplementedError("Qwen3.8-Flash-Next MTP is modeled for the 1-layer NEXTN head")
+        if self._projection_gemm_quant_mode != common.GEMMQuantMode.bfloat16:
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next attention, GDN and hyper-connection projections are BF16 in every "
+                "supported checkpoint; got projection quant mode "
+                f"{self._projection_gemm_quant_mode.name}"
+            )
+        kv = model_config.kvcache_quant_mode
+        if kv not in (common.KVCacheQuantMode.bfloat16, common.KVCacheQuantMode.fp8):
+            raise NotImplementedError("Qwen3.8-Flash-Next QSA KV cache must be BF16 or FP8")
+        self._ple_placement = DEFAULT_PLE_PLACEMENT
+        self._qsa_indexer_dtype = "bfloat16"
+        self._ple_dtype = _ple_table_dtype(cfg, self._qwen38_raw_config)
+        self._mtp_moe_quant = _mtp_moe_quant_mode(self._qwen38_raw_config, model_config.moe_quant_mode)
+        # Hyper-connection norm fusion (``combine_and_normalize`` feeding the
+        # next ``mix``) runs only without DP/CP/EP or an all-to-all backend
+        # (qwen4_exp.py ``hc_norms``).
+        self._hc_fused = model_config.moe_ep_size == 1
+        # MTP draft cost is modeled explicitly below (draft_* ops), not by
+        # Qwen3.5's uniform per-layer scaling.
+        self._mtp_scale_factor = 1.0
+        self._qwen38_ready = True
+
+    @property
+    def activation_hidden_size(self) -> int:
+        return self.extra_params.hc_count * self._hidden_size
+
+    # ------------------------------------------------------------------
+    # Module ops
+    # ------------------------------------------------------------------
+
+    def _qsa(self, name: str, count: float, context: bool, role: str = "target"):
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        return _native(
+            "Qwen38Qsa",
+            name=name,
+            scale_factor=float(count),
+            is_context=context,
+            role=role,
+            tp_size=self.config.tp_size,
+            hidden_size=self._hidden_size,
+            num_heads=self._num_heads,
+            num_kv_heads=self._num_kv_heads,
+            head_dim=self._head_size,
+            indexer_n_heads=cfg.indexer_n_heads,
+            indexer_head_dim=cfg.indexer_head_dim,
+            indexer_budget=cfg.indexer_budget,
+            indexer_compress_ratio=cfg.indexer_compress_ratio,
+            kv_cache_dtype=self.config.kvcache_quant_mode.name,
+            indexer_dtype=self._qsa_indexer_dtype,
+            projection_quant_mode="bfloat16",
+        )
+
+    def _hc(self, name: str, count: float, role: str):
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        return _native(
+            "Qwen38Hc",
+            name=name,
+            scale_factor=float(count),
+            role=role,
+            hidden_size=self._hidden_size,
+            hc_count=cfg.hc_count,
+            hc_lowrank=cfg.hc_lowrank,
+        )
+
+    def _hc_sites(self, prefix: str, blocks: float, final_mixes: float, plain_reads: float) -> list:
+        """Hyper-connection call sites: a read and a write around each of
+        ``blocks`` wrapped blocks (two per decoder layer) plus ``final_mixes``
+        stream collapses.
+
+        Fused serving prenormalizes every read except ``plain_reads`` (a
+        stack's first read and each PLE layer's attention read), and every
+        write normalizes for the next read. Unfused serving uses plain reads
+        and writes.
+        """
+        mixes = blocks + final_mixes
+        if not self._hc_fused:
+            return [
+                self._hc(f"{prefix}_hc_mix", mixes, "mix"),
+                self._hc(f"{prefix}_hc_combine", blocks, "combine"),
+            ]
+        plain = min(mixes, plain_reads)
+        sites = [self._hc(f"{prefix}_hc_mix", plain, "mix")]
+        if mixes > plain:
+            sites.append(self._hc(f"{prefix}_hc_mix_prenormed", mixes - plain, "mix_prenormed"))
+        sites.append(self._hc(f"{prefix}_hc_combine_and_normalize", blocks, "combine_and_normalize"))
+        return sites
+
+    def _ple_ops(self, prefix: str, context: bool) -> list:
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        result = []
+        for index, layer in enumerate(cfg.ple_layer_ids):
+            result.append(
+                _native(
+                    "Qwen38Ple",
+                    name=f"{prefix}_ple_{layer}",
+                    scale_factor=1.0,
+                    is_context=context,
+                    tp_size=self.config.tp_size,
+                    hidden_size=self._hidden_size,
+                    embed_dim=cfg.ple_embed_dim,
+                    hc_count=cfg.hc_count,
+                    ngram_size=cfg.ngram_size,
+                    heads_per_ngram=cfg.heads_per_ngram,
+                    conv_kernel=cfg.ple_conv_kernel_size,
+                    table_rows=ple_table_rows(cfg, index),
+                    table_dtype=self._ple_dtype,
+                    placement=self._ple_placement,
+                )
+            )
+        return result
+
+    def _qwen38_ops(self, phase: str, base_ops: list) -> list:
+        """Rewrite Qwen3.5's phase graph into the Qwen3.8 layer stack."""
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        context = phase == "context"
+        counts = self._count_layer_types()
+        replaced = {f"{phase}{suffix}" for suffix in _REPLACED_SUFFIXES}
+        result = []
+        for op in base_ops:
+            name = op._name
+            if name in replaced or name.endswith("_ffn_norm"):
+                if name == f"{phase}_attention":
+                    result.append(self._qsa(f"{phase}_qsa", counts["full"], context))
+                continue
+            result.append(op)
+            if name == f"{phase}_embedding_ar":
+                # The embedding is widened to hc_count streams; PLE layers add
+                # their n-gram embedding to the streams before their read.
+                result.extend(self._ple_ops(phase, context))
+                result.extend(
+                    self._hc_sites(
+                        phase,
+                        2 * self._num_layers,
+                        final_mixes=1,
+                        plain_reads=1 + len(cfg.ple_layer_ids),
+                    )
+                )
+        return result
+
+    # ------------------------------------------------------------------
+    # MTP (NEXTN) draft
+    # ------------------------------------------------------------------
+
+    def _mtp_layer_ops(self, prefix: str, context: bool, role: str, count: int) -> list:
+        """``count`` forwards of the MTP head: input fusion, one QSA + MoE
+        layer with hyper-connections, the final stream mix and the shared LM
+        head."""
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        h = self._hidden_size
+        tp = self.config.tp_size
+        bf16 = common.GEMMQuantMode.bfloat16
+        workload = (
+            self.config.workload_distribution + "_1.2"
+            if self.config.workload_distribution == "power_law"
+            else self.config.workload_distribution
+        )
+        layer = [
+            # fc_embedding on the token embedding and fc_hidden on each of the
+            # hc_count streams (qwen4_exp_mtp.py ``_fuse_residual_linear_shared``).
+            ops.GEMM(f"{prefix}_fc_embedding_gemm", count, h, h, bf16),
+            self._token_scaled(ops.GEMM(f"{prefix}_fc_hidden_gemm", count, h, h, bf16), cfg.hc_count, 1),
+            *self._hc_sites(prefix, 2 * count, final_mixes=count, plain_reads=count),
+            self._qsa(f"{prefix}_qsa", count, context, role=role),
+            ops.CustomAllReduce(f"{prefix}_qsa_ar", count, h, tp),
+        ]
+        ffn = self._ffn_context_ops if context else self._ffn_generation_ops
+        layer += [
+            op
+            for op in ffn(
+                prefix,
+                count,
+                h,
+                tp,
+                self.config.moe_tp_size,
+                self.config.moe_ep_size,
+                self.config.attention_dp_size,
+                self._dense_ffn_gemm_quant_mode,
+                self._shared_expert_gemm_quant_mode,
+                self._mtp_moe_quant,
+                workload,
+                cfg,
+            )
+            if not op._name.endswith("_ffn_norm")
+        ]
+        layer.append(ops.GEMM(f"{prefix}_logits_gemm", count, self._vocab_size // tp, h, bf16))
+        return layer
+
+    @staticmethod
+    def _token_scaled(op, numerator: int, denominator: int):
+        """Price ``op`` at ``numerator / denominator`` of the step's tokens."""
+        return core.op_from_spec_json(
+            json.dumps(
+                {
+                    "TokenScale": {
+                        "op": json.loads(op._spec_json()),
+                        "numerator": int(numerator),
+                        "denominator": int(denominator),
+                    }
+                }
+            )
+        )
+
+    def _mtp_generation_ops(self) -> list:
+        """Per speculative round: one draft extend over the verified width and
+        ``nextn - 1`` single-token draft decodes. The engine prices the
+        generation phase at ``batch * (nextn + 1)`` tokens; draft decodes and
+        draft logits run at ``batch`` tokens."""
+        nextn = int(self._nextn)
+        width = nextn + 1
+        draft = []
+        for op in self._mtp_layer_ops("draft_mtp_extend", context=False, role="target", count=1):
+            # Logits only for each request's last accepted token.
+            draft.append(self._token_scaled(op, 1, width) if op._name.endswith("_logits_gemm") else op)
+        if nextn > 1:
+            decode = self._mtp_layer_ops("draft_mtp_decode", context=False, role="mtp_draft", count=nextn - 1)
+            draft.extend(self._token_scaled(op, 1, width) for op in decode)
+        return draft
+
+    # ------------------------------------------------------------------
+    # Graph construction (called from Qwen35Model.__init__)
+    # ------------------------------------------------------------------
+
+    def _build_context_ops(self) -> None:
+        self._qwen38_setup()
+        super()._build_context_ops()
+        self.context_ops = self._qwen38_ops("context", self.context_ops)
+        if self._nextn:
+            # The draft extends over the prompt after the target prefill.
+            self.context_ops.extend(self._mtp_layer_ops("draft_mtp_prefill", context=True, role="target", count=1))
+
+    def _build_generation_ops(self) -> None:
+        self._qwen38_setup()
+        super()._build_generation_ops()
+        self.generation_ops = self._qwen38_ops("generation", self.generation_ops)
+        if self._nextn:
+            self.generation_ops.extend(self._mtp_generation_ops())
+
+    # ------------------------------------------------------------------
+    # Memory
+    # ------------------------------------------------------------------
+
+    def get_resident_weights_bytes(self) -> float:
+        """Target weights, the MTP head (once) and the vision tower, which
+        SGLang loads for text-only serving unless the checkpoint is
+        language-model-only. The PLE table counts only when resident."""
+        target = sum(op.get_weights() for op in self.context_ops if not op._name.startswith("draft_"))
+        mtp = sum(op.get_weights() for op in self.context_ops if op._name.startswith("draft_"))
+        encoder = 0.0 if self.config.language_only else sum(op.get_weights() for op in self.encoder_ops)
+        return float(target + mtp + encoder)
+
+    @property
+    def encoder_weights_resident(self) -> bool:
+        """The language worker already holds the vision tower (see above),
+        unless it serves the language model only."""
+        return not self.config.language_only
+
+    def ple_host_table_bytes(self) -> float:
+        """Per-rank PLE table bytes outside device memory (pinned host or file)."""
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        if self._ple_placement == "resident":
+            return 0.0
+        width = cfg.ple_embed_dim // ((cfg.ngram_size - 1) * cfg.heads_per_ngram)
+        element = 1 if self._ple_dtype == "float8_e4m3fn" else 2
+        tp = self.config.tp_size
+        return float(
+            sum(math.ceil(ple_table_rows(cfg, i) / tp) * width * element for i in range(len(cfg.ple_layer_ids)))
+        )
+
+    def _qsa_kv_bytes_per_token(self) -> float:
+        """Full K/V plus the compressed indexer key of every QSA layer, plus the
+        MTP layer's draft KV when speculation is on."""
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        tp = self.config.tp_size
+        layers = cfg.layer_types.count("full_attention") + (cfg.mtp_num_hidden_layers if self._nextn else 0)
+        kv_heads = max(1, math.ceil(self._num_kv_heads / tp))
+        full = 2 * kv_heads * self._head_size * self.config.kvcache_quant_mode.value.memory
+        index_bytes = 1 if self._qsa_indexer_dtype == "fp8_e4m3" else 2
+        compressed = cfg.indexer_kv_heads * cfg.indexer_head_dim * index_bytes / cfg.indexer_compress_ratio
+        return layers * (full + compressed)
+
+    def _qsa_state_bytes_per_request(self) -> float:
+        """Pending BF16 indexer keys of the open compression group and their
+        three-axis int64 RoPE positions (qsa_kv_pool.py)."""
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        layers = cfg.layer_types.count("full_attention")
+        return cfg.indexer_compress_ratio * (layers * cfg.indexer_kv_heads * cfg.indexer_head_dim * 2 + 3 * 8)
+
+    def _ple_state_bytes_per_request(self) -> float:
+        """PLE dilated short-conv state (BF16) and the n-gram context
+        (ple_state_pool.py)."""
+        cfg: common.Qwen38FlashConfig = self.extra_params
+        state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
+        conv = len(cfg.ple_layer_ids) * cfg.hc_count * self._hidden_size * state_len * 2
+        return conv + (cfg.ngram_size - 1) * 8
+
+    def get_kvcache_elements_per_token(self) -> int:
+        return math.ceil(self._qsa_kv_bytes_per_token() / self.config.kvcache_quant_mode.value.memory)
+
+    def _fixed_state_bytes_per_request(self) -> float:
+        return (
+            self._gdn_state_bytes_per_request()
+            + self._ple_state_bytes_per_request()
+            + self._qsa_state_bytes_per_request()
+        )
+
+    def get_kvcache_bytes_per_sequence(self, seq_len: int) -> float:
+        return max(0, seq_len) * self._qsa_kv_bytes_per_token() + self._fixed_state_bytes_per_request()
+
+    def get_kvcache_max_tokens(self, kv_budget_bytes: float) -> int:
+        # One request's fixed state, the Qwen3.5 single-pool convention.
+        per_token = self._qsa_kv_bytes_per_token()
+        budget = kv_budget_bytes - self._fixed_state_bytes_per_request()
+        if budget <= 0 or per_token <= 0:
+            return 0
+        return int(budget // per_token)

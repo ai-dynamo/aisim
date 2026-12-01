@@ -1,0 +1,83 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Qwen3.8-Flash-Next text modeling
+
+`Qwen4ExpForConditionalGeneration` (`qwen4_exp`) is modeled for SGLang
+v0.5.23 ([`297e54fd105e974cdf401e5b4d20253a22c16f90`](https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90))
+with attention TP, MoE TP or EP over the same ranks, DP=PP=CP=1 and the
+standard local-expert MoE. The checkpoints are gated under the Qwen Community
+License and are not bundled: pass a local directory or a Hugging Face path.
+
+| Checkpoint | Revision | Routed experts | MTP experts |
+| --- | --- | --- | --- |
+| `Qwen/Qwen3.8-Flash-Next-FP8` | `7fb48d708ca6cd8eeed8f4db0433be18af96984f` | FP8 block 128 | FP8 block |
+| `RadixArk/Qwen3.8-Flash-Next-NVFP4` | `7b719225242aacd3dbd3f9407468c2ee9a9d2594` | NVFP4 | BF16 |
+| `nvidia/Qwen3.8-Flash-Next-NVFP4` | `fc694b54fb0174e0913e6adf86691ef85a4ead47` | NVFP4 | FP8 block |
+
+Attention, Gated DeltaNet (GDN), shared-expert, router and hyper-connection
+projections are BF16 in all three; AISim rejects a projection precision
+override. The PLE n-gram table is FP8 E4M3.
+
+## Layer stack
+
+The 48 decoder layers alternate three GDN layers with one QSA layer. The GDN
+and MoE blocks are Qwen3.5's (`QWEN35` family operations). Qwen3.8 differs in
+four places:
+
+| Component | Execution boundary | Data |
+| --- | --- | --- |
+| QSA attention | One `self_attention` call: fused QKV and output-gate projection, Q/K norm and partial RoPE, the replicated indexer (Q/K projection, compressed-key update, block top-k of `indexer_budget` tokens), sparse GQA attention and `o_proj`. The TP all-reduce is a separate operation. | `qwen38_module_perf.parquet`, component `qsa` |
+| Hyper-connections | A read (`mix`) and a write (`combine`) around every attention, GDN and MLP block, plus one final `mix`. With attention DP, CP and expert parallelism all at 1, serving fuses each write with the next read's norm (`combine_and_normalize`, `mix_prenormed`); the stack's first read and the PLE layer's attention read stay plain. | `mhc_module_perf.parquet` rows with `architecture: Qwen4ExpForConditionalGeneration` |
+| PLE | The forward of each `ple_layer_ids` layer on gathered n-gram rows: projections, grouped norms, gate and the dilated short convolution. | `qwen38_module_perf.parquet`, component `ple` |
+| Norms | The per-layer RMSNorms of Qwen3.5 live inside the hyper-connections and are not priced separately. | — |
+
+The QSA and PLE tables are read only from the exact runtime version: earlier
+versions, declared donors and other backends are not admitted. `SILICON`
+requires rows for each operation's key; `HYBRID` prices a missing key at its
+analytical bound, labeled `sol`; `EMPIRICAL` is unsupported. Within a key,
+utilization is interpolated over the measured batch, prefix and work axes.
+
+SGLang offloads the PLE table to pinned host memory for a BF16 model on CUDA
+and prefetches the next PLE layer's rows on a side stream during the previous
+layer. AISim does not price that gather and keeps the table out of device
+weights (`ple_host_table_bytes()` reports the per-rank host bytes).
+
+## MTP (NEXTN)
+
+With `nextn > 0` the generation graph adds the MTP head explicitly instead of
+Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
+
+- the target layers at the engine's verify width `batch * (nextn + 1)`;
+- one draft extend of the MTP layer (input fusion, hyper-connections, a QSA
+  layer that runs the indexer, the MoE block) at the verify width, with LM-head
+  logits for one token per request;
+- `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reuses
+  the target top-k and skips the indexer (role `mtp_draft`).
+
+The prefill adds one draft extend over the prompt. The MTP layer's weights and
+its KV cache are counted.
+
+## Memory
+
+Per token, each QSA layer (and the MTP layer when `nextn > 0`) stores full K/V
+for its rank's KV heads plus one compressed indexer key per
+`indexer_compress_ratio` tokens. Each request also holds the GDN recurrent and
+convolution state (in the checkpoint's `mamba_ssm_dtype`), the PLE
+convolution state and n-gram context, and the QSA pending-key ring. Speculative
+GDN verification buffers are not counted. The vision tower is loaded for
+text-only serving unless the checkpoint is language-model-only, so its weights
+are resident.
+
+## Limits
+
+- Text only; the vision tower contributes memory, not timing.
+- The serving `--mamba-ssm-dtype`, `--linear-attn-*-backend`,
+  `--ple-offload-embedding` and `--qsa-indexer-dtype` overrides are not yet
+  configuration fields: AISim uses the checkpoint's SSM dtype, the default
+  GDN kernels, pinned PLE placement and the BF16 indexer.
+- QSA and GDN verification are priced as `nextn + 1` decode tokens per request;
+  their shared-KV verify kernels have no width channel.
+- Accuracy has not been measured.
