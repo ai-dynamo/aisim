@@ -252,10 +252,10 @@ def system_spec_sha256(timing_config):
     that a data pin supplies replace the requested ones (``score`` records None when the estimator reports a pin). All
     of those give None.
     """
-    systems = runtime_module("aisim_core.data.systems")
     system, roots = timing_config.get("system"), timing_config.get("systems_paths")
     if not system or not roots or any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
-        return None
+        return None  # decided from the configuration alone: no runtime is needed to say that nothing can be named
+    systems = runtime_module("aisim_core.data.systems")
     paths = [Path(os.path.abspath(os.path.expanduser(root))) / f"{system}.yaml" for root in roots]
     # The native constructor may skip a root whose data is not usable, so the root that built the estimator is not
     # known: the digest is named only when every root that holds the spec holds the same one.

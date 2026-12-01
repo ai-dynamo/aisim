@@ -2352,3 +2352,19 @@ def test_the_command_reads_the_window_and_the_shifted_step_mode_it_is_given(tmp_
     assert by_mode == {"auto": (True, 2), "on": (True, 2), "off": (False, 0)}
     warm = json.loads(score_root(root, monkeypatch, config, "--window", "warmup").read_text())
     assert warm["window"] == "warmup" and list(warm["inputs"]["shards"]) == ["step-capture/seed7/c8/warmup.jsonl.gz"]
+
+
+def test_a_configuration_without_explicit_roots_needs_no_runtime_to_name_no_system_spec(monkeypatch):
+    def missing(name):
+        raise ModuleNotFoundError(f"No module named {name!r}")  # the hosted Pages job installs no AISim package
+
+    monkeypatch.setattr(scorer, "runtime_module", missing)
+    for config in (
+        {},
+        {"system": "h200_sxm"},
+        {"system": "h200_sxm", "systems_paths": ["default"]},
+        {"systems_paths": ["/x"]},
+    ):
+        assert scorer.system_spec_sha256(config) is None
+    with pytest.raises(ModuleNotFoundError):  # explicit roots do need it, to hash the spec they hold
+        scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": ["/x"]})
