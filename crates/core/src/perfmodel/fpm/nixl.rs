@@ -817,7 +817,7 @@ pub(crate) struct NixlIdentity {
     pub(crate) disable_hma: Option<String>,
     pub(crate) measured_mamba: bool,
     pub(crate) recorded_groups: Option<Vec<Value>>,
-    // Each complete raw observation may establish the connector's per-group byte counts.
+    // A measured warm worker can rule out a declared transfer size even if another lacks one.
     pub(crate) raw_transfer_widths: Vec<Vec<u64>>,
     pub(crate) complete_pp1_groups: bool,
     pub(crate) rank_page_size: Option<u64>,
@@ -983,6 +983,20 @@ impl NixlIdentity {
                     && (std::path::Path::new(declared).is_absolute()
                         || std::path::Path::new(actual).is_absolute())
         })
+    }
+
+    pub(crate) fn check_declared_model(&self, declared: Option<&str>) -> Result<(), AicError> {
+        if let (Some(declared), Some(actual)) = (declared, self.model.as_deref())
+            && ![declared, actual]
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case("auto") || id.eq_ignore_ascii_case("unknown"))
+            && !self.accepts_declared_model(declared)
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "grouped timing model ({declared}) must match the observed model ({actual})"
+            )));
+        }
+        Ok(())
     }
 
     fn settings(&mut self, config: &Value, source: &Value) -> Result<(), AicError> {

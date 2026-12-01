@@ -2696,6 +2696,70 @@ def test_grouped_pd_checks_dtype_when_only_one_role_has_runtime_memory(grouped_c
         single(warm=True)
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "identity",
+    [
+        "unbound_other",
+        "bound_other",
+        "mount",
+        "snapshot",
+        "legacy_named",
+        "legacy_absolute",
+    ],
+)
+def test_grouped_pd_binds_selected_model_to_either_worker(grouped_case, tmp_path, monkeypatch, role, identity):
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim.sweeper.config import SearchSpace
+    from aisim.sweeper.search_space import _fpm_parallel_configs
+
+    profile, root = grouped_case
+    monkeypatch.chdir(tmp_path)
+    model = str(tmp_path / "controller/model") if identity == "legacy_absolute" else "org/declared"
+    checkpoint = tmp_path / model
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_bytes((Path(profile["model"]) / "config.json").read_bytes())
+    profile["model"] = model
+    version = "0.32.0"
+    profile = _with_transfer_markers(_with_prefix_evidence(profile, version=version), version=version)
+    measured = profile["deployments"][0]
+    _write_timings(root, {**profile, "deployments": [measured]}, version=version)
+    profile["deployments"] = [dict(deepcopy(measured), worker_type=phase) for phase in ("prefill", "decode")]
+    worker = next(row for row in profile["deployments"] if row["worker_type"] == role)
+    actual = "org/other"
+    source = {}
+    if identity in ("legacy_named", "legacy_absolute"):
+        actual = "/old-worker-mount/model"
+    elif identity in ("mount", "bound_other"):
+        actual = "/cache/checkpoint"
+        source["launch"] = {
+            "identity": {"model": model if identity == "mount" else "org/other"},
+            "deployment": {
+                "executor": "kubernetes",
+                "model_cache": "models:/cache:checkpoint",
+            },
+        }
+    elif identity == "snapshot":
+        revision = "a" * 40
+        actual = f"/cache/models--org--declared/snapshots/{revision}"
+        source["launch"] = {"identity": {"model": model, "model_revision": revision}}
+    source["runtime_settings"] = {"model_config": {"model": actual}}
+    worker["resources"]["runtime_memory"]["provenance"] = json.dumps(source)
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = 1024
+    raw["traffic"]["source"]["input_tokens"] = 128
+    search = _pd_search(profile, root)
+    if identity in ("mount", "snapshot", "legacy_named", "legacy_absolute"):
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+        assert EngineReplayRunnerFactory().create(0).run(spec).metrics["completed_requests"] == 2
+        assert _fpm_parallel_configs(SearchSpace.model_validate(search), "disagg")
+    else:
+        with pytest.raises(ValueError, match="must match the observed model"):
+            CorePredictionConfig.model_validate(raw)
+        with pytest.raises(ValueError, match="must match the observed model"):
+            _fpm_parallel_configs(SearchSpace.model_validate(search), "disagg")
+
+
 @pytest.mark.parametrize(
     "field,initial,changed",
     [

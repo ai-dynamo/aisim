@@ -365,14 +365,7 @@ impl ReplayRoleConfig {
             model_dtype,
             ..NixlIdentity::default()
         };
-        if let (Some(declared), Some(actual)) =
-            (model.filter(known), observed.model.as_deref().filter(known))
-        {
-            ensure!(
-                observed.accepts_declared_model(declared),
-                "grouped timing model ({declared}) must match the observed model ({actual})"
-            );
-        }
+        observed.check_declared_model(model)?;
         observed.model_dtype = source(
             "model_dtype",
             labels.model_dtype.as_deref(),

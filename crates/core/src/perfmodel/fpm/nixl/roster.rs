@@ -1360,6 +1360,10 @@ fn check_stock_cache_plans<'a>(
     Ok(())
 }
 
+fn shared_owners(names: &[Value]) -> Option<BTreeSet<&str>> {
+    names.iter().map(Value::as_str).collect()
+}
+
 fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> {
     let cache = &record["cache"];
     let raw = &record["raw_cache_config"];
@@ -1392,9 +1396,20 @@ fn check_raw_geometry(record: &Value, groups: &[Value]) -> Result<(), AicError> 
             raw.is_object()
                 && raw.get(other).is_none()
                 && match raw.get(owner) {
-                    Some(names) => {
-                        names.as_array().is_some_and(|a| !a.is_empty()) && names == &bound[owner]
-                    }
+                    Some(names) => match (names.as_array(), bound[owner].as_array()) {
+                        (Some(raw), Some(saved)) if !raw.is_empty() && raw.len() == saved.len() => {
+                            if layered {
+                                raw == saved
+                            } else {
+                                // shared_by names alias the same page and have no physical layer position.
+                                shared_owners(raw).is_some_and(|aliases| {
+                                    aliases.len() == raw.len()
+                                        && shared_owners(saved).as_ref() == Some(&aliases)
+                                })
+                            }
+                        }
+                        _ => false,
+                    },
                     None => !complete_plan && fields.iter().any(|key| raw.get(key).is_some()),
                 }
                 && fields.iter().all(|&key| match raw.get(key) {

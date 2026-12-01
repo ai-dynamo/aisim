@@ -1795,6 +1795,36 @@ def test_plan_admits_a_glm_capacity_only_from_the_startup_count(tmp_path, capsys
         assert plan["resources"]["total_kv_size_bytes"] == 495 * 13_516_800
 
 
+def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
+    from aisim.support.plan import check_plan
+
+    # b7bd9b9849589a302c4945b20847b3ea4b186d2a emitted this request, plan and six files.
+    # Rebind its absolute output directory and the checksums of files containing that path.
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/grouped-warm-state"
+    collection = tmp_path / "collection"
+    shutil.copytree(fixture, tmp_path, dirs_exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    old = b"/archived-aisim/collection"
+    new = str(collection).encode()
+    manifest = collection / "support-plan.json"
+    plan = json.loads(manifest.read_bytes().replace(old, new))
+    assert plan["resources"]["request_peak_cache_bytes"] == 1_792
+    for relative, digest in plan["generated_files_sha256"].items():
+        path = collection / relative
+        data = path.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == digest
+        data = data.replace(old, new)
+        path.write_bytes(data)
+        plan["generated_files_sha256"][relative] = hashlib.sha256(data).hexdigest()
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    request = SupportRequest.from_yaml(collection / "request.yaml")
+    check_plan(request, collection)
+    pilot = collection / "predict/pilot.yaml"
+    pilot.write_bytes(pilot.read_bytes() + b"# edited\n")
+    with pytest.raises(ValueError, match="modified"):
+        check_plan(request, collection)
+
+
 def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
     from aisim.support.plan import check_plan
 

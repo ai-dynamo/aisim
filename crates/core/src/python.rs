@@ -4904,7 +4904,7 @@ struct GroupedPdObservation {
 #[pymethods]
 impl GroupedPdObservation {
     #[new]
-    #[pyo3(signature=(role, evidence, row=None, tp_size=None, groups=None, architecture=None, memory=None, scheduler_limits=None))]
+    #[pyo3(signature=(role, evidence, row=None, tp_size=None, groups=None, architecture=None, memory=None, scheduler_limits=None, model=None))]
     fn new(
         role: &str,
         evidence: (&str, Option<&str>, &str),
@@ -4914,6 +4914,7 @@ impl GroupedPdObservation {
         architecture: Option<&str>,
         memory: Option<&str>,
         scheduler_limits: Option<(u64, u64)>,
+        model: Option<&str>,
     ) -> PyResult<Self> {
         let (provenance, dtype, backend) = evidence;
         let select = || {
@@ -4925,6 +4926,7 @@ impl GroupedPdObservation {
                 architecture,
                 Some(role),
             )?;
+            identity.check_declared_model(model)?;
             if let Some(memory) = memory {
                 identity.selected_memory(
                     &serde_json::from_str(memory)
@@ -4996,6 +4998,7 @@ fn grouped_observation_requirement(
         architecture,
         None,
         None,
+        None,
     )?;
     let decode = GroupedPdObservation::new(
         "decode",
@@ -5004,6 +5007,7 @@ fn grouped_observation_requirement(
         tp_size,
         None,
         architecture,
+        None,
         None,
         None,
     )?;
