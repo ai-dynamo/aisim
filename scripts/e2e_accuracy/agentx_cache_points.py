@@ -509,12 +509,25 @@ def hicache_config(args, pools, block):
     return {"num_host_blocks": tokens // block, "write_policy": policy}, bytes_per_token
 
 
-def replay_config(point, *, corpus_path, database_version, model=None, op_data_probe=None, engine_overrides=None):
+def replay_config(
+    point,
+    *,
+    corpus_path,
+    database_version,
+    model=None,
+    op_data_probe=None,
+    engine_overrides=None,
+    serving_host_cpu=None,
+):
     """Replay configuration from the point's resolved settings; raises for what the replay cannot represent.
 
     ``engine_overrides`` adds engine fields the manifests do not carry (kernel lanes, host CPU costs); it may not
-    replace a field this mapping sets.
+    replace a field this mapping sets. ``serving_host_cpu`` is the CPU model of the serving host as the host-cost
+    entries name it: the prediction process then looks the queued tokenizer and unqueued request-path costs up in the
+    pinned host-cost dataset instead of taking explicit ``engine.tokenization`` values.
     """
+    if serving_host_cpu is not None and (not isinstance(serving_host_cpu, str) or not serving_host_cpu.strip()):
+        raise ValueError("serving_host_cpu must be a non-empty CPU model string")
     workload = point["workload"]
     identity, server = workload["point"], workload["server"]
     args = server["effective"]["server_args"]
@@ -611,7 +624,9 @@ def replay_config(point, *, corpus_path, database_version, model=None, op_data_p
         if name in engine:
             raise ValueError(f"The engine override {name!r} would replace a setting the point's manifest sets")
         engine[name] = value
+    host = {} if serving_host_cpu is None else {"serving_host_cpu": serving_host_cpu}
     return {
+        **host,
         "engine": engine,
         "traffic": {
             "source": {
@@ -725,6 +740,7 @@ def run_point(
     engine_overrides=None,
     observed_outputs=True,
     keep_corpus=False,
+    serving_host_cpu=None,
 ):
     """Replay one point in an isolated process and score it against the silicon requests.
 
@@ -749,6 +765,7 @@ def run_point(
         model=model,
         op_data_probe=op_data_probe,
         engine_overrides=engine_overrides,
+        serving_host_cpu=serving_host_cpu,
     )
     directory.mkdir(parents=True, exist_ok=False)
     replay_corpus = {"observed_outputs": False, "corpus_sha256": point["pins"]["corpus"]["sha256"]}
@@ -815,6 +832,7 @@ def run_point(
         "prediction_database_version": database_version,
         "replay_corpus": replay_corpus,
         "engine_overrides": engine_overrides or {},
+        "serving_host_cpu": serving_host_cpu,
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},
         "not_modeled": not_modeled(point["workload"]),
         "runtime_caveat": point["workload"].get("runtime_caveat"),
@@ -854,6 +872,10 @@ def main(argv=None):
             metavar="NAME=JSON",
             help="add an engine field the manifest does not carry; repeatable",
         )
+        command.add_argument(
+            "--serving-host-cpu",
+            help="CPU model of the serving host as the host-cost entries name it; the host-cost lookup then applies",
+        )
         command.add_argument("--output", type=Path, required=True)
         if name == "run":
             command.add_argument("--timeout", type=int, default=7200)
@@ -890,6 +912,7 @@ def main(argv=None):
             model=args.model,
             op_data_probe=args.op_data_probe,
             engine_overrides=overrides,
+            serving_host_cpu=args.serving_host_cpu,
         )
         args.output.write_bytes(canonical(config))
     else:
@@ -905,6 +928,7 @@ def main(argv=None):
             engine_overrides=overrides,
             observed_outputs=not args.trace_outputs,
             keep_corpus=args.keep_corpus,
+            serving_host_cpu=args.serving_host_cpu,
         )
 
 

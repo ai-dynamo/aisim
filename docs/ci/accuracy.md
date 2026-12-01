@@ -269,8 +269,11 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   output exceeds 64 tokens, so an observed length across that threshold changes the session
   structure, as in the AgentX pipeline. `--trace-outputs` replays the recorded lengths
   instead (`config` writes that configuration), and `--keep-corpus` keeps the 570 MB copy. `--engine-set NAME=JSON` (repeatable) adds engine fields the
-  manifest does not carry, such as the kernel lanes or the host CPU costs; it cannot replace a
-  field the mapping sets.
+  manifest does not carry, such as the kernel lanes or explicit host CPU costs; it cannot replace
+  a field the mapping sets. `--serving-host-cpu MODEL` instead names the serving host's CPU model
+  as the host-cost entries spell it (for example `Neoverse-V2` on GB300), so the prediction
+  process looks the queued tokenizer and unqueued request-path costs up in the pinned host-cost
+  dataset.
 - `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
   IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
   their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,

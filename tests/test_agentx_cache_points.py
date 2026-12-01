@@ -973,6 +973,33 @@ def test_engine_overrides_add_fields_but_cannot_replace_a_mapped_one(tmp_path):
             config(point, engine_overrides={name: 1})
 
 
+def test_a_serving_host_cpu_becomes_the_top_level_key_the_prediction_process_looks_host_costs_up_with(tmp_path):
+    point = loaded(tmp_path)
+    assert "serving_host_cpu" not in config(point)
+    assert config(point, serving_host_cpu="Neoverse-V2")["serving_host_cpu"] == "Neoverse-V2"
+    for bad in ("", "  ", 7):
+        with pytest.raises(ValueError, match="non-empty CPU model"):
+            config(point, serving_host_cpu=bad)
+    root = fetched(tmp_path / "again")
+    output = tmp_path / "config.json"
+    cache.main(
+        [
+            "config",
+            "--root",
+            str(root),
+            "--point",
+            "900001",
+            "--database-version",
+            "0.5.23",
+            "--serving-host-cpu",
+            "X",
+            "--output",
+            str(output),
+        ]
+    )
+    assert json.loads(output.read_text())["serving_host_cpu"] == "X"
+
+
 def test_cli_passes_engine_set_values_as_json_and_rejects_others(tmp_path):
     root = fetched(tmp_path / "fetched")
     output = tmp_path / "config.json"
