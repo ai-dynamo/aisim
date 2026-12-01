@@ -467,6 +467,7 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
             pp_size=1,
             moe_tp_size=1,
             moe_ep_size=1,  # Per-request A-replica geometry, not the F-pool width.
+            attention_backend=None if sample.get("attention_backend") == "unknown" else sample.get("attention_backend"),
             kvcache_quant_mode=timing.get("kvcache_quant_mode") or sample.get("kvcache_quant_mode"),
         )
     sample = {**sample, "kv_transfer_bytes_per_token": transfer}

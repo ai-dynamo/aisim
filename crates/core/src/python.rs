@@ -3175,14 +3175,20 @@ fn architecture_requires_state_cache(architecture: &str) -> bool {
     )
 }
 
-/// Fitted timing does not describe persistent memory. Resolve ordinary decoder
-/// families from the SDK registry, including for third-party checkpoint paths.
-fn unregistered_replay_architecture(architecture: &str) -> Result<bool> {
+/// Fitted timing does not describe persistent memory. Unknown decoders and
+/// registered recurrent families require explicit request-state geometry.
+fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> {
     Python::attach(|py| -> PyResult<bool> {
         let families = py
             .import("aisim_core.sdk.common")?
             .getattr("ARCHITECTURE_TO_MODEL_FAMILY")?;
-        Ok(!families.cast::<PyDict>()?.contains(architecture)?)
+        let family: Option<String> = families
+            .cast::<PyDict>()?
+            .get_item(architecture)?
+            .map(|value| value.extract())
+            .transpose()?;
+        Ok(family.is_none()
+            || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")))
     })
     .context("cannot resolve the checkpoint architecture in the SDK model registry")
 }
@@ -3263,7 +3269,7 @@ fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<boo
     }
     if fitted {
         // A nested decoder, when present, owns the text cache.
-        return unregistered_replay_architecture(&architectures[architectures.len() - 1]);
+        return fitted_architecture_requires_state_cache(&architectures[architectures.len() - 1]);
     }
     Ok(false)
 }
@@ -3458,7 +3464,7 @@ fn resolve_role_timing(
         .and_then(|model| model.native_engine());
     let requires_state_cache = if let Some(architecture) = profile_architecture {
         architecture_requires_state_cache(architecture)
-            || (timing.is_fitted() && unregistered_replay_architecture(architecture)?)
+            || (timing.is_fitted() && fitted_architecture_requires_state_cache(architecture)?)
             || native
                 .as_ref()
                 .is_some_and(|engine| engine.requires_explicit_state_cache())
@@ -8670,6 +8676,21 @@ mod tests {
             (
                 "custom-decoder",
                 serde_json::json!({"architectures": ["CustomDecoderForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "registered-mamba",
+                serde_json::json!({"architectures": ["NemotronHForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "registered-recurrent-wrapper",
+                serde_json::json!({"architectures": ["NemotronH_Omni_Reasoning_V3"]}),
+                Some(true),
+            ),
+            (
+                "registered-delta-state",
+                serde_json::json!({"architectures": ["Qwen3_5MoeForCausalLM"]}),
                 Some(true),
             ),
             (

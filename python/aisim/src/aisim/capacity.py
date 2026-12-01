@@ -652,8 +652,15 @@ def estimate_kv_bytes_per_token(
     from aisim_core.sdk.config import validate_parallel_size
 
     validate_parallel_size("dcp_size", dcp_size)
-    estimator = NaiveKVCacheEstimator.from_hf_config(
-        raw_config,
+    # Local checkpoints also own adjacent quantization metadata and path-based
+    # dtype/processor checks. Preserve that reader; Hub documents stay cached.
+    local = Path(model_name).is_dir()
+    estimator_factory = NaiveKVCacheEstimator.from_model_path if local else NaiveKVCacheEstimator.from_hf_config
+    estimator_source = (
+        {"model_path": model_name, "allow_hf_config_download": True} if local else {"hf_config": raw_config}
+    )
+    estimator = estimator_factory(
+        **estimator_source,
         tp_size=tp_size,
         pp_size=pp_size,
         moe_tp_size=1 if moe_tp_size is None else moe_tp_size,
