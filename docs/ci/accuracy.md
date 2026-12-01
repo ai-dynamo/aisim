@@ -192,6 +192,63 @@ the point receipt or, when the receipt has none, from the point's own profile-ph
 acceptance series. Missing measured acceptance continues to fail AgentX evaluation;
 no default acceptance or partial cohort can qualify as a complete campaign.
 
+### InferenceX AgentX points from the private cache
+
+`scripts/e2e_accuracy/agentx_cache_points.py` replays InferenceX AgentX points that the
+private `ai-dynamo/aisim-infx-cache` dataset keeps as raw evidence under
+`data/e2e/inferencex-agentic/<model>/`, instead of as AgentX bundles. It reads the
+dataset's `manifest.json` (schema `aisim.inferencex-agentic-raw/v1`), which lists and pins
+every file, and per point a `workload-manifest.json` (schema
+`aisim.inferencex-agentx-workload/v1`) and the REST `request-timeline.json`. It does not
+touch the AgentX catalog or the published accuracy snapshot.
+
+```bash
+python -m scripts.e2e_accuracy.agentx_cache_points fetch --revision FULL_HF_COMMIT \
+  --output DIR --point POINT_ID
+python -m scripts.e2e_accuracy.agentx_cache_points config --root DIR --point POINT_ID \
+  --database-version OP_DATA_VERSION --output input-config.json
+python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_ID \
+  --database-version OP_DATA_VERSION --output RUN_DIR
+```
+
+- `fetch` requires a full HF commit. It verifies each file's size and sha256 against the
+  manifest, downloads the pinned corpus only if its sha256 and block size match, and writes
+  `fetch-record.json` (revision and manifest sha256). Loading refuses a root without a
+  matching record, and `config` and `run` re-verify the corpus, so a result always names the
+  cache commit, the manifest hash and the corpus it used. The replay derives play
+  namespaces from the file name `traces.jsonl` and each play's line number, so the corpus
+  stays one unmodified file at `DIR/corpus/traces.jsonl`.
+- The replay configuration comes from the settings the SGLang worker resolved at startup
+  (`server.effective`), not from the requested recipe. Lane starts, seed, profile phase and
+  KV pool size come from the same manifest. Parallelism is mapped as tensor `tp_size` with
+  `ep_size` expert parallelism and `tp_size / ep_size` MoE tensor parallelism.
+- Speculative acceptance is the length the benchmark pinned with simulated acceptance
+  (`SGLANG_SIMULATE_ACC_LEN`), minus the bonus token, so it must lie in `[1, depth + 1]`.
+  The point must record `SGLANG_SIMULATE_ACC_METHOD=match-expected`, the only method for
+  which the pinned length is the mean accepted length. A missing or out-of-range length, or
+  another method, fails the point.
+- A point with a setting the replay cannot represent fails before any process starts:
+  HiCache (its host capacity needs the model's KV bytes per token), data or pipeline
+  parallelism, attention data parallelism, and speculation other than a top-1 NEXTN/EAGLE
+  chain. Every other resolved setting that no mapping reads, such as `kv_cache_dtype`,
+  `quantization` or the hybrid-state settings like `mamba_ssm_dtype`, is listed under
+  `not_modeled` in the result.
+- A point may carry `runtime_caveat` (the measured build ran fast paths the reference
+  runtime lacks) and an `acceptance` block (the simulated-acceptance mechanism, the golden
+  curve it came from, and the mean accept length the worker logged). Both are copied into
+  the result so a score is never read without them; `acceptance.pinned_length` must equal
+  the length the replay uses.
+- `--op-data-probe` names one operation table (`{version}` and `{hardware}` expand) that the
+  replay process must find before it starts. The default is none and the replay reports
+  missing data itself; `agentx_predict.py` keeps its reviewed B300 table for bundle configs.
+- `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
+  IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
+  their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,
+  standard error, median) and `request_metrics`' request-mean and quantile errors with
+  bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted. Its `result.json` (schema
+  `aisim.inferencex-agentx-point-result/draft`) is an intermediate record, not the
+  published `aisim-eval/v1` record.
+
 ### Weekly accuracy Slack report
 
 [Accuracy Slack Weekly](../../.github/workflows/accuracy-digest.yml) combines the day's

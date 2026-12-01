@@ -1187,3 +1187,86 @@ def test_publisher_requires_successful_trusted_job_and_exact_driver(
             zipped.writestr(name, content)
     with pytest.raises(ValueError, match="checksum"):
         publisher.prepare(tmp_path, tmp_path / "corrupt")
+
+
+def predict_modules(tmp_path):
+    api = SimpleNamespace(
+        ReplayOutputRequirements=lambda **kwargs: kwargs,
+        CorePredictionConfig=SimpleNamespace(model_validate=lambda value: value),
+        EngineReplayRunnerFactory=lambda: SimpleNamespace(
+            capabilities=lambda: SimpleNamespace(
+                require_compatible=lambda spec: (_ for _ in ()).throw(NotImplementedError("stub capability"))
+            )
+        ),
+    )
+    return {
+        "aisim": api,
+        "aisim_core": SimpleNamespace(),
+        "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
+        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim.replay.dashboard": SimpleNamespace(),
+        "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
+    }
+
+
+def probe_config(tmp_path, **extra):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "engine": {"backend": "sglang", "backend_version": "measured", "hardware": "h200_sxm"},
+                "prediction_database_version": "0.5.23",
+                **extra,
+            }
+        )
+    )
+    return path
+
+
+def test_the_default_operation_data_probe_stays_the_reviewed_b300_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    config = probe_config(tmp_path)
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "database_unavailable"
+    # A table for the config's own hardware does not satisfy the default probe.
+    own = tmp_path / "systems/data/h200_sxm/sparse_attention/sglang/0.5.23/dsa_generation_module_perf.parquet"
+    own.parent.mkdir(parents=True)
+    own.write_bytes(b"h200 table")
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "database_unavailable"
+    reviewed = tmp_path / "systems/data/b300_sxm/sparse_attention/sglang/0.5.23/dsa_generation_module_perf.parquet"
+    reviewed.parent.mkdir(parents=True)
+    reviewed.write_bytes(b"b300 table")
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "replay_capability_unavailable"
+
+
+def test_a_null_probe_leaves_missing_operation_data_to_the_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    outcome = agentx_predict.predict(probe_config(tmp_path, op_data_probe=None), tmp_path)
+    assert outcome["reason"] == "replay_capability_unavailable"  # past the data check, stopped by the stub capability
+
+
+def test_a_named_probe_must_exist_before_the_replay_starts(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    config = probe_config(tmp_path, op_data_probe="{hardware}/gemm/sglang/{version}/gemm_perf.parquet")
+    assert agentx_predict.predict(config, tmp_path)["reason"] == "database_unavailable"
+    table = tmp_path / "systems/data/h200_sxm/gemm/sglang/0.5.23/gemm_perf.parquet"
+    table.parent.mkdir(parents=True)
+    table.write_bytes(b"fixture table")
+    assert (
+        agentx_predict.predict(
+            probe_config(tmp_path, op_data_probe="{hardware}/gemm/sglang/{version}/gemm_perf.parquet"), tmp_path
+        )["reason"]
+        == "replay_capability_unavailable"
+    )
+
+
+@pytest.mark.parametrize(
+    "probe", ["{hardware}/x/{", "{hw}/a", 5, "", "/etc/passwd", "../x/{version}", "a/../b", "a\\b/{version}", ["a"]]
+)
+def test_an_invalid_probe_template_is_refused_with_an_explicit_message(tmp_path, monkeypatch, probe):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    monkeypatch.setattr(agentx_predict, "runtime_module", predict_modules(tmp_path).__getitem__)
+    with pytest.raises(ValueError, match="relative path template"):
+        agentx_predict.predict(probe_config(tmp_path, op_data_probe=probe), tmp_path)
