@@ -119,7 +119,8 @@ def check_system_spec(timing_config, spec_path):
 
     A spec names its data directory after the system (``data_dir: data/h200_sxm``), so a B200 file given for an H200
     cell is caught before its digest enters the prediction identity. The same spec at another path passes; a spec
-    without a ``data_dir`` cannot be checked.
+    without a ``data_dir`` cannot be checked. ``build_record`` additionally compares the digest of the spec with the
+    one the scorer recorded (``system_spec_sha256``), which this name check does not see.
     """
     import yaml
 
@@ -340,6 +341,10 @@ def build_record(
     op_checked = check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
     check_identity(timing_config, manifest["identity"])
     model_config_sha256 = result["inputs"].get("model_config_sha256")
+    resolved_spec = result["inputs"].get("system_spec_sha256")
+    if resolved_spec is not None and resolved_spec != spec_sha256:
+        # the prediction identity pins the supplied spec, which must be the file the estimator read
+        raise ValueError(f"--system-spec ({spec_sha256}) is not the system spec the scorer resolved ({resolved_spec})")
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
         raise ValueError("no scoreable forward-pass cases in the scorer rows")

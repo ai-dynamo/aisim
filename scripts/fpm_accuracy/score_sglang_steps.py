@@ -168,6 +168,23 @@ def speculation_depth(timing_config):
     return depth
 
 
+def system_spec_sha256(timing_config):
+    """SHA-256 of the system spec the estimator resolves, or None when it cannot be named from the configuration.
+
+    The spec is ``<root>/<system>.yaml`` of the first of ``systems_paths`` that holds one (the SDK's lookup order), or
+    of the packaged systems when none is configured. A data pin that supplies the roots (``AISIM_DATASET``) is not
+    visible here, so it gives None.
+    """
+    systems = runtime_module("aisim_core.data.systems")
+    system = timing_config.get("system")
+    roots = timing_config.get("systems_paths") or [systems.PACKAGED_SYSTEMS_DIR]
+    for root in roots if system else []:
+        path = Path(root) / f"{system}.yaml"
+        if path.is_file():
+            return systems.spec_file_sha256(path)
+    return None
+
+
 def build_estimator(timing_config):
     """One estimator from the evaluated wheel; a reviewed collection pin may be absent from the query slots."""
     engine_step = runtime_module("aisim_core.sdk.rust_engine_step")
@@ -305,6 +322,15 @@ def _finite(value):
     return value if ok else None
 
 
+def _ms(seconds):
+    """A time in seconds as milliseconds, or None when it is not a finite number or overflows (``1e308`` s)."""
+    value = _finite(seconds)
+    if value is None:
+        return None
+    milliseconds = value * 1e3
+    return milliseconds if math.isfinite(milliseconds) else None
+
+
 def spec_fields(fpm):
     """Accept length, verify width and device-time categories of a record, with unusable numbers as None.
 
@@ -342,7 +368,7 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         if phase is None:
             continue
         s = fpm["scheduled_requests"]
-        measured = None if _finite(fpm.get("wall_time")) is None else fpm["wall_time"] * 1e3
+        measured = _ms(fpm.get("wall_time"))
         decoders = s["num_decode_requests"] * max(width, 1)
         row = {
             "index": index,
@@ -469,7 +495,7 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
             "predicted_ms": None,
             "iteration_phase": iteration["kind"],
         }
-        measured = None if _finite(categories.get(category)) is None else categories[category] * 1e3
+        measured = _ms(categories.get(category))
         part["measured_ms"] = measured
         if status == "dropped":
             rows.append({**part, "status": status, "reason": reason})
@@ -654,6 +680,7 @@ def score(args):
     model = timing_config.get("model")
     model_config = Path(model) / "config.json" if isinstance(model, str) and model.startswith("/") else None
     model_config_sha256 = sha256_file(model_config) if model_config and model_config.is_file() else None
+    spec_sha256 = system_spec_sha256(timing_config)  # the spec the estimator is about to read
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
     estimator = build_estimator(timing_config)
@@ -723,6 +750,7 @@ def score(args):
             "exclude_intervals": intervals,
             "drop_shifted": drop_modes,
             "model_config_sha256": model_config_sha256,
+            "system_spec_sha256": spec_sha256,
         },
         "runtime": {
             "estimator": type(estimator).__name__,

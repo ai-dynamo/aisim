@@ -282,10 +282,12 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - A `--gate` on a phase the configuration does not produce is refused: `prefill`, `verify`, `draft` and
   `draft_extend` when it speculates, `prefill`, `decode` and `mixed` when it does not. A gated phase with no steps is
   `pending evidence`, not absent. A gate must be a finite percent. A recorded `spec_num_draft_tokens` that is not a finite number makes the step
-  `invalid`, with no NaN in the pairs file. A missing, null, non-finite or non-numeric `wall_time` or device time is an
+  `invalid`, with no NaN in the pairs file. A missing, null, non-finite, non-numeric or overflowing (`1e308` s is infinite in ms) `wall_time` or device time is an
   `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
   null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
-  when the estimator was built (`inputs.model_config_sha256`, null for a hub id) and the resolved shifted-step mode of
+  when the estimator was built (`inputs.model_config_sha256`, null for a hub id), the digest of the system spec the estimator resolves (the first
+  `systems_paths` root that holds `<system>.yaml`, else the packaged systems; `inputs.system_spec_sha256`, null when a data
+  pin supplies the roots) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result.
 - `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer
@@ -302,7 +304,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   neither is). The model is not compared: a local checkpoint is
   pinned by the `config.json` digest the scorer recorded. Every shard the result read must belong to its seeds and
   window, and every case ID must carry its row's seed. `--system-spec` must be the spec of the cell's system (its
-  `data_dir` names it; the same file at another path passes). The record's `op_data_revision_check` assumption says
+  `data_dir` names it) and, when the scorer recorded one, have the same digest as the spec it resolved (the same file
+  at another path passes; a spec with the same `data_dir` but other contents is refused). The record's `op_data_revision_check` assumption says
   which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`. The pairs
   file is read once for the rows and its digest. Only an `op_level` result with `fallback_policy` `deny` is written (the runtime does not report which estimator
   it selected, and a `fpm_learned`, `fpm_interpolation` or `auto` result depends

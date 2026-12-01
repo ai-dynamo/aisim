@@ -389,13 +389,15 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     scorer.main([*command, "--out", str(out), "--pairs-out", str(pairs), "--gate", "verify=5"])
     result = json.loads(out.read_text())
     manifest = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}]}
+    spec = result["inputs"]["system_spec_sha256"]  # the packaged h200_sxm spec the scorer resolved
+    assert isinstance(spec, str) and len(spec) == 64
     record, _ = writer.build_record(
         writer.read_pairs(pairs),
         result,
         manifest,
         work=tmp_path / "work",
         pairs_sha256=scorer.sha256_file(pairs),
-        **KWARGS,
+        **{**KWARGS, "spec_sha256": spec},
     )
     assert (record.results.n_total, record.results.n_scored) == (9, 9)  # three forward passes of each of three rounds
     assumptions = {a.name: a.value for a in record.assumptions}
@@ -549,3 +551,17 @@ def test_the_speculation_of_the_configuration_must_match_the_published_capture(t
         writer.build_record(ROWS, result(nextn=None, speculation=wrong), MANIFEST, **kwargs)
     plain = {**MANIFEST, "identity": {**MANIFEST["identity"], "effective_settings": {}}}
     writer.build_record(ROWS, result(nextn=0), plain, **kwargs)  # nothing declared: nothing to compare
+
+
+def test_the_supplied_system_spec_must_be_the_one_the_scorer_resolved(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def result(digest):
+        inputs = {**RESULT["inputs"], "system_spec_sha256": digest}
+        return {**RESULT, "inputs": inputs}
+
+    writer.build_record(ROWS, result(kwargs["spec_sha256"]), MANIFEST, **kwargs)  # the same spec, wherever it lives
+    writer.build_record(ROWS, result(None), MANIFEST, **kwargs)  # not resolvable from the configuration: unchecked
+    writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # an older result records none
+    with pytest.raises(ValueError, match="not the system spec the scorer resolved"):
+        writer.build_record(ROWS, result("9" * 64), MANIFEST, **kwargs)  # same data_dir, other contents

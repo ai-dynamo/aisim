@@ -1432,3 +1432,73 @@ def test_a_malformed_recorded_width_is_an_invalid_step_and_the_pairs_are_still_w
     assert [r["status"] for r in rows] == ["invalid", "invalid", "scored"]
     assert all("not a finite number" in r["reason"] for r in rows[:2]) and {r["verify_width"] for r in rows} == {None}
     assert json.loads(out.read_text())["phases"]["decode"]["invalid"] == 1
+
+
+def test_the_system_spec_digest_follows_the_sdks_lookup_order(tmp_path):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root, text in (
+        (first, "data_dir: data/h200_sxm\ngpu: {}\nnote: first\n"),
+        (second, "data_dir: data/h200_sxm\ngpu: {}\nnote: second\n"),
+    ):
+        root.mkdir()
+        (root / "h200_sxm.yaml").write_text(text)
+    digest = systems.spec_file_sha256(first / "h200_sxm.yaml")
+    assert digest != systems.spec_file_sha256(second / "h200_sxm.yaml")
+    config = {"system": "h200_sxm", "systems_paths": [str(first), str(second)]}
+    assert scorer.system_spec_sha256(config) == digest  # the first root that holds the spec
+    assert scorer.system_spec_sha256({**config, "systems_paths": [str(tmp_path / "none"), str(second)]}) != digest
+    assert scorer.system_spec_sha256({"system": "h200_sxm"}) == systems.spec_file_sha256(
+        systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"
+    )  # no systems_paths: the packaged systems
+    assert scorer.system_spec_sha256({"system": "nope", "systems_paths": [str(first)]}) is None
+    assert scorer.system_spec_sha256({"systems_paths": [str(first)]}) is None
+
+
+def test_the_result_records_the_system_spec_digest(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    root = tmp_path / "roots"
+    root.mkdir()
+    (root / "h200_sxm.yaml").write_text("data_dir: data/h200_sxm\ngpu: {}\n")
+    out = score_cell(
+        tmp_path,
+        monkeypatch,
+        "spec",
+        [fpm(decode=1, decode_kv=3)],
+        {"nextn": 0, "system": "h200_sxm", "systems_paths": [str(root)]},
+    )
+    assert json.loads(out.read_text())["inputs"]["system_spec_sha256"] == systems.spec_file_sha256(
+        root / "h200_sxm.yaml"
+    )
+
+
+def test_a_time_that_overflows_to_infinity_in_milliseconds_is_an_invalid_measurement(tmp_path, monkeypatch):
+    spec = {"spec_num_draft_tokens": 4}
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    huge_wall = fpm(decode=2, decode_kv=40, device_time_s_by_category=categories, **spec)
+    huge_wall["wall_time"] = 1e308  # finite seconds, infinite milliseconds
+    huge_category = fpm(
+        decode=2, decode_kv=40, device_time_s_by_category={**categories, "target_verify": 1e308}, **spec
+    )
+    pairs = tmp_path / "pairs.jsonl.gz"
+    out = score_cell(
+        tmp_path,
+        monkeypatch,
+        "huge",
+        [huge_wall, huge_category],
+        {"nextn": 3},
+        "--pairs-out",
+        str(pairs),
+        estimator=WithParts(),
+    )
+    with gzip.open(pairs, "rt") as stream:
+        rows = [json.loads(line) for line in stream]  # strict JSON: no Infinity
+    by_step = {(r["index"], r["level"], r["phase"]): r for r in rows}
+    wall = by_step[(0, "iteration", "decode")]
+    assert (wall["measured_ms"], wall["status"]) == (None, "invalid")
+    assert {by_step[(0, "forward", p)]["status"] for p in ("verify", "draft", "draft_extend")} == {"invalid"}
+    category = by_step[(1, "forward", "verify")]
+    assert (category["measured_ms"], category["status"]) == (None, "invalid")
+    assert by_step[(1, "forward", "draft")]["status"] == "scored"  # the other categories are unaffected
+    assert by_step[(1, "iteration", "decode")]["status"] == "scored"
+    assert json.loads(out.read_text())["phases"]["verify"]["invalid"] == 2
