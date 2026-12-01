@@ -62,9 +62,21 @@ OP_REVISION_IN_PATH = re.compile(r"aisim-data-([0-9a-f]{40})")
 
 
 def timing_config_pin(timing_config):
-    """SHA-256 of the timing configuration without its machine-local ``systems_paths`` (the operation data is pinned
-    separately); a changed backend, quantization or speculation setting changes it."""
-    return _digest({key: value for key, value in timing_config.items() if key != "systems_paths"})
+    """SHA-256 of the timing configuration, without its machine-local parts.
+
+    ``systems_paths`` is left out (the operation data is pinned separately). A ``model`` that is a local directory is
+    replaced by the SHA-256 of its ``config.json``, so the same architecture hashes the same wherever the checkpoint
+    lives and a changed ``config.json`` changes the pin; a directory without one cannot be pinned. A changed backend,
+    quantization or speculation setting changes the pin.
+    """
+    config = {key: value for key, value in timing_config.items() if key != "systems_paths"}
+    model = config.get("model")
+    if isinstance(model, str) and model.startswith("/"):
+        config_json = Path(model) / "config.json"
+        if not config_json.is_file():
+            raise ValueError(f"The timing configuration names a local model directory without config.json: {model}")
+        config["model"] = {"config_json_sha256": hashlib.sha256(config_json.read_bytes()).hexdigest()}
+    return _digest(config)
 
 
 def check_op_revision(timing_config, op_revision):
@@ -183,6 +195,16 @@ def build_record(
     unlisted = [path for path, digest in result["inputs"]["shards"].items() if listed.get(path) != digest]
     if unlisted:
         raise ValueError(f"The manifest does not list shards {unlisted[:3]} with the hash the result read")
+    window_shards = re.compile(rf"step-capture/seed(\d+)/c\d+/{result['window']}\.jsonl\.gz$")
+    unscored = sorted(
+        path
+        for path in listed
+        if (m := window_shards.search(path))
+        and int(m.group(1)) in result["seeds"]
+        and path not in result["inputs"]["shards"]
+    )
+    if unscored:
+        raise ValueError(f"The result did not score {unscored[:3]}, which the manifest lists for its seeds and window")
     timing_config = result["inputs"]["timing_config"]
     check_op_revision(timing_config, op_revision)
     truth, per_case, exclusions, drops = build_cases(rows)

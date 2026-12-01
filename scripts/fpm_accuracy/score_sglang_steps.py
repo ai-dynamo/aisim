@@ -60,8 +60,9 @@ FORWARDS = {
 PASS_MARGIN_POINTS = 1.0
 # Share of a phase's priceable steps (scored plus unavailable) that must have a prediction before its MAPE is judged.
 MIN_COVERAGE = 0.95
-# A forward pass is not priced when more than this share of the iteration's estimate belongs to no phase pattern.
-MAX_UNASSIGNED_SHARE = 0.01
+# Every operation of an iteration's estimate must belong to exactly one phase pattern, up to floating-point noise: a
+# renamed operation would otherwise vanish from every forward pass, an overlapping pattern would count one twice.
+ASSIGNMENT_TOLERANCE = 1e-9
 HELD_OUT_SEED = 7
 CALIBRATION_SEED = 42
 SHARD_PATH = re.compile(r"step-capture/seed(\d+)/c(\d+)/(warmup|profiling)\.jsonl\.gz$")
@@ -327,9 +328,9 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
 
     Measured is the recording's device time of the forward's category. Predicted is the sum of the estimator's
     operations whose names match the forward's pattern; an estimator without that breakdown, or a breakdown with no
-    matching operation, leaves the forward ``unavailable``. So does an iteration in which operations matching none
-    of its kind's patterns hold more than ``MAX_UNASSIGNED_SHARE`` of the estimate: their time would be missing from
-    every forward pass and the prediction would be low without any signal. An iteration that was not scored
+    matching operation, leaves the forward ``unavailable``. So does an iteration with an operation that matches none
+    of its kind's patterns (its time would be missing from every forward pass) or more than one (it would be counted
+    in several), beyond ``ASSIGNMENT_TOLERANCE`` of the estimate. An iteration that was not scored
     (``outcome`` is its status and reason) passes both on, so its forward passes are counted as dropped, invalid or
     unavailable, never omitted.
     """
@@ -347,10 +348,12 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
         phase: re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
         for phase, _, default in FORWARDS[iteration["kind"]]
     }
-    unassigned = None
+    unassigned = ambiguous = None
     if operations:
         total = sum(o["latency_ms"] for o in operations)
-        unassigned = sum(o["latency_ms"] for o in operations if not any(p.match(o["name"]) for p in patterns.values()))
+        hits = [sum(1 for p in patterns.values() if p.match(o["name"])) for o in operations]
+        unassigned = sum(o["latency_ms"] for o, n in zip(operations, hits, strict=True) if n == 0)
+        ambiguous = sum(o["latency_ms"] for o, n in zip(operations, hits, strict=True) if n > 1)
     rows = []
     for phase, category, default in FORWARDS[iteration["kind"]]:
         part = {
@@ -371,12 +374,16 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
             matched = [o["latency_ms"] for o in operations or [] if patterns[phase].match(o["name"])]
             if not matched:
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:mtp_phase_breakdown"})
-            elif unassigned > MAX_UNASSIGNED_SHARE * total:
+            elif ambiguous > ASSIGNMENT_TOLERANCE * total:
+                rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:ambiguous_operations"})
+            elif unassigned > ASSIGNMENT_TOLERANCE * total:
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:unassigned_operations"})
-            elif not (measured > 0 and sum(matched) > 0):
+            elif not measured > 0:
                 rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
+            elif not sum(matched) > 0:
+                rows.append({**part, "status": "unavailable", "reason": "estimate is not positive"})
             else:
-                rows.append({**part, "status": "scored", "predicted_ms": sum(matched), "unassigned_ms": unassigned})
+                rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
     return rows
 
 
@@ -494,6 +501,13 @@ def gate_fields(summary, gate):
         "pass_line_percent": gate + PASS_MARGIN_POINTS,
         "within_nominal_gate": None if summary["mape"] is None else summary["mape"] <= gate,
     }
+
+
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
 
 
 def parse_gates(values):
@@ -688,14 +702,14 @@ def main(argv=None):
         type=Path,
         help="JSON list of {start, end, reason} (unix s): records received inside are dropped, with the reason counted",
     )
-    one.add_argument("--min-steps", type=int, default=30, help="scored steps needed for a pass or fail")
+    one.add_argument("--min-steps", type=positive_int, default=30, help="scored steps needed for a pass or fail")
     one.add_argument("--out", required=True, type=Path)
     one.add_argument("--pairs-out", type=Path, help="gzip JSONL with every step row")
     pooled = sub.add_parser("merge", help="pool per-cell results into one label")
     pooled.add_argument("--result", action="append", required=True, type=Path)
     pooled.add_argument("--label", required=True)
     pooled.add_argument("--gate", action="append")
-    pooled.add_argument("--min-steps", type=int, default=30)
+    pooled.add_argument("--min-steps", type=positive_int, default=30)
     pooled.add_argument("--allow-diagnostic", action="store_true", help="pool calibration-seed or warm-up results")
     pooled.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)

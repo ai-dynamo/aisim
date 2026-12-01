@@ -235,8 +235,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `context_` and `draft_.*_prefill_`; the `iterations` are the
   recorded `wall_time` of whole prefill, decode and mixed iterations, which latency is made of, reported but not
   gated. Override a pattern with `--mtp-phase-ops <prefill|decode>:<phase>=regex`; an estimator without the
-  breakdown, or an iteration in which operations that match no pattern hold more than 1 % of the estimate (their
-  time would be missing from every forward pass), leaves the forward passes `unavailable`.
+  breakdown, or an iteration with an operation that matches no pattern (its time would be missing from every
+  forward pass) or more than one (it would be counted twice), leaves the forward passes `unavailable`.
 - Every step row carries its AISimLab step inputs (`phase`, `batch_size`, `num_tokens`, `context_len`, `lanes`,
   `num_draft_tokens`, `accept_len`) and a unique `case_id` in `--pairs-out`. `num_draft_tokens` is the verification
   width SGLang records (`spec_num_draft_tokens`, 4 for 3 speculative steps: the draft tokens plus the verified root).
@@ -265,8 +265,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   passes of iterations that were dropped, invalid or unavailable are counted, not left out. It refuses a pairs file
   that is not the one the result wrote (SHA-256 and window), shards the manifest does not list with the same
   hash, and a `--op-revision` that differs from the operation data the timing configuration read. The prediction
-  identity pins the operation data, the timing configuration (without machine-local `systems_paths`) and the
-  `--mtp-phase-ops` overrides, so a changed backend or phase pattern is a new prediction, not the same one.
+  identity pins the operation data, the timing configuration (without `systems_paths`; a local `model` directory is
+  pinned by the hash of its `config.json`) and the `--mtp-phase-ops` overrides, so a changed backend or phase
+  pattern is a new prediction, not the same one. It also refuses a result that skipped a held-out shard the
+  manifest lists.
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, and inputs that scored
   the same shard under two labels; a gated phase that no input has is `pending evidence`. The scorer refuses a

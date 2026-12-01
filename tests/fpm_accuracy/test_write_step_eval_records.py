@@ -227,3 +227,31 @@ def test_the_op_revision_must_be_the_one_the_result_read(tmp_path):
     writer.build_record(ROWS, result, MANIFEST, **kwargs)
     with pytest.raises(ValueError, match="differs from the operation data"):
         writer.build_record(ROWS, result, MANIFEST, **{**kwargs, "op_revision": "cd" * 20})
+
+
+def test_a_local_model_directory_is_pinned_by_its_config_json_not_its_path(tmp_path):
+    first, second = tmp_path / "a" / "ckpt", tmp_path / "b" / "ckpt"
+    for directory in (first, second):
+        directory.mkdir(parents=True)
+        (directory / "config.json").write_text('{"architectures": ["X"]}')
+    base = {"nextn": 3}
+    pin = writer.timing_config_pin({**base, "model": str(first)})
+    assert pin == writer.timing_config_pin({**base, "model": str(second)})  # the same architecture elsewhere
+    (second / "config.json").write_text('{"architectures": ["Y"]}')
+    assert pin != writer.timing_config_pin({**base, "model": str(second)})
+    assert writer.timing_config_pin({**base, "model": "Qwen/Qwen3.8-Flash-Next-FP8"}) != pin  # a hub id is kept as is
+    with pytest.raises(ValueError, match="without config.json"):
+        writer.timing_config_pin({**base, "model": str(tmp_path / "missing")})
+
+
+def test_a_result_that_skipped_a_listed_held_out_shard_is_not_a_record(tmp_path):
+    listed = [
+        {**MANIFEST["artifacts"][0]},
+        {**MANIFEST["artifacts"][0], "artifact_id": "step-capture/seed7/c16/profiling.jsonl.gz", "sha256": "7" * 64},
+        {**MANIFEST["artifacts"][0], "artifact_id": "step-capture/seed42/c16/profiling.jsonl.gz", "sha256": "8" * 64},
+        {**MANIFEST["artifacts"][0], "artifact_id": "step-capture/seed7/c16/warmup.jsonl.gz", "sha256": "9" * 64},
+    ]
+    with pytest.raises(ValueError, match="did not score .*c16/profiling"):
+        writer.build_record(
+            ROWS, RESULT, {**MANIFEST, "artifacts": listed}, work=tmp_path, **KWARGS
+        )  # c16 never scored

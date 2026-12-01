@@ -194,14 +194,21 @@ def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
         [record],
         4,
         drop_shifted=False,
-        phase_ops={"decode:draft": "(generation_moe|draft_.*_decode_)"},
+        phase_ops={"decode:verify": "generation_qsa", "decode:draft": "(generation_moe|draft_.*_decode_)"},
     )
-    assert {r["phase"]: r["predicted_ms"] for r in override if "iteration_phase" in r}["draft"] == 3.5
-    # An override that leaves an operation (the draft decode here) without a phase is refused, not under-priced.
+    moved = {r["phase"]: r["predicted_ms"] for r in override if "iteration_phase" in r}
+    assert (moved["verify"], moved["draft"]) == (6.0, 3.5)  # generation_moe moved from verify to draft
+    # An override that leaves an operation (the draft decode here) without a phase is refused, not under-priced; one
+    # that gives an operation to two phases is refused, not counted twice.
     leaving = scorer.score_window(
         WithParts(), [record], 4, drop_shifted=False, phase_ops={"decode:draft": "generation_moe"}
     )
-    assert {r["reason"] for r in leaving if "iteration_phase" in r} == {"prediction_unsupported:unassigned_operations"}
+    assert {r["reason"] for r in leaving if "iteration_phase" in r} == {"prediction_unsupported:ambiguous_operations"}
+    gap = scorer.score_window(WithParts(), [record], 4, drop_shifted=False, phase_ops={"decode:draft": "nothing_"})
+    assert {r["reason"] for r in gap if "iteration_phase" in r} <= {
+        "prediction_unsupported:unassigned_operations",
+        "prediction_unsupported:mtp_phase_breakdown",
+    }
     assert scorer.parse_phase_ops(["decode:draft=x_.*"]) == {"decode:draft": "x_.*"}
     with pytest.raises(ValueError):
         scorer.parse_phase_ops(["draft=x"])
@@ -682,8 +689,31 @@ def test_operations_that_match_no_phase_make_the_forward_passes_unavailable():
     unmatched = parts(Extra(5.0))  # 5 of 15 ms belong to no forward pass
     assert {r["status"] for r in unmatched.values()} == {"unavailable"}
     assert unmatched["verify"]["reason"] == "prediction_unsupported:unassigned_operations"
-    tiny = parts(Extra(0.05))  # 0.5 % of the estimate: priced, with the leftover recorded
-    assert {r["status"] for r in tiny.values()} == {"scored"} and tiny["verify"]["unassigned_ms"] == pytest.approx(0.05)
+    # Any operation without a phase counts, however small: 0.05 of 10.05 ms would under-price draft_extend by 10 %.
+    small = parts(Extra(0.05))
+    assert {r["status"] for r in small.values()} == {"unavailable"}
+    assert {r["status"] for r in parts(Extra(0.0)).values()} == {"scored"}
+
+
+def test_a_non_positive_estimate_of_one_forward_pass_is_unavailable_not_invalid():
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    record = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+
+    class Zero(WithParts):
+        def estimate_forward_pass_detailed(self, metrics):
+            detail = super().estimate_forward_pass_detailed(metrics)
+            for op in detail["ranks"][0]["operations"]:
+                if op["name"].startswith("draft_mtp_decode"):
+                    op["latency_ms"] = 0.0
+            return detail
+
+    parts = {
+        r["phase"]: r for r in scorer.score_window(Zero(), [record], 4, drop_shifted=False) if "iteration_phase" in r
+    }
+    assert (parts["draft"]["status"], parts["draft"]["reason"]) == ("unavailable", "estimate is not positive")
+    assert parts["verify"]["status"] == "scored"
+    with pytest.raises(SystemExit):
+        scorer.main(["merge", "--result", "x", "--label", "y", "--min-steps", "0", "--out", "z"])  # needs >= 1
 
 
 def test_a_missing_wall_time_is_an_invalid_step_not_a_crash():
