@@ -953,6 +953,7 @@ impl Worker {
                 {
                     return Err(conflict("attention_backend"));
                 }
+                maximum = maximum.min(p.maximum_classes_with(names.len() - missing.len()));
                 let minimum_present = p
                     .minimum_observed_classes()
                     .saturating_sub(names.len() - missing.len());
@@ -1104,6 +1105,7 @@ impl Worker {
             names,
             selected,
             classes,
+            groups: self.backend_class_groups.map(|g| g.groups),
         })
     }
 
@@ -1146,6 +1148,7 @@ impl Worker {
                 .iter()
                 .map(|wire| Key {
                     names: std::slice::from_ref(wire),
+                    physical: None,
                     exact: true,
                     minimum_names: None,
                     classes: None,
@@ -1178,6 +1181,9 @@ impl Worker {
             })
         };
         let exact = !self.recorded_backend_sets.is_empty();
+        let physical = self.physical_selection().filter(|_| {
+            rule != BackendNameRule::Unspecified && self.recorded_backend_sets.len() == 1
+        });
         let sets = if exact {
             &self.recorded_backend_sets
         } else {
@@ -1188,6 +1194,7 @@ impl Worker {
             let minimum = self.unphased_backend_union.then_some(1);
             vec![Key {
                 names,
+                physical: None,
                 exact: false,
                 minimum_names: minimum,
                 classes: classes(names.len(), minimum.unwrap_or(names.len())),
@@ -1210,6 +1217,7 @@ impl Worker {
                     };
                     Key {
                         names,
+                        physical: physical.filter(|_| selected < names.len()),
                         exact,
                         minimum_names: (selected < names.len()).then_some(selected),
                         classes: classes(names.len(), selected),
@@ -1225,6 +1233,7 @@ impl Worker {
                 keys.extend(first.iter().map(|n| Key {
                     names: std::slice::from_ref(n),
                     classes: None,
+                    physical: None,
                     exact: true,
                     minimum_names: None,
                 }));
@@ -1232,6 +1241,7 @@ impl Worker {
                 keys.extend(self.backends.iter().map(|n| Key {
                     names: std::slice::from_ref(n),
                     classes: None,
+                    physical: None,
                     exact: false,
                     minimum_names: None,
                 }));

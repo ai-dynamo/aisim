@@ -129,6 +129,7 @@ pub(super) struct PhysicalSelection<'a> {
     pub names: &'a [String],
     pub selected: SelectedNames,
     pub classes: (usize, usize),
+    pub groups: Option<usize>,
 }
 
 impl PhysicalSelection<'_> {
@@ -142,6 +143,35 @@ impl PhysicalSelection<'_> {
                     .saturating_sub(self.selected.maximum_unobserved),
             )
             .max(self.selected.minimum_observed)
+    }
+
+    /// Every observed name absent from the selection uses a GPU group slot.
+    /// The remaining groups can account for singleton class registrations.
+    pub fn maximum_classes_with(&self, distinct_observed: usize) -> usize {
+        self.groups.map_or(self.classes.1, |groups| {
+            groups
+                .saturating_sub(self.names.len() - distinct_observed)
+                .saturating_add(self.selected.maximum_unobserved)
+                .min(self.classes.1)
+        })
+    }
+
+    fn accepts_counts(self, count: usize, seen: usize, missing: usize, distinct: bool) -> bool {
+        let observed_classes = self.minimum_observed_classes();
+        let maximum = self.maximum_classes_with(seen);
+        if seen < self.selected.minimum_observed || missing > self.selected.maximum_unobserved {
+            return false;
+        }
+        if distinct {
+            // Each missing distinct name needs a class of its own; extra classes
+            // may repeat any retained name before 0.32/0.33 deduplicate the set.
+            let classes = count
+                .max(self.classes.0)
+                .max(observed_classes.saturating_add(missing));
+            classes <= maximum && (seen > 0 || classes <= self.selected.maximum_unobserved)
+        } else {
+            count >= self.classes.0 && count <= maximum && count - missing >= observed_classes
+        }
     }
 
     fn requires_observed_name(&self) -> bool {
@@ -169,7 +199,7 @@ impl PhysicalSelection<'_> {
 
     /// Match a concrete registration against sorted, nonempty literal names.
     fn matches_wire(self, wire: &str, distinct: bool, budget: &mut usize) -> Option<bool> {
-        let (minimum, maximum) = self.name_count(distinct);
+        let (_, maximum) = self.name_count(distinct);
         let mut pending = vec![(wire, "", 0usize, 0usize, 0usize)];
         while let Some((remaining, previous, count, seen, missing)) = pending.pop() {
             for end in remaining
@@ -193,10 +223,7 @@ impl PhysicalSelection<'_> {
                 }
                 let seen = seen + usize::from(known && previous != name);
                 if end == remaining.len() {
-                    if count >= minimum
-                        && seen >= self.selected.minimum_observed
-                        && (distinct || count - missing >= self.minimum_observed_classes())
-                    {
+                    if self.accepts_counts(count, seen, missing, distinct) {
                         return Some(true);
                     }
                 } else if count < maximum {
@@ -406,9 +433,15 @@ pub(super) struct Key<'a> {
     pub minimum_names: Option<usize>,
     // None uses the distinct-name rule of 0.32 and 0.33.
     pub classes: Option<ClassCount>,
+    pub physical: Option<PhysicalSelection<'a>>,
 }
 
 impl Key<'_> {
+    fn accepts_count(&self, count: usize, distinct_names: usize) -> bool {
+        self.physical
+            .is_none_or(|p| p.accepts_counts(count, distinct_names, 0, self.classes.is_none()))
+    }
+
     pub fn fixed(&self) -> bool {
         self.exact
             && self.minimum_names.is_none()
@@ -509,9 +542,13 @@ impl Key<'_> {
                     return None;
                 }
                 for count in min..=max {
+                    if !self.accepts_count(count, names.len()) {
+                        continue;
+                    }
                     let key = Key {
                         names: &names,
                         minimum_names: None,
+                        physical: None,
                         classes: self.classes.map(|c| ClassCount {
                             count,
                             upper_bound: Some(count),
@@ -567,6 +604,7 @@ impl Key<'_> {
             names: observed,
             selected,
             mut classes,
+            ..
         } = physical;
         if distinct_names {
             classes.0 = selected.minimum_observed.max(1);
@@ -805,21 +843,21 @@ impl Key<'_> {
             .chain(other.names)
             .any(|n| n.contains(','))
         {
-            return (!case_known
-                || a.intersection(&b).count()
-                    >= self
-                        .minimum_names
-                        .unwrap_or(self.names.len())
-                        .max(other.minimum_names.unwrap_or(other.names.len())))
-                && same_count_possible(self, other)
-                && same_count_possible(other, self);
+            if case_known {
+                return common_name_counts([self, other].into_iter(), a.intersection(&b).count());
+            }
+            return same_count_possible(self, other) && same_count_possible(other, self);
         }
-        if self.names == other.names
-            && same_count_possible(self, other)
-            && same_count_possible(other, self)
-            || self.minimum_names.is_some()
-                && other.minimum_names.is_some()
-                && self.names.iter().any(|n| other.names.contains(n))
+        let physical_subset = [self, other]
+            .iter()
+            .any(|key| key.physical.is_some() && key.minimum_names.is_some());
+        if !physical_subset
+            && (self.names == other.names
+                && same_count_possible(self, other)
+                && same_count_possible(other, self)
+                || self.minimum_names.is_some()
+                    && other.minimum_names.is_some()
+                    && self.names.iter().any(|n| other.names.contains(n)))
         {
             return true;
         }
@@ -949,9 +987,7 @@ impl PhysicalSelection<'_> {
 
     fn accepts_names(self, positions: &[NamePosition], distinct: bool) -> bool {
         positions.iter().any(|p| {
-            p.count >= self.name_count(distinct).0
-                && p.seen >= self.selected.minimum_observed
-                && (distinct || p.count - p.other_count >= self.minimum_observed_classes())
+            self.accepts_counts(p.count, p.seen, p.other_count, distinct)
                 && match p.part {
                     NameMatch::Known(i, bytes) => bytes == self.names[i].len(),
                     NameMatch::Other { right: None, .. } => self.other_can_end(p.part, distinct),
@@ -1124,6 +1160,31 @@ fn common_observed_ends(keys: &BTreeSet<Key>, inventories: &BTreeSet<PhysicalSel
     })
 }
 
+/// Without literal commas the wire fixes both the distinct names and their
+/// total occurrences. Keeping more shared names can only loosen the group
+/// capacity bound, up to the smallest registered class upper bound.
+fn common_name_counts<'a>(keys: impl Iterator<Item = &'a Key<'a>> + Clone, common: usize) -> bool {
+    let mut distinct = common;
+    let mut minimum = 0;
+    for key in keys.clone() {
+        if let Some(bound) = key.classes.and_then(|n| n.upper_bound) {
+            distinct = distinct.min(bound);
+        }
+        if let Some(p) = key.physical {
+            distinct = distinct.min(p.classes.1);
+        }
+        minimum = minimum.max(key.classes.map_or(0, |n| n.count));
+    }
+    let count = minimum.max(distinct);
+    keys.into_iter().all(|key| {
+        distinct >= key.minimum_names.unwrap_or(key.names.len())
+            && key.classes.map_or(count == distinct, |c| {
+                c.upper_bound.is_none_or(|max| count <= max)
+            })
+            && key.accepts_count(count, distinct)
+    })
+}
+
 /// All peers on this TP rank must select the same packed wire.
 pub(super) fn common_packed_wire(
     keys: &BTreeSet<Key>,
@@ -1176,23 +1237,7 @@ pub(super) fn common_packed_wire(
             .iter()
             .filter(|n| keys.iter().all(|key| key.names.binary_search(n).is_ok()))
             .count();
-        let required = keys
-            .iter()
-            .map(|key| key.minimum_names.unwrap_or(key.names.len()))
-            .max()
-            .unwrap();
-        let minimum = keys
-            .iter()
-            .filter_map(|key| key.classes.map(|c| c.count))
-            .max()
-            .unwrap_or(0)
-            .max(required);
-        return common >= required
-            && keys.iter().all(|key| {
-                key.classes
-                    .and_then(|c| c.upper_bound)
-                    .is_none_or(|max| minimum <= max)
-            });
+        return common_name_counts(keys.iter(), common);
     }
     let mut budget = 65_536usize;
     for name in keys.iter().flat_map(|key| key.names) {
@@ -1673,6 +1718,14 @@ impl Prefix {
             && (key.fixed()
                 || self.used.count_ones() as usize >= key.minimum_names.unwrap_or(key.names.len()))
             && key.classes.is_none_or(|n| self.count >= n.count)
+            && key.accepts_count(
+                self.count,
+                if key.fixed() {
+                    key.names.len()
+                } else {
+                    self.used.count_ones() as usize
+                },
+            )
     }
 }
 
@@ -1804,6 +1857,7 @@ mod tests {
         let groups = [["A", "B"], ["A", "C"], ["B", "C"]].map(|pair| pair.map(str::to_owned));
         let keys = groups.each_ref().map(|names| Key {
             names,
+            physical: None,
             exact: true,
             minimum_names: Some(1),
             classes: None,
@@ -1834,6 +1888,7 @@ mod tests {
         right.sort();
         let old = |names| Key {
             names,
+            physical: None,
             exact: false,
             minimum_names: None,
             classes: None,
@@ -1849,6 +1904,7 @@ mod tests {
         let right = [format!("u,{suffix}"), "v".into()];
         let key = |names| Key {
             names,
+            physical: None,
             exact: false,
             minimum_names: None,
             classes: None,

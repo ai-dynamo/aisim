@@ -2864,6 +2864,11 @@ pub(super) fn handoff_backends_fit(
                     && key.exact
                 {
                     complete.insert(*key);
+                    if key.minimum_names.is_some()
+                        && let Some(selection) = key.physical
+                    {
+                        physical.insert(selection);
+                    }
                 } else if keys.is_empty()
                     && let Some(selection) = w.physical_selection()
                 {
@@ -2902,6 +2907,7 @@ pub(super) fn handoff_backends_fit(
     });
     packed.extend(words.iter().map(|word| super::backend_names::Key {
         names: std::slice::from_ref(word),
+        physical: None,
         exact: true,
         minimum_names: None,
         classes: None,

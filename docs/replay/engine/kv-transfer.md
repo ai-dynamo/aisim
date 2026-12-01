@@ -124,7 +124,10 @@ When repeated strings admit more than one class identity, replay retains the pos
 vLLM also keeps the last class registered under a repeated identity. Two initialized
 cache groups can therefore report different display names and contribute only one
 of them to the handshake. Replay retains both possibilities when the capture omits
-the registration order and per-group display names. Within a multi-layer group,
+the registration order and per-group display names. If two single-layer groups report
+different names, one shared class can select either name. Two distinct classes
+must select both. One class can still supply at most one distinct name on 0.32 and 0.33.
+Within a multi-layer group,
 the GPU allocator and NIXL can visit layers in different orders. An external
 backend registered twice under one class identity can then supply a NIXL name
 absent from the physical list. A separate single-layer class still contributes

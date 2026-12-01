@@ -3237,6 +3237,34 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
                 assert fits(phase, cells, peer_phase, other) == (count == 1 or version != "0.31.0")
             assert fits(phase, [selected, uncertain], peer_phase, other) == (count <= 2 or version != "0.31.0")
 
+        # A repeated dotted path can denote one class (one name), or two
+        # classes (both observed names). It cannot yield two copies of FLASH.
+        names = ["FLASH_ATTN", "TRITON_ATTN"]
+        same = cell(phase, [(names, [1, 1])], "BLHNC", classes=["ext.inner.Backend"] * 2)
+        pair = cell(peer_phase, [("FLASH_ATTN", [1, 1])], "BLHNC")
+        one_flash = cell(peer_phase, [("FLASH_ATTN", [1])], "BLHNC")
+        two_names = cell(peer_phase, [(names, [1, 1])], "BLHNC")
+        assert fits(phase, [same], peer_phase, pair) == (version != "0.31.0")
+        assert fits(phase, [same], peer_phase, one_flash)
+        assert fits(phase, [same], peer_phase, two_names)
+        direct = cell(phase, [("FLASH_ATTN", [])], "BLHNC")
+        for observations in ([same, direct], [direct, same]):
+            assert fits(phase, observations, peer_phase, pair) == (version != "0.31.0")
+            assert fits(phase, observations, peer_phase, one_flash)
+
+        # A display name may itself contain a comma. Its components remain
+        # together when that class is chosen as the registered representative.
+        literal = "FLASH_ATTN,TRITON_ATTN"
+        compound_physical = cell(phase, [([literal, "Z"], [1, 1])], "BLHNC", classes=["ext.inner.Backend"] * 2)
+        compound_peer = cell(peer_phase, [(literal, [1, 1])], "BLHNC")
+        assert fits(phase, [compound_physical], peer_phase, compound_peer) == (version != "0.31.0")
+
+        # With only one dot the two GPU groups necessarily share one class.
+        # Even the releases deduplicating names cannot select both displays.
+        single = cell(phase, [(names, [1, 1])], "BLHNC", classes=["ext.Backend"] * 2)
+        assert not fits(phase, [single], peer_phase, two_names)
+        assert fits(phase, [single], peer_phase, one_flash)
+
         # On 0.31 every singleton selects FLASH_ATTN. Its repeated names must
         # occur together no matter what the multilayer classes select.
         compound = cell(peer_phase, [("FLASH_ATTN,TRITON_ATTN", [])], "BLHNC")
