@@ -831,12 +831,19 @@ def _ple_batch_for(model_runner, phase: str, batch_size: int, x: int):
         batch.input_ids = torch.zeros(batch_size, dtype=torch.int64, device=batch.device)
         batch.prepare_for_decode()
     forward_batch = _forward_batch(model_runner, batch)
-    ple_batch = _prepare_ple_batch(
-        input_ids=forward_batch.input_ids,
-        forward_batch=forward_batch,
-        ngram_size=text_model.ple_ngram_size,
-        ngram_eos_token_id=text_model.ple_ngram_eos_token_id,
-    )
+    # Serving prepares the PLE batch inside the model forward, under the forward
+    # context ModelRunner._forward_raw installs from its attn_backend and this
+    # forward batch (model_executor/model_runner.py:1973-1981; Qwen4ExpModel.forward,
+    # qwen4_exp.py:2084-2100);
+    # _prepare_ple_batch reads the request pool through it (get_req_to_token_pool,
+    # qwen4_exp.py:267 -> model_executor/forward_context.py:66).
+    with _forward_ctx(model_runner, forward_batch):
+        ple_batch = _prepare_ple_batch(
+            input_ids=forward_batch.input_ids,
+            forward_batch=forward_batch,
+            ngram_size=text_model.ple_ngram_size,
+            ngram_eos_token_id=text_model.ple_ngram_eos_token_id,
+        )
     return forward_batch, ple_batch
 
 
