@@ -176,15 +176,17 @@ def speculation_depth(timing_config):
 def system_spec_sha256(timing_config):
     """SHA-256 of the system spec the estimator resolves, or None when it cannot be named from the configuration.
 
-    The spec is ``<root>/<system>.yaml`` of the first of ``systems_paths`` that holds one (the SDK's lookup order), or
-    of the packaged systems when none is configured. A data pin that supplies the roots (``AISIM_DATASET``) is not
-    visible here, so it gives None.
+    With explicit ``systems_paths`` the spec is ``<root>/<system>.yaml`` of the first root that holds one (the SDK's
+    lookup order, roots expanded like the SDK does). Omitted roots, or the ``default`` token, are resolved by the SDK
+    from its environment (``AICONFIGURATOR_SYSTEMS_PATH``), its configured roots or the default dataset, which is not
+    visible here; so are roots that a data pin (``AISIM_DATASET``) supplies. All of those give None.
     """
     systems = runtime_module("aisim_core.data.systems")
-    system = timing_config.get("system")
-    roots = timing_config.get("systems_paths") or [systems.PACKAGED_SYSTEMS_DIR]
-    for root in roots if system else []:
-        path = Path(root) / f"{system}.yaml"
+    system, roots = timing_config.get("system"), timing_config.get("systems_paths")
+    if not system or not roots or any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
+        return None
+    for root in roots:
+        path = Path(os.path.abspath(os.path.expanduser(root))) / f"{system}.yaml"
         if path.is_file():
             return systems.spec_file_sha256(path)
     return None

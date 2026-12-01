@@ -293,8 +293,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `invalid` measurement, and a NaN or infinite value in a row (a device-time category, an accept length) is written as
   null, never as a number in the pairs file. The result records the model's `config.json` digest as it was
   when the estimator was built (`inputs.model_config_sha256`, null for a hub id), the digest of the system spec the estimator resolves (the first
-  `systems_paths` root that holds `<system>.yaml`, else the packaged systems; `inputs.system_spec_sha256`, null when a data
-  pin supplies the roots) and the resolved shifted-step mode of
+  explicit `systems_paths` root that holds `<system>.yaml`; `inputs.system_spec_sha256`, null when the roots are omitted or
+  `default`, which the SDK resolves from its environment or default dataset, or are supplied by a data pin) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result.
 - `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer

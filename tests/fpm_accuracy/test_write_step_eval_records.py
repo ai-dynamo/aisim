@@ -391,11 +391,16 @@ def scored_cell(tmp_path, monkeypatch):
         for index in range(3):
             fpm = {"wall_time": 0.011, "scheduled_requests": {**scheduled, "device_time_s_by_category": categories}}
             stream.write(json.dumps({"sequence": index, "received_unix_s": 100.0 + index, "fpm": fpm}) + "\n")
+    systems = pytest.importorskip("aisim_core.data.systems")
+    roots = tmp_path / "systems"  # an explicit root that holds the spec, so the scorer can name it
+    roots.mkdir()
+    (roots / "h200_sxm.yaml").write_bytes((systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
     timing = tmp_path / "timing.json"
     timing.write_text(
         json.dumps(
             {
                 "nextn": 3,
+                "systems_paths": [str(roots)],
                 "system": "h200_sxm",
                 "tp": 2,
                 "moe_tp_size": 1,
@@ -417,7 +422,7 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     scorer, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
     result = json.loads(out.read_text())
     manifest = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}]}
-    spec = result["inputs"]["system_spec_sha256"]  # the packaged h200_sxm spec the scorer resolved
+    spec = result["inputs"]["system_spec_sha256"]  # the h200_sxm spec of the explicit root the scorer resolved
     assert isinstance(spec, str) and len(spec) == 64
     record, _ = writer.build_record(
         writer.read_pairs(pairs),

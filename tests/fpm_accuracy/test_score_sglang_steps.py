@@ -1445,7 +1445,7 @@ def test_a_malformed_recorded_width_is_an_invalid_step_and_the_pairs_are_still_w
     assert json.loads(out.read_text())["phases"]["decode"]["invalid"] == 1
 
 
-def test_the_system_spec_digest_follows_the_sdks_lookup_order(tmp_path):
+def test_the_system_spec_digest_follows_the_sdks_lookup_order(tmp_path, monkeypatch):
     systems = pytest.importorskip("aisim_core.data.systems")
     first, second = tmp_path / "first", tmp_path / "second"
     for root, text in (
@@ -1459,9 +1459,12 @@ def test_the_system_spec_digest_follows_the_sdks_lookup_order(tmp_path):
     config = {"system": "h200_sxm", "systems_paths": [str(first), str(second)]}
     assert scorer.system_spec_sha256(config) == digest  # the first root that holds the spec
     assert scorer.system_spec_sha256({**config, "systems_paths": [str(tmp_path / "none"), str(second)]}) != digest
-    assert scorer.system_spec_sha256({"system": "h200_sxm"}) == systems.spec_file_sha256(
-        systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"
-    )  # no systems_paths: the packaged systems
+    # roots the SDK resolves itself (omitted, the ``default`` token, an environment override) are not visible: None
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(second))
+    assert scorer.system_spec_sha256({"system": "h200_sxm"}) is None
+    assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": []}) is None
+    assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": ["default", str(first)]}) is None
+    assert scorer.system_spec_sha256({"system": "h200_sxm", "systems_paths": [str(first)]}) == digest  # explicit wins
     assert scorer.system_spec_sha256({"system": "nope", "systems_paths": [str(first)]}) is None
     assert scorer.system_spec_sha256({"systems_paths": [str(first)]}) is None
 
