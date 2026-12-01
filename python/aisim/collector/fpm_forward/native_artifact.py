@@ -407,7 +407,9 @@ def _glm_contract(cell: FPMCell) -> bool:
     return dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))["engram_residency"] == "none"
 
 
-def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str) -> Path | None:
+def write_producer_receipt(
+    cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str, update=None
+) -> Path | None:
     """Write the producer receipt of a cell whose rank artifacts passed the strict comparison of this checkout.
 
     A new or recovered attempt without a receipt must match the running producer. Its digests must also match the
@@ -428,12 +430,16 @@ def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, a
         "schema_version": 1,
     }
     path = cell_dir / PRODUCER_RECEIPT_FILENAME
+    content = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+    if update is not None:
+        update(path, content)
+        return path
     temporary = cell_dir / f".{path.name}.{secrets.token_hex(16)}"
     # Shared campaigns use the umask to grant read and group write access to these provenance identifiers and digests.
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 & ~stat.S_IWOTH)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+            stream.write(content.decode())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

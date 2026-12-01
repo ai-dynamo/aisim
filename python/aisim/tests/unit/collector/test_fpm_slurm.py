@@ -82,6 +82,27 @@ def test_slurm_stage_and_argv_keep_shared_result_unit_identity(runner, monkeypat
     assert f"{runner.cell_dir}/raw/node0000:/results" in next(a for a in argv if a.startswith("--container-mounts="))
 
 
+def test_private_output_keeps_slurm_ownership_bound_to_the_retained_cell(runner, tmp_path, monkeypatch):
+    ownership = (runner.step_name, runner.owner_path)
+    runner.output_dir = tmp_path / "private-diagnostics"
+    runner.output_dir.mkdir()
+    runner.runtime_dir = tmp_path / "private-runtime"
+    runner.hosts = ["test-node"]
+    script = tmp_path / "run.sh"
+    script.write_text("exit 0\n")
+    runner.stage(["node0000"], [script])
+    commands = []
+    monkeypatch.setattr(runner, "_command", lambda args, **kwargs: commands.append(args))
+    runner._exec("node0000", ["true"], timeout=10)
+    mounts = next(arg for arg in commands[0] if arg.startswith("--container-mounts="))
+    assert f"{runner.output_dir}/raw/node0000:/results" in mounts
+    assert f"{runner.cell_dir}/raw/node0000:/results" not in mounts
+    diagnostic = runner.output_dir / "raw/node0000/resolved-config.json"
+    diagnostic.write_text('{"synthetic": true}')
+    assert set(runner._remote_result_manifest("node0000")) == {diagnostic.name}
+    assert (runner.step_name, runner.owner_path) == ownership
+
+
 @pytest.mark.parametrize("allocation", ["1", "8", "16(x0)", "sixteen", "16,16"])
 def test_slurm_rejects_small_or_malformed_allocated_cpu_pool(runner, monkeypatch, allocation):
     monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", allocation)
@@ -618,6 +639,7 @@ def test_execute_closes_concurrent_launch_admission(runner, monkeypatch, backend
         cell_dir = runner.cell_dir
         runner = object.__new__(campaign.KubernetesCellRunner)
         runner.cell_dir = cell_dir
+        runner.output_dir = cell_dir
         monkeypatch.setattr(runner, "_run_pod", command)
     else:
         monkeypatch.setattr(runner, "_exec", command)

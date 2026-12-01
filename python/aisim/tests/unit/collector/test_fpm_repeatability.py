@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import shutil
 import statistics
 import subprocess
 import sys
@@ -1949,6 +1950,67 @@ def test_complete_failed_native_observation_requires_cpu_recovery_without_replac
     assert checkpoint_path.read_bytes() == original_checkpoint
     assert repeatability.run_repeatability(**args, resume=True, retry_failed=True) == result
     assert len(calls) == 5
+
+
+@pytest.mark.parametrize("interruption", [None, "before-replace", "after-replace"])
+def test_glm_recovery_accounts_for_a_new_producer_receipt(tmp_path, monkeypatch, interruption):
+    from .test_fpm_runner import _glm_cell_to_recover
+
+    plan, cell, cell_dir, _, checkpoint_dir = _glm_cell_to_recover(tmp_path / "setup", status="failed")
+    directory = tmp_path / "sample"
+    target = directory / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
+    target.parent.mkdir(parents=True)
+    shutil.move(cell_dir, target)
+    (directory / "checkpoint").mkdir()
+    shutil.copy2(checkpoint_dir / "fpm_forward_smoke.json", directory / "checkpoint/fpm_forward.json")
+    # This test exercises the real native recovery/receipt writer and the
+    # immutable directory accounting. Measurement extraction is covered by
+    # the end-to-end sample recovery cases above.
+    evidence = {"raw_files": repeatability._file_manifest(target / "raw")}
+    monkeypatch.setattr(repeatability, "_sample_evidence", lambda *_: copy.deepcopy(evidence))
+    attempt = {"status": "failed", "files": repeatability._file_manifest(directory), "evidence": evidence}
+    before = copy.deepcopy(attempt["files"])
+    root = tmp_path / "validation"
+    root.mkdir()
+    report = {"attempt": attempt}
+    selected = {"cell_id": cell.cell_id}
+    receipt = target / "producer-receipt.json"
+
+    replace_file = repeatability.os.replace
+
+    def interrupted_replace(source, destination):
+        if Path(destination) == receipt:
+            if interruption == "after-replace":
+                replace_file(source, destination)
+            raise KeyboardInterrupt("receipt publication interrupted")
+        return replace_file(source, destination)
+
+    if interruption:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(repeatability.os, "replace", interrupted_replace)
+            with pytest.raises(KeyboardInterrupt, match="receipt publication interrupted"):
+                repeatability._retry_sample_postprocessing(plan, selected, directory, attempt, {}, root, report)
+        # Model host loss: only the intent saved before replacement survives.
+        report = json.loads((root / repeatability.REPORT_FILENAME).read_text())
+        attempt = report["attempt"]
+        files = repeatability._file_manifest(directory)
+        cell_path = target.relative_to(directory)
+        if receipt.exists():
+            original = receipt.read_bytes()
+            receipt.write_bytes(original + b"\n")
+            with pytest.raises(ValueError, match="changed outside recovery"):
+                repeatability._reconcile_diagnostic(attempt, repeatability._file_manifest(directory), cell_path)
+            receipt.write_bytes(original)
+        repeatability._reconcile_diagnostic(attempt, files, cell_path)
+        assert files == attempt["files"]
+    repeatability._retry_sample_postprocessing(plan, selected, directory, attempt, {}, root, report)
+    assert attempt["status"] == "passed", attempt["postprocessing_attempts"]
+    assert attempt["postprocessing_attempts"][-1]["status"] == "passed"
+    assert repeatability._file_manifest(directory) == attempt["files"]
+    name = str(receipt.relative_to(directory))
+    assert {key: value for key, value in attempt["files"].items() if key != name} == before
+    assert json.loads(receipt.read_bytes())["attempt_id"] == "attempt-1"
+    assert attempt["evidence"] == evidence
 
 
 @pytest.mark.parametrize("defect", ["missing_rank", "partial_point", "wrong_attempt"])

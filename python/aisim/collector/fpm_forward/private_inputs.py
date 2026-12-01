@@ -97,12 +97,12 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                         update(path, sanitized.encode())
 
 
-def reclaim_delivery(cell_dir, *, update=None):
-    """Call only after verified teardown of this cell's owned Slurm steps."""
+def slurm_delivery_path(cell_dir):
+    """Validate a saved private delivery before reading or reclaiming it."""
     cell_dir = Path(cell_dir).resolve()
     receipt = cell_dir / RECEIPT
     if not receipt.exists():
-        return
+        return None
     saved = json.loads(receipt.read_text())
     path = Path(saved["path"])
     prefix = "aisimulate-" + hashlib.sha256(str(cell_dir).encode()).hexdigest()[:20] + "-"
@@ -113,9 +113,18 @@ def reclaim_delivery(cell_dir, *, update=None):
         or path.is_relative_to(Path(saved["campaign"]).resolve())
     ):
         raise ValueError("invalid private Slurm delivery receipt")
+    if path.exists() and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077):
+        raise ValueError("private Slurm delivery requires caller-owned mode 0700")
+    return path
+
+
+def reclaim_delivery(cell_dir, *, update=None):
+    """Call only after verified teardown of this cell's owned Slurm steps."""
+    path = slurm_delivery_path(cell_dir)
+    if path is None:
+        return
+    receipt = Path(cell_dir).resolve() / RECEIPT
     if path.exists():
-        if path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077:
-            raise ValueError("private Slurm delivery requires caller-owned mode 0700")
         shutil.rmtree(path)
     if update is None:
         receipt.unlink()

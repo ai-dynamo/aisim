@@ -41,6 +41,7 @@ class SlurmCellRunner:
         from .runner import _expected_nodes
 
         self.cell_dir = cell_dir.resolve()
+        self.output_dir = self.cell_dir
         self.runtime_dir = self.cell_dir / "slurm-runtime"
         self.node_count = _expected_nodes(manifest)
         if total_gpus % self.node_count:
@@ -84,7 +85,7 @@ class SlurmCellRunner:
             # Preparation and cleanup also invoke Slurm. Preserve their failure
             # streams even when a campaign formats only str(error), and keep
             # concurrent failures or retries from overwriting earlier evidence.
-            logs = self.cell_dir / "logs" / "transport-failures" / uuid.uuid4().hex
+            logs = self.output_dir / "logs" / "transport-failures" / uuid.uuid4().hex
             try:
                 logs.mkdir(parents=True)
                 for stream in ("stdout", "stderr"):
@@ -234,7 +235,7 @@ class SlurmCellRunner:
         }
         from .runner import _atomic_json
 
-        _atomic_json(self.cell_dir / "slurm-cpu-allocation.json", report)
+        _atomic_json(self.output_dir / "slurm-cpu-allocation.json", report)
         if any(count < self.cpus_per_task for count in counts):
             raise ValueError(
                 f"Slurm allocation has insufficient CPUs for --cpus-per-task={self.cpus_per_task}: "
@@ -251,7 +252,7 @@ class SlurmCellRunner:
         for path in files:
             shutil.copy2(path, stage / path.name)
         for unit in pods:
-            (self.cell_dir / "raw" / unit).mkdir(parents=True, exist_ok=True)
+            (self.output_dir / "raw" / unit).mkdir(parents=True, exist_ok=True)
 
     def _exec(self, unit: str, command: list[str], *, timeout: int):
         self._require_cpu_policy()
@@ -259,7 +260,7 @@ class SlurmCellRunner:
         mounts = [
             *self.mounts,
             f"{self.runtime_dir}:/tmp/fpm-bench",
-            f"{self.cell_dir / 'raw' / unit}:/results",
+            f"{self.output_dir / 'raw' / unit}:/results",
         ]
         if any("\n" in mount or "," in mount for mount in mounts):
             raise ValueError("Slurm container mounts cannot contain newlines or commas")
@@ -331,7 +332,7 @@ class SlurmCellRunner:
     def execute(self, pods: list[str], timeout_seconds: int = 14400) -> None:
         from .runner import CommandScope, _cancel_preserving_interrupt
 
-        logs = self.cell_dir / "logs"
+        logs = self.output_dir / "logs"
         logs.mkdir(exist_ok=True)
 
         def run(unit: str) -> None:
@@ -371,16 +372,16 @@ class SlurmCellRunner:
     def _remote_result_manifest(self, unit: str) -> dict:
         from .runner import _file_manifest
 
-        return _file_manifest(self.cell_dir / "raw" / unit)
+        return _file_manifest(self.output_dir / "raw" / unit)
 
     def collect(self, pods: list[str], *, require_benchmark: bool = True) -> None:
         from .private_inputs import redact_diagnostics
 
         redact_diagnostics(
-            self.cell_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
+            self.output_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
         )
         if require_benchmark and not any(
-            list((self.cell_dir / "raw" / unit).glob(FPM_BENCHMARK_RESULT_GLOB)) for unit in pods
+            list((self.output_dir / "raw" / unit).glob(FPM_BENCHMARK_RESULT_GLOB)) for unit in pods
         ):
             raise RuntimeError("Slurm FPM result set is missing native benchmark artifacts")
 

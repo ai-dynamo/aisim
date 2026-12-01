@@ -838,7 +838,7 @@ def _k31_runtime_proof(proof: Any, launch: dict[str, Any], profile: FpmModelProf
     consumed = [*native["artifacts"], *native["launch_artifacts"], *native["runtime_artifacts"]]
     instrumentation = native["instrumentation"]
     manifest = index.parent / instrumentation["manifest"]
-    consumed.append({"path": str(manifest), "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()})
+    consumed.append({"path": str(manifest), "sha256": instrumentation["manifest_sha256"]})
     consumed.extend(
         {"path": str(manifest.parent / name), "sha256": digest} for name, digest in instrumentation["files"].items()
     )

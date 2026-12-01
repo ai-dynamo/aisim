@@ -54,6 +54,7 @@ def _runner(tmp_path) -> KubernetesCellRunner:
     runner = object.__new__(KubernetesCellRunner)
     runner.namespace = "test"
     runner.cell_dir = tmp_path
+    runner.output_dir = tmp_path
     runner.expected_labels = {}
     return runner
 
@@ -2963,7 +2964,11 @@ def test_resume_publishes_saved_zero_kv_prefill_without_rerun(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("repeated_failure", [False, True])
-def test_slurm_resume_recovers_after_transient_private_sweep_failure(tmp_path, monkeypatch, repeated_failure):
+@pytest.mark.parametrize("initial_cleanup_error", [False, True])
+@pytest.mark.parametrize("failure_stage", ["teardown", "reclamation"])
+def test_slurm_resume_recovers_after_transient_private_sweep_failure(
+    tmp_path, monkeypatch, repeated_failure, initial_cleanup_error, failure_stage
+):
     from collector.fpm_forward.private_inputs import SlurmDelivery
 
     cell = _cell()
@@ -2985,7 +2990,13 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(tmp_path, m
             {
                 "schema": fpm_runner.CHECKPOINT_SCHEMA,
                 "plan_sha256": plan.sha256,
-                "cells": {cell.cell_id: {"status": "interrupted", "attempt_id": "a1"}},
+                "cells": {
+                    cell.cell_id: {
+                        "status": "cleanup_failed" if initial_cleanup_error else "interrupted",
+                        "attempt_id": "a1",
+                        **({"cleanup_error": "initial teardown failed"} if initial_cleanup_error else {}),
+                    }
+                },
             }
         )
     )
@@ -2993,11 +3004,23 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(tmp_path, m
     delivery = SlurmDelivery(artifacts, directory)
     calls = []
 
-    def cleanup():
+    def fail_once():
         calls.append(True)
         if len(calls) == 1 or repeated_failure:
             raise RuntimeError("transient verified-teardown failure")
 
+    reclaim = fpm_runner.reclaim_delivery
+
+    def cleanup():
+        if failure_stage == "teardown":
+            fail_once()
+
+    def reclaim_after_teardown(directory):
+        if failure_stage == "reclamation":
+            fail_once()
+        reclaim(directory)
+
+    monkeypatch.setattr(fpm_runner, "reclaim_delivery", reclaim_after_teardown)
     monkeypatch.setattr(fpm_runner, "_cell_runner", lambda *args: SimpleNamespace(cleanup=cleanup))
     monkeypatch.setattr(fpm_runner, "_render_cell", lambda *a, **kw: pytest.fail("must reuse the completed attempt"))
     kwargs = dict(
@@ -3015,6 +3038,7 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(tmp_path, m
     assert bool(errors) == repeated_failure
     assert entry["status"] == ("cleanup_failed" if repeated_failure else "passed")
     assert ("private_sweep_cleanup_error" in entry) == repeated_failure
+    assert ("cleanup_error" in entry) == (initial_cleanup_error and repeated_failure)
     assert Path(delivery.name).exists() == repeated_failure
 
 

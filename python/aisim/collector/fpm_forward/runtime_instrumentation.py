@@ -114,6 +114,7 @@ class InstrumentationBundle:
     _manifest_json: str
     _files_json: str
     sha256: str
+    manifest_sha256: str
 
     @property
     def manifest(self) -> dict[str, Any]:
@@ -130,7 +131,8 @@ def load_instrumentation(path: str | Path, expected_version: str | None = None) 
     if path.is_symlink():
         raise ValueError("instrumentation manifest cannot be a symlink")
     try:
-        manifest = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueSafeLoader)
+        manifest_bytes = path.read_bytes()
+        manifest = yaml.load(manifest_bytes.decode("utf-8"), Loader=_UniqueSafeLoader)
         canonical_json(manifest)
     except (OSError, UnicodeError, yaml.YAMLError, TypeError, RecursionError, ValueError) as error:
         raise ValueError(f"invalid instrumentation manifest: {error}") from error
@@ -199,7 +201,9 @@ def load_instrumentation(path: str | Path, expected_version: str | None = None) 
     ):
         raise ValueError("source_notes must name a declared bundle file")
     identity = sha256_bytes(canonical_json({"manifest": manifest, "files": files}).encode())
-    return InstrumentationBundle(path.parent, path, canonical_json(manifest), canonical_json(files), identity)
+    return InstrumentationBundle(
+        path.parent, path, canonical_json(manifest), canonical_json(files), identity, sha256_bytes(manifest_bytes)
+    )
 
 
 def freeze_instrumentation(bundle: InstrumentationBundle, target: str | Path) -> InstrumentationBundle:

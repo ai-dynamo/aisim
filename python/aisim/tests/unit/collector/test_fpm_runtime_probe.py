@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -136,6 +137,7 @@ def test_probe_automatically_selects_eager_from_v41_config(tmp_path, mode):
 class _SyntheticExecutor:
     def __init__(self, plan, cell, cell_dir, executions, *, fail_configuration=None):
         self.plan, self.cell, self.cell_dir = plan, cell, cell_dir
+        self.output_dir = cell_dir
         self.executions = executions
         self.fail_configuration = fail_configuration
 
@@ -160,7 +162,7 @@ class _SyntheticExecutor:
         context = json.loads(self.files["runtime-probe-context.json"].read_text())
         self.executions.append((context["configuration"], context["phase"]))
         for pod in pods:
-            raw = self.cell_dir / "raw" / pod
+            raw = self.output_dir / "raw" / pod
             raw.mkdir(parents=True, exist_ok=True)
             (raw / "synthetic-observation.json").write_text(
                 json.dumps({**context, "schema_version": "aisimulate-runtime-observation/v1", "synthetic": True})
@@ -1187,7 +1189,7 @@ def test_formal_resume_archives_recovered_native_evidence_before_skip(
     class NativeExecutor(_SyntheticExecutor):
         def execute(self, pods):
             super().execute(pods)
-            native_files(self.cell, self.cell_dir / "raw" / "synthetic-node", self.identity["attempt_id"])
+            native_files(self.cell, self.output_dir / "raw" / "synthetic-node", self.identity["attempt_id"])
 
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: NativeExecutor(p, c, d, executions))
     original_copy = runtime_probe.shutil.copy2
@@ -1665,7 +1667,7 @@ def test_formal_cell_retries_rejected_evidence_and_pre_staging_failures(tmp_path
 
         def execute(self, pods):
             super().execute(pods)
-            raw = self.cell_dir / "raw" / pods[0]
+            raw = self.output_dir / "raw" / pods[0]
             provenance = {
                 "schema_name": "aic_fpm_collector_provenance",
                 "schema_version": 1,
@@ -1888,7 +1890,7 @@ def test_probe_keeps_credentials_out_of_launch_evidence_and_delivers_to_runtime(
             assert runner.shlex.quote(token) in script
             delivered.append(self.cell.workload_kind)
             super().execute(pods)
-            raw = self.cell_dir / "raw" / pods[0]
+            raw = self.output_dir / "raw" / pods[0]
             (raw / "resolved-config-synthetic.json").write_text(
                 json.dumps(
                     {
@@ -1899,7 +1901,7 @@ def test_probe_keeps_credentials_out_of_launch_evidence_and_delivers_to_runtime(
                     }
                 )
             )
-            logs = self.cell_dir / "logs"
+            logs = self.output_dir / "logs"
             logs.mkdir(exist_ok=True)
             (logs / "synthetic.stderr.log").write_text("worker context " + token)
             if fail_runtime:
@@ -2100,7 +2102,8 @@ def test_private_probe_cleanup_failure_persists_phase_and_preserves_interrupt(tm
     assert phase["artifacts"]
 
 
-def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp_path, monkeypatch):
+@pytest.mark.parametrize("delivery_removed", [False, True])
+def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp_path, monkeypatch, delivery_removed):
     from collector.fpm_forward import runner, runtime_probe
     from collector.fpm_forward.private_inputs import RECEIPT
 
@@ -2114,6 +2117,8 @@ def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp
         def stage(self, pods, files):
             super().stage(pods, files)
             staged.append(self.files["run.sh"].parent)
+            self.runtime_dir.mkdir(exist_ok=True)
+            (self.runtime_dir / "runtime-debug.log").write_text("saved runtime diagnostic")
 
         def execute(self, pods):
             super().execute(pods)
@@ -2131,6 +2136,8 @@ def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp
         runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
     old = staged[0]
     assert old.exists() and not old.is_relative_to(output)
+    # Only recovery can retain a diagnostic written after the host's finally.
+    (old / "slurm-runtime/runtime-debug.log").write_text("recovery-only runtime diagnostic")
     receipt = next(output.rglob(RECEIPT))
     detected = []
 
@@ -2138,6 +2145,8 @@ def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp
         from collector.fpm_forward.runtime_instrumentation import load_instrumentation
 
         assert not old.exists() and not receipt.exists()
+        retained = list(output.glob("attempts/*/*/prefill/logs/slurm-runtime/runtime-debug.log"))
+        assert len(retained) == 1 and retained[0].read_text() == "recovery-only runtime diagnostic"
         detected.append(name)
         return load_instrumentation(manifest).manifest["runtime"]["version"]
 
@@ -2151,6 +2160,10 @@ def test_slurm_resume_reclaims_abandoned_private_staging_only_after_teardown(tmp
     )
     assert failed["status"] == "failed" and old.exists() and receipt.exists()
     assert detected == []
+    if delivery_removed:
+        # The directory may already be reclaimed when host loss leaves only
+        # its receipt. A later resume must still finish teardown and recovery.
+        shutil.rmtree(old)
     blocked = False
     report = runtime_probe.probe_runtime(
         {"tp4": launch},
@@ -2209,6 +2222,63 @@ def test_probe_sanitization_failure_persists_terminal_phase(tmp_path, monkeypatc
     assert not list(output.rglob("evidence-*"))
     if cleanup_fails:
         assert phase["cleanup_error"] == "teardown denied"
+
+
+@pytest.mark.parametrize("executor", ["slurm", "kubernetes"])
+def test_probe_never_publishes_unsanitized_diagnostics_when_rewrite_and_cleanup_fail(tmp_path, monkeypatch, executor):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    token = 'synthetic-"unwritable"-credential'
+    launch["deployment"]["executor"] = executor
+    if executor == "kubernetes":
+        launch["deployment"].pop("cpus_per_task")
+        launch["deployment"].pop("cpu_bind")
+        launch["deployment"].pop("container_mount")
+    launch["deployment"]["extra_env"] = [{"name": "HF_TOKEN", "value": token}]
+    originals = []
+
+    class Executor(_SyntheticExecutor):
+        def execute(self, pods):
+            super().execute(pods)
+            path = self.output_dir / "raw" / pods[0] / "resolved-config-private.json"
+            path.write_text(json.dumps({"environment": {"HF_TOKEN": token}}))
+            originals.append(path)
+
+    def deny_rewrite(*args, **kwargs):
+        raise OSError("diagnostic rewrite denied")
+
+    def deny_cleanup(*args, **kwargs):
+        raise OSError("private diagnostic removal denied")
+
+    monkeypatch.setattr(runtime_probe, "redact_diagnostics", deny_rewrite)
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, []))
+    cleanup = private_inputs.SlurmDelivery.cleanup
+    if executor == "slurm":
+        monkeypatch.setattr(private_inputs.SlurmDelivery, "cleanup", deny_cleanup)
+    else:
+        # Leave the original private directory in place as a failed OS cleanup would.
+        delivery = runtime_probe.new_delivery_directory
+
+        def private_delivery(*args):
+            value = delivery(*args)
+            value.cleanup = deny_cleanup
+            return value
+
+        monkeypatch.setattr(runtime_probe, "new_delivery_directory", private_delivery)
+    output = tmp_path / "probe"
+    result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "failed"
+    assert "diagnostic rewrite denied" in str(result)
+    assert "private diagnostic removal denied" in str(result)
+    assert originals and all(not path.is_relative_to(output) for path in originals)
+    if executor == "slurm":
+        assert all(path.is_file() for path in originals)
+    for path in output.rglob("*"):
+        if path.is_file():
+            assert token.encode() not in path.read_bytes()
+            assert json.dumps(token)[1:-1].encode() not in path.read_bytes()
+    monkeypatch.setattr(private_inputs.SlurmDelivery, "cleanup", cleanup)
 
 
 def test_probe_indexes_phase_before_private_render_interruption(tmp_path, monkeypatch):
@@ -2287,11 +2357,11 @@ def test_kubernetes_recovery_sanitizes_salvaged_diagnostics(tmp_path, monkeypatc
         monkeypatch.delenv("HF_TOKEN", raising=False)
 
     def salvage(resource, cell_id):
-        raw = resource.cell_dir / "raw/recovered"
+        raw = resource.output_dir / "raw/recovered"
         raw.mkdir(parents=True)
         (raw / "resolved-config-private.json").write_text(json.dumps({"environment": {"HF_TOKEN": token}}))
         (raw / "benchmark.json").write_text('{"latency_ms": 1.25}')
-        logs = resource.cell_dir / "logs"
+        logs = resource.output_dir / "logs"
         logs.mkdir(exist_ok=True)
         (logs / "recovered.log").write_text(token)
 

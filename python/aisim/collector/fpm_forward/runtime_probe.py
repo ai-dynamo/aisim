@@ -13,6 +13,7 @@ import json
 import math
 import re
 import shutil
+import tempfile
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -37,7 +38,7 @@ from .entry import _load_generator_overrides
 from .model_capability import ResolvedModelConfig, load_model_config
 from .planner import FPMCell, _backend_policies, _canonical_hash
 from .private_inputs import delivery_directory as new_delivery_directory
-from .private_inputs import discard_diagnostics, private_values, reclaim_delivery, redact, redact_diagnostics
+from .private_inputs import private_values, reclaim_delivery, redact, redact_diagnostics, slurm_delivery_path
 from .runtime_instrumentation import contained_file, read_json, validate_sha256
 from .topology import enumerate_fpm_topologies, topology_strategy
 from .types import ParallelTopology
@@ -796,6 +797,45 @@ def _snapshot_probe_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any
     return artifacts
 
 
+def _publish_probe_diagnostics(source: Path, phase_dir: Path, sanitize, *, runtime_dir: Path | None = None):
+    """Snapshot privately, sanitize completely, then publish only sanitized bytes.
+
+    Workers may still be writing after failed teardown. Sanitizing the live
+    directory before copying it would allow a later write to bypass redaction.
+    Neither sanitization nor private cleanup failure can expose these originals.
+    """
+    with tempfile.TemporaryDirectory(prefix="aisimulate-probe-diagnostics-") as temporary:
+        snapshot = Path(temporary)
+
+        def copy_files(origin, target, *, inputs=None):
+            if origin.is_symlink():
+                raise ValueError("runtime diagnostics cannot contain symlinks")
+            if not origin.exists():
+                return
+            for path in origin.rglob("*"):
+                if path.is_symlink():
+                    raise ValueError("runtime diagnostics cannot contain symlinks")
+                # Rendered launch inputs already have retained, credential-free
+                # copies. Preserve files produced by the runtime, not private
+                # environment scripts copied into its working directory.
+                if inputs is not None and (inputs / path.relative_to(origin)).exists():
+                    continue
+                if path.is_file():
+                    destination = target / path.relative_to(origin)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, destination)
+
+        for name in ("raw", "logs"):
+            copy_files(source / name, snapshot / name)
+        allocation = source / "slurm-cpu-allocation.json"
+        if allocation.is_file() and not allocation.is_symlink():
+            shutil.copy2(allocation, snapshot / allocation.name)
+        if runtime_dir is not None:
+            copy_files(runtime_dir, snapshot / "logs" / "slurm-runtime", inputs=runtime_dir.parent)
+        sanitize(snapshot)
+        copy_files(snapshot, phase_dir)
+
+
 def _recorded_attempt_valid(root: Path, attempt: dict[str, Any], bundle, phases: tuple[str, ...] = PHASES) -> bool:
     from .runtime_instrumentation import load_instrumentation
 
@@ -939,17 +979,35 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> None
         resource = runner._cell_runner(previous_plan, cell, manifest, phase_dir)
         from .private_inputs import sanitize_recovered_diagnostics
 
-        try:
-            runner._salvage_artifacts(resource, cell.cell_id)
-            resource.cleanup()
+        delivery = slurm_delivery_path(phase_dir) if plan.options.executor == "slurm" else None
+        # Reclamation can be interrupted after removing the directory but
+        # before deleting its receipt. Do not recreate that private delivery.
+        if delivery is not None and not delivery.exists():
+            delivery = None
+        with tempfile.TemporaryDirectory(prefix="aisimulate-probe-recovery-") as temporary:
+            resource.output_dir = delivery / "diagnostics" if delivery is not None else Path(temporary)
+            resource.output_dir.mkdir(parents=True, exist_ok=True)
+            resource._private_values = ()
+            if delivery is not None:
+                resource.runtime_dir = delivery / "slurm-runtime"
+            try:
+                runner._salvage_artifacts(resource, cell.cell_id)
+                resource.cleanup()
+            finally:
+                _publish_probe_diagnostics(
+                    resource.output_dir,
+                    phase_dir,
+                    lambda snapshot: sanitize_recovered_diagnostics(
+                        snapshot,
+                        probe_generator_overrides(plan.launch),
+                        cell=cell,
+                        environment={
+                            item["name"]: item["value"] for item in plan._environment or [] if "value" in item
+                        },
+                    ),
+                    runtime_dir=delivery / "slurm-runtime" if delivery is not None else None,
+                )
             reclaim_delivery(phase_dir)
-        finally:
-            sanitize_recovered_diagnostics(
-                phase_dir,
-                probe_generator_overrides(plan.launch),
-                cell=cell,
-                environment={item["name"]: item["value"] for item in plan._environment or [] if "value" in item},
-            )
         phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
 
 
@@ -1201,6 +1259,8 @@ def probe_runtime(
                         runner._atomic_json(index_path, index)
                         manifest = worker_dir / runner.FPM_MANIFEST_FILENAME
                         resource = runner._cell_runner(plan, cell, manifest, phase_dir)
+                        resource.output_dir = worker_dir / "diagnostics"
+                        resource.output_dir.mkdir()
                         resource._private_values = sensitive_values
                         resource._diagnostic_cell = cell
                         if plan.options.executor == "slurm":
@@ -1231,7 +1291,6 @@ def probe_runtime(
                         )
                         resource.execute(pods)
                         resource.collect(pods, require_benchmark=False)
-                        redact_diagnostics(phase_dir, sensitive_values, cell=cell)
                     phase["status"] = "completed" if execute else "preview"
                 except KeyboardInterrupt:
                     phase["status"] = "interrupted"
@@ -1261,6 +1320,25 @@ def probe_runtime(
                             result["diagnostics"].append(
                                 f"{cell.workload_kind} cleanup: {redact(str(error), sensitive_values)}"
                             )
+                    diagnostics_ok = True
+                    try:
+                        if resource is not None:
+                            _publish_probe_diagnostics(
+                                resource.output_dir,
+                                phase_dir,
+                                lambda snapshot: redact_diagnostics(snapshot, sensitive_values, cell=cell),
+                                runtime_dir=resource.runtime_dir if plan.options.executor == "slurm" else None,
+                            )
+                    except Exception as error:
+                        diagnostics_ok = False
+                        phase["diagnostic_error"] = redact(str(error), sensitive_values)
+                        if phase["status"] not in {"interrupted", "cleanup_failed"}:
+                            phase["status"] = "failed"
+                        if result["status"] != "interrupted":
+                            result["status"] = "failed"
+                        result["diagnostics"].append(
+                            f"{cell.workload_kind} diagnostic sanitization: {phase['diagnostic_error']}"
+                        )
                     if delivery_directory is not None and teardown_ok:
                         try:
                             delivery_directory.cleanup()
@@ -1272,23 +1350,6 @@ def probe_runtime(
                             result["diagnostics"].append(
                                 f"{cell.workload_kind} delivery cleanup: {redact(str(error), sensitive_values)}"
                             )
-                    diagnostics_ok = True
-                    try:
-                        redact_diagnostics(phase_dir, sensitive_values, cell=cell)
-                    except Exception as error:
-                        diagnostics_ok = False
-                        try:
-                            discard_diagnostics(phase_dir)
-                        except OSError as cleanup_error:
-                            phase["diagnostic_cleanup_error"] = redact(str(cleanup_error), sensitive_values)
-                        phase["diagnostic_error"] = redact(str(error), sensitive_values)
-                        if phase["status"] not in {"interrupted", "cleanup_failed"}:
-                            phase["status"] = "failed"
-                        if result["status"] != "interrupted":
-                            result["status"] = "failed"
-                        result["diagnostics"].append(
-                            f"{cell.workload_kind} diagnostic sanitization: {phase['diagnostic_error']}"
-                        )
                     try:
                         if diagnostics_ok:
                             phase["artifacts"] = _snapshot_probe_artifacts(root, phase_dir)

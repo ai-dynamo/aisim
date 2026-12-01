@@ -588,6 +588,7 @@ class KubernetesCellRunner:
     def __init__(self, manifest: Path, cell_dir: Path) -> None:
         self.manifest = manifest
         self.cell_dir = cell_dir
+        self.output_dir = cell_dir
         documents = _manifest_documents(manifest)
         workload = _workload_document(documents)
         metadata = workload.get("metadata") or {}
@@ -1001,7 +1002,7 @@ class KubernetesCellRunner:
         )
 
     def execute(self, pods: list[str], timeout_seconds: int = 14400) -> None:
-        logs_dir = self.cell_dir / "logs"
+        logs_dir = self.output_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         failures = []
         scope = CommandScope()
@@ -1042,9 +1043,9 @@ class KubernetesCellRunner:
         destination: str = "raw",
         require_benchmark: bool = True,
     ) -> None:
-        results_root = self.cell_dir / destination
+        results_root = self.output_dir / destination
         results_root.mkdir(parents=True, exist_ok=True)
-        logs_dir = self.cell_dir / "logs"
+        logs_dir = self.output_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         benchmark_observed = False
         for pod in pods:
@@ -1088,7 +1089,7 @@ class KubernetesCellRunner:
                 redact(logs.stdout + logs.stderr, getattr(self, "_private_values", ()))
             )
         redact_diagnostics(
-            self.cell_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
+            self.output_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
         )
         if require_benchmark and not benchmark_observed:
             raise RuntimeError("FPM cell result manifests contain no benchmark JSON files")
@@ -2152,7 +2153,7 @@ def _salvage_artifacts(resource, cell_id: str) -> None:
 # Statuses whose salvaged artifacts may be acknowledged without a rerun. A
 # cell that failed, was interrupted, or lost its host process can leave a
 # complete, attempt-matched artifact set behind; "cleanup_failed" is excluded
-# because only a rerun re-drives the verified deletion of leaked resources.
+# until verified teardown and delivery reclamation restore a recoverable status.
 FPM_RECOVERABLE_STATUSES = frozenset({"failed", "interrupted", "running"})
 
 
@@ -2178,8 +2179,9 @@ def _recover_completed_attempt(
     recovery keeps it. A receipt that the validation refuses leaves the cell
     unrecovered.
     Entries carrying ``cleanup_error`` are never recovered, whatever their
-    status: their Kubernetes teardown was not verified, and only a rerun
-    re-applies and re-deletes the leaked resource. ``running`` entries carry
+    status: teardown was not verified. A Slurm resume sweep can clear it
+    after verified teardown and private delivery reclamation; Kubernetes
+    requires a rerun to re-apply and re-delete the resource. ``running`` entries carry
     the same unverified-teardown hazard implicitly (the status is only
     overwritten after cleanup runs), so recovering one requires a verified
     delete of the abandoned workload first.
@@ -2265,7 +2267,13 @@ def _recover_completed_attempt(
     receipt = cell_dir / PRODUCER_RECEIPT_FILENAME
     try:
         if not receipt.exists() and not receipt.is_symlink():
-            write_producer_receipt(cell, cell_dir, plan_sha256=plan.sha256, attempt_id=attempt_id)
+            write_producer_receipt(
+                cell,
+                cell_dir,
+                plan_sha256=plan.sha256,
+                attempt_id=attempt_id,
+                **({"update": diagnostic_update} if diagnostic_update is not None else {}),
+            )
     except OSError as error:
         logger.info(
             "FPM cell %s (status=%s) is not recoverable from local artifacts: %s",
@@ -2518,20 +2526,21 @@ def _run_collection_impl(
         for cell in target_cells:
             cell_dir = root / "cells" / cell.cell_id
             entry = checkpoint["cells"].get(cell.cell_id, {})
-            if not (cell_dir / RECEIPT).exists() and "private_cleanup_error" not in entry:
+            if (
+                not (cell_dir / RECEIPT).exists()
+                and not {"cleanup_error", "private_cleanup_error", "private_sweep_cleanup_error"} & entry.keys()
+            ):
                 continue
             try:
                 _cell_runner(plan, cell, cell_dir / FPM_MANIFEST_FILENAME, cell_dir).cleanup()
                 reclaim_delivery(cell_dir)
-                if {"private_cleanup_error", "private_sweep_cleanup_error"} & entry.keys():
+                if {"cleanup_error", "private_cleanup_error", "private_sweep_cleanup_error"} & entry.keys():
+                    entry.pop("cleanup_error", None)
                     entry.pop("private_cleanup_error", None)
                     entry.pop("private_sweep_cleanup_error", None)
                     previous_status = entry.pop("private_sweep_previous_status", "failed")
-                    if (
-                        entry.get("status") == "cleanup_failed"
-                        and not {"cleanup_error", "diagnostic_error"} & entry.keys()
-                    ):
-                        entry["status"] = previous_status
+                    if entry.get("status") == "cleanup_failed" and "diagnostic_error" not in entry:
+                        entry["status"] = "failed" if previous_status == "cleanup_failed" else previous_status
                     _atomic_json(checkpoint_path, checkpoint)
             except Exception as error:
                 previous = checkpoint["cells"].get(cell.cell_id, {})

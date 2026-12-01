@@ -39,6 +39,7 @@ from .measurement_evidence import compare_measurements, extract_measurement_evid
 from .memory_admission import DTypeMemoryEstimate, TopologyMemoryDecision
 from .model_capability import ResolvedModelConfig
 from .native_artifact import (
+    PRODUCER_RECEIPT_FILENAME,
     NativeCollection,
     NativePointMeasurement,
     _rank_artifacts,
@@ -648,7 +649,10 @@ def _reconcile_diagnostic(attempt, files, cell_path):
     name = pending["path"]
     relative = Path(name).relative_to(cell_path)
     receipt_deletion = relative == Path(RECEIPT) and pending["before"] is not None and pending["after"] is None
-    if not receipt_deletion and (
+    producer_receipt_creation = (
+        relative == Path(PRODUCER_RECEIPT_FILENAME) and pending["before"] is None and pending["after"] is not None
+    )
+    if not (receipt_deletion or producer_receipt_creation) and (
         ".." in relative.parts
         or len(relative.parts) < 2
         or relative.parts[0] not in {"raw", "logs"}
@@ -656,8 +660,12 @@ def _reconcile_diagnostic(attempt, files, cell_path):
     ):
         raise ValueError("invalid repeatability diagnostic recovery path")
     before, after = pending["before"], pending["after"]
-    if before is None and not re.fullmatch(
-        r"logs/transport-failures/[0-9a-f]{32}/(stdout\.log|stderr\.log|failure\.json)", relative.as_posix()
+    if (
+        before is None
+        and not producer_receipt_creation
+        and not re.fullmatch(
+            r"logs/transport-failures/[0-9a-f]{32}/(stdout\.log|stderr\.log|failure\.json)", relative.as_posix()
+        )
     ):
         raise ValueError("unexpected new repeatability diagnostic")
     if attempt["files"].get(name) != before or files.get(name) not in (before, after):

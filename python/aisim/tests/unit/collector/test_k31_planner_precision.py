@@ -751,6 +751,31 @@ def test_onboarding_wrapper_rejects_index_replaced_after_source_verification(inp
         bind(inputs)
 
 
+def test_onboarding_wrapper_binds_the_manifest_snapshot_native_import_parsed(inputs, monkeypatch):
+    wrapper = onboarding_wrapper(inputs)
+    index = Path(wrapper["observations_index"])
+    saved = json.loads(index.read_bytes())
+    attempt = next(iter(saved["configurations"].values()))["attempts"][-1]
+    manifest = index.parent / attempt["bundle"]["manifest"]
+    original_read = Path.read_bytes
+    reads = []
+
+    def changed_snapshot(path):
+        content = original_read(path)
+        if path == manifest:
+            reads.append(True)
+            # The wrapper sees A. Native import parses a byte-distinct but
+            # semantically identical B; a later reopen would see A again.
+            if len(reads) == 2:
+                return content + b"\n"
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", changed_snapshot)
+    with pytest.raises(ValueError, match="missing immutable source artifact"):
+        bind(inputs)
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize("change", ["archive-bytes", "archive-digest", "original-bytes"])
 @pytest.mark.parametrize("artifact", ["model-config.json", "hf_quant_config.json"])
 @pytest.mark.parametrize("inputs", ["sidecar"], indirect=True)

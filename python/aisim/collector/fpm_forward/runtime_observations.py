@@ -2329,6 +2329,7 @@ def _configuration(
         "runtime_artifacts": runtime_artifacts,
         "instrumentation": {
             "manifest": str(bundle_path.relative_to(root)),
+            "manifest_sha256": bundle.manifest_sha256,
             "files": bundle.files,
             "import_binding": "verified" if all(import_bindings) else "unverified_legacy",
         },
