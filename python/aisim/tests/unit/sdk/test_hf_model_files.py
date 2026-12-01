@@ -117,6 +117,27 @@ def test_a_branch_is_pinned_to_the_commit_it_resolved_to(cache):
     assert cache.pinned(MODEL, "main") == SHA_A
 
 
+def test_a_corrupt_pin_fails_instead_of_resolving_the_branch_again(cache):
+    hf.load_model_json(MODEL, "config.json", transport=FakeTransport(), cache=cache)
+    (cache.root / "acme" / "Fake-Model" / "refs" / "main").write_text("not-a-sha")
+    moved = FakeTransport(refs={(MODEL, "main"): SHA_B})
+    with pytest.raises(hf.HuggingFaceDownloadError, match="does not hold a full commit SHA"):
+        hf.load_model_json(MODEL, "config.json", transport=moved, cache=cache)
+    assert moved.calls == []
+    # --refresh replaces the corrupt pin.
+    assert (
+        hf.load_model_json(MODEL, "hf_quant_config.json", required=False, transport=moved, cache=cache, refresh=True)
+        is None
+    )
+    assert cache.pinned(MODEL, "main") == SHA_B
+
+
+def test_offline_recovery_command_names_a_non_default_revision(cache, monkeypatch):
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    with pytest.raises(hf.ModelFileMissingError, match=r"--model acme/Fake-Model --revision release/v1`"):
+        hf.load_model_json(MODEL, "config.json", revision="release/v1", cache=cache)
+
+
 def test_refresh_resolves_the_branch_again_and_keeps_the_old_commit_cached(cache):
     hf.load_model_json(MODEL, "config.json", transport=FakeTransport(), cache=cache)
     newer = {**CONFIG, "hidden_size": 8192}

@@ -386,23 +386,23 @@ def _deployment(
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
-            root_kwargs[role] = {
-                "systems_paths": list(
-                    resolve_systems_paths(
-                        paths,
-                        dataset_config={
-                            "model": engine.model,
-                            "system": worker.hardware or engine.hardware,
-                            "backend": engine.backend,
-                            "backend_version": engine.backend_version,
-                            "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
-                            "estimator_config": worker.timing.estimator_config
-                            if worker.timing.estimator_config is not None
-                            else engine.estimator_config,
-                        },
-                    )
-                )
-            }
+            # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
+            dataset_config = None
+            if worker is not None and worker.timing.type == "default":
+                dataset_config = {
+                    "model": engine.model,
+                    "system": worker.hardware or engine.hardware,
+                    "backend": engine.backend,
+                    "backend_version": engine.backend_version,
+                    "estimation_mode": worker.timing.estimation_mode or engine.estimation_mode,
+                    "estimator_config": worker.timing.estimator_config
+                    if worker.timing.estimator_config is not None
+                    else engine.estimator_config,
+                }
+                # Dataset selection must honor the same shared-layer choice as construction.
+                if engine.enable_shared_layer is not None:
+                    dataset_config["enable_shared_layer"] = engine.enable_shared_layer
+            root_kwargs[role] = {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
             if (
                 worker is not None
                 and worker.hardware is not None

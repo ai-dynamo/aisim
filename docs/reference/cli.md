@@ -135,7 +135,9 @@ their own token.
 
 To make a host work offline, cache the models before disconnecting. `aisim init --all` and
 `aisim init --hardware H` do it for the model IDs listed in `aisim_core/data/hf_model_manifest.json` (a list of
-Hugging Face IDs only, never model metadata), and `fetch` does it for any models you name:
+Hugging Face IDs only, never model metadata) at `main`; `init --revision` selects the dataset revision, not a model
+revision. `fetch` does it for any models you name. A model that an FPM profile pins with `model_revision` reads
+that commit, so cache it with the profile's revision:
 
 ```bash
 aisim data fetch --category model-config --dry-run        # what the manifest would cache
@@ -154,7 +156,7 @@ AISIM_DATA_OFFLINE=1 aisim predict ...                    # later, with no netwo
 | `cached` | Everything AISim reads for the model is already cached. | none |
 | `fetched` | Downloaded now. | none |
 | `skipped` | Gated, denied (HTTP 401 or 403) or missing `config.json` (HTTP 404). A warning on stderr names the model and the fix. | none |
-| `failed` | A rate limit that persisted, a network or server error, invalid metadata, or a missing required processor file. A warning names the reason. | `data fetch` exits `1`; `init` still exits `0` and the model downloads when a run needs it |
+| `failed` | A rate limit that persisted, a network or server error, invalid metadata, or a missing required processor file. A warning names the reason. | `data fetch` exits `1`; `init` warns and exits `0`. Resolve the reported failure before relying on the cache: invalid metadata or a missing required file fails a run the same way, and an offline run cannot download anything |
 | `missing` | `--offline` and not cached. | `data fetch` exits `1` |
 
 Llama 4 requires `preprocessor_config.json` unless `config.json` contains inline `image_processor_config`.
@@ -996,7 +998,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | A candidate fails to resolve performance data | Check the model, hardware, backend version, and timing mode. FPM needs a matching collected cell. | Use a covered combination from the [support reference](../../README.md#support-and-accuracy) or the [FPM workflow](../perf-model/methods/whole-forward.md). |
 | `host cost table ... does not exist yet` (or a missing-row message) | A native SGLang VL prediction reads the frontend stage from a host cost table row measured on the serving host; the message prints the `collect` command that adds the row. | Run the printed `python -m aisim.vl.collect ...` with `--sglang-python` pointing at the serving venv, then rerun `predict`; see [SGLang VL host loop](../replay/engine/sglang-vl-host-loop.md). |
 | `HTTP error 429` while loading a model config or dataset | Hugging Face is rate limiting anonymous requests. AISim already retried with backoff. | Create a token, then export `HF_TOKEN` or run `aisim init` or `hf auth login`. |
-| `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command (or `aisim init --all`), then copy the cache directory to the offline host. |
+| `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
 | `--online` is rejected | The selected stack must advertise online support. | Use offline execution with `--stack engine`, or an integration that supports online execution. |
 
 For automation, check the exit code as well as standard output. `--format json` changes successful

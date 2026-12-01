@@ -296,10 +296,14 @@ def _warn_about_models(result: dict[str, Any]) -> None:
             sys.stderr.write(f"{_NAME}: warning: model config {entry['model']} {entry['status']}: {entry['reason']}\n")
     counts = result["counts"]
     if counts.get("failed") or counts.get("missing"):
+        remedy = (
+            "an offline run cannot download them; populate the cache online with"
+            if result["offline"]
+            else "a run downloads them when it needs them, or retry with"
+        )
         sys.stderr.write(
             f"{_NAME}: warning: {counts.get('failed', 0) + counts.get('missing', 0)} model config(s) are not cached; "
-            f"a run downloads them when it needs them, or retry with "
-            f"`aisim data fetch --category {MODEL_CONFIG_CATEGORY}`\n"
+            f"{remedy} `aisim data fetch --category {MODEL_CONFIG_CATEGORY}`\n"
         )
 
 

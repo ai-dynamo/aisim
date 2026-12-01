@@ -274,6 +274,8 @@ class ForwardPassPerfModelConfig:
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
                 self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)
             )
+        else:
+            payload["systems_paths"] = list(self.systems_paths)  # the wire form is a list either way
         return payload
 
 

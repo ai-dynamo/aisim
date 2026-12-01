@@ -334,25 +334,21 @@ def _estimator_root_kwargs(search_space, role, backend):
     paths = search_space.systems_paths_for(role)
     from .forward_pass_estimator import resolve_systems_paths
 
-    return {
-        "systems_paths": list(
-            resolve_systems_paths(
-                paths,
-                dataset_config={
-                    "model": search_space.model_name,
-                    "system": search_space.hardware_sku_for(role),
-                    "backend": backend,
-                    "backend_version": search_space.requested_backend_version(backend),
-                    "estimation_mode": search_space.role_estimator_controls.get(role, {}).get(
-                        "estimation_mode", search_space.estimation_mode
-                    ),
-                    "estimator_config": search_space.role_estimator_controls.get(role, {}).get(
-                        "estimator_config", search_space.estimator_config
-                    ),
-                },
-            )
-        )
+    controls = search_space.role_estimator_controls.get(role, {})
+    dataset_config = {
+        "model": search_space.model_name,
+        "system": search_space.hardware_sku_for(role),
+        "backend": backend,
+        "backend_version": search_space.requested_backend_version(backend),
+        "estimation_mode": controls.get("estimation_mode", search_space.estimation_mode),
+        "estimator_config": controls.get("estimator_config", search_space.estimator_config),
     }
+    # Dataset selection must honor the shared-layer choice a saved snapshot pins for construction.
+    snapshot = search_space.state_snapshot_role(role)
+    pinned = snapshot.estimator_controls() if snapshot is not None else {}
+    if "enable_shared_layer" in pinned:
+        dataset_config["enable_shared_layer"] = pinned["enable_shared_layer"]
+    return {"systems_paths": list(resolve_systems_paths(paths, dataset_config=dataset_config))}
 
 
 def _role_runtime(search_space, backend: str, role: str) -> tuple[int, int, float, int | None]:

@@ -317,11 +317,20 @@ class ModelFileCache:
 
     def pinned(self, repo: str, revision: str) -> str | None:
         """The commit ``revision`` was resolved to earlier, if recorded."""
+        path = self.repo_dir(repo) / "refs" / quote(revision, safe="")
         try:
-            sha = (self.repo_dir(repo) / "refs" / quote(revision, safe="")).read_text(encoding="utf-8").strip()
-        except OSError:
+            sha = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
             return None
-        return sha if _FULL_SHA.fullmatch(sha) else None
+        except (OSError, ValueError) as exc:
+            raise HuggingFaceDownloadError(f"Cannot read the cached pin {path}: {exc}") from exc
+        if not _FULL_SHA.fullmatch(sha):
+            # Resolving the revision again could silently pick another commit's metadata.
+            raise HuggingFaceDownloadError(
+                f"The cached pin {path} does not hold a full commit SHA; delete it, or rerun with --refresh, "
+                "to resolve the revision again"
+            )
+        return sha
 
     def pin(self, repo: str, revision: str, sha: str) -> None:
         _atomic_write(self.repo_dir(repo) / "refs" / quote(revision, safe=""), sha.encode())
@@ -393,10 +402,12 @@ class ModelFiles:
         return self._transport
 
     def _missing(self, filename: str, why: str) -> ModelFileMissingError:
+        fetch = f"aisim data fetch --category model-config --model {self.repo}"
+        if self.revision != DEFAULT_REVISION:
+            fetch += f" --revision {self.revision}"
         return ModelFileMissingError(
             f"offline ({OFFLINE_ENV}=1): {self.repo}'s {filename} at revision {self.revision!r} {why} in the AISim "
-            f"data cache ({self.cache.root}). While online, run `aisim data fetch --category model-config "
-            f"--model {self.repo}` (or `aisim init --all`), or unset {OFFLINE_ENV}."
+            f"data cache ({self.cache.root}). While online, run `{fetch}`, or unset {OFFLINE_ENV}."
         )
 
     @property
