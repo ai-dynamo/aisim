@@ -283,8 +283,9 @@ class ForwardPassPerfModelConfig:
         ):
             if payload[name] is None:
                 payload.pop(name)
-        # The Rust field is a plain boolean: an unset (None) switch is dropped like a false one.
-        if not payload["linear_attention_replayssm_spec"]:
+        # The Rust field is a plain boolean: an unset (None) switch is dropped like a false one,
+        # and any other non-boolean still reaches Rust, which rejects it.
+        if payload["linear_attention_replayssm_spec"] is None or payload["linear_attention_replayssm_spec"] is False:
             payload.pop("linear_attention_replayssm_spec")
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)
         if resolve_systems_paths and (
