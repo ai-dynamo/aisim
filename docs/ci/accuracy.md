@@ -215,9 +215,11 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   manifest, downloads the pinned corpus only if its sha256 and block size match, and writes
   `fetch-record.json` (revision and manifest sha256). Loading refuses a root without a
   matching record, and `config` and `run` re-verify the corpus, so a result always names the
-  cache commit, the manifest hash and the corpus it used. The replay derives play
+  cache commit, the manifest hash and the recorded corpus. The replay derives play
   namespaces from the file name `traces.jsonl` and each play's line number, so the corpus
-  stays one unmodified file at `DIR/corpus/traces.jsonl`.
+  stays one unmodified file at `DIR/corpus/traces.jsonl`; `run` replays a copy with the
+  observed output lengths substituted under that same name and line order, and its result
+  records the sha256 of `overrides.json` and of the copy (`replay_corpus`).
 - The replay configuration comes from the settings the SGLang worker resolved at startup
   (`server.effective`), not from the requested recipe. Lane starts, seed, profile phase and
   KV pool size come from the same manifest. Parallelism is mapped as tensor `tp_size` with
@@ -237,10 +239,11 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   `Allocating kv hierarchical KV host pool: N tokens, X GB` line, recorded under
   `server.effective.hicache`): `num_host_blocks` is `N / page_size`, the write policy is
   the resolved `hicache_write_policy` (`write_through`, `write_through_selective` or
-  `write_back`) and `kv_cache.bytes_per_token` is `X / N`, the measured page geometry. The
-  recorded KV, Mamba-state and indexer pools must add up to `hicache_size` within 2%. Only
-  one rank without external storage and with the radix cache is mapped. The Mamba-state and
-  indexer host pools (the Mamba slots may cap host prefix reuse) and the transfer path
+  `write_back`) and `kv_cache.bytes_per_token` is the KV plus indexer pool bytes per token
+  (`(X + indexer GB) / N`), the measured page geometry. The recorded KV, Mamba-state and
+  indexer pools must add up to `hicache_size` within 2%. Only one rank without external
+  storage and with the radix cache is mapped. The Mamba-state host pool (its slots may cap
+  host prefix reuse) and the transfer path
   (replay default bandwidth and latency) are listed under `not_modeled`.
 - A point with a setting the replay cannot represent fails before any process starts:
   data or pipeline parallelism, attention data parallelism, HiCache on several ranks or with
@@ -256,6 +259,18 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
 - `--op-data-probe` names one operation table (`{version}` and `{hardware}` expand) that the
   replay process must find before it starts. The default is none and the replay reports
   missing data itself; `agentx_predict.py` keeps its reviewed B300 table for bundle configs.
+- `run` replays each request with the output length the silicon observed (`overrides.json`
+  beside the config; the corpus copy it writes is removed after the run). This is the
+  observed-output substitution the AgentX pipeline applies (`apply_output_overrides` in
+  `run_agentx_accuracy.py`), so the whole agent session, main chain, subagents and tool calls
+  alike, is compared and not only the requests whose recorded and observed lengths agree.
+  Cancelled and failed requests, and a request observed twice with different lengths, keep
+  the recorded length; a play's opening request is split into a preamble session when its
+  output exceeds 64 tokens, so an observed length across that threshold changes the session
+  structure, as in the AgentX pipeline. `--trace-outputs` replays the recorded lengths
+  instead (`config` writes that configuration), and `--keep-corpus` keeps the 570 MB copy. `--engine-set NAME=JSON` (repeatable) adds engine fields the
+  manifest does not carry, such as the kernel lanes or the host CPU costs; it cannot replace a
+  field the mapping sets.
 - `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
   IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
   their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,

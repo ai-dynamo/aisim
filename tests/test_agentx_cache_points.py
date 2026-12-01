@@ -30,7 +30,19 @@ FIXTURE = Path(__file__).parent / "fixtures" / "agentx_cache" / "workload-manife
 
 
 def corpus_bytes():
-    return (json.dumps({"id": "trace-a", "block_size": 64, "requests": []}) + "\n").encode()
+    """Three plays with the requests the fixture timeline addresses (outer 5 has a subagent with three requests)."""
+
+    def request(**extra):
+        return {"out": 10, **extra}
+
+    main_chain = [request() for _ in range(9)]
+    main_chain[5] = request(requests=[request(), request(), request()])
+    plays = [
+        {"id": "trace-a", "block_size": 64, "requests": main_chain},
+        {"id": "trace-b", "block_size": 64, "requests": []},
+        {"id": "trace-c", "block_size": 64, "requests": [request() for _ in range(9)]},
+    ]
+    return "".join(json.dumps(play) + "\n" for play in plays).encode()
 
 
 def workload(**changes):
@@ -411,7 +423,7 @@ def hicache_changes():
             "host_kv_pool_gb": 119.51,
             "host_mamba_state_slots": 1227,
             "host_mamba_gb": 72.42,
-            "host_indexer_pages": 130000,
+            "host_indexer_pages": 140274,
             "host_indexer_gb": 7.47,
         },
     }
@@ -423,17 +435,17 @@ def test_a_hicache_point_maps_the_host_kv_pool_the_worker_allocated(tmp_path):
     # 8,977,536 host tokens in 64-token pages; the device capacity is unchanged.
     assert engine["hicache"] == {"num_host_blocks": 140274, "write_policy": "write_back"}
     assert engine["capacity"] == {"type": "fixed", "blocks": 100}
-    # 119.51 GB over 8,977,536 tokens: the packed target and draft layers' FP8 K and V, 13 layers of 1,024 bytes.
-    assert engine["bytes_per_token"] == 13312
+    # (119.51 + 7.47) GB over 8,977,536 tokens: 13 layers of FP8 K and V (13,312 B) plus the indexer key (832 B).
+    assert engine["bytes_per_token"] == 14144
     modeled = cache.not_modeled(point["workload"])
     assert modeled["hicache_host_mamba_state_slots"] == {
         "slots": 1227,
         "host_kv_tokens_per_slot": 7317,
         "note": "not modeled; may cap host prefix reuse below the host KV pool",
     }
-    assert modeled["hicache_host_indexer_pages"] == 130000
-    assert "page bytes = measured host KV bytes per token" in modeled["hicache_transfer"]
-    assert "without the indexer and Mamba-state bytes" in modeled["hicache_transfer"]
+    assert modeled["hicache_host_indexer_pages"] == 140274
+    assert "page bytes = measured host KV and indexer bytes per token" in modeled["hicache_transfer"]
+    assert "without the Mamba-state bytes" in modeled["hicache_transfer"]
     assert set(modeled) == {
         "hicache_io_backend",
         "hicache_host_mamba_state_slots",
@@ -528,9 +540,16 @@ def test_loading_refuses_host_pools_that_are_missing_or_disagree_with_the_host_s
         loaded(tmp_path, **{**hicache_changes(), path: value})
 
 
+def test_an_indexer_pool_that_does_not_cover_the_kv_pool_pages_is_refused(tmp_path):
+    point = loaded(tmp_path, **hicache_changes())
+    point["workload"]["server"]["effective"]["hicache"]["host_indexer_pages"] = 130000
+    with pytest.raises(ValueError, match="indexer pool does not cover the same pages"):
+        config(point)
+
+
 def test_a_host_pool_of_less_than_a_byte_per_token_is_refused(tmp_path):
     point = loaded(tmp_path, **hicache_changes())
-    point["workload"]["server"]["effective"]["hicache"]["host_kv_pool_gb"] = 1e-4
+    point["workload"]["server"]["effective"]["hicache"].update(host_kv_pool_gb=1e-4, host_indexer_gb=1e-4)
     with pytest.raises(ValueError, match="less than one byte per token"):
         config(point)
 
@@ -822,6 +841,147 @@ def test_run_point_reports_a_replay_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(cache.subprocess, "run", run)
     result = cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=1)
     assert (result["outcome"], result["reason"]) == ("failed", "replay_timeout")
+
+
+def test_observed_output_changes_cover_the_completed_requests(tmp_path):
+    point = loaded(tmp_path)
+    # The cancelled and the failed request keep the recorded length.
+    assert cache.observed_output_changes(point) == [
+        {"play": "trace-a", "outer": 3, "inner": None, "output": 1},
+        {"play": "trace-a", "outer": 4, "inner": None, "output": 20},
+        {"play": "trace-a", "outer": 5, "inner": 2, "output": 20},
+        {"play": "trace-c", "outer": 6, "inner": None, "output": 20},
+    ]
+
+
+def test_a_request_observed_twice_with_different_lengths_keeps_the_recorded_length(tmp_path):
+    rows = timeline()
+    rows.append({**rows[1], "osl": 21})
+    changes = cache.observed_output_changes(loaded(tmp_path, requests=rows))
+    assert {(c["play"], c["outer"], c["inner"]) for c in changes} == {
+        ("trace-a", 3, None),
+        ("trace-a", 5, 2),
+        ("trace-c", 6, None),
+    }
+    # The same length twice is not a conflict.
+    rows = timeline()
+    rows.append(dict(rows[1]))
+    assert ("trace-a", 4, None) in {
+        (c["play"], c["outer"], c["inner"])
+        for c in cache.observed_output_changes(loaded(tmp_path / "again", requests=rows))
+    }
+
+
+def capture_replay_corpus(monkeypatch):
+    """Replace the replay process with one that records the corpus the configuration names."""
+    seen = {}
+
+    def run(command, **kwargs):
+        directory = Path(command[-1])
+        path = Path(json.loads((directory / "input-config.json").read_text())["traffic"]["source"]["paths"][0])
+        seen["path"] = path
+        if path.exists():
+            plays = {json.loads(line)["id"]: json.loads(line) for line in path.read_text().splitlines()}
+            seen["outputs"] = (
+                plays["trace-a"]["requests"][3]["out"],
+                plays["trace-a"]["requests"][5]["requests"][2]["out"],
+                plays["trace-c"]["requests"][6]["out"],
+                plays["trace-a"]["requests"][0]["out"],
+            )
+        return type("Completed", (), {"returncode": 1})()
+
+    monkeypatch.setattr(cache.subprocess, "run", run)
+    return seen
+
+
+def test_run_point_replays_the_observed_output_lengths_and_removes_the_corpus_copy(tmp_path, monkeypatch):
+    root = fetched(tmp_path / "fetched")
+    seen = capture_replay_corpus(monkeypatch)
+    out = tmp_path / "out"
+    cache.run_point(root, "900001", out, database_version="0.5.23", timeout=5)
+    assert seen["path"] == (out / "traces.jsonl").resolve()
+    # Observed lengths replace the recorded 10; a request the silicon never completed keeps its recorded length.
+    assert seen["outputs"] == (1, 20, 20, 10)
+    assert not seen["path"].exists()
+    assert json.loads((out / "overrides.json").read_text())[0] == {
+        "play": "trace-a",
+        "outer": 3,
+        "inner": None,
+        "output": 1,
+    }
+    replay_corpus = json.loads((out / "result.json").read_text())["replay_corpus"]
+    assert replay_corpus["observed_outputs"] is True and replay_corpus["overrides"] == 4
+    assert replay_corpus["overrides_sha256"] == hashlib.sha256((out / "overrides.json").read_bytes()).hexdigest()
+    # The copy differs from the recorded corpus, and both digests are recorded.
+    assert replay_corpus["recorded_corpus_sha256"] == hashlib.sha256(corpus_bytes()).hexdigest()
+    assert replay_corpus["corpus_sha256"] != replay_corpus["recorded_corpus_sha256"]
+
+
+def test_run_point_can_replay_the_recorded_trace_lengths(tmp_path, monkeypatch):
+    root = fetched(tmp_path / "fetched")
+    seen = capture_replay_corpus(monkeypatch)
+    out = tmp_path / "out"
+    result = cache.run_point(root, "900001", out, database_version="0.5.23", timeout=5, observed_outputs=False)
+    assert seen["path"] == (root / cache.CORPUS_FILE).resolve() and seen["outputs"] == (10, 10, 10, 10)
+    assert not (out / "overrides.json").exists()
+    assert result["replay_corpus"] == {
+        "observed_outputs": False,
+        "corpus_sha256": hashlib.sha256(corpus_bytes()).hexdigest(),
+    }
+
+
+def test_a_substitution_that_cannot_apply_leaves_no_run_directory_so_the_run_can_be_repeated(tmp_path, monkeypatch):
+    rows = timeline()
+    rows.append({**rows[1], "srcOuter": 99})
+    root = fetched(tmp_path / "fetched", requests=rows)
+    monkeypatch.setattr(cache.subprocess, "run", lambda *a, **k: pytest.fail("replay must not start"))
+    with pytest.raises(ValueError, match="missing from the replay corpus"):
+        cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("failure", [OSError("disk"), KeyboardInterrupt()])
+def test_the_corpus_copy_is_removed_when_the_replay_process_fails_unexpectedly(tmp_path, monkeypatch, failure):
+    root = fetched(tmp_path / "fetched")
+    seen = {}
+
+    def run(command, **kwargs):
+        directory = Path(command[-1])
+        seen["copy"] = directory / "traces.jsonl"
+        assert seen["copy"].exists()
+        raise failure
+
+    monkeypatch.setattr(cache.subprocess, "run", run)
+    with pytest.raises(type(failure)):
+        cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5)
+    assert not seen["copy"].exists()
+
+
+def test_the_corpus_copy_can_be_kept(tmp_path, monkeypatch):
+    root = fetched(tmp_path / "fetched")
+    capture_replay_corpus(monkeypatch)
+    cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5, keep_corpus=True)
+    assert (tmp_path / "out" / "traces.jsonl").is_file()
+
+
+def test_engine_overrides_add_fields_but_cannot_replace_a_mapped_one(tmp_path):
+    point = loaded(tmp_path)
+    engine = config(point, engine_overrides={"linear_attention_prefill_backend": "flashinfer"})["engine"]
+    assert engine["linear_attention_prefill_backend"] == "flashinfer" and engine["nextn"] == 3
+    for name in ("nextn", "workers", "kvcache_quant_mode"):
+        with pytest.raises(ValueError, match="would replace"):
+            config(point, engine_overrides={name: 1})
+
+
+def test_cli_passes_engine_set_values_as_json_and_rejects_others(tmp_path):
+    root = fetched(tmp_path / "fetched")
+    output = tmp_path / "config.json"
+    base = ["config", "--root", str(root), "--point", "900001", "--database-version", "0.5.23", "--output", str(output)]
+    cache.main([*base, "--engine-set", 'extra_cpu_overhead={"base_ms": 12.5}'])
+    assert json.loads(output.read_text())["engine"]["extra_cpu_overhead"] == {"base_ms": 12.5}
+    for bad in ("nopair", "x=notjson", "=1"):
+        with pytest.raises(SystemExit):
+            cache.main([*base, "--engine-set", bad])
 
 
 def test_run_point_refuses_a_config_it_cannot_build_before_starting_any_process(tmp_path, monkeypatch):

@@ -460,8 +460,8 @@ def not_modeled(workload):
         }
         result["hicache_host_indexer_pages"] = pools["host_indexer_pages"]
         result["hicache_transfer"] = (
-            "replay default bandwidth and latency (page bytes = measured host KV bytes per token, without the "
-            "indexer and Mamba-state bytes the benchmark also moved); the benchmark's io backend is not modeled"
+            "replay default bandwidth and latency (page bytes = measured host KV and indexer bytes per token, "
+            "without the Mamba-state bytes the benchmark also moved); the benchmark's io backend is not modeled"
         )
     return result
 
@@ -475,9 +475,10 @@ def same_number(recorded, expected):
 
 
 def hicache_config(args, pools, block):
-    """``(kv_cache.hicache, kv_cache.bytes_per_token)`` from the host KV pool the worker allocated.
+    """``(kv_cache.hicache, kv_cache.bytes_per_token)`` from the host pools the worker allocated.
 
-    The capacity is the pool's token count, not a recomputed size; the page byte size is its measured bytes per token.
+    The capacity is the KV pool's token count, not a recomputed size; the page byte size is the measured bytes per token
+    of the KV and indexer pools that move with a page.
     """
     policy = args.get("hicache_write_policy")
     if (
@@ -494,18 +495,26 @@ def hicache_config(args, pools, block):
     tokens = pools["host_kv_pool_tokens"]
     if tokens % block:
         raise ValueError("The HiCache host KV pool is not a whole number of pages")
+    if pools["host_indexer_pages"] * block != tokens:
+        # The bytes per token below divide the indexer pool by the KV pool's tokens, which holds only when both pools
+        # cover the same pages (they do on every recorded point: the worker pages the indexer one to one with the KV).
+        raise ValueError("The HiCache indexer pool does not cover the same pages as the host KV pool")
     # The worker's host pool holds the packed target and draft layers; its bytes per token is the transferred page
     # geometry (the model-derived value would count other layers and a precision the worker did not use).
-    # The pool size is logged in GB to two decimals, which resolves bytes per token to within one byte at these pool
-    # sizes (0.005 GB over millions of tokens).
-    bytes_per_token = round(pools["host_kv_pool_gb"] * 1e9 / tokens)
+    # A page moves the KV and the QSA indexer key pools together (the Mamba-state pool is separate). The sizes are
+    # logged in GB to two decimals, which resolves bytes per token to within one byte at these pool sizes.
+    bytes_per_token = round((pools["host_kv_pool_gb"] + pools["host_indexer_gb"]) * 1e9 / tokens)
     if bytes_per_token < 1:
         raise ValueError("The HiCache host KV pool holds less than one byte per token")
     return {"num_host_blocks": tokens // block, "write_policy": policy}, bytes_per_token
 
 
-def replay_config(point, *, corpus_path, database_version, model=None, op_data_probe=None):
-    """Replay configuration from the point's resolved settings; raises for what the replay cannot represent."""
+def replay_config(point, *, corpus_path, database_version, model=None, op_data_probe=None, engine_overrides=None):
+    """Replay configuration from the point's resolved settings; raises for what the replay cannot represent.
+
+    ``engine_overrides`` adds engine fields the manifests do not carry (kernel lanes, host CPU costs); it may not
+    replace a field this mapping sets.
+    """
     workload = point["workload"]
     identity, server = workload["point"], workload["server"]
     args = server["effective"]["server_args"]
@@ -598,6 +607,10 @@ def replay_config(point, *, corpus_path, database_version, model=None, op_data_p
         {"source_play_id": f"{lane['namespace']}:play:{lane['trace_id']}", "t_star_ms": lane["t_star_ms"]}
         for lane in workload["lanes"]
     ]
+    for name, value in (engine_overrides or {}).items():
+        if name in engine:
+            raise ValueError(f"The engine override {name!r} would replace a setting the point's manifest sets")
+        engine[name] = value
     return {
         "engine": engine,
         "traffic": {
@@ -630,6 +643,34 @@ def replay_config(point, *, corpus_path, database_version, model=None, op_data_p
         "prediction_database_version": database_version,
         "op_data_probe": op_data_probe,
     }
+
+
+def observed_output_changes(point):
+    """Substitution rows giving each request the silicon completed its observed output length.
+
+    The replay then generates what the silicon generated, so whole agent sessions (main chain, subagents and tool
+    calls) are compared, as the AgentX accuracy pipeline does with its observed-output overrides. Cancelled and failed
+    requests, and a request observed twice with different lengths, keep the recorded length. A play's opening request
+    is split into its own preamble session by the replay when its output length exceeds 64 tokens, so an observed
+    length on the other side of that threshold also changes the session structure, as in the AgentX pipeline.
+    """
+    changes, conflicts = {}, set()
+    for request, observation in zip(point["timeline"], silicon_observations(point), strict=True):
+        output = request.get("osl")
+        if observation["status"] != "completed" or type(output) is not int or output < 1:
+            continue
+        key = (request["srcTrace"], request["srcOuter"], request.get("srcInner"))
+        if changes.setdefault(key, output) != output:
+            conflicts.add(key)
+    # A request observed twice with different lengths is ambiguous (the scorer leaves it unmatched too): it keeps the
+    # recorded length.
+    return [
+        {"play": play, "outer": outer, "inner": inner, "output": output}
+        for (play, outer, inner), output in sorted(
+            changes.items(), key=lambda item: (item[0][0], item[0][1], -1 if item[0][2] is None else item[0][2])
+        )
+        if (play, outer, inner) not in conflicts
+    ]
 
 
 def per_request_errors(pairs):
@@ -672,42 +713,91 @@ def per_request_errors(pairs):
 
 
 def run_point(
-    root, point_id, directory, *, database_version, timeout, model=None, model_dir=MODEL_DIR, op_data_probe=None
+    root,
+    point_id,
+    directory,
+    *,
+    database_version,
+    timeout,
+    model=None,
+    model_dir=MODEL_DIR,
+    op_data_probe=None,
+    engine_overrides=None,
+    observed_outputs=True,
+    keep_corpus=False,
 ):
-    """Replay one point in an isolated process and score it against the silicon requests."""
-    from scripts.e2e_accuracy.run_agentx_accuracy import normalize_native
+    """Replay one point in an isolated process and score it against the silicon requests.
+
+    By default each request is replayed with the output length the silicon observed (``overrides.json`` beside the
+    config), so the scored population is the whole agent session; ``observed_outputs=False`` replays the recorded
+    trace lengths. The substituted corpus copy is removed after the run unless ``keep_corpus``.
+    """
+    from scripts.e2e_accuracy.run_agentx_accuracy import apply_output_overrides, normalize_native
 
     point = load_point(root, point_id, model_dir=model_dir)
     verify_corpus(root, point["pins"])
+    directory = Path(directory)
+    # The copy keeps the file name ``traces.jsonl``: the replay derives each play's namespace from that name and the
+    # play's line number, and the copy writes every line in order.
+    substituted = directory / "traces.jsonl" if observed_outputs else None
+    changes = observed_output_changes(point) if observed_outputs else None
+    # The configuration is built before anything is created, so a point the replay cannot represent leaves no files.
     config = replay_config(
         point,
-        corpus_path=Path(root) / CORPUS_FILE,
+        corpus_path=substituted or Path(root) / CORPUS_FILE,
         database_version=database_version,
         model=model,
         op_data_probe=op_data_probe,
+        engine_overrides=engine_overrides,
     )
-    directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
-    config_path = directory / "input-config.json"
-    config_path.write_bytes(canonical(config))
-    with (directory / "replay.log").open("w") as log:
+    replay_corpus = {"observed_outputs": False, "corpus_sha256": point["pins"]["corpus"]["sha256"]}
+    if substituted is not None:
         try:
-            process = subprocess.run(
-                [sys.executable, str(Path(__file__).with_name("agentx_predict.py")), str(config_path), str(directory)],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-                check=False,
-            )
-            outcome = (
-                read(directory / "outcome.json")
-                if (directory / "outcome.json").exists()
-                else {"outcome": "failed", "reason": "replay_process_failed"}
-            )
-            if process.returncode:
-                outcome = {"outcome": "failed", "reason": "replay_process_failed"}
-        except subprocess.TimeoutExpired:
-            outcome = {"outcome": "failed", "reason": "replay_timeout"}
+            overrides = canonical(changes)
+            (directory / "overrides.json").write_bytes(overrides)
+            apply_output_overrides(Path(root) / CORPUS_FILE, substituted, changes)
+            with substituted.open("rb") as stream:
+                replay_corpus = {
+                    "observed_outputs": True,
+                    "overrides": len(changes),
+                    "overrides_sha256": hashlib.sha256(overrides).hexdigest(),
+                    "corpus_sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+                    "recorded_corpus_sha256": point["pins"]["corpus"]["sha256"],
+                }
+        except BaseException:
+            # This call created the directory (``exist_ok=False``), so nothing else lives in it.
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+    try:
+        config_path = directory / "input-config.json"
+        config_path.write_bytes(canonical(config))
+        with (directory / "replay.log").open("w") as log:
+            try:
+                process = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("agentx_predict.py")),
+                        str(config_path),
+                        str(directory),
+                    ],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                    check=False,
+                )
+                outcome = (
+                    read(directory / "outcome.json")
+                    if (directory / "outcome.json").exists()
+                    else {"outcome": "failed", "reason": "replay_process_failed"}
+                )
+                if process.returncode:
+                    outcome = {"outcome": "failed", "reason": "replay_process_failed"}
+            except subprocess.TimeoutExpired:
+                outcome = {"outcome": "failed", "reason": "replay_timeout"}
+    finally:
+        if substituted is not None and not keep_corpus:
+            substituted.unlink(missing_ok=True)
     observations = silicon_observations(point)
     boundary = "successful_profile_span"
     normalized = []
@@ -723,6 +813,8 @@ def run_point(
         "pins": point["pins"],
         "measured_runtime": point["workload"]["server"].get("sglang_runtime_version"),
         "prediction_database_version": database_version,
+        "replay_corpus": replay_corpus,
+        "engine_overrides": engine_overrides or {},
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},
         "not_modeled": not_modeled(point["workload"]),
         "runtime_caveat": point["workload"].get("runtime_caveat"),
@@ -755,10 +847,37 @@ def main(argv=None):
             "--op-data-probe",
             help="operation table the replay process must find first, with {version} and {hardware}; default none",
         )
+        command.add_argument(
+            "--engine-set",
+            action="append",
+            default=[],
+            metavar="NAME=JSON",
+            help="add an engine field the manifest does not carry; repeatable",
+        )
         command.add_argument("--output", type=Path, required=True)
         if name == "run":
             command.add_argument("--timeout", type=int, default=7200)
+            command.add_argument(
+                "--keep-corpus",
+                action="store_true",
+                help="keep the substituted corpus copy (about 570 MB) in the output directory",
+            )
+            command.add_argument(
+                "--trace-outputs",
+                action="store_true",
+                help="replay the recorded trace output lengths instead of the silicon's observed ones",
+            )
     args = parser.parse_args(argv)
+    if args.command != "fetch":
+        overrides = {}
+        for item in args.engine_set:
+            name, separator, text = item.partition("=")
+            if not separator or not name:
+                parser.error("--engine-set expects NAME=JSON")
+            try:
+                overrides[name] = json.loads(text)
+            except ValueError:
+                parser.error(f"--engine-set {name}: the value is not JSON")
     if args.command == "fetch":
         fetch(args.revision, args.output, args.point, model_dir=args.model_dir, corpus=not args.no_corpus)
     elif args.command == "config":
@@ -770,6 +889,7 @@ def main(argv=None):
             database_version=args.database_version,
             model=args.model,
             op_data_probe=args.op_data_probe,
+            engine_overrides=overrides,
         )
         args.output.write_bytes(canonical(config))
     else:
@@ -782,6 +902,9 @@ def main(argv=None):
             model=args.model,
             model_dir=args.model_dir,
             op_data_probe=args.op_data_probe,
+            engine_overrides=overrides,
+            observed_outputs=not args.trace_outputs,
+            keep_corpus=args.keep_corpus,
         )
 
 
