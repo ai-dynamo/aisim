@@ -809,9 +809,7 @@ def _glm_prefill_route_count(parents: list[Counter[int]], available: dict[int, i
     return matched
 
 
-def _glm_matched_slots(choices: list[set[int]], values: Sequence[int]) -> int:
-    """Maximum number of choices that can take distinct slots, including slots with equal values."""
-    candidates = [[i for i, value in enumerate(values) if value in group] for group in choices]
+def _glm_slot_matching(candidates: Sequence[Iterable[int]]) -> dict[int, int]:
     matched = {}
 
     def assign(slot: int, seen: set[int]) -> bool:
@@ -824,7 +822,36 @@ def _glm_matched_slots(choices: list[set[int]], values: Sequence[int]) -> int:
                 return True
         return False
 
-    return sum(assign(slot, set()) for slot in range(len(choices)))
+    for slot in range(len(candidates)):
+        assign(slot, set())
+    return matched
+
+
+def _glm_matched_slots(choices: list[set[int]], values: Sequence[int]) -> int:
+    """Maximum number of choices that can take distinct slots, including slots with equal values."""
+    return len(_glm_slot_matching([[i for i, value in enumerate(values) if value in group] for group in choices]))
+
+
+def _glm_supported_slots(candidates: list[set[int]]) -> list[set[int]] | None:
+    """Keep every edge that occurs in a matching covering all the choices."""
+    if not candidates:
+        return []
+    if all(group == candidates[0] for group in candidates[1:]):
+        return candidates if len(candidates[0]) >= len(candidates) else None
+    owners = _glm_slot_matching(candidates)
+    if len(owners) < len(candidates):
+        return None
+    # To give a choice an occupied slot, its owner must be able to move along an
+    # alternating path to a free slot (-1) or back to the first choice's slot.
+    paths = [{owners.get(slot, -1) for slot in group} for group in candidates]
+    for i, following in enumerate(paths):
+        for reachable in paths:
+            if i in reachable:
+                reachable.update(following)
+    return [
+        {slot for slot in group if slot not in owners or i in paths[owners[slot]] or -1 in paths[owners[slot]]}
+        for i, group in enumerate(candidates)
+    ]
 
 
 def _glm_prefill_routes(
@@ -1361,65 +1388,100 @@ def _glm_prefill_slot_lengths(options: set[tuple[int, ...]], choice: set[int], o
 def _glm_prefill_request_spans(
     steps: list[tuple[list[list[int]], list[set[int]], float]],
     domains: list[list[set[int]]],
+    arrivals: dict[int, list[tuple[int, int]]],
     departures: dict[int, list[tuple[int, int]]],
     initial: Counter[int],
     population: Counter[int],
 ) -> tuple[list[list[int]], list[set[int]], list[range], list[list[int]]] | None:
-    waiting = initial.copy()
-    sole: dict[int, int] = {}
-    required: dict[tuple[int, int], int] = {}
+    domains = [row.copy() for row in domains]
+    previous = {}
+    starts = {}
+    stops = {}
+    compulsory: dict[int, list[tuple[set[int], set[int]]]] = {}
+    for offset in arrivals.keys() | departures.keys():
+        incoming = arrivals.get(offset, [])
+        outgoing = departures.get(offset, [])
+        # Each visit to this offset has one source and one destination. A cached
+        # start can supply any later chunk. A request may stop only at its full length.
+        sources = [domains[i][j] for i, j in incoming] + [set(population)] * initial[offset]
+        targets = [domains[i][j] for i, j in outgoing] + [{offset}] * population[offset]
+        if len(sources) != len(targets):
+            return None
+        source_steps = [i for i, _ in incoming] + [-1] * initial[offset]
+        target_steps = [i for i, _ in outgoing] + [len(steps)] * population[offset]
+        edges = [
+            {
+                k
+                for k, target in enumerate(targets)
+                if source_steps[r] < target_steps[k] and not source.isdisjoint(target)
+            }
+            for r, source in enumerate(sources)
+        ]
+        supported = _glm_supported_slots(edges)
+        if supported is None:
+            return None
+        parents: list[list[int]] = [[] for _ in targets]
+        for r, options in enumerate(supported):
+            for k in options:
+                parents[k].append(r)
+            if r < len(incoming):
+                i, j = incoming[r]
+                domains[i][j] = sources[r].intersection(set.union(*(targets[k] for k in options)))
+                # Until the earliest possible departure this copy is distinct from
+                # every other request. A completed prompt cannot be used again.
+                first = stops[i, j] = min(target_steps[k] for k in options)
+                if len(options) == 1 and (k := next(iter(options))) < len(outgoing):
+                    previous[outgoing[k]] = incoming[r]
+                elif (
+                    first < len(steps)
+                    and all(target_steps[k] == first for k in options)
+                    and any(not targets[k] <= domains[i][j] for k in options)
+                ):
+                    compulsory.setdefault(first, []).append((domains[i][j], {outgoing[k][1] for k in options}))
+        for (i, j), origins in zip(outgoing, parents, strict=False):
+            domains[i][j] = domains[i][j].intersection(set.union(*(sources[r] for r in origins)))
+            starts[i, j] = 0 if all(r >= len(incoming) for r in origins) else i
+
+    for i, inherited in compulsory.items():
+        # These arrivals must run in this forward, even when no individual slot
+        # has a unique owner. Its other slots still contribute to the same variance.
+        covered = set.union(*(slots for _, slots in inherited))
+        required = [lengths for lengths, _ in inherited] + [
+            group for j, group in enumerate(domains[i]) if j not in covered
+        ]
+        _, groups = _glm_measured_prefill_groups(population, domains[i], steps[i][2])
+        if groups is None:
+            # Unassigned slots in the covered part may take any length reachable there.
+            remaining = len(domains[i]) - len(required)
+            choices = required + [set.union(*(domains[i][j] for j in covered))] * remaining
+            if not _glm_variance_possible(sorted(population.elements()), len(choices), steps[i][2], choices=choices):
+                return None
+        elif not any(_glm_matched_slots(required, group) == len(required) for group in groups):
+            return None
+
     lengths: list[set[int]] = []
     spans: list[range] = []
     forwards: list[list[int]] = []
     slots: list[list[int]] = []
-    for i, (chunks, _, variance) in enumerate(steps):
+    for i, (chunks, _, _) in enumerate(steps):
         active = []
-        for j, ((start, _), choice) in enumerate(zip(chunks, domains[i], strict=True)):
-            request = sole.pop(start, None)
-            if (owner := required.pop((i, j), None)) is not None:
-                if request is not None and request != owner:
-                    return None
-                request = owner
-            if request is None:
+        for j, choice in enumerate(domains[i]):
+            if (parent := previous.get((i, j))) is None:
                 request = len(lengths)
                 lengths.append(choice)
-                spans.append(range(i, i + 1))
+                spans.append(range(starts[i, j], stops[i, j]))
                 forwards.append([])
             else:
-                spans[request] = range(spans[request].start, i + 1)
+                h, k = parent
+                request = slots[h][k]
+                spans[request] = range(spans[request].start, stops[i, j])
                 lengths[request] = lengths[request] & choice
-                if not lengths[request]:
-                    return None
+            if not lengths[request]:
+                return None
             if len(chunks) > 1:
                 forwards[request].append(i)
             active.append(request)
         slots.append(active)
-        waiting.subtract(start for start, _ in chunks)
-        for slot, (request, (start, width)) in enumerate(zip(active, chunks, strict=True)):
-            end = start + width
-            if lengths[request] != {end}:
-                # Only a later chunk that can reach one of these full prompts can continue it.
-                following = [
-                    (j, k)
-                    for j, k in departures.get(end, ())
-                    if j > i and (j, k) not in required and not lengths[request].isdisjoint(domains[j][k])
-                ]
-                if not following:
-                    if end not in lengths[request]:
-                        return None
-                    lengths[request] = {end}
-                elif len(following) == 1:
-                    terminal = [lengths[r] if j != slot else {end} for j, r in enumerate(active)]
-                    if (
-                        end not in lengths[request]
-                        or _glm_measured_prefill_groups(population, terminal, variance)[1] == set()
-                    ):
-                        required[following[0]] = request
-            if waiting[end]:
-                sole.pop(end, None)
-            else:
-                sole[end] = request
-            waiting[end] += 1
     return slots, lengths, spans, forwards
 
 
@@ -1427,10 +1489,19 @@ def _glm_linked_prefill_lengths_fit(
     steps: list[tuple[list[list[int]], list[set[int]], float]], initial: Counter[int], population: Counter[int]
 ) -> bool:
     """A request with a known continuation keeps its prompt length across those forwards."""
+    arrivals: dict[int, list[tuple[int, int]]] = {}
     departures: dict[int, list[tuple[int, int]]] = {}
     for i, (chunks, _, _) in enumerate(steps):
-        for slot, (start, _) in enumerate(chunks):
+        for slot, (start, size) in enumerate(chunks):
             departures.setdefault(start, []).append((i, slot))
+            arrivals.setdefault(start + size, []).append((i, slot))
+
+    pool = list(population.elements())
+
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def available_lengths(choices: tuple[frozenset[int], ...]) -> list[set[int]] | None:
+        supported = _glm_supported_slots([{k for k, p in enumerate(pool) if p in group} for group in choices])
+        return None if supported is None else [{pool[k] for k in options} for options in supported]
 
     def available(request: int, p: int) -> bool:
         return all(occupied[i][p] < population[p] for i in spans[request])
@@ -1441,7 +1512,7 @@ def _glm_linked_prefill_lengths_fit(
 
     domains = [choices for _, choices, _ in steps]
     while True:
-        runs = _glm_prefill_request_spans(steps, domains, departures, initial, population)
+        runs = _glm_prefill_request_spans(steps, domains, arrivals, departures, initial, population)
         if runs is None:
             return False
         slots, lengths, spans, forwards = runs
@@ -1462,20 +1533,19 @@ def _glm_linked_prefill_lengths_fit(
                             projected[key] = _glm_prefill_slot_lengths(options, row[j], row[:j] + row[j + 1 :])
                         lengths[r] = projected[key]
 
-        # Even requests identified by different measurements need distinct prompt copies
-        # while their spans overlap. After the last linked chunk the same copy can be reused.
-        occupied: list[Counter[int]] = [Counter() for _ in steps]
-        for request, choices in enumerate(lengths):
-            if len(choices) == 1:
-                (p,) = choices
-                if not available(request, p):
-                    return False
-                reserve(request, p, 1)
-        for request, choices in enumerate(lengths):
-            if len(choices) > 1:
-                lengths[request] = {p for p in choices if available(request, p)}
-            if not lengths[request]:
+        # Overlapping chains occupy distinct requests even when their measurements
+        # only narrow them to several lengths sharing a limited number of copies.
+        live: list[list[int]] = [[] for _ in steps]
+        for request, span in enumerate(spans):
+            for i in span:
+                live[i].append(request)
+        for active in live:
+            choices = tuple(frozenset(lengths[r]) for r in active)
+            possible_lengths = available_lengths(choices)
+            if possible_lengths is None:
                 return False
+            for r, options in zip(active, possible_lengths, strict=True):
+                lengths[r] = options
 
         narrowed = [[lengths[r] for r in active] for active in slots]
         if narrowed == domains:
@@ -1487,6 +1557,11 @@ def _glm_linked_prefill_lengths_fit(
     @functools.lru_cache(maxsize=MAX_BATCH)
     def groups(i: int) -> set[tuple[int, ...]] | None:
         return _glm_measured_prefill_groups(population, [lengths[r] for r in slots[i]], steps[i][2])[1]
+
+    occupied: list[Counter[int]] = [Counter() for _ in steps]
+    for request, choices in enumerate(lengths):
+        if len(choices) == 1:
+            reserve(request, next(iter(choices)), 1)
 
     assigned: dict[int, set[int]] = {}
 

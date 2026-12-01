@@ -1554,6 +1554,91 @@ def test_discarded_prefill_uses_only_eligible_departures_at_a_shared_offset(tmp_
     _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
 
 
+@pytest.mark.parametrize(
+    ("extra_exit", "departing"),
+    [
+        (False, (64, 64)),
+        (False, (64, 96)),
+        (True, (64, 96)),
+        (False, (64, 64, 96)),
+        (False, (64, 96, 96)),
+        (True, (64, 96, 96)),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_discarded_prefill_matches_interchangeable_departures(tmp_path, extra_exit, departing, reverse):
+    # Both measured arrivals at 8 must be 64. If every exit is in the middle
+    # forward it needs two 64s among its slots. A separate exit can take either 64.
+    final = [64, 64, 96, 96, 96, 100, 104, 108, 112, 116, 120, 136, 140]
+    prompts = [*final, 96, 96, 8, 160]
+    arrivals = [[[0, 8], [0, 96]], [[0, 8], [0, 96]]]
+    arrivals.insert(2 if reverse else 0, [[0, 8]])
+    variances = [256 if len(step) == 2 else 0 for step in arrivals]
+    other_arrivals = len(departing) - 2 + int(extra_exit)
+    arrivals.extend([[[0, 8]]] * other_arrivals)
+    variances.extend([0] * other_arrivals)
+    middle = [[8, 24]] * len(departing) + [[0, 160]]
+    chunks = [
+        *arrivals,
+        middle[::-1] if reverse else middle,
+        *([[[0, 32]]] * (len(final) - len(departing))),
+        [[32, p - 32] for p in final],
+    ]
+    variances.extend(
+        [statistics.pvariance((*departing, 160)), *([0] * (len(final) - len(departing))), statistics.pvariance(final)]
+    )
+    if extra_exit:
+        prompts.append(64)
+        chunks.append([[8, 56]])
+        variances.append(0)
+    valid = departing.count(64) == 2 or extra_exit
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
+
+
+@pytest.mark.parametrize("enough", [False, True])
+def test_discarded_prefill_matches_overlapping_length_choices_to_prompt_copies(tmp_path, enough):
+    # Three distinct requests are simultaneously live. Each is measured beside 96
+    # at variance 256, so it needs one of the available 64- or 128-token prompts.
+    final = [64, 128, 64 if enough else 100, 104, 108, 112, 116, 120, 136, 140, 144]
+    offsets = [8, 20, 40]
+    chunks = [
+        *([[0, offset]] for offset in offsets),
+        *([[offset, 4], [0, 96]] for offset in offsets),
+        *([[offset + 4, 44 - offset]] for offset in offsets),
+        *([[[0, 48]]] * (len(final) - 3)),
+        [[48, p - 48] for p in final],
+    ]
+    variances = [0] * 3 + [256] * 3 + [0] * len(final) + [statistics.pvariance(final)]
+    _check_discarded_cold_prefill(
+        tmp_path, [*final, 96, 96, 96], chunks, variances, None if enough else "variances", publish=True
+    )
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_discarded_prefill_reserves_a_waiting_request_before_either_departure(tmp_path, copies, reverse):
+    # The 64 at offset 8 must wait through the measurement of a different 64 at
+    # offset 40. The two later departures from 8 may run in either request order.
+    final = [64, 64 if copies == 2 else 100, 104, 108, 112, 116, 120, 136, 140, 144]
+    arrivals = [[[0, 8], [0, 96]], [[0, 8]]]
+    chunks = [
+        *(reversed(arrivals) if reverse else arrivals),
+        [[0, 40]],
+        [[40, 4], [0, 96]],
+        [[0, 44]],
+        [[8, 40]],
+        [[8, 40]],
+        [[44, 4]],
+        [[44, 4]],
+        *([[[0, 48]]] * (len(final) - 4)),
+        [[48, p - 48] for p in final],
+    ]
+    variances = [256 if len(step) == 2 else 0 for step in chunks[:-1]] + [statistics.pvariance(final)]
+    _check_discarded_cold_prefill(
+        tmp_path, [*final, 96, 96], chunks, variances, "variances" if copies == 1 else None, publish=True
+    )
+
+
 def test_discarded_prefill_can_reuse_one_request_after_anonymous_continuation(tmp_path):
     final = [64, 100, 104, 108, 112, 116, 120, 136, 140]
     # Two requests reach 16. The same 64-token prompt can take both pairs before
