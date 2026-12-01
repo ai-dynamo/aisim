@@ -17,6 +17,12 @@ import pytest
 EVIDENCE = Path(__file__).resolve().parents[1] / "benchmarks/evidence/grouped-pd-replay"
 
 
+def verify_copy(copied):
+    return subprocess.run(
+        [sys.executable, copied / "replay.py", "verify"], cwd=EVIDENCE.parents[2], capture_output=True, text=True
+    )
+
+
 @pytest.mark.parametrize(
     ("file", "fault", "error"),
     [
@@ -112,7 +118,7 @@ def test_rehashed_evidence_must_still_match_the_recorded_runs(tmp_path, file, fa
     manifest["hashes"][file] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest_path.write_text(json.dumps(manifest))
 
-    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    result = verify_copy(copied)
     assert result.returncode == 1
     assert error in result.stderr
 
@@ -136,12 +142,82 @@ def test_recompressed_workload_matches_the_recorded_bytes(tmp_path, filename, ed
     manifest["hashes"]["inputs/" + filename] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest_path.write_text(json.dumps(manifest))
 
-    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    result = verify_copy(copied)
     if edit:
         assert result.returncode == 1
         assert "uncompressed workload digest differs" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("prefix", "drop_rows", "count", "error"),
+    [
+        ("\u2003\r\n".encode(), 0, 32, None),
+        (b" \t\r\n", 1, 32, "workload request count differs"),
+        (b"\n", 0, 33, "workload request count differs"),
+        (b"[]\n", 1, 32, "must be a JSON object"),
+        (b"{\n", 1, 32, "invalid Mooncake request"),
+        (b"\xff\n", 1, 32, "invalid Mooncake request"),
+        (b" \n", 32, 0, "does not contain any Mooncake requests"),
+    ],
+)
+def test_verify_counts_mooncake_json_records(tmp_path, prefix, drop_rows, count, error):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    filename = "inputs/kimi.jsonl.gz"
+    path = copied / filename
+    rows = gzip.decompress(path.read_bytes()).splitlines(keepends=True)
+    assert len(rows) == 32
+    raw = prefix + b"".join(rows[drop_rows:]).rstrip(b"\n")
+    path.write_bytes(gzip.compress(raw, mtime=0))
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["hashes"][filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest["traces"]["kimi"].update(requests=count, uncompressed_sha256=hashlib.sha256(raw).hexdigest())
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = verify_copy(copied)
+    if error:
+        assert result.returncode == 1
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("target", "other", "error"),
+    [
+        ("system_sha256", "kimi_config_sha256", "H200 system configuration differs"),
+        ("kimi_config_sha256", "system_sha256", "Kimi architecture configuration differs"),
+        ("system_file", "kimi_config", "H200 system configuration differs"),
+        ("kimi_config", "system_file", "Kimi architecture configuration differs"),
+    ],
+)
+def test_verify_checks_the_recorded_checkout_inputs(tmp_path, target, other, error):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    manifest_path = copied / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    fixture = manifest["portable_forward_fixture"]
+    fixture[target] = fixture[other]
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = verify_copy(copied)
+    assert result.returncode == 1
+    assert error in result.stderr
+
+
+def test_verify_copied_evidence_against_an_explicit_checkout(tmp_path):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    result = subprocess.run(
+        [sys.executable, copied / "replay.py", "verify", "--checkout", EVIDENCE.parents[2]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
@@ -167,7 +243,7 @@ def test_verify_requires_the_recorded_trace_and_request_count(tmp_path, fault):
         del trace["uncompressed_sha256"]
     manifest_path.write_text(json.dumps(manifest))
 
-    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    result = verify_copy(copied)
     assert result.returncode == 1
     assert "workload" in result.stderr
 
@@ -182,7 +258,7 @@ def test_verify_requires_the_packaged_replay_input(tmp_path, filename):
     del manifest["hashes"][filename]
     manifest_path.write_text(json.dumps(manifest))
 
-    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    result = verify_copy(copied)
     assert result.returncode == 1
     assert "missing workload file checksum" in result.stderr
 
@@ -203,7 +279,7 @@ def test_verify_checks_the_number_of_archived_forward_timings(tmp_path, refresh_
     manifest["hashes"][filename] = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest_path.write_text(json.dumps(manifest))
 
-    result = subprocess.run([sys.executable, copied / "replay.py", "verify"], capture_output=True, text=True)
+    result = verify_copy(copied)
     assert result.returncode == 1
     assert "forward timing row count differs" in result.stderr
 

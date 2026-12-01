@@ -46,10 +46,25 @@ def stable(report, checkpoint):
     return result
 
 
+def verify_checkout_inputs(checkout, fixture):
+    system = "python/aisim/src/aisim_core/systems/h200_sxm.yaml"
+    kimi = "python/aisim/src/aisim_core/model_configs/moonshotai--Kimi-K3_config.json"
+    for path, field, checksum, name in (
+        (system, "system_file", "system_sha256", "H200 system configuration"),
+        (kimi, "kimi_config", "kimi_config_sha256", "Kimi architecture configuration"),
+    ):
+        if fixture.get(field) != path or hashlib.sha256((checkout / path).read_bytes()).hexdigest() != fixture.get(
+            checksum
+        ):
+            raise ValueError(f"{name} differs from the archived input")
+
+
 def prepare(root, checkout):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    fixture = read(HERE / "manifest.json")["portable_forward_fixture"]
+    verify_checkout_inputs(checkout, fixture)
     root.mkdir(parents=True, exist_ok=True)
     for name in TRACE_NAMES:
         with gzip.open(HERE / f"inputs/{name}.jsonl.gz", "rb") as src, (root / f"{name}.jsonl").open("wb") as dst:
@@ -59,14 +74,7 @@ def prepare(root, checkout):
     shutil.copyfile(HERE / "inputs/checkpoint.json", checkpoint / "config.json")
     system = root / "systems"
     system.mkdir(exist_ok=True)
-    hardware = checkout / "python/aisim/src/aisim_core/systems/h200_sxm.yaml"
-    fixture = read(HERE / "manifest.json")["portable_forward_fixture"]
-    if hashlib.sha256(hardware.read_bytes()).hexdigest() != fixture["system_sha256"]:
-        raise ValueError("H200 system configuration differs from the archived input")
-    kimi = checkout / fixture["kimi_config"]
-    if hashlib.sha256(kimi.read_bytes()).hexdigest() != fixture["kimi_config_sha256"]:
-        raise ValueError("Kimi architecture configuration differs from the archived input")
-    shutil.copyfile(hardware, system / "h200_sxm.yaml")
+    shutil.copyfile(checkout / fixture["system_file"], system / "h200_sxm.yaml")
     timings = read(HERE / "inputs/forward-timings.json.gz")
     for version in ("0.31.0", "0.32.0", "0.33.0"):
         folder = system / "data/h200_sxm/vllm" / version
@@ -309,11 +317,22 @@ def verify_workload_inputs(manifest):
         checksum = hashlib.sha256()
         requests = 0
         with gzip.open(HERE / filename, "rb") as stream:
-            for line in stream:
-                checksum.update(line)
+            for number, raw in enumerate(stream, start=1):
+                checksum.update(raw)
+                try:
+                    line = raw.decode("utf-8")
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"invalid Mooncake request in {filename} at line {number}: {exc}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"Mooncake request in {filename} at line {number} must be a JSON object")
                 requests += 1
         if checksum.hexdigest() != trace.get("uncompressed_sha256"):
             raise ValueError(f"uncompressed workload digest differs for {name}")
+        if not requests:
+            raise ValueError(f"{filename} does not contain any Mooncake requests")
         if type(trace.get("requests")) is not int or trace["requests"] != requests:
             raise ValueError(f"workload request count differs for {name}")
 
@@ -327,12 +346,13 @@ def verify_workload_inputs(manifest):
         raise ValueError("forward timing row count differs from the recorded fixture")
 
 
-def verify(_args):
+def verify(args):
     manifest = read(HERE / "manifest.json")
     for name, expected in manifest["hashes"].items():
         if hashlib.sha256((HERE / name).read_bytes()).hexdigest() != expected:
             raise ValueError(f"file digest differs for {name}")
     verify_workload_inputs(manifest)
+    verify_checkout_inputs(args.checkout, manifest["portable_forward_fixture"])
     results = read(HERE / "predictions.json.gz")
     comparisons = read(HERE / "comparisons.json.gz")
     diagnostics = read(HERE / "controls/stage-diagnostics.json")["cases"]
@@ -407,9 +427,14 @@ def verify(_args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser(
-        "verify", help="check the committed file, input, output and field-level comparisons"
-    ).set_defaults(function=verify)
+    check = commands.add_parser("verify", help="check the committed file, input, output and field-level comparisons")
+    check.set_defaults(function=verify)
+    check.add_argument(
+        "--checkout",
+        type=Path,
+        default=HERE.parents[2] if HERE.parts[-3:] == ("benchmarks", "evidence", "grouped-pd-replay") else Path.cwd(),
+        help="checkout supplying the recorded H200 and Kimi inputs for a copied benchmark",
+    )
     execute = commands.add_parser("run", help="run a matrix using this interpreter's selected native extension")
     execute.set_defaults(function=run)
     execute.add_argument("--checkout", required=True, type=Path)
