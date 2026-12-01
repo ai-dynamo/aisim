@@ -674,6 +674,7 @@ def estimate_kv_bytes_per_token(
         system=system,
         systems_paths=systems_paths,
         checkpoint_dir=checkpoint_dir,
+        include_vision=False,
     )
     if getattr(estimator, "architecture", None) == "DeepseekV4ForCausalLM":
         # The dense formula prices every layer's full BF16 KV (88 KiB/token for V4 Flash). V4 stores

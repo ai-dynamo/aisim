@@ -864,7 +864,10 @@ def test_naive_capacity_rejects_kimi_token_state_geometry(identity):
     [("float32", None, 1024), ("bfloat16", None, 512), ("float32", "bfloat16", 1024), (None, "float32", 1024)],
 )
 @pytest.mark.parametrize("dtype_key", ["torch_dtype", "dtype"])
-def test_naive_nested_decoder_precision_matches_geometry(decoder_dtype, root_dtype, expected, dtype_key):
+@pytest.mark.parametrize("from_path", [False, True], ids=["config", "checkpoint"])
+def test_naive_nested_decoder_precision_matches_geometry(
+    tmp_path, decoder_dtype, root_dtype, expected, dtype_key, from_path
+):
     raw = {
         "architectures": ["Qwen3VLForConditionalGeneration"],
         "text_config": {
@@ -873,13 +876,21 @@ def test_naive_nested_decoder_precision_matches_geometry(decoder_dtype, root_dty
             "num_key_value_heads": 1,
             "head_dim": 128,
             "hidden_size": 128,
+            "vocab_size": 1024,
+            "max_position_embeddings": 2048,
         },
     }
     if decoder_dtype:
         raw["text_config"][dtype_key] = decoder_dtype
     if root_dtype:
         raw[dtype_key] = root_dtype
-    estimator = memory.NaiveKVCacheEstimator.from_hf_config(raw, tp_size=1, pp_size=1)
+    estimator = (
+        memory.NaiveKVCacheEstimator.from_model_path(
+            _write_config(tmp_path, raw), tp_size=1, pp_size=1, allow_hf_config_download=False
+        )
+        if from_path
+        else memory.NaiveKVCacheEstimator.from_hf_config(raw, tp_size=1, pp_size=1)
+    )
     # One layer, K and V, one head, 128 elements, 4 (FP32) or 2 (BF16) bytes.
     assert estimator.kv_bytes_per_token() == expected
 
@@ -976,7 +987,7 @@ def test_naive_estimate_of_a_known_architecture_fails_with_the_parser_message(co
     assert type(error.value.__cause__) is cause
 
 
-def test_llama4_capacity_reads_the_checkpoint_processor(tmp_path):
+def test_llama4_token_geometry_and_full_model_processor_validation(tmp_path):
     from aisim.capacity import estimate_kv_bytes_per_token
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
 
@@ -986,16 +997,21 @@ def test_llama4_capacity_reads_the_checkpoint_processor(tmp_path):
     model = _write_config(tmp_path, document)
     processor_path = tmp_path / "preprocessor_config.json"
     options = dict(tp_size=1, pp_size=1, backend="vllm", backend_version="0.33.0")
+    width = 48 * 8 * 128 * 2 * 2
+    # Token geometry is text-only. Full model construction still validates the
+    # processor used by the vision encoder, including an invalid local sidecar.
+    assert estimate_kv_bytes_per_token(model, **options) == width
     with pytest.raises(ValueError, match="provide preprocessor_config.json"):
         NaiveKVCacheEstimator.from_model_path(model, allow_hf_config_download=False, **options)
     processor_path.write_text(json.dumps({"image_processor_type": "UnknownProcessor"}))
+    assert estimate_kv_bytes_per_token(model, **options) == width
     with pytest.raises(ValueError, match="Unsupported Llama 4 image_processor_type"):
-        estimate_kv_bytes_per_token(model, **options)
+        NaiveKVCacheEstimator.from_model_path(model, allow_hf_config_download=False, **options)
     processor_path.write_text(json.dumps(processor))
-    # The config dictionary alone still lacks the processor. Folders and bundled checkpoints supply it.
+    # A full config parse requires the processor; KV-only parsing does not.
     with pytest.raises(ValueError, match="provide preprocessor_config.json"):
         NaiveKVCacheEstimator.from_hf_config(document, **options)
-    width = 48 * 8 * 128 * 2 * 2
+    assert NaiveKVCacheEstimator.from_hf_config(document, include_vision=False, **options).kv_bytes_per_token() == width
     for checkpoint in (model, name):
         assert estimate_kv_bytes_per_token(checkpoint, **options) == width
     # The released Scout safetensors contain 108,641,793,536 BF16 parameters, including the vision tower.
@@ -2720,7 +2736,10 @@ def test_gemma4_calibrated_xpu_adapter_uses_the_official_image(tmp_path):
         ({"image": "custom/vllm:v0.28.0"}, False),
         ({"image_digest": "sha256:" + "0" * 64}, False),
     ):
-        metadata.write_text(json.dumps({"schema_version": 1, "runtime": runtime | change, "tables": table}))
+        # Publish a new revision even on filesystems with coarse timestamps.
+        pending = metadata.with_suffix(".pending")
+        pending.write_text(json.dumps({"schema_version": 1, "runtime": runtime | change, "tables": table}))
+        pending.replace(metadata)
         if not stock:
             with pytest.raises(ValueError, match="runtime profile"):
                 estimate_kv_bytes_per_token(path, tp_size=1, **args)
@@ -2735,7 +2754,9 @@ def test_gemma4_calibrated_xpu_adapter_uses_the_official_image(tmp_path):
     incomplete.mkdir(parents=True)
     (first / "test_xpu.yaml").write_bytes((tmp_path / "test_xpu.yaml").read_bytes())
     (incomplete / "INCOMPLETE.txt").write_text("collection failed")
-    metadata.write_text(json.dumps({"schema_version": 1, "runtime": runtime, "tables": table}))
+    pending = metadata.with_suffix(".pending")
+    pending.write_text(json.dumps({"schema_version": 1, "runtime": runtime, "tables": table}))
+    pending.replace(metadata)
     draft_config = ModelConfig(
         tp_size=1,
         moe_tp_size=1,
@@ -2805,7 +2826,9 @@ def test_gemma4_calibrated_xpu_adapter_uses_the_official_image(tmp_path):
             from unittest.mock import patch
 
             # A new file revision needs one footer read, shared by repeat requests.
-            pq.write_table(pa.table({"latency": [0.6]}), retained)
+            pending = retained.with_suffix(".pending")
+            pq.write_table(pa.table({"latency": [0.6]}), pending)
+            pending.replace(retained)
             with patch.object(pq, "read_metadata", wraps=pq.read_metadata) as footer:
                 for _ in range(2):
                     assert (
@@ -3004,7 +3027,11 @@ def test_gemma4_frozen_sparse_measurements_bind_every_retained_row_to_the_runtim
         ({"runtime_digest": [manifest]}, False),
         ({"latency": [1, 2]}, False),
     ):
-        pq.write_table(pa.table(data), tmp_path / f"{name}.parquet")
+        # Match atomic Collector publication; same-sized rewrites can retain
+        # identical timestamps on filesystems with coarse clock resolution.
+        pending = tmp_path / f"{name}.pending"
+        pq.write_table(pa.table(data), pending)
+        pending.replace(tmp_path / f"{name}.parquet")
         assert list(_gemma4_collection_images(tmp_path, version, "vllm", cache=False)) == [qualifies]
         scans = len(reads)
         assert list(_gemma4_collection_images(tmp_path, version, "vllm", cache=True)) == [qualifies]

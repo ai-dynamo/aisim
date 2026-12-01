@@ -383,7 +383,9 @@ def test_k31_native_capacity_metadata_excludes_fixed_state(tmp_path, k31_config,
     monkeypatch.setattr(
         memory.perf_database,
         "get_database",
-        lambda *_a, **_k: SimpleNamespace(version="0.5.21", system_spec={"gpu": {"mem_capacity": budget}}),
+        lambda *_a, **_k: SimpleNamespace(
+            backend="sglang", version="0.5.21", system_spec={"gpu": {"mem_capacity": budget}}
+        ),
     )
     result = memory.estimate_kv_cache(
         path,
@@ -411,7 +413,9 @@ def test_k31_bad_fp8_layout_cannot_fall_back_to_naive_capacity(tmp_path, k31_con
     monkeypatch.setattr(
         memory.perf_database,
         "get_database",
-        lambda *_a, **_k: SimpleNamespace(version="0.5.21", system_spec={"gpu": {"mem_capacity": 200 * 1024**3}}),
+        lambda *_a, **_k: SimpleNamespace(
+            backend="sglang", version="0.5.21", system_spec={"gpu": {"mem_capacity": 200 * 1024**3}}
+        ),
     )
     with pytest.raises(ValueError, match="Kimi K3|K3.1"):
         memory.estimate_kv_cache(

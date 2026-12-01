@@ -107,6 +107,8 @@ for required source changes to request and memory-breakdown structs.
 
 A Llama 4 config-only estimate reads the checkpoint's processor metadata and
 accounts for the individual dense and MoE layers, including the shared expert.
+Token-only sizing through `estimate_kv_bytes_per_token` reads the text decoder
+without requiring vision processor metadata; full memory sizing still validates it.
 For a single pipeline stage with BF16 or FP16 weights, it reserves the complete
 vision tower, both adapter projections and the vision-to-text connector. It
 also reserves the full shared expert on each rank, which covers the replicated
