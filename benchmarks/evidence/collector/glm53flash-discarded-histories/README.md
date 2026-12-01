@@ -9,16 +9,29 @@ The vLLM GLM-5.3-Flash collector records chunks and prompt-length variance for a
 
 | Control | Base `b7bd9b984` | Source `49ce9f22d` | Installed wheel `49ce9f22d` |
 | --- | ---: | ---: | ---: |
-| 75 feasible synthetic histories, rows published | 75 | 75 | 75 |
+| 75 request assignments allowed by the synthetic observations, rows published | 75 | 75 | 75 |
 | 37 impossible synthetic histories, rows published | 37 | 0 | 0 |
 | Archived rank medians recovered | 15 | 15 | 15 |
 | Archived bundles eligible for formal publication | 0 of 6 | 0 of 6 | 0 of 6 |
 
-Each case has a stable ID, scenario, per-forward variance, expected result and three observed results. The scenario gives the prompt lengths, seeded prefix lengths and every dispatch’s list of `[start, width]` token pairs. The result keys resolve to the full rejection reason or the measured fixture row’s checksum, latency and column count. The 75 preserved rows have identical checksums on all three runs. The fixture supplies the synthetic 10.1 ms latency. [Complete comparison](comparison.json).
+The 112 synthetic histories test request ownership given a sequence of chunks. Their 11 scenarios include partial chunks that the stock scheduler would split differently under the archived 2,176-token block size. Each case has a stable ID, scenario, per-forward variance, expected result and three observed results. The scenario gives the prompt lengths, seeded prefix lengths and every dispatch’s list of `[start, width]` token pairs. The result keys resolve to the full rejection reason or the measured fixture row’s checksum, latency and column count. The 75 preserved rows have identical checksums on all three runs. The fixture supplies the synthetic 10.1 ms latency. [Complete comparison](comparison.json).
 
-The four-request oracle enumerates labelled assignments and checks each forward’s population variance. Its independent 32-request controls use a known assignment and two continuation offsets that only the first cohort can reach. The small perturbation case exercises the writer's floating-point variance tolerance. [Reproduction script](replay.py) · [Dynamo population variance](https://github.com/ai-dynamo/dynamo/blob/9abd2ef0d908c4bb323e1b8956ea76a5772a1d41/components/src/dynamo/common/forward_pass_metrics.py#L48-L81).
+The four-request oracle enumerates labelled request assignments and checks each forward’s population variance. Its independent 32-request controls use a known assignment and two continuation offsets that only the first cohort can reach. The small perturbation case exercises the writer's floating-point variance tolerance. [Reproduction script](replay.py) · [Dynamo population variance](https://github.com/ai-dynamo/dynamo/blob/9abd2ef0d908c4bb323e1b8956ea76a5772a1d41/components/src/dynamo/common/forward_pass_metrics.py#L48-L81).
 
 A separate collector test uses Dynamo’s Welford measurements for the same 31 integer prompt lengths with the shortest prompt first or last. It counts how many earlier forwards the collector checks under each ordering. The collector retains the smallest and largest measurements when continuing chunks share the same constraints. [Collector regression tests](../../../../python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py).
+
+## Reproduce the stock scheduler dispatches
+
+A separate CPU control runs the vLLM scheduler at commit `4ba787ec9` with prefix caching, Mamba align mode, a 2,176-token block and an 8,192-token budget. It uses a text-only model configuration, full-attention and Mamba cache groups, and one synthetic output token per completed prompt. After seeding both prefixes, the control explicitly resets the prefix cache to exercise a cold retry. The first forward schedules 4,416 tokens of one prompt and 2,176 of the other. The second schedules the remaining 2,304. The collector regression reads those dispatches and seals a 52-column fixture row at 10.1 ms. The fixture supplies the latency. [Scheduler-generated input](scheduler-prefill.json) · [Control generator](scheduler_prefill.py) · [Publication test](test_histories.py)
+
+Set `vllm_python` to the Python executable in a vLLM 0.33.0 development environment. The recorded run used Python 3.12.12, CPU PyTorch 2.15.0 and Transformers 5.24.0 on macOS arm64. Set `vllm_checkout` to a checkout at the recorded commit. The generator checks the imported scheduler file against its recorded digest. Set `source_python` to the Python executable in the AISim development environment for the collector test.
+
+```sh
+controls=benchmarks/evidence/collector/glm53flash-discarded-histories
+VLLM_TARGET_DEVICE=cpu VLLM_USE_V2_MODEL_RUNNER=0 "$vllm_python" -I "$controls/scheduler_prefill.py" "$vllm_checkout" scheduler-prefill.json
+cmp scheduler-prefill.json "$controls/scheduler-prefill.json"
+PYTHONPATH=python/aisim "$source_python" -m pytest "$controls/test_histories.py"
+```
 
 ## Run the synthetic controls
 
@@ -52,6 +65,8 @@ The comparison records per-cell elapsed seconds, collector phase times, and the 
 Each run used synthetic tokens with seed 53 and prefix caching enabled. Each of the three prefill files contains single-request points with (new, cached) lengths of (64, 0), (64, 2,176) and (4,352, 2,176). The first two points use 64-token piecewise graph captures. The third uses eager execution. Each decode file contains full graph captures of sizes 1 and 2 with total KV reads of 4,096 and 8,192 tokens. Each point recorded five warmups and ten measurements. The upper median uses measurements 2 through 10. The six discarded attempts contribute zero timing samples.
 
 All six full collection bundles reached the same producer-manifest check on the base, source and wheel. Their recorded runtime manifest was `e03ce97ad5365be9a3f1e8c37a96cea4c7ffa38fb2edf874b16b32782a07f454`. Formal publication requires `8255d36806bfbcd757d0265eb507b2d8e3267a348acaafcba3be0226cfeebb10`.
+
+The six ranks identify Dynamo runtime scheduler revision `9abd2ef0d`, instrumentation revision `549601770` and real-seed port `99dae1f53`. Two ranks used scheduler overlay `12198c25dc77…` and four used `ca45cbda9f29…`. The archive replay reads the staged overlay and runtime source manifest for every rank and verifies both SHA-256 digests against the producer record.
 
 The original rank and sidecar files are retained privately. Archive holders can add `--archives "$archive_root"` to each command. The runner uses the original collection layout and records SHA-256 digests of the collector receipt, cell probe context, command record, run manifest and four worker observations for each rank. It checks the plan identity, matches the receipt’s Dynamo version to the rank and each worker’s instrumentation loader to the context. The public GLM whole-forward profiles in the pinned data catalog use vLLM 0.31.0. [Profile catalog](../../../../python/aisim/src/aisim_core/systems/profiles/glm53flash_fpm/hf_dataset.json) · [Public dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/07f0080d1ab09d36c7f8b4197b5b8b6e7490cd5b/data/fpm).
 

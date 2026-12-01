@@ -167,8 +167,13 @@ def publish(root, fixtures, database, template, case, output):
     }
 
 
-def archive_provenance(path, plan):
+def archive_provenance(path, plan, producer):
+    from collector.fpm_forward.planner import GlmProducerDigests
+
     cell_dir = path.parents[2]
+    staged = GlmProducerDigests.from_runtime(cell_dir / "slurm-runtime")
+    if any(producer[key] != value for key, value in staged._asdict().items()):
+        raise ValueError(f"staged GLM producer differs from the archived rank: {path}")
     receipt_bytes = (path.parent / "collector-provenance.json").read_bytes()
     receipt = json.loads(receipt_bytes)
     context_bytes = (cell_dir / "runtime-probe-context.json").read_bytes()
@@ -221,6 +226,17 @@ def archive_provenance(path, plan):
     assert context["launch"]["precision"]["attention_backend"] == options["attention_backend"]
     return receipt["attempt_id"], {
         "collection_revision": plan["aic_revision"],
+        "producer": {
+            key: producer[key]
+            for key in (
+                "runtime_scheduler_revision",
+                "instrumentation_revision",
+                "real_seed_port_source",
+                "queued_metrics_port_source",
+                "runtime_source_manifest_sha256",
+                "overlay_sha256",
+            )
+        },
         "plan_sha256": plan["sha256"],
         "collector_provenance_sha256": digest(receipt_bytes),
         "runtime_probe_context_sha256": digest(context_bytes),
@@ -296,7 +312,7 @@ def replay_archives(archive_root, references, database, native):
             **{f.name: getattr(saved, f.name) for f in fields(saved)}, aic_revision=plan_input["aic_revision"]
         )
         cell = next(c for c in plan.cells if c.cell_id == cell_dir.name)
-        attempt_id, provenance = archive_provenance(path, plan_input)
+        attempt_id, provenance = archive_provenance(path, plan_input, rank["producer"])
         assert provenance["dynamo_version"] == rank["engine"]["versions"]["dynamo"], (
             "collector Dynamo version differs from the archived rank"
         )
@@ -438,17 +454,30 @@ def assemble(manifest, files, output):
             case[label] = reference(run["cases"][case["id"]])
     for archive in manifest["archives"]:
         archive["aggregate_cell"] = {}
-        points = {}
+        # Every role reads the same sealed rank and sidecar. Their benchmark IDs, phases and
+        # upper medians are fixed by those input bytes, including when regenerating the comparison.
+        expected = {p["benchmark_id"]: (p["phase"], p["base_seconds"]) for p in archive["points"]}
+        if len(expected) != len(archive["points"]) or any(
+            type(p["benchmark_id"]) is not int
+            or p["phase"] not in ("prefill", "decode")
+            or not all(p.get(label + "_seconds") == p["base_seconds"] for label in runs)
+            for p in archive["points"]
+        ):
+            raise ValueError(f"reference benchmark IDs, phases or medians differ for archive {archive['rank_sha256']}")
+        points = {i: {"benchmark_id": i, "phase": phase} for i, (phase, _) in expected.items()}
         for label, run in runs.items():
             data = run["archives"][archive["rank_sha256"]]
             assert data["sidecar_sha256"] == archive["sidecar_sha256"]
             assert data["provenance"] == archive["provenance"]
             archive["aggregate_cell"][label] = reference(data["aggregate_cell"])
-            for point in data["points"]:
-                i = point["benchmark_id"]
-                row = points.setdefault(i, {"benchmark_id": i, "phase": point["phase"]})
-                assert row["phase"] == point["phase"]
-                row[label + "_seconds"] = point["seconds"]
+            observed = data["points"]
+            actual = {p["benchmark_id"]: (p["phase"], p["seconds"]) for p in observed}
+            if len(actual) != len(observed) or actual != expected or any(type(i) is not int for i in actual):
+                raise ValueError(
+                    f"{label} benchmark IDs, phases or medians differ for archive {archive['rank_sha256']}"
+                )
+            for i, (_, seconds) in actual.items():
+                points[i][label + "_seconds"] = seconds
         archive["points"] = list(points.values())
     manifest["outcomes"] = dict(sorted(outcomes.items()))
     # One line per case or scenario keeps changes easy to inspect.

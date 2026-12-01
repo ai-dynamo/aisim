@@ -1294,7 +1294,10 @@ def test_glm_larger_partial_prefill_checks_the_minimum_possible_variance(tmp_pat
 
 
 @pytest.mark.parametrize(("later_variance", "error"), [(4096, "variance"), (2304, None)])
-def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(tmp_path, later_variance, error):
+@pytest.mark.parametrize("padding", [0, 6, 12])
+def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
+    tmp_path, later_variance, error, padding
+):
     # The first forward contains one 64 and one 96. The fourth needs its 64, leaving its 96 for the fifth.
     chunks = [
         [[0, 16], [0, 16]],
@@ -1305,7 +1308,11 @@ def test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward(
         [[32, 32]],
         [[64, 32]],
     ]
-    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192], chunks, [256, 0, 0, 0, later_variance, 0, 0], error)
+    variances = [256, 0, 0, 0, later_variance, 0, 0]
+    for _ in range(padding // 6):
+        chunks.append([[0, 4]] * 6)
+        variances.append(0)
+    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 192] + [4] * padding, chunks, variances, error)
 
 
 def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
@@ -1519,6 +1526,42 @@ def test_discarded_prefill_checks_equivalent_prior_forwards_once(monkeypatch, va
         list(zip(chunks, choices, variances, strict=True)), prompts, requests
     )
     assert checked <= len(chunks) // 2 - 1
+
+
+def test_seeded_singleton_forwards_use_recorded_origins(monkeypatch):
+    block = 2176
+    positions = [0] + [0, block, block] * 10
+    chunks = []
+
+    def emit(slot, width):
+        chunks.append([[positions[slot], width]])
+        positions[slot] += width
+
+    emit(0, 4)
+    for first in range(1, len(positions), 3):
+        slots = range(first, first + 3)
+        emit(first + 1, block)
+        emit(first, block)
+        for _ in range(10):
+            low, middle, high = sorted(slots, key=positions.__getitem__)
+            for slot in (low, high, middle):
+                emit(slot, block)
+        for slot, width in zip(slots, (4, 8, 12), strict=True):
+            emit(slot, width)
+
+    prompts = sorted(positions)
+    requests = [(p, (p - 1) // block * block) for p in positions]
+    choices = native_artifact._glm_chunk_prompt_lengths(chunks, prompts, requests)
+    route_count = native_artifact._glm_prefill_route_count
+
+    def count_distinct_routes(parents, available, destinations):
+        assert len(destinations) > 1, "a singleton needs only membership in the route's origin set"
+        return route_count(parents, available, destinations)
+
+    monkeypatch.setattr(native_artifact, "_glm_prefill_route_count", count_distinct_routes)
+    assert native_artifact._glm_prefill_partitions_fit(
+        list(zip(chunks, choices, [0] * len(chunks), strict=True)), prompts, requests
+    )
 
 
 def test_discarded_prefill_counts_distinct_length_multisets():
@@ -1928,7 +1971,17 @@ def test_discarded_decode_shares_earlier_mixed_reads_between_distinct_prompts(tm
 
 @pytest.mark.parametrize("eight_read_first", [False, True])
 def test_pure_decode_can_reuse_a_context_only_after_its_first_read(tmp_path, eight_read_first):
-    prompts = [8, 8, 9, 11, 13, 15]
+    _check_pure_decode_order(tmp_path, eight_read_first)
+
+
+@pytest.mark.parametrize("eight_read_first", [False, True])
+@pytest.mark.parametrize(("padding", "padding_first"), [(6, True), (6, False), (12, True)])
+def test_unrelated_decodes_preserve_the_required_read_order(tmp_path, eight_read_first, padding, padding_first):
+    _check_pure_decode_order(tmp_path, eight_read_first, padding=padding, padding_first=padding_first)
+
+
+def _check_pure_decode_order(tmp_path, eight_read_first, padding=0, padding_first=False):
+    prompts = [8, 8, 9, 11, 13, 15] + [20] * padding
     contexts = [p + 1 for p in prompts]
     cell = glm_cell("decode")
     point = {**DECODE_POINTS[1], "batch_size": len(prompts), "total_kv_read_tokens": sum(contexts)}
@@ -1944,12 +1997,15 @@ def test_pure_decode_can_reuse_a_context_only_after_its_first_read(tmp_path, eig
         # The first context 9 consumes the 9-token prompt. The next 9 must follow a read at 8.
         middle = [(8, 8), (9, 14, 16)] if eight_read_first else [(9, 14, 16), (8, 8)]
         reads = [(9, 13, 15), *middle, (9, 10, 11), (12,)]
+        if padding:
+            unrelated = [(context,) * 6 for context in (20, 21) for _ in range(padding // 6)]
+            reads = unrelated + reads if padding_first else reads + unrelated
         _discard_decode_steps(
             record,
             [[[0, p] for p in prompts]],
             [sum(prompts), *map(len, reads)],
             {i: (sum(step), statistics.pvariance(step)) for i, step in enumerate(reads, 1)},
-            "recorded 5 native FPMs, expected 2",
+            f"recorded {len(reads)} native FPMs, expected 2",
         )
 
     _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if eight_read_first else "decode")
