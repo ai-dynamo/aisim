@@ -224,8 +224,12 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
     @field_validator("model_dtype")
     @classmethod
     def _model_dtype(cls, value: str | None) -> str | None:
-        if value is not None and value.strip().lower() == "torch.":
-            raise ValueError("model_dtype must be nonempty")
+        if value is not None:
+            dtype = value.strip().lower().removeprefix("torch.")
+            if not dtype:
+                raise ValueError("model_dtype must be nonempty")
+            if dtype in ("auto", "unknown"):
+                raise ValueError("initialized model_dtype must be a concrete dtype")
         return value
 
     @model_validator(mode="after")

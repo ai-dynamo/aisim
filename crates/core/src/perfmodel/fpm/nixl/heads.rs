@@ -652,7 +652,11 @@ pub(super) fn checkpoint(
             let mut hash = Sha256::new();
             std::io::copy(&mut file, &mut hash)?;
             if format!("{:x}", hash.finalize()) != digest {
-                return Ok(None);
+                // An archived path may be unavailable. An available file with the wrong digest
+                // cannot supply the recorded checkpoint geometry.
+                return Ok(Some(Err(
+                    "grouped checkpoint config digest does not match its recorded SHA-256",
+                )));
             }
             file.rewind()?;
             let reader = CheckpointReader {

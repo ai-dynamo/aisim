@@ -289,34 +289,28 @@ def parallel_configs_for(
                     grouped_shapes.add(shape)
         grouped_feasible = set()
         if grouped_shapes:
-            from .kv_estimate import estimate_grouped_cache_budget
+            from .kv_estimate import grouped_request_fits
 
             if nextn:
                 raise ValueError("grouped FPM cache requires replay without speculation")
             if fixed_tokens is not None:
                 raise ValueError("grouped FPM cache cannot use a fixed scalar token capacity")
             for shape in grouped_shapes:
-                try:
-                    budget = estimate_grouped_cache_budget(
-                        shape,
-                        model_name=model_name,
-                        hardware_sku=hardware_sku,
-                        backend=backend,
-                        backend_version=backend_version,
-                        systems_paths=systems_paths,
-                        fpm_profile=fpm_profile,
-                        worker_type=profile_role,
-                        context_length=role_seq_len,
-                        max_num_tokens=role_tokens,
-                        max_batch_size=role_batch,
-                        memory_fraction=role_memory,
-                        model_controls=model_controls,
-                    )
-                except ValueError as exc:
-                    if "no KV budget" in str(exc):
-                        continue
-                    raise
-                if budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]:
+                if grouped_request_fits(
+                    shape,
+                    model_name=model_name,
+                    hardware_sku=hardware_sku,
+                    backend=backend,
+                    backend_version=backend_version,
+                    systems_paths=systems_paths,
+                    fpm_profile=fpm_profile,
+                    worker_type=profile_role,
+                    context_length=role_seq_len,
+                    max_num_tokens=role_tokens,
+                    max_batch_size=role_batch,
+                    memory_fraction=role_memory,
+                    model_controls=model_controls,
+                ):
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
         if fixed_tokens is not None:

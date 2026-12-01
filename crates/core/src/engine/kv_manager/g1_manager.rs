@@ -73,6 +73,11 @@ impl DestinationReservation {
         self.inner.fresh_source_reads()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_transfer_bytes(&self, rules: &GroupedTransferRules, tokens: usize) -> u64 {
+        self.inner.fixed_transfer_bytes(rules, tokens)
+    }
+
     pub(crate) fn grouped_local_prefix_tokens(&self) -> usize {
         self.inner.grouped_local_prefix_tokens()
     }

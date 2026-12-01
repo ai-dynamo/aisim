@@ -1423,8 +1423,7 @@ fn reserved_full_blocks(
         return Some(0);
     }
     let rules = core.kv_manager.grouped_transfer().unwrap();
-    let prompt = core.reserved_destination_prompt_len(handoff_id).unwrap();
-    let attention_bytes = bytes - rules.fixed_bytes(rules.transfer_tokens(prompt));
+    let attention_bytes = bytes - core.reserved_destination_fixed_bytes(handoff_id).unwrap();
     let block = rules.bytes_per_full_block();
     if block == 0 {
         assert_eq!(attention_bytes, 0);
@@ -2150,6 +2149,15 @@ fn grouped_hybrid_destination_recomputes_the_last_prompt_token() {
                 pass.decode_acceptance.forwards
             ),
             (1, 1)
+        );
+        let fpm = pass.fpm.as_ref().unwrap();
+        assert_eq!(
+            (
+                fpm.num_prefill_requests,
+                fpm.sum_prefill_tokens,
+                fpm.num_decode_requests
+            ),
+            (0, 0, 1)
         );
         assert_eq!(pass.output_signals[0].uuid, id);
         // The transferred prompt arrived at a cold destination.
@@ -4403,8 +4411,10 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
                 .key_hit(1, hash_of(&prefix, 4, 36))
                 .is_some()
         );
-        for (prompt, missing_blocks, scheduled, peak) in
-            [(37, 0, &[4, 1][..], 6), (41, 1, &[1][..], 5)]
+        // A local resume holds two attention pages and the state at 32. The
+        // longer remote load opens the third attention page before activation.
+        for (prompt, missing_blocks, scheduled, held) in
+            [(37, 0, &[4, 1][..], 3), (41, 1, &[1][..], 4)]
         {
             let mut tokens = prefix[..36].to_vec();
             tokens.resize(prompt, prompt as u32);
@@ -4419,7 +4429,7 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
             );
             assert_eq!(core.kv_manager.grouped_copy_source_count(), 0, "{version}");
             activate(&mut core, handoff_id);
-            assert_eq!(block_pool(&core).active_blocks(), 4, "{version}");
+            let active_at_load = block_pool(&core).active_blocks();
             block_pool(&core).reset_peak_active_blocks();
             for (i, &tokens) in scheduled.iter().enumerate() {
                 let pass = async_step(&mut core, &mut now);
@@ -4439,7 +4449,11 @@ fn grouped_destination_with_a_local_prefix_inside_a_block_takes_no_copy_source()
                     assert!(pass.output_signals.is_empty());
                 }
             }
-            assert_eq!(block_pool(&core).peak_active_blocks(), peak, "{version}");
+            assert_eq!(
+                (active_at_load, block_pool(&core).peak_active_blocks()),
+                (held, 5),
+                "{version} {prompt}"
+            );
             let next = async_step(&mut core, &mut now);
             assert_eq!(next.output_signals[0].cached_tokens, None, "{version}");
         }
@@ -4736,6 +4750,54 @@ fn full_and_window_transfer_groups() -> Vec<FpmCacheGroup> {
     window.prefix_cacheable = Some(true);
     window.transfer_bytes_per_block = Some(100);
     vec![full, window]
+}
+
+#[test]
+fn grouped_destination_reservation_reports_only_missing_window_bytes() {
+    let mut full = group("full", 16, 64, None);
+    full.prefix_cacheable = Some(true);
+    full.transfer_bytes_per_block = Some(64);
+    let mut window = group("window", 16, 64, Some(33));
+    window.prefix_cacheable = Some(true);
+    window.transfer_bytes_per_block = Some(96);
+    for warm in [false, true] {
+        let mut args =
+            prefix_core(vec![full.clone(), window.clone()], 2048, 128, 16, "0.33.0").args;
+        args.worker_type = WorkerType::Decode;
+        let mut core = VllmCore::new(args);
+        if warm {
+            let id = HandoffId::new(Uuid::from_u128(9101));
+            reserve_grouped(&mut core, id, pd_request(9100, 33, 1)).unwrap();
+            activate(&mut core, id);
+            drain_pd(&mut core, &mut TraceCollector::default(), &mut 0, 5);
+        }
+        let id = HandoffId::new(Uuid::from_u128(9103));
+        let effects = core
+            .apply_command_effects(
+                SchedulerCommand::ReserveDestination {
+                    handoff_id: id,
+                    request: pd_request(9102, 49, 1),
+                },
+                true,
+            )
+            .unwrap();
+        let [
+            SchedulerLifecycleEvent::DestinationReserved {
+                transferable_prompt_tokens,
+                ..
+            },
+        ] = effects.lifecycle_events.as_slice()
+        else {
+            panic!("expected a grouped destination reservation");
+        };
+        let expected = if warm {
+            2 * 64 + 2 * 96
+        } else {
+            4 * 64 + 3 * 96
+        };
+        assert_eq!(*transferable_prompt_tokens, expected, "warm={warm}");
+        assert_eq!(block_pool(&core).active_blocks(), 7);
+    }
 }
 
 #[test]

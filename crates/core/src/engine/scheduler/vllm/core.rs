@@ -217,6 +217,8 @@ struct ScheduledWork {
     prompt_tokens: usize,
     prefix_tokens: usize,
     terminal_after_schedule: bool,
+    // Used by both FPM reporting and the decode timing query for a sampled output.
+    decode_query: bool,
     /// Full prompt length, captured at schedule time for FPM variance calculation.
     prompt_len: usize,
     /// Total sequence length (prompt + generated) at schedule time, used for
@@ -3050,10 +3052,13 @@ impl VllmCore {
     }
 
     #[cfg(test)]
-    pub(super) fn reserved_destination_prompt_len(&self, handoff_id: HandoffId) -> Option<usize> {
-        self.destination_holds
-            .get(handoff_id)
-            .map(|held| held.request.sequence.num_input_tokens())
+    pub(super) fn reserved_destination_fixed_bytes(&self, handoff_id: HandoffId) -> Option<u64> {
+        let held = self.destination_holds.get(handoff_id)?;
+        let rules = self.kv_manager.grouped_transfer()?;
+        Some(held.kv.fixed_transfer_bytes(
+            rules,
+            rules.transfer_tokens(held.request.sequence.num_input_tokens()),
+        ))
     }
 
     #[cfg(test)]
@@ -4559,17 +4564,16 @@ impl VllmCore {
         wall_time_secs: f64,
     ) -> ForwardPassSnapshot {
         let scheduled_prefills = scheduled.values().filter_map(|work| {
-            (work.prompt_tokens > 0).then_some((
+            (work.prompt_tokens > 0 && !work.decode_query).then_some((
                 work.prompt_len as u64,
                 work.prefix_tokens as u64,
                 work.total_tokens as u64,
             ))
         });
 
-        let scheduled_decodes = scheduled.values().filter_map(|work| {
-            (work.prompt_tokens == 0 && !work.terminal_after_schedule)
-                .then_some(work.sequence_len as u64)
-        });
+        let scheduled_decodes = scheduled
+            .values()
+            .filter_map(|work| work.decode_query.then_some(work.sequence_len as u64));
 
         let mut queued = self.state.queued_stats.snapshot();
         let preactivation_decodes = self
@@ -5040,6 +5044,12 @@ impl VllmCore {
                 prompt_tokens,
                 prefix_tokens: prompt_before,
                 terminal_after_schedule,
+                // A grouped decode rank can sample its first output on its last prompt token.
+                decode_query: !terminal_after_schedule
+                    && (prompt_tokens == 0
+                        || self.args.worker_type == WorkerType::Decode
+                            && self.kv_manager.grouped_transfer().is_some()
+                            && actual_computed_after == sequence_len),
                 prompt_len,
                 sequence_len,
             },
@@ -5289,12 +5299,7 @@ impl VllmCore {
                 continue;
             };
             if self.args.worker_type != WorkerType::Prefill
-                && scheduled.get(&uuid).is_some_and(|work| {
-                    // A grouped decode worker prices the first sampled
-                    // output as decode, even when it computes prompt tokens.
-                    (work.prompt_tokens == 0 || self.kv_manager.grouped_transfer().is_some())
-                        && !work.terminal_after_schedule
-                })
+                && scheduled.get(&uuid).is_some_and(|work| work.decode_query)
             {
                 decode_acceptance.accepted_tokens += 1;
                 decode_acceptance.forwards += 1;

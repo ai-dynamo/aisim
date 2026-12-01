@@ -2077,6 +2077,30 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         _merge_resources([resources], {}, source_references=True)
 
 
+def test_detached_window_retention_must_fit_the_selected_cache_group(tmp_path):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path)
+    original = validate_observations(path, launches)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+    source = original["provenance"]
+    for count in (None, 0, 32):
+        for artifact in source["artifacts"]:
+            record = artifact["evidence"]
+            for group in record["cache"]["groups"][:1] + record.get("raw_cache_config", {}).get("groups", [])[:1]:
+                group.update(spec_type=_V033_SPEC + "SlidingWindowSpec", sliding_window=32)
+                if count is None:
+                    group.pop("extra_retained_tokens", None)
+                else:
+                    group["extra_retained_tokens"] = count
+        captured = (json.dumps(source), None, "auto")
+        if count in (None, 0):
+            _runtime.GroupedPdObservation("decode", captured)
+        else:
+            with pytest.raises(ValueError, match="retention|kv_cache_bytes"):
+                _runtime.GroupedPdObservation("decode", captured)
+
+
 @pytest.mark.parametrize(
     "version,plan",
     [
@@ -2098,6 +2122,10 @@ def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, c
         ("0.32.0", "scalar_only"),
         ("0.32.0", "scalar_extra"),
         ("0.32.0", "scalar_changed"),
+        ("0.32.0", "mixed"),
+        ("0.32.0", "mixed_reversed"),
+        ("0.32.0", "mixed_duplicate"),
+        ("0.32.0", "mixed_duplicate_reversed"),
         ("0.32.0", "scalar_device_resident"),
         ("0.32.0", "scalar_host_resident"),
         ("0.32.0", "geometry_free"),
@@ -2115,6 +2143,21 @@ def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, 
 
     if version == "0.32.0":
         path, launch = _strided_fixture(tmp_path, layout="LBHNC", groups=_TWO_GROUPS, block=32, kernel=16, heads=1)
+        if plan.startswith("mixed"):
+
+            def split_offsets(record):
+                if record["kind"] != "worker":
+                    return
+                cache = record["cache"]
+                width = cache["allocated_cache_bytes"]
+                cache["allocated_cache_bytes"] = cache["storages"][0]["size_bytes"] = 2 * width
+                cache["available_cache_bytes"] += width
+                for i, allocation in enumerate(cache["tensor_allocations"]):
+                    allocation.update(size=2 * width, offset=i * width)
+                    for name in allocation["layers"]:
+                        cache["layer_tensors"][name]["storage_offset_bytes"] += i * width
+
+            _mutate(path, split_offsets)
     else:
         path, launch = observation_fixture(tmp_path, layout="glm_tp4" if plan.startswith("mixed") else "mamba_hybrid")
     original = validate_observations(path, launch)["tp2"]
@@ -4154,6 +4197,9 @@ _SPEC_OF = {
         ("kernel_view", "latent", None, False),
         ("glm_tp4", "mamba", None, False),
         ("kernel_view", "latent", "1/4", True),
+        ("kernel_view", "latent", "garbage", False),
+        ("kernel_view", "latent", "1/0", False),
+        ("kernel_view", "latent", True, False),
         ("mamba_hybrid", "attention", "1/4", True),
     ],
 )
@@ -7157,6 +7203,7 @@ def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observe
         ("scheduler", "num_prefill_checkpoint_blocks"),
         ("scheduler", "tokens_per_state"),
         ("scheduler", "dtype"),
+        ("worker", "invalid_token_state"),
     ],
 )
 def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, kind, field):
@@ -7180,6 +7227,12 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
         raw = record["raw_cache_config"]
         if field == "groups":
             del raw["groups"]
+        elif field == "invalid_token_state":
+            group = record["cache"]["groups"][4]
+            name = next(
+                name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
+            )
+            group["layer_specs"][name]["tokens_per_state"] = "garbage"
         elif field == "num_prefill_checkpoint_blocks":
             raw["groups"][0]["num_prefill_checkpoint_blocks"] = 0
         else:
@@ -7190,7 +7243,12 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
 
     _mutate(path, edit, configuration=label, derive=False)
     with pytest.raises(
-        ValueError, match="cache group geometry disagrees" if field in ("tokens_per_state", "dtype") else _RAW
+        ValueError,
+        match="layer spec evidence|raw cache group"
+        if field == "invalid_token_state"
+        else "cache group geometry disagrees"
+        if field in ("tokens_per_state", "dtype")
+        else _RAW,
     ):
         _import(campaign)
     provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()

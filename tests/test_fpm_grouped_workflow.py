@@ -3074,6 +3074,58 @@ def test_mixed_fpm_scheduler_domains_preserve_each_valid_shape(grouped_case, lin
         assert branch.knob_choices[f"{role}_max_num_batched_tokens"] == ([96, 128] if linear else [64, 96, 128])
 
 
+@pytest.mark.parametrize("integer_range", [False, True])
+def test_declared_grouped_window_keeps_only_scheduler_chunks_that_fit(grouped_case, integer_range):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.deploy import build_backend_deployment
+    from aisim.sweeper.sample import unroll_sample
+    from aisim.sweeper.sampler import make_branch_sampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    profile, root = grouped_case
+    profile = _with_transfer_markers(profile)
+    profile["context_length"] = 1024
+    shared = profile["deployments"][0]
+    resources = shared["resources"]
+    resources["cache_groups"] = [
+        dict(resources["cache_groups"][0]),
+        dict(resources["cache_groups"][0], name="window", sliding_window=128),
+    ]
+    profile["deployments"] = [dict(deepcopy(shared), worker_type=role) for role in ("prefill", "decode")]
+    # floor(0.9 * 4,096) - 2,278 gives prefill 1,408 bytes. Decode has its own larger pool.
+    profile["deployments"][0]["resources"]["weights_bytes"] = 2178
+    # Both roles read the same timing table at this TP shape.
+    _write_timings(root, {**profile, "deployments": [shared]}, version="0.31.0", prefill_tokens=(64, 128))
+    search = {**_pd_search(profile, root), "prefill_max_num_batched_tokens": [64, 128]}
+    if integer_range:
+        search["engine_integer_log_ranges"] = {"prefill_max_num_batched_tokens": [64, 128]}
+    config = SmartSearchConfig(search_space=search, workload=Workload(isl=32, osl=3, concurrency=1, request_count=2))
+    (branch,) = enumerate_branches(config, max_seq_len=1024)
+    knob = "prefill_max_num_batched_tokens"
+    if integer_range:
+        assert branch.integer_ranges[knob] == (64, 96)
+    else:
+        assert branch.knob_choices[knob] == [64]
+    prediction = _pd_prediction(profile, root)
+    prediction["engine"]["context_length"] = 1024
+    prediction["engine"]["workers"]["prefill"]["scheduler"]["max_batched_tokens"] = 64
+    prediction["traffic"]["source"]["input_tokens"] = 32
+    native = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    rows = make_branch_sampler(branch, study_id="window-capacity", algorithm="random", seed=19).suggest(10)
+    assert rows
+    for row in rows:
+        tokens = row.selection["prefill_max_num_batched_tokens"]
+        assert 64 <= tokens < 128
+        sample = unroll_sample(
+            search_space=config.search_space, selection=row.selection, parallel_config=row.parallel_config
+        )
+        for role in ("prefill", "decode"):
+            sample[f"{role}_timing_model"] = getattr(native, f"{role}_engine_args")["timing_model"]
+        rank = build_backend_deployment(sample, backend_version="0.31.0").prefill_engine_args
+        assert rank["max_num_batched_tokens"] == tokens
+        assert rank["kv_cache_capacity_bytes"] == 1408
+
+
 @pytest.mark.parametrize("relative_load", [False, True], ids=["fixed", "kv-relative"])
 def test_selected_scheduler_envelope_precedes_kv_load_materialization(grouped_case, relative_load):
     from unittest.mock import Mock
@@ -3284,6 +3336,8 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
 
     profile, root = grouped_case
     profile = _with_transfer_markers(_with_prefix_evidence(_with_state_group(profile)))
+    profile["context_length"] = 1024
+    _write_timings(root, profile, version="0.31.0")
     raw = {
         **_pd_search(profile, root),
         # A recommendation with a KV transfer lowers bytes_per_token "auto" into the search.
@@ -3307,6 +3361,12 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
         },
         parallel_config=DisaggParallelConfig(prefill=worker, decode=worker),
     )
+    prediction = _pd_prediction(profile, root)
+    prediction["engine"]["context_length"] = 1024
+    prediction["traffic"]["source"]["input_tokens"] = 128
+    native = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+    for role in ("prefill", "decode"):
+        sample[f"{role}_timing_model"] = getattr(native, f"{role}_engine_args")["timing_model"]
     deployment = build_backend_deployment(sample, backend_version="0.31.0")
     defaults = {"prefill": True, "decode": False}
     for role, args in (("prefill", deployment.prefill_engine_args), ("decode", deployment.decode_engine_args)):
@@ -3316,11 +3376,20 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
         assert args["kv_transfer_timing_mode"] == "destination_missing"
         assert args["enable_prefix_caching"] is prefix_caching.get(role, defaults[role])
         # Cold and prefix-cached ranks keep explicit contexts or fall back to the profile's.
-        assert args["max_model_len"] == contexts.get(f"{role}_context_length", contexts.get("context_length", 2048))
+        assert args["max_model_len"] == contexts.get(f"{role}_context_length", contexts.get("context_length", 1024))
+        assert args["kv_cache_groups"]
         if args["enable_prefix_caching"]:
             assert args["prefix_match_unit"] == 64
         else:
             assert "prefix_match_unit" not in args
+
+    if not contexts:
+        archived = deepcopy(sample)
+        archived["fpm_profile"]["context_length"] = 2048
+        for role in ("prefill", "decode"):
+            archived[f"{role}_timing_model"]["config"]["fpm_profile"]["context_length"] = 2048
+        with pytest.raises(ValueError, match="context_length|max_model_len"):
+            build_backend_deployment(archived, backend_version="0.31.0")
 
 
 @reads_saved_config
@@ -4536,6 +4605,8 @@ def test_grouped_plan_check_keeps_every_refusal_but_that_of_the_earlier_peak(
         with pytest.raises(ValueError, match="insufficient rank-local bytes for grouped cache peak allocation"):
             plan_module.check_plan(request, plan)
         return
+    with pytest.raises(ValueError, match="insufficient rank-local bytes for grouped cache peak allocation"):
+        plan_module.create_plan(request, tmp_path / "fresh-current-plan")
     plan_module.check_plan(request, plan)
 
     # A fault of a rendering after its pool test is not taken for the pool refusal.

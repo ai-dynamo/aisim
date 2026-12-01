@@ -1472,9 +1472,10 @@ sub-block matching without an explicit full-state scratch count.
     with four GLM state groups a boundary hit at 4,352 tokens can keep four extra
     blocks pinned while the next chunk is still in flight. Both layouts pin the
     source of a partial hit through the end of its scheduling pass.
-  - A grouped worker retires sliding-window and convolution pages that its
-    in-flight forward still reads. On a prefix-cached aggregated worker with state
-    groups this window hold requires a cacheable full-attention group and every
+  - A grouped worker retains sliding-window and convolution pages while its
+    in-flight forward still reads them. It retires pages outside that window.
+    On a prefix-cached aggregated worker with state groups this window hold
+    requires a cacheable full-attention group and every
     cacheable group block equal to the scheduler block. Other such aggregated
     layouts use the computed token count for their window. With prefix caching
     off the window hold applies on every grouped worker. A pool below vLLM's

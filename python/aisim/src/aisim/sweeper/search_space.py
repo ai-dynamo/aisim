@@ -554,7 +554,7 @@ def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRan
     return IntegerRangeUnion(tuple(merged))
 
 
-def _fpm_scheduler_domains(space, mode, candidates):
+def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
     """Intersect each selected deployment's measured scheduler settings or declared limits with the search domain."""
     from aisim.fpm_profile import load_fpm_profile
 
@@ -579,10 +579,51 @@ def _fpm_scheduler_domains(space, mode, candidates):
         )
         resources = deployment.resources
         measured = resources.runtime_memory is not None
+        token_limit = resources.max_num_tokens
+        if (
+            mode == "disagg"
+            and not measured
+            and any(group.sliding_window is not None for group in resources.cache_groups)
+        ):
+            # The declared window startup footprint grows monotonically with the prefill chunk.
+            # Limit this shape's scheduler domain before larger choices can discard a viable topology.
+            from .kv_estimate import grouped_request_fits
+
+            name = f"{role}_max_num_batched_tokens"
+            if bounds := space.engine_integer_log_ranges.get(name):
+                options = range(bounds[0], min(bounds[1], token_limit) + 1)
+            else:
+                options = tuple(sorted({n for n in getattr(space, name) if n <= token_limit}))
+            if len(options) > 1:
+                _, batch, memory, _ = _role_runtime(space, "vllm", role)
+
+                def exceeds(n):
+                    return not grouped_request_fits(
+                        shape,
+                        model_name=profile.model,
+                        hardware_sku=space.hardware_sku_for(role),
+                        backend="vllm",
+                        backend_version=deployment.backend_version,
+                        fpm_profile=space.fpm_profile,
+                        worker_type=deployment.worker_type or ("aggregated" if role == "agg" else role),
+                        context_length=getattr(space, f"{role}_context_length")
+                        or max_seq_len
+                        or profile.context_length,
+                        max_num_tokens=n,
+                        max_batch_size=min(batch, resources.max_batch_size),
+                        memory_fraction=memory,
+                        **_estimator_root_kwargs(space, role),
+                        **_engine_memory_kwargs(space),
+                    )
+
+                if exceeds(options[-1]):
+                    count = bisect_left(options, True, key=exceeds)
+                    token_limit = options[count - 1] if count else 0
+
         scheduler = tuple(
             (name, range(limit if measured else 1, limit + 1), measured)
             for name, limit in (
-                (f"{role}_max_num_batched_tokens", resources.max_num_tokens),
+                (f"{role}_max_num_batched_tokens", token_limit),
                 (f"{role}_max_num_seqs", resources.max_batch_size),
             )
         )
@@ -625,6 +666,9 @@ def _fpm_scheduler_domains(space, mode, candidates):
                 options = tuple(n for n in getattr(space, name) if n in envelope)
                 updates[name] = list(options)
             if not options:
+                if envelope.stop == 1 and not measured:
+                    mismatch = f"no {name} choice fits the grouped cache budget at the selected context"
+                    break
                 limit = envelope.stop - 1
                 requirement = (
                     "runtime memory requires the exact recorded" if measured else "resource envelope permits at most"
@@ -997,7 +1041,7 @@ def enumerate_branches(
             continue
         candidate_configs = profile_configs if profile_configs is not None else pinned
         try:
-            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs)
+            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs, max_seq_len)
         except NoViableParallelConfig as error:
             if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
                 raise

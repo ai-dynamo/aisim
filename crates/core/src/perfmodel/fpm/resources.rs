@@ -449,6 +449,14 @@ impl FpmRuntimeMemoryConfig {
         )
     }
 
+    pub(crate) fn initialized_model_dtype(value: Option<&str>) -> Result<Option<String>, AicError> {
+        let dtype = Self::observed_model_dtype(value)?;
+        if value.is_some() && dtype.is_none() {
+            return Err(invalid("initialized model_dtype must be a concrete dtype"));
+        }
+        Ok(dtype)
+    }
+
     pub(crate) fn observed_model_dtype(value: Option<&str>) -> Result<Option<String>, AicError> {
         if value.is_some_and(|dtype| {
             dtype.trim().is_empty() || dtype.trim().eq_ignore_ascii_case("torch.")
@@ -488,7 +496,7 @@ impl FpmRuntimeMemoryConfig {
         {
             return Err(invalid("runtime_framework_version must be nonempty"));
         }
-        Self::observed_model_dtype(self.model_dtype.as_deref())?;
+        Self::initialized_model_dtype(self.model_dtype.as_deref())?;
         Ok(())
     }
 }
@@ -1196,8 +1204,8 @@ mod tests {
         for (dtype, valid) in [
             (None, true),
             (Some("torch.bfloat16"), true),
-            (Some("auto"), true),
-            (Some("unknown"), true),
+            (Some("auto"), false),
+            (Some("unknown"), false),
             (Some("torch."), false),
             (Some(" TORCH. "), false),
         ] {
