@@ -1342,6 +1342,8 @@ def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
         ("exclusive-continuation", (4096, 9216), "variance"),
         ("exclusive-continuation", (4096, 4096), None),
         ("exclusive-continuation", (4096 * (1 - 8e-10), 4096 * (1 + 8e-10)), None),
+        ("exclusive-continuation", (4096 * (1 - 1.1e-9), 4096 * (1 + 8e-10)), "variance"),
+        ("exclusive-continuation", (4096 * (1 - 8e-10), 4096 * (1 + 1.1e-9)), "variance"),
         ("partial-continuation", 192, None),
         ("partial-continuation", 320, None),
         ("partial-continuation", 128, "variance"),
@@ -1490,15 +1492,19 @@ def test_discarded_prefill_matches_pairs_from_both_origins_in_one_forward():
     assert not fits({(4, 4, 4, 8)}, choices, parents, previous)
 
 
-def test_discarded_prefill_checks_equivalent_prior_forwards_once(monkeypatch):
+@pytest.mark.parametrize("vary_order", [False, True])
+def test_discarded_prefill_checks_equivalent_prior_forwards_once(monkeypatch, vary_order):
     block = 2176
     requests = [(4 * block + 64, 4 * block)] * 30 + [(64, 0)] * 2
     prompts = sorted(p for p, _ in requests)
     chunks, variances = [], []
     for start in range(0, 64, 4):
         # The same thirty seeded requests share each large forward with one of the two short prompts.
-        chunks.extend(([[4 * block + start, 4]] * 30 + [[start, 4]], [[start, 4]]))
-        variances.extend((statistics.pvariance(prompts[1:]), 0))
+        group = [[4 * block + start, 4]] * 30 + [[start, 4]]
+        # Dynamo 9abd2ef0d9 WelfordAccumulator measured the short prompt first or last among these 31 requests.
+        short_first = vary_order and start % 8 == 0
+        chunks.extend((group[::-1] if short_first else group, [[start, 4]]))
+        variances.extend((2365024.4328824137 if short_first else 2365024.432882414, 0))
     choices = native_artifact._glm_chunk_prompt_lengths(chunks, prompts, requests)
     compare = native_artifact._glm_prefill_origins_fit
     checked = 0
@@ -1512,7 +1518,7 @@ def test_discarded_prefill_checks_equivalent_prior_forwards_once(monkeypatch):
     assert native_artifact._glm_prefill_partitions_fit(
         list(zip(chunks, choices, variances, strict=True)), prompts, requests
     )
-    assert checked <= len(chunks)
+    assert checked <= len(chunks) // 2 - 1
 
 
 def test_discarded_prefill_counts_distinct_length_multisets():

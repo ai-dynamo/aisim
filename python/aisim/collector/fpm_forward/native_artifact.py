@@ -1363,24 +1363,26 @@ def _glm_continuing_prefill_variances_fit(
         earlier = {end: sources for end, sources in earlier.items() if waiting[end] and remaining[end] and sources}
 
         # Earlier forwards that now cover the same live offsets remain together in every later chunk.
-        # Keep one representative when their sizes, variance bounds and possible prompt lengths also agree.
+        # When their sizes and possible prompt lengths agree, one representative can carry both variance extrema.
         offsets: dict[int, list[int]] = {}
         for end, sources in earlier.items():
             for i in sources:
                 offsets.setdefault(i, []).append(end)
         peers = {}
         for i, live in offsets.items():
-            peers.setdefault((tuple(live), len(steps[i][0]), ranges[i]), []).append(i)
+            peers.setdefault((tuple(live), len(steps[i][0])), []).append(i)
         redundant = set()
         for candidates in peers.values():
             if len(candidates) > 1:
-                observed = set()
+                observed = {}
                 for i in candidates:
                     groups = measured(i)[1]
                     lengths = None if groups is None else frozenset(groups)
-                    if lengths in observed:
+                    representative = observed.setdefault(lengths, i)
+                    if representative != i:
+                        low, high = ranges[representative]
+                        ranges[representative] = min(low, ranges[i][0]), max(high, ranges[i][1])
                         redundant.add(i)
-                    observed.add(lengths)
         if redundant:
             for sources in earlier.values():
                 sources.difference_update(redundant)
