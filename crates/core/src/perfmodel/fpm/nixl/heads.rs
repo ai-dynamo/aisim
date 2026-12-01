@@ -608,8 +608,10 @@ pub(super) fn checkpoint(
     // An omitted override table is different from an explicitly empty one:
     // a historical writer may not have captured the serving overrides.
     let overrides = model.get("hf_overrides").filter(|v| v.is_object())?;
-    if model["hf_config"].is_object()
-        && !overrides["model_type"].is_string()
+    let captured = &model["hf_config"];
+    if captured.is_object()
+        && (!overrides["model_type"].is_string()
+            || overrides["model_type"] == captured["model_type"])
         && !overrides["auto_map"].is_object()
     {
         return None;
@@ -625,6 +627,8 @@ pub(super) fn checkpoint(
     }
     // The same content-bound reference is used by many ranks and search candidates.
     // Keep only serving geometry, and revalidate when the referenced file changes.
+    const WRONG_DIGEST: &str =
+        "grouped checkpoint config digest does not match its recorded SHA-256";
     type Geometry = Result<std::sync::Arc<Value>, &'static str>;
     static SCOPES: LazyLock<Cache<CheckpointKey, Option<Geometry>>> =
         LazyLock::new(|| Cache::new(128));
@@ -654,9 +658,7 @@ pub(super) fn checkpoint(
             if format!("{:x}", hash.finalize()) != digest {
                 // An archived path may be unavailable. An available file with the wrong digest
                 // cannot supply the recorded checkpoint geometry.
-                return Ok(Some(Err(
-                    "grouped checkpoint config digest does not match its recorded SHA-256",
-                )));
+                return Ok(Some(Err(WRONG_DIGEST)));
             }
             file.rewind()?;
             let reader = CheckpointReader {
@@ -694,6 +696,15 @@ pub(super) fn checkpoint(
         .flatten()?;
     let saved = match saved {
         Ok(fields) => fields,
+        // An initialized converter already supplies the handshake geometry. A verified
+        // checkpoint may add physical layer details, but a replacement cannot supply them.
+        Err(WRONG_DIGEST)
+            if ["head_size", "total_num_kv_heads", "total_num_hidden_layers"]
+                .iter()
+                .all(|key| model["model_arch_config"][key].is_u64()) =>
+        {
+            return None;
+        }
         Err(message) => return Some(Err(AicError::InvalidEngineConfig(message.into()))),
     };
     let decoder = stock_decoder(&saved, stock_only);

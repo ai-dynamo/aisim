@@ -2860,6 +2860,105 @@ def test_grouped_pd_binds_selected_model_to_either_worker(grouped_case, tmp_path
             _fpm_parallel_configs(SearchSpace.model_validate(search), "disagg")
 
 
+@pytest.mark.parametrize("captured_role", ["prefill", "decode"])
+def test_grouped_checkpoint_uses_initialized_geometry_after_file_replacement(tmp_path, captured_role):
+    from aisim import _runtime
+
+    path = tmp_path / "config.json"
+    hf = {
+        "model_type": "qwen2_vl",
+        "architectures": ["Qwen2VLForConditionalGeneration"],
+        "text_config": {"model_type": "qwen2", "num_attention_heads": 8, "hidden_size": 512, "num_key_value_heads": 8},
+    }
+    data = json.dumps(hf).encode()
+    reference = {"model_config": {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}}
+    resolved = {
+        "model_type": "qwen2_vl",
+        "architectures": hf["architectures"],
+        "head_size": 64,
+        "total_num_kv_heads": 8,
+        "total_num_hidden_layers": 1,
+    }
+
+    def requirement(model, width):
+        peer = {"model_arch_config": {"head_size": width}}
+        p, d = [
+            _runtime.GroupedPdObservation(
+                phase,
+                (
+                    json.dumps(
+                        {
+                            "runtime_settings": {"model_config": model if phase == captured_role else peer},
+                            "launch": reference if phase == captured_role else {},
+                        }
+                    ),
+                    None,
+                    "auto",
+                ),
+            )
+            for phase in ("prefill", "decode")
+        ]
+        return p.requirement(d)
+
+    for contents in (data, None, b"{}"):
+        if contents is None:
+            path.unlink()
+        else:
+            path.write_bytes(contents)
+        for model in (
+            {"hf_config": hf, "hf_overrides": {"model_type": "qwen2_vl"}, "trust_remote_code": False},
+            {"model_arch_config": resolved, "hf_overrides": {}},
+        ):
+            assert requirement(model, 64) is None
+            assert "head_size" in requirement(model, 128)
+        sparse = {"hf_overrides": {}}
+        if contents == b"{}":
+            with pytest.raises(ValueError, match="checkpoint config digest"):
+                requirement(sparse, 64)
+        else:
+            assert requirement(sparse, 64) is None
+            mismatch = requirement(sparse, 128)
+            assert (mismatch is None) == (contents is None)
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+@pytest.mark.parametrize("packed_role", ["prefill", "decode"])
+def test_grouped_push_compares_possible_backend_hashes(version, packed_role):
+    from aisim import _runtime
+
+    def requirement(peer_names, peer_layout=None, *, connector="NixlPushConnector", enforce=True):
+        pair = []
+        for phase in ("prefill", "decode"):
+            packed = phase == packed_role
+            transfer = {
+                "kv_connector": connector,
+                "kv_connector_extra_config": {"enforce_handshake_compat": enforce if phase == "prefill" else False},
+            }
+            worker = {
+                "kind": "worker",
+                "phase": phase,
+                "runtime": {"name": "vllm", "version": version},
+                "resolved_config": {"kv_transfer_config": transfer},
+            }
+            names = ["FLASHINFER", "FLASH_ATTN"] if packed else peer_names
+            layout = "BLHNC" if packed else peer_layout
+            if names is not None:
+                worker["attention_backend"] = names
+            if layout is not None:
+                worker["cache"] = {"kv_cache_layout": layout}
+            pair.append(
+                _runtime.GroupedPdObservation(phase, (json.dumps({"artifacts": [{"evidence": worker}]}), None, "auto"))
+            )
+        return pair[0].requirement(pair[1])
+
+    for different in (["FLASH_ATTN"], ["FLASH_ATTN", "TRITON_ATTN"]):
+        assert "attention_backend" in requirement(different)
+        assert requirement(different, enforce=False) is None
+        assert requirement(different, connector="NixlPullConnector") is None
+    assert requirement(["FLASH_ATTN", "FLASHINFER"]) is None
+    assert requirement(None) is None
+
+
 @pytest.mark.parametrize(
     "field,initial,changed",
     [

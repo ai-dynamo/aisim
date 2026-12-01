@@ -15,7 +15,10 @@ mod registry;
 mod roster;
 mod transfer_widths;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use heads::{Decoder, HeadGeometry, UniformAttention};
 use layout::Layouts;
@@ -517,6 +520,9 @@ pub(crate) struct Worker {
     dp_rank: Option<u64>,
     phase: Option<String>,
     backends: Vec<String>,
+    // Older summaries can omit the phase boundaries between several workers' backend lists.
+    #[serde(skip)]
+    unphased_packed_backends: Vec<String>,
     kv_cache_layout: Option<Layouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_cache_layout: Option<Layouts>,
@@ -660,6 +666,7 @@ impl Worker {
             dp_rank: rank["dp_rank"].as_u64(),
             phase: rank["phase"].as_str().map(str::to_owned),
             backends: Self::names(&rank["attention_backend"]),
+            unphased_packed_backends: Vec::new(),
             gpu_cache_layout: layout.clone(),
             host_buffer: host,
             kv_cache_layout: if host != Some(false) && use_mla != Some(true) {
@@ -792,22 +799,49 @@ impl Worker {
         Ok(())
     }
 
-    fn excludes_backend(&self, peer: &Self, packed_push: bool) -> bool {
-        // The probe sorts mixed layers, losing vLLM's first registered backend. Disjoint names
-        // exclude both a common first backend and the packed connector's sorted, joined name.
-        !self.backends.is_empty()
-            && !peer.backends.is_empty()
-            && (!self
+    fn push_backend_hashes(&self) -> BTreeSet<Cow<'_, str>> {
+        let layout = self
+            .gpu_cache_layout
+            .as_ref()
+            .or(self.kv_cache_layout.as_ref());
+        let could_use =
+            |outer| layout.is_none_or(|l| l.names().iter().any(|name| name.starts_with(outer)));
+        let mut hashes = BTreeSet::new();
+        if could_use('L') {
+            // The observer sorts layer names, so any recorded backend could have appeared first.
+            hashes.extend(
+                self.backends
+                    .iter()
+                    .map(|name| Cow::Borrowed(name.as_str())),
+            );
+        }
+        if could_use('B') {
+            if self.unphased_packed_backends.is_empty() {
+                hashes.insert(Cow::Owned(self.backends.join(",")));
+            } else {
+                hashes.extend(
+                    self.unphased_packed_backends
+                        .iter()
+                        .map(|name| Cow::Borrowed(name.as_str())),
+                );
+            }
+        }
+        hashes
+    }
+
+    fn excludes_backend(&self, peer: &Self, push_hash: bool) -> bool {
+        if self.backends.is_empty() || peer.backends.is_empty() {
+            return false;
+        }
+        if push_hash && (self.backends.len() > 1 || peer.backends.len() > 1) {
+            self.push_backend_hashes()
+                .is_disjoint(&peer.push_backend_hashes())
+        } else {
+            !self
                 .backends
                 .iter()
                 .any(|name| peer.backends.contains(name))
-                || packed_push
-                    && [self, peer].iter().all(|w| {
-                        w.kv_cache_layout.as_ref().is_some_and(|layout| {
-                            layout.names().iter().all(|name| name.starts_with('B'))
-                        })
-                    })
-                    && self.backends != peer.backends)
+        }
     }
 
     fn accepts_layout(
@@ -1271,6 +1305,8 @@ impl NixlIdentity {
                         "invalid grouped worker observation: {e}"
                     ))
                 })?;
+                worker.backends.sort_unstable();
+                worker.backends.dedup();
                 worker.metadata.uniform_attention = worker
                     .metadata
                     .uniform_attention
@@ -1321,18 +1357,21 @@ impl NixlIdentity {
                 // Without phase boundaries a worker may belong to another phase. Only an
                 // exclusion shared by all possible workers is definitive.
                 let mut possibilities = Vec::new();
+                let mut packed = Vec::new();
                 for name in names {
                     let recorded = Worker::names(name);
                     if recorded.is_empty() {
                         possibilities.clear();
                         break;
                     }
+                    packed.push(recorded.join(","));
                     possibilities.extend(recorded);
                 }
                 possibilities.sort_unstable();
                 possibilities.dedup();
                 self.workers.push(Worker {
                     backends: possibilities,
+                    unphased_packed_backends: packed,
                     ..Default::default()
                 });
             }
@@ -2549,8 +2588,7 @@ impl NixlIdentity {
             .transfer_mode
             .or(decode.metadata.transfer_mode)
             == Some(TransferMode::Push);
-        // Push hashes the complete sorted backend set for block-outer allocations.
-        // A layer-outer capture records the possible first backend, and sparse layouts cannot prove this exclusion.
+        // The Push initiator decides whether to compare the handshake hashes.
         let excludes_backend = |p: &Worker, d: &Worker| {
             p.excludes_backend(
                 d,
