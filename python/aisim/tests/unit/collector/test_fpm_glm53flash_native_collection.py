@@ -1341,6 +1341,26 @@ def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("first", "second", "resume_at_64", "valid"),
+    [(256, 256, False, False), (256, 0, False, True), (0, 256, False, True), (256, 256, True, True)],
+)
+def test_discarded_prefill_reserves_completed_lengths_in_a_shared_origin(tmp_path, first, second, resume_at_64, valid):
+    # With no later start at 64, the first pair spends one 64 there. Its variance fixes the
+    # length of the request continuing at 16. A later start at 64 allows that first chunk to belong to a 96.
+    extra = [100, 104, 108, 112, 116, 120, 124, 132]
+    prompts = [64, 64, 96, 96, *extra]
+    final = [64, 64 if resume_at_64 else 96, *extra]
+    # Interchangeable starts at 32 exhaust the bounded exact search.
+    chunks = [[[0, 64], [0, 16]], [[16, 16], [0, 96]], *([[[0, 32]]] * (1 + len(extra)))]
+    chunks.append([[32, p - 32] for p in final])
+    variances = [first, second, *([0] * (1 + len(extra))), statistics.pvariance(final)]
+    if resume_at_64:
+        chunks.append([[64, 32]])
+        variances.append(0)
+    _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, None if valid else "variances", publish=True)
+
+
+@pytest.mark.parametrize(
     ("population", "variance", "error"),
     [
         ("full", 1280, None),
@@ -2709,6 +2729,12 @@ def test_glm_final_attempt_respects_the_producer_retry_limit(tmp_path, monkeypat
     _glm_producer_shape(tmp_path)("decode", payload)
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
     rejected_count = load_producer(monkeypatch).MAX_REJECTED_REPETITIONS + int(over_limit)
+    if records_rejections and over_limit:
+        monkeypatch.setattr(
+            native_artifact,
+            "_validate_glm_rejected_outputs",
+            lambda *args: pytest.fail("searched an oversized history"),
+        )
 
     def add_rejections(record):
         for accepted in record["repetitions"]:

@@ -1347,7 +1347,20 @@ def _glm_continuing_prefill_variances_fit(
     # Keep only earlier forwards that every request waiting at an offset is known to have taken.
     earlier: dict[int, set[int]] = {}
     ranges: dict[int, tuple[float, float]] = {}
+    survivors: dict[int, set[tuple[int, ...]]] = {}
+
+    def continuing_groups(i: int) -> set[tuple[int, ...]] | None:
+        return survivors[i] if i in survivors else measured(i)[1]
+
     for index, (chunks, choices, variance) in enumerate(steps):
+        remaining.subtract(start for start, _ in chunks)
+        ends = [start + width for start, width in chunks]
+        # A chunk can finish at another request's continuation offset. Reserve only lengths
+        # forced by its reachable prompts or by too few later starts for all arrivals to continue.
+        finished = Counter(end for end, lengths in zip(ends, choices, strict=True) if lengths == {end})
+        for end, count in Counter(ends).items():
+            if count > remaining[end]:
+                finished[end] = max(finished[end], count - remaining[end])
         parents = [earlier.get(start, set()) for start, _ in chunks]
         same = {i for i in set.intersection(*parents) if len(steps[i][0]) == len(chunks)}
         if same:
@@ -1358,6 +1371,8 @@ def _glm_continuing_prefill_variances_fit(
                 return False
             for i in same:
                 ranges[i] = low, high
+            if finished:
+                ranges[index] = low, high
         else:
             ranges[index] = variance, variance
 
@@ -1365,15 +1380,13 @@ def _glm_continuing_prefill_variances_fit(
         if origins:
             _, current = measured(index)
             if current is not None:
-                previous = {i: groups for i in origins if (groups := measured(i)[1]) is not None}
+                previous = {i: groups for i in origins if (groups := continuing_groups(i)) is not None}
                 if not _glm_prefill_origins_fit(current, choices, parents, previous):
                     return False
 
         waiting.subtract(start for start, _ in chunks)
-        remaining.subtract(start for start, _ in chunks)
-        for (start, n), origins in zip(chunks, parents, strict=True):
-            end = start + n
-            lineage = origins if same else origins | {index}
+        for end, origins in zip(ends, parents, strict=True):
+            lineage = origins if same and not finished else origins | {index}
             earlier[end] = earlier.get(end, set()) & lineage if waiting[end] else lineage
             waiting[end] += 1
         earlier = {end: sources for end, sources in earlier.items() if waiting[end] and remaining[end] and sources}
@@ -1384,6 +1397,10 @@ def _glm_continuing_prefill_variances_fit(
         for end, sources in earlier.items():
             for i in sources:
                 offsets.setdefault(i, []).append(end)
+        if finished and index in offsets and (groups := measured(index)[1]) is not None:
+            survivors[index] = {
+                tuple((counts - finished).elements()) for counts in map(Counter, groups) if finished <= counts
+            }
         peers = {}
         for i, live in offsets.items():
             peers.setdefault((tuple(live), len(steps[i][0])), []).append(i)
@@ -1392,7 +1409,7 @@ def _glm_continuing_prefill_variances_fit(
             if len(candidates) > 1:
                 observed = {}
                 for i in candidates:
-                    groups = measured(i)[1]
+                    groups = continuing_groups(i)
                     lengths = None if groups is None else frozenset(groups)
                     representative = observed.setdefault(lengths, i)
                     if representative != i:
@@ -2440,6 +2457,10 @@ def _validate_glm_repetitions(
     rejected = record.get("rejected_repetitions", [])
     if not isinstance(rejected, list) or any(not isinstance(attempt, dict) for attempt in rejected):
         raise ValueError(f"{error}: invalid rejected repetitions: {path}")
+    if len(rejected) > _GLM_MAX_REJECTED_REPETITIONS:
+        raise ValueError(
+            f"{error}: exceeds the producer limit of {_GLM_MAX_REJECTED_REPETITIONS} rejected repetitions: {path}"
+        )
     discarded_forwards = {}
     for attempt in rejected:
         if not isinstance(attempt.get("rejection_reason"), str) or not attempt["rejection_reason"].strip():
