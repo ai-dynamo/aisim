@@ -339,3 +339,78 @@ def test_archive_requires_both_staged_producer_files(tmp_path, file, field, miss
         producer[field] = digest(b"different")
         with pytest.raises(ValueError, match="staged GLM producer differs"):
             archive_provenance(rank, {}, producer)
+
+
+@pytest.mark.parametrize("case", replay.review_inputs()["cases"], ids=lambda case: case["id"])
+def test_review_histories_have_the_labelled_request_assignment(case):
+    scene = replay.review_inputs()["scenarios"][case["scenario"]]
+    assert replay.review_oracle(scene, case["prefill_length_variances"]) == (case["expected"] == "accept")
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("", ""),
+        ("different-inputs", "does not measure"),
+        ("missing-wheel-case", "missing, repeated or unexpected"),
+        ("wrong-original-base", "original cases differ from the measured base"),
+        ("wrong-old-result", "historical base"),
+        ("source-only-rejection", "source and installed wheel results differ"),
+        ("false-publication", "expected reject"),
+        ("wrong-rejection", "unrelated to the measured variance"),
+        ("invented-variance-rejection", "differs from the measured corrected result"),
+        ("altered-valid-row", "changed its retained timing row"),
+        ("unexplained-original-change", "needs an explanation"),
+    ],
+)
+def test_golden_diff_binds_measured_results_and_labels(fault, error):
+    controls = replay.review_inputs()
+    original = {name: controls["outcomes"][key] for name, key in controls["reference_cases"].items()}
+    manifest = json.loads(Path(replay.__file__).with_name("comparison.json").read_bytes())
+    original_base = {case["id"]: manifest["outcomes"][case["base"]] for case in manifest["cases"]}
+    before = replay.historical_outcomes(controls, "base")
+    after = replay.historical_outcomes(controls, "corrected")
+    runs = {
+        role: {
+            "cases": (original_base if role == "base" else original).copy(),
+            "review_cases": rows.copy(),
+            "review_inputs_sha256": controls["measured_inputs_sha256"],
+        }
+        for role, rows in (("base", before), ("source", after), ("wheel", after))
+    }
+    impossible = "third-copy-missing"
+    feasible = "third-copy-present"
+    if fault == "different-inputs":
+        runs["source"]["review_inputs_sha256"] = "0" * 64
+    elif fault == "missing-wheel-case":
+        del runs["wheel"]["review_cases"][impossible]
+    elif fault == "wrong-original-base":
+        runs["base"]["cases"][next(iter(original))] = {"reject": "unmeasured historical result"}
+    elif fault == "wrong-old-result":
+        runs["base"]["review_cases"][impossible] = after[impossible]
+    elif fault == "source-only-rejection":
+        runs["source"]["review_cases"][impossible] = before[impossible]
+    elif fault:
+        for role in ("source", "wheel"):
+            rows = runs[role]["review_cases"]
+            if fault == "false-publication":
+                rows[impossible] = before[impossible]
+            elif fault == "wrong-rejection":
+                rows[impossible] = {"reject": "manifest missing"}
+            elif fault == "invented-variance-rejection":
+                rows[impossible] = {"reject": "GLM rejected prefill variance with an unmeasured diagnostic"}
+            elif fault == "altered-valid-row":
+                rows[feasible] = {**before[feasible], "row_sha256": "0" * 64}
+            elif fault == "unexplained-original-change":
+                runs[role]["cases"][next(iter(original))] = {"reject": "changed"}
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            replay.golden_diff(controls, runs, lambda row: row)
+    else:
+        report = replay.golden_diff(controls, runs, lambda row: row)
+        assert report["original_cases"] == 112 and report["changed_cases"] == []
+        assert len(report["review_cases"]) == 15
+        entry = next(row for row in report["review_cases"] if row["id"] == impossible)
+        assert "row_sha256" in entry["public"]
+        assert entry["source"] == entry["wheel"] == after[impossible]

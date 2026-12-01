@@ -56,9 +56,23 @@ The source run loads the validator, database writer and native extension from th
 
 The script calls `aggregate_cell`, writes and seals each accepted table, and reads it back from Parquet. Each result file records `mode`, `validator_sha256`, `database_sha256` and `native_source_sha256`.
 
+## Histories raised during review
+
+The `golden_diff` section compares every original case with the measured reference at `0ed82d428`. Its `changed_cases` list records the case ID, both outcomes and the reason for each difference, including a changed accepted row checksum. All 112 original outcomes and their accepted row checksums match. The section also gives the expected decision for each of the 15 later cases. Five columns show the measured results from the reference, public `8cdaa03d9`, the original base, the corrected source and the installed wheel. Each result key identifies a full rejection message or an accepted timing row in `outcomes`. [Measured comparison](comparison.json) · [Dispatches, explanations and historical results](review-histories.json).
+
+The first pair tests variances of 4,096 and 2,304 for two earlier requests. Another pair puts a finished 64-token request beside one survivor. In the 13-request batch, an unrelated 160-token request reaches the same offset later. Further cases cover three linked dispatches, a repeated group whose chunks split, and three request pairs whose lengths must satisfy all three measurements. The equal-length case needs three distinct copies of one prompt length. Adding a third 64-token request makes that case feasible. The independent oracle enumerates labelled request slots and the offsets each slot reaches, pruning endpoints that cannot reach that request’s full prompt. Each formal run checks all 15 labels. [Labelled oracle and formal replay](replay.py).
+
+To reproduce the historical columns, prepare source environments for `0ed82d42863ffacd403ddc99c1c844bc97e9b1ec` and `8cdaa03d9f851b2900287b14359d9304d492863e` using the setup above. The corrected collector was measured at `e0c6b44160affbbae2bcd450f12e1ee01114327d`. Set the three checkout variables below to those revisions. Each command checks the Git revision, validator, database, native build inputs, original 112 outcomes and 15 additional outcomes. Assembly checks the current source and installed wheel against every measured corrected result.
+
+```sh
+"$reference_checkout/python/aisim/.venv/bin/python" "$runner" --checkout "$reference_checkout" --compare reference --output reference.json
+"$public_checkout/python/aisim/.venv/bin/python" "$runner" --checkout "$public_checkout" --compare public --output public.json
+"$corrected_checkout/python/aisim/.venv/bin/python" "$runner" --checkout "$corrected_checkout" --compare corrected --output corrected.json
+```
+
 ## Archived measurements
 
-The file records both SHA-256 digests for every original rank and repetition sidecar. Each of its 15 rows lists the benchmark ID, phase and three measured values in seconds. The rank validator accepted all 15 records. Recomputing the upper median of the producer-selected raw samples reproduced every retained wall time. The comparisons used the original six rank files from vLLM 0.33.0. [Measured values and SHA-256 digests](comparison.json).
+All 15 archived upper medians match across the base, source and installed wheel. The largest absolute difference is 0 seconds for both the nine prefill points and the six decode points. For each of the six vLLM 0.33.0 rank and repetition-sidecar pairs, `archives[].points` lists the benchmark ID, phase and three measured values in seconds. The runner checks both file digests and recomputes the upper median from the producer-selected raw samples. Assembly rejects any change to the IDs, phases or medians. [Measured values and SHA-256 digests](comparison.json).
 
 The archived plans name GB300. The ranks report GLM-5.3-Flash, vLLM 0.33.0, Dynamo 1.7.0.dev20261109, FP8 weights and KV cache, BF16 model dtype, TP4, PP1, DP1 and prefill/decode CP1. Expert parallelism was disabled. The measured times cover the scheduler’s whole-forward wall interval on DP rank 0. The configured bounds were 8,192 scheduled tokens and 256 requests. The launch requested automatic attention selection. All four TP workers in every capture reported `DEEPSEEK_V32_INDEXER`, `FLASHINFER_MLA_SPARSE`, `GDN_ATTN` and `KPOOL_TAIL`. Each rank entry links the original collection revision, plan, command record and four worker observations by digest or commit. The observations report model revision `04c4e9e95c5da8862dced7e5056455116f83a7e0` and vLLM build `4ba787ec9959e566d3b587a796dff07673324da5`. The Slurm command requested the `vllm-openai-v0.33.0-arm64-e3481489.sqsh` image, 16 CPUs per task and core binding.
 
@@ -80,4 +94,27 @@ To regenerate the recorded comparison, supply the six archived bundles to each r
 "$wheel_python" "$runner" --checkout . --installed --compare wheel --archives "$archive_root" --wheel-file "$release_wheel" --output wheel.json
 "$source_python" "$runner" --assemble base.json source.json wheel.json --output regenerated.json
 cmp regenerated.json "$(dirname "$runner")/comparison.json"
+```
+
+## Rust KV-cache capacity estimates
+
+The Rust scalar estimator at `162eb20a3` (#1059) dropped the caller’s explicit decode context parallel size (DCP). With DCP 1, a nested decoder at tensor parallel size 2 still reported that it required an explicit DCP. The repair forwards the caller’s DCP and scheduler block size to Python. The historical reference at `0ed82d428` and the reviewed collector give the same results for the 60 GiB fallback fixture. A known block size reserves one null block. Omitting it reserves half of the capacity. [Original Rust call](https://github.com/ai-dynamo/aisim/blob/162eb20a3868e919b2c0a019abcd8d9a41bcc93b/crates/core/src/perfmodel/memory.rs) · [Embedded round-trip inputs and assertions](../../../../crates/core/tests/perfmodel/memory_round_trip.rs).
+
+| DCP | Block size in tokens | Result at `0ed82d428` and the reviewed collector |
+| --- | --- | --- |
+| 1 | 16 | 1,411,424 tokens |
+| 1 | 32 | 1,411,392 tokens |
+| 1 | Omitted | 705,724 tokens |
+| Omitted | 16, 32 or omitted | Requires explicit `dcp_size` |
+| 2 | 32 | Fallback cannot represent context parallelism |
+
+Run the test from the checkout root with the source environment prepared above. The required flag makes an unavailable Python import fail the test. [CI environment](../../../../.github/workflows/ci.yml).
+
+```sh
+site_packages="$("$source_python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+PYTHONHOME="$("$source_python" -c 'import sys; print(sys.base_prefix)')" \
+PYTHONPATH="$PWD/python/aisim/src:$PWD/python/aisim:$site_packages" \
+PYO3_PYTHON="$source_python" AIC_REQUIRE_EMBEDDED_ROUND_TRIP=1 \
+cargo test --locked -p aisim-core --features embed-python --test perfmodel_memory_round_trip \
+  nested_scalar_capacity_forwards_optional_dcp_and_block_size -- --nocapture
 ```

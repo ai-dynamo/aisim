@@ -11,6 +11,7 @@ import json
 import math
 import os
 import statistics
+import subprocess
 import sys
 from copy import deepcopy
 from dataclasses import fields
@@ -67,6 +68,142 @@ def oracle(scene, variances):
                     following.add(tuple(updated))
         states = following
     return tuple(prompts) in states
+
+
+def review_oracle(scene, variances):
+    """Enumerate labelled schedules for the cold captures, pruning chunks that cannot reach a prompt's end."""
+    prompts = scene["prompts"]
+    assert scene["seeds"] == [0] * len(prompts)
+    future = {}
+    candidates = []
+    for chunks in reversed(scene["dispatch_chunks"]):
+        ends = [start + width for start, width in chunks]
+        reachable = [future.get(end, set()) | {end} for end in ends]
+        candidates.append([[i for i, p in enumerate(prompts) if p in lengths] for lengths in reachable])
+        for (start, _), lengths in zip(chunks, reachable, strict=True):
+            future.setdefault(start, set()).update(lengths)
+
+    positions = {(0,) * len(prompts)}
+    for chunks, slots, variance in zip(scene["dispatch_chunks"], reversed(candidates), variances, strict=True):
+        assignments = [
+            ids
+            for ids in itertools.product(*slots)
+            if len(set(ids)) == len(ids)
+            and math.isclose(statistics.pvariance(prompts[i] for i in ids), variance, rel_tol=1e-9)
+        ]
+        following = set()
+        for state in positions:
+            for ids in assignments:
+                if all(state[i] == start for i, (start, _) in zip(ids, chunks, strict=True)):
+                    updated = list(state)
+                    for i, (start, width) in zip(ids, chunks, strict=True):
+                        updated[i] = start + width
+                    following.add(tuple(updated))
+        positions = following
+    return tuple(prompts) in positions
+
+
+def review_inputs():
+    controls = json.loads(Path(__file__).with_name("review-histories.json").read_bytes())
+    if outcomes_digest({key: controls[key] for key in ("scenarios", "cases")}) != controls["measured_inputs_sha256"]:
+        raise ValueError("review histories differ from the measured inputs")
+    return controls
+
+
+def outcomes_digest(rows):
+    return digest(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode())
+
+
+def historical_outcomes(controls, role):
+    before = controls["history"][role]
+    rows = {name: controls["outcomes"][key] for name, key in before["review_cases"].items()}
+    if outcomes_digest(rows) != before["review_cases_sha256"]:
+        raise ValueError(f"{role} historical review outcomes differ from their recorded digest")
+    return rows
+
+
+def golden_diff(controls, runs, reference):
+    """Compare every original result to the measured reference and show the later review traces separately."""
+    history = controls["history"]
+    for role, run in runs.items():
+        if run.get("review_inputs_sha256") != controls["measured_inputs_sha256"]:
+            raise ValueError(f"{role} report does not measure these review histories")
+    original = {name: controls["outcomes"][key] for name, key in controls["reference_cases"].items()}
+    if outcomes_digest(original) != history["reference"]["cases_sha256"]:
+        raise ValueError("historical reference cases differ from their recorded digest")
+    if outcomes_digest(runs["base"]["cases"]) != history["base"]["cases_sha256"]:
+        raise ValueError("original cases differ from the measured base")
+    current = runs["source"]["cases"]
+    if current.keys() != original.keys() or current != runs["wheel"]["cases"]:
+        raise ValueError("original source and wheel cases differ or a historical case is missing")
+
+    changes = []
+    for name, before in sorted(original.items()):
+        if before != current[name]:
+            explanation = controls.get("original_case_explanations", {}).get(name)
+            if not explanation:
+                raise ValueError(f"changed original case {name} needs an explanation")
+            changes.append(
+                {
+                    "id": name,
+                    "reference": reference(before),
+                    "source": reference(current[name]),
+                    "explanation": explanation,
+                }
+            )
+
+    historical = {role: historical_outcomes(controls, role) for role in ("reference", "public", "base", "corrected")}
+    ids = {case["id"] for case in controls["cases"]}
+    if len(ids) != len(controls["cases"]) or any(run.get("review_cases", {}).keys() != ids for run in runs.values()):
+        raise ValueError("a review history is missing, repeated or unexpected")
+    if runs["base"]["review_cases"] != historical["base"]:
+        raise ValueError("review history results differ from the historical base")
+    if runs["source"]["review_cases"] != runs["wheel"]["review_cases"]:
+        raise ValueError("review history source and installed wheel results differ")
+
+    cases = []
+    for case in controls["cases"]:
+        name = case["id"]
+        observed = runs["source"]["review_cases"][name]
+        check_case_outcome("source", case, observed)
+        if case["expected"] == "reject" and not observed["reject"].startswith("GLM rejected prefill variance"):
+            raise ValueError(f"review case {name} failed for a reason unrelated to the measured variance")
+        if case["expected"] == "accept" and observed != historical["base"][name]:
+            raise ValueError(f"review case {name} changed its retained timing row")
+        if observed != historical["corrected"][name]:
+            raise ValueError(f"review case {name} differs from the measured corrected result")
+        cases.append(
+            {
+                "id": name,
+                "expected": case["expected"],
+                "explanation": case["explanation"],
+                **{role: reference(historical[role][name]) for role in ("reference", "public")},
+                **{role: reference(run["review_cases"][name]) for role, run in runs.items()},
+            }
+        )
+    return {
+        "reference_commit": history["reference"]["commit"],
+        "public_commit": history["public"]["commit"],
+        "original_cases": len(original),
+        "changed_cases": changes,
+        "review_cases": cases,
+    }
+
+
+def record_cases(inputs, fixtures, database, label, oracle):
+    rows = {}
+    for scene_id, scene in inputs["scenarios"].items():
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            template = prefill_record(root, fixtures, scene)
+            for index, case in enumerate(c for c in inputs["cases"] if c["scenario"] == scene_id):
+                if oracle(scene, case["prefill_length_variances"]) != (case["expected"] == "accept"):
+                    raise ValueError(f"independent request assignment disagrees for {case['id']}")
+                result = publish(root, fixtures, database, template, case, root / f"output-{index}")
+                if label not in ("reference", "public"):
+                    check_case_outcome(label, case, result)
+                rows[case["id"]] = result
+    return rows
 
 
 def prefill_record(root, fixtures, scene):
@@ -467,7 +604,7 @@ def check_case_outcome(label, case, result):
         raise ValueError(f"{label} case {case['id']} expected {case['expected']}, observed {result}")
 
 
-def assemble(manifest, files, output):
+def assemble(manifest, files, output, controls=None):
     """Regenerate recorded outcomes from independent base, source and installed-wheel runs."""
     runs = {
         label: json.loads(path.read_bytes()) for label, path in zip(("base", "source", "wheel"), files, strict=True)
@@ -520,6 +657,8 @@ def assemble(manifest, files, output):
             for i, (_, seconds) in actual.items():
                 points[i][label + "_seconds"] = seconds
         archive["points"] = list(points.values())
+    if controls is not None:
+        manifest["golden_diff"] = golden_diff(controls, runs, reference)
     manifest["outcomes"] = dict(sorted(outcomes.items()))
     # One line per case or scenario keeps changes easy to inspect.
     content = []
@@ -548,7 +687,9 @@ def main():
     parser.add_argument("--wheel-file", type=Path, help="verify the supplied wheel against its installed files")
     parser.add_argument("--archives", type=Path, help="optional root of the six original collection bundles")
     parser.add_argument(
-        "--compare", choices=("base", "source", "wheel"), help="compare against a recorded run in comparison.json"
+        "--compare",
+        choices=("base", "source", "wheel", "reference", "public", "corrected"),
+        help="compare against a recorded run",
     )
     parser.add_argument("--output", type=Path, help="write the complete observed outputs to a JSON file")
     parser.add_argument(
@@ -565,7 +706,7 @@ def main():
     if args.assemble:
         if not args.output:
             parser.error("--assemble needs --output")
-        assemble(inputs, args.assemble, args.output)
+        assemble(inputs, args.assemble, args.output, review_inputs())
         return
     # A timestamp-valid .pyc can contain different code from the .py whose hash we report.
     # Import from source even when the caller has configured a shared bytecode cache.
@@ -585,8 +726,25 @@ def record_replay(args, inputs):
     # Import the implementation before making the checkout's test helpers visible to an installed wheel.
     from collector.fpm_forward import database, native_artifact
 
-    result = run_provenance(package, database, native_artifact, installed=args.installed, wheel_file=args.wheel_file)
-    if args.compare:
+    result = run_provenance(
+        package,
+        database,
+        native_artifact,
+        installed=args.installed,
+        wheel_file=args.wheel_file,
+    )
+    history = args.compare in ("reference", "public", "corrected")
+    if history:
+        historical = review_inputs()["history"][args.compare]
+        revision = subprocess.check_output(["git", "-C", args.checkout, "rev-parse", "HEAD"], text=True).strip()
+        if revision != historical["commit"]:
+            raise ValueError(f"{args.compare} checkout differs from the recorded historical Git commit")
+        result["historical_commit"] = revision
+        if args.installed or any(
+            result[key] != historical[key] for key in ("validator_sha256", "database_sha256", "native_source_sha256")
+        ):
+            raise ValueError(f"{args.compare} source differs from the recorded historical implementation")
+    elif args.compare:
         check_provenance(inputs, args.compare, result)
     sys.path.insert(0, str(package))
     from tests.unit.collector import test_fpm_glm53flash_native_collection as fixtures
@@ -595,22 +753,31 @@ def record_replay(args, inputs):
         Path(fixtures.__file__).resolve()
         == (package / "tests/unit/collector/test_fpm_glm53flash_native_collection.py").resolve()
     )
-    result["cases"] = {}
     label = args.compare or ("wheel" if args.installed else "source")
-    for scene_id, scene in inputs["scenarios"].items():
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            template = prefill_record(root, fixtures, scene)
-            for index, case in enumerate(c for c in inputs["cases"] if c["scenario"] == scene_id):
-                assert oracle(scene, case["prefill_length_variances"]) == (case["expected"] == "accept"), case["id"]
-                actual = publish(root, fixtures, database, template, case, root / f"output-{index}")
-                check_case_outcome(label, case, actual)
-                result["cases"][case["id"]] = actual
-                if args.compare:
-                    assert actual == inputs["outcomes"][case[args.compare]], (case["id"], actual)
+    result["cases"] = record_cases(inputs, fixtures, database, label, oracle)
+    if args.compare and not history:
+        for case in inputs["cases"]:
+            assert result["cases"][case["id"]] == inputs["outcomes"][case[label]], (case["id"], label)
+    controls = review_inputs()
+    result["review_inputs_sha256"] = controls["measured_inputs_sha256"]
+    result["review_cases"] = record_cases(controls, fixtures, database, label, review_oracle)
+    if history:
+        if outcomes_digest(result["cases"]) != historical["cases_sha256"]:
+            raise ValueError(f"{label} original cases differ from the historical run")
+        if result["review_cases"] != historical_outcomes(controls, label):
+            raise ValueError(f"{label} review histories differ from the historical run")
+    elif args.compare == "base":
+        if result["review_cases"] != historical_outcomes(controls, "base"):
+            raise ValueError("review histories differ from the recorded base")
+    elif args.compare:
+        recorded = inputs["golden_diff"]["review_cases"]
+        if len(recorded) != len(result["review_cases"]) or {r["id"] for r in recorded} != result["review_cases"].keys():
+            raise ValueError("recorded comparison has a missing, repeated or unexpected review history")
+        for row in recorded:
+            assert result["review_cases"][row["id"]] == inputs["outcomes"][row[label]], (label, row["id"])
     if args.archives:
         result["archives"] = replay_archives(args.archives, inputs["archives"], database, native_artifact)
-        if args.compare:
+        if args.compare and not history:
             for ref in inputs["archives"]:
                 actual = result["archives"][ref["rank_sha256"]]
                 assert actual["provenance"] == ref["provenance"], f"archive provenance differs for {ref['rank_sha256']}"
