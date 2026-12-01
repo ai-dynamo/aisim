@@ -4805,8 +4805,8 @@ impl VllmCore {
             let window_start = match self.kv_manager.grouped_transfer() {
                 // A loaded block lease already has nulls below its transfer
                 // window. Recomputing the last token does not allocate them.
-                Some(rules) if request.recompute_tokens > 0 && pool.block_pool().is_some() => {
-                    effective_computed_before.max(rules.transfer_tokens(prompt_len))
+                Some(_) if request.recompute_tokens > 0 && pool.block_pool().is_some() => {
+                    effective_computed_before.max(request.sequence.lease.grouped_loaded_tokens())
                 }
                 Some(_) => effective_computed_before,
                 None => self

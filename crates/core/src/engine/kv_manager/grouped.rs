@@ -37,6 +37,10 @@ pub(crate) struct GroupedLease {
     /// byte mode. 0 once its first pass has allocated, and on every other
     /// lease.
     pub(crate) first_pass_need: u64,
+    /// Physical end of a remote destination load. Local resumes leave zero;
+    /// their recompute chunks must allocate from their actual compute position.
+    /// Released with the lease on preemption or termination.
+    pub(crate) loaded_tokens: usize,
 }
 
 impl GroupedLease {

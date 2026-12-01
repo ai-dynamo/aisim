@@ -452,6 +452,11 @@ impl BlockRequestLease {
             .map_or(0, |hit| hit.tokens + hit.junction_tokens)
     }
 
+    /// The physical window floor of a remote load, zero for local compute.
+    pub(crate) fn grouped_loaded_tokens(&self) -> usize {
+        self.grouped.as_ref().map_or(0, |lease| lease.loaded_tokens)
+    }
+
     #[cfg(test)]
     pub(crate) fn grouped_hit(&self) -> Option<&GroupedHit> {
         self.grouped_hit.as_ref().map(StoredGroupedHit::hit)
@@ -2282,8 +2287,6 @@ impl VllmKvManager {
                     } else {
                         (coordinator.empty_hit(), 0, None)
                     };
-                    let local_resume =
-                        local_resume.filter(|_| coordinator.full_attention_is_cacheable());
                     let transfer = local_resume.unwrap_or(transfer);
                     let retained_window_bytes = coordinator.retained_window_bytes(&hit);
                     let free = pool.capacity_blocks() - pool.active_blocks();
@@ -2740,7 +2743,13 @@ impl VllmKvManager {
         let transfer = blocks
             .local_resume
             .unwrap_or_else(|| rules.transfer_tokens(prompt));
-        lease.grouped = Some(blocks.lease);
+        let mut grouped_lease = blocks.lease;
+        grouped_lease.loaded_tokens = if blocks.local_resume.is_some() {
+            0
+        } else {
+            transfer
+        };
+        lease.grouped = Some(grouped_lease);
         // Keep the loaded pages, including the last one of a full load. The
         // decode pass still schedules from the computed watermark.
         lease.allocated_tokens = blocks

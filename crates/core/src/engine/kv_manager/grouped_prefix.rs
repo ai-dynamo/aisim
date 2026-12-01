@@ -1127,7 +1127,10 @@ impl GroupedPrefixCoordinator {
             for other in others {
                 let own = self.own_hit(pool, lease, other, max);
                 if own > tokens || (tokens >= loaded_tokens && own != tokens) {
-                    no_read = tokens >= loaded_tokens;
+                    // An opted-out full-attention group still needs a remote
+                    // load. Choose that mode before aligning hits and keeping
+                    // window keys, so all reservation accounting uses its window.
+                    no_read = tokens >= loaded_tokens && self.full_attention_is_cacheable();
                     first_full = Some((ends, tokens));
                     return None;
                 }

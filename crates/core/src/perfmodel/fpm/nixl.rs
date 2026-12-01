@@ -650,11 +650,11 @@ impl Worker {
         self.metadata.merge(&other.metadata)?;
         if self.backends.is_empty() {
             self.backends.clone_from(&other.backends);
-        } else if !other.backends.is_empty() {
-            self.backends.retain(|name| other.backends.contains(name));
-            if self.backends.is_empty() {
-                return Err(conflict("attention_backend"));
-            }
+        } else if !other.backends.is_empty() && self.backends != other.backends {
+            // These are all initialized backend names, not alternative
+            // selections. An intersection would erase conflicting evidence
+            // before the packed-Push connector compares the complete set.
+            return Err(conflict("attention_backend"));
         }
         for (ours, theirs) in [
             (&mut self.kv_cache_layout, &other.kv_cache_layout),
@@ -2351,14 +2351,30 @@ impl NixlIdentity {
             .transfer_mode
             .or(decode.metadata.transfer_mode)
             == Some(TransferMode::Push);
-        let packed = |worker: &Worker| {
-            worker
-                .gpu_cache_layout
-                .as_ref()
-                .is_some_and(|layouts| layouts.names().iter().all(|name| name.starts_with('B')))
+        let packed_push = if push {
+            // Resolve the physical domain first: one peer can disambiguate a
+            // measured domain spanning packed and unpacked layouts on the other.
+            let workers = self.workers.iter().chain(&decode.workers);
+            let observed =
+                |w: &&Worker| w.gpu_cache_layout.is_some() || w.kv_cache_layout.is_some();
+            let observed_layout = workers.clone().any(|w| observed(&w));
+            let only_mla = workers.clone().filter(observed).all(|w| w.single_head_mla);
+            let common_gpu =
+                workers.fold(u8::MAX, |domain, w| domain & layout::push_gpu(w, only_mla));
+            let packed = layout::push_packed(common_gpu);
+            if common_gpu == 0 || observed_layout && packed.is_none() {
+                return Some((
+                    "kv_cache_layout",
+                    "prefill workers (incompatible or ambiguous Push physical layout)".into(),
+                    "decode workers".into(),
+                ));
+            }
+            observed_layout && packed == Some(true)
+        } else {
+            false
         };
         if incompatible(&|p, d| {
-            if push && packed(p) && packed(d) && !p.backends.is_empty() && !d.backends.is_empty() {
+            if packed_push && !p.backends.is_empty() && !d.backends.is_empty() {
                 p.backends != d.backends
             } else {
                 p.excludes_backend(d)
@@ -2378,14 +2394,6 @@ impl NixlIdentity {
         // Pull performs the full handshake on decode. Push performs it on prefill and does
         // not run Pull's receive-side cache permutation. Model Push with one common GPU layout.
         let (remote, local) = if push { (decode, self) } else { (self, decode) };
-        let common_gpu = || {
-            let workers = self.workers.iter().chain(&decode.workers);
-            let only_mla = workers
-                .clone()
-                .filter(|w| w.gpu_cache_layout.is_some() || w.kv_cache_layout.is_some())
-                .all(|w| w.single_head_mla);
-            workers.fold(u8::MAX, |domain, w| domain & layout::push_gpu(w, only_mla)) != 0
-        };
         let no_repack = push
             || local.hybrid_groups
                 && [self.disable_hma.as_deref(), decode.disable_hma.as_deref()]
@@ -2397,7 +2405,7 @@ impl NixlIdentity {
                 p.excludes_layout(d, version, no_repack)
             }
         };
-        if (push && !common_gpu()) || incompatible(&excludes) {
+        if incompatible(&excludes) {
             return Some((
                 "kv_cache_layout",
                 "prefill workers".into(),
@@ -2553,6 +2561,44 @@ mod tests {
     }
 
     #[test]
+    fn packed_push_checks_backends_after_resolving_the_common_gpu_layout() {
+        let identity = |names: Vec<&str>, layouts: Vec<&str>| NixlIdentity {
+            metadata: TransferMetadata {
+                transfer_mode: Some(TransferMode::Push),
+                ..Default::default()
+            },
+            workers: vec![Worker {
+                backends: names.into_iter().map(str::to_owned).collect(),
+                gpu_cache_layout: Layouts::from_names(
+                    layouts.into_iter().map(str::to_owned).collect(),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prefill = identity(vec!["a", "b"], vec!["BLHNC", "LBHNC"]);
+        // The decode measurement resolves the shared physical order to
+        // packed BLHNC, whose connector compares the complete backend set.
+        let decode = identity(vec!["a", "c"], vec!["BLHNC"]);
+        assert_eq!(prefill.mismatch(&decode).unwrap().0, "attention_backend");
+        assert_eq!(decode.mismatch(&prefill).unwrap().0, "attention_backend");
+        assert!(
+            prefill
+                .mismatch(&identity(vec!["a", "b"], vec!["BLHNC"]))
+                .is_none()
+        );
+        // Two measured domains still spanning packed and unpacked orders
+        // cannot establish which connector handshake applies.
+        assert_eq!(prefill.mismatch(&prefill).unwrap().0, "kv_cache_layout");
+        // A resolved unpacked layout retains its shared-backend behavior.
+        assert!(
+            prefill
+                .mismatch(&identity(vec!["a", "c"], vec!["LBHNC"]))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn observed_ranks_exclude_only_proven_backend_conflicts() {
         let a = json!("FLASH_ATTN");
         let b = json!("FLASHINFER");
@@ -2660,7 +2706,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_rank_observations_must_admit_the_same_backend() {
+    fn repeated_rank_observations_require_the_same_backend_set() {
         let cell = |phase, dp, names: Value| {
             let rank = json!({"kind":"worker","phase":phase,"dp_rank":dp,"tp_rank":0,"attention_backend":names});
             json!({"runtime_memory":{"provenance":json!({"artifacts":[{"evidence":rank}]}).to_string()}})
@@ -2676,8 +2722,9 @@ mod tests {
         };
         let first = cell("prefill", 0, json!(["a", "b"]));
         let second = cell("prefill", 0, json!(["b", "c"]));
-        let narrowed = read(vec![first.clone(), second.clone()]).unwrap();
-        assert!(narrowed.workers.iter().all(|w| w.backends == ["b"]));
+        assert!(read(vec![first.clone(), second.clone()]).is_err());
+        assert!(read(vec![first.clone(), cell("prefill", 0, json!(["b", "a"]))]).is_ok());
+        assert!(read(vec![first.clone(), cell("prefill", 0, Value::Null)]).is_ok());
         assert!(
             read(vec![
                 first.clone(),

@@ -202,6 +202,16 @@ pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
         .fold(0, |all, class| all | class)
 }
 
+/// All feasible orders must agree on the packed connector's backend handshake.
+/// Singleton-head MLA equivalences stay inside either physical-order class.
+pub(super) fn push_packed(layouts: u8) -> Option<bool> {
+    match (layouts & 0b000111 != 0, layouts & 0b111000 != 0) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Engine {
     workers: BTreeMap<u64, Worker>,

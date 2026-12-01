@@ -10432,51 +10432,121 @@ fn seed_destination_page(core: &mut VllmCore, group: u16, end: usize, tokens: &[
 
 #[test]
 fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
-    let mut core = one_token_load_core("0.33.0", 16, 32, 1);
-    let tokens: Vec<u32> = (0..65).collect();
-    for end in [16, 32, 48, 64] {
-        seed_destination_page(&mut core, 0, end, &tokens, 16);
-    }
-    seed_destination_page(&mut core, 1, 32, &tokens, 16);
-    let handoff_id = HandoffId::new(Uuid::from_u128(30001));
-    let effects = core
-        .apply_command_effects(
-            SchedulerCommand::ReserveDestination {
-                handoff_id,
-                request: DirectRequest {
-                    tokens,
-                    ..pd_request(30000, 65, 2)
-                },
-            },
-            true,
-        )
-        .unwrap();
-    assert!(matches!(
-        effects.lifecycle_events.as_slice(),
-        [SchedulerLifecycleEvent::DestinationReserved {
-            full_local_hit: true,
-            ..
-        }]
-    ));
-    activate(&mut core, handoff_id);
-    let request = &core.state.requests[&Uuid::from_u128(30000)];
-    assert_eq!(
-        (request.num_computed_tokens, request.recompute_tokens),
-        (32, 33)
-    );
-    let mut trace = TraceCollector::default();
-    let mut now = 0.0;
-    let mut recomputed = 0;
-    for _ in 0..4 {
-        let pass = core.execute_pass(&mut trace, now);
-        core.complete_engine_boundary(pass.end_ms);
-        now = pass.end_ms;
-        recomputed += pass.fpm.unwrap().sum_prefill_tokens;
-        if core.is_drained() {
-            break;
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for budget in [16, 128] {
+            let mut args = one_token_load_core(version, 16, 32, 1).args;
+            args.max_num_batched_tokens = Some(budget);
+            let mut core = VllmCore::new(args);
+            let tokens: Vec<u32> = (0..65).collect();
+            for end in [16, 32, 48, 64] {
+                seed_destination_page(&mut core, 0, end, &tokens, 16);
+            }
+            seed_destination_page(&mut core, 1, 32, &tokens, 16);
+            let handoff_id = HandoffId::new(Uuid::from_u128(30001));
+            let effects = core
+                .apply_command_effects(
+                    SchedulerCommand::ReserveDestination {
+                        handoff_id,
+                        request: DirectRequest {
+                            tokens,
+                            ..pd_request(30000, 65, 2)
+                        },
+                    },
+                    true,
+                )
+                .unwrap();
+            assert!(matches!(
+                effects.lifecycle_events.as_slice(),
+                [SchedulerLifecycleEvent::DestinationReserved {
+                    full_local_hit: true,
+                    ..
+                }]
+            ));
+            activate(&mut core, handoff_id);
+            let request = &core.state.requests[&Uuid::from_u128(30000)];
+            assert_eq!(
+                (request.num_computed_tokens, request.recompute_tokens),
+                (32, 33)
+            );
+            let mut trace = TraceCollector::default();
+            let mut now = 0.0;
+            let mut recomputed = 0;
+            for _ in 0..4 {
+                let pass = core.execute_pass(&mut trace, now);
+                core.complete_engine_boundary(pass.end_ms);
+                now = pass.end_ms;
+                recomputed += pass.fpm.unwrap().sum_prefill_tokens;
+                if core.is_drained() {
+                    break;
+                }
+            }
+            assert_eq!(recomputed, 33);
+            assert!(core.is_drained());
+            assert_eq!(block_pool(&core).active_blocks(), 0);
         }
     }
-    assert_eq!(recomputed, 33);
+}
+
+#[test]
+fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for warm in [false, true] {
+            let mut groups = full_and_state_transfer_groups();
+            if version != "0.31.0" {
+                groups[1].prefill_checkpoint_blocks = Some(0);
+            }
+            let mut uncached = group("uncached", 16, 100, None);
+            uncached.prefix_cacheable = Some(false);
+            uncached.transfer_bytes_per_block = Some(100);
+            let mut window = group("window", 16, 100, Some(17));
+            window.prefix_cacheable = Some(true);
+            window.transfer_bytes_per_block = Some(100);
+            groups.extend([uncached, window]);
+            let mut args = prefix_core(groups, 6400, 128, 16, version).args;
+            args.worker_type = WorkerType::Decode;
+            let mut core = VllmCore::new(args);
+            let tokens: Vec<u32> = (0..65).collect();
+            if warm {
+                for end in [16, 32, 48, 64] {
+                    seed_destination_page(&mut core, 0, end, &tokens, 16);
+                }
+                seed_destination_page(&mut core, 1, 32, &tokens, 16);
+                seed_destination_page(&mut core, 3, 32, &tokens, 16);
+            }
+            let old_window = hash_of(&tokens, 16, 32);
+            let handoff_id = HandoffId::new(Uuid::from_u128(30101));
+            let events = core
+                .apply_command_effects(
+                    SchedulerCommand::ReserveDestination {
+                        handoff_id,
+                        request: DirectRequest {
+                            tokens,
+                            ..pd_request(30100, 65, 2)
+                        },
+                    },
+                    true,
+                )
+                .unwrap()
+                .lifecycle_events;
+            // The uncached full-attention group forces a load at 64. Its
+            // 17-token window retains page 64, never the local page at 32.
+            assert!(matches!(
+                events.as_slice(),
+                [SchedulerLifecycleEvent::DestinationReserved {
+                    transferable_prompt_tokens: 4,
+                    full_local_hit: false,
+                    retained_window_bytes: None,
+                    ..
+                }]
+            ));
+            if warm {
+                assert!(!block_pool(&core).key_hit(3, old_window).unwrap().is_active);
+            }
+            core.apply_command(SchedulerCommand::CancelDestination { handoff_id })
+                .unwrap();
+            assert_eq!(block_pool(&core).active_blocks(), 0);
+        }
+    }
 }
 
 #[test]
