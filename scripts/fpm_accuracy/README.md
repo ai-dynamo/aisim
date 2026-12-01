@@ -228,14 +228,18 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - Phases are per forward pass, as AISimLab defines them. Without speculation an iteration is one forward pass
   (`prefill`, `decode`, `mixed`). With speculation an iteration holds several, so the scorer reports two levels: the
   `phases` (forward level) are `prefill` (the `extend` device-time category), `verify` (`target_verify`), `draft`
-  (`eagle_draft`) and `draft_extend` (`eagle_draft_extend`, from prefill and decode iterations), each against the
-  sum of the estimator's operations (`estimate_forward_pass_detailed`) whose names match `context_`,
-  `generation_`, `draft_.*_decode_` and `draft_.*_extend_` or `draft_.*_prefill_`; the `iterations` are the
+  (`eagle_draft`, the draft decodes of one iteration summed into one case) and `draft_extend`
+  (`eagle_draft_extend`, from decode iterations; the draft extend after a prefill is timed inside `extend`, so a
+  prefill forward is priced with the draft prefill ops too), each against the sum of the estimator's operations
+  (`estimate_forward_pass_detailed`) whose names match `generation_`, `draft_.*_decode_`, `draft_.*_extend_`, or
+  `context_` and `draft_.*_prefill_`; the `iterations` are the
   recorded `wall_time` of whole prefill, decode and mixed iterations, which latency is made of, reported but not
   gated. Override a pattern with `--mtp-phase-ops <prefill|decode>:<phase>=regex`; an estimator without the
-  breakdown leaves the forward pass `unavailable`.
+  breakdown, or an iteration in which operations that match no pattern hold more than 1 % of the estimate (their
+  time would be missing from every forward pass), leaves the forward passes `unavailable`.
 - Every step row carries its AISimLab step inputs (`phase`, `batch_size`, `num_tokens`, `context_len`, `lanes`,
-  `num_draft_tokens`, `accept_len`) and a unique `case_id` in `--pairs-out`.
+  `num_draft_tokens`, `accept_len`) and a unique `case_id` in `--pairs-out`. `num_draft_tokens` is the verification
+  width SGLang records (`spec_num_draft_tokens`, 4 for 3 speculative steps: the draft tokens plus the verified root).
 - `--gate` takes the nominal gate; a phase passes up to the gate plus one point, and the result keeps both.
 - Decode counters are packed by the verification width `nextn + 1` and prefill KV is the cached prefix, the
   operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
@@ -244,21 +248,30 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   than the configuration's is `invalid`, not repriced. Configurations with attention DP above 1 are rejected.
 - `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside
   an interval, for example the seconds around a late Triton kernel load or a CUDA allocator retry that the serving log
-  recorded inside a profiling window (a JIT compile inflated one decode step 30x). The drops are counted per reason.
+  recorded inside a profiling window (a JIT compile inflated one decode step 30x). Every interval needs numeric
+  `start <= end` and a reason. The scorer result counts the drops; the reason of each is on its `--pairs-out` row.
 - Unavailable predictions, non-positive measurements and steps whose device time landed on an adjacent record
   (SGLang 0.5.20; target category `extend`, `target_verify` or `decode`) are counted next to the MAPE, never scored
-  as zero. The builder keeps busy records with no `wall_time` so they show up as `invalid`, and counts the busy
-  records it leaves outside the windows in the manifest. `--gate` reports `pass`, `fail` or
-  `pending evidence` (fewer than `--min-steps` scored steps); without a gate the result is `measured, no threshold`.
+  as zero. The builder keeps busy records with no `wall_time` (or a non-positive one) so they show up as `invalid`,
+  and counts the busy records it leaves outside the windows in the manifest. `--gate` reports `pass` or `fail` for a
+  phase that has a prediction for at least 95 % of its priceable steps (`coverage`) and `--min-steps` scored steps;
+  `incomplete` below that coverage, `unsupported` when at least `--min-steps` steps could not be priced at all,
+  `pending evidence` when there are too few steps; without a gate the result is `measured, no threshold`.
 - `--gate decode=...` is refused when the timing configuration speculates (the forward phases are then `prefill`,
   `verify`, `draft` and `draft_extend`); a gated phase with no steps is `pending evidence`, not absent.
 - `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer
   conventions: per-case Parquet, step `inputs_json`, `prediction_unsupported:`/`prediction_error:` exclusions). It
   needs the AISim runtime, and writes only held-out profiling results unless `--allow-diagnostic` is given. Forward
-  passes of iterations that were dropped, invalid or unavailable are counted, not left out.
+  passes of iterations that were dropped, invalid or unavailable are counted, not left out. It refuses a pairs file
+  that is not the one the result wrote (SHA-256 and window), shards the manifest does not list with the same
+  hash, and a `--op-revision` that differs from the operation data the timing configuration read. The prediction
+  identity pins the operation data, the timing configuration (without machine-local `systems_paths`) and the
+  `--mtp-phase-ops` overrides, so a changed backend or phase pattern is a new prediction, not the same one.
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
-  denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`. The scorer refuses a
-  shard that no manifest lists once any manifest exists, and the builder never overwrites a shard.
+  denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, and inputs that scored
+  the same shard under two labels; a gated phase that no input has is `pending evidence`. The scorer refuses a
+  shard that no manifest lists once any manifest exists, a manifest that lists no step shard, and a listed shard that
+  is missing on disk. The builder never overwrites a shard.
 
 ## Scenario comparison
 

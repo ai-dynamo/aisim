@@ -14,9 +14,14 @@ Nothing is model specific: the model, system, backend and speculation come from 
 
 Per step, ``APE = 100 * |pred - measured| / measured``. MAPE is the arithmetic mean over predicted steps, with the
 standard error ``std / sqrt(n)``. Idle heartbeats are not steps. Unavailable predictions (the estimator refused, or
-returned a non-positive time), invalid measurements (``wall_time <= 0``) and dropped shifted steps are counted
-next to the MAPE and never turned into zeros. Phases are scored separately: ``prefill``, ``decode`` (including a
-speculative decode round, which SGLang records as one iteration of draft, verify and draft-extend) and ``mixed``.
+returned a non-positive time), invalid measurements (a missing or non-positive ``wall_time``), steps dropped as
+shifted or perturbed by a logged serving event are counted next to the MAPE and never turned into zeros. A phase whose
+predictions are unavailable for more than ``1 - MIN_COVERAGE`` of its priceable steps is not judged: its verdict is
+``incomplete`` (or ``unsupported`` below ``--min-steps`` priced steps), never a pass on the steps that happened to
+price. Without speculation the phases are ``prefill``, ``decode`` and ``mixed`` (one forward pass per iteration).
+With speculation SGLang records one iteration for several forward passes; the gated phases are then per forward
+pass (``prefill``, ``verify``, ``draft``, ``draft_extend``, see ``FORWARDS``) and the whole iteration's ``wall_time``
+is a second level that is reported, not gated.
 Scoring defaults to the held-out seed; the calibration seed is for diagnosis only.
 """
 
@@ -53,6 +58,10 @@ FORWARDS = {
 }
 # A phase passes up to its nominal gate plus this many points (owner decision for the Qwen3.8 campaign).
 PASS_MARGIN_POINTS = 1.0
+# Share of a phase's priceable steps (scored plus unavailable) that must have a prediction before its MAPE is judged.
+MIN_COVERAGE = 0.95
+# A forward pass is not priced when more than this share of the iteration's estimate belongs to no phase pattern.
+MAX_UNASSIGNED_SHARE = 0.01
 HELD_OUT_SEED = 7
 CALIBRATION_SEED = 42
 SHARD_PATH = re.compile(r"step-capture/seed(\d+)/c(\d+)/(warmup|profiling)\.jsonl\.gz$")
@@ -70,6 +79,11 @@ def classify(fpm):
     return "prefill" if prefill else "decode" if decode else None
 
 
+def categories_of(fpm):
+    """The device-time seconds by category of a record (nested in the scheduled work, or at the top level)."""
+    return fpm["scheduled_requests"].get("device_time_s_by_category") or fpm.get("device_time_s_by_category")
+
+
 def shifted(records, speculative):
     """Flags for steps whose device-time categories lack their own target forward, and the record before.
 
@@ -81,7 +95,7 @@ def shifted(records, speculative):
     flags = [False] * len(records)
     for index, fpm in enumerate(records):
         phase = classify(fpm)
-        categories = fpm["scheduled_requests"].get("device_time_s_by_category") or fpm.get("device_time_s_by_category")
+        categories = categories_of(fpm)
         if phase is None or not categories:
             continue
         target = "extend" if phase in ("prefill", "mixed") else "target_verify" if speculative else "decode"
@@ -153,6 +167,19 @@ def read_shard_times(path):
     return times
 
 
+def load_intervals(path):
+    """The ``{start, end, reason}`` list of an ``--exclude-intervals`` file; a malformed interval is an error."""
+    intervals = json.loads(Path(path).read_text())
+    if not isinstance(intervals, list):
+        raise ValueError(f"{path} must hold a JSON list of {{start, end, reason}}")
+    for item in intervals:
+        start, end, reason = (item.get(key) if isinstance(item, dict) else None for key in ("start", "end", "reason"))
+        numeric = all(isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) for v in (start, end))
+        if not numeric or start > end or not isinstance(reason, str) or not reason:
+            raise ValueError(f"{path}: every interval needs numeric start <= end and a non-empty reason, got {item!r}")
+    return intervals
+
+
 def skip_reasons(times, intervals):
     """Per record: the reason of the first interval holding its receive time, or ``None``.
 
@@ -169,8 +196,9 @@ def shards(root, seeds, window, *, verify=True):
     """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
 
     ``root`` is the directory holding ``step-capture/``. When any ``step-capture/manifest*.json`` (written by
-    ``build_sglang_step_shards.py``) or ``aisim-manifest.json`` envelope exists, every shard must be listed with a
-    matching ``sha256``; a tree without a manifest is read unverified.
+    ``build_sglang_step_shards.py``) or ``aisim-manifest.json`` envelope exists, it must list the shards, every shard
+    read must be listed with a matching ``sha256``, and every listed shard of the selected seeds and window must be on
+    disk; a tree without a manifest is read unverified.
     """
     root = Path(root)
     expected = {}
@@ -184,6 +212,8 @@ def shards(root, seeds, window, *, verify=True):
             key = SHARD_PATH.search(key).group(0)
             if expected.setdefault(key, item["sha256"]) != item["sha256"]:
                 raise ValueError(f"Manifests disagree on the hash of {key}")
+    if verify and manifests and not expected:
+        raise ValueError(f"{[m.name for m in manifests]} list no step-capture shard, so none could be verified")
     found = []
     for path in sorted(root.glob("step-capture/seed*/c*/*.jsonl.gz")):
         relative = path.relative_to(root).as_posix()
@@ -195,6 +225,13 @@ def shards(root, seeds, window, *, verify=True):
         if verify and relative in expected and sha256_file(path) != expected[relative]:
             raise ValueError(f"Step shard checksum mismatch: {relative}")
         found.append((int(match.group(1)), int(match.group(2)), path))
+    if verify:
+        wanted = [
+            k for k in expected if (m := SHARD_PATH.search(k)) and int(m.group(1)) in seeds and m.group(3) == window
+        ]
+        absent = sorted(k for k in wanted if not (root / k).is_file())
+        if absent:
+            raise ValueError(f"Manifest lists shards that are not on disk: {absent[:3]}")
     if not found:
         raise ValueError(f"No {window} shards for seeds {sorted(seeds)} under {root / 'step-capture'}")
     return found
@@ -206,7 +243,7 @@ def spec_fields(fpm):
     return {
         "accept_length": (sum(accepted) / len(accepted)) if accepted else None,
         "verify_width": s.get("spec_num_draft_tokens", fpm.get("spec_num_draft_tokens")),
-        "categories": s.get("device_time_s_by_category", fpm.get("device_time_s_by_category")),
+        "categories": categories_of(fpm),
     }
 
 
@@ -229,7 +266,7 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
         if phase is None:
             continue
         s = fpm["scheduled_requests"]
-        measured = fpm["wall_time"] * 1e3
+        measured = None if fpm.get("wall_time") is None else fpm["wall_time"] * 1e3
         decoders = s["num_decode_requests"] * max(width, 1)
         row = {
             "index": index,
@@ -253,8 +290,8 @@ def score_window(estimator, records, width, *, drop_shifted, phase_ops=None, ski
             outcome = ("dropped", skipped)
         elif is_shifted:
             outcome = ("dropped", "device time attributed to an adjacent record")
-        elif not (math.isfinite(measured) and measured > 0):
-            outcome = ("invalid", "wall_time is not positive")
+        elif measured is None or not (math.isfinite(measured) and measured > 0):
+            outcome = ("invalid", "wall_time is missing or not positive")
         elif phase != "prefill" and row["verify_width"] is not None and max(row["verify_width"], 1) != width:
             outcome = ("invalid", f"recorded verify width {row['verify_width']} differs from the configured {width}")
         else:
@@ -290,8 +327,11 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
 
     Measured is the recording's device time of the forward's category. Predicted is the sum of the estimator's
     operations whose names match the forward's pattern; an estimator without that breakdown, or a breakdown with no
-    matching operation, leaves the forward ``unavailable``. An iteration that was not scored (``outcome`` is its status
-    and reason) passes both on, so its forward passes are counted as dropped, invalid or unavailable, never omitted.
+    matching operation, leaves the forward ``unavailable``. So does an iteration in which operations matching none
+    of its kind's patterns hold more than ``MAX_UNASSIGNED_SHARE`` of the estimate: their time would be missing from
+    every forward pass and the prediction would be low without any signal. An iteration that was not scored
+    (``outcome`` is its status and reason) passes both on, so its forward passes are counted as dropped, invalid or
+    unavailable, never omitted.
     """
     overrides = phase_ops or {}
     categories = iteration["categories"] or {}
@@ -303,6 +343,14 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
             operations = detail["ranks"][detail["max_rank"]]["operations"]
         except (AttributeError, KeyError, ValueError, RuntimeError, TypeError):
             operations = None
+    patterns = {
+        phase: re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
+        for phase, _, default in FORWARDS[iteration["kind"]]
+    }
+    unassigned = None
+    if operations:
+        total = sum(o["latency_ms"] for o in operations)
+        unassigned = sum(o["latency_ms"] for o in operations if not any(p.match(o["name"]) for p in patterns.values()))
     rows = []
     for phase, category, default in FORWARDS[iteration["kind"]]:
         part = {
@@ -320,14 +368,15 @@ def forward_rows(estimator, fpm, iteration, width, phase_ops, outcome=("scored",
         elif measured is None:
             rows.append({**part, "status": "invalid", "reason": f"no {category} device time"})
         else:
-            pattern = re.compile(overrides.get(f"{iteration['kind']}:{phase}", default))
-            matched = [o["latency_ms"] for o in operations or [] if pattern.match(o["name"])]
+            matched = [o["latency_ms"] for o in operations or [] if patterns[phase].match(o["name"])]
             if not matched:
                 rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:mtp_phase_breakdown"})
+            elif unassigned > MAX_UNASSIGNED_SHARE * total:
+                rows.append({**part, "status": "unavailable", "reason": "prediction_unsupported:unassigned_operations"})
             elif not (measured > 0 and sum(matched) > 0):
                 rows.append({**part, "status": "invalid", "reason": "non-positive forward time"})
             else:
-                rows.append({**part, "status": "scored", "predicted_ms": sum(matched)})
+                rows.append({**part, "status": "scored", "predicted_ms": sum(matched), "unassigned_ms": unassigned})
     return rows
 
 
@@ -342,6 +391,12 @@ def bin_label(row):
     if row["kind"] == "decode":
         return "decode_requests " + _bin(row["decode_requests"], DECODE_BINS)
     return "prefill_tokens " + _bin(row["prefill_tokens"], PREFILL_BINS)
+
+
+def coverage(counts):
+    """Share of the steps a predictor could have priced (scored plus unavailable) that it did; ``None`` if none."""
+    priced = counts["scored"] + counts["unavailable"]
+    return counts["scored"] / priced if priced else None
 
 
 def summarize(rows):
@@ -359,6 +414,7 @@ def summarize(rows):
         "invalid": by_status["invalid"],
         "dropped": by_status["dropped"],
         "accumulator": {**step_accumulator(ape), "sum_signed": math.fsum(signed)},
+        "coverage": None,
         "mape": None,
         "se": None,
         "signed_bias": None,
@@ -380,6 +436,7 @@ def summarize(rows):
         )
         summary = step_summary(out["accumulator"])
         out["se"] = summary["se"] if summary else None
+    out["coverage"] = coverage(out)
     accepted = [r["accept_length"] for r in rows if r.get("accept_length") is not None]
     if accepted:
         out["mean_accept_length"] = sum(accepted) / len(accepted)
@@ -395,7 +452,14 @@ def pool(summaries):
             total[key] += item["accumulator"][key]
         for key in ("eligible", "scored", "unavailable", "invalid", "dropped"):
             counts[key] += item[key]
-    result = {**counts, "accumulator": total, "mape": None, "se": None, "signed_bias": None}
+    result = {
+        **counts,
+        "accumulator": total,
+        "coverage": coverage(counts),
+        "mape": None,
+        "se": None,
+        "signed_bias": None,
+    }
     if total["n"]:
         result["mape"] = total["sum_ape"] / total["n"]
         result["signed_bias"] = total["sum_signed"] / total["n"]
@@ -405,14 +469,19 @@ def pool(summaries):
 
 
 def verdict(summary, gate, min_steps):
-    """``pass`` up to ``gate + PASS_MARGIN_POINTS`` percent, else ``fail``; ``pending evidence`` below ``min_steps``.
+    """``pass`` up to ``gate + PASS_MARGIN_POINTS`` percent, else ``fail``, for a phase that is priced well enough.
 
     ``gate`` is the nominal threshold. The summary also records whether the MAPE is within the nominal gate itself.
+    Not judged: ``unsupported`` (the predictor could not price ``min_steps`` steps although the phase has steps it
+    tried to price), ``incomplete`` (fewer than ``MIN_COVERAGE`` of the priceable steps have a prediction, so a MAPE
+    over the rest says little) and ``pending evidence`` (too few measured steps).
     """
     if gate is None:
         return "measured, no threshold"
-    if summary["mape"] is None or summary["scored"] < min_steps:
-        return "pending evidence"
+    if summary["scored"] < min_steps:
+        return "unsupported" if summary["unavailable"] >= min_steps else "pending evidence"
+    if summary["coverage"] is not None and summary["coverage"] < MIN_COVERAGE:
+        return "incomplete"
     return "pass" if summary["mape"] <= gate + PASS_MARGIN_POINTS else "fail"
 
 
@@ -462,7 +531,7 @@ def score(args):
             "a decode gate would judge nothing. Gate those phases instead."
         )
     phase_ops = parse_phase_ops(args.mtp_phase_ops)
-    intervals = json.loads(Path(args.exclude_intervals).read_text()) if args.exclude_intervals else []
+    intervals = load_intervals(args.exclude_intervals) if args.exclude_intervals else []
     seeds = set(args.seeds)
     groups = defaultdict(list)  # (level, seed, conc, phase) -> rows
     pairs = []
@@ -470,12 +539,10 @@ def score(args):
     for seed, conc, path in shards(args.shards, seeds, args.window):
         records = read_shard(path)
         skip = skip_reasons(read_shard_times(path), intervals) if intervals else None
-        drop = {"on": True, "off": False}.get(
-            args.drop_shifted, any(r["scheduled_requests"].get("device_time_s_by_category") for r in records)
-        )
+        drop = {"on": True, "off": False}.get(args.drop_shifted, any(categories_of(r) for r in records))
         manifest_hashes[path.relative_to(args.shards).as_posix()] = sha256_file(path)
         for row in score_window(estimator, records, width, drop_shifted=drop, phase_ops=phase_ops, skip=skip):
-            row.update(seed=seed, conc=conc, lanes=conc)
+            row.update(seed=seed, conc=conc, lanes=conc, window=args.window)
             name = row["phase"] if row["level"] == "forward" else f"iteration_{row['phase']}"
             row["case_id"] = f"{args.cell}:s{seed}:c{conc}:i{row['index']}:{name}"
             groups[(row["level"], seed, conc, row["phase"])].append(row)
@@ -503,7 +570,12 @@ def score(args):
         "seeds": sorted(seeds),
         "held_out_seed": HELD_OUT_SEED,
         "window": args.window,
-        "inputs": {"shards": manifest_hashes, "timing_config": timing_config, "exclude_intervals": intervals},
+        "inputs": {
+            "shards": manifest_hashes,
+            "timing_config": timing_config,
+            "phase_ops": phase_ops,
+            "exclude_intervals": intervals,
+        },
         "runtime": {
             "estimator": type(estimator).__name__,
             "dataset_revisions": getattr(estimator, "dataset_revisions", None),
@@ -514,12 +586,18 @@ def score(args):
         "iterations": by_level("iteration", False),
         "cells": cells,
         "bins": [{"level": lv, "phase": p, "bin": b, **summarize(r)} for (lv, p, b), r in sorted(bins.items())],
+        "outputs": {"pairs_sha256": None, "pairs_rows": None},
     }
-    Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
     if args.pairs_out:
-        with gzip.open(args.pairs_out, "wt") as stream:
+        # no file name and a fixed time in the gzip header: the same rows hash the same wherever they are written
+        with (
+            Path(args.pairs_out).open("wb") as raw,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as stream,
+        ):
             for row in pairs:
-                stream.write(json.dumps(row, default=str, allow_nan=False) + "\n")
+                stream.write((json.dumps(row, default=str, allow_nan=False) + "\n").encode())
+        result["outputs"] = {"pairs_sha256": sha256_file(args.pairs_out), "pairs_rows": len(pairs)}
+    Path(args.out).write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
     return result
 
 
@@ -536,6 +614,15 @@ def merge(args):
     labels = [r["label"] for r in results]
     if len(set(labels)) != len(labels):
         raise ValueError(f"Duplicate cell labels in merge inputs: {sorted(labels)}")
+    owner = {}
+    for r in results:
+        if "inputs" not in r:
+            raise ValueError(f"{r['label']}: merge takes per-cell score results, not an earlier merge")
+        for path, digest in r["inputs"]["shards"].items():
+            if owner.setdefault(digest, r["label"]) != r["label"]:
+                raise ValueError(
+                    f"{path} was scored in both {owner[digest]} and {r['label']}; pooling would count it twice"
+                )
     settings = {(tuple(r["seeds"]), r["window"]) for r in results}
     if len(settings) != 1:
         raise ValueError(f"Merge inputs scored different seeds or windows: {sorted(settings)}")
@@ -548,7 +635,7 @@ def merge(args):
         pooled = {}
         for phase in PHASES:
             selected = [r[key][phase] for r in results if phase in r.get(key, {})]
-            if selected:
+            if selected or (judged and phase in gates):  # a gated phase without steps is pending, not absent
                 pooled[phase] = pool(selected)
                 gate = gates.get(phase) if judged else None
                 pooled[phase]["verdict"] = verdict(pooled[phase], gate, args.min_steps)

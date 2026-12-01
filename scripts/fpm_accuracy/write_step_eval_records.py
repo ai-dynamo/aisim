@@ -14,7 +14,8 @@ Usage::
 
     python -m scripts.fpm_accuracy.write_step_eval_records --pairs pairs.jsonl.gz --result result.json \\
         --manifest aisim-manifest.json --dataset-revision <aisim-data commit> --code-version <aisim commit> \\
-        --op-revision <aisim-data op-data commit> --system-spec h200_sxm.yaml --evaluator-revision <commit> --root <dir>
+        --op-revision <aisim-data op-data commit> --system-spec h200_sxm.yaml --evaluator-revision <commit> \\
+        --producer-name <name> --root <dir> [--assumption NAME=TEXT ...]
 """
 
 import argparse
@@ -23,6 +24,7 @@ import gzip
 import hashlib
 import json
 import math
+import re
 import time
 from collections import Counter
 from pathlib import Path
@@ -54,6 +56,25 @@ def _digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()
+
+
+OP_REVISION_IN_PATH = re.compile(r"aisim-data-([0-9a-f]{40})")
+
+
+def timing_config_pin(timing_config):
+    """SHA-256 of the timing configuration without its machine-local ``systems_paths`` (the operation data is pinned
+    separately); a changed backend, quantization or speculation setting changes it."""
+    return _digest({key: value for key, value in timing_config.items() if key != "systems_paths"})
+
+
+def check_op_revision(timing_config, op_revision):
+    """Refuse an ``--op-revision`` that the timing configuration's systems path (a data cache directory named after
+    the dataset commit) contradicts. A configuration that names no revision cannot be checked."""
+    named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
+    if named and op_revision not in named:
+        raise ValueError(
+            f"--op-revision {op_revision} differs from the operation data the result read: {sorted(named)}"
+        )
 
 
 def op_data_pin(repository, revision):
@@ -131,12 +152,19 @@ def build_record(
     spec_sha256,
     evaluator_revision,
     work,
+    producer_name,
     created_at=None,
-    producer_name="q38-step",
     allow_diagnostic=False,
     op_repository="ai-dynamo/aisim-data",
+    pairs_sha256=None,
+    notes=(),
 ):
-    """``(EvalRecord, sidecars)`` for one capture configuration; ``work`` is a scratch directory for Parquet files."""
+    """``(EvalRecord, sidecars)`` for one capture configuration; ``work`` is a scratch directory for Parquet files.
+
+    ``pairs_sha256`` is the digest of the pairs file ``rows`` came from; it must be the one the result wrote.
+    ``notes`` are ``(name, text)`` estimated-calibration assumptions the producer wants on the record, for example
+    a pricing shortcut of the evaluated op model.
+    """
     work = Path(work)
     if not allow_diagnostic and (result["seeds"] != [7] or result["window"] != "profiling"):
         raise ValueError(
@@ -146,6 +174,17 @@ def build_record(
     stray = [r["case_id"] for r in rows if not r["case_id"].startswith(f"{result['label']}:s")]
     if stray or any(r["seed"] not in result["seeds"] for r in rows):
         raise ValueError(f"Rows do not belong to the result {result['label']!r}: {stray[:3]}")
+    if {r.get("window") for r in rows} != {result["window"]}:
+        raise ValueError(f"Rows are not all from the result's {result['window']!r} window")
+    written = (result.get("outputs") or {}).get("pairs_sha256")
+    if pairs_sha256 is not None and pairs_sha256 != written:
+        raise ValueError("The pairs file is not the one the result wrote (SHA-256 differs)")
+    listed = {a["artifact_id"]: a["sha256"] for a in manifest["artifacts"]}
+    unlisted = [path for path, digest in result["inputs"]["shards"].items() if listed.get(path) != digest]
+    if unlisted:
+        raise ValueError(f"The manifest does not list shards {unlisted[:3]} with the hash the result read")
+    timing_config = result["inputs"]["timing_config"]
+    check_op_revision(timing_config, op_revision)
     truth, per_case, exclusions, drops = build_cases(rows)
     if not truth:
         raise ValueError("no scoreable forward-pass cases in the scorer rows")
@@ -175,26 +214,18 @@ def build_record(
         Assumption(name="truth_drops", value=drops, status="verified", kind="truth"),
         Assumption(name="phase_gates_percent", value=gates, status="verified", kind="calibration"),
         Assumption(
-            name="timing_config_sha256",
-            value=_digest(result["inputs"]["timing_config"]),
-            status="verified",
-            kind="calibration",
+            name="timing_config_sha256", value=timing_config_pin(timing_config), status="verified", kind="calibration"
         ),
         Assumption(
             name="linear_attention_backends",
             value={
-                "prefill": result["inputs"]["timing_config"].get("linear_attention_prefill_backend"),
-                "decode": result["inputs"]["timing_config"].get("linear_attention_decode_backend"),
+                "prefill": timing_config.get("linear_attention_prefill_backend"),
+                "decode": timing_config.get("linear_attention_decode_backend"),
             },
             status="verified",
             kind="calibration",
         ),
-        Assumption(
-            name="draft_decode_qsa_pricing",
-            value="priced from target QSA rows, tagged estimated by the op model",
-            status="estimated",
-            kind="calibration",
-        ),
+        *(Assumption(name=name, value=text, status="estimated", kind="calibration") for name, text in notes),
     ]
     if accept:
         assumptions.append(
@@ -205,7 +236,14 @@ def build_record(
     record = EvalRecord(
         schema_version="aisim-eval/v1",
         prediction=PredictionIdentity.build(
-            CODE_PATH, {"op": op_data_pin(op_repository, op_revision)}, spec_sha256, code_version
+            CODE_PATH,
+            {
+                "op": op_data_pin(op_repository, op_revision),
+                "timing_config": timing_config_pin(timing_config),
+                "phase_ops": _digest(result["inputs"].get("phase_ops") or {}),
+            },
+            spec_sha256,
+            code_version,
         ),
         truth=TruthIdentity(
             layer="fpm",
@@ -245,12 +283,26 @@ def main(argv=None):
     parser.add_argument("--evaluator-revision", required=True, help="commit of the scorer that produced the rows")
     parser.add_argument("--root", required=True, type=Path, help="dataset root; the record goes under eval/")
     parser.add_argument("--work", type=Path, help="scratch directory for the Parquet files")
+    parser.add_argument("--producer-name", required=True, help="producer name recorded on the record")
+    parser.add_argument(
+        "--assumption",
+        action="append",
+        default=[],
+        metavar="NAME=TEXT",
+        help="estimated-calibration assumption to record, for example a pricing shortcut of the evaluated op model",
+    )
     parser.add_argument("--allow-diagnostic", action="store_true", help="write a calibration-seed or warm-up record")
     args = parser.parse_args(argv)
     started = time.monotonic()
     import tempfile
 
     with tempfile.TemporaryDirectory() as scratch:
+        notes = []
+        for item in args.assumption:
+            name, sep, text = item.partition("=")
+            if not sep or not name or not text:
+                raise SystemExit(f"--assumption expects NAME=TEXT, got {item!r}")
+            notes.append((name, text))
         record, sidecars = build_record(
             read_pairs(args.pairs),
             json.loads(args.result.read_text()),
@@ -261,7 +313,10 @@ def main(argv=None):
             spec_sha256=spec_file_sha256(args.system_spec),
             evaluator_revision=args.evaluator_revision,
             work=args.work or scratch,
+            producer_name=args.producer_name,
             allow_diagnostic=args.allow_diagnostic,
+            pairs_sha256=hashlib.sha256(args.pairs.read_bytes()).hexdigest(),
+            notes=notes,
         )
         path = write_record(args.root, record, sidecars=sidecars)
     print(

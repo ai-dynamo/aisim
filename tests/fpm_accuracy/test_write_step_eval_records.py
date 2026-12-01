@@ -27,6 +27,7 @@ def row(index, phase, measured, predicted, status="scored", reason=None, level="
         "context_len": 4000,
         "lanes": 8,
         "seed": 7,
+        "window": "profiling",
         "verify_width": 4,
         "accept_length": accept,
         "measured_ms": measured,
@@ -82,7 +83,20 @@ RESULT = {
     "seeds": [7],
     "window": "profiling",
     "gates_percent": {"prefill": 10.0},
-    "inputs": {"timing_config": {"linear_attention_prefill_backend": "flashinfer", "nextn": 3}},
+    "inputs": {
+        "shards": {"step-capture/seed7/c8/profiling.jsonl.gz": "2" * 64},
+        "timing_config": {"linear_attention_prefill_backend": "flashinfer", "nextn": 3, "systems_paths": ["/here"]},
+        "phase_ops": {},
+    },
+    "outputs": {"pairs_sha256": "4" * 64},
+}
+KWARGS = {
+    "dataset_revision": SHA,
+    "code_version": SHA,
+    "op_revision": SHA,
+    "spec_sha256": "3" * 64,
+    "evaluator_revision": SHA,
+    "producer_name": "test-producer",
 }
 
 
@@ -117,11 +131,19 @@ def test_the_record_is_written_with_a_per_case_parquet_that_matches_the_truth_ta
         op_revision=SHA,
         spec_sha256="3" * 64,
         evaluator_revision=SHA,
+        producer_name="test-producer",
         work=tmp_path / "work",
         created_at="2026-12-01T00:00:00Z",
+        pairs_sha256="4" * 64,
+        notes=[("draft_decode_qsa_pricing", "priced from target QSA rows")],
     )
     assert record.prediction.code_path == "op_model_step" and record.prediction.code_version == SHA
-    assert record.prediction.data_pins == {"op": writer.op_data_pin("ai-dynamo/aisim-data", SHA)}
+    assert record.prediction.data_pins == {
+        "op": writer.op_data_pin("ai-dynamo/aisim-data", SHA),
+        "timing_config": writer.timing_config_pin(RESULT["inputs"]["timing_config"]),
+        "phase_ops": writer._digest({}),
+    }
+    assert record.producer.name == "test-producer"
     assert (record.results.n_total, record.results.n_scored) == (5, 3)
     assert [e.reason for e in record.results.exclusions][0].startswith("prediction_")
     assumptions = {a.name: a for a in record.assumptions}
@@ -156,14 +178,7 @@ def test_pairs_round_trip(tmp_path):
 
 
 def test_only_held_out_results_with_matching_rows_become_records(tmp_path):
-    kwargs = {
-        "dataset_revision": SHA,
-        "code_version": SHA,
-        "op_revision": SHA,
-        "spec_sha256": "3" * 64,
-        "evaluator_revision": SHA,
-        "work": tmp_path / "work",
-    }
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
     with pytest.raises(ValueError, match="held-out"):
         writer.build_record(ROWS, {**RESULT, "seeds": [42]}, MANIFEST, **kwargs)
     with pytest.raises(ValueError, match="held-out"):
@@ -174,3 +189,41 @@ def test_only_held_out_results_with_matching_rows_become_records(tmp_path):
     rows = [{**r, "seed": 42} for r in ROWS]
     record, _ = writer.build_record(rows, diagnostic, MANIFEST, allow_diagnostic=True, **kwargs)
     assert {a.name: a.value for a in record.assumptions}["seed"] == [42]
+
+
+def test_the_timing_configuration_and_phase_patterns_are_part_of_the_prediction_identity(tmp_path):
+    def pins(timing=None, phase_ops=None):
+        inputs = {**RESULT["inputs"], "timing_config": {**RESULT["inputs"]["timing_config"], **(timing or {})}}
+        inputs["phase_ops"] = phase_ops or {}
+        record, _ = writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, work=tmp_path, **KWARGS)
+        return record.prediction
+
+    base = pins()
+    assert pins({"systems_paths": ["/elsewhere"]}) == base  # a machine-local path is not an input
+    other_backend = pins({"linear_attention_prefill_backend": "triton"})
+    other_patterns = pins(phase_ops={"decode:draft": "draft_x_"})
+    assert len({base.data_pins["timing_config"], other_backend.data_pins["timing_config"]}) == 2
+    assert other_patterns.data_pins["phase_ops"] != base.data_pins["phase_ops"]
+    assert len({base.fingerprint, other_backend.fingerprint, other_patterns.fingerprint}) == 3
+
+
+def test_rows_result_manifest_and_pairs_must_belong_together(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    with pytest.raises(ValueError, match="window"):
+        writer.build_record([{**r, "window": "warmup"} for r in ROWS], RESULT, MANIFEST, **kwargs)
+    with pytest.raises(ValueError, match="pairs file"):
+        writer.build_record(ROWS, RESULT, MANIFEST, pairs_sha256="5" * 64, **kwargs)
+    other = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": "6" * 64}]}
+    with pytest.raises(ValueError, match="does not list shards"):
+        writer.build_record(ROWS, RESULT, other, **kwargs)
+    with pytest.raises(ValueError, match="does not list shards"):
+        writer.build_record(ROWS, RESULT, {**MANIFEST, "artifacts": []}, **kwargs)
+
+
+def test_the_op_revision_must_be_the_one_the_result_read(tmp_path):
+    timing = {"systems_paths": [f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"]}
+    result = {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    writer.build_record(ROWS, result, MANIFEST, **kwargs)
+    with pytest.raises(ValueError, match="differs from the operation data"):
+        writer.build_record(ROWS, result, MANIFEST, **{**kwargs, "op_revision": "cd" * 20})

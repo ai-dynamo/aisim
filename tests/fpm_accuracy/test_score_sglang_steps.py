@@ -137,15 +137,14 @@ class WithParts(Ratio):
     """An estimator that also breaks a decode query into named operations."""
 
     def estimate_forward_pass_detailed(self, metrics):
-        names = {
+        decode = {
             "generation_qsa": 6.0,
             "generation_moe": 2.0,
             "draft_mtp_decode_qsa": 1.5,
             "draft_mtp_extend_qsa": 0.5,
-            "context_qsa": 40.0,
-            "context_moe": 8.0,
-            "draft_mtp_prefill_qsa": 2.0,
         }
+        prefill = {"context_qsa": 40.0, "context_moe": 8.0, "draft_mtp_prefill_qsa": 2.0}
+        names = prefill if metrics[0]["scheduled_requests"]["num_prefill_requests"] else decode
         operations = [{"name": n, "latency_ms": v, "source": "silicon"} for n, v in names.items()]
         return {"max_rank": 0, "ranks": [{"operations": operations}]}
 
@@ -195,9 +194,14 @@ def test_a_scored_speculative_round_adds_verify_draft_and_draft_extend_parts():
         [record],
         4,
         drop_shifted=False,
-        phase_ops={"decode:draft": "generation_moe"},
+        phase_ops={"decode:draft": "(generation_moe|draft_.*_decode_)"},
     )
-    assert {r["phase"]: r["predicted_ms"] for r in override if "iteration_phase" in r}["draft"] == 2.0
+    assert {r["phase"]: r["predicted_ms"] for r in override if "iteration_phase" in r}["draft"] == 3.5
+    # An override that leaves an operation (the draft decode here) without a phase is refused, not under-priced.
+    leaving = scorer.score_window(
+        WithParts(), [record], 4, drop_shifted=False, phase_ops={"decode:draft": "generation_moe"}
+    )
+    assert {r["reason"] for r in leaving if "iteration_phase" in r} == {"prediction_unsupported:unassigned_operations"}
     assert scorer.parse_phase_ops(["decode:draft=x_.*"]) == {"decode:draft": "x_.*"}
     with pytest.raises(ValueError):
         scorer.parse_phase_ops(["draft=x"])
@@ -309,11 +313,11 @@ def test_summary_is_mape_with_standard_error_and_pools_exactly():
 
 
 def test_a_phase_passes_up_to_its_gate_plus_one_point_and_reports_the_nominal_gate():
-    ok = {"mape": 5.9, "scored": 40}
+    ok = {"mape": 5.9, "scored": 40, "unavailable": 0, "coverage": 1.0}
     assert scorer.verdict(ok, 5.0, 30) == "pass"
-    assert scorer.verdict({"mape": 6.1, "scored": 40}, 5.0, 30) == "fail"
-    assert scorer.verdict({"mape": 1.0, "scored": 5}, 5.0, 30) == "pending evidence"
-    assert scorer.verdict({"mape": None, "scored": 0}, 5.0, 1) == "pending evidence"
+    assert scorer.verdict({**ok, "mape": 6.1}, 5.0, 30) == "fail"
+    assert scorer.verdict({**ok, "mape": 1.0, "scored": 5}, 5.0, 30) == "pending evidence"
+    assert scorer.verdict({**ok, "mape": None, "scored": 0, "coverage": None}, 5.0, 1) == "pending evidence"
     assert scorer.verdict(ok, None, 30) == "measured, no threshold"
     assert scorer.gate_fields(ok, 5.0) == {
         "gate_percent": 5.0,
@@ -412,14 +416,21 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(tmp_path, mo
     }
     assert estimator.queries[0]["scheduled_requests"]["num_decode_requests"] == 2  # width 1: not packed
     with gzip.open(tmp_path / "p.gz", "rt") as stream:
-        assert sum(1 for _ in stream) == 71
+        rows = [json.loads(line) for line in stream]
+    assert len(rows) == 71 and {r["window"] for r in rows} == {"profiling"}
+    # The result names the pairs file it wrote, byte for byte.
+    assert result["outputs"] == {"pairs_sha256": scorer.sha256_file(tmp_path / "p.gz"), "pairs_rows": 71}
 
     second, diagnostic, merged = (
         tmp_path / "second.json",
         tmp_path / "diagnostic.json",
         tmp_path / "merged.json",
     )
-    scorer.main([*base, "--cell", "cell-b", "--out", str(second)])
+    other = tmp_path / "other"
+    write_shard(other, 7, 8, "profiling", [fpm(decode=2, decode_kv=50, wall_ms=10.0)] * 40)
+    scorer.main(
+        ["score", "--shards", str(other), "--timing-config", str(config), "--cell", "cell-b", "--out", str(second)]
+    )
     scorer.main([*base, "--cell", "cell-c", "--seeds", "42", "--out", str(diagnostic)])
     scorer.main(
         [
@@ -437,6 +448,31 @@ def test_score_command_reports_phases_bins_gates_and_guards_merging(tmp_path, mo
     pooled = json.loads(merged.read_text())
     assert pooled["seeds"] == [7] and pooled["phases"]["decode"]["scored"] == 80
     assert pooled["phases"]["decode"]["mape"] == pytest.approx(8.0)
+    # A gated phase that no input has is pending, as in `score`; an earlier merge is not an input.
+    gated = tmp_path / "gated.json"
+    scorer.main(
+        [
+            "merge",
+            "--result",
+            str(out),
+            "--result",
+            str(second),
+            "--label",
+            "g",
+            "--gate",
+            "mixed=10",
+            "--out",
+            str(gated),
+        ]
+    )
+    assert json.loads(gated.read_text())["phases"]["mixed"]["verdict"] == "pending evidence"
+    with pytest.raises(ValueError, match="not an earlier merge"):
+        scorer.main(["merge", "--result", str(merged), "--label", "y", "--out", str(tmp_path / "y.json")])
+    # The same shard scored under two labels would be pooled twice.
+    same = tmp_path / "same.json"
+    scorer.main([*base, "--cell", "cell-d", "--out", str(same)])
+    with pytest.raises(ValueError, match="count it twice"):
+        scorer.main(["merge", "--result", str(out), "--result", str(same), "--label", "z", "--out", str(merged)])
     with pytest.raises(ValueError, match="Duplicate cell labels"):
         scorer.main(
             [
@@ -607,3 +643,106 @@ def test_builder_rejects_unusable_runs_with_clear_errors(tmp_path):
     )
     with pytest.raises(ValueError, match="HH:MM:SS"):
         builder.client_windows(log)
+
+
+def test_a_phase_the_predictor_cannot_price_is_not_judged_on_the_few_steps_it_could():
+    def counts(scored, unavailable, mape=1.0):
+        summary = {"scored": scored, "unavailable": unavailable, "mape": mape}
+        return {**summary, "coverage": scorer.coverage(summary)}
+
+    assert scorer.coverage({"scored": 0, "unavailable": 0}) is None
+    assert scorer.verdict(counts(0, 10000, None), 5.0, 30) == "unsupported"  # nothing priced of 10000
+    assert scorer.verdict(counts(10, 10, 1.0), 5.0, 30) == "pending evidence"  # too few of either
+    assert scorer.verdict(counts(40, 9960, 1.0), 5.0, 30) == "incomplete"  # 0.4 % priced would otherwise pass
+    assert scorer.verdict(counts(950, 50, 1.0), 5.0, 30) == "pass"  # 95 % priced
+    assert scorer.verdict(counts(949, 51, 9.0), 5.0, 30) == "incomplete"
+    rows = [{"status": s, "predicted_ms": 1.0, "measured_ms": 1.0} for s in ("scored", "unavailable", "dropped")]
+    summary = scorer.summarize(rows)
+    assert summary["coverage"] == 0.5  # dropped and invalid steps are not predictor failures
+    assert scorer.pool([summary, summary])["coverage"] == 0.5
+
+
+def test_operations_that_match_no_phase_make_the_forward_passes_unavailable():
+    categories = {"target_verify": 0.008, "eagle_draft": 0.002, "eagle_draft_extend": 0.0004}
+    record = fpm(decode=2, decode_kv=40, spec_num_draft_tokens=4, device_time_s_by_category=categories)
+
+    class Extra(WithParts):
+        def __init__(self, extra_ms):
+            super().__init__()
+            self.extra_ms = extra_ms
+
+        def estimate_forward_pass_detailed(self, metrics):
+            detail = super().estimate_forward_pass_detailed(metrics)
+            detail["ranks"][0]["operations"].append({"name": "new_op_gemm", "latency_ms": self.extra_ms})
+            return detail
+
+    parts = lambda est: {
+        r["phase"]: r for r in scorer.score_window(est, [record], 4, drop_shifted=False) if "iteration_phase" in r
+    }
+    unmatched = parts(Extra(5.0))  # 5 of 15 ms belong to no forward pass
+    assert {r["status"] for r in unmatched.values()} == {"unavailable"}
+    assert unmatched["verify"]["reason"] == "prediction_unsupported:unassigned_operations"
+    tiny = parts(Extra(0.05))  # 0.5 % of the estimate: priced, with the leftover recorded
+    assert {r["status"] for r in tiny.values()} == {"scored"} and tiny["verify"]["unassigned_ms"] == pytest.approx(0.05)
+
+
+def test_a_missing_wall_time_is_an_invalid_step_not_a_crash():
+    record = fpm(decode=1, decode_kv=3)
+    del record["wall_time"]
+    nulled = fpm(decode=1, decode_kv=3) | {"wall_time": None}
+    rows = scorer.score_window(Ratio(), [record, nulled], 1, drop_shifted=False)
+    assert [(r["status"], r["measured_ms"]) for r in rows] == [("invalid", None), ("invalid", None)]
+    assert "wall_time" in rows[0]["reason"]
+
+
+def test_event_intervals_are_validated_and_categories_are_read_from_either_place(tmp_path):
+    path = tmp_path / "events.json"
+    for bad in (
+        {"start": 2, "end": 1, "reason": "x"},  # reversed
+        {"start": 1, "end": 2, "reason": ""},  # no reason
+        {"start": "1", "end": 2, "reason": "x"},  # not a number
+        {"end": 2, "reason": "x"},
+    ):
+        path.write_text(json.dumps([bad]))
+        with pytest.raises(ValueError, match="start <= end"):
+            scorer.load_intervals(path)
+    path.write_text(json.dumps({"start": 1}))
+    with pytest.raises(ValueError, match="JSON list"):
+        scorer.load_intervals(path)
+    path.write_text(json.dumps([{"start": 1, "end": 2, "reason": "x"}]))
+    assert scorer.load_intervals(path) == [{"start": 1, "end": 2, "reason": "x"}]
+    nested = fpm(decode=1, device_time_s_by_category={"decode": 0.1})
+    top = fpm(decode=1) | {"device_time_s_by_category": {"decode": 0.1}}
+    assert scorer.categories_of(nested) == scorer.categories_of(top) == {"decode": 0.1}
+
+
+def test_a_manifest_must_list_the_shards_and_every_listed_shard_must_exist(tmp_path):
+    write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)])
+    relative = "step-capture/seed7/c8/profiling.jsonl.gz"
+    manifest = tmp_path / "aisim-manifest.json"
+    # A manifest that lists other artifacts only would leave every shard unverified.
+    manifest.write_text(json.dumps({"artifacts": [{"artifact_id": "collection/summary.json", "sha256": "0" * 64}]}))
+    with pytest.raises(ValueError, match="list no step-capture shard"):
+        scorer.shards(tmp_path, {7}, "profiling")
+    digest = scorer.sha256_file(tmp_path / relative)
+    absent = relative.replace("c8", "c16")
+    manifest.write_text(
+        json.dumps(
+            {"artifacts": [{"artifact_id": relative, "sha256": digest}, {"artifact_id": absent, "sha256": digest}]}
+        )
+    )
+    with pytest.raises(ValueError, match="not on disk"):
+        scorer.shards(tmp_path, {7}, "profiling")
+    manifest.write_text(json.dumps({"artifacts": [{"artifact_id": relative, "sha256": digest}]}))
+    assert len(scorer.shards(tmp_path, {7}, "profiling")) == 1
+
+
+def test_the_client_window_survives_midnight_between_the_phase_lines(tmp_path):
+    log = tmp_path / "benchmark.log"
+    log.write_text(
+        CLIENT_LOG.replace(
+            "10:00:00.000 INFO Credit phase start: warmup", "23:50:00.000 INFO Credit phase start: warmup"
+        ).replace("10:20:00.000 INFO Credit phase start: profiling", "00:10:00.000 INFO Credit phase start: profiling")
+    )
+    warmup_start, start, end = builder.client_windows(log)
+    assert (start - warmup_start, end - start) == (1200.0, 1800.0)  # 23:50 -> 00:10 is 20 minutes, not -23 h 40
