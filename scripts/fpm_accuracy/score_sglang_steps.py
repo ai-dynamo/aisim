@@ -151,11 +151,14 @@ def speculation_depth(timing_config):
     """The speculative depth (``nextn``) of a timing configuration; the verification width is this plus one.
 
     The canonical identity is ``speculation: {"kind": "mtp", "params": {"depth": N}}``, with the legacy ``nextn`` as
-    the same depth (``MTPScheme.verify_width()`` is ``depth + 1``). ``kind`` ``none`` leaves ``nextn`` in force. Another
-    scheme has no phase definition here, and an MTP depth that disagrees with ``nextn`` is ambiguous: both are errors.
+    the same depth (``MTPScheme.verify_width()`` is ``depth + 1``). The native configuration refuses a ``speculation``
+    together with a nonzero ``nextn`` (even an equal one), so that is an error here too, as is a scheme other than MTP,
+    which has no phase definition.
     """
     nextn = timing_config.get("nextn") or 0
     speculation = timing_config.get("speculation")
+    if speculation and nextn:
+        raise ValueError(f"speculation cannot be combined with nextn (got nextn {nextn}); set one of them")
     if not speculation or speculation.get("kind") == "none":
         return int(nextn)
     if speculation.get("kind") != "mtp":
@@ -163,8 +166,6 @@ def speculation_depth(timing_config):
     depth = (speculation.get("params") or {}).get("depth")
     if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
         raise ValueError(f"speculation mtp needs an integer depth of at least 1, got {depth!r}")
-    if nextn and int(nextn) != depth:
-        raise ValueError(f"speculation mtp depth {depth} and nextn {nextn} disagree; set one")
     return depth
 
 
@@ -794,8 +795,10 @@ def merge(args):
     for r in results:
         if "inputs" not in r:
             raise ValueError(f"{r['label']}: merge takes per-cell score results, not an earlier merge")
-        # the content digest (decompressed rows) sees one capture built twice; older results only have the file digest
-        for path, digest in (r["inputs"].get("shard_content_sha256") or r["inputs"]["shards"]).items():
+        # the file digest sees one file twice; the content digest (decompressed rows) also one capture built twice. An
+        # older result has only the file digest and is checked by it alone.
+        pairs = [*r["inputs"]["shards"].items(), *(r["inputs"].get("shard_content_sha256") or {}).items()]
+        for path, digest in pairs:
             if owner.setdefault(digest, r["label"]) != r["label"]:
                 raise ValueError(
                     f"{path} was scored in both {owner[digest]} and {r['label']}; pooling would count it twice"

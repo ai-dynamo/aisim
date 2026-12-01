@@ -565,3 +565,17 @@ def test_the_supplied_system_spec_must_be_the_one_the_scorer_resolved(tmp_path):
     writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # an older result records none
     with pytest.raises(ValueError, match="not the system spec the scorer resolved"):
         writer.build_record(ROWS, result("9" * 64), MANIFEST, **kwargs)  # same data_dir, other contents
+
+
+def test_a_restored_state_snapshot_must_be_pinned_by_its_digest(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+
+    def result(snapshot):
+        config = {**RESULT["inputs"]["timing_config"], "estimator_config": {"state_snapshot": snapshot}}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": config}}
+
+    writer.build_record(ROWS, result(None), MANIFEST, **kwargs)  # no snapshot restored
+    writer.build_record(ROWS, result({"path": "/snap", "sha256": "ab" * 32}), MANIFEST, **kwargs)
+    for unpinned in ({"path": "/snap"}, {"path": "/snap", "sha256": None}, {"path": "/snap", "sha256": ""}):
+        with pytest.raises(ValueError, match="state snapshot without its sha256"):
+            writer.build_record(ROWS, result(unpinned), MANIFEST, **kwargs)

@@ -324,6 +324,14 @@ def build_record(
         raise ValueError(f"The result did not score {unscored[:3]}, which the manifest lists for its seeds and window")
     timing_config = result["inputs"]["timing_config"]
     op_pin, op_revision = op_latency_pin(op_latency_pin_bytes)
+    snapshot = (timing_config.get("estimator_config") or {}).get("state_snapshot")
+    if snapshot and not snapshot.get("sha256"):
+        # the estimator fills in the manifest digest itself, so a snapshot replaced at the same path would give other
+        # predictions under the same prediction identity
+        raise ValueError(
+            "A result that restored a state snapshot without its sha256 cannot become a record: "
+            "pin estimator_config.state_snapshot.sha256 so the identity names the state that predicted"
+        )
     mode = timing_config.get("estimation_mode")
     if timing_config.get("fallback_policy") != "deny":
         # estimation_mode is the request: with fallback allowed the estimator may be a whole-forward one, and the

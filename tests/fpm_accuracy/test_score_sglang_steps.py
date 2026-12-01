@@ -1225,26 +1225,29 @@ def test_a_shard_that_appears_while_a_build_runs_is_never_overwritten(tmp_path, 
         builder.build(run, tmp_path / "out")
     assert (tmp_path / "out/step-capture/seed7/c8/warmup.jsonl.gz").read_bytes() == b"theirs"
     assert not list((tmp_path / "out/step-capture").glob(".staging*"))
-    monkeypatch.setattr(builder.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no hard links")))
-    assert (
-        len(
-            builder.build(make_run(tmp_path / "two", [(10.0, 1.0, True), (1500.0, 1.0, True)]), tmp_path / "out2")[
-                "shards"
-            ]
-        )
-        == 2
-    )
+
+    # a file system without hard links cannot publish atomically: it is an error, and nothing is left behind
+    def no_hard_links(*args):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(builder.os, "link", no_hard_links)
+    with pytest.raises(OSError, match="needs hard links"):
+        builder.build(make_run(tmp_path / "two", [(10.0, 1.0, True), (1500.0, 1.0, True)]), tmp_path / "out2")
+    assert not list((tmp_path / "out2").rglob("*.jsonl.gz"))
+    assert not list((tmp_path / "out2/step-capture").glob(".staging*"))
 
 
 def test_the_speculation_depth_follows_the_canonical_identity_and_the_legacy_field():
     mtp = {"kind": "mtp", "params": {"depth": 3}}
     assert scorer.speculation_depth({}) == 0 and scorer.speculation_depth({"nextn": 3}) == 3
     assert scorer.speculation_depth({"speculation": mtp}) == 3
-    assert scorer.speculation_depth({"nextn": 3, "speculation": mtp}) == 3  # the same depth twice is not a conflict
-    assert scorer.speculation_depth({"nextn": 2, "speculation": {"kind": "none"}}) == 2
+    assert scorer.speculation_depth({"speculation": {"kind": "none"}}) == 0
     assert scorer.speculation_depth({"speculation": None, "nextn": None}) == 0
-    with pytest.raises(ValueError, match="disagree"):
-        scorer.speculation_depth({"nextn": 2, "speculation": mtp})
+    for nextn in (2, 3):  # the native configuration refuses a speculation with a nonzero nextn, equal or not
+        for speculation in (mtp, {"kind": "none"}):
+            with pytest.raises(ValueError, match="cannot be combined with nextn"):
+                scorer.speculation_depth({"nextn": nextn, "speculation": speculation})
+    assert scorer.speculation_depth({"nextn": 0, "speculation": mtp}) == 3  # a zero nextn is no nextn
     with pytest.raises(ValueError, match="only MTP"):
         scorer.speculation_depth({"speculation": {"kind": "ngram", "params": {"depth": 3}}})
     for depth in (0, -1, 2.5, "3", None, True):
@@ -1502,3 +1505,56 @@ def test_a_time_that_overflows_to_infinity_in_milliseconds_is_an_invalid_measure
     assert by_step[(1, "forward", "draft")]["status"] == "scored"  # the other categories are unaffected
     assert by_step[(1, "iteration", "decode")]["status"] == "scored"
     assert json.loads(out.read_text())["phases"]["verify"]["invalid"] == 2
+
+
+def test_a_scorer_that_looks_during_publication_finds_a_listed_shard_missing(tmp_path, monkeypatch):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    out = tmp_path / "out"
+    manifest = out / "step-capture" / "manifest-run.json"
+    real_link, seen = builder.os.link, []
+
+    def watching(source, target):
+        real_link(source, target)
+        try:
+            scorer.shards(out, {7}, "profiling")
+            seen.append("scoreable")
+        except ValueError as error:
+            seen.append(str(error))
+
+    monkeypatch.setattr(builder.os, "link", watching)
+    builder.build(run, out, manifest)
+    # after the manifest and after the warm-up shard (installed in time order) the profiling shard is still missing
+    assert len(seen) == 3 and all("not on disk" in message for message in seen[:2]), seen
+    assert seen[2] == "scoreable"  # the last shard completes the capture
+    assert len(scorer.shards(out, {7}, "profiling")) == 1
+
+
+def test_merge_counts_a_shard_twice_across_old_and_new_results(tmp_path, monkeypatch):
+    records = [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(40)]
+    results = []
+    for name in ("first", "second"):
+        root = tmp_path / name
+        write_shard(root, 7, 8, "profiling", records)  # identical bytes: the file digests are equal too
+        results.append(score_cell(tmp_path, monkeypatch, name, records, {"nextn": 0}))
+    old, new = (json.loads(r.read_text()) for r in results)
+    del old["inputs"]["shard_content_sha256"]  # a result scored before the content digest existed
+    (tmp_path / "old.json").write_text(json.dumps(old))
+    merged = tmp_path / "m.json"
+    with pytest.raises(ValueError, match="count it twice"):
+        scorer.main(
+            [
+                "merge",
+                "--result",
+                str(tmp_path / "old.json"),
+                "--result",
+                str(results[1]),
+                "--label",
+                "m",
+                "--out",
+                str(merged),
+            ]
+        )
+    other = score_cell(tmp_path, monkeypatch, "other", [fpm(decode=1, decode_kv=3, wall_ms=77.0)] * 40, {"nextn": 0})
+    scorer.main(
+        ["merge", "--result", str(tmp_path / "old.json"), "--result", str(other), "--label", "m", "--out", str(merged)]
+    )

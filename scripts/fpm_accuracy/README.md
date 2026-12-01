@@ -223,9 +223,10 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   on a busy record without a finite receive time, and on a profiling window with no busy record, so the manifest never hides a
   missing tier. Shards and
   the manifest are staged outside `step-capture/seed*` and installed (the manifest last) only after every window has
-  passed; a hard link never replaces an existing file (a file system without hard links gets an exclusive copy), and
-  if an installation fails the files this attempt installed are removed, so a failed build leaves nothing a scorer
-  could find and the output path can be reused. Shards have no time or name in their gzip header, so a rebuild is
+  passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
+  hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
+  mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
+  are removed, so a failed build leaves nothing a scorer could find and the output path can be reused. Shards have no time or name in their gzip header, so a rebuild is
   byte-identical. Text is read and written as UTF-8. The scorer rejects a shard whose hash differs from its manifest
   (checked on the bytes it prices, not only on a first read), a manifest that lists no step shard (each manifest is
   checked on its own), several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose
@@ -259,7 +260,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `accept_len` in the record's `inputs_json`.
 - `--gate` takes the nominal gate; a phase passes up to the gate plus one point, and the result keeps both.
 - Decode counters are packed by the verification width (the speculative depth plus one: `nextn`, or the depth of
-  `speculation: {kind: mtp, params: {depth}}`; the two must agree and no other scheme is scored) and prefill KV is the cached prefix, the
+  `speculation: {kind: mtp, params: {depth}}`; the native configuration refuses both together, even equal, and no other
+  scheme is scored) and prefill KV is the cached prefix, the
   operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
@@ -307,7 +309,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `data_dir` names it) and, when the scorer recorded one, have the same digest as the spec it resolved (the same file
   at another path passes; a spec with the same `data_dir` but other contents is refused). The record's `op_data_revision_check` assumption says
   which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`. The pairs
-  file is read once for the rows and its digest. Only an `op_level` result with `fallback_policy` `deny` is written (the runtime does not report which estimator
+  file is read once for the rows and its digest. Only an `op_level` result with `fallback_policy` `deny` and, when a state snapshot was restored, its
+  `estimator_config.state_snapshot.sha256` pinned is written (the runtime does not report which estimator
   it selected, and a `fpm_learned`, `fpm_interpolation` or `auto` result depends
   on data that the record's identity does not pin), the speculative depth (`nextn` or the MTP depth) must equal the published `speculative_num_steps` (it
   decides how a prefill is timed), and `systems_paths` must not mix a revision-named root with unversioned ones. When neither a revision-bearing path nor a data pin is
@@ -320,8 +323,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   manifest lists.
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored
-  the same shard under two labels (compared by the digest of the decompressed rows as well as the file, so one capture
-  built twice counts once), and inputs with different `--mtp-phase-ops` or shifted-step modes, or plain and
+  the same shard under two labels (compared by the digest of the file, and by that of the decompressed rows where the
+  result has one, so one capture built twice counts once; an older result is checked by the file digest alone), and inputs with different `--mtp-phase-ops` or shifted-step modes, or plain and
   speculative cells (their prefill is timed by the iteration wall time and by the `extend` device timer; pooling those
   also needs `--allow-diagnostic`); a gated phase that no input has is `pending evidence`. The scorer refuses a
   shard that no manifest lists once any manifest exists, a manifest that lists no step shard, and a listed shard that

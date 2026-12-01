@@ -9,9 +9,10 @@ the profiling start. Records outside both windows (server start, drain between t
 heartbeats (no scheduled work) are dropped and counted, as are busy records outside both windows; a busy record
 with a non-positive ``wall_time`` is kept so the scorer reports it as invalid. Each record keeps the recorder's
 receive time. Shards are gzip files with no time or name in their header, so a rebuild is byte-identical. They and
-the manifest are staged outside ``step-capture/seed*`` and installed (the manifest last) only after every window has
-passed; if an installation fails the files this attempt installed are removed again, and an existing shard or manifest
-is never overwritten: write each run to its own ``--out``.
+the manifest are staged outside ``step-capture/seed*`` and installed by hard link (the manifest first, so a scorer that
+looks mid-installation finds a listed shard missing and stops) only after every window has passed; if an installation
+fails the files this attempt installed are removed again, and an existing shard or manifest is never overwritten:
+write each run to its own ``--out``, on a file system with hard links.
 
 ``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256, and
 every window of every tier with its record count (``windows``, a warm-up window may hold none). A tier directory
@@ -115,31 +116,21 @@ def _open_shard(stack, path):
 
 
 def _install(source, target):
-    """Make ``source`` appear at ``target`` without ever replacing a file that is already there.
+    """Make ``source`` appear at ``target`` atomically, without ever replacing a file that is already there.
 
-    A hard link fails when the target exists. A file system without hard links gets an exclusive copy (``"xb"`` never
-    opens an existing file), so another builder's output is not overwritten either.
+    A hard link is both: it fails if the target exists and the target is complete the moment it exists. A file system
+    without hard links cannot publish that way, and a copy could be seen half written, so it is an error.
     """
-    exists = f"{target} exists; write each run to its own --out directory"
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.link(source, target)
-        return
     except FileExistsError:
-        raise FileExistsError(exists) from None
-    except OSError:
-        pass
-    try:
-        destination = target.open("xb")
-    except FileExistsError:
-        raise FileExistsError(exists) from None
-    with destination, source.open("rb") as stream:
-        try:
-            shutil.copyfileobj(stream, destination)
-        except BaseException:
-            destination.close()
-            target.unlink(missing_ok=True)  # this attempt created it
-            raise
+        raise FileExistsError(f"{target} exists; write each run to its own --out directory") from None
+    except OSError as error:
+        raise OSError(
+            f"Cannot publish {target}: installing a shard needs hard links on one file system ({error}); "
+            "build into a directory on a file system that has them"
+        ) from error
 
 
 def build(run, out, manifest_path=None):
@@ -224,12 +215,15 @@ def build(run, out, manifest_path=None):
             "windows": windows,
             "shards": entries,
         }
-        installs = [(staging / (out / entry["path"]).relative_to(root), out / entry["path"]) for entry in entries]
+        installs = []
         if manifest_path is not None:
+            # The manifest goes first: a scorer that looks while shards are still being installed finds a listed shard
+            # missing and stops, instead of scoring a part of the capture without noticing.
             document = {"schema": SCHEMA, "created": dt.datetime.now(dt.UTC).isoformat(), **summary}
             staged_manifest = staging / "manifest.json"
             staged_manifest.write_text(json.dumps(document, indent=1), encoding="utf-8")
             installs.append((staged_manifest, Path(manifest_path)))
+        installs += [(staging / (out / entry["path"]).relative_to(root), out / entry["path"]) for entry in entries]
         for source, target in installs:
             _install(source, target)
             installed.append(target)
