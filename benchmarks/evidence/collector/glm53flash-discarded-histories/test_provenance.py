@@ -113,6 +113,12 @@ def test_source_report_cannot_replace_the_wheel_run(tmp_path, manifest):
     assert not output.exists()
 
 
+def test_recorded_source_validator_sha256_matches_checkout():
+    comparison = Path(__file__).resolve().with_name("comparison.json")
+    validator = comparison.parents[4] / "python/aisim/collector/fpm_forward/native_artifact.py"
+    assert json.loads(comparison.read_bytes())["source_validator_sha256"] == digest(validator.read_bytes())
+
+
 def test_portable_wheel_comparison_checks_the_implementation_and_assembly_checks_the_archive(manifest):
     run = {
         "mode": "installed",
