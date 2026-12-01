@@ -119,8 +119,12 @@ pub(super) struct PhysicalSelection<'a> {
 }
 
 impl PhysicalSelection<'_> {
+    fn requires_observed_name(&self) -> bool {
+        self.selected.minimum_observed > 0 || self.classes.0 > self.selected.maximum_unobserved
+    }
+
     fn requires_observed_end(&self) -> bool {
-        self.selected.minimum_observed > 0 && self.selected.maximum_unobserved <= 1
+        self.requires_observed_name() && self.selected.maximum_unobserved <= 1
     }
 
     fn name_count(self, distinct: bool) -> (usize, usize) {
@@ -513,12 +517,25 @@ impl Key<'_> {
         {
             return false;
         }
-        if self.exact
-            && self.minimum_names.is_none()
-            && physical.requires_observed_end()
-            && let Some(fits) = shared_class_wire(&[self], &[physical], distinct_names, 65_536)
-        {
-            return fits;
+        let required_classes = if distinct_names {
+            selected.minimum_observed
+        } else {
+            classes
+                .0
+                .saturating_sub(selected.maximum_unobserved)
+                .max(selected.minimum_observed)
+        };
+        if self.exact && self.minimum_names.is_none() && physical.requires_observed_name() {
+            if required_classes > selected.minimum_observed
+                && self.contains_observed_names(physical, required_classes) == Some(false)
+            {
+                return false;
+            }
+            if let Some(fits) = shared_class_wire(&[self], &[physical], distinct_names, 65_536)
+                && (!fits || physical.requires_observed_end())
+            {
+                return fits;
+            }
         }
         if self.exact
             && self.minimum_names.is_none()
@@ -606,18 +623,26 @@ impl Key<'_> {
             return false;
         }
         if self.exact && self.minimum_names.is_none() && observed.iter().any(|n| n.contains(',')) {
-            return self.contains_observed_names(physical).unwrap_or(true);
+            return self
+                .contains_observed_names(physical, selected.minimum_observed)
+                .unwrap_or(true);
         }
         true
     }
 
     /// A literal name contributes consecutive components. On 0.31 an unspecified
     /// class count permits repetitions of each mandatory name in its sorted position.
-    fn contains_observed_names(&self, physical: PhysicalSelection) -> Option<bool> {
+    fn contains_observed_names(
+        &self,
+        physical: PhysicalSelection,
+        required_classes: usize,
+    ) -> Option<bool> {
+        let mut budget = 65_536usize;
         let mut parts = Vec::new();
         let mut repeats = BTreeMap::new();
         let mut starts = BTreeMap::<_, Vec<_>>::new();
         for name in self.names {
+            budget = budget.checked_sub(name.len() + 1)?;
             let begin = parts.len();
             for part in name.split(',') {
                 starts.entry(part).or_default().push(parts.len());
@@ -628,40 +653,56 @@ impl Key<'_> {
             }
         }
         let mut matched = 0;
+        let mut copies = 0usize;
         let mut at_end = false;
-        let mut budget = 65_536usize;
         for name in physical.names {
+            budget = budget.checked_sub(name.len() + 1)?;
             let mut query = name.split(',');
             let Some(indices) = starts.get(query.next().unwrap()) else {
                 continue;
             };
             budget = budget.checked_sub(indices.len())?;
             let mut positions: BTreeSet<_> = indices.iter().map(|&i| (i, i == 0)).collect();
-            for part in query {
-                let mut next = BTreeSet::new();
-                for (i, from_start) in positions {
-                    budget = budget.checked_sub(1 + part.len())?;
-                    for j in [Some(i + 1), repeats.get(&i).copied()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        if parts.get(j) == Some(&part) {
-                            next.insert((j, from_start));
+            // Sorted classes selecting the same name occur consecutively.
+            // Count their possible copies even when other names were omitted.
+            let limit = required_classes.saturating_sub(copies).max(1);
+            for n in 0..limit {
+                if n != 0 {
+                    query = name.split(',');
+                }
+                for part in query.by_ref() {
+                    let mut next = BTreeSet::new();
+                    for (i, from_start) in positions {
+                        budget = budget.checked_sub(1 + part.len())?;
+                        for j in [Some(i + 1), repeats.get(&i).copied()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if parts.get(j) == Some(&part) {
+                                next.insert((j, from_start));
+                            }
                         }
                     }
+                    positions = next;
+                    if positions.is_empty() {
+                        break;
+                    }
                 }
-                positions = next;
                 if positions.is_empty() {
                     break;
                 }
+                copies += 1;
+                if n == 0 {
+                    matched += 1;
+                    at_end |= positions
+                        .iter()
+                        .any(|&(i, from_start)| from_start || i + 1 == parts.len());
+                }
             }
-            matched += usize::from(!positions.is_empty());
-            at_end |= positions
-                .iter()
-                .any(|&(i, from_start)| from_start || i + 1 == parts.len());
         }
         Some(
             matched >= physical.selected.minimum_observed
+                && copies >= required_classes
                 && (at_end || !physical.requires_observed_end()),
         )
     }
@@ -752,8 +793,8 @@ impl Key<'_> {
 }
 
 // A complete physical inventory can force several registered classes to select
-// the same literal. At most one class can select an unobserved name here. Its
-// nearest known neighbors bound that name even when it contains a comma.
+// the same literal. The nearest known neighbors bound an unobserved name
+// even when it contains a comma.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NameMatch {
     Known(usize, usize),
@@ -771,7 +812,7 @@ struct NamePosition {
     part: NameMatch,
     count: usize,
     seen: usize,
-    used_other: bool,
+    other_count: usize,
 }
 
 impl PhysicalSelection<'_> {
@@ -785,8 +826,8 @@ impl PhysicalSelection<'_> {
     ) -> Option<()> {
         let (minimum, maximum) = self.name_count(distinct);
         let previous = prior.map(|(i, _)| i);
-        let (count, seen, used_other) =
-            prior.map_or((0, 0, false), |(_, p)| (p.count, p.seen, p.used_other));
+        let (count, seen, other_count) =
+            prior.map_or((0, 0, 0), |(_, p)| (p.count, p.seen, p.other_count));
         if count >= maximum {
             return Some(());
         }
@@ -800,11 +841,11 @@ impl PhysicalSelection<'_> {
                     part: NameMatch::Known(i, 0),
                     count,
                     seen: observed,
-                    used_other,
+                    other_count,
                 });
             }
         }
-        if !used_other && self.selected.maximum_unobserved > 0 {
+        if other_count < self.selected.maximum_unobserved {
             // Guess the next known name, if any. The unobserved literal may
             // contain separators, so try its legal end at each such byte.
             for right in (first..self.names.len())
@@ -815,7 +856,11 @@ impl PhysicalSelection<'_> {
                 if right.is_some()
                     && (count == maximum
                         || seen.saturating_add(maximum - count) < self.selected.minimum_observed)
-                    || right.is_none() && (count < minimum || seen < self.selected.minimum_observed)
+                    || right.is_none()
+                        && (count
+                            .saturating_add(self.selected.maximum_unobserved - other_count - 1)
+                            < minimum
+                            || seen < self.selected.minimum_observed)
                 {
                     continue;
                 }
@@ -829,7 +874,7 @@ impl PhysicalSelection<'_> {
                     },
                     count,
                     seen,
-                    used_other: true,
+                    other_count: other_count + 1,
                 });
             }
         }
@@ -902,16 +947,33 @@ impl PhysicalSelection<'_> {
                     above_left,
                     below_right,
                 } => {
-                    if let Some(i) = right
-                        && ch == ','
-                        && self.other_can_end(p.part, distinct)
-                    {
-                        next.push(NamePosition {
-                            part: NameMatch::Known(i, 0),
-                            count: p.count + 1,
-                            seen: p.seen + usize::from(left != right),
-                            ..p
-                        });
+                    if ch == ',' && self.other_can_end(p.part, distinct) {
+                        if let Some(i) = right {
+                            next.push(NamePosition {
+                                part: NameMatch::Known(i, 0),
+                                count: p.count + 1,
+                                seen: p.seen + usize::from(left != right),
+                                ..p
+                            });
+                        }
+                        // Consecutive omitted names share the same recorded neighbors.
+                        // Their mutual order remains uncertain until a concrete wire is checked.
+                        if p.other_count < self.selected.maximum_unobserved
+                            && self.name_count(distinct).1 - p.count > usize::from(right.is_some())
+                        {
+                            next.push(NamePosition {
+                                part: NameMatch::Other {
+                                    left,
+                                    right,
+                                    bytes: 0,
+                                    above_left: left.is_none(),
+                                    below_right: right.is_none(),
+                                },
+                                count: p.count + 1,
+                                other_count: p.other_count + 1,
+                                ..p
+                            });
+                        }
                     }
                     let expected = |i: usize| self.names[i][bytes..].chars().next();
                     let lower = left.filter(|_| !above_left).and_then(expected);
@@ -1027,21 +1089,31 @@ pub(super) fn common_packed_wire(
     distinct_names: bool,
 ) -> bool {
     if !physical.is_empty() {
-        let partial: Vec<_> = physical
+        let mut partial: Vec<_> = physical
             .iter()
             .copied()
-            .filter(PhysicalSelection::requires_observed_end)
+            .filter(PhysicalSelection::requires_observed_name)
             .collect();
+        partial.sort_unstable_by_key(|p| p.selected.maximum_unobserved);
         let declared: Vec<_> = keys
             .iter()
             .filter(|k| k.exact && k.minimum_names.is_none())
             .collect();
-        if !partial.is_empty()
-            && partial.len() + declared.len() > 1
-            && let Some(fits) = shared_class_wire(&declared, &partial, distinct_names, 65_536)
-            && (!fits || partial.len() == physical.len() && declared.len() == keys.len())
-        {
-            return fits;
+        // Check the exact single-unknown languages first so a less complete
+        // archive cannot exhaust the work budget of an already proved conflict.
+        let single = partial.partition_point(PhysicalSelection::requires_observed_end);
+        for n in [single, partial.len()] {
+            if n > 0
+                && n + declared.len() > 1
+                && let Some(fits) =
+                    shared_class_wire(&declared, &partial[..n], distinct_names, 65_536)
+                && (!fits || n == single && n == physical.len() && declared.len() == keys.len())
+            {
+                return fits;
+            }
+            if single == partial.len() {
+                break;
+            }
         }
     }
     if !common_observed_ends(keys, physical) {
@@ -1137,8 +1209,8 @@ pub(super) fn common_packed_wire(
     shared_class_wire(&keys, &[], false, budget).unwrap_or(true)
 }
 
-/// Intersect each physical worker's sorted names and optional unobserved
-/// literal with every declared inventory. The release decides whether equal
+/// Intersect the observed names and bounded unknown classes on every worker
+/// with the sorted declared inventories. The release decides whether equal
 /// names from different classes are retained.
 fn shared_class_wire(
     keys: &[&Key],

@@ -3237,20 +3237,20 @@ def test_grouped_push_reconciles_physical_and_selected_names_across_workers_and_
                 assert fits(phase, cells, peer_phase, other) == (count == 1 or version != "0.31.0")
             assert fits(phase, [selected, uncertain], peer_phase, other) == (count <= 2 or version != "0.31.0")
 
-        # Every singleton registers FLASH_ATTN. One unobserved name can supply
-        # TRITON_ATTN. On 0.31 repeated classes must appear together in the wire.
+        # On 0.31 every singleton selects FLASH_ATTN. Its repeated names must
+        # occur together no matter what the multilayer classes select.
         compound = cell(peer_phase, [("FLASH_ATTN,TRITON_ATTN", [])], "BLHNC")
         split = cell(peer_phase, [(["FLASH_ATTN", "TRITON_ATTN"], [])], "BLHNC")
-        for copies in (1, 2, 4):
-            sizes = [2] + [1] * copies
-            repeated = cell(phase, [("FLASH_ATTN", sizes)], "BLHNC")
-            assert fits(phase, [repeated], peer_phase, compound) == (copies == 1 or version != "0.31.0")
-            assert fits(phase, [repeated], peer_phase, split)
-            # The dotted path can represent one registration for all these groups.
-            possible_alias = cell(
-                phase, [("FLASH_ATTN", sizes)], "BLHNC", classes=["ext.Pair"] + ["ext.same.Class"] * copies
-            )
-            assert fits(phase, [possible_alias], peer_phase, compound)
+        for hidden in (1, 2, 3):
+            for copies in (1, 2, 4):
+                sizes = [2] * hidden + [1] * copies
+                repeated = cell(phase, [("FLASH_ATTN", sizes)], "BLHNC")
+                assert fits(phase, [repeated], peer_phase, compound) == (copies == 1 or version != "0.31.0")
+                assert fits(phase, [repeated], peer_phase, split)
+                # The dotted path can represent one registration for all these singleton groups.
+                classes = [f"ext.Pair{i}" for i in range(hidden)] + ["ext.same.Class"] * copies
+                possible_alias = cell(phase, [("FLASH_ATTN", sizes)], "BLHNC", classes=classes)
+                assert fits(phase, [possible_alias], peer_phase, compound)
 
         # Two singletons select A. Only the multi-layer class can supply the declared A,A.
         physical = cell(phase, [("A", [2, 1, 1])], "BLHNC")
