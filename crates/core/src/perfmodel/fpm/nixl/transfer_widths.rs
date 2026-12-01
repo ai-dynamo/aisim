@@ -124,12 +124,17 @@ fn worker(cache: &Value, groups: &[Value]) -> Option<Result<Vec<u64>, super::Aic
         return None;
     };
     let sizes = [state_size(conv, conv_dtype)?, state_size(ssm, ssm_dtype)?];
-    let conv_shape = split.get("conv_shape")?;
-    let state_bytes = split.get("state_bytes")?;
-    if conv_shape != conv || state_bytes != &serde_json::json!(sizes) {
+    let conv_shape = split.get("conv_shape");
+    let state_bytes = split.get("state_bytes");
+    if conv_shape.is_some_and(|v| v != conv)
+        || state_bytes.is_some_and(|v| v != &serde_json::json!(sizes))
+    {
         return Some(Err(super::conflict(
             "nixl_transfer state dimensions or bytes",
         )));
+    }
+    if conv_shape.is_none() || state_bytes.is_none() {
+        return None;
     }
     let mut regions = BTreeMap::new();
     for allocation in allocations {

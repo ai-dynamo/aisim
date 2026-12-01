@@ -445,6 +445,7 @@ def _worker_observations(
     kv_cache_bytes: int | None = None,
     cache_groups: list[dict[str, Any]] | None = None,
     old_projection: bool = False,
+    previous_layouts: bool = False,
     include_coverage: bool = True,
     include_class_groups: bool = True,
     include_selected_names: bool = True,
@@ -470,6 +471,7 @@ def _worker_observations(
             architecture,
             kv_cache_bytes,
             json.dumps(cache_groups) if cache_groups is not None else None,
+            previous_layouts=previous_layouts,
         )
     )
     if old_projection:
@@ -545,6 +547,7 @@ def _observed_transfer_settings(
     schema: str,
     inventory: dict[str, Any],
     old_projection: bool = False,
+    previous_layouts: bool = False,
     include_coverage: bool = True,
     include_class_groups: bool = True,
     include_selected_names: bool = True,
@@ -574,6 +577,7 @@ def _observed_transfer_settings(
             kv_cache_bytes=inventory["observed_resources"]["runtime_memory"]["kv_cache_bytes"],
             cache_groups=inventory["observed_resources"]["cache_groups"],
             old_projection=old_projection,
+            previous_layouts=previous_layouts,
             include_coverage=include_coverage,
             include_class_groups=include_class_groups,
             include_selected_names=include_selected_names,
@@ -773,16 +777,22 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             )
             if quality is not None:
                 evidence["collection_quality"] = quality
-            expected, _ = _finalized_resources(
-                original,
-                observations,
-                evidence,
-                source_references="observation_provenance" in finalized,
-                observation_format=finalized.get("observation_provenance", "source_references"),
-                saved_manifest=finalized,
-            )
-            actual = request.profile_deployment().resources.model_dump(mode="json")
-            if _ordered_runtime_evidence(actual) != _ordered_runtime_evidence(expected):
+            actual = _ordered_runtime_evidence(request.profile_deployment().resources.model_dump(mode="json"))
+            observation_format = finalized.get("observation_provenance", "source_references")
+            projections = (False, True) if observation_format == "source_references_v2" else (False,)
+            for previous_layouts in projections:
+                expected, _ = _finalized_resources(
+                    original,
+                    observations,
+                    evidence,
+                    source_references="observation_provenance" in finalized,
+                    observation_format=observation_format,
+                    saved_manifest=finalized,
+                    previous_layouts=previous_layouts,
+                )
+                if actual == _ordered_runtime_evidence(expected):
+                    break
+            else:
                 raise ValueError("finalized runtime resources differ from verified formal observations")
             launch = source["provenance"]["launch"]
             if _request_launch(request, launch) != launch:
@@ -831,20 +841,32 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
         ) != sorted(_probe_sources(index, result["provenance"], covered), key=_json):
             raise ValueError("runtime probe provenance differs from its immutable source artifacts")
         workers = saved.get("worker_observations", [])
-        fresh = _observed_transfer_settings(
-            result["provenance"],
-            schema=manifest["schema_version"],
-            inventory=manifest,
-            old_projection=_old_worker_projection(workers),
-            include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
-            include_class_groups=not _old_worker_projection(workers, ("backend_class_groups",)),
-            include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
-            include_class_bounds=_has_selected_class_bounds(workers),
-        )
-        if "worker_observations" in saved and "worker_observations" in fresh:
-            for sample in (saved, fresh):
-                sample["worker_observations"].sort(key=_json)
-        if saved != fresh:
+        if "worker_observations" in saved:
+            if saved["worker_observations_sha256"] != _worker_observation_digest(
+                saved, result["provenance"], manifest, draft=True
+            ):
+                raise ValueError("saved NIXL settings differ from immutable runtime evidence")
+            workers.sort(key=_json)
+        # Both writers used v2. Reconstruct each complete snapshot, including its digest,
+        # from the authenticated source records. A checkpoint must match one writer exactly.
+        projections = (False, True) if manifest["schema_version"] == PROVENANCE_SCHEMA else (False,)
+        for previous_layouts in projections:
+            fresh = _observed_transfer_settings(
+                result["provenance"],
+                schema=manifest["schema_version"],
+                inventory=manifest,
+                old_projection=_old_worker_projection(workers),
+                previous_layouts=previous_layouts,
+                include_coverage=not _old_worker_projection(workers, ("backend_name_source",)),
+                include_class_groups=not _old_worker_projection(workers, ("backend_class_groups",)),
+                include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
+                include_class_bounds=_has_selected_class_bounds(workers),
+            )
+            if "worker_observations" in fresh:
+                fresh["worker_observations"].sort(key=_json)
+            if saved == fresh:
+                break
+        else:
             raise ValueError("saved NIXL settings differ from immutable runtime evidence")
     selected = request.profile_deployment()
     actual = _resource_values(selected.resources.model_dump(mode="json"))

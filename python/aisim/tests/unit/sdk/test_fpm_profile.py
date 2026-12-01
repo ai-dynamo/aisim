@@ -1452,7 +1452,8 @@ def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
         assert ("model_dtype" in memory, memory.get("model_dtype")) == (expected is not None, expected)
     for ambiguous in ("auto", "unknown", " TORCH.AUTO "):
         raw = {"runtime_settings": {"model_config": {"dtype": ambiguous}}}
-        assert _runtime.observed_model_dtype(json.dumps(raw)) is None
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _runtime.observed_model_dtype(json.dumps(raw))
         archived = {"cell_observations": [{"runtime_memory": {"model_dtype": ambiguous}}]}
         with pytest.raises(ValueError, match="concrete dtype"):
             _runtime.observed_model_dtype(json.dumps(archived))
@@ -1461,6 +1462,17 @@ def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
             load_fpm_profile(profile)
         with pytest.raises(ValueError, match="concrete dtype"):
             _normalize(_request(profile))
+
+    for config in ({"model_config": {}}, {"model_config": {"dtype": None}}):
+        assert _runtime.observed_model_dtype(json.dumps({"runtime_settings": config})) is None
+        worker = {"kind": "worker", "resolved_config": config}
+        assert _runtime.observed_model_dtype(json.dumps({"artifacts": [{"evidence": worker}]})) is None
+    for malformed in (False, 123, [], {}):
+        config = {"model_config": {"dtype": malformed}}
+        worker = {"kind": "worker", "resolved_config": config}
+        for raw in ({"runtime_settings": config}, {"artifacts": [{"evidence": worker}]}):
+            with pytest.raises(ValueError, match="model_dtype"):
+                _runtime.observed_model_dtype(json.dumps(raw))
 
     for blank in ("", " ", "torch.", " TORCH. "):
         with pytest.raises(ValidationError) as error:

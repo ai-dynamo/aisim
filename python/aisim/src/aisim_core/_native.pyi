@@ -11,9 +11,16 @@ _GroupedObservationEvidence = tuple[str, str | None, str]
 _GroupedObservationRow = tuple[str, str | None, str | None, int]
 
 def validate_grouped_prefix_geometry(groups_json: str, hash_block: int, version: str) -> None: ...
-def observed_model_dtype(provenance: str, model_dtype: str | None = None) -> str | None: ...
+def observed_model_dtype(
+    provenance: str, model_dtype: str | None = None, resources: str | None = None
+) -> str | None: ...
 def nixl_worker_observations(
-    records: str, architecture: str | None = None, kv_cache_bytes: int | None = None, cache_groups: str | None = None
+    records: str,
+    architecture: str | None = None,
+    kv_cache_bytes: int | None = None,
+    cache_groups: str | None = None,
+    *,
+    previous_layouts: bool = False,
 ) -> str: ...
 def nixl_observation_digest(
     entry: str, source_sha256: str, inventory: str, draft: bool, cell: str | None = None

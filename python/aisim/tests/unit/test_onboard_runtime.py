@@ -446,8 +446,9 @@ def test_measured_worker_checks_its_record_identity(tmp_path, field, value):
 
 
 def test_pinned_ds_state_split_checks_declared_transfer_widths(tmp_path):
-    from aisim import _runtime
     from collector.fpm_forward import runtime_observations
+
+    from aisim import _runtime
 
     path, launches = observation_fixture(tmp_path, layout="glm_tp4")
     resources = runtime_observations.validate_observation_phase(
@@ -458,16 +459,34 @@ def test_pinned_ds_state_split_checks_declared_transfer_widths(tmp_path):
         attempt_id="attempt-001",
     )["resources"]
     groups = resources["cache_groups"]
-    evidence = json.loads(resources["runtime_memory"]["provenance"])
-    for artifact in evidence["artifacts"]:
-        rank = artifact["evidence"]
-        if rank["kind"] == "worker":
-            rank["cache"]["nixl_transfer"]["state_bytes"][-1] += 1
-            artifact["sha256"] = hashlib.sha256((json.dumps(rank, sort_keys=True) + "\n").encode()).hexdigest()
-    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
-        _runtime.GroupedPdObservation("prefill", (json.dumps(evidence), None, "auto"), groups=json.dumps(groups))
     omitted = [{key: value for key, value in group.items() if key != "transfer_bytes_per_block"} for group in groups]
-    _runtime.GroupedPdObservation("prefill", (json.dumps(evidence), None, "auto"), groups=json.dumps(omitted))
+    for retained in ({"conv_shape", "state_bytes"}, {"conv_shape"}, {"state_bytes"}, set()):
+        for accurate, pinned in ((True, True), (False, True), (False, False)):
+            evidence = json.loads(resources["runtime_memory"]["provenance"])
+            for artifact in evidence["artifacts"]:
+                rank = artifact["evidence"]
+                if rank["kind"] != "worker":
+                    continue
+                split = rank["cache"]["nixl_transfer"]
+                if not pinned:
+                    del split["source_files"]
+                for key in ("conv_shape", "state_bytes"):
+                    if key not in retained:
+                        del split[key]
+                    elif not accurate:
+                        split[key][-1] += 1
+                artifact["sha256"] = hashlib.sha256((json.dumps(rank, sort_keys=True) + "\n").encode()).hexdigest()
+            source = (json.dumps(evidence), None, "auto")
+            _runtime.GroupedPdObservation("prefill", source, groups=json.dumps(omitted))
+            for altered in (False, True):
+                declared = [
+                    {**g, "transfer_bytes_per_block": g["transfer_bytes_per_block"] + int(altered)} for g in groups
+                ]
+                if pinned and ((retained and not accurate) or (len(retained) == 2 and altered)):
+                    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                        _runtime.GroupedPdObservation("prefill", source, groups=json.dumps(declared))
+                else:
+                    _runtime.GroupedPdObservation("prefill", source, groups=json.dumps(declared))
 
 
 @pytest.mark.parametrize("discriminator", ["configuration", "attempt_id", "bundle_sha256"])
@@ -4605,23 +4624,88 @@ def _finalized(tmp_path, capsys, request, root):
     return SupportRequest.from_yaml(target / "request.yaml")
 
 
-def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("previous_layouts", [False, True])
+def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
+    tmp_path, capsys, monkeypatch, previous_layouts
+):
     from aisim.support import runtime
 
+    campaign = _campaign
     project = runtime._worker_observations
+
+    def scheduler_layout(*args, **kwargs):
+        checkpoint, index, launch = campaign(*args, **kwargs)
+        _mutate(
+            index,
+            lambda row: row["cache"].update(kv_cache_layout="HND") if row["kind"] == "scheduler" else None,
+            derive=False,
+        )
+        return checkpoint, index, launch
+
     with monkeypatch.context() as old:
-        old.setattr(runtime, "_worker_observations", lambda *a, **kw: project(*a, **{**kw, "old_projection": True}))
-        _, draft, _, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
+        if previous_layouts:
+            old.setattr(sys.modules[__name__], "_campaign", scheduler_layout)
+        old.setattr(
+            runtime,
+            "_worker_observations",
+            lambda *a, **kw: project(
+                *a, **{**kw, "old_projection": not previous_layouts, "previous_layouts": previous_layouts}
+            ),
+        )
+        checkpoint, draft, _, root = _completed_runtime_collection(
+            tmp_path, capsys, layout="attention" if previous_layouts else "mamba_hybrid"
+        )
         final = _finalized(tmp_path, capsys, draft, root)
-    assert runtime.verify_runtime_profile(draft)["status"] == "complete"
+    verified = runtime.verify_runtime_profile(draft)
+    assert verified["status"] == "complete"
+    assert cli.main(["onboard", "resume", "--checkpoint", str(checkpoint)]) == 0
     assert runtime.verify_runtime_profile(final) is None
     manifest = runtime.runtime_probe_manifest(draft)
-    rows = manifest["nixl_observation"]["worker_observations"]
-    assert all("recorded_backend_sets" not in row and "runtime_version" not in row for row in rows)
-    rows[0]["backends"] = ["altered"]
-    draft.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
-    with pytest.raises(ValueError, match="saved NIXL settings differ"):
-        runtime.verify_runtime_profile(draft)
+    snapshot = manifest["nixl_observation"]
+    rows = snapshot["worker_observations"]
+    if previous_layouts:
+        assert all(row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] is None for row in rows)
+        rows[0]["kv_cache_layout"] = "LBNHC"
+    else:
+        assert all("recorded_backend_sets" not in row and "runtime_version" not in row for row in rows)
+        rows[0]["backends"] = ["altered"]
+    for rehash in (False, True):
+        if rehash:
+            snapshot["worker_observations_sha256"] = runtime._worker_observation_digest(
+                snapshot, verified["provenance"], manifest, draft=True
+            )
+        draft.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+        with pytest.raises(ValueError, match="saved NIXL settings differ"):
+            runtime.verify_runtime_profile(draft)
+
+
+def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker():
+    from aisim import _runtime
+
+    def observation(phase, gpu, *, host=False, permute=False):
+        row = {
+            "tp_rank": None,
+            "phase": phase,
+            "backends": [],
+            "gpu_cache_layout": gpu,
+            "kv_cache_layout": None,
+            "host_buffer": host,
+            "permit_permute": permute,
+            "use_mla": False,
+            "requires_hma": False,
+            "runtime_version": "0.33.0",
+            "transfer_mode": "pull",
+        }
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps({"worker_observations": [row]}), None, "auto"), tp_size=2
+        )
+
+    sender = observation("prefill", "LBHNC")
+    assert "kv_cache_layout" in sender.requirement(observation("decode", "LBNHC"))
+    assert sender.requirement(observation("decode", "LBHNC")) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True)) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True)) is None
+    assert sender.requirement(observation("decode", None)) is None
 
 
 def test_identified_detached_workers_retain_their_installed_version():

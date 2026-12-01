@@ -6523,17 +6523,21 @@ def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
     assert all("transfer_bytes_per_block" not in group for group in result["resources"]["cache_groups"])
-    # An unavailable split on one enabled rank leaves the entire observation without a
-    # measured width. A standalone profile can still declare its own sizes.
+    # An unavailable measurement permits a declaration. A pinned observation that
+    # contradicts the worker's raw state tensor dimensions disproves the declaration.
     resources = result["resources"]
     declared = [
         {**group, "transfer_bytes_per_block": width}
         for group, width in zip(resources["cache_groups"], LIVE_TRANSFER_BYTES, strict=True)
     ]
     FpmResourceProfile.model_validate({**resources, "cache_groups": declared})
-    _runtime.GroupedPdObservation(
-        "prefill", (resources["runtime_memory"]["provenance"], None, "auto"), groups=json.dumps(declared)
-    )
+    evidence = (resources["runtime_memory"]["provenance"], None, "auto")
+    _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(resources["cache_groups"]))
+    if fault in ("wrong-shape", "wrong-size"):
+        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+            _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
+    else:
+        _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
     assert ("source" if fault.endswith("source") else "DS convolution") in result["transfer_bytes_reason"]
 
 

@@ -78,7 +78,7 @@ impl DestinationReservation {
         self.inner.fixed_transfer_bytes(rules, tokens)
     }
 
-    pub(crate) fn grouped_local_prefix_tokens(&self) -> usize {
+    pub(crate) fn grouped_local_prefix_tokens(&self) -> Option<usize> {
         self.inner.grouped_local_prefix_tokens()
     }
 
@@ -221,6 +221,10 @@ impl G1Manager {
     /// Blocks a request's state reserves, speculative scratch copies included.
     pub(crate) fn state_reserved_blocks_per_request(&self) -> usize {
         self.inner.state_reserved_blocks()
+    }
+
+    pub(crate) fn begin_grouped_lookup_step(&mut self) {
+        self.inner.begin_grouped_lookup_step();
     }
 
     pub(crate) fn begin_step(&mut self) {

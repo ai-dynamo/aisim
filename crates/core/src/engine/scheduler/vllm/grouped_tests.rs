@@ -4505,6 +4505,62 @@ fn no_read_destination_copies_partial_hits_in_its_first_forward() {
 }
 
 #[test]
+fn zero_token_local_reservation_rechecks_the_next_steps_visible_prefix() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for pages in [6, 7] {
+            let mut core = one_token_load_core(version, 4, pages, 1);
+            let cold = HandoffId::new(Uuid::from_u128(91001));
+            let warm = HandoffId::new(Uuid::from_u128(91002));
+            let mut now = 0.;
+            assert_eq!(
+                reserve_grouped(&mut core, cold, pd_request(90001, 37, 1)),
+                Some(3)
+            );
+            activate(&mut core, cold);
+            drain_async(&mut core, &mut now, "cold handoff");
+            core.destination_lookup.take();
+            let canceled = HandoffId::new(Uuid::from_u128(91003));
+            assert_eq!(
+                reserve_grouped(&mut core, canceled, pd_request(90003, 37, 1)),
+                Some(0)
+            );
+            assert_eq!(block_pool(&core).active_blocks(), 0);
+            assert!(core.kv_manager.grouped_inflight_need() > 0);
+            core.apply_command(SchedulerCommand::CancelDestination {
+                handoff_id: canceled,
+            })
+            .unwrap();
+            assert_eq!(core.kv_manager.grouped_inflight_need(), 0);
+            core.destination_lookup.take();
+            // No intervening pass has exposed the cold request's last state yet.
+            assert_eq!(
+                reserve_grouped(&mut core, warm, pd_request(90002, 37, 1)),
+                Some(0)
+            );
+            let initial = core.destination_lookup.take().unwrap();
+            assert_eq!((initial.query_count, initial.matched_tokens), (1, 0));
+            assert_eq!(block_pool(&core).active_blocks(), 0);
+            activate(&mut core, warm);
+            let pass = async_step(&mut core, &mut now);
+            assert_eq!(pass.admissions[0].reused_input_tokens, 36);
+            assert_eq!(pass.output_signals[0].cached_tokens, Some(36));
+            let metrics = pass.fpm.unwrap();
+            assert_eq!(
+                (
+                    metrics.sum_prefill_tokens,
+                    metrics.num_decode_requests,
+                    core.sampled_prompt_tokens
+                ),
+                (0, 1, 1)
+            );
+            assert_eq!(core.kv_manager.grouped_inflight_need(), 0);
+            assert_eq!(core.kv_manager.grouped_copy_source_count(), 0);
+            assert_eq!(block_pool(&core).active_blocks(), 0);
+        }
+    }
+}
+
+#[test]
 fn destination_lookup_counts_every_retry_in_one_boundary() {
     let mut core = one_token_load_core("0.33.0", 16, 7, 1);
     let held = HandoffId::new(Uuid::from_u128(91003));

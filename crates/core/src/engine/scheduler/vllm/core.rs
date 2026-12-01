@@ -143,9 +143,19 @@ impl VllmRequestState {
             && self.sequence.num_allocated_tokens() + self.recompute_tokens >= prompt
     }
 
-    fn holds_destination_kv(&self) -> bool {
+    fn awaits_handoff_prefix_lookup(&self) -> bool {
+        // Linear handoffs already materialized the entire prompt. A grouped
+        // reservation with neither a read nor a hit retained only capacity.
+        self.is_decode_handoff
+            && self.num_preemptions == 0
+            && self.cached_prefix_tokens.is_none()
+            && !self.prompt_is_prebuilt()
+    }
+
+    fn owns_destination_capacity(&self) -> bool {
         self.prompt_is_prebuilt()
             || self.is_decode_handoff && self.sequence.lease.resident_block_count() > 0
+            || self.awaits_handoff_prefix_lookup()
     }
 
     fn debug_assert_invariants(&self, _uuid: Uuid) {
@@ -332,7 +342,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::holds_destination_kv)
+            .is_some_and(VllmRequestState::owns_destination_capacity)
         {
             self.materialized_waiting.push_back(uuid);
         }
@@ -390,7 +400,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::holds_destination_kv)
+            .is_some_and(VllmRequestState::owns_destination_capacity)
         {
             let materialized_index = self.insertion_index_for_waiting_order(
                 &self.materialized_waiting,
@@ -411,7 +421,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::holds_destination_kv)
+            .is_some_and(VllmRequestState::owns_destination_capacity)
         {
             self.materialized_waiting.push_front(uuid);
         }
@@ -486,7 +496,7 @@ impl SchedulerState {
         if self
             .requests
             .get(&uuid)
-            .is_some_and(VllmRequestState::holds_destination_kv)
+            .is_some_and(VllmRequestState::owns_destination_capacity)
         {
             self.materialized_waiting.push_front(uuid);
         }
@@ -522,7 +532,7 @@ impl SchedulerState {
                 || self
                     .requests
                     .get(uuid)
-                    .is_none_or(|request| !request.holds_destination_kv())
+                    .is_none_or(|request| !request.owns_destination_capacity())
         }) {
             self.materialized_waiting.pop_front();
         }
@@ -983,7 +993,7 @@ impl ReservedVllmDecode {
         let owner = request.sequence.lease.owner();
         let grouped = kv_manager.grouped_transfer().is_some();
         if grouped {
-            request.cached_prefix_tokens = Some(kv.grouped_local_prefix_tokens());
+            request.cached_prefix_tokens = kv.grouped_local_prefix_tokens();
         }
         kv_manager.activate_native_destination(
             owner,
@@ -1678,6 +1688,18 @@ impl VllmCore {
                     self.kv_manager.grouped().map(GroupedKvPool::capacity_bytes),
                 ) {
                     anyhow::bail!(message);
+                }
+                // A new request on an idle decode rank starts the next scheduler step.
+                // Its destination lookup precedes replay's next forward, but it already
+                // sees the state published in the completed step (v0.31 sched:603, :937,
+                // v0.32 :632, :967, v0.33 :746, :1127).
+                if mutation_now_ms
+                    .zip(self.last_pass_end_ms)
+                    .is_some_and(|(now, end)| now > end)
+                    && self.kv_manager.grouped_prefix_rules().is_some()
+                    && self.is_drained()
+                {
+                    self.kv_manager.begin_grouped_lookup_step();
                 }
                 self.pending_destinations.insert(uuid, handoff_id, request);
                 let mut effects =
@@ -3583,7 +3605,10 @@ impl VllmCore {
                     ) || !self
                         .kv_manager
                         .accepts_sequence_length(request.sequence.len()),
-                    match admission.stage_for(request.holds_destination_kv()) {
+                    match admission.stage_for(request.owns_destination_capacity()) {
+                        AdmissionStage::Materialized if request.awaits_handoff_prefix_lookup() => {
+                            AdmissionStage::FreshKv
+                        }
                         AdmissionStage::PendingDestinationHead if g1_owner.is_some() => {
                             AdmissionStage::FreshKv
                         }

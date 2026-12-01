@@ -199,6 +199,7 @@ def _merge_resources(
     source_references: bool = False,
     observation_format: str = "source_references_v2",
     old_projection: bool = False,
+    previous_layouts: bool = False,
     include_coverage: bool = True,
     include_class_groups: bool = True,
     include_selected_names: bool = True,
@@ -292,6 +293,7 @@ def _merge_resources(
                     kv_cache_bytes=resources.runtime_memory.kv_cache_bytes,
                     cache_groups=observation["cache_groups"],
                     old_projection=old_projection,
+                    previous_layouts=previous_layouts,
                     include_coverage=include_coverage,
                     include_class_groups=include_class_groups,
                     include_selected_names=include_selected_names,
@@ -342,6 +344,7 @@ def _finalized_resources(
     source_references: bool = False,
     observation_format: str = "source_references_v2",
     saved_manifest: dict[str, Any] | None = None,
+    previous_layouts: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The finalized resources in the source profile's cache layout, and the merged grouped measurements.
 
@@ -367,6 +370,7 @@ def _finalized_resources(
         manifest,
         source_references=source_references,
         observation_format=observation_format,
+        previous_layouts=previous_layouts,
         old_projection=bool(saved_workers) and all(_old_worker_projection(rows) for rows in saved_workers),
         include_coverage=not saved_workers
         or not all(_old_worker_projection(rows, ("backend_name_source",)) for rows in saved_workers),

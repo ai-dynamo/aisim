@@ -3023,9 +3023,13 @@ def test_grouped_push_uses_the_layout_broadcast_to_identified_tp_workers(version
             {"attempt_id": "other"},
             {"phase": None},
             {"dp_rank": None},
-            {"runtime": {}},
+            {"runtime": {}, "attempt_id": "other"},
         ):
             assert requirement(unrelated, compact=compact) is None
+        # The executor identity links this worker to the sibling's installed release.
+        assert "attention_backend" in requirement({"runtime": {}}, compact=compact)
+        assert requirement({"runtime": {}}, compact=compact, runtime_version=None) is None
+        assert requirement({"runtime": {}}, compact=compact, runtime_version="0.30.0") is None
 
 
 @pytest.mark.parametrize("form", ["raw", "compact", "historical"])

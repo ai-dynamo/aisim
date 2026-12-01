@@ -1444,11 +1444,12 @@ impl NixlIdentity {
         architecture: Option<&str>,
         kv_cache_bytes: Option<u64>,
         cache_groups: Option<&Value>,
+        previous_layouts: bool,
     ) -> Result<Value, AicError> {
         if let Some(records) = entry.as_array() {
-            if kv_cache_bytes.is_some() || cache_groups.is_some() {
+            if previous_layouts || kv_cache_bytes.is_some() || cache_groups.is_some() {
                 return Err(AicError::InvalidEngineConfig(
-                    "checking resource constraints requires an observation envelope".into(),
+                    "checking resource constraints or a previous layout projection requires an observation envelope".into(),
                 ));
             }
             return Self::compact_workers(records, architecture);
@@ -1462,7 +1463,7 @@ impl NixlIdentity {
         if let Some(groups) = cache_groups {
             identity.normalized_groups(groups)?;
         }
-        entry["artifacts"].as_array().ok_or_else(roster::invalid)?;
+        let artifacts = entry["artifacts"].as_array().ok_or_else(roster::invalid)?;
         identity.observation(entry, None, Capture::Full, false)?;
         if let (Some(selected), Some(measured)) = (
             cache_groups.and_then(Value::as_array),
@@ -1490,6 +1491,20 @@ impl NixlIdentity {
         {
             return Err(conflict("kv_cache_bytes"));
         }
+        if previous_layouts {
+            // Reproduce the v2 writer for byte comparisons against immutable source records.
+            // The semantic and resource checks above always use the current projection.
+            identity.workers = Self::project_workers(
+                artifacts
+                    .iter()
+                    .map(|a| &a["evidence"])
+                    .filter(|r| matches!(r["kind"].as_str(), Some("worker" | "scheduler"))),
+                architecture,
+                Some(entry),
+                identity.version.as_deref(),
+                true,
+            )?;
+        }
         Ok(serde_json::json!(identity.workers))
     }
 
@@ -1503,6 +1518,7 @@ impl NixlIdentity {
             architecture,
             None,
             None,
+            false,
         )?))
     }
 
@@ -1511,6 +1527,7 @@ impl NixlIdentity {
         architecture: Option<&str>,
         envelope: Option<&'a Value>,
         observed_version: Option<&str>,
+        previous_layouts: bool,
     ) -> Result<Vec<Worker>, AicError> {
         let source = envelope.filter(|entry| roster::identified_source(entry));
         let field = |row: &'a Value, key: &str| {
@@ -1583,7 +1600,11 @@ impl NixlIdentity {
             let installed = row["runtime"]["version"]
                 .as_str()
                 .filter(|s| known(s))
-                .or_else(|| engine.and_then(|id| versions.get(&id)?.as_deref()));
+                .or_else(|| {
+                    engine
+                        .filter(|_| !previous_layouts)
+                        .and_then(|id| versions.get(&id)?.as_deref())
+                });
             worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
@@ -1601,7 +1622,7 @@ impl NixlIdentity {
                 .or(row["backend_version"].as_str())
                 .or_else(|| source?["runtime"]["version"].as_str())
                 .or_else(|| source?["backend_version"].as_str())
-                .or(observed_version);
+                .or(observed_version.filter(|_| !previous_layouts));
             let key = engine.zip(version.filter(|v| {
                 matches!(
                     FpmRuntimeMemoryConfig::modeled_release(v),
@@ -1662,7 +1683,9 @@ impl NixlIdentity {
                 if let Some(layout) = key.and_then(|key| broadcasts.get(&key)) {
                     worker.gpu_cache_layout = Some(layout.clone());
                 }
-                worker.kv_cache_layout = worker.registration_layout();
+                if !previous_layouts {
+                    worker.kv_cache_layout = worker.registration_layout();
+                }
                 worker
             })
             .collect())
@@ -1756,12 +1779,7 @@ impl NixlIdentity {
                 .and_then(Value::as_str),
             "kv_cache_dtype",
         )?;
-        let dtype = FpmRuntimeMemoryConfig::initialized_model_dtype(
-            config
-                .pointer("/model_config/dtype")
-                .and_then(Value::as_str),
-        )?;
-        record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
+        self.record_dtype(&config["model_config"]["dtype"])?;
         let hma = config
             .pointer("/scheduler_config/disable_hybrid_kv_cache_manager")
             .and_then(Value::as_bool);
@@ -1783,13 +1801,16 @@ impl NixlIdentity {
         self.metadata.merge(&configured)
     }
 
-    fn memory(&mut self, data: &Value) -> Result<(), AicError> {
-        let value = &data["model_dtype"];
+    fn record_dtype(&mut self, value: &Value) -> Result<(), AicError> {
         if !value.is_null() && !value.is_string() {
             return Err(conflict("model_dtype"));
         }
         let dtype = FpmRuntimeMemoryConfig::initialized_model_dtype(value.as_str())?;
-        record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")?;
+        record(&mut self.model_dtype, dtype.as_deref(), "model_dtype")
+    }
+
+    fn memory(&mut self, data: &Value) -> Result<(), AicError> {
+        self.record_dtype(&data["model_dtype"])?;
         record(
             &mut self.version,
             data["runtime_framework_version"].as_str(),
@@ -1970,6 +1991,11 @@ impl NixlIdentity {
                         "invalid grouped worker observation: {e}"
                     ))
                 })?;
+                // Older compact writers saved the broadcast GPU layout after recording the
+                // worker's registration layout. Recover it from the stored transfer settings.
+                if worker.kv_cache_layout.is_none() {
+                    worker.kv_cache_layout = worker.registration_layout();
+                }
                 if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
                     return Err(roster::invalid());
                 }
@@ -2193,6 +2219,7 @@ impl NixlIdentity {
                 self.architecture.as_deref(),
                 Some(entry),
                 self.version.as_deref(),
+                false,
             )?);
         }
         let count = self.workers.len() - start;

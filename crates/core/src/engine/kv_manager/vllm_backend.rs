@@ -633,11 +633,17 @@ impl DestinationReservation {
 
     /// A complete local match includes its sub-block tail. A longer remote
     /// load replaces that tail, leaving only the block-aligned local prefix.
-    pub(crate) fn grouped_local_prefix_tokens(&self) -> usize {
-        self.grouped
+    pub(crate) fn grouped_local_prefix_tokens(&self) -> Option<usize> {
+        let load = self.grouped.as_ref()?;
+        if load
+            .lease
+            .block_lease
             .as_ref()
-            .and_then(|load| load.hit.as_ref())
-            .map_or(0, |hit| hit.tokens)
+            .is_some_and(|blocks| !blocks.allocated)
+        {
+            return None;
+        }
+        Some(load.hit.as_ref().map_or(0, |hit| hit.tokens))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1143,11 +1149,15 @@ impl VllmKvManager {
         if let Some(manager) = &mut self.state_cache {
             manager.begin_step(&mut self.pool);
         }
+        self.begin_grouped_lookup_step();
+        self.step = self.step.checked_add(1).expect("scheduler step overflow");
+        self.previous_pass_in_flight = false;
+    }
+
+    pub(crate) fn begin_grouped_lookup_step(&mut self) {
         if let Some(coordinator) = &mut self.grouped_prefix {
             coordinator.begin_step();
         }
-        self.step = self.step.checked_add(1).expect("scheduler step overflow");
-        self.previous_pass_in_flight = false;
     }
 
     /// Tell the manager if the processed token count of this step leaves out
@@ -2287,22 +2297,25 @@ impl VllmKvManager {
                 }
                 let mut block_lease = coordinator.new_lease();
                 block_lease.pending_local_hit = no_read && matched_tokens != 0;
-                if coordinator.pin_hit(pool, &mut block_lease, &hit).is_err() {
-                    return VllmAcquire::CapacityExhausted;
-                }
-                if !coordinator.allocate(
-                    pool,
-                    &mut block_lease,
-                    prompt,
-                    loaded,
-                    loaded,
-                    loaded,
-                    None,
-                ) {
-                    // Undo the pin, so that the hit blocks return to the
-                    // inactive LRU.
-                    coordinator.release_request(pool, &mut block_lease);
-                    return VllmAcquire::CapacityExhausted;
+                // An empty local resume has no KV to pin or transfer. Its first
+                // forward looks up the prefix after that step's state becomes visible.
+                if !no_read || loaded > 0 {
+                    if coordinator.pin_hit(pool, &mut block_lease, &hit).is_err() {
+                        return VllmAcquire::CapacityExhausted;
+                    }
+                    if !coordinator.allocate(
+                        pool,
+                        &mut block_lease,
+                        prompt,
+                        loaded,
+                        loaded,
+                        loaded,
+                        None,
+                    ) {
+                        // Return the pin to the inactive LRU.
+                        coordinator.release_request(pool, &mut block_lease);
+                        return VllmAcquire::CapacityExhausted;
+                    }
                 }
                 // The decode rank pulls only the full-attention blocks that
                 // it lacks (`nixl/pull_scheduler.py:149-156`). A transfer unit
@@ -2737,7 +2750,7 @@ impl VllmKvManager {
                 .expect("a block-mode reservation carries its blocks");
             // The block lease leaves the request lease for the call, which
             // reads the request's prefix hashes.
-            if !block_lease.pending_local_hit {
+            if block_lease.allocated && !block_lease.pending_local_hit {
                 coordinator.finalize(
                     grouped.block_pool_mut().expect("block mode"),
                     &mut block_lease,
