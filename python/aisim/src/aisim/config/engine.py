@@ -1110,6 +1110,9 @@ class EstimatorPolicyConfig(StrictModel):
     )
     @classmethod
     def _validate_linear_attention_backend(cls, value, info):
+        if value is None:
+            # An unset lane keeps SGLang's default; checking it needs no native runtime.
+            return None
         from aisim_core.sdk.config import normalize_linear_attention_backend
 
         return normalize_linear_attention_backend(value, info.field_name)
