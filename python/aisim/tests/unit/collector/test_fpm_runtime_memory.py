@@ -1234,10 +1234,12 @@ def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_r
         edited = json.loads(json.dumps(portable))
         if key == "backend_version":
             edited[key] = "0.33.0"
+            error = "vllm_version conflicts"
         else:
             edited[key].pop()
+            error = "worker roster"
         memory["provenance"] = json.dumps(edited)
-        with pytest.raises(ValueError, match="worker roster"):
+        with pytest.raises(ValueError, match=error):
             _runtime.observed_model_dtype(json.dumps(saved))
 
 
