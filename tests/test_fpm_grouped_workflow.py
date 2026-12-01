@@ -2705,20 +2705,24 @@ def test_grouped_pd_runtime_provenance_reaches_predict_and_search(
     path.write_text(yaml.safe_dump(raw))
     output = tmp_path / "prediction"
     args = ["predict", "-c", str(path), "--output-dir", str(output)]
-    search = SmartSearchConfig(
-        search_space=_pd_search(profile, root), workload=Workload(isl=128, osl=2, request_count=2, concurrency=1)
-    )
+
+    def branches():
+        search = SmartSearchConfig(
+            search_space=_pd_search(profile, root), workload=Workload(isl=128, osl=2, request_count=2, concurrency=1)
+        )
+        return enumerate_branches(search, max_seq_len=1024)
+
     if error:
         with pytest.raises(SystemExit) as rejected:
             cli.main(args)
         assert rejected.value.code == 2
         assert error in capsys.readouterr().err
         with pytest.raises(ValueError, match=error):
-            enumerate_branches(search, max_seq_len=1024)
+            branches()
     else:
         assert cli.main(args) == 0
         assert json.loads((output / "prediction.json").read_text())["completed_requests"] == 2
-        assert enumerate_branches(search, max_seq_len=1024)[0].parallel_configs
+        assert branches()[0].parallel_configs
 
 
 @pytest.mark.parametrize("observed_role", ["prefill", "decode"])
