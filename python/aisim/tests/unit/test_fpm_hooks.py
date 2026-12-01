@@ -536,6 +536,9 @@ def test_record_cli_records_a_live_zmq_stream(tmp_path):
     assert [json.loads(line)["sequence"] for line in out.read_text().splitlines()] == [0, 1, 2]
     summary = json.loads((tmp_path / "fpm.jsonl.summary.json").read_text())
     assert summary["messages"] == 3 and summary["gaps"] == []
+    # No host path or address in the sidecar: it is published with the capture.
+    assert summary["output"] == "fpm.jsonl" and summary["endpoint_scheme"] == "ipc"
+    assert str(tmp_path) not in json.dumps(summary)
 
 
 def test_sglang_hook_survives_speculative_decode_without_cpu_seq_lens(fake_sglang):
