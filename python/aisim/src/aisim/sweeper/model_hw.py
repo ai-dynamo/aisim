@@ -293,34 +293,28 @@ def parallel_configs_for(
                     grouped_shapes.add(shape)
         grouped_feasible = set()
         if grouped_shapes:
-            from .kv_estimate import estimate_grouped_cache_budget
+            from .kv_estimate import grouped_request_fits
 
             if nextn:
                 raise ValueError("grouped FPM cache requires replay without speculation")
             if fixed_tokens is not None:
                 raise ValueError("grouped FPM cache cannot use a fixed scalar token capacity")
             for shape in grouped_shapes:
-                try:
-                    budget = estimate_grouped_cache_budget(
-                        shape,
-                        model_name=model_name,
-                        hardware_sku=hardware_sku,
-                        backend=backend,
-                        backend_version=backend_version,
-                        systems_paths=systems_paths,
-                        fpm_profile=fpm_profile,
-                        worker_type=profile_role,
-                        context_length=role_seq_len,
-                        max_num_tokens=role_tokens,
-                        max_batch_size=role_batch,
-                        memory_fraction=role_memory,
-                        model_controls=model_controls,
-                    )
-                except ValueError as exc:
-                    if "no KV budget" in str(exc):
-                        continue
-                    raise
-                if budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]:
+                if grouped_request_fits(
+                    shape,
+                    model_name=model_name,
+                    hardware_sku=hardware_sku,
+                    backend=backend,
+                    backend_version=backend_version,
+                    systems_paths=systems_paths,
+                    fpm_profile=fpm_profile,
+                    worker_type=profile_role,
+                    context_length=role_seq_len,
+                    max_num_tokens=role_tokens,
+                    max_batch_size=role_batch,
+                    memory_fraction=role_memory,
+                    model_controls=model_controls,
+                ):
                     grouped_feasible.add(shape)
             shapes = [shape for shape in shapes if shape not in grouped_shapes]
         if fixed_tokens is not None:
@@ -377,9 +371,9 @@ def _profile_parallel_configs(
     candidate_configs: list[ReplicaParallelConfig] | list[DisaggParallelConfig] | None = None,
     kv_transfer=None,
     validate_transfer: bool = True,
-    filter_missing_transfer: bool = False,
     require_pinned_pairs: bool = False,
     filter_warm_aggregate: bool = False,
+    skip_missing_transfer=False,
     validate_grouped_role=None,
     replica_counts: Callable[[str, ParallelShape, int, int | None], Sequence[int]] | None = None,
 ):
@@ -389,6 +383,7 @@ def _profile_parallel_configs(
         GroupedTransferEvidenceError,
         grouped_pd_observation,
         grouped_pd_pair_requirement,
+        grouped_pd_transfer_evidence,
         grouped_pd_transfer_geometry,
         grouped_pd_transfer_requirements,
         grouped_prefix_caching_requirements,
@@ -417,7 +412,7 @@ def _profile_parallel_configs(
         # Selected model objects live for this enumeration; replicas and peer choices share their identity.
         key = role, id(deployment)
         if key not in observations:
-            observations[key] = grouped_pd_observation(role, deployment, profile.architecture)
+            observations[key] = grouped_pd_observation(role, deployment, profile.architecture, profile.model)
         return observations[key]
 
     first_prefix_error = None
@@ -546,24 +541,22 @@ def _profile_parallel_configs(
                 validate_role("prefill", prefill_shape)
                 validate_role("decode", decode_shape)
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
-            # Evaluate both roles: missing warm evidence cannot hide corrupt input.
-            supported = [supports_prefix(error) for error in errors]
+            # Check both roles even if missing warm evidence excludes the first.
+            prefill_available, decode_available = map(supports_prefix, errors)
             try:
                 if validate_transfer:
                     grouped_pd_transfer_requirements(
                         prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
                     )
                 else:
-                    # Pair compatibility was checked by SearchSpace validation.
-                    # Retain the missing-evidence filter during enumeration.
-                    grouped_pd_transfer_geometry(prefill, backend_version=backend_version)
+                    grouped_pd_transfer_evidence(prefill.resources.cache_groups)
             except GroupedTransferEvidenceError as error:
-                if require_pinned_pairs or not filter_missing_transfer:
+                if require_pinned_pairs or not skip_missing_transfer:
                     raise
                 transfer_error = transfer_error or error
                 requirements[str(error)] = None
                 return False
-            if not all(supported):
+            if not prefill_available or not decode_available:
                 return False
             for role, deployment, warm in zip(("prefill", "decode"), (prefill, decode), prefix_caching, strict=True):
                 if warm:

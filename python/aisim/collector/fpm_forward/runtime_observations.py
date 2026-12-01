@@ -722,10 +722,10 @@ def _layer_views(
     tokens = spec.get("tokens_per_state")
     if spec.get("spec_type") == _MAMBA_SPEC:
         expected = (block, 0) if group_kernel == block else None
-    elif type(tokens) is not int or tokens <= 1:
-        expected = (group_kernel, 0)
-    else:
+    elif kernel == (group_kernel, 0) or runtime_memory._kernel_state_count(tokens, 1) == 0:
         expected = kernel
+    else:
+        expected = (group_kernel, 0)
     if expected != kernel or any(
         (view.get("kernel_block_size_tokens"), view["kernel_block_stride"]) != kernel for view in entries
     ):
@@ -737,6 +737,25 @@ def _layer_views(
         kernel = _positive(view.get("kernel_block_size_tokens"), "kernel block tokens")
         stride = _nonnegative(view["kernel_block_stride"], "kernel block stride")
         ratio = block // kernel
+        layer = group.get("layer_classes", {}).get(name)
+        # Stock indexers squeeze the head axis in [B, H, N, C] only when H is one.
+        if (layer, spec.get("cache_role")) in {
+            ("vllm.model_executor.layers.attention.mla_attention.MLAAttention", "SPARSE"),
+            ("vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache", "INDEXER"),
+            ("vllm.models.glm5next.common.attention.Glm5NextIndexerCache", "INDEXER"),
+        } and spec.get("spec_type") == _MLA_SPEC:
+            if len(entries) != 1 or len(shape) != 3 or shape[1] != runtime_memory._kernel_state_count(tokens, kernel):
+                raise ValueError(f"layer view shape contradicts its sparse MLA kernel states: {name}")
+        elif (
+            layer == "vllm.models.glm5next.common.attention.Glm5NextTailCache"
+            and spec.get("spec_type") == _RING_SPEC
+            and (
+                len(entries) != 1
+                or len(shape) != 4
+                or (shape[1], shape[2]) != (2, runtime_memory._kernel_state_count(tokens, kernel))
+            )
+        ):
+            raise ValueError(f"layer view shape contradicts its tail-cache kernel states: {name}")
         if view.get("block_axis") != 0 or block % kernel:
             raise ValueError("kernel tensor block coverage contradicts pool block geometry")
         if stride and stride < ratio:
@@ -1190,27 +1209,35 @@ def _validate_raw_cache(worker: dict[str, Any]) -> None:
         raise ValueError("raw cache allocation plan must be a list of allocations")
     if any(row.get("host_resident", False) is not False for row in rows):
         raise ValueError("raw cache allocation contradicts GPU placement")
-    if (
-        not complete_plan
-        and not any("layer_specs" in group for group in cache["groups"])
-        and not any("layers" in row for row in cache["tensor_allocations"])
-        and not any("layers" in row for row in rows)
-    ):
-        # Older shared-slot writers omit layer lists from both plans.
+    layered = (
+        complete_plan
+        or any("layer_specs" in group for group in cache["groups"])
+        or any("layers" in row for row in (*cache["tensor_allocations"], *rows))
+    )
+    # Original shared-slot observers could emit an empty raw plan when no allocations were captured.
+    if not layered and not rows:
         return
-    unmatched = {tuple(row["layers"]): row for row in cache["tensor_allocations"] if "layers" in row}
+    owner, other = ("layers", "shared_by") if layered else ("shared_by", "layers")
+    # shared_by lists aliases of one allocation; only layers has a physical position for each name.
+    owner_key = tuple if layered else frozenset
+    unmatched = {owner_key(row[owner]): row for row in cache["tensor_allocations"] if owner in row}
     fields = ("offset", "layer_stride", "block_stride", "size")
     anonymous = []
     for raw in rows:
-        if "shared_by" in raw or any(type(raw[field]) is not int for field in fields if field in raw):
+        if other in raw or any(type(raw[field]) is not int for field in fields if field in raw):
             raise ValueError("raw cache allocation has invalid layer-strided geometry")
-        if "layers" not in raw and not complete_plan:
-            anonymous.append({field: raw[field] for field in fields if field in raw})
+        if owner not in raw and not complete_plan:
+            projection = {field: raw[field] for field in fields if field in raw}
+            if not projection:
+                raise ValueError("raw cache allocation lacks names or comparable geometry")
+            anonymous.append(projection)
             continue
-        names = raw.get("layers")
-        if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        names = raw.get(owner)
+        if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
             raise ValueError("raw cache allocation lacks a valid layer list")
-        bound = unmatched.pop(tuple(names), None)
+        if len(set(names)) != len(names):
+            raise ValueError("raw cache allocation repeats a layer name")
+        bound = unmatched.pop(owner_key(names), None)
         if bound is None or any(
             raw.get(field) != bound.get(field) for field in fields if complete_plan or field in raw
         ):
@@ -1228,7 +1255,7 @@ def _anonymous_allocations_match(raw: list[dict], bound: list[dict]) -> bool:
     if all(row.keys() == raw[0].keys() for row in raw):
         # The default _raw_cache(config) writer projects the same scalar fields from every row.
         return Counter(tuple(row[key] for key in fields) for row in raw) == Counter(
-            tuple(row[key] for key in fields) for row in bound
+            tuple(row.get(key) for key in fields) for row in bound
         )
     # Different projections can overlap. Reassign earlier matches along an augmenting path
     # so a raw row's position never decides whether the saved allocation is valid.
@@ -1241,7 +1268,7 @@ def _anonymous_allocations_match(raw: list[dict], bound: list[dict]) -> bool:
         while queue and free is None:
             left = queue.popleft()
             for right, row in enumerate(bound):
-                if right in parent or any(row[key] != value for key, value in raw[left].items()):
+                if right in parent or any(row.get(key) != value for key, value in raw[left].items()):
                     continue
                 parent[right] = left
                 if right not in owners:

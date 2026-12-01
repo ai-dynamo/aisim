@@ -182,7 +182,13 @@ impl ReplayRoleConfig {
         );
         // Injected providers may omit identity fields. Use the rank's geometry for
         // those defaults; parse recorded sizes and their aliases with the FPM types.
-        let model = timing_alias(config, "model", "model_path")?.and_then(Value::as_str);
+        let model = timing_alias(config, "model", "model_path")?
+            .map(|value| {
+                value
+                    .as_str()
+                    .context("grouped timing model must be a string")
+            })
+            .transpose()?;
         let mut selector = serde_json::json!({
             "model": model.unwrap_or_default(), "system": config["system"].as_str().unwrap_or_default(),
             "backend": config.get("backend").cloned().unwrap_or_else(|| "vllm".into()), "worker_type": role,
@@ -279,9 +285,8 @@ impl ReplayRoleConfig {
             }
             Ok(declared.or(observed).map(str::to_owned))
         };
-        let model_dtype = config["model_dtype"]
-            .as_str()
-            .and_then(FpmRuntimeMemoryConfig::normalize_model_dtype);
+        let model_dtype =
+            FpmRuntimeMemoryConfig::observed_model_dtype(config["model_dtype"].as_str())?;
         let mut observed = NixlIdentity::observed_for_phase(
             memory.and_then(|m| m["model_dtype"].as_str()),
             memory
@@ -306,19 +311,15 @@ impl ReplayRoleConfig {
                     } else {
                         ensure!(
                             rank as u64 <= recorded,
-                            "grouped resource envelope permits at most rank-local {key}={recorded}, replay rank has {rank}"
+                            "grouped replay rank exceeds declared {key}={recorded}, replay rank has {rank}"
                         );
                     }
                 }
             }
         }
-        if let Some(memory) = memory {
-            if let Some(bytes) = memory["kv_cache_bytes"].as_u64() {
-                ensure!(
-                    self.rank.kv_cache_capacity_bytes == Some(bytes),
-                    "grouped replay kv_cache_capacity_bytes must match runtime memory kv_cache_bytes={bytes}"
-                );
-            }
+        if let (Some(memory), Some(resources)) =
+            (memory, deployment.and_then(|d| d.get("resources")))
+        {
             if let Some(limit) = memory["max_model_len"].as_u64() {
                 ensure!(
                     self.rank
@@ -327,11 +328,23 @@ impl ReplayRoleConfig {
                     "grouped replay rank max_model_len exceeds runtime memory max_model_len={limit}"
                 );
             }
+            if let Some(value) = memory.get("kv_cache_bytes") {
+                let recorded = value
+                    .as_u64()
+                    .filter(|bytes| FpmRuntimeMemoryConfig::KV_CACHE_BYTE_RANGE.contains(bytes))
+                    .context(
+                        "runtime memory kv_cache_bytes must be a positive integer at most 2**53",
+                    )?;
+                ensure!(
+                    self.rank.kv_cache_capacity_bytes == Some(recorded),
+                    "grouped replay rank kv_cache_capacity_bytes must match runtime memory kv_cache_bytes={recorded}"
+                );
+            }
             observed.selected_memory(
                 memory,
                 Some((
-                    Some(self.rank.max_num_batched_tokens as u64),
-                    Some(self.rank.max_num_seqs as u64),
+                    resources["max_num_tokens"].as_u64(),
+                    resources["max_batch_size"].as_u64(),
                 )),
             )?;
         }
@@ -357,7 +370,7 @@ impl ReplayRoleConfig {
             config["attention_backend"].as_str(),
             deployment.and_then(|d| d["attention_backend"].as_str()),
         )?;
-        let mut labels = NixlIdentity {
+        let labels = NixlIdentity {
             model: model.map(str::to_owned),
             kv_cache_dtype: source(
                 "kv_cache_dtype",
@@ -370,6 +383,7 @@ impl ReplayRoleConfig {
             model_dtype,
             ..NixlIdentity::default()
         };
+        observed.check_declared_model(model)?;
         observed.model_dtype = source(
             "model_dtype",
             labels.model_dtype.as_deref(),
@@ -383,20 +397,6 @@ impl ReplayRoleConfig {
             memory.and_then(|m| m["runtime_framework_version"].as_str()),
             self.rank.enable_prefix_caching,
         )?;
-        // Compare effective physical precision even when one role has only
-        // declarations and its peer has only an initialized-worker receipt.
-        let precision = labels
-            .kv_cache_dtype
-            .as_deref()
-            .or(observed.kv_cache_dtype.as_deref());
-        labels.kv_cache_dtype = precision.and_then(|value| {
-            if value.eq_ignore_ascii_case("auto") {
-                observed.model_dtype.clone()
-            } else {
-                FpmRuntimeMemoryConfig::normalize_model_dtype(value)
-                    .or_else(|| Some(value.to_owned()))
-            }
-        });
         Ok([labels, observed])
     }
 }
@@ -520,9 +520,8 @@ impl ReplayEngineConfig {
                         "state_cache must be set on both prefill and decode roles".to_string(),
                     ));
                 }
-                // A grouped rank counts the handoff in full-attention blocks of
-                // its groups and a linear rank in tokens, so both roles need
-                // the same groups. Two linear roles have none.
+                // Both roles must price the same cache representation. Grouped
+                // ranks report payload bytes and linear ranks report tokens.
                 if prefill.kv_cache_groups != decode.kv_cache_groups {
                     return Err(ReplayError::InvalidSpec(
                         "kv_cache_groups must be identical on the prefill and decode roles"
@@ -1025,6 +1024,17 @@ pub fn run_engine_handoff_conformance(
     factory: ReplayEngineFactory,
     request: DirectRequest,
 ) -> ReplayResult<crate::replay::NormalizedHandoffConformance> {
+    if [config.prefill.as_ref(), config.decode.as_ref()]
+        .into_iter()
+        .map(|role| role.map_or(&config.rank, |worker| &worker.rank))
+        .any(|rank| !rank.kv_cache_groups.is_empty())
+    {
+        config.validate_topology(&ReplayTopology::Disaggregated {
+            prefill: Default::default(),
+            decode: Default::default(),
+            handoff_latency_ms: 0.0,
+        })?;
+    }
     let prefill_factory = factory.role_factory(&config, WorkerStage::Prefill, true)?;
     let decode_factory = factory.role_factory(&config, WorkerStage::Decode, true)?;
     let backend = prefill_factory.backend();
@@ -1202,6 +1212,20 @@ mod disaggregated_tests {
             config.decode = role(timing);
             config.validate_topology(&topology).unwrap();
         }
+        for field in ["model", "model_path"] {
+            for id in [serde_json::json!(123), serde_json::json!([])] {
+                config.decode = role(aic(serde_json::json!({field:id})));
+                assert!(
+                    config
+                        .validate_topology(&topology)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("model must be a string")
+                );
+            }
+            config.decode = role(aic(serde_json::json!({field:null})));
+            config.validate_topology(&topology).unwrap();
+        }
         config.decode = role(aic(serde_json::json!({"model":"org/model"})));
         assert!(
             config
@@ -1210,6 +1234,13 @@ mod disaggregated_tests {
                 .to_string()
                 .contains("require matching model")
         );
+        let err = run_engine_handoff_conformance(
+            config.clone(),
+            ReplayEngineFactory::new(),
+            DirectRequest::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("require matching model"));
         for role in [&mut config.prefill, &mut config.decode] {
             role.as_mut().unwrap().rank.kv_cache_groups.clear();
         }
@@ -1244,11 +1275,37 @@ mod disaggregated_tests {
                 .completed_requests,
             1
         );
+        // An injected timing model may carry only a precision label on one
+        // role and a sparse worker receipt on its peer. Check their wire dtype.
+        for (declared, observed) in [("prefill", "decode"), ("decode", "prefill")] {
+            let mut paired = spec.clone();
+            let config = &mut paired.engine[observed]["rank"]["timing_model"]["config"];
+            let memory =
+                &mut config["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"];
+            memory["provenance"] = json!(json!({"runtime_settings": {
+                "cache_config": {"cache_dtype": "auto"}, "model_config": {"dtype": "torch.bfloat16"}
+            }}).to_string());
+            for (dtype, matches) in [("bfloat16", true), ("fp8", false)] {
+                paired.engine[declared]["rank"]["timing_model"]["config"]["kvcache_quant_mode"] =
+                    json!(dtype);
+                let result = run_engine_replay_with_timing(paired.clone(), timing.clone());
+                if matches {
+                    assert_eq!(result.unwrap().request_counts.completed_requests, 1);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("matching kv_cache_dtype")
+                    );
+                }
+            }
+        }
         for (field, value, expected) in [
+            ("kv_cache_capacity_bytes", 4096, "kv_cache_bytes"),
             ("max_num_seqs", 64, "max_batch_size"),
             ("max_num_batched_tokens", 256, "max_num_tokens"),
             ("max_model_len", 256, "max_model_len"),
-            ("kv_cache_capacity_bytes", 4096, "kv_cache_capacity_bytes"),
         ] {
             for phase in ["prefill", "decode"] {
                 let mut changed = spec.clone();
@@ -1256,6 +1313,55 @@ mod disaggregated_tests {
                 let err = run_engine_replay_with_timing(changed, timing.clone()).unwrap_err();
                 assert!(err.to_string().contains(expected), "{err}");
             }
+        }
+        for phase in ["prefill", "decode"] {
+            let mut changed = spec.clone();
+            let memory =
+                "/rank/timing_model/config/fpm_profile/deployments/0/resources/runtime_memory";
+            changed.engine[phase]
+                .pointer_mut(memory)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("kv_cache_bytes");
+            assert_eq!(
+                run_engine_replay_with_timing(changed.clone(), timing.clone())
+                    .unwrap()
+                    .request_counts
+                    .completed_requests,
+                1,
+            );
+            for value in [
+                json!("2048"),
+                json!(2048.0),
+                json!(2048.25),
+                json!(-1),
+                json!(true),
+                json!(null),
+                json!(0),
+                json!((1_u64 << 53) + 1),
+            ] {
+                changed.engine[phase].pointer_mut(memory).unwrap()["kv_cache_bytes"] =
+                    value.clone();
+                let error =
+                    run_engine_replay_with_timing(changed.clone(), timing.clone()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("kv_cache_bytes must be a positive integer"),
+                    "{phase} {value}: {error}"
+                );
+            }
+            // An exact upper-bound allocation is well typed and reaches the rank comparison.
+            changed.engine[phase].pointer_mut(memory).unwrap()["kv_cache_bytes"] =
+                json!(1_u64 << 53);
+            let error = run_engine_replay_with_timing(changed, timing.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must match runtime memory kv_cache_bytes="),
+                "{error}"
+            );
         }
     }
 
@@ -1311,16 +1417,99 @@ mod disaggregated_tests {
         };
         let a = declared.grouped_transfer_identity().unwrap();
         let b = observed.grouped_transfer_identity().unwrap();
-        assert_eq!(a[0].mismatch(&b[0]).unwrap().0, "kv_cache_dtype");
+        assert_eq!(a[1].mismatch(&b[1]).unwrap().0, "kv_cache_dtype");
         let TimingModelConfig::External { config, .. } = &mut declared.rank.timing_model else {
             unreachable!()
         };
         config["kv_cache_dtype"] = "bf16".into();
         assert!(
-            declared.grouped_transfer_identity().unwrap()[0]
-                .mismatch(&b[0])
+            declared.grouped_transfer_identity().unwrap()[1]
+                .mismatch(&b[1])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn grouped_injected_replay_checks_declared_scheduler_limits() {
+        use serde_json::json;
+        let groups = json!([{"name":"full","kind":"attention","num_layers":1,"block_size_tokens":4,
+            "page_size_bytes":64,"prefix_cacheable":true,"transfer_bytes_per_block":64}]);
+        let role = |phase| {
+            json!({"rank":{"worker_type":phase,"vllm_version":"0.33.0",
+            "enable_prefix_caching":false,"max_num_batched_tokens":128,"max_num_seqs":32,
+            "max_model_len":64,"kv_cache_groups":groups,"kv_cache_capacity_bytes":2048,
+            "timing_model":{"type":"external","provider":"ais","config":{
+                "system":"gpu","backend":"vllm","backend_version":"0.33.0","model_path":"org/Model",
+                "fpm_profile":{"model":"org/Model","deployments":[{"system":"gpu","backend":"vllm",
+                    "backend_version":"0.33.0","worker_type":phase,"tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                    "resources":{"cache_layout":"grouped","cache_groups":groups,"max_num_tokens":128,"max_batch_size":32}}]}}}}})
+        };
+        let spec: ReplaySpec = serde_json::from_value(json!({"topology":{"kind":"disaggregated",
+            "prefill":{"initial_workers":1},"decode":{"initial_workers":1}},
+            "engine":{"prefill":role("prefill"),"decode":role("decode")},
+            "requests":[{"id":"one","arrival_time_ms":0.0,"input_tokens":4,"output_tokens":2}]}))
+        .unwrap();
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for phase in ["prefill", "decode"] {
+            for (field, limit, small) in [
+                ("max_num_seqs", 32, 16),
+                ("max_num_batched_tokens", 128, 64),
+            ] {
+                for value in [small, limit, limit * 2] {
+                    let mut changed = spec.clone();
+                    changed.engine[phase]["rank"][field] = json!(value);
+                    let result = run_engine_replay_with_timing(changed, timing.clone());
+                    if value > limit {
+                        assert!(result.is_err(), "accepted {phase} {field}={value}");
+                    } else {
+                        assert_eq!(result.unwrap().request_counts.completed_requests, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_injected_timing_binds_its_model_to_the_local_observation() {
+        use serde_json::json;
+        for stage in ["prefill", "decode"] {
+            let declared = "example/Model";
+            let revision = "a".repeat(40);
+            let snapshot = format!("/models/models--example--Model/snapshots/{revision}");
+            let mounted = json!({"identity":{"model":declared},"deployment":{"executor":"kubernetes","model_cache":"cache:/mnt:models/checkpoint"}});
+            let repository = json!({"identity":{"model":declared,"model_revision":revision}});
+            for (actual, launch, accepted) in [
+                (declared, Value::Null, true),
+                ("example/model", Value::Null, false),
+                ("/mnt/models/checkpoint", mounted.clone(), true),
+                ("/mnt/other", mounted, false),
+                (snapshot.as_str(), repository.clone(), true),
+                (
+                    "/models/models--other--Model/snapshots/bad",
+                    repository,
+                    false,
+                ),
+            ] {
+                let mut role = ReplayRoleConfig::default();
+                role.rank.worker_type = if stage == "prefill" {
+                    WorkerType::Prefill
+                } else {
+                    WorkerType::Decode
+                };
+                role.rank.enable_prefix_caching = false;
+                role.rank.timing_model = TimingModelConfig::External {
+                    provider: "ais".into(),
+                    config: json!({
+                    "model_path":declared,"system":"gpu","backend":"vllm","backend_version":"0.33.0","worker_type":stage,
+                    "fpm_profile":{"model":declared,"deployments":[{"system":"gpu","backend":"vllm","backend_version":"0.33.0",
+                        "worker_type":stage,"tp":1,"pp":1,"dp":1,"moe_tp":1,"moe_ep":1,
+                        "resources":{"cache_layout":"grouped","runtime_memory":{"provenance":json!({
+                            "launch":launch,"runtime_settings":{"model_config":{"model":actual}}}).to_string()}}}]}}),
+                };
+                let result = role.grouped_transfer_identity();
+                assert_eq!(result.is_ok(), accepted, "{stage}: {actual}");
+            }
+        }
     }
 
     #[test]

@@ -88,8 +88,6 @@ pub enum SchedulerLifecycleEvent {
         handoff_id: HandoffId,
         request_id: Uuid,
         transferable_prompt_tokens: usize,
-        full_local_hit: bool,
-        retained_window_bytes: Option<u64>,
     },
     TtftMilestone {
         request_id: Uuid,

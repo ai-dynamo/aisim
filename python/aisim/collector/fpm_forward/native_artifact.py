@@ -56,7 +56,7 @@ PRODUCER_RECEIPT_FILENAME = "producer-receipt.json"
 
 
 class _InvalidGlmMeasurement(ValueError):
-    """The retained GLM measurement contradicts its raw evidence."""
+    """The retained GLM measurement contradicts its raw evidence or the accepted deployment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1689,6 +1689,12 @@ def _validate_glm_provenance(
         raise lacks("serving_config.block_size")
     if serving.get("need_mamba_block_aligned_split") is not True:
         raise lacks("serving_config.need_mamba_block_aligned_split")
+    hash_error = None
+    if expected_hash_block is not None and block != expected_hash_block:
+        hash_error = (
+            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
+            f"expected {expected_hash_block}, found {block}: {path}"
+        )
     # The producer record must be the one that the supported producer writes, field by field and with the same JSON
     # types. A field that the record lacks or adds is refused too.
     producer = payload.get("producer")
@@ -1756,12 +1762,9 @@ def _validate_glm_provenance(
                     context_limit=context_limit or MAX_CONTEXT,
                 )
             except ValueError as error:
-                raise _InvalidGlmMeasurement(str(error)) from error
-    if expected_hash_block is not None and block != expected_hash_block:
-        raise ValueError(
-            f"native GLM-5.3-Flash serving_config.hash_block_size differs from the accepted deployment: "
-            f"expected {expected_hash_block}, found {block}: {path}"
-        )
+                raise _InvalidGlmMeasurement(f"{hash_error}. {error}" if hash_error else str(error)) from error
+    if hash_error:
+        raise _InvalidGlmMeasurement(hash_error)
     for row in payload["results"]:
         point = row["point"]
         if not _is_hex(row.get("repetition_evidence_sha256"), 64):
@@ -2228,13 +2231,14 @@ def validate_native_collection(
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
     )
-    producer_digests = (
-        _producer_receipt(cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id)
-        if _glm_contract(cell)
-        else None
-    )
-    memory = deployment.resources.runtime_memory if deployment is not None else None
-    expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
+    producer_digests = None
+    expected_hash_block = None
+    if _glm_contract(cell):
+        producer_digests = _producer_receipt(
+            cell, raw_root, plan_sha256=collector_plan_sha256, attempt_id=collector_attempt_id
+        )
+        memory = deployment.resources.runtime_memory if deployment is not None else None
+        expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None

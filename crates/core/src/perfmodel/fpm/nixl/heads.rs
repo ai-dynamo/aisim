@@ -608,9 +608,18 @@ pub(super) fn checkpoint(
     // An omitted override table is different from an explicitly empty one:
     // a historical writer may not have captured the serving overrides.
     let overrides = model.get("hf_overrides").filter(|v| v.is_object())?;
-    if model["hf_config"].is_object()
-        && !overrides["model_type"].is_string()
-        && !overrides["auto_map"].is_object()
+    let captured = &model["hf_config"];
+    // The stock loader's default is trust_remote_code=false. Reapplying an empty recorded
+    // map to its initialized config cannot change which class supplied the geometry.
+    let unchanged_stock_map = model["trust_remote_code"] != true
+        && overrides["auto_map"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && overrides["auto_map"] == captured["auto_map"];
+    if captured.is_object()
+        && (!overrides["model_type"].is_string()
+            || overrides["model_type"] == captured["model_type"])
+        && (!overrides["auto_map"].is_object() || unchanged_stock_map)
     {
         return None;
     }
@@ -625,6 +634,8 @@ pub(super) fn checkpoint(
     }
     // The same content-bound reference is used by many ranks and search candidates.
     // Keep only serving geometry, and revalidate when the referenced file changes.
+    const WRONG_DIGEST: &str =
+        "grouped checkpoint config digest does not match its recorded SHA-256";
     type Geometry = Result<std::sync::Arc<Value>, &'static str>;
     static SCOPES: LazyLock<Cache<CheckpointKey, Option<Geometry>>> =
         LazyLock::new(|| Cache::new(128));
@@ -652,7 +663,9 @@ pub(super) fn checkpoint(
             let mut hash = Sha256::new();
             std::io::copy(&mut file, &mut hash)?;
             if format!("{:x}", hash.finalize()) != digest {
-                return Ok(None);
+                // An archived path may be unavailable. An available file with the wrong digest
+                // cannot supply the recorded checkpoint geometry.
+                return Ok(Some(Err(WRONG_DIGEST)));
             }
             file.rewind()?;
             let reader = CheckpointReader {
@@ -667,7 +680,7 @@ pub(super) fn checkpoint(
                 return Ok(None);
             }
             let Some(mut config) = config.filter(Value::is_object) else {
-                return Ok(None);
+                return Ok(Some(Err("content-bound checkpoint must be a JSON object")));
             };
             // The loaded RWConfig rejects constructor kwargs for these read-only properties.
             if (rw_substitution || refined_web(&config))
@@ -690,6 +703,15 @@ pub(super) fn checkpoint(
         .flatten()?;
     let saved = match saved {
         Ok(fields) => fields,
+        // An initialized converter already supplies the handshake geometry. A verified
+        // checkpoint may add physical layer details, but a replacement cannot supply them.
+        Err(WRONG_DIGEST)
+            if ["head_size", "total_num_kv_heads", "total_num_hidden_layers"]
+                .iter()
+                .all(|key| model["model_arch_config"][key].is_u64()) =>
+        {
+            return None;
+        }
         Err(message) => return Some(Err(AicError::InvalidEngineConfig(message.into()))),
     };
     let decoder = stock_decoder(&saved, stock_only);
@@ -1314,8 +1336,16 @@ impl UniformAttention {
                 None
             }
         };
+        let num_kv_heads = self.heads.num_kv_heads.and_then(local);
+        if self.heads.num_kv_heads.is_some() && num_kv_heads.is_none() {
+            // This exact count can neither shard nor replicate on these ranks.
+            return Some(HeadGeometry {
+                possible_heads: Some(BTreeSet::new()),
+                ..Default::default()
+            });
+        }
         Some(HeadGeometry {
-            num_kv_heads: self.heads.num_kv_heads.and_then(local),
+            num_kv_heads,
             possible_heads: self.heads.possible_heads.as_ref().map(|values| {
                 values
                     .iter()

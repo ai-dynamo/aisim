@@ -62,17 +62,19 @@ pub enum TransferTimingMode {
 /// The Replayer combines it with the destination's missing-token observation
 /// and schedules the virtual transfer completion.
 ///
-/// A grouped KV source counts in units of one full-attention block.
-/// `full_prompt_tokens` is then the number of such blocks of the transferred
-/// prompt. `kv_bytes_per_token` is the payload of one block, summed over the
-/// full-attention groups. `state_bytes` is every fixed byte of the request.
+/// A linear KV source reports prompt tokens and bytes per token, with any
+/// fixed per-request contribution in `state_bytes`. A grouped KV source
+/// reports the total transfer payload in bytes in `full_prompt_tokens`,
+/// including state. It sets `kv_bytes_per_token` to `Some(1)` and
+/// `state_bytes` to zero. The destination reports its missing footprint
+/// in the same units as the source.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HandoffTransferTiming {
     /// Which prompt footprint contributes to transfer time.
     pub mode: TransferTimingMode,
-    /// Full source prompt length.
+    /// Full source footprint: tokens for a linear cache, bytes for a grouped cache.
     pub full_prompt_tokens: usize,
-    /// Modeled KV bytes occupied by one prompt token.
+    /// Modeled bytes per unit of the reported footprint; one for a grouped cache.
     pub kv_bytes_per_token: Option<usize>,
     /// Bytes sent once per request whatever the prompt footprint, such as one
     /// recurrent-state copy. Zero for token-only KV.

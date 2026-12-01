@@ -115,6 +115,16 @@ def estimate_grouped_cache_budget(
     )
 
 
+def grouped_request_fits(shape: ParallelShape, **settings) -> bool:
+    try:
+        budget = estimate_grouped_cache_budget(shape, **settings)
+    except ValueError as exc:
+        if "no KV budget" in str(exc):
+            return False
+        raise
+    return budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]
+
+
 def resolve_backend_version(
     hardware_sku: str,
     backend: str,

@@ -958,7 +958,7 @@ fn grouped_destination_reuses_the_full_attention_lookup_when_state_hits_deeper()
 }
 
 #[test]
-fn warm_destination_window_retains_a_compact_overlapping_hit() {
+fn warm_destination_window_looks_up_only_the_common_hit() {
     let groups = [attention("window", 4, Some(4))];
     let coordinator = with_limits(rules(&groups, 4));
     let mut kv = kv_pool(&groups, 3);
@@ -975,12 +975,11 @@ fn warm_destination_window_retains_a_compact_overlapping_hit() {
         destination.per_group,
         [GroupHitBlocks::Window {
             first: end / 4 - 1,
-            keys: vec![last]
+            keys: vec![Some(last)]
         }]
     );
-    // The common hit and the retained suffix each probe one page. Storage
-    // stays bounded by the window rather than the million-token prefix.
-    assert_eq!(pool.key_probes.get(), 2);
+    // Retain the lone live page without materializing the skipped prefix.
+    assert_eq!(pool.key_probes.get(), 1);
 
     let source = coordinator.find_longest_hit(pool, &request, end + 1);
     assert_eq!((source.tokens, source.junction_tokens), (end, 0));
@@ -990,6 +989,50 @@ fn warm_destination_window_retains_a_compact_overlapping_hit() {
     assert_eq!(keys.len(), end / 4);
     assert_eq!(keys.last(), Some(&Some(last)));
     assert!(keys[..keys.len() - 1].iter().all(Option::is_none));
+}
+
+#[test]
+fn grouped_destination_pins_and_prices_the_cached_suffix_of_a_window() {
+    let mut groups = [
+        attention("full", 16, None),
+        attention("window", 16, Some(33)),
+    ];
+    groups[0].transfer_bytes_per_block = Some(64);
+    groups[1].transfer_bytes_per_block = Some(96);
+    let transfer = crate::engine::kv_manager::GroupedTransferRules::new(&groups).unwrap();
+    for warm in [false, true] {
+        let mut coordinator = with_limits(rules(&groups, 16));
+        let mut kv = kv_pool(&groups, 16);
+        let pool = kv.block_pool_mut().unwrap();
+        if warm {
+            seed_many(pool, 0, 16, &[16, 32]);
+            seed_many(pool, 1, 16, &[16, 32]);
+        }
+        let (hit, matched, no_read) = coordinator.lookup_destination(pool, &lease(49, 16), 49, 49);
+        assert!(!no_read);
+        assert_eq!(matched, if warm { 32 } else { 0 });
+        let local = coordinator.kept_full_attention_tokens(&hit) / 16;
+        assert_eq!(
+            transfer.payload_bytes_after_hits(49, local, Some(&hit)),
+            if warm {
+                2 * 64 + 2 * 96
+            } else {
+                4 * 64 + 3 * 96
+            }
+        );
+        let mut held = coordinator.new_lease();
+        coordinator.pin_hit(pool, &mut held, &hit).unwrap();
+        assert_eq!(pool.active_blocks(), if warm { 3 } else { 0 });
+        assert!(coordinator.allocate(pool, &mut held, 49, 49, 49, 49, None));
+        assert_eq!(pool.active_blocks(), 7);
+        let GroupLease::Attention {
+            first_live, copies, ..
+        } = &held.groups[1]
+        else {
+            unreachable!()
+        };
+        assert_eq!((*first_live, copies.len()), (1, 3));
+    }
 }
 
 #[test]
@@ -1045,12 +1088,14 @@ fn decode_side_hit_of_a_state_model_is_its_full_attention_hit_floored_to_its_blo
     let (ends, tokens) =
         coordinator.full_attention_hit(pool, &request, &coordinator.rules.specs[0], 60);
     assert_eq!((ends, tokens), (vec![16, 32, 36], 36));
-    let (hit, matched, _) = coordinator.lookup_destination(pool, &request, 64, 63);
+    let (hit, matched, no_read) = coordinator.lookup_destination(pool, &request, 64, 63);
+    assert!(!no_read);
     assert_eq!((matched, hit.tokens), (36, 32));
     assert_eq!(hit.junction_tokens, 0);
     assert!(matches!(&hit.per_group[0], GroupHitBlocks::Attention(keys) if keys.len() == 2));
     assert_eq!(hit.per_group[1], GroupHitBlocks::None);
-    // The cap at `num_tokens - 1` applies before the floor.
+    // With a 33-token prompt, attention covers all 32 transferable tokens, but the sole
+    // state at 36 lies beyond the lookup. No state supports a positive local resume.
     assert_eq!(
         coordinator
             .find_destination_hit(pool, &lease(33, 4), 33, 32)
@@ -1550,18 +1595,36 @@ fn decode_side_hit_floors_to_the_least_common_multiple_of_every_group_block() {
 }
 
 #[test]
-fn decode_side_full_hit_leaves_the_state_groups_without_a_hit() {
-    // A local prefix that reaches the loaded tokens loads nothing in vLLM
-    // (nixl/pull_scheduler.py:59-65). Replay still moves the state then.
-    let groups = [attention("full", 16, None), state("s", 16, true, false)];
+fn decode_side_full_hit_pins_its_local_state_without_a_remote_read() {
+    let groups = [
+        attention("full", 16, None),
+        state("s", 16, true, false),
+        attention("window", 16, Some(33)),
+    ];
     let coordinator = with_limits(rules(&groups, 16));
     let mut kv = kv_pool(&groups, 16);
     let pool = kv.block_pool_mut().unwrap();
     seed_many(pool, 0, 16, &[16, 32, 48, 64]);
-    seed(pool, key(1, 16, 64));
-    let hit = coordinator.find_destination_hit(pool, &lease(65, 16), 65, 64);
-    assert_eq!(hit.tokens, 64);
-    assert_eq!(hit.per_group[1], GroupHitBlocks::None);
+    let state_key = key(1, 16, 64);
+    seed(pool, state_key);
+    seed_many(pool, 2, 16, &[48, 64]);
+    let (hit, matched, no_read) = coordinator.lookup_destination(pool, &lease(65, 16), 65, 64);
+    assert_eq!((hit.tokens, matched, no_read), (64, 64, true));
+    // Mamba skips 63 / 16 = 3 blocks. The fourth holds the state at 64.
+    assert_eq!(hit.per_group[1], GroupHitBlocks::State(Some(state_key)));
+    let mut blocks = coordinator.new_lease();
+    coordinator.pin_hit(pool, &mut blocks, &hit).unwrap();
+    assert!(state_lease(&blocks, 1).hit.is_some());
+    assert_eq!(
+        hit.per_group[2],
+        GroupHitBlocks::Window {
+            first: 2,
+            keys: vec![Some(key(2, 16, 48)), Some(key(2, 16, 64))],
+        }
+    );
+    for end in [48, 64] {
+        assert!(!key_is_inactive(pool, key(2, 16, end)));
+    }
 }
 
 #[test]
@@ -6796,6 +6859,6 @@ fn divergent_no_read_keeps_the_common_prefix_before_connector_alignment() {
     assert_eq!(coordinator.rules.scheduler_block, 48);
     // No connector read: its 48-token alignment must not erase a valid
     // 32-token local state or associate that state's key with token zero.
-    assert_eq!((hit.tokens, matched, resume), (32, 32, Some(32)));
+    assert_eq!((hit.tokens, matched, resume), (32, 32, true));
     assert_eq!(hit.per_group[1], GroupHitBlocks::State(Some(key(1, 8, 32))));
 }

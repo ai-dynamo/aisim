@@ -217,6 +217,8 @@ struct ScheduledWork {
     prompt_tokens: usize,
     prefix_tokens: usize,
     terminal_after_schedule: bool,
+    // Used by both FPM reporting and the decode timing query for a sampled output.
+    decode_query: bool,
     /// Full prompt length, captured at schedule time for FPM variance calculation.
     prompt_len: usize,
     /// Total sequence length (prompt + generated) at schedule time, used for
@@ -760,6 +762,8 @@ pub(crate) struct VllmCore {
     /// flight (V31 `sched:1194-1204`, `:3032-3036`, V32 `sched:1241-1251`,
     /// `:3088-3092`). Empty on every other rank.
     grouped_local_prefills: FxHashSet<Uuid>,
+    /// Prompt tokens executed by rows priced as decode in the current group pass.
+    pub(in crate::engine::scheduler) sampled_prompt_tokens: u64,
     #[cfg(test)]
     destination_reservation_attempts: usize,
     lifecycle_events: Vec<SchedulerLifecycleEvent>,
@@ -972,11 +976,10 @@ impl ReservedVllmDecode {
         let Self { mut request, kv } = self;
         let prompt_len = request.sequence.num_input_tokens();
         let owner = request.sequence.lease.owner();
-        if let Some(rules) = kv_manager.grouped_transfer() {
-            request.cached_prefix_tokens =
-                Some(kv.grouped_local_prefix_tokens(rules.transfer_tokens(prompt_len)));
+        let grouped = kv_manager.grouped_transfer().is_some();
+        if grouped {
+            request.cached_prefix_tokens = Some(kv.grouped_local_prefix_tokens());
         }
-        let local_resume = kv.local_resume();
         kv_manager.activate_native_destination(
             owner,
             &request.sequence.sequence,
@@ -985,12 +988,13 @@ impl ReservedVllmDecode {
         );
         // A grouped decode rank needs the final prompt token's logits even
         // when it loaded the whole prompt.
-        request.num_computed_tokens = local_resume.unwrap_or_else(|| {
-            kv_manager
-                .grouped_transfer()
-                .map_or(prompt_len, |rules| rules.computed_after_load(prompt_len))
-        });
-        request.recompute_tokens = prompt_len - request.num_computed_tokens;
+        request.num_computed_tokens = if grouped {
+            request.sequence.num_allocated_tokens()
+        } else {
+            prompt_len
+        };
+        // A longer suffix is real prefill work. Only a final prompt token is a decode query.
+        request.recompute_tokens = usize::from(prompt_len - request.num_computed_tokens == 1);
         request.status = RequestStatus::Waiting;
         request.is_decode_handoff = true;
         request
@@ -1279,6 +1283,7 @@ impl VllmCore {
             grouped_retry_inflight_need: 0,
             grouped_retry_published_epoch: 0,
             grouped_local_prefills: FxHashSet::default(),
+            sampled_prompt_tokens: 0,
             #[cfg(test)]
             destination_reservation_attempts: 0,
             lifecycle_events: Vec::new(),
@@ -1321,6 +1326,8 @@ impl VllmCore {
     pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
         self.wave_step = wave_step;
         self.attention_dp_size = dp_size;
+        // Idle siblings also participate in the shared completion boundary.
+        self.sampled_prompt_tokens = 0;
     }
 
     #[cfg(test)]
@@ -1741,7 +1748,7 @@ impl VllmCore {
         allow_destination_admission: bool,
     ) -> SchedulerCommandEffects {
         let mut effects = SchedulerCommandEffects::new(result);
-        if result == SchedulerCommandResult::Applied && allow_destination_admission {
+        if result == SchedulerCommandResult::Applied {
             // A cancellation between passes can remove the work for which the
             // last boundary held finished blocks. Free them before the retry.
             if let Some(now_ms) = mutation_now_ms
@@ -1749,9 +1756,11 @@ impl VllmCore {
             {
                 self.free_finished_if_idle(now_ms);
             }
-            effects
-                .lifecycle_events
-                .extend(self.retry_pending_destinations());
+            if allow_destination_admission {
+                effects
+                    .lifecycle_events
+                    .extend(self.retry_pending_destinations());
+            }
         }
         effects
     }
@@ -1802,7 +1811,13 @@ impl VllmCore {
         {
             self.bump_capacity_generation();
         }
-        let events = self.retry_front_destination(local_prefill_need);
+        let mut events = Vec::new();
+        while let Some(reservation) = self.retry_front_destination(local_prefill_need) {
+            events.push(reservation);
+            if self.kv_manager.grouped_transfer().is_none() {
+                break;
+            }
+        }
         // The changes of the attempt itself do not make the next retry due.
         // The attempt leaves the local prefills as they were.
         self.grouped_retry_epoch = self.kv_manager.grouped().map(GroupedKvPool::retry_epoch);
@@ -1831,19 +1846,20 @@ impl VllmCore {
             .fold(0, u64::saturating_add)
     }
 
-    fn retry_front_destination(&mut self, local_prefill_need: u64) -> Vec<SchedulerLifecycleEvent> {
+    fn retry_front_destination(
+        &mut self,
+        local_prefill_need: u64,
+    ) -> Option<SchedulerLifecycleEvent> {
         self.destination_retry_ready = false;
         let generation = self.capacity_generation;
         let max_num_running = self.args.max_num_seqs.unwrap_or(usize::MAX);
         if self.state.running_members.len() >= max_num_running {
             self.pending_destinations.mark_front_attempted(generation);
-            return Vec::new();
+            return None;
         }
 
         let reservation_mode = {
-            let Some((_, _, request)) = self.pending_destinations.front_due(generation) else {
-                return Vec::new();
-            };
+            let (_, _, request) = self.pending_destinations.front_due(generation)?;
             let to_completion_blocks = request.sequence.to_completion_blocks();
             let running = self
                 .state
@@ -1865,15 +1881,12 @@ impl VllmCore {
                 policy::DestinationAdmissionDecision::Reserve { mode } => mode,
                 policy::DestinationAdmissionDecision::Wait => {
                     self.pending_destinations.mark_front_attempted(generation);
-                    return Vec::new();
+                    return None;
                 }
             }
         };
 
-        let Some((_, request_id, request)) = self.pending_destinations.front_due_mut(generation)
-        else {
-            return Vec::new();
-        };
+        let (_, request_id, request) = self.pending_destinations.front_due_mut(generation)?;
         #[cfg(test)]
         {
             self.destination_reservation_attempts += 1;
@@ -1898,17 +1911,15 @@ impl VllmCore {
             {
                 self.kv_manager.cancel_destination(kv);
                 self.pending_destinations.mark_front_attempted(generation);
-                return Vec::new();
+                return None;
             }
             G1Acquire::Ready(kv) => kv,
             G1Acquire::CapacityExhausted => {
                 self.pending_destinations.mark_front_attempted(generation);
-                return Vec::new();
+                return None;
             }
         };
         self.pending_destinations.mark_front_attempted(generation);
-        let full_local_hit = kv.full_local_hit();
-        let retained_window_bytes = kv.retained_window_bytes();
         let transferable_prompt_tokens = kv.transferable_prompt_tokens(self.args.block_size);
         let (handoff_id, request_id, request) = self
             .pending_destinations
@@ -1916,13 +1927,11 @@ impl VllmCore {
             .expect("attempted pending destination must remain at the head");
         self.destination_holds
             .insert(request_id, handoff_id, ReservedVllmDecode { request, kv });
-        vec![SchedulerLifecycleEvent::DestinationReserved {
+        Some(SchedulerLifecycleEvent::DestinationReserved {
             handoff_id,
             request_id,
             transferable_prompt_tokens,
-            full_local_hit,
-            retained_window_bytes,
-        }]
+        })
     }
 
     /// Completion tails already promised to destination handoffs that are not
@@ -3048,6 +3057,16 @@ impl VllmCore {
     }
 
     #[cfg(test)]
+    pub(super) fn reserved_destination_fixed_bytes(&self, handoff_id: HandoffId) -> Option<u64> {
+        let held = self.destination_holds.get(handoff_id)?;
+        let rules = self.kv_manager.grouped_transfer()?;
+        Some(held.kv.fixed_transfer_bytes(
+            rules,
+            rules.transfer_tokens(held.request.sequence.num_input_tokens()),
+        ))
+    }
+
+    #[cfg(test)]
     pub(crate) fn destination_is_held(&self, handoff_id: HandoffId) -> bool {
         self.destination_holds.contains(handoff_id)
             || self.pending_destinations.contains_handoff(handoff_id)
@@ -4149,12 +4168,18 @@ impl VllmCore {
         // scheduling. Keep already executed prefill, but only count surviving
         // decode work that actually produced an output token.
         let mut committed_requests = Vec::with_capacity(scheduled.len());
-        committed_requests.extend(
-            scheduled
-                .iter()
-                .filter(|(_, work)| work.prompt_tokens > 0)
-                .map(|(uuid, _)| *uuid),
-        );
+        let mut sampled_prompt_tokens = 0;
+        for (&uuid, work) in &scheduled {
+            if work.prompt_tokens > 0 {
+                committed_requests.push(uuid);
+                if work.decode_query {
+                    // Readmission re-prefills the known sequence, including any earlier
+                    // outputs that have become context for this sampled query.
+                    sampled_prompt_tokens += (work.total_tokens - work.draft_tokens) as u64;
+                }
+            }
+        }
+        self.sampled_prompt_tokens = sampled_prompt_tokens;
         for signal in &output_signals {
             // Speculative bursts emit consecutive tokens for the same request.
             if signal.token_id.is_some()
@@ -4550,17 +4575,16 @@ impl VllmCore {
         wall_time_secs: f64,
     ) -> ForwardPassSnapshot {
         let scheduled_prefills = scheduled.values().filter_map(|work| {
-            (work.prompt_tokens > 0).then_some((
+            (work.prompt_tokens > 0 && !work.decode_query).then_some((
                 work.prompt_len as u64,
                 work.prefix_tokens as u64,
                 work.total_tokens as u64,
             ))
         });
 
-        let scheduled_decodes = scheduled.values().filter_map(|work| {
-            (work.prompt_tokens == 0 && !work.terminal_after_schedule)
-                .then_some(work.sequence_len as u64)
-        });
+        let scheduled_decodes = scheduled
+            .values()
+            .filter_map(|work| work.decode_query.then_some(work.sequence_len as u64));
 
         let mut queued = self.state.queued_stats.snapshot();
         let preactivation_decodes = self
@@ -5031,6 +5055,12 @@ impl VllmCore {
                 prompt_tokens,
                 prefix_tokens: prompt_before,
                 terminal_after_schedule,
+                // A grouped decode rank can sample its first output on its last prompt token.
+                decode_query: !terminal_after_schedule
+                    && (prompt_tokens == 0
+                        || self.args.worker_type == WorkerType::Decode
+                            && self.kv_manager.grouped_transfer().is_some()
+                            && actual_computed_after == sequence_len),
                 prompt_len,
                 sequence_len,
             },
@@ -5079,6 +5109,9 @@ impl VllmCore {
                 *request
                     .cached_prefix_tokens
                     .get_or_insert(cached_prefix_tokens)
+            } else if !self.args.kv_cache_groups.is_empty() {
+                // Grouped readmission can reuse output-token blocks as well as the prompt.
+                cached_prefix_tokens.min(request.sequence.num_input_tokens())
             } else {
                 cached_prefix_tokens
             };
@@ -5277,12 +5310,7 @@ impl VllmCore {
                 continue;
             };
             if self.args.worker_type != WorkerType::Prefill
-                && scheduled.get(&uuid).is_some_and(|work| {
-                    // A grouped decode worker prices the first sampled
-                    // output as decode, even when it computes prompt tokens.
-                    (work.prompt_tokens == 0 || self.kv_manager.grouped_transfer().is_some())
-                        && !work.terminal_after_schedule
-                })
+                && scheduled.get(&uuid).is_some_and(|work| work.decode_query)
             {
                 decode_acceptance.accepted_tokens += 1;
                 decode_acceptance.forwards += 1;

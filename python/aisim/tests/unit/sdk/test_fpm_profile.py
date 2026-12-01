@@ -1441,11 +1441,28 @@ def test_runtime_memory_records_the_vllm_version_of_its_evidence(runtime_profile
 
 
 def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
+    from aisim import _runtime
+
     assert "model_dtype" not in _saved_runtime_memory(runtime_profile)
     observed = _with_evidence(runtime_profile, model_dtype="torch.bfloat16")
     assert _saved_runtime_memory(observed)["model_dtype"] == "torch.bfloat16"
+    for profile, expected in ((runtime_profile, None), (observed, "torch.bfloat16")):
+        normalized = _normalize(_request(profile))["fpm_profile"]
+        memory = normalized["deployments"][0]["resources"]["runtime_memory"]
+        assert ("model_dtype" in memory, memory.get("model_dtype")) == (expected is not None, expected)
+    for ambiguous in ("auto", "unknown", " TORCH.AUTO "):
+        raw = {"runtime_settings": {"model_config": {"dtype": ambiguous}}}
+        assert _runtime.observed_model_dtype(json.dumps(raw)) is None
+        archived = {"cell_observations": [{"runtime_memory": {"model_dtype": ambiguous}}]}
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _runtime.observed_model_dtype(json.dumps(archived))
+        profile = _with_evidence(runtime_profile, model_dtype=ambiguous)
+        with pytest.raises(ValueError, match="concrete dtype"):
+            load_fpm_profile(profile)
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _normalize(_request(profile))
 
-    for blank in ("", " "):
+    for blank in ("", " ", "torch.", " TORCH. "):
         with pytest.raises(ValidationError) as error:
             load_fpm_profile(_with_evidence(runtime_profile, model_dtype=blank))
         assert [item["loc"][-1] for item in error.value.errors()] == ["model_dtype"]

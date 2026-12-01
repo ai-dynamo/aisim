@@ -55,6 +55,17 @@ impl Layouts {
         }
     }
 
+    pub(super) fn intersect(&self, other: &Self) -> Result<Self, AicError> {
+        Self::from_names(
+            self.names()
+                .iter()
+                .filter(|n| other.names().contains(n))
+                .cloned()
+                .collect(),
+        )
+        .ok_or_else(|| conflict("kv_cache_layout"))
+    }
+
     pub(super) fn host(self, permute: Option<bool>) -> Option<Self> {
         if !self.names().iter().any(|n| n == "LBNHC") {
             return Some(self);
@@ -188,14 +199,15 @@ pub(super) fn possible_gpu(worker: &Worker) -> u8 {
     })
 }
 
+pub(super) const LAYER_FIRST: u8 = 0b000111;
+pub(super) const BLOCK_FIRST: u8 = 0b111000;
+
 pub(super) fn push_gpu(worker: &Worker, single_head_mla: bool) -> u8 {
     let layouts = possible_gpu(worker);
     if !single_head_mla {
         return layouts;
     }
     // The one latent KV head has no stride effect. Moving H preserves the order of L, B, N and C.
-    const LAYER_FIRST: u8 = 0b000111;
-    const BLOCK_FIRST: u8 = 0b111000;
     [LAYER_FIRST, BLOCK_FIRST]
         .into_iter()
         .filter(|class| class & layouts != 0)
@@ -644,7 +656,7 @@ pub(super) fn nemotron_owners(names: &BTreeSet<String>, suffix: &str) -> Option<
 pub(super) fn nemotron_state_regions(
     rank: &Value,
     groups: &[Value],
-    host: bool,
+    skip_gpu_addresses: bool,
     owners: Option<&BTreeSet<String>>,
     observed_layers: &mut BTreeSet<usize>,
 ) -> Option<LayerRegions> {
@@ -694,7 +706,7 @@ pub(super) fn nemotron_state_regions(
         return Some(exact);
     }
     let mut regions = LayerRegions::new(names.keys().copied().collect(), first_attention);
-    if host {
+    if skip_gpu_addresses {
         return Some(regions);
     }
     let cache = &rank["cache"];

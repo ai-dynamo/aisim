@@ -17,6 +17,7 @@ runner are dropped from the backend knob.
 
 from __future__ import annotations
 
+import math
 import warnings
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
@@ -89,11 +90,19 @@ class IntegerRangeUnion:
             index -= len(interval)
         raise IndexError(index)
 
-    def nearest_index(self, value: float) -> int:
-        index = bisect_left(self, value)
-        if index and (index == len(self) or value - self[index - 1] <= self[index] - value):
-            return index - 1
-        return index
+    def index_at_fraction(self, fraction: float, logarithmic: bool) -> int:
+        if not logarithmic:
+            return min(int(fraction * len(self)), len(self) - 1)
+        # Each integer n occupies [n, n + 1) on the log axis; gaps occupy no mass.
+        weights = [math.log1p(len(interval) / interval.start) for interval in self.intervals]
+        position = fraction * sum(weights)
+        index = 0
+        for interval, weight in zip(self.intervals, weights, strict=True):
+            if position < weight:
+                return index + min(len(interval) - 1, int(interval.start * math.expm1(position)))
+            position -= weight
+            index += len(interval)
+        return index - 1
 
 
 @dataclass(frozen=True)
@@ -134,10 +143,10 @@ class BranchSpace:
     parallel_independent_log_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
     parallel_custom_choices: dict[str, tuple[ReplicaParallelConfig, ...]] = field(default_factory=dict)
     conditional_dimensions: tuple[ConditionalDimensionSpace, ...] = ()
+    # Each set of FPM topologies has one joint scheduler envelope.
+    scheduler_domains: tuple[tuple[tuple[_ParallelConfig, ...], dict[str, range | tuple]], ...] = ()
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
-    # Scheduler choices stay attached to the deployment topology that proved them.
-    scheduler_domains: dict[_ParallelConfig, dict[str, Any]] = field(default_factory=dict)
 
 
 def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
@@ -320,6 +329,7 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         if raw_pinned
         else None,
         require_pinned_pairs=bool(raw_pinned),
+        skip_missing_transfer=len(set(search_space.deployment_mode)) > 1 and not (raw_pinned or custom),
         filter_warm_aggregate=(
             deployment_mode == "agg"
             and search_space.agg_enable_prefix_caching
@@ -329,7 +339,6 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         validate_grouped_role=validate_grouped_role,
         # SearchSpace validates every in-domain pair before warm filtering. Its later enumeration reuses that check.
         validate_transfer=validate_grouped_role is not None,
-        filter_missing_transfer=len(set(search_space.deployment_mode)) > 1 and not (raw_pinned or custom),
         kv_transfer=(
             KvTransferConfig.model_construct(bytes_per_token=search_space.kv_transfer_bytes_per_token)
             if search_space.kv_transfer_bytes_per_token is not None
@@ -570,85 +579,81 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         )
         resources = deployment.resources
         measured = resources.runtime_memory is not None
-        return tuple(
+        token_limit = resources.max_num_tokens
+        if not measured and any(group.sliding_window is not None for group in resources.cache_groups):
+            # The declared window startup footprint grows monotonically with the prefill chunk.
+            # Limit this shape's scheduler domain before larger choices can discard a viable topology.
+            from .kv_estimate import grouped_request_fits
+
+            name = f"{role}_max_num_batched_tokens"
+            if bounds := space.engine_integer_log_ranges.get(name):
+                options = range(bounds[0], min(bounds[1], token_limit) + 1)
+            else:
+                options = tuple(sorted({n for n in getattr(space, name) if n <= token_limit}))
+            if len(options) > 1:
+                _, batch, memory, _ = _role_runtime(space, "vllm", role)
+
+                def exceeds(n):
+                    return not grouped_request_fits(
+                        shape,
+                        model_name=profile.model,
+                        hardware_sku=space.hardware_sku_for(role),
+                        backend="vllm",
+                        backend_version=deployment.backend_version,
+                        fpm_profile=space.fpm_profile,
+                        worker_type=deployment.worker_type or ("aggregated" if role == "agg" else role),
+                        context_length=(
+                            space.context_length if role == "agg" else getattr(space, f"{role}_context_length")
+                        )
+                        or max_seq_len
+                        or profile.context_length,
+                        max_num_tokens=n,
+                        max_batch_size=min(batch, resources.max_batch_size),
+                        memory_fraction=memory,
+                        **_estimator_root_kwargs(space, role),
+                        **_engine_memory_kwargs(space),
+                    )
+
+                if exceeds(options[-1]):
+                    count = bisect_left(options, True, key=exceeds)
+                    token_limit = options[count - 1] if count else 0
+
+        scheduler = tuple(
             (name, range(limit if measured else 1, limit + 1), measured)
             for name, limit in (
-                (f"{role}_max_num_batched_tokens", resources.max_num_tokens),
+                (f"{role}_max_num_batched_tokens", token_limit),
                 (f"{role}_max_num_seqs", resources.max_batch_size),
             )
         )
 
-    @cache
-    def capacity_options(role, shape, tokens, sequences):
-        deployment = profile.select(
-            model=space.model_name,
-            worker_type="aggregated" if role == "agg" else role,
-            system=space.hardware_sku_for(role),
-            backend="vllm",
-            backend_version=space.requested_backend_version("vllm"),
-            tp_size=shape.tp,
-            pp_size=shape.pp,
-            attention_dp_size=shape.dp,
-            moe_tp_size=shape.moe_tp,
-            moe_ep_size=shape.moe_ep,
-        )
-        if deployment.resources.cache_layout != "grouped":
-            return tokens
-        from .kv_estimate import estimate_grouped_cache_budget
-
-        context = (
-            (space.context_length if role == "agg" else getattr(space, f"{role}_context_length"))
-            or max_seq_len
-            or profile.context_length
-        )
-
-        def fits(index):
-            try:
-                budget = estimate_grouped_cache_budget(
-                    shape,
-                    model_name=space.model_name,
-                    hardware_sku=space.hardware_sku_for(role),
-                    backend="vllm",
-                    backend_version=space.requested_backend_version("vllm"),
-                    fpm_profile=space.fpm_profile,
-                    worker_type="aggregated" if role == "agg" else role,
-                    context_length=context,
-                    max_num_tokens=tokens[index],
-                    max_batch_size=sequences[-1],
-                    memory_fraction=_role_runtime(space, "vllm", role)[2],
-                    **_estimator_root_kwargs(space, role),
-                    **_engine_memory_kwargs(space),
-                )
-            except ValueError as error:
-                if "no KV budget" in str(error):
-                    return False
-                raise
-            return budget["total_kv_size_bytes"] >= budget["request_peak_cache_bytes"]
-
-        # Startup storage is monotone in the chunk budget. Find its last fitting
-        # choice without enumerating a potentially large integer log range.
-        if fits(len(tokens) - 1):
-            return tokens
-        low, high = 0, len(tokens) - 1
-        while low < high:
-            middle = (low + high) // 2
-            if fits(middle):
-                low = middle + 1
-            else:
-                high = middle
-        return tokens[:low]
+        if not measured:
+            return scheduler
+        return (*scheduler, (f"{role}_gpu_memory_utilization", resources.runtime_memory.gpu_memory_utilization, True))
 
     groups = {}
     for candidate in candidates:
         settings = tuple(item for role in roles for item in limits(role, _parallel_role(candidate, role).shape))
         groups.setdefault(settings, []).append(candidate)
     result = []
-    mismatch = "grouped cache startup exceeds the available KV pool for every scheduler choice"
+    mismatch = None
     for settings, topologies in groups.items():
         updates = {}
         ranges = dict(space.engine_integer_log_ranges)
         allowed = {}
         for name, envelope, measured in settings:
+            if name.endswith("_gpu_memory_utilization"):
+                choices = getattr(space, name)
+                if bounds := space.engine_float_ranges.get(name):
+                    present = bounds[0] <= envelope <= bounds[1]
+                else:
+                    values = choices if isinstance(choices, list) else [choices]
+                    present = envelope in [0.9 if n is None else n for n in values]
+                if not present:
+                    mismatch = f"runtime memory requires the exact recorded {name}={envelope} in the search domain"
+                    break
+                updates[name] = envelope
+                allowed[name] = (envelope,)
+                continue
             if name in ranges:
                 low, high = ranges[name]
                 options = range(max(low, envelope.start), min(high + 1, envelope.stop))
@@ -659,6 +664,9 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
                 options = tuple(sorted({n for n in getattr(space, name) if n in envelope}))
                 updates[name] = list(options)
             if not options:
+                if envelope.stop == 1 and not measured:
+                    mismatch = f"no {name} choice fits the grouped cache budget at the selected context"
+                    break
                 limit = envelope.stop - 1
                 requirement = (
                     "runtime memory requires the exact recorded" if measured else "resource envelope permits at most"
@@ -667,38 +675,9 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
                 break
             allowed[name] = options
         else:
-            by_capacity = {}
-            for candidate in topologies:
-                candidate_allowed = dict(allowed)
-                for role in roles:
-                    name, seq_name = f"{role}_max_num_batched_tokens", f"{role}_max_num_seqs"
-                    candidate_allowed[name] = capacity_options(
-                        role,
-                        _parallel_role(candidate, role).shape,
-                        candidate_allowed[name],
-                        candidate_allowed[seq_name],
-                    )
-                if any(not options for options in candidate_allowed.values()):
-                    continue
-                key = tuple(candidate_allowed.items())
-                by_capacity.setdefault(key, []).append(candidate)
-            for key, viable in by_capacity.items():
-                choices = dict(key)
-                domain_updates = {name: list(values) for name, values in choices.items() if name not in ranges}
-                domain_ranges = {name: [choices[name][0], choices[name][-1]] for name in ranges if name in choices}
-                result.append(
-                    (
-                        space.model_copy(
-                            update={
-                                **updates,
-                                **domain_updates,
-                                "engine_integer_log_ranges": {**ranges, **domain_ranges},
-                            }
-                        ),
-                        viable,
-                        choices,
-                    )
-                )
+            result.append(
+                (space.model_copy(update={**updates, "engine_integer_log_ranges": ranges}), topologies, allowed)
+            )
     if not result:
         raise NoViableParallelConfig(mismatch)
     return result
@@ -1194,14 +1173,24 @@ def enumerate_branches(
             float_ranges[name] = (float(bounds[0]), float(bounds[1]))
             if name in ss.engine_log_ranges:
                 log_float_ranges.add(name)
-        supported_domains = [
-            allowed
+        by_topology = [
+            (tuple(c for c in topologies if c in support), allowed)
             for _, topologies, allowed in scheduler_domains
             if topologies and any(c in support for c in topologies)
         ]
+        supported_domains = [allowed for _, allowed in by_topology]
         for name, choices in knob_choices.items():
-            if supported_domains and name in supported_domains[0] and name not in ss.engine_integer_log_ranges:
+            if (
+                supported_domains
+                and all(name in domain for domain in supported_domains)
+                and name not in ss.engine_integer_log_ranges
+            ):
                 knob_choices[name] = [n for n in choices if any(n in domain[name] for domain in supported_domains)]
+        for name in tuple(float_ranges):
+            if supported_domains and all(name in domain for domain in supported_domains):
+                knob_choices[name] = sorted({value for domain in supported_domains for value in domain[name]})
+                float_ranges.pop(name)
+                log_float_ranges.discard(name)
         for name, bounds in ss.engine_integer_log_ranges.items():
             if name.split("_", 1)[0] not in active_roles:
                 continue
@@ -1236,6 +1225,7 @@ def enumerate_branches(
                 log_float_ranges=frozenset(log_float_ranges),
                 log_integer_ranges=frozenset(log_integer_ranges),
                 log_discrete_choices=frozenset(log_discrete_choices),
+                scheduler_domains=tuple(by_topology) if len(by_topology) > 1 else (),
                 flat_parallel_choices=deployment_mode in ss.flat_parallel_modes,
                 parallel_independent_choices={
                     name: tuple(
@@ -1252,12 +1242,6 @@ def enumerate_branches(
                     for name, bounds in ss.parallel_independent_log_ranges_by_mode.get(deployment_mode, {}).items()
                 },
                 parallel_custom_choices=custom_by_role,
-                scheduler_domains={
-                    candidate: allowed
-                    for _, topologies, allowed in scheduler_domains
-                    for candidate in topologies or ()
-                    if candidate in support
-                },
             )
         )
 

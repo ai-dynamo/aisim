@@ -780,29 +780,9 @@ explains the retained workload routing and feature mathematics.
 
 ### Rust P/D reservation events
 
-Rust callers constructing `aisim_core::engine::LifecycleEvent::DestinationReserved` or `aisim_core::replay::HandoffFact::DestinationReserved` must supply the new `full_local_hit` field. Set it to `true` when the destination's NIXL connector confirms that the Pull requires no external KV read. This can happen even with a non-cacheable state group. Zero missing full-attention blocks can still require a window or state payload. Use `false` when the connector decision is unknown. Propagate the value when translating a lifecycle event into a handoff fact. In `destination_missing` mode a confirmed local hit skips the payload and still notifies the source.
+Forward `transferable_prompt_tokens` unchanged from `LifecycleEvent::DestinationReserved` to `HandoffFact::DestinationReserved`. A linear cache reports prompt-token slots. A grouped cache reports the bytes it will read, including the required window and state blocks. A grouped destination that needs no remote read reports zero. The grouped source reports its total bytes with `kv_bytes_per_token: Some(1)` and `state_bytes: 0`. Both public variants retain the existing Rust fields and serialized reservation shape.
 
-```rust
-let event = LifecycleEvent::DestinationReserved {
-    handoff_id,
-    request_id,
-    transferable_prompt_tokens,
-    full_local_hit: false,
-};
-if let LifecycleEvent::DestinationReserved {
-    handoff_id, transferable_prompt_tokens, full_local_hit, ..
-} = event {
-    let fact = HandoffFact::DestinationReserved {
-        handoff_id, transferable_prompt_tokens, full_local_hit,
-    };
-    // Consumers that only need the token count can ignore the other fields.
-    if let HandoffFact::DestinationReserved { transferable_prompt_tokens, .. } = fact {
-        record_tokens(transferable_prompt_tokens);
-    }
-}
-```
-
-Exhaustive field patterns for either variant must bind `full_local_hit` or include `..`. Existing serialized `HandoffFact` records that omit the field deserialize as `false`. Writers omit `false` and serialize `true` explicitly.
+`aisim_core::engine::Metrics` gained `g1_destination_lookup: Option<PrefixCacheLookupCounts>`. Rust struct literals can set it to `None` or use `..Default::default()`. A grouped destination prefix lookup sets it to `Some` with the query and match counts.
 
 ### Rust AgentX snapshot options
 

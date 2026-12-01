@@ -18,6 +18,7 @@ import yaml
 from aisim.fpm_profile import FpmModelProfile
 
 from .config_profile import (
+    _unique_object,
     linear_block_bytes,
     linear_runtime_resources,
     load_model_config,
@@ -607,9 +608,9 @@ def _ordered_runtime_evidence(value: Any) -> Any:
     for key, item in value.items():
         if key == "provenance" and "kv_cache_bytes" in value and isinstance(item, str):
             try:
-                result[key] = _json(_ordered_runtime_evidence(json.loads(item)))
+                result[key] = _json(_ordered_runtime_evidence(json.loads(item, object_pairs_hook=_unique_object)))
                 continue
-            except ValueError:
+            except json.JSONDecodeError:
                 pass
         item = _ordered_runtime_evidence(item)
         if isinstance(item, list) and key in (
@@ -706,6 +707,11 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
             }
             if metadata != finalized["runtime_probe"]["model_metadata"]:
                 raise ValueError("finalized model metadata changed; a compatible fresh probe is required")
+        elif finalized is not None and finalized.get("observation_provenance") == "source_references_v2":
+            from aisim import _runtime
+
+            # The native reader verifies each formal cell and its bound worker digest before exposing the dtype.
+            _runtime.observed_model_dtype(request.profile_deployment().resources.runtime_memory.provenance)
         return None
     from collector.fpm_forward.runtime_instrumentation import read_json
     from collector.fpm_forward.runtime_observations import validate_observations

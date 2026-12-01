@@ -328,8 +328,9 @@ integers. Each role's KV-feasibility check uses its override, then shared
 and AFD companions use their own role's limit.
 
 Candidate serialization and generated worker payloads preserve explicit role
-or shared limits. When neither is set, the payload leaves `max_model_len`
-unset even though feasibility filtering used the model maximum. See
+or shared limits. When both are omitted, grouped FPM prefill and decode workers use the profile’s
+`context_length` for `max_model_len`, including when prefix caching is disabled. Other
+workers retain their runtime default where the payload omits the field. See
 [worker context limits](../replay/engine/workers.md#context-limits) for public
 configuration and synthetic workload validation.
 

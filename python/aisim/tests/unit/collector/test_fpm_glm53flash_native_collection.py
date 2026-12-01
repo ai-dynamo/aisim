@@ -4329,19 +4329,34 @@ def test_glm_collection_carries_the_contract_of_its_cell(tmp_path):
 
 
 @pytest.mark.unit
-def test_invalid_glm_repetitions_remain_retryable_with_a_hash_block_mismatch(tmp_path):
-    cell = glm_cell("prefill")
-    payload = glm_native_payload("prefill", points=[PREFILL_COLD])
-    _glm_producer_shape(tmp_path)("prefill", payload)
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("bad_hash", [False, True])
+@pytest.mark.parametrize("fault", [None, "sidecar", "seed"])
+def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phase, bad_hash, fault):
+    cell = glm_cell(phase)
+    payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
+    _glm_producer_shape(tmp_path)(phase, payload)
     artifact = write_glm_rank(_pod(tmp_path, cell), payload)
-    sidecar = artifact.with_suffix(".repetitions.jsonl")
-    record = json.loads(sidecar.read_bytes())
-    record["repetitions"][0]["fpms"] = []
-    line = json.dumps(record).encode()
-    _rewrite_sidecar(payload, sidecar, [line])
-    payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
-    artifact.write_text(json.dumps(payload))
-    # This exception is what the runner uses to invalidate an unpublished pass
-    # and admit it again under --retry-failed. Metadata-only errors cannot mask it.
-    with pytest.raises(native_artifact._InvalidGlmMeasurement, match="repetition_evidence"):
-        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=4352)
+    if fault:
+        sidecar = artifact.with_suffix(".repetitions.jsonl")
+        record = json.loads(sidecar.read_bytes())
+        if fault == "sidecar":
+            record["repetitions"][0]["fpms"] = []
+        else:
+            record["seed"]["lengths"] = []
+        line = json.dumps(record).encode()
+        _rewrite_sidecar(payload, sidecar, [line])
+        payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
+        artifact.write_text(json.dumps(payload))
+
+    expected = 4352 if bad_hash else 2176
+    if fault is None and not bad_hash:
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=expected)
+        return
+    # Either fault invalidates an archived pass so --retry-failed can collect it again.
+    with pytest.raises(native_artifact._InvalidGlmMeasurement) as error:
+        _validate_execution_provenance(cell, payload, artifact, expected_hash_block=expected)
+    if bad_hash:
+        assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
+    if fault:
+        assert "repetition_evidence" in str(error.value)

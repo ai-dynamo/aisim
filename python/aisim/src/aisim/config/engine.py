@@ -1750,6 +1750,7 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
             selected["decode"],
             backend_version=backend_version,
             architecture=profile.architecture,
+            model=profile.model,
             kv_transfer=engine.kv_transfer,
             prefix_caching=(
                 engine.workers.prefill.kv_cache.prefix_caching,
@@ -1778,7 +1779,7 @@ GROUPED_PREFIX_CACHING_VERSIONS = ("0.31.0", "0.32.0", "0.33.0")
 
 
 class GroupedTransferEvidenceError(ValueError):
-    """A P/D pair lacks the recorded transfer geometry needed for replay."""
+    """A grouped role has no declared connector sizes for P/D replay."""
 
 
 class GroupedPrefixEvidenceError(ValueError):
@@ -1898,7 +1899,7 @@ class GroupedObservationError(ValueError):
     """A selected deployment contains conflicting observations of its own runtime."""
 
 
-def grouped_pd_observation(role, deployment, architecture=None):
+def grouped_pd_observation(role, deployment, architecture=None, model=None):
     from aisim import _runtime
 
     memory = deployment.resources.runtime_memory
@@ -1917,6 +1918,7 @@ def grouped_pd_observation(role, deployment, architecture=None):
             architecture,
             memory.model_dump_json(exclude={"provenance"}, exclude_none=True) if memory else None,
             (deployment.resources.max_num_tokens, deployment.resources.max_batch_size),
+            model,
         )
     except ValueError as error:
         raise GroupedObservationError(str(error)) from error
@@ -1956,6 +1958,7 @@ def grouped_pd_requirements(
     kv_transfer,
     prefix_caching=(False, False),
     architecture: str | None = None,
+    model: str | None = None,
 ) -> None:
     """Check a prefill and a decode FPM deployment with a grouped cache for P/D replay.
 
@@ -1967,7 +1970,7 @@ def grouped_pd_requirements(
         prefill_deployment,
         decode_deployment,
         prefix_caching=prefix_caching,
-        observe=partial(grouped_pd_observation, architecture=architecture),
+        observe=partial(grouped_pd_observation, architecture=architecture, model=model),
     ):
         raise ValueError(f"grouped FPM cache P/D requires prefill and decode deployments with {requirement}")
     grouped_pd_transfer_requirements(
@@ -1985,6 +1988,16 @@ def grouped_pd_transfer_requirements(
         raise ValueError("grouped FPM cache derives kv_transfer.bytes_per_token from its cache groups; set it to auto")
 
 
+def grouped_pd_transfer_evidence(groups) -> None:
+    """Require the declared per-group transfer sizes of a P/D pair."""
+    if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
+        raise GroupedTransferEvidenceError(
+            "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
+            "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
+            "from evidence for each group, for the deployment's vLLM version"
+        )
+
+
 def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> None:
     """Check the rank-local transfer requirements shared by selected P/D workers."""
     # The versions come first, as in the Rust gate and the prefix-caching rule: no marker makes P/D of another
@@ -1993,12 +2006,7 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
         raise ValueError(GROUPED_PD_VERSION_TEXT)
     require_runtime_version(deployment.resources.runtime_memory, backend_version=backend_version, feature="P/D")
     groups = deployment.resources.cache_groups
-    if any(group.prefix_cacheable is None or group.transfer_bytes_per_block is None for group in groups):
-        raise GroupedTransferEvidenceError(
-            "grouped FPM cache P/D requires every cache group to declare prefix_cacheable and "
-            "transfer_bytes_per_block; set both on each cache group of the profile, with the transfer_bytes_per_block "
-            "from evidence for each group, for the deployment's vLLM version"
-        )
+    grouped_pd_transfer_evidence(groups)
     # A sliding-window attention group that opts out of prefix caching is a bounded replay window, whose transfer the
     # Rust rules do not model. The Rust gate refuses it with this text, with prefix caching on or off.
     if any(

@@ -18,27 +18,32 @@ const MLA: &str = "vllm.v1.kv_cache_interface.MLAAttentionSpec";
 // SHA-256 of the collector's NIXL_TRANSFER_SOURCE_HASHES, as sorted compact JSON.
 const SOURCE_DIGEST: &str = "163b1582ab2e20200794774cd48560982952a9768fdd05119150117cfc252281";
 
-/// The importer skips prefix-disabled hybrid ranks. Every remaining worker must
-/// support the same region table byte counts before they apply to this capture.
-pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Option<Vec<Vec<u64>>> {
-    let mut result = Vec::new();
+/// Every measured warm worker constrains an explicitly declared shared vector.
+/// Two distinct measurements suffice to disprove every such declaration.
+pub(super) fn observed<'a>(records: impl Iterator<Item = &'a Value>) -> Vec<Vec<u64>> {
+    let mut first = None;
     for rank in records.filter(|r| r["kind"] == "worker") {
         let cache = &rank["cache"];
-        let groups = cache["groups"].as_array()?;
+        let groups = cache["groups"].as_array();
         if rank["runtime"]["version"] != "0.33.0"
-            || !groups.iter().any(|g| g.get("layer_specs").is_some())
+            || !groups.is_some_and(|g| g.iter().any(|group| group.get("layer_specs").is_some()))
         {
-            return None;
-        }
-        if !cache["prefix_caching"]["enable_prefix_caching"].as_bool()? {
             continue;
         }
-        let widths = worker(cache, groups)?;
-        // Keep every proved vector: disagreement is not missing evidence.
-        // The consumer checks each vector when a profile declares widths.
-        result.push(widths);
+        if cache["prefix_caching"]["enable_prefix_caching"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(widths) = groups.and_then(|groups| worker(cache, groups)) else {
+            continue;
+        };
+        if let Some(saved) = first.take()
+            && saved != widths
+        {
+            return vec![saved, widths];
+        }
+        first = Some(widths);
     }
-    Some(result)
+    first.into_iter().collect()
 }
 
 fn state_size(shape: &Value, dtype: &Value) -> Option<u64> {

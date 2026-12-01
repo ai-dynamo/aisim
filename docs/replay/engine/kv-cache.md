@@ -1461,16 +1461,6 @@ sub-block matching without an explicit full-state scratch count.
     checkpoint under its default retention of 0. Only a resumed request takes
     such a checkpoint.
 
-  Injected native timing uses the same selected resource envelope: scheduler
-  values cannot exceed declared limits, measured memory requires the exact
-  recorded scheduler tuple, and `kv_cache_capacity_bytes` must equal recorded
-  `runtime_memory.kv_cache_bytes` when present.
-
-  Sliding-window and convolution pages retire using actual processed tokens,
-  including mixed-width layouts with recurrent state. A pass in flight keeps
-  every window page it still reads. State copies on aggregated workers keep
-  their scheduler-step lifetimes described below.
-
   Replay differs from vLLM in these known ways:
 
   - Aggregated workers retain their previous working-state block through the
@@ -1482,6 +1472,11 @@ sub-block matching without an explicit full-state scratch count.
     with four GLM state groups a boundary hit at 4,352 tokens can keep four extra
     blocks pinned while the next chunk is still in flight. Both layouts pin the
     source of a partial hit through the end of its scheduling pass.
+  - Aggregated, prefill and decode workers retain sliding-window and convolution
+    pages through the last in-flight forward that reads them, including when
+    their cache groups have different block sizes. They retire pages below
+    the window of the processed token count. A pool below vLLM's startup size
+    can therefore refuse a forward under async scheduling.
   - Replay releases held blocks in another order than vLLM in two cases.
     When one allocation releases a checkpoint block and a previous state
     block that a crossing after the checkpoint step left, replay releases the
@@ -1778,23 +1773,19 @@ sub-block matching without an explicit full-state scratch count.
   layers and a full-attention group, that is the full-attention hit. In three
   cases it is the hit that every group agrees on: the model has no such
   layers, the profile has no full-attention group, or another group's own hit
-  is deeper. The hit stops before the last prompt token. A remote load floors
-  the hit to a multiple of the scheduler block, the least common multiple of
-  the group blocks. If that hit covers
-  all transferred tokens but not their state, replay resumes computation
-  from the hit that every group agrees on, preserving its hash-aligned position
-  without scheduler-block flooring, and reads no remote blocks. The
-  decode worker keeps the cached full-attention blocks of that hit and takes
-  new blocks for the rest. While no request holds the cached hit block of a
-  state group, both tests also count it, as in vLLM. The decode worker does
-  not hold that block: the state and the blocks of the other groups arrive
-  with the transfer. If the hit covers all transferred tokens, the two tests
-  count no state hit block. Otherwise, the decode worker drops a state hit
-  block that ends past the hit and does not count it, as vLLM does where it
-  truncates the hit.
-
-  Cached sliding-window and convolution pages overlapping the destination
-  load stay pinned; only missing window pages contribute transfer bytes.
+  is deeper. The hit stops before the last prompt token. It also ends on a
+  multiple of the scheduler block, the least common multiple of the group
+  blocks for a remote load. If full attention covers all transferred tokens
+  and another cacheable group hits a shorter prefix, the connector skips the
+  remote read. The decode worker resumes at the prefix every group can reuse
+  and computes the remaining prompt tokens. For a 65-token prompt with
+  attention cached through 64 and state through 32, decode computes 33 tokens.
+  With no remote read, decode holds the matching local state, including a
+  state inside a physical page. A state published by another request becomes
+  usable at the next scheduler step. During a remote load the fixed state
+  arrives with the transfer. Both admission tests count a retained lagging
+  state while no request holds it. A state hit past the block-aligned local
+  prefix is discarded before admission.
 
   The known differences above also apply to prefill and decode workers with
   prefix caching. A decode worker also differs from vLLM in these ways:
@@ -1802,10 +1793,9 @@ sub-block matching without an explicit full-state scratch count.
   - When the local hit covers the transferred tokens, a vLLM Pull connector
     can notify the source without reading any remote blocks. In
     `destination_missing` mode replay charges zero payload time for that hit.
-    With matching state, its memory model still reserves the destination load
-    and rounds the held full-attention prefix down to a scheduler-block boundary. A request can
-    therefore wait for destination capacity even though its transfer costs
-    zero time. See [KV transfer](kv-transfer.md).
+    A complete matching prefix still requires a destination reservation and
+    enough free capacity for the first decode pass. See [KV transfer](kv-transfer.md).
+  - The decode rank pins locally cached sliding-window and convolution pages that overlap its load and counts only missing pages in the transfer.
   - A decode worker of vLLM runs its connector in the role `kv_consumer` or
     `kv_both`. With async scheduling vLLM then defers the free of blocks that
     a step in flight may still write: it does not preempt a request that the

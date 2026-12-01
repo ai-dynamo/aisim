@@ -2425,6 +2425,15 @@ impl EngineConfig {
                 .is_none_or(|bandwidth| bandwidth.is_finite() && bandwidth >= 0.0),
             "kv_transfer_bandwidth must be finite and non-negative"
         );
+        if self.worker_type == WorkerType::Prefill
+            && !self.kv_cache_groups.is_empty()
+            && let Some(rate) = self.kv_transfer_bandwidth.filter(|&rate| rate > 0.0)
+        {
+            ensure!(
+                (rate * 1e9).is_finite(),
+                "grouped kv_transfer_bandwidth produces an unrepresentable transfer duration"
+            );
+        }
         // Only the prefill source prices the handoff, so a positive bandwidth
         // needs payload bytes rather than the topology's fallback latency.
         // Cache groups carry their own transfer bytes.
@@ -3797,6 +3806,25 @@ mod tests {
     }
 
     #[test]
+    fn grouped_prefill_bandwidth_must_fit_the_timing_divisor() {
+        for rate in [0.0, 1.0, 1e300] {
+            let mut wire = glm_pd_wire("prefill");
+            wire["kv_transfer_bandwidth"] = rate.into();
+            let rank: EngineConfig = serde_json::from_value(wire).unwrap();
+            if rate == 1e300 {
+                assert!(
+                    rank.validate()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unrepresentable transfer duration")
+                );
+            } else {
+                rank.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn grouped_pd_configuration_validates_its_transfer_geometry() {
         let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0";
         let declare = "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version";
@@ -3865,7 +3893,7 @@ mod tests {
                 },
                 "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
             ),
-            // The handoff timing counts in one full-attention block.
+            // Full-attention groups must agree on the block size used to count missing pages.
             (
                 |wire| {
                     wire["kv_cache_groups"]
