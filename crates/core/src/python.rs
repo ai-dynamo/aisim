@@ -3187,8 +3187,10 @@ fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> 
             .get_item(architecture)?
             .map(|value| value.extract())
             .transpose()?;
-        Ok(family.is_none()
-            || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")))
+        Ok(
+            family.is_none()
+                || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")),
+        )
     })
     .context("cannot resolve the checkpoint architecture in the SDK model registry")
 }
