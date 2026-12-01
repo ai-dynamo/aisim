@@ -2913,7 +2913,7 @@ def _glm_discarded_forwards(
         ):
             raise ValueError(f"{error}: discarded forward disagrees with its rank, point or sample index: {path}")
         wall = fpm["wall_time"]
-        if type(wall) not in (int, float) or not math.isfinite(wall) or wall < 0:
+        if type(wall) not in (int, float) or not 0 <= wall <= sys.float_info.max:
             raise ValueError(f"{error}: discarded forward lacks a valid wall time: {path}")
         timing = sample["timing"]
         start, completion = _forward_interval(timing, wall)
@@ -3091,8 +3091,7 @@ def _validate_glm_repetitions(
                 or not _same(fpm.get("dp_rank"), rank)
                 or not _same(fpm.get("counter_id"), point["benchmark_id"])
                 or type(fpm.get("wall_time")) not in {int, float}
-                or not math.isfinite(fpm["wall_time"])
-                or fpm["wall_time"] <= 0
+                or not 0 < fpm["wall_time"] <= sys.float_info.max
                 or not isinstance(fpm.get("scheduled_requests"), dict)
                 or any(not _same(fpm["scheduled_requests"].get(key), value) for key, value in expected.items())
             ):

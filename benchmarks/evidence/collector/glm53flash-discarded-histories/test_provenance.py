@@ -139,9 +139,13 @@ def test_portable_wheel_comparison_checks_the_implementation_and_assembly_checks
 @pytest.mark.parametrize("expected", ["accept", "reject"])
 def test_assemble_checks_each_recorded_case_outcome(tmp_path, manifest, role, expected):
     row = {"row_sha256": digest(b"row"), "columns": 52, "latency_ms": 10.1}
-    reject = {"reject": "incompatible history"}
+    reject = {"reject": "GLM rejected prefill variances cannot match one chunk history per request"}
     correct, opposite = (row, reject) if expected == "accept" else (reject, row)
-    manifest.update(cases=[{"id": "control", "expected": expected}], archives=[])
+    manifest.update(
+        cases=[{"id": "control", "expected": expected, "source": "recorded"}],
+        archives=[],
+        outcomes={"recorded": correct},
+    )
     files = []
     for label in ("base", "source", "wheel"):
         revision = "base" if label == "base" else "source"
@@ -170,23 +174,47 @@ def test_assemble_checks_each_recorded_case_outcome(tmp_path, manifest, role, ex
 
 
 @pytest.mark.parametrize("installed", [False, True])
-def test_replay_without_compare_refuses_an_unexpected_publication(tmp_path, monkeypatch, installed):
-    reference = json.loads(Path(__file__).with_name("comparison.json").read_bytes())
-    case = next(c for c in reference["cases"] if c["expected"] == "reject")
+@pytest.mark.parametrize(
+    "fault", ["published-row", "missing-manifest", "reason-in-filename", "unrelated-suffix", "wrong-history"]
+)
+def test_replay_without_compare_refuses_an_unexpected_case_result(tmp_path, monkeypatch, installed, fault):
+    from collector.fpm_forward import database
+
+    controls = replay.review_inputs()
+    case = next(c for c in controls["cases"] if c["id"] == "third-copy-missing")
     scene = case["scenario"]
-    (tmp_path / "comparison.json").write_text(
-        json.dumps({"cases": [case], "scenarios": {scene: reference["scenarios"][scene]}})
-    )
+    controls.update(cases=[case], scenarios={scene: controls["scenarios"][scene]})
+    (tmp_path / "comparison.json").write_text('{"cases": [], "scenarios": {}}')
     output = tmp_path / "report.json"
     args = ["replay", "--checkout", str(Path(__file__).resolve().parents[4]), "--output", str(output)]
     monkeypatch.setattr(sys, "argv", args + (["--installed"] if installed else []))
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(replay, "__file__", str(tmp_path / "replay.py"))
     monkeypatch.setattr(replay, "run_provenance", lambda *args, **kwargs: {})
-    monkeypatch.setattr(replay, "publish", lambda *args: reference["outcomes"][case["base"]])
+    monkeypatch.setattr(replay, "review_inputs", lambda: controls)
+    recorded = replay.historical_outcomes(controls, "corrected")[case["id"]]["reject"]
+    other = next(
+        row["reject"] for row in controls["outcomes"].values() if "reject" in row and row["reject"] != recorded
+    )
+    errors = {
+        "missing-manifest": "collection manifest missing",
+        "reason-in-filename": f"collection manifest missing: /absent/{recorded}.json",
+        "unrelated-suffix": f"{recorded}: failed to open an unrelated manifest",
+        "wrong-history": other,
+    }
+    if fault == "published-row":
+        monkeypatch.setattr(replay, "publish", lambda *args: {"row_sha256": digest(b"row")})
+    else:
+
+        def fail_import(*args, **kwargs):
+            raise ValueError(errors[fault])
+
+        monkeypatch.setattr(database, "aggregate_cell", fail_import)
     role = "wheel" if installed else "source"
-    with pytest.raises(ValueError, match=f"{role} case {case['id']} expected reject"):
+    with pytest.raises(ValueError, match=f"{role} case {case['id']} expected") as error:
         replay.main()
+    if fault in errors:
+        assert errors[fault] in str(error.value)
     assert not output.exists()
 
 
@@ -401,8 +429,8 @@ def test_review_histories_have_the_labelled_request_assignment(case):
         ("wrong-old-result", "historical base"),
         ("source-only-rejection", "source and installed wheel results differ"),
         ("false-publication", "expected reject"),
-        ("wrong-rejection", "unrelated to the measured variance"),
-        ("invented-variance-rejection", "differs from the measured corrected result"),
+        ("wrong-rejection", "expected recorded rejection"),
+        ("invented-variance-rejection", "expected recorded rejection"),
         ("altered-valid-row", "changed its retained timing row"),
         ("unexplained-original-change", "needs an explanation"),
     ],

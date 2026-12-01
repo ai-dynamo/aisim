@@ -45,7 +45,7 @@ def test_other_completed_requests_cannot_change_a_block_aligned_prefill_history(
     if valid:
         assert result["latency_ms"] == 10.1 and result["columns"] == 52
     else:
-        assert "one chunk history per request" in result["reject"]
+        assert result == {"reject": "GLM rejected prefill variances cannot match one chunk history per request"}
 
 
 def test_pinned_scheduler_prefill_can_be_published(tmp_path):

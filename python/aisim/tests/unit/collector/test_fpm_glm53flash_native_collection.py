@@ -834,6 +834,7 @@ def test_glm_publication_requires_both_decode_steps(tmp_path, change):
     ("phase", "step", "change", "expected"),
     [
         ("prefill", 0, "wall", "contradicts its local timing interval"),
+        ("prefill", 0, "integer-wall", None),
         ("prefill", 0, "dispatch", "dispatch receipt"),
         ("decode", 0, "interval", "contradicts its local timing interval"),
         ("decode", 0, "dispatch", "dispatch receipt"),
@@ -853,6 +854,10 @@ def test_glm_publication_checks_unretained_forward_evidence(tmp_path, phase, ste
         fpm = repetition["fpms"][step]
         if change == "wall":
             fpm["wall_time"] = 3600.0
+        elif change == "integer-wall":
+            fpm["wall_time"] = 1
+            timing = fpm["benchmark_sample"]["timing"]
+            timing["end_monotonic"] = timing["start_monotonic"] + 1
         elif change == "dispatch":
             repetition["dispatches"][-len(repetition["fpms"]) + step] = None
         elif change == "shifted":
@@ -941,6 +946,7 @@ def test_glm_publication_matches_each_dispatch_to_its_scheduled_tokens(tmp_path,
         ("discarded-completed-late", "starts before the preceding output"),
         ("discarded-without-index", "lacks its recorded identity"),
         ("discarded-without-timing", "lacks its recorded identity"),
+        ("oversized-discarded-wall", "discarded forward lacks a valid wall time"),
         ("discarded-prefill-basis", "invalid timing basis"),
         ("discarded-unknown-start", "clock required"),
         ("discarded-unknown-zero", None),
@@ -1031,6 +1037,8 @@ def test_glm_publication_accounts_for_each_attempt_and_its_measured_chunks(tmp_p
         elif fault in {"discarded-completed-late", "overlapping-discarded"}:
             end = accepted_start + (1 if fault == "discarded-completed-late" else fpm["wall_time"] / 2)
             timing.update(start_monotonic=end - fpm["wall_time"], end_monotonic=end)
+        elif fault == "oversized-discarded-wall":
+            fpm["wall_time"] = 10**400
         elif fault == "discarded-prefill-basis":
             rejected["fpms"][0]["benchmark_sample"]["timing"]["basis"] = "inter_output"
         elif fault in {"discarded-without-index", "discarded-without-timing"}:
@@ -5478,8 +5486,16 @@ def test_glm_collection_carries_the_contract_of_its_cell(tmp_path):
 @pytest.mark.unit
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("bad_hash", [False, True])
-@pytest.mark.parametrize("fault", [None, "sidecar", "seed"])
-def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phase, bad_hash, fault):
+@pytest.mark.parametrize(
+    ("fault", "diagnostic"),
+    [
+        (None, None),
+        ("sidecar", "repetition_evidence"),
+        ("seed", "per-request lengths"),
+        ("oversized-warmup-wall", "missing or invalid forward for warmup 0"),
+    ],
+)
+def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phase, bad_hash, fault, diagnostic):
     cell = glm_cell(phase)
     payload = glm_native_payload(phase, points=[PREFILL_CACHED if phase == "prefill" else DECODE_POINTS[1]])
     _glm_producer_shape(tmp_path)(phase, payload)
@@ -5489,8 +5505,10 @@ def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phas
         record = json.loads(sidecar.read_bytes())
         if fault == "sidecar":
             record["repetitions"][0]["fpms"] = []
-        else:
+        elif fault == "seed":
             record["seed"]["lengths"] = []
+        else:
+            record["repetitions"][0]["fpms"][0]["wall_time"] = 10**400
         line = json.dumps(record).encode()
         _rewrite_sidecar(payload, sidecar, [line])
         payload["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(line).hexdigest()
@@ -5505,8 +5523,7 @@ def test_glm_hash_block_and_invalid_measurements_remain_retryable(tmp_path, phas
         _validate_execution_provenance(cell, payload, artifact, expected_hash_block=expected)
     if bad_hash:
         assert str(error.value).startswith("native GLM-5.3-Flash serving_config.hash_block_size differs")
-    if fault:
-        diagnostic = "repetition_evidence" if fault == "sidecar" else "per-request lengths"
+    if diagnostic:
         assert diagnostic in str(error.value)
 
 

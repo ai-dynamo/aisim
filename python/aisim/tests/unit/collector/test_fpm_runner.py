@@ -2134,6 +2134,8 @@ def test_resume_refuses_a_glm_cell_with_an_unpublishable_median(tmp_path, status
         (None, True, "hash_block_size differs from the accepted deployment"),
         ("samples", True, "hash_block_size differs from the accepted deployment"),
         ("producer", True, "hash_block_size differs from the accepted deployment"),
+        ("oversized-warmup-wall", False, "missing or invalid forward for warmup 0"),
+        ("oversized-warmup-wall", True, "missing or invalid forward for warmup 0"),
     ],
 )
 def test_passed_glm_cell_with_invalid_measurement_can_start_a_new_attempt(
@@ -2169,6 +2171,14 @@ def test_passed_glm_cell_with_invalid_measurement_can_start_a_new_attempt(
         record["results"][0]["fpms"][0]["benchmark_measurement"]["raw_fpms"].pop()
     elif fault == "producer":
         del record["producer"]["runtime_source_manifest_sha256"]
+    elif fault == "oversized-warmup-wall":
+        sidecar = artifact.with_suffix(".repetitions.jsonl")
+        lines = sidecar.read_bytes().splitlines()
+        first = json.loads(lines[0])
+        first["repetitions"][0]["fpms"][0]["wall_time"] = 10**400
+        lines[0] = json.dumps(first).encode()
+        nc._rewrite_sidecar(record, sidecar, lines)
+        record["results"][0]["repetition_evidence_sha256"] = hashlib.sha256(lines[0]).hexdigest()
     if bad_hash:
         record["serving_config"].update(block_size=1088, hash_block_size=1088)
     artifact.write_text(json.dumps(record))

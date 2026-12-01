@@ -165,9 +165,7 @@ def golden_diff(controls, runs, reference):
     for case in controls["cases"]:
         name = case["id"]
         observed = runs["source"]["review_cases"][name]
-        check_case_outcome("source", case, observed)
-        if case["expected"] == "reject" and not observed["reject"].startswith("GLM rejected prefill variance"):
-            raise ValueError(f"review case {name} failed for a reason unrelated to the measured variance")
+        check_case_outcome("source", case, observed, historical["corrected"][name])
         if case["expected"] == "accept" and observed != historical["base"][name]:
             raise ValueError(f"review case {name} changed its retained timing row")
         if observed != historical["corrected"][name]:
@@ -190,7 +188,7 @@ def golden_diff(controls, runs, reference):
     }
 
 
-def record_cases(inputs, fixtures, database, label, oracle):
+def record_cases(inputs, fixtures, database, label, oracle, recorded):
     rows = {}
     for scene_id, scene in inputs["scenarios"].items():
         with TemporaryDirectory() as temp:
@@ -201,7 +199,7 @@ def record_cases(inputs, fixtures, database, label, oracle):
                     raise ValueError(f"independent request assignment disagrees for {case['id']}")
                 result = publish(root, fixtures, database, template, case, root / f"output-{index}")
                 if label not in ("reference", "public"):
-                    check_case_outcome(label, case, result)
+                    check_case_outcome(label, case, result, recorded[case["id"]])
                 rows[case["id"]] = result
     return rows
 
@@ -597,11 +595,22 @@ def check_provenance(manifest, label, run, *, assemble=False):
         raise ValueError("the recorded release wheel SHA-256 requires a matching --wheel-file in the installed run")
 
 
-def check_case_outcome(label, case, result):
+def check_case_outcome(label, case, result, recorded=None):
     expected = {"accept": "row_sha256", "reject": "reject"}[case["expected"]]
     outcome = result.keys() & {"row_sha256", "reject"}
-    if label != "base" and outcome != {expected}:
+    if label == "base":
+        return
+    if outcome != {expected}:
         raise ValueError(f"{label} case {case['id']} expected {case['expected']}, observed {result}")
+    if expected == "reject":
+        if recorded is None:
+            controls = review_inputs()
+            references = controls["reference_cases"] | controls["history"]["corrected"]["review_cases"]
+            recorded = controls["outcomes"].get(references.get(case["id"]))
+            if recorded is None and result in controls["outcomes"].values():
+                return
+        if result != recorded:
+            raise ValueError(f"{label} case {case['id']} expected recorded rejection {recorded}, observed {result}")
 
 
 def assemble(manifest, files, output, controls=None):
@@ -628,9 +637,10 @@ def assemble(manifest, files, output, controls=None):
         assert run["cases"].keys() == {case["id"] for case in manifest["cases"]}
         assert run["archives"].keys() == {ref["rank_sha256"] for ref in manifest["archives"]}
     for case in manifest["cases"]:
+        recorded = manifest.get("outcomes", {}).get(case.get("source"))
         for label, run in runs.items():
             result = run["cases"][case["id"]]
-            check_case_outcome(label, case, result)
+            check_case_outcome(label, case, result, recorded)
             case[label] = reference(result)
     for archive in manifest["archives"]:
         rank = archive["rank_sha256"]
@@ -770,13 +780,16 @@ def record_replay(args, inputs):
         == (package / "tests/unit/collector/test_fpm_glm53flash_native_collection.py").resolve()
     )
     label = args.compare or ("wheel" if args.installed else "source")
-    result["cases"] = record_cases(inputs, fixtures, database, label, oracle)
+    recorded = {case["id"]: inputs.get("outcomes", {}).get(case.get("source")) for case in inputs["cases"]}
+    result["cases"] = record_cases(inputs, fixtures, database, label, oracle, recorded)
     if args.compare and not history:
         for case in inputs["cases"]:
             assert result["cases"][case["id"]] == inputs["outcomes"][case[label]], (case["id"], label)
     controls = review_inputs()
     result["review_inputs_sha256"] = controls["measured_inputs_sha256"]
-    result["review_cases"] = record_cases(controls, fixtures, database, label, review_oracle)
+    result["review_cases"] = record_cases(
+        controls, fixtures, database, label, review_oracle, historical_outcomes(controls, "corrected")
+    )
     if history:
         if outcomes_digest(result["cases"]) != historical["cases_sha256"]:
             raise ValueError(f"{label} original cases differ from the historical run")
