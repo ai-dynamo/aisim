@@ -11,8 +11,8 @@
       "command": "cargo test -p aisim-core --features embed-python --locked --lib fitted_replay_metadata"
     },
     "local_quantization_sidecar": {
-      "passed": 3,
-      "selection": "test_static_qwen_modelopt_prefers_each_backends_runtime_metadata"
+      "passed": 5,
+      "selection": "Sidecar-only and inline quantization across backends plus mutable local Llama4 config with malformed optional vision metadata."
     },
     "sweeper_deployment": {
       "passed": 53,
