@@ -1342,6 +1342,21 @@ def _glm_continuing_prefill_variances_fit(
     initial: Counter[int],
     measured: Callable[[int], tuple[Counter[int], set[tuple[int, ...]] | None]],
 ) -> bool:
+    @functools.lru_cache(maxsize=MAX_BATCH)
+    def still_open(step: int) -> set[tuple[int, ...]] | None:
+        groups = measured(step)[1]
+        if groups is None:
+            return None
+        chunks, choices, _ = steps[step]
+        completed = Counter(
+            start + size for (start, size), possible in zip(chunks, choices, strict=True) if possible == {start + size}
+        )
+        if not completed:
+            return groups
+        # These slots must finish in this forward. Reserve their copies before
+        # matching any later continuation, even when it is the only shared slot.
+        return {tuple((Counter(group) - completed).elements()) for group in groups}
+
     waiting = initial.copy()
     remaining = Counter(start for chunks, _, _ in steps for start, _ in chunks)
     # Keep only earlier forwards that every request waiting at an offset is known to have taken.
@@ -1365,7 +1380,7 @@ def _glm_continuing_prefill_variances_fit(
         if origins:
             _, current = measured(index)
             if current is not None:
-                previous = {i: groups for i in origins if (groups := measured(i)[1]) is not None}
+                previous = {i: groups for i in origins if (groups := still_open(i)) is not None}
                 if not _glm_prefill_origins_fit(current, choices, parents, previous):
                     return False
 
@@ -1393,7 +1408,7 @@ def _glm_continuing_prefill_variances_fit(
                 observed = {}
                 for i in candidates:
                     groups = measured(i)[1]
-                    lengths = None if groups is None else frozenset(groups)
+                    lengths = None if groups is None else (frozenset(groups), frozenset(still_open(i) or ()))
                     representative = observed.setdefault(lengths, i)
                     if representative != i:
                         low, high = ranges[representative]

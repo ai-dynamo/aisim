@@ -1340,6 +1340,31 @@ def test_discarded_prefill_keeps_a_large_anonymous_history(tmp_path):
     _check_discarded_cold_prefill(tmp_path, prompts, chunks, [256, 256], None)
 
 
+@pytest.mark.parametrize("padding", [0, 16])
+@pytest.mark.parametrize(
+    ("first_variance", "variance", "error"), [(256, 256, "variance"), (256, 0, None), (0, 256, None)]
+)
+def test_discarded_prefill_continues_only_requests_still_open_in_the_earlier_forward(
+    tmp_path, padding, first_variance, variance, error
+):
+    # A completes its 64, so its other request must be 96. B's fresh request completes
+    # at 96: variance 256 would require that same survivor to be 64, while zero fits.
+    chunks = [[[0, 64], [0, 16]], [[16, 16], [0, 96]], [[0, 32]], [[32, 32], [32, 64]]]
+    # With zero variance in A, it has two 64s: completing one leaves the other available to B.
+    variances = [first_variance, variance, 0, 256]
+    extra = list(range(100, 100 + 4 * padding, 4))
+    for i in range(0, padding, 3):
+        # These requests share the final offset with the survivor and the fourth
+        # request. Their ownership exceeds the exact trace's anonymous-search budget.
+        group = extra[i : i + 3]
+        chunks.insert(-1, [[0, 32]] * len(group))
+        variances.insert(-1, statistics.pvariance(group))
+    if extra:
+        chunks.append([[32, p - 32] for p in extra])
+        variances.append(statistics.pvariance(extra))
+    _check_discarded_cold_prefill(tmp_path, [64, 64, 96, 96] + extra, chunks, variances, error, publish=error is None)
+
+
 @pytest.mark.parametrize(
     ("population", "variance", "error"),
     [
