@@ -805,6 +805,11 @@ def test_a_prefill_without_its_cached_prefixes_is_invalid_and_never_priced():
     assert [r["status"] for r in rows] == ["invalid", "invalid", "invalid", "scored", "scored"]
     assert "past_kv_lengths" in rows[0]["reason"]
     assert len(estimator.queries) == 2  # the three steps without prefixes never reached the estimator
+    # a pure prefill holds exactly one prefix per request; a mixed step lists its prefill requests first
+    over = fpm(prefill=1, tokens=64, kv=70, past_kv_lengths=[6, 100])
+    listed = fpm(prefill=1, decode=2, tokens=64, kv=70, decode_kv=20, past_kv_lengths=[6, 50, 60])
+    rows = scorer.score_window(Ratio(), [over, listed], 1, drop_shifted=False)
+    assert [r["status"] for r in rows] == ["invalid", "scored"]
     # an estimator that reads the capture as recorded (the learned FPM) gets it unchanged
     learned = Ratio()
     (row,) = scorer.score_window(learned, [no_prefixes], 1, drop_shifted=False, op_level=False)

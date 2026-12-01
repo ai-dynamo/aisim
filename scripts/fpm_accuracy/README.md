@@ -254,8 +254,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   operation-level query convention of `scripts/e2e_accuracy/agentx_learned.py`. A mixed step keeps its decode
   counters unpacked (SGLang degrades its running requests to one-token decodes) and its first
   `num_prefill_requests` list entries are the prefill requests. A decode step recorded at a verify width other
-  than the configuration's is `invalid`, not repriced, and so is a step with prefill requests and no
-  `past_kv_lengths` (its cached prefix is unknown). A configuration with `estimation_mode` `fpm_learned` is asked
+  than the configuration's is `invalid`, not repriced, and so is a step with prefill requests and no usable
+  `past_kv_lengths` (its cached prefix is unknown; a pure prefill needs exactly one entry per request, a mixed step
+  at least one per prefill request). A configuration with `estimation_mode` `fpm_learned` is asked
   with the capture as recorded, as `agentx_learned.score_steps` does. Configurations with attention DP above 1
   (`attention_dp` or `attention_dp_size`) are rejected.
 - `--exclude-intervals FILE` (JSON list of `{start, end, reason}` in unix seconds) drops the records received inside
@@ -279,9 +280,13 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   passes of iterations that were dropped, invalid or unavailable are counted, not left out. It refuses a pairs file
   that is not the one the result wrote (SHA-256 and window), shards the manifest does not list with the same
   hash, a `--op-latency-pin` that names other operation data than the timing configuration's systems path or the
-  data pin the scorer recorded (`runtime.dataset_revisions`, `op-latency`) read, and a timing configuration whose
-  system or tensor and expert parallel sizes differ from the published cell's identity (the model is not compared:
-  a local checkpoint is pinned by its `config.json`). When neither a revision-bearing path nor a data pin is
+  data pin the scorer recorded (`runtime.dataset_revisions`, `op-latency`) read, `systems_paths` that name more
+  than one operation-data revision (the estimator reads the first usable root), and a timing configuration whose
+  system or tensor and expert parallel sizes differ from the published cell's identity, or leave a size that the
+  identity declares omitted or ambiguous (`tp` defaults to 1; an omitted `moe_ep_size` is inferred from
+  `moe_tp_size`, and is only known on one GPU when neither is set). The model is not compared: a local checkpoint is
+  pinned by its `config.json`. A `fpm_learned` result is not written: the record's identity pins operation data,
+  not a learned data revision. When neither a revision-bearing path nor a data pin is
   recorded the `op` pin is asserted by the producer. `--manifest` is the `aisim-manifest.json` that publishing the
   configuration writes (`artifacts`, `identity`, `configuration_id`; its shard hashes equal the builder's), not the
   builder's `step-capture/manifest-<run>.json`; the writer raises a `ValueError` naming that format otherwise. The prediction

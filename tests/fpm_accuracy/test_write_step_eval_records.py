@@ -87,7 +87,15 @@ RESULT = {
     "gates_percent": {"prefill": 10.0},
     "inputs": {
         "shards": {"step-capture/seed7/c8/profiling.jsonl.gz": "2" * 64},
-        "timing_config": {"linear_attention_prefill_backend": "flashinfer", "nextn": 3, "systems_paths": ["/here"]},
+        "timing_config": {
+            "linear_attention_prefill_backend": "flashinfer",
+            "nextn": 3,
+            "systems_paths": ["/here"],
+            "system": "h200_sxm",
+            "tp": 2,
+            "moe_tp_size": 1,
+            "moe_ep_size": 2,
+        },
         "phase_ops": {},
     },
     "outputs": {"pairs_sha256": "4" * 64},
@@ -226,7 +234,10 @@ def test_rows_result_manifest_and_pairs_must_belong_together(tmp_path):
 
 
 def test_the_op_revision_must_be_the_one_the_result_read(tmp_path):
-    timing = {"systems_paths": [f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"]}
+    timing = {
+        **RESULT["inputs"]["timing_config"],
+        "systems_paths": [f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"],
+    }
     result = {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
     kwargs = {**KWARGS, "work": tmp_path / "work"}
     writer.build_record(ROWS, result, MANIFEST, **kwargs)
@@ -282,15 +293,26 @@ def test_the_op_revision_must_also_match_the_data_the_estimator_resolved(tmp_pat
 def test_the_timing_configuration_must_describe_the_published_cell(tmp_path):
     kwargs = {**KWARGS, "work": tmp_path / "work"}
 
-    def result(**timing):
-        inputs = {**RESULT["inputs"], "timing_config": {**RESULT["inputs"]["timing_config"], **timing}}
-        return {**RESULT, "inputs": inputs}
+    def result(drop=(), **timing):
+        config = {k: v for k, v in RESULT["inputs"]["timing_config"].items() if k not in drop}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": {**config, **timing}}}
 
-    writer.build_record(ROWS, result(system="h200_sxm", tp=2, moe_ep_size=2), MANIFEST, **kwargs)
-    writer.build_record(ROWS, result(system="h200_sxm", tp=2, moe_ep_size=None), MANIFEST, **kwargs)  # not named
-    for wrong in ({"system": "b200_sxm"}, {"tp": 4}, {"moe_ep_size": 4}):
+    writer.build_record(ROWS, result(), MANIFEST, **kwargs)
+    writer.build_record(
+        ROWS, result(drop=("tp", "moe_ep_size"), tp_size=2, moe_tp_size=1), MANIFEST, **kwargs
+    )  # alias, inferred
+    writer.build_record(ROWS, result(moe_ep_size=None, moe_tp_size=1), MANIFEST, **kwargs)  # ep inferred: 2 // 1
+    for wrong in ({"system": "b200_sxm"}, {"tp": 4}, {"moe_ep_size": 4}, {"moe_ep_size": None, "moe_tp_size": 2}):
         with pytest.raises(ValueError, match="does not describe the published cell"):
             writer.build_record(ROWS, result(**wrong), MANIFEST, **kwargs)
+    # a size that is omitted or ambiguous is refused: the estimator would apply its default (tp 1)
+    for omitted in (("tp",), ("moe_ep_size", "moe_tp_size")):
+        extra = {"moe_tp_size": None} if "moe_tp_size" in omitted else {}
+        with pytest.raises(ValueError, match="omits or leaves it ambiguous"):
+            writer.build_record(ROWS, result(drop=omitted, **extra), MANIFEST, **kwargs)
+    single = {**MANIFEST, "identity": {**MANIFEST["identity"], "parallelism": {"aggregated": {"tp": 1, "ep": 1}}}}
+    unsized = result(drop=("moe_ep_size", "moe_tp_size"), tp=1)
+    writer.build_record(ROWS, unsized, single, **kwargs)  # on one GPU an unset expert size is 1
 
 
 def test_the_builder_manifest_is_not_the_publication_manifest(tmp_path):
@@ -354,3 +376,28 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     assert (record.results.n_total, record.results.n_scored) == (9, 9)  # three forward passes of each of three rounds
     assumptions = {a.name: a.value for a in record.assumptions}
     assert assumptions["measured_accept_len_mean"] == pytest.approx(2.5) and assumptions["truth_drops"] == {}
+
+
+def test_a_learned_result_does_not_become_an_operation_model_record(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    inputs = {
+        **RESULT["inputs"],
+        "timing_config": {**RESULT["inputs"]["timing_config"], "estimation_mode": "fpm_learned"},
+    }
+    with pytest.raises(ValueError, match="fpm_learned"):
+        writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, **kwargs)
+
+
+def test_systems_paths_that_name_several_revisions_are_refused(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    other = "cd" * 20
+
+    def result(*revisions):
+        paths = [f"/cache/ai-dynamo__aisim-data-{r}-0123456789ab" for r in revisions]
+        timing = {**RESULT["inputs"]["timing_config"], "systems_paths": paths}
+        return {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}
+
+    writer.build_record(ROWS, result(SHA), MANIFEST, **kwargs)  # one revision, the pinned one, and no data pin
+    for order in ((other, SHA), (SHA, other)):  # the estimator reads the first usable root
+        with pytest.raises(ValueError, match="several operation-data revisions"):
+            writer.build_record(ROWS, result(*order), MANIFEST, **kwargs)

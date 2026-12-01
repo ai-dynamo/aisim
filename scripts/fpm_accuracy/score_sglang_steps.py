@@ -108,14 +108,21 @@ def shifted(records, speculative):
 
 
 def needs_prefix_lengths(fpm):
-    """Whether a step with prefill requests lacks the per-request cached prefixes (``past_kv_lengths``).
+    """Whether a step with prefill requests lacks usable per-request cached prefixes (``past_kv_lengths``).
 
     SGLang hook captures total prefix plus fresh tokens in ``sum_prefill_kv_tokens``; the operation-level query needs
-    the cached prefix only, which only ``past_kv_lengths`` gives. Without it the step cannot be priced correctly.
+    the cached prefix only, which only ``past_kv_lengths`` gives. Without it the step cannot be priced correctly. A
+    pure prefill must hold exactly one entry per request (the query sums the whole list, so an extra entry would be
+    priced as cached KV); in a mixed step the prefill requests come first and the decode requests follow.
     """
     s = fpm["scheduled_requests"]
+    prefill = s["num_prefill_requests"]
     past = s.get("past_kv_lengths")
-    return s["num_prefill_requests"] > 0 and not (isinstance(past, list) and len(past) >= s["num_prefill_requests"])
+    if prefill <= 0:
+        return False
+    if not isinstance(past, list):
+        return True
+    return len(past) < prefill if s["num_decode_requests"] else len(past) != prefill
 
 
 def query(fpm, width, op_level=True):

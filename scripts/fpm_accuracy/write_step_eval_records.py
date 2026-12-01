@@ -88,6 +88,9 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
     explicit path that names no revision, no pin) cannot be checked: its ``op`` pin is asserted by the producer.
     """
     named = {m for path in timing_config.get("systems_paths") or [] for m in OP_REVISION_IN_PATH.findall(str(path))}
+    if len(named) > 1:
+        # the estimator reads the first usable root, so which of several revisions it used is not recorded
+        raise ValueError(f"systems_paths name several operation-data revisions {sorted(named)}; keep one")
     if named and op_revision not in named:
         raise ValueError(
             f"The pinned operation data {op_revision} differs from the data the result read: {sorted(named)}"
@@ -99,23 +102,55 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
         )
 
 
+def _size(value):
+    """A parallel size as an int, or None when it is omitted or not a number (``"unknown"``)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def effective_parallelism(timing_config):
+    """``(tp, ep)`` the estimator is built with, or None for a size that the configuration leaves ambiguous.
+
+    ``tp`` defaults to 1 when omitted, so an omitted value is not the published one. An omitted ``moe_ep_size`` is
+    inferred from ``moe_tp_size`` (``tp * attention_dp * cp_size == moe_tp_size * moe_ep_size``); with neither set it
+    is only known on a single GPU. The ``tp_size`` and ``attention_dp_size`` spellings are aliases.
+    """
+    tp = _size(timing_config.get("tp", timing_config.get("tp_size")))
+    ep = _size(timing_config.get("moe_ep_size"))
+    if ep is None and tp is not None:
+        dp = max(_size(timing_config.get(key)) or 1 for key in ("attention_dp", "attention_dp_size"))
+        width = tp * dp * (_size(timing_config.get("cp_size")) or 1)
+        moe_tp = _size(timing_config.get("moe_tp_size"))
+        if moe_tp:
+            ep = width // moe_tp if width % moe_tp == 0 else None
+        elif width == 1:
+            ep = 1
+    return tp, ep
+
+
 def check_identity(timing_config, identity):
     """Refuse a result whose timing configuration declares other hardware or parallelism than the published cell.
 
     ``identity`` is the manifest's identity (the truth side). The record pairs it with predictions made from the
-    timing configuration, so the system and the tensor and expert parallel sizes must agree where both name them. The
-    model is not compared: a configuration may name a local checkpoint directory, which the record pins by its
-    ``config.json`` instead.
+    timing configuration, so the system and the tensor and expert parallel sizes must agree. A size that the
+    configuration omits or leaves ambiguous (``effective_parallelism``) is refused when the published cell declares
+    it, because the estimator would apply a default. The model is not compared: a configuration may name a local
+    checkpoint directory, which the record pins by its ``config.json`` instead.
     """
     aggregated = (identity.get("parallelism") or {}).get("aggregated") or {}
-    pairs = (
-        ("system", timing_config.get("system"), identity.get("hardware")),
-        ("tp", timing_config.get("tp"), aggregated.get("tp")),
-        ("ep", timing_config.get("moe_ep_size"), aggregated.get("ep")),
-    )
-    mismatched = [f"{name}: configuration {a!r}, published {b!r}" for name, a, b in pairs if a and b and a != b]
-    if mismatched:
-        raise ValueError("The timing configuration does not describe the published cell: " + "; ".join(mismatched))
+    tp, ep = effective_parallelism(timing_config)
+    problems = []
+    system, hardware = timing_config.get("system"), identity.get("hardware")
+    if system and hardware and system != hardware:
+        problems.append(f"system: configuration {system!r}, published {hardware!r}")
+    for name, configured, published in (("tp", tp, aggregated.get("tp")), ("ep", ep, aggregated.get("ep"))):
+        if published is None:
+            continue
+        if configured is None:
+            problems.append(f"{name}: the configuration omits or leaves it ambiguous, published {published!r}")
+        elif configured != published:
+            problems.append(f"{name}: configuration {configured!r}, published {published!r}")
+    if problems:
+        raise ValueError("The timing configuration does not describe the published cell: " + "; ".join(problems))
 
 
 def op_latency_pin(pin_bytes):
@@ -247,6 +282,12 @@ def build_record(
         raise ValueError(f"The result did not score {unscored[:3]}, which the manifest lists for its seeds and window")
     timing_config = result["inputs"]["timing_config"]
     op_pin, op_revision = op_latency_pin(op_latency_pin_bytes)
+    if timing_config.get("estimation_mode") == "fpm_learned":
+        # the identity below pins operation data and phase patterns, not the learned FPM's data revision
+        raise ValueError(
+            "A fpm_learned result cannot become an op_model_step record: "
+            "its prediction identity would omit the learned data revision"
+        )
     check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
     check_identity(timing_config, manifest["identity"])
     truth, per_case, exclusions, drops = build_cases(rows)
