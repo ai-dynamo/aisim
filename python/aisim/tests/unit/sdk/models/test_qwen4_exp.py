@@ -336,17 +336,13 @@ def test_draft_residency_follows_physical_layers_not_the_step_count():
     def draft_op_weights(model):
         return sum(op.get_weights() for op in model.generation_ops if op._name.startswith("draft_"))
 
-    # Timed work doubles: the graph prices two draft passes per decode. Op
-    # weight bytes scale with the op count, which carries
-    # ``nextn / (nextn + 1)`` (steps narrowed from the verification batch), so
-    # multiply by ``nextn + 1`` to compare the priced work.
-    assert draft_op_weights(two) * 3 == 2 * draft_op_weights(one) * 2 > 0
+    # Timed work doubles: the graph prices two draft passes per decode.
+    assert draft_op_weights(two) == 2 * draft_op_weights(one) > 0
 
-    # Footprint does not. One draft layer's contribution is its draft ops
-    # recovered from the op count (which carries the step count) plus its own
-    # QSA projections (the module op reports zero weights).
+    # Footprint does not. One draft layer's contribution is its draft ops plus
+    # its own QSA projections (the module op reports zero weights).
     projections = one._qsa_projection_elements_per_layer() * one._projection_gemm_quant_mode.value.memory
-    per_layer = draft_op_weights(one) / one._draft_op_count + projections
+    per_layer = draft_op_weights(one) + projections
     assert one.get_resident_weights_bytes() - plain.get_resident_weights_bytes() == per_layer
     assert two.get_resident_weights_bytes() - plain.get_resident_weights_bytes() == per_layer
 
@@ -496,9 +492,10 @@ def test_generation_prices_the_mtp_draft_outside_the_mixed_stack():
 
     draft = _with_prefix(gen, "draft_")
     assert isinstance(draft["draft_attention"], GenerationMSAModule)
-    # One draft step, narrowed from the (nextn + 1) = 2-token verify batch to
-    # the single draft token each request feeds it.
-    assert draft["draft_attention"]._scale_factor == pytest.approx(0.5)
+    # One draft step: the count is the step count, and the (nextn + 1) = 2-token
+    # verify batch is narrowed out of the lookup, not multiplied out after it.
+    assert draft["draft_attention"]._scale_factor == 1.0
+    assert draft["draft_attention"]._draft_token_width == (1, 2)
     # No GDN in the draft: its layer_types are ["full_attention"].
     assert not [name for name in draft if "gdn" in name]
     # fc_embedding / fc_hidden are ``ColumnParallelLinear(h, h,
@@ -519,27 +516,27 @@ def test_nextn_zero_drops_the_draft_stack_and_matches_scaling():
 
 
 @pytest.mark.parametrize("nextn", [1, 2, 3])
-def test_draft_counts_price_one_draft_token_per_request(nextn):
+def test_draft_ops_narrow_the_verify_batch_out_of_the_lookup(nextn):
     """The generation walk widens every op to ``nextn + 1`` tokens; a draft step
     runs one token per request.
 
-    ``_run_generation_phase`` (and the engine walk) multiply the generation
-    batch by ``nextn + 1`` for the target's verification width. The MTP draft
-    runs ``nextn`` steps of a single token per request, so each draft op's
-    repetition count must be ``nextn / (nextn + 1)``; carrying ``nextn``
-    unchanged over-prices the draft by the verification width. Kimi-K3's DSpark
-    draft applies the same correction.
+    The engine multiplies the generation batch by ``nextn + 1`` for the
+    target's verification width. The MTP draft runs ``nextn`` steps of a single
+    token per request, so each draft op carries the engine's typed width marker
+    ``(1, nextn + 1)`` and its repetition count stays ``nextn``. Narrowing the
+    lookup (rather than scaling a verify-width latency down afterwards) matters
+    because batch curves are not linear.
     """
     model = _build(nextn=nextn)
-    draft = [op for op in _walk(model.generation_ops) if op._name.startswith("draft_")]
+    draft = [op for op in model.generation_ops if op._name.startswith("draft_")]
     assert draft
 
     for op in draft:
-        try:
-            count = op._scale_factor
-        except TypeError:  # composites carry no scalar field
-            continue
-        assert count == pytest.approx(nextn / (nextn + 1)), op._name
+        assert op._draft_token_width == (1, nextn + 1), op._name
+    for op in _walk(draft):
+        count = getattr(op, "_scale_factor", None)
+        if count is not None:
+            assert count == nextn, op._name
 
 
 def test_ple_table_shard_width_must_divide_tp():

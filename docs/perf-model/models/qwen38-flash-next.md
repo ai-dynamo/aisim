@@ -43,6 +43,12 @@ are priced explicitly rather than folded into the Qwen3.5 template:
   a merged `kv_proj`, a depthwise `conv1d` and group norms. See
   [memory](#memory-and-residency).
 
+The MTP draft runs `nextn` steps, each on one token per request, while the
+generation walk widens every op to the `nextn + 1` verification batch. Draft
+ops therefore narrow that batch back out of the engine lookup instead of
+scaling a verify-width latency down afterwards, and their resident weights stay
+at the checkpoint's single physical draft layer.
+
 ## Backends and precision
 
 The analytical graph is built for SGLang and vLLM. TensorRT-LLM leaves the

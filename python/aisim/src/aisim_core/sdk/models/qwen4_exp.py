@@ -298,37 +298,18 @@ class Qwen4ExpModel(Qwen35Model):
         the ``Embedding``.
         """
         draft = sum(op.get_weights() for op in self.generation_ops if op._name.startswith(_DRAFT_PREFIX))
-        draft_count = self._draft_op_count
-        if draft and draft_count:
-            # ``_draft_ops`` scales every draft op by ``_draft_op_count`` (the
-            # ``nextn`` draft steps narrowed to one draft token per request),
-            # but the module holds only the checkpoint's physical MTP layers
-            # and cycles through them per step. Resident bytes follow the
-            # layers; only the per-step work follows the count.
-            draft = draft * self._mtp_physical_layers() / draft_count
+        if draft:
+            # ``_draft_ops`` repeats the stack once per draft *step*
+            # (``nextn``), but the module holds only the checkpoint's physical
+            # MTP layers and cycles through them per step. Resident bytes
+            # follow the layers; only the per-step work follows the count.
+            draft = draft * self._mtp_physical_layers() / max(1, int(self._nextn))
         qsa_projections = (
             self._qsa_cache_layers()
             * self._qsa_projection_elements_per_layer()
             * self._projection_gemm_quant_mode.value.memory
         )
         return float(super().get_resident_weights_bytes() + qsa_projections + draft)
-
-    @property
-    def _draft_op_count(self) -> float:
-        """Repetition count that prices one draft step per request.
-
-        Every generation op is queried at ``batch * (nextn + 1)`` tokens (the
-        target's verification width), while one MTP draft step runs a single
-        token per request. The draft op counts therefore carry ``nextn`` steps
-        narrowed by ``1 / (nextn + 1)`` — the same correction Kimi-K3's DSpark
-        draft applies — so the priced draft work is ``nextn * batch`` token
-        passes instead of ``nextn * (nextn + 1) * batch``.
-
-        Op weight bytes scale with this count, so ``get_resident_weights_bytes``
-        divides by the same value to recover one physical draft layer.
-        """
-        nextn = int(self._nextn)
-        return nextn / (nextn + 1) if nextn > 0 else 0.0
 
     def _mtp_physical_layers(self) -> int:
         """Physical MTP draft layers the checkpoint ships.
@@ -927,14 +908,20 @@ class Qwen4ExpModel(Qwen35Model):
         embedding and the final manifold state into the draft hidden width; the
         model-level ``hyper_connection_mixer`` appears once per draft stack.
 
-        Every op here carries ``_draft_op_count`` as its token/repetition
-        count: the module holds only ``mtp_num_hidden_layers`` physical layers
-        and cycles through them per step (``spec_step_idx % num_mtp_layers``),
-        so ``nextn`` steps mean ``nextn`` passes over one resident layer, each
-        on one draft token per request (the generation walk widens every op to
-        the ``nextn + 1`` verification batch, which the count narrows back).
-        That makes these counts right for the timed work and wrong for the
-        footprint, which ``get_resident_weights_bytes`` divides back out.
+        Every op here carries ``nextn`` as its repetition count: the module
+        holds only ``mtp_num_hidden_layers`` physical layers and cycles through
+        them per step (``spec_step_idx % num_mtp_layers``), so ``nextn`` steps
+        mean ``nextn`` passes over one resident layer. That makes these counts
+        right for the timed work and wrong for the footprint, which
+        ``get_resident_weights_bytes`` divides back out.
+
+        Each step drafts **one token per request**, while the generation walk
+        widens every op to the ``nextn + 1`` verification batch. The draft ops
+        therefore carry a query-width marker ``(1, nextn + 1)``: the engine
+        narrows the lookup back to the request batch *before* pricing, which
+        matters because batch curves are not linear (``nextn * f(1)`` is not
+        ``f(nextn)`` for a fused kernel). Scheme-based drafts use the same
+        channel (``speculation.materialize._fold_width``).
 
         Widths follow ``vllm/models/qwen4_exp/nvidia/mtp.py`` @v0.31.0:
 
@@ -949,7 +936,7 @@ class Qwen4ExpModel(Qwen35Model):
         priced by any op; it is a constant per draft token and is left out
         rather than approximated.
         """
-        c = self._draft_op_count
+        c = float(self._nextn)
         tp = self.config.tp_size
         ops_list = [
             ops.GEMM(f"{_DRAFT_PREFIX}fc_embedding_gemm", c, h // tp, h, self._mtp_fc_gemm_quant_mode),
@@ -984,4 +971,10 @@ class Qwen4ExpModel(Qwen35Model):
                 cfg,
             )
         )
+        # One draft token per request per step: narrow the walk's
+        # ``nextn + 1`` verification batch back out of the lookup. Set on the
+        # top-level items so an overlap group is wrapped once, not per member.
+        width = (1, int(self._nextn) + 1)
+        for op in ops_list:
+            op._draft_token_width = width
         return ops_list
