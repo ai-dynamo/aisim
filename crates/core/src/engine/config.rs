@@ -414,10 +414,28 @@ pub struct SglangConfig {
     pub swa_prefix_tails: Option<usize>,
     /// Measured serial batch-selection overhead for a pass with model work.
     pub scheduler_select_time_ms: f64,
+    /// SGLang `--scheduler-recv-interval` (SGLang default: 1). Above one, an
+    /// iteration reads arrivals only when the weighted count of iterations
+    /// since the last read reaches it; see
+    /// `crates/core/src/engine/scheduler/sglang/recv_skipper.rs`.
+    #[serde(
+        default = "default_scheduler_recv_interval",
+        skip_serializing_if = "is_default_scheduler_recv_interval"
+    )]
+    pub scheduler_recv_interval: usize,
 }
 
 const fn default_reserved_decode_tokens() -> usize {
     512
+}
+
+/// SGLang v0.5.23 `ScheduleArgs.scheduler_recv_interval` default.
+const fn default_scheduler_recv_interval() -> usize {
+    1
+}
+
+fn is_default_scheduler_recv_interval(value: &usize) -> bool {
+    *value == default_scheduler_recv_interval()
 }
 
 const fn default_vlm_cache_bytes() -> u64 {
@@ -441,6 +459,7 @@ impl Default for SglangConfig {
             disaggregation_decode_extra_slots: None,
             swa_prefix_tails: None,
             scheduler_select_time_ms: 0.0,
+            scheduler_recv_interval: default_scheduler_recv_interval(),
         }
     }
 }
@@ -450,6 +469,10 @@ impl SglangConfig {
         ensure!(
             self.scheduler_select_time_ms.is_finite() && self.scheduler_select_time_ms >= 0.0,
             "sglang.scheduler_select_time_ms must be finite and non-negative"
+        );
+        ensure!(
+            self.scheduler_recv_interval > 0,
+            "sglang.scheduler_recv_interval must be positive"
         );
         ensure!(
             self.max_prefill_tokens > 0,
@@ -2070,6 +2093,16 @@ impl EngineConfig {
         ensure!(
             !self.sglang.host_loop || self.worker_type != WorkerType::Decode,
             "sglang.host_loop is not modeled on a decode rank; the decode rank runs the text P/D decode loop"
+        );
+        ensure!(
+            self.backend == Backend::Sglang
+                || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
+            "sglang.scheduler_recv_interval is supported only for backend=sglang"
+        );
+        ensure!(
+            self.worker_type != WorkerType::Decode
+                || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
+            "sglang.scheduler_recv_interval is not modeled on a decode rank; transferred requests are not received through the request socket"
         );
         ensure!(
             self.sglang.swa_prefix_tails.is_none() || self.backend == Backend::Sglang,
@@ -4342,6 +4375,62 @@ mod tests {
                 ),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn sglang_scheduler_recv_interval_defaults_to_one_and_validates() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.scheduler_recv_interval, 1);
+        config.validate().unwrap();
+        // The default stays out of serialized configurations.
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded["sglang"].get("scheduler_recv_interval").is_none());
+
+        let mut zero = config.clone();
+        zero.sglang.scheduler_recv_interval = 0;
+        let error = zero.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("sglang.scheduler_recv_interval must be positive"),
+            "{error}"
+        );
+        let negative =
+            serde_json::json!({"backend": "sglang", "sglang": {"scheduler_recv_interval": -1}});
+        assert!(serde_json::from_value::<EngineConfig>(negative).is_err());
+
+        for host_loop in [false, true] {
+            let mut config = config.clone();
+            config.sglang.host_loop = host_loop;
+            config.sglang.scheduler_recv_interval = 10;
+            config.validate().unwrap();
+            let encoded = serde_json::to_value(&config).unwrap();
+            assert_eq!(encoded["sglang"]["scheduler_recv_interval"], 10);
+            let decoded: EngineConfig = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.sglang.scheduler_recv_interval, 10);
+        }
+
+        for (mut unsupported, message) in [
+            (
+                EngineConfig::for_backend(Backend::Vllm),
+                "sglang.scheduler_recv_interval is supported only for backend=sglang",
+            ),
+            (
+                EngineConfig::for_backend(Backend::Trtllm),
+                "sglang.scheduler_recv_interval is supported only for backend=sglang",
+            ),
+            (
+                EngineConfig {
+                    worker_type: WorkerType::Decode,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is not modeled on a decode rank",
+            ),
+        ] {
+            unsupported.validate().unwrap();
+            unsupported.sglang.scheduler_recv_interval = 10;
+            let error = unsupported.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
         }
     }
 

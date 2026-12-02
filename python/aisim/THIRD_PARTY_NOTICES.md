@@ -242,6 +242,30 @@ pinned repository's `LICENSE` and its full text is included here as `LICENSE`.
 Modified for AISim's synchronous leases, synthetic token IDs and fixed
 timing model. No upstream implementation or production request is vendored.
 
+## SGLang v0.5.23 scheduler receive interval
+
+The receive skipper in repository-root
+`crates/core/src/engine/scheduler/sglang/recv_skipper.rs`, its scheduler
+wiring in `crates/core/src/engine/scheduler/sglang/{config.rs,core.rs,host_loop.rs,mod.rs,tests.rs}`,
+the native control in
+`crates/core/src/engine/{config.rs,common/protocols.rs,scheduler/rank.rs}`,
+the regression cases in `crates/core/tests/engine.rs`, and the descriptions in
+`docs/replay/engine/workers.md` and `crates/core/README.md` are modified
+behavioral adaptations of SGLang v0.5.23 at immutable commit
+`297e54fd105e974cdf401e5b4d20253a22c16f90`.
+
+Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths:
+`python/sglang/srt/managers/scheduler_components/{recv_skipper.py,request_receiver.py,dp_attn.py,idle_sleeper.py}`,
+`python/sglang/srt/managers/scheduler.py`, `python/sglang/srt/environ.py`, and
+`python/sglang/srt/arg_groups/fields/{schedule.py,device.py}`.
+Copyright 2023-2026 SGLang Team. Apache-2.0; the license is at the pinned
+repository's `LICENSE` and its full text is included here as `LICENSE`.
+Modified for AISim's discrete-event passes, which decide each receive when the
+previous iteration ends and price idle iterations at zero time. Tests use
+synthetic requests; no upstream implementation or fixture is vendored.
+
 ## SGLang native FPM counter correction
 
 The following repository-root files derive from
