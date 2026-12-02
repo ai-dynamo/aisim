@@ -66,7 +66,12 @@ def _add_fetch_args(parser: Any) -> None:
     parser.add_argument("--purpose", choices=PURPOSES, default="prediction")
     _add_source_args(parser)
     parser.add_argument(
-        "--dry-run", action="store_true", help="print the plan; downloads only the small catalog and manifest files"
+        "--dry-run",
+        action="store_true",
+        help=(
+            "print the plan; downloads only the small catalog and manifest files. With --category model-config it "
+            "opens no connection and reports uncached models as to-fetch"
+        ),
     )
     parser.add_argument("--offline", action="store_true", help="make no network requests")
     parser.add_argument(
