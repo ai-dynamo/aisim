@@ -14,7 +14,7 @@ use aisim_core::engine::{
     Backend, Command, EncoderShape, Engine, EngineConfig, EngineFactory, FrontendConfig,
     FrontendStage, ImageSpec, IterationMs, NativeHostOffloadConfig, PassCompletionEffects,
     RankWork, Request, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
-    SglangOverlapFirstTokenConfig, TimingModel, TimingModelConfig, VisionShape,
+    SglangOverlapOutputReleaseConfig, TimingModel, TimingModelConfig, VisionShape,
 };
 use aisim_core::replay::{
     AggregatedRoundRobinPlacement, EncoderSpec, NoEngineEvents, NoReplayMetadata,
@@ -1249,7 +1249,7 @@ fn sglang_recv_interval_replay_receives_and_completes_every_arrival() {
 // https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L2061-L2156
 // No upstream implementation or tests are copied.
 fn sglang_overlap_replay(
-    overlap: Option<SglangOverlapFirstTokenConfig>,
+    overlap: Option<SglangOverlapOutputReleaseConfig>,
     dp_size: u32,
 ) -> ReplaySpec {
     let mut config = engine_config(TimingModelConfig::Fixed {
@@ -1261,7 +1261,7 @@ fn sglang_overlap_replay(
     // MTP that never accepts a draft: one token per decode pass.
     config.rank.aic_nextn = Some(1);
     config.rank.aic_nextn_accept_rates = Some("0.0".to_string());
-    config.rank.sglang.overlap_first_token = overlap;
+    config.rank.sglang.overlap_output_release = overlap;
     let mut replay = spec(config);
     replay.requests = vec![
         request("a", 0.0, 4, 3),
@@ -1275,8 +1275,8 @@ fn overlap(
     result_processing_ms: f64,
     decode_result_processing_ms: Option<f64>,
     disable_consecutive_prefill_overlap: bool,
-) -> Option<SglangOverlapFirstTokenConfig> {
-    Some(SglangOverlapFirstTokenConfig {
+) -> Option<SglangOverlapOutputReleaseConfig> {
+    Some(SglangOverlapOutputReleaseConfig {
         result_processing_ms,
         decode_result_processing_ms,
         disable_consecutive_prefill_overlap,
@@ -1432,7 +1432,7 @@ fn sglang_overlap_replay_rejects_attention_dp() {
     let replay = sglang_overlap_replay(overlap(0.0, None, false), 2);
     assert_eq!(
         run_engine_replay(replay).unwrap_err(),
-        ReplayError::InvalidSpec("sglang.overlap_first_token requires dp_size=1".to_string())
+        ReplayError::InvalidSpec("sglang.overlap_output_release requires dp_size=1".to_string())
     );
 }
 

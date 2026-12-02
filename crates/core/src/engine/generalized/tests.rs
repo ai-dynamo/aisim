@@ -1294,13 +1294,13 @@ fn a_group_pricing_failure_poisons_the_engine_after_ranks_scheduled() -> Result<
 
 #[test]
 fn an_engine_drained_by_releasing_held_outputs_starts_a_new_wave() -> Result<()> {
-    // SGLang `overlap_first_token`: the only request finishes with its first
+    // SGLang `overlap_output_release`: the only request finishes with its first
     // token, which the rank holds 5 ms past the pass. Releasing it drains the
     // engine, so the next arrival's pass is step 0 of a new wave, as after any
     // other drain (SGLang resets `new_token_ratio` when idle).
     use crate::engine::{
         Backend, Command, EngineConfig, EngineFactory, Request, SglangConfig,
-        SglangOverlapFirstTokenConfig, TimingModelConfig,
+        SglangOverlapOutputReleaseConfig, TimingModelConfig,
     };
     let factory = EngineFactory::new(EngineConfig {
         backend: Backend::Sglang,
@@ -1310,7 +1310,7 @@ fn an_engine_drained_by_releasing_held_outputs_starts_a_new_wave() -> Result<()>
         max_num_batched_tokens: 64,
         sglang: SglangConfig {
             chunked_prefill_size: 64,
-            overlap_first_token: Some(SglangOverlapFirstTokenConfig {
+            overlap_output_release: Some(SglangOverlapOutputReleaseConfig {
                 result_processing_ms: 5.0,
                 ..Default::default()
             }),

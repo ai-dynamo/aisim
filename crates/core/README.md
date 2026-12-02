@@ -79,8 +79,8 @@ are separate from vLLM's cadence; see the
 `--scheduler-recv-interval`: above its default of one, arrivals wait in the
 scheduler's socket until the weighted iteration count reaches the interval; see
 [SGLang receive interval](../../docs/replay/engine/workers.md#sglang-receive-interval).
-`SglangConfig::overlap_first_token` holds an aggregated SGLang rank's outputs,
+`SglangConfig::overlap_output_release` holds an aggregated SGLang rank's outputs,
 first tokens included, until its overlap loop would process the pass's result,
 after the next batch has run. The rank releases them through the same
 `take_due_emissions` path as vLLM `launch`; unset keeps them at the pass end.
-See [SGLang overlap-loop output release](../../docs/replay/engine/workers.md#sglang-overlap-first-token).
+See [SGLang overlap-loop output release](../../docs/replay/engine/workers.md#sglang-overlap-output-release).
