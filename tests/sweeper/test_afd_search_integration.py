@@ -1254,6 +1254,63 @@ def test_native_memory_gate_does_not_import_the_legacy_sdk_path(monkeypatch):
     assert report.metadata["native_report"]["afd_memory"]["aggregated"]["status"] == "fits"
 
 
+def _memory_import_replay_spec():
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    raw = prediction("aggregated", ("aggregated",))
+    # Import compatibility needs no collected latency data or network access.
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["stop"]["requests"] = 1
+    return prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("legacy_only", [False, True], ids=["canonical", "legacy-only"])
+def test_native_memory_gate_accepts_both_wheel_layouts(monkeypatch, legacy_only):
+    import importlib
+    import sys
+
+    # Keep the pre-relocation API available, as it is in an older wheel,
+    # or block it to prove a current wheel uses the canonical module.
+    importlib.import_module("aisim.sdk.afd_memory")
+    missing = "aisim.afd_memory" if legacy_only else "aisim.sdk.afd_memory"
+    monkeypatch.setitem(sys.modules, missing, None)
+    report = (
+        EngineReplayRunnerFactory()
+        .create(0)
+        .run(_memory_import_replay_spec(), output_requirements=ReplayOutputRequirements(include_raw_report=True))
+    )
+    assert report.metrics["completed_requests"] == 1
+    assert report.metadata["native_report"]["afd_memory"]["aggregated"]["status"] == "fits"
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError("missing AFD dependency", name="afd_dependency"),
+        ImportError("broken AFD module", name="aisim.afd_memory"),
+    ],
+    ids=["missing-dependency", "broken-module"],
+)
+def test_native_memory_gate_preserves_canonical_import_errors(monkeypatch, error):
+    import importlib
+    import sys
+
+    legacy = importlib.import_module("aisim.sdk.afd_memory")
+    monkeypatch.setattr(legacy, "check_afd_memory_fit", lambda **kwargs: pytest.fail("legacy fallback used"))
+    monkeypatch.delitem(sys.modules, "aisim.afd_memory", raising=False)
+
+    class BrokenMemoryModule:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "aisim.afd_memory":
+                raise error
+
+    monkeypatch.setattr(sys, "meta_path", [BrokenMemoryModule(), *sys.meta_path])
+    with pytest.raises(RuntimeError, match=str(error)):
+        EngineReplayRunnerFactory().create(0).run(_memory_import_replay_spec())
+
+
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_prefill_pool_budget_accepts_the_reported_two_a_four_f_geometry():
     raw = prediction("aggregated", ("aggregated",))

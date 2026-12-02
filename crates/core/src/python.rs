@@ -35,7 +35,9 @@ use crate::{
     ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType, UNKNOWN_SIZE,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError};
+use pyo3::exceptions::{
+    PyMemoryError, PyModuleNotFoundError, PyNotImplementedError, PyRuntimeError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyModule};
 use serde::Deserialize;
@@ -3651,7 +3653,23 @@ fn check_afd_memory_fit_and_kv_budget_py(
         ForwardPassWorkerType::Aggregated => "both",
     };
     Python::attach(|py| {
-        let module = py.import("aisim.afd_memory")?;
+        let module = match py.import("aisim.afd_memory") {
+            // Standalone crate consumers can still have a wheel from before
+            // the relocation. Do not mask a missing dependency inside the
+            // canonical module (or any other import-time failure).
+            Err(error)
+                if error.is_instance_of::<PyModuleNotFoundError>(py)
+                    && error
+                        .value(py)
+                        .getattr("name")?
+                        .extract::<Option<String>>()?
+                        .as_deref()
+                        == Some("aisim.afd_memory") =>
+            {
+                py.import("aisim.sdk.afd_memory")?
+            }
+            result => result?,
+        };
         let common = PyDict::new(py);
         common.set_item("model_path", &config.model)?;
         common.set_item("backend_name", config.backend.as_str())?;
