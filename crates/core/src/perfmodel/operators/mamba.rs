@@ -159,6 +159,11 @@ pub struct GdnOp {
     /// The engine-wide `linear_attention_replayssm_spec` on a verify op.
     #[serde(default)]
     pub linear_attention_replayssm_spec: bool,
+    /// The engine-wide `linear_attention_prefill_backend` on a verify op:
+    /// SGLang verifies on FlashInfer only when the decode or the prefill lane
+    /// built the FlashInfer kernel (`StateSpaceTable::gdn_verify_lane`).
+    #[serde(default)]
+    pub linear_attention_prefill_backend: Option<String>,
 }
 
 fn default_mamba_ssm_dtype() -> String {
@@ -196,6 +201,7 @@ impl GdnOp {
             self.linear_attention_verify_backend.as_deref(),
             self.linear_attention_replayssm_spec,
             self.linear_attention_backend.as_deref(),
+            self.linear_attention_prefill_backend.as_deref(),
             &self.mamba_ssm_dtype,
             self.num_k_heads,
             self.head_k_dim,
@@ -827,6 +833,7 @@ mod tests {
             draft_tokens: 0,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         };
 
         let sol_us = op.sol_latency_ms(&db, 128.0, 0.0) * 1000.0;
@@ -857,6 +864,7 @@ mod tests {
             draft_tokens: 0,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         };
 
         // Context at (b=1,s=64): activation + chunk terms are 260 bytes;
@@ -1286,6 +1294,7 @@ mod tests {
             draft_tokens: 0,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         };
         let context = op("causal_conv1d_fn", "context");
         let decode = op("fused_sigmoid_gating_delta_rule_update", "generation");
@@ -1626,6 +1635,7 @@ mod tests {
             draft_tokens: if phase == "verify" { 4 } else { 0 },
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         }
     }
 
@@ -1788,8 +1798,8 @@ mod tests {
     /// recurrence op sums its lane's recurrence and, on FlashInfer up to a
     /// packed width of 8192 (TP >= 2), `fused_qkv_split_gdn_prefill`; the
     /// convolution op sums `fused_qkvzba_split_reshape_cat_contiguous` and the
-    /// first `causal_conv1d_update` row of that cell (the float32 case's, which
-    /// the dtype-independent conv key keeps).
+    /// `causal_conv1d_update` row of the op's own state dtype (each cell holds
+    /// one per dtype).
     #[test]
     fn gdn_verify_reads_the_pinned_qwen38_rows_of_each_serving_config() {
         // (system, TP, state, decode lane, verify lane, ReplaySSM,
@@ -1813,7 +1823,7 @@ mod tests {
                 None,
                 false,
                 &[0.014075520038604735],
-                &[0.005192000269889831, 0.0031555199623107912],
+                &[0.005379199981689453, 0.0031555199623107912],
             ),
             (
                 "b200_sxm",
@@ -1823,7 +1833,7 @@ mod tests {
                 None,
                 false,
                 &[0.008446400165557862, 0.0014764800667762755],
-                &[0.003727680146694183, 0.0033046400547027586],
+                &[0.003835200071334839, 0.0033046400547027586],
             ),
             (
                 "b300_sxm",
@@ -1833,7 +1843,7 @@ mod tests {
                 Some("triton"),
                 true,
                 &[0.007605119943618774],
-                &[0.00495519995689392, 0.0031088000535964963],
+                &[0.005205439925193787, 0.0031088000535964963],
             ),
             (
                 "b300_sxm",
@@ -1843,7 +1853,7 @@ mod tests {
                 Some("triton"),
                 true,
                 &[0.005752320289611816],
-                &[0.002912319898605347, 0.002916159927845001],
+                &[0.0029900801181793214, 0.002916159927845001],
             ),
             (
                 "gb300",
@@ -1853,7 +1863,7 @@ mod tests {
                 Some("triton"),
                 true,
                 &[0.007450559735298156],
-                &[0.004780479967594146, 0.0034720000624656674],
+                &[0.004779199957847595, 0.0034720000624656674],
             ),
             (
                 "gb300",
@@ -1863,7 +1873,7 @@ mod tests {
                 Some("triton"),
                 true,
                 &[0.005620480179786682],
-                &[0.0030121600627899168, 0.002980799973011017],
+                &[0.0030563199520111085, 0.002980799973011017],
             ),
             (
                 "h200_sxm",
@@ -1911,6 +1921,67 @@ mod tests {
                     got.latency_ms
                 );
             }
+        }
+        // B200 BF16 with a Triton decode and an explicit FlashInfer verify:
+        // SGLang builds no FlashInfer kernel without a FlashInfer decode or
+        // prefill lane (the unset prefill is Triton at B200's default chunk), so
+        // verify runs Triton, which has no BF16 rows on SM10x: the op keeps its
+        // decode pricing. A FlashInfer prefill lane makes verify FlashInfer.
+        let db = PerfDatabase::load(&systems_root, "b200_sxm", "sglang", "0.5.23").unwrap();
+        let op = |prefill: Option<&str>| GdnOp {
+            scale_factor: 1.0,
+            linear_attention_backend: Some("triton".into()),
+            linear_attention_verify_backend: Some("flashinfer".into()),
+            linear_attention_prefill_backend: prefill.map(str::to_owned),
+            ..qwen38_gdn("fused_sigmoid_gating_delta_rule_update", "verify", 1)
+        };
+        let decode = GdnOp {
+            phase: "generation".into(),
+            draft_tokens: 0,
+            ..op(None)
+        }
+        .query(&db, 32, 4097)
+        .unwrap();
+        for prefill in [None, Some("triton")] {
+            let fallback = op(prefill).query(&db, 32, 4097).unwrap();
+            assert_eq!(fallback.latency_ms, decode.latency_ms, "{prefill:?}");
+            assert_ne!(fallback.source, Source::Silicon, "{prefill:?}");
+        }
+        let flashinfer = op(Some("flashinfer")).query(&db, 32, 4097).unwrap();
+        assert_eq!(
+            (flashinfer.source, flashinfer.latency_ms),
+            (Source::Silicon, 0.014075520038604735)
+        );
+    }
+
+    /// Independent oracle for the verify byte model: the buffers SGLang
+    /// v0.5.23's verify recurrence touches for the Qwen3.8-Flash-Next TP1
+    /// shard (16 key and 48 value heads of 128) with a BF16 state at 8
+    /// requests x 4 tokens, as `collect_gdn.run_gdn_verify_benchmark` hands
+    /// them to `target_verify` (`fused_sigmoid_gating_delta_rule_update` with
+    /// `disable_state_update=True`, or FlashInfer's `gated_delta_rule_mtp` on
+    /// the same buffers). Reads: q and k `[32, 16, 128]` BF16, 131_072 B each;
+    /// v `[32, 48, 128]` BF16, 393_216 B; the 8 requests' committed states
+    /// `[48, 128, 128]` BF16, 8 * 1_572_864 = 12_582_912 B. Writes: the output
+    /// `[32, 48, 128]` BF16, 393_216 B; `intermediate_states_buffer`
+    /// `[8, 4, 48, 128, 128]` BF16, 50_331_648 B. Total 63_963_136 B. The
+    /// gates a and b (`[32, 48]` BF16, 3_072 B each) and the per-head A_log
+    /// and dt_bias are left out, under 0.01 % of the total.
+    #[test]
+    fn gdn_verify_recurrence_bytes_match_the_kernel_buffers() {
+        let reads = 131_072.0 + 131_072.0 + 393_216.0 + 12_582_912.0;
+        let writes = 393_216.0 + 50_331_648.0;
+        assert_eq!(reads + writes, 63_963_136.0);
+        let op = qwen38_gdn("fused_sigmoid_gating_delta_rule_update", "verify", 1);
+        for label in [
+            "fused_sigmoid_gating_delta_rule_update",
+            "flashinfer_gated_delta_rule_mtp",
+        ] {
+            assert_eq!(
+                op.verify_sol_bytes(label, 8.0, 4.0),
+                reads + writes,
+                "{label}"
+            );
         }
     }
 }

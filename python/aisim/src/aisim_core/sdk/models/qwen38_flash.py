@@ -367,8 +367,9 @@ class Qwen38FlashModel(Qwen35Model):
         split, a multi-token conv update and the verify recurrence of the lane
         that ``--enable-linear-replayssm-spec``, ``--linear-attn-verify-backend``
         or, unset, the decode lane selects. The op keeps its decode lane, which an
-        unset verify lane follows and the decode-row fallback reads (Rust
-        ``GdnOp::query``).
+        unset verify lane follows and the decode-row fallback reads, and the
+        prefill lane, without which an explicit FlashInfer verify beside a Triton
+        decode runs Triton (Rust ``GdnOp::query``).
         """
         spec = json.loads(op._spec_json())["Gdn"]
         return ops.GDNKernel(
@@ -387,6 +388,7 @@ class Qwen38FlashModel(Qwen35Model):
             draft_tokens=int(self._nextn) + 1,
             linear_attention_verify_backend=self.config.linear_attention_verify_backend,
             linear_attention_replayssm_spec=bool(self.config.linear_attention_replayssm_spec),
+            linear_attention_prefill_backend=self.config.linear_attention_prefill_backend,
         )
 
     def _qwen38_ops(self, phase: str, base_ops: list) -> list:

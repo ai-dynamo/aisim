@@ -244,10 +244,16 @@ which the SGLang collector times per layer at `batch_size` requests of
 `seq_len` draft tokens. The engine hands the operation the decode batch scaled
 by the width; it divides the batch back and reads each label on a
 requests-by-width grid. The verify lane is ReplaySSM when
-`linear_attention_replayssm_spec` is set, else the explicit verify lane, else the
-resolved decode lane. FlashInfer has no verify kernel outside SM major 9 and 10,
-where SGLang verifies on Triton. Each operation sums its labels at the model's
-state dtype (`causal_conv1d_update` rows are dtype-independent):
+`linear_attention_replayssm_spec` is set. Otherwise it is Triton unless the
+verify backend is FlashInfer (the explicit `linear_attention_verify_backend`,
+or, unset, a FlashInfer decode lane). A FlashInfer verify backend verifies on
+FlashInfer only when the resolved decode or prefill lane is FlashInfer (SGLang
+builds the FlashInfer kernel only for those) on SM major 9 or 10 (the only ones
+with a FlashInfer verify kernel); SGLang verifies on Triton otherwise. Each
+operation sums its labels at the model's state dtype. `causal_conv1d_update`
+does not touch the state, but the collector times it once per state dtype: an
+operation reads the row of its own state dtype and, only where a shape lacks
+it, the other dtype's row:
 
 | Operation | Triton lane | FlashInfer lane | ReplaySSM |
 |---|---|---|---|

@@ -2249,6 +2249,7 @@ mod tests {
             draft_tokens: 0,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         });
         check_family_readiness(
             &scan,
@@ -2291,6 +2292,7 @@ mod tests {
                 draft_tokens: 0,
                 linear_attention_verify_backend: None,
                 linear_attention_replayssm_spec: false,
+                linear_attention_prefill_backend: None,
             })
         };
         let db = linear_attention_db(root.path(), "sglang", "0.5.23", DatabaseMode::Silicon);

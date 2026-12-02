@@ -635,6 +635,7 @@ pub(crate) mod tests {
             draft_tokens: 4,
             linear_attention_verify_backend: Some("triton".into()),
             linear_attention_replayssm_spec: true,
+            linear_attention_prefill_backend: Some("triton".into()),
         }
     }
 
@@ -1351,6 +1352,7 @@ pub(crate) mod tests {
         decode.draft_tokens = 0;
         decode.linear_attention_verify_backend = None;
         decode.linear_attention_replayssm_spec = false;
+        decode.linear_attention_prefill_backend = None;
         // The MTP target-verify op also carries its width and verify lane.
         let mut verify = gdn();
         verify.phase = "verify".into();
@@ -1384,6 +1386,7 @@ pub(crate) mod tests {
                     "draft_tokens"
                         | "linear_attention_verify_backend"
                         | "linear_attention_replayssm_spec"
+                        | "linear_attention_prefill_backend"
                 )
             });
         let legacy: EngineSpec = serde_json::from_value(value).unwrap();
@@ -1397,6 +1400,7 @@ pub(crate) mod tests {
         assert_eq!(verify.draft_tokens, 0);
         assert_eq!(verify.linear_attention_verify_backend, None);
         assert!(!verify.linear_attention_replayssm_spec);
+        assert_eq!(verify.linear_attention_prefill_backend, None);
     }
 
     /// A version skew combined with an op-layout change must surface as a clear
@@ -1640,6 +1644,7 @@ pub(crate) mod tests {
         legacy_gdn.draft_tokens = 0;
         legacy_gdn.linear_attention_verify_backend = None;
         legacy_gdn.linear_attention_replayssm_spec = false;
+        legacy_gdn.linear_attention_prefill_backend = None;
         let spec = EngineSpec::new(
             sample_engine_config(),
             vec![],
