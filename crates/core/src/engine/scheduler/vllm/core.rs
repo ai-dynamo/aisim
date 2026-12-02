@@ -5103,10 +5103,15 @@ impl VllmCore {
         // A grouped decode rank can sample its first output on its last prompt token.
         let grouped_decode = self.args.worker_type == WorkerType::Decode
             && self.kv_manager.grouped_transfer().is_some();
+        let samples_prompt =
+            grouped_decode && !terminal_after_schedule && actual_computed_after == sequence_len;
+        let samples_from_prefill =
+            samples_prompt && sequence_len == prompt_len && prompt_tokens > 1;
         let decode_query = !terminal_after_schedule
-            && (prompt_tokens == 0 || grouped_decode && actual_computed_after == sequence_len);
+            && (prompt_tokens == 0 || samples_prompt && !samples_from_prefill);
         let price_prefill = prompt_tokens > 0
             && (self.args.worker_type != WorkerType::Decode
+                || samples_from_prefill
                 || grouped_decode
                     && !decode_query
                     && self.state.requests.get(&uuid).is_some_and(|request| {
@@ -5267,6 +5272,8 @@ impl VllmCore {
         // tokens sampled from it do not require a second full forward pass.
         // A prefill worker's tokens all come from its prefill forward.
         self.args.worker_type == WorkerType::Prefill
+            || self.args.worker_type == WorkerType::Decode
+                && work.is_some_and(|work| work.price_prefill)
             || (self.args.worker_type == WorkerType::Aggregated
                 && policy::first_token_uses_prefill_forward(
                     self.args.scheduling_policy(),
@@ -5726,8 +5733,7 @@ impl VllmCore {
     }
 }
 
-/// The prefill a pass prices: its scheduled totals. Decode ranks do not price
-/// prefill, and a batch that computes no token has none.
+/// Prefill timing uses the scheduled totals, including prompt chunks priced on a grouped decode rank.
 fn priced_prefill(
     batch_count: usize,
     batch_total_isl: usize,

@@ -294,10 +294,14 @@ unlimited, so only the prefill ranks' sending links are shared.
 2. On vLLM and TensorRT-LLM the decode worker attempts to reserve its destination pages at source handoff. Transfer starts once prefill finishes and the destination is reserved. The prefill worker holds its pages through the wait and transfer. On vLLM, a grouped profile with a prefix-cacheable state group ends prefill one token short for prompts longer than one token. Both workers compute a one-token prompt.
 3. After activation, the decode worker schedules any remaining prompt work.
    A grouped worker can take several passes to reach the final prompt token.
-   After a local cache hit, the decode worker prices each unsampled prompt
-   chunk with its prefill timing model.
-   The first sampling step produces the first output token. On vLLM that step
-   processes the last prompt token. Later steps produce the remaining outputs.
+   Before preemption, a grouped decode handoff prices each unsampled prompt
+   chunk with its prefill timing model. An unsampled chunk recomputed after
+   preemption retains the existing zero prefill duration.
+   A first-output forward that computes two or more prompt positions uses one
+   prefill timing query for the whole chunk. A first-output forward that
+   computes only the final prompt position uses one decode timing query.
+   Both first-output cases sample in that same pass. All executed prompt
+   positions count toward `committed_prefill_tokens`.
 
 TTFT includes prefill queueing and compute, the destination reservation wait,
 transfer time, decode queueing and all decode-worker passes through the first sample.

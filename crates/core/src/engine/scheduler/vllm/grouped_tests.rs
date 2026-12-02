@@ -8184,6 +8184,87 @@ fn grouped_decode_rank_stops_a_request_whose_chunk_in_flight_computed_only_outpu
 }
 
 #[test]
+fn activated_grouped_decode_prices_the_prompt_positions_actually_computed_when_sampling() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for positions in [1, 2, 3, 16] {
+            let prompt = 32 + positions;
+            let mut groups = full_and_state_transfer_groups();
+            if version != "0.31.0" {
+                groups[1].prefill_checkpoint_blocks = Some(0);
+            }
+            let mut args = prefix_core(groups, 16_000, 128, 1, version).args;
+            args.worker_type = WorkerType::Decode;
+            args.max_concurrent_batches = 1;
+            let queries = Arc::new(CapturedDecodeQueries::default());
+            args.perf_model = Arc::new(PerfModel::External {
+                timing: queries.clone(),
+            });
+            let mut core = VllmCore::new(args);
+            let mut now = 0.0;
+            submit(
+                &mut core,
+                11,
+                if positions == 1 {
+                    prompt + 1
+                } else {
+                    prompt - 1
+                },
+                1,
+            );
+            drain_async(&mut core, &mut now, "seed the destination prefix");
+            queries.0.lock().unwrap().clear();
+            queries.1.lock().unwrap().clear();
+            let mut target = pd_request(22, prompt, 2);
+            if positions > 1 {
+                target.tokens[prompt - 1] = 2888;
+            }
+            let handoff_id = HandoffId::new(Uuid::from_u128(100));
+            let reserved = core
+                .apply_command_effects(
+                    SchedulerCommand::ReserveDestination {
+                        handoff_id,
+                        request: target,
+                    },
+                    true,
+                )
+                .unwrap();
+            let local_only = version == "0.31.0" || positions == 1;
+            assert!(
+                matches!(reserved.lifecycle_events.as_slice(), [SchedulerLifecycleEvent::DestinationReserved {transferable_prompt_tokens,..}]
+                if *transferable_prompt_tokens == if local_only {0} else {200}),
+                "{version} {positions}: {:?}",
+                reserved.lifecycle_events
+            );
+            activate(&mut core, handoff_id);
+            let pass = async_step(&mut core, &mut now);
+            assert_eq!(
+                pass.admissions[0].reused_input_tokens, 32,
+                "{version} {positions}"
+            );
+            let fpm = pass.fpm.unwrap();
+            assert_eq!(pass.output_signals.len(), 1, "{version} {positions}");
+            let executed = if local_only { positions } else { 1 };
+            assert_eq!(
+                fpm.sum_prefill_tokens + core.sampled_prompt_tokens,
+                executed as u64
+            );
+            if executed > 1 {
+                assert_eq!((fpm.num_prefill_requests, fpm.num_decode_requests), (1, 0));
+                assert_eq!(
+                    *queries.1.lock().unwrap(),
+                    [(1, executed, prompt - executed)]
+                );
+                assert!(queries.0.lock().unwrap().is_empty());
+            } else {
+                assert_eq!((fpm.num_prefill_requests, fpm.num_decode_requests), (0, 1));
+                assert!(queries.1.lock().unwrap().is_empty());
+                assert_eq!(queries.0.lock().unwrap().len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn grouped_decode_protects_a_solo_output_only_chunk_until_an_empty_pass() {
     for release in [false, true] {
         let mut args = prefix_core(full_and_state_transfer_groups(), 1200, 32, 16, "0.31.0").args;
