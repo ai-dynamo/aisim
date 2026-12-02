@@ -508,6 +508,11 @@ def _mtp_decode_step(requests, nextn):
     }
 
 
+# The serving GDN configuration of each measured cell used here: state dtype and
+# ``--enable-linear-replayssm-spec`` (B200 TP1 verifies on FlashInfer, H200 TP2/EP2 on ReplaySSM).
+SERVING_GDN = {("b200_sxm", 1, 1): ("bfloat16", False), ("h200_sxm", 2, 2): ("float32", True)}
+
+
 @pytest.mark.parametrize(("system", "quant", "tp", "ep"), [("b200_sxm", "nvfp4", 1, 1), ("h200_sxm", "fp8", 2, 2)])
 def test_mtp_iteration_terms_price_the_work_between_the_forwards(checkpoint, system, quant, tp, ep):
     """Each MTP decode iteration prices, once, the GPU work SGLang runs outside the
@@ -515,21 +520,32 @@ def test_mtp_iteration_terms_price_the_work_between_the_forwards(checkpoint, sys
     kernels: a measured fixed part plus a measured per-request mean times the
     running requests) and its flat host idle. The ``iteration_`` names match none of
     the step scorer's forward-pass patterns, so they add to the iteration only:
-    every other decode op still matches exactly one forward pass."""
+    every other decode op still matches exactly one forward pass. The deployment
+    runs the GDN verify lane and state dtype its cell was measured with."""
     quant = {"nvfp4": NVFP4_NVIDIA_QUANT, "fp8": FP8_QUANT}[quant]
-    path = checkpoint(quant=quant)
-    model = build(path, tp=tp, ep=ep, nextn=3)
+    ssm, replayssm = SERVING_GDN[(system, tp, ep)]
+    path = checkpoint(quant=quant, text=_text_config(mamba_ssm_dtype=ssm))
+    model = build(path, tp=tp, ep=ep, nextn=3, linear_attention_replayssm_spec=replayssm)
     names = [*(f"iteration_{name}" for name in MTP_ITERATION_KERNELS), "iteration_host_idle"]
     parts = ["sampling", "state_commit", "other", "host_idle"]
-    assert _kinds(model.generation_ops, "Qwen38MtpIteration") == [
+    specs = _kinds(model.generation_ops, "Qwen38MtpIteration")
+    assert [{k: v for k, v in spec.items() if k != "gdn_verify_lane"} for spec in specs] == [
         {"name": name, "part": part, "tp_size": tp, "moe_ep_size": ep, "nextn": 3}
         for name, part in zip(names, parts, strict=True)
     ]
+    # Every term carries the GDN verify ops' lane inputs.
+    (gdn,) = {json.dumps(spec["gdn_verify_lane"], sort_keys=True) for spec in specs}
+    gdn = json.loads(gdn)
+    assert (gdn["mamba_ssm_dtype"], gdn["linear_attention_replayssm_spec"]) == (ssm, replayssm)
+    verify = next(s for s in _kinds(model.generation_ops, "Gdn") if s["phase"] == "verify")
+    assert gdn["linear_attention_decode_backend"] == verify["linear_attention_backend"]
     assert not _kinds(model.context_ops, "Qwen38MtpIteration")
     plain = build(checkpoint(quant=quant, name="plain"), tp=tp, ep=ep, nextn=0)
     assert not _kinds(plain.generation_ops, "Qwen38MtpIteration")
     kernels, idle = MTP_ITERATION[(system, tp, ep)]
-    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, system, tp, ep, 3, "HYBRID"))
+    estimator = RustForwardPassPerfModel.best_available(
+        _forward_pass_config(path, system, tp, ep, 3, "HYBRID", replayssm=replayssm)
+    )
     try:
         for requests in (1, 8, 24):
             step = _mtp_decode_step(requests, 3)
@@ -552,11 +568,15 @@ def test_mtp_iteration_terms_price_the_work_between_the_forwards(checkpoint, sys
         estimator.close()
 
 
-@pytest.mark.parametrize(("nextn", "database_mode"), [(1, "HYBRID"), (3, "SOL")])
-def test_mtp_iteration_terms_are_zero_where_not_measured(checkpoint, nextn, database_mode):
-    """The terms are measured at nextn 3 on SGLang 0.5.23 only; another depth prices
-    none (the engine notes them as not measured), and SOL prices none."""
-    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
+@pytest.mark.parametrize(
+    ("nextn", "database_mode", "ssm"), [(1, "HYBRID", "bfloat16"), (3, "SOL", "bfloat16"), (3, "HYBRID", "float32")]
+)
+def test_mtp_iteration_terms_are_zero_where_not_measured(checkpoint, nextn, database_mode, ssm):
+    """The terms are measured at nextn 3 on SGLang 0.5.23 for the GDN verify lane and
+    state dtype each cell served with; another depth or another state dtype (B200 TP1
+    was measured with a BF16 state) prices none (the engine notes them as not
+    measured), and SOL prices none."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype=ssm))
     model = build(path, tp=1, nextn=nextn)
     assert len(_kinds(model.generation_ops, "Qwen38MtpIteration")) == 4
     estimator = RustForwardPassPerfModel.best_available(
@@ -575,7 +595,7 @@ def test_composed_mixed_step_prices_the_iteration_terms_with_its_decode_work(che
     """The agg estimator's composed step with decode requests prices the iteration
     terms once at its running requests (B200 TP1: sampling 278.0 + 25.90 us per
     request); a prefill-only composed step prices none of them."""
-    model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT), tp=1, nextn=3)
+    model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16")), tp=1, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
     (kernels, idle) = MTP_ITERATION[("b200_sxm", 1, 1)]
     for gen in (3, 8):
@@ -840,7 +860,8 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
 
     engine_config = {
         "mode": "aggregated",
-        "model": checkpoint(quant=NVFP4_NVIDIA_QUANT),
+        # B200 TP1 serves with a BF16 GDN state, the iteration cell's dtype.
+        "model": checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16")),
         "hardware": "b200_sxm",
         "backend": "sglang",
         "backend_version": "0.5.23",
@@ -1295,7 +1316,7 @@ def test_verify_moe_prices_the_zipf_rows_and_other_moe_the_power_law_rows(
         assert _per_layer(database, moe, tokens, context=context) == (pytest.approx(row, rel=1e-12), "silicon"), name
 
 
-def _forward_pass_config(path, system, tp, ep, nextn, database_mode, worker_type="aggregated"):
+def _forward_pass_config(path, system, tp, ep, nextn, database_mode, worker_type="aggregated", replayssm=False):
     return ForwardPassPerfModelConfig(
         model=path,
         system=system,
@@ -1309,6 +1330,7 @@ def _forward_pass_config(path, system, tp, ep, nextn, database_mode, worker_type
         database_mode=database_mode,
         estimation_mode="op_level",
         fallback_policy="deny",
+        linear_attention_replayssm_spec=replayssm,
     )
 
 

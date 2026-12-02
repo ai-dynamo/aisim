@@ -110,6 +110,11 @@ Then per cell:
   would give 145.6 us instead of 126.8 (H200 TP2/EP2), 119.9 instead of 111.0 (H200 TP4/EP4) and 127.6 instead of
   128.4 (B200 TP1). Medians: a few traced iterations hold multi-ms host stalls (B300 TP1 at 12 requests: mean idle
   345 us, median 108 us) that the FPM does not show at that rate (FPM mean minus median 7-30 us);
+- each cell is keyed by its system, TP/EP size, GDN verify lane and GDN state dtype, the lane and dtype the source
+  jobs served with (table above; `MTP_ITERATION_LANE` in the code): B200 FlashInfer BF16, B300 and GB300 ReplaySSM
+  BF16, H200 TP2/EP2 ReplaySSM FP32, H200 TP4/EP4 FlashInfer FP32. The state commit is lane-specific, and the other
+  parts cannot be shown lane-independent: the H200 TP2/EP2 c1 capture (447793) serves on the FlashInfer lane and its
+  FPM wall minus device time at one request is 540 us against 475-477 us on ReplaySSM (c8, c12, c16);
 - a cell with one bucket (GB300) takes the per-request parts of the B300 row at the same TP/EP size, labelled
   "per-request part from B300 (same SM103 kernels)" (the same ReplaySSM commit and sampling kernels), and its fixed
   parts from its bucket, so GB300 TP1 follows the B300 TP1 nsys row;

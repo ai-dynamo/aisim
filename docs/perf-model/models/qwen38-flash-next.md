@@ -233,16 +233,28 @@ is not held out; the seed-42 capture (run with a recipe environment flag)
 would give 126.6 us. Values in us per decode iteration, `r` = running
 requests:
 
-| System | TP / EP | Sampling | State commit | Other | Host idle | Measured requests |
-| --- | --- | --- | --- | --- | --- | --- |
-| `b200_sxm` | 1 / 1 | 278.0 + 25.90 r | 17.3 + 34.76 r | 53.9 + 2.16 r | 128.4 | 3-9 |
-| `b200_sxm` | 2 / 1 | 293.4 + 23.91 r | 14.6 + 18.28 r | 76.0 + 1.21 r | 133.9 | 2-4 |
-| `b300_sxm` | 1 / 1 | 178.3 + 30.22 r | 18.2 + 49.01 r | 45.8 + 1.43 r | 107.0 | 9-12 (nsys) |
-| `b300_sxm` | 4 / 4 | 213.0 + 28.89 r | 9.8 + 12.99 r | 74.2 (flat) | 118.3 | 1-2 |
-| `gb300` | 1 / 1 | 216.6 + 30.22 r | 12.6 + 49.01 r | 60.0 + 1.43 r | 114.0 | 2; per-request part from B300 (same SM103 kernels) |
-| `gb300` | 4 / 4 | 214.8 + 28.89 r | 9.9 + 12.99 r | 78.5 (flat) | 124.6 (FPM minus kernels) | 1; per-request part from B300 (same SM103 kernels) |
-| `h200_sxm` | 2 / 2 | 283.1 + 37.96 r | 9.7 + 10.14 r | 58.1 + 1.32 r | 126.8 | 7-14 |
-| `h200_sxm` | 4 / 4 | 247.2 + 41.74 r | 15.1 + 18.73 r | 65.6 + 1.09 r | 111.0 | 7-10 |
+| System | TP / EP | GDN verify lane, state | Sampling | State commit | Other | Host idle | Measured requests |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 / 1 | FlashInfer, BF16 | 278.0 + 25.90 r | 17.3 + 34.76 r | 53.9 + 2.16 r | 128.4 | 3-9 |
+| `b200_sxm` | 2 / 1 | FlashInfer, BF16 | 293.4 + 23.91 r | 14.6 + 18.28 r | 76.0 + 1.21 r | 133.9 | 2-4 |
+| `b300_sxm` | 1 / 1 | ReplaySSM, BF16 | 178.3 + 30.22 r | 18.2 + 49.01 r | 45.8 + 1.43 r | 107.0 | 9-12 (nsys) |
+| `b300_sxm` | 4 / 4 | ReplaySSM, BF16 | 213.0 + 28.89 r | 9.8 + 12.99 r | 74.2 (flat) | 118.3 | 1-2 |
+| `gb300` | 1 / 1 | ReplaySSM, BF16 | 216.6 + 30.22 r | 12.6 + 49.01 r | 60.0 + 1.43 r | 114.0 | 2; per-request part from B300 (same SM103 kernels) |
+| `gb300` | 4 / 4 | ReplaySSM, BF16 | 214.8 + 28.89 r | 9.9 + 12.99 r | 78.5 (flat) | 124.6 (FPM minus kernels) | 1; per-request part from B300 (same SM103 kernels) |
+| `h200_sxm` | 2 / 2 | ReplaySSM, FP32 | 283.1 + 37.96 r | 9.7 + 10.14 r | 58.1 + 1.32 r | 126.8 | 7-14 |
+| `h200_sxm` | 4 / 4 | FlashInfer, FP32 | 247.2 + 41.74 r | 15.1 + 18.73 r | 65.6 + 1.09 r | 111.0 | 7-10 |
+
+A cell applies only to a deployment whose GDN verify ops resolve to the cell's
+verify lane (see [GDN verification](#gdn-verification)) with the cell's GDN
+state dtype (`mamba_ssm_dtype`): the lane and dtype each capture served with.
+The state commit is a different kernel per lane (ReplaySSM's compact commit
+against the masked state scatters), and the other parts are not shown to be
+lane-independent: on H200 TP2/EP2 the FPM wall minus device time at one
+request is 540 us on the FlashInfer lane against 475-477 us on ReplaySSM. A
+deployment that serves with `--enable-linear-replayssm-spec` must set
+`linear_attention_replayssm_spec: true` (and any explicit decode or verify
+lane) for its cell to apply; otherwise its terms are 0 and noted
+`not measured`.
 
 Outside its measured requests a cell is **extrapolated** linearly; batches
 past the largest CUDA-graph size or the captured concurrency do not fail.
@@ -267,7 +279,8 @@ closure rule fixed before the run. That capture shows a known non-linearity
 the per-request part averages over: the sampling kernels step up by about
 95 us between 14 and 15 requests and again between 16 and 17.
 
-Every other system, TP/EP size, SGLang version or `nextn` has no such term
+Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
+or `nextn` has no such term
 (0 ms) and the prediction provenance notes each `iteration_*` operation as
 `not measured`. The GB300 kernel parts are noted "per-request part from B300
 (same SM103 kernels)" and the GB300 TP4/EP4 host idle "host idle from the FPM

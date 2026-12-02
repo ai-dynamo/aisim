@@ -648,13 +648,43 @@ class Qwen38FlashModel(Qwen35Model):
             self.generation_ops.extend(self._mtp_generation_ops())
             self.generation_ops.extend(self._mtp_iteration_ops())
 
+    def _gdn_verify_lane_inputs(self) -> dict | None:
+        """The inputs the GDN verify lane resolves from, copied from this model's
+        first GDN verify op (Rust ``GdnVerifyLaneInputs``): the iteration terms
+        are measured per verify lane and state dtype."""
+
+        def find(spec):
+            if isinstance(spec, dict):
+                gdn = spec.get("Gdn")
+                if isinstance(gdn, dict) and gdn.get("phase") == "verify":
+                    return gdn
+                return next((hit for value in spec.values() if (hit := find(value)) is not None), None)
+            if isinstance(spec, list):
+                return next((hit for value in spec if (hit := find(value)) is not None), None)
+            return None
+
+        gdn = next((hit for op in self.generation_ops if (hit := find(json.loads(op._spec_json()))) is not None), None)
+        if gdn is None:
+            return None
+        return {
+            "mamba_ssm_dtype": gdn["mamba_ssm_dtype"],
+            "linear_attention_decode_backend": gdn["linear_attention_backend"],
+            "linear_attention_verify_backend": gdn["linear_attention_verify_backend"],
+            "linear_attention_replayssm_spec": gdn["linear_attention_replayssm_spec"],
+            "linear_attention_prefill_backend": gdn["linear_attention_prefill_backend"],
+            "head_k_dim": gdn["head_k_dim"],
+            "head_v_dim": gdn["head_v_dim"],
+        }
+
     def _mtp_iteration_ops(self) -> list:
         """The decode iteration's GPU work between the forwards' DeviceTimer windows
         (the verify's sampling, the GDN state commit, other eager kernels) and its
         host idle, inside the FPM wall: once per iteration, serial with the three
         forwards. Their ``iteration_`` names put them in no forward pass. Measured
-        per system and TP/EP size on SGLang 0.5.23 at ``nextn`` 3 (Rust
-        ``Qwen38MtpIterationOp``); elsewhere they price 0 and are noted as not measured."""
+        per system, TP/EP size, GDN verify lane and state dtype on SGLang 0.5.23 at
+        ``nextn`` 3 (Rust ``Qwen38MtpIterationOp``); elsewhere they price 0 and are
+        noted as not measured."""
+        lane = self._gdn_verify_lane_inputs()
         return [
             _native(
                 "Qwen38MtpIteration",
@@ -663,6 +693,7 @@ class Qwen38FlashModel(Qwen35Model):
                 tp_size=self.config.tp_size,
                 moe_ep_size=self.config.moe_ep_size,
                 nextn=int(self._nextn),
+                gdn_verify_lane=lane,
             )
             for name, part in (
                 ("verify_post_sampling", "sampling"),
