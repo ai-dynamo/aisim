@@ -244,7 +244,7 @@ pub fn estimate_kv_cache(
 /// Cross into Python once to compute the complete estimate.
 ///
 /// Mirrors the `AicEngineBuilder` → `compile_engine` crossing: `attach →
-/// import aisim.sdk.memory → call estimate_kv_cache(...) → extract
+/// import aisim_core.sdk.memory → call estimate_kv_cache(...) → extract
 /// the returned dict`. `tolerance_fraction` is forwarded; the Python fn applies
 /// the tolerance and returns `tolerance_adjusted` in the dict.
 #[cfg(feature = "python")]
@@ -257,7 +257,7 @@ fn fetch_python_estimate(
     let engine = &req.engine;
 
     Python::attach(|py| -> PyResult<KvCacheEstimate> {
-        let engine_mod = py.import("aisim.sdk.memory")?;
+        let engine_mod = py.import("aisim_core.sdk.memory")?;
         let kwargs = estimate_kwargs(py, req)?;
         if engine.extra.contains_key("fpm_profile") {
             for (name, mode) in crate::py::fpm_profile_quantization(py, engine)? {
