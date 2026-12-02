@@ -116,6 +116,38 @@ def test_should_run_cli_smoke_test_passes_on_split_tree(create_charts_module, tm
     assert run_smoke, reason
 
 
+def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_charts_module, monkeypatch):
+    """The smoke test needs no `aiconfigurator` executable: it runs `python -m aisim recommend` on a
+    configuration the recommend command accepts, which searches the default model within 16 GPUs
+    on the system, backend and data version under test. The command's exit status is the verdict."""
+    import yaml
+
+    from aisim.config.cli import CoreRecommendationConfig
+
+    runs = []
+
+    def fake_run(cmd, capture_output, text, timeout):
+        runs.append((cmd, yaml.safe_load(Path(cmd[cmd.index("--config") + 1]).read_text())))
+        return types.SimpleNamespace(returncode=len(runs) - 1, stdout="ranked", stderr="")
+
+    monkeypatch.setattr(create_charts_module.subprocess, "run", fake_run)
+    cmd, ok, stdout, _stderr = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")
+    assert ok and stdout == "ranked"
+    assert cmd[:4] == [sys.executable, "-m", "aisim", "recommend"]
+    config = CoreRecommendationConfig.model_validate(runs[0][1])
+    engine = config.engine
+    assert (engine.model, engine.hardware, engine.backend, engine.backend_version) == (
+        "Qwen/Qwen3-32B",
+        "h200_sxm",
+        "sglang",
+        "0.5.14",
+    )
+    assert config.optimization.constraints.max_candidate_gpus == 16
+    assert runs[0][1] == create_charts_module.cli_smoke_config("h200_sxm", "sglang", "0.5.14")
+    # no configuration selected: recommend exits non-zero and the smoke test fails
+    assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False
+
+
 # --- main()'s changed-file parser: family-first (6-part) paths --------------
 #
 # main() groups PR-changed files by (system, backend, version) before calling
