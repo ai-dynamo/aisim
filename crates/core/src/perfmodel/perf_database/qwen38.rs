@@ -12,7 +12,7 @@
 //! | `component` | `qsa`, `qsa_indexer` (optional), `ple`, or `ple_gather` (gather evidence; not priced) |
 //! | `phase` | `context` or `generation` (`qsa_indexer`: `generation`); QSA `verify` rows (MTP target verify) are read and skipped, not priced yet |
 //! | `role` | QSA: `target` or `mtp_draft`; QSA indexer and PLE: `target` |
-//! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE) |
+//! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE; the three head columns 0 for the QSA indexer) |
 //! | `indexer_n_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio` | QSA indexer geometry (0 for PLE) |
 //! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE) |
 //! | `ple_table_dtype` | PLE table dtype (`none` for QSA) |
@@ -41,9 +41,10 @@
 //! (`Qwen38QsaOp`); target decode rows are read only from grid batches on
 //! the query's side of that switch.
 //!
-//! `qsa_indexer` rows time that score kernel alone on synthetic keys, under
-//! the same key identity as the target `qsa` decode rows. A file or key
-//! without them prices as before. They price how much one request with a
+//! `qsa_indexer` rows time that score kernel alone on synthetic keys, keyed
+//! like the target `qsa` decode rows but without the attention heads
+//! (`num_heads`, `num_kv_heads`, `head_dim`), which the kernel does not read
+//! and the rows record as 0. A file or key without them prices as before. They price how much one request with a
 //! longer context than the rest of the batch adds to the indexer
 //! (`Qwen38QsaOp`), read piecewise linearly in `R`, `L_short` and
 //! `L_long`, with the boundary value held outside the measured range.
@@ -99,6 +100,18 @@ impl QsaKey {
             indexer_compress_ratio: op.indexer_compress_ratio,
             kv_cache_dtype: op.kv_cache_dtype.mapping().name.to_string(),
             indexer_dtype: op.indexer_dtype.clone(),
+        }
+    }
+
+    /// The key of the indexer's decode score kernel: this key without the
+    /// attention heads (`num_heads`, `num_kv_heads`, `head_dim`), which the
+    /// kernel does not read and `qsa_indexer` rows record as 0.
+    fn indexer(self) -> Self {
+        Self {
+            num_heads: 0,
+            num_kv_heads: 0,
+            head_dim: 0,
+            ..self
         }
     }
 }
@@ -236,9 +249,13 @@ impl Qwen38ModuleTable {
         Ok(self.grids()?.ple.contains_key(&PleKey::of(op)))
     }
 
-    /// Whether the table holds `qsa_indexer` rows for this QSA op's exact key.
+    /// Whether the table holds `qsa_indexer` rows for this QSA op's indexer
+    /// key (its key without the attention heads).
     pub fn covers_qsa_indexer(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
-        Ok(self.grids()?.qsa_indexer.contains_key(&QsaKey::of(op)))
+        Ok(self
+            .grids()?
+            .qsa_indexer
+            .contains_key(&QsaKey::of(op).indexer()))
     }
 
     /// Per-layer QSA latency; `Ok(None)` is a coverage gap. `sol(batch,
@@ -304,7 +321,7 @@ impl Qwen38ModuleTable {
         long: u32,
         cta_switch_rows: Option<u32>,
     ) -> Result<Option<f64>, AicError> {
-        let Some(batches) = self.grids()?.qsa_indexer.get(&QsaKey::of(op)) else {
+        let Some(batches) = self.grids()?.qsa_indexer.get(&QsaKey::of(op).indexer()) else {
             return Ok(None);
         };
         let at_rows = |_: f64, shorts: &PrefixCurves| {
@@ -549,7 +566,7 @@ fn load(path: &Path) -> Result<Grids, AicError> {
                 }
                 if grids
                     .qsa_indexer
-                    .entry(qsa_key(role)?)
+                    .entry(qsa_key(role)?.indexer())
                     .or_default()
                     .entry(batch)
                     .or_default()
@@ -707,6 +724,14 @@ pub(crate) mod tests {
                 Col::F64("latency", rows.iter().map(|r| r.6).collect()),
             ],
         );
+    }
+
+    /// Whether the module table under `dir` holds `qsa_indexer` rows.
+    pub(crate) fn holds_indexer_rows(dir: &Path) -> bool {
+        let table = Qwen38ModuleTable::new(dir.to_path_buf());
+        table
+            .grids()
+            .is_ok_and(|grids| !grids.qsa_indexer.is_empty())
     }
 
     fn table(

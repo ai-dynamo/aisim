@@ -3734,6 +3734,71 @@ pub(crate) mod tests {
         assert!(!qsa(true).reads_longest_decode_kv(&db));
     }
 
+    /// The published B300 `qsa_indexer` rows (aisim-data 58c88c64) key the
+    /// score kernel without the attention heads, which they record as 0; they
+    /// answer the B300 TP1 FP8-KV target decode op and price a recorded AgentX
+    /// c24 verify step (seed 7): 24 requests, 96 query rows, past KV lengths
+    /// averaging 81087 with the longest at 253313. Skipped when the composed
+    /// systems root holds no such rows.
+    #[test]
+    fn published_b300_indexer_rows_price_a_recorded_verify_step() {
+        let root = crate::test_systems::path("");
+        let dir = root.join("data/b300_sxm/qwen38/sglang/0.5.23");
+        if !crate::perf_database::qwen38::tests::holds_indexer_rows(&dir) {
+            eprintln!(
+                "SKIP: no published B300 qsa_indexer rows under {}",
+                root.display()
+            );
+            return;
+        }
+        let db = PerfDatabase::load(&root, "b300_sxm", "sglang", "0.5.23").unwrap();
+        let mut op = qsa(false);
+        op.tp_size = 1;
+        op.kv_cache_dtype = KvCacheQuantMode::Fp8;
+        assert!(op.reads_longest_decode_kv(&db));
+        let idx = |short, long| {
+            db.qwen38
+                .query_qsa_indexer(&op, 96, short, long, Some(37))
+                .unwrap()
+                .unwrap()
+        };
+        // The published rows at 96 query rows, ms per call, (L_short, L_long).
+        let rows = [
+            ((32768, 65536), 0.065),
+            ((32768, 131072), 0.1015),
+            ((32768, 196608), 0.138),
+            ((32768, 262144), 0.1758),
+            ((131072, 131072), 0.3094),
+            ((131072, 196608), 0.3768),
+            ((131072, 262144), 0.4491),
+        ];
+        for ((short, long), ms) in rows {
+            assert_eq!(idx(short, long), ms, "({short}, {long})");
+        }
+        // Hand interpolation: L_short 81087 lies 48319/98304 of the way from
+        // 32768 to 131072; L_long 253313 lies 56705/65536 from 196608 to
+        // 262144; the uniform 81087 lies 15551/65536 from 65536 to 131072
+        // at L_short 32768 and holds the 131072 row at L_short 131072.
+        let lerp = |a: f64, b: f64, t: f64| (1.0 - t) * a + t * b;
+        let (t_short, t_long, t_mean) = (48319.0 / 98304.0, 56705.0 / 65536.0, 15551.0 / 65536.0);
+        let long = lerp(
+            lerp(0.138, 0.1758, t_long),
+            lerp(0.3768, 0.4491, t_long),
+            t_short,
+        );
+        let uniform = lerp(lerp(0.065, 0.1015, t_mean), 0.3094, t_short);
+        let delta = long - uniform;
+        assert!((idx(81087, 253313) - idx(81087, 81087) - delta).abs() < 1e-12);
+        assert!((delta - 0.11322).abs() < 1e-5, "{delta}");
+        // The op adds it per layer when the longest request reaches it.
+        let at = |longest| {
+            op.query(&db, &decode_ctx(96, 81087, longest))
+                .unwrap()
+                .latency_ms
+        };
+        assert!((at(253313) - at(0) - op.scale_factor * delta).abs() < 1e-9);
+    }
+
     #[test]
     fn qsa_decode_attention_saturates_at_the_budget() {
         let spec = crate::perf_database::energy_test_fixtures::energy_test_spec();
