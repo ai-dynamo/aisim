@@ -210,17 +210,24 @@ SGLang's torch-profiler window), per decode iteration on rank 0:
   per-request part is the median of the slopes from the smallest batch to
   each larger one, the fixed part the smallest batch's mean minus its batch
   times that. A negative slope is priced flat;
-- the host idle is the median of the per-batch median idle over the batches
-  whose traced iteration matches the profiler-free FPM (wall minus timed
-  device time) within 5 %.
+- the host idle is the median of the per-batch median idle. A batch is left
+  out when its traced iteration lies more than 5 % from the profiler-free FPM
+  (wall minus timed device time) at that batch; a batch the FPM has fewer
+  than 50 steps of is kept unchecked (H200 TP2/EP2 at 14, H200 TP4/EP4 at 10,
+  B200 TP1 at 8-9 requests). Only the checked batches would give 145.6 us
+  instead of 126.8 (H200 TP2/EP2), 119.9 instead of 111.0 (H200 TP4/EP4) and
+  127.6 instead of 128.4 (B200 TP1).
 
 GB300 has one captured batch per cell, so its kernel parts take the
 per-request parts of the B300 row at the same TP/EP size, labelled
 "per-request part from B300 (same SM103 kernels)"; its fixed parts are
 measured at its batch. The GB300 TP4/EP4 CUPTI capture stalls the host (about
 940 us more idle per iteration than its FPM shows), so its idle is the FPM
-median minus the traced kernels. Values in us per decode iteration, `r` =
-running requests:
+median minus the traced kernels. That FPM is the flag-free seed-7 recapture,
+the step scorer's held-out seed, so the GB300 TP4/EP4 seed-7 iteration score
+is not held out; the seed-42 capture (run with a recipe environment flag)
+would give 126.6 us. Values in us per decode iteration, `r` = running
+requests:
 
 | System | TP / EP | Sampling | State commit | Other | Host idle | Measured requests |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -238,9 +245,14 @@ past the largest CUDA-graph size or the captured concurrency do not fail.
 Against the profiler-free FPM wall minus device time (median per batch, every
 batch with 50 or more steps of each cell's AgentX captures) the sum of the
 four terms is within -2.5..+5.0 % inside the measured requests (H200 TP2/EP2
--1.2..+10.9 %) and within -6.0..+9.7 % when extrapolated, except H200
-TP2/EP2: its FPM steps up by about 100 us between 6 and 7 requests, so the
-extrapolation prices +10..+19 % above it at 2-6 requests.
+-1.2..+10.9 %, +10.9 % at 13 requests) and within -6.0..+9.7 % when
+extrapolated, except H200 TP2/EP2 (-2.5..+18.8 %): its FPM steps up by about
+100 us between 6 and 7 requests, so in the c8, c12 and c16 captures the cell
+prices +10.4..+18.8 % (+50..+108 us per iteration) above it at 1-6 requests
+and +11.3 / +10.5 % (+139 / +140 us) at 18 / 20 requests (see
+[Limits](#limits)). The prediction provenance notes, once per priced cell,
+`measured at <a-b> requests; extrapolated elsewhere` on its first
+`iteration_*` operation.
 
 B300 TP1 is measured at 9-12 requests (nsys); everywhere else it is
 **extrapolated**, and against the profiler-free FPM over 1-24 requests it
@@ -258,9 +270,15 @@ Every other system, TP/EP size, SGLang version or `nextn` has no such term
 wall minus the traced kernels".
 Under SOL the terms are 0. The agg estimator's composed mixed steps price
 them once per step that has decode requests, at its decode requests; a
-prefill-only composed step prices none. The derivation, the per-batch tables
-and the FPM comparison are in
+prefill-only composed step prices none. The derivation, the per-batch tables,
+the FPM comparison and the held-out step scores are in
 [`benchmarks/evidence/qwen38-mtp-iteration/`](../../../benchmarks/evidence/qwen38-mtp-iteration/README.md).
+
+A step scorer that splits a decode iteration into its forward passes by
+operation name must count the `iteration_*` operations in the whole
+iteration only; the SGLang step scorer does so from ai-dynamo/aisim#1103
+on. An earlier scorer finds them in no forward pass and reports every
+forward pass as unavailable.
 
 ### MoE routing of the verify forward
 
@@ -563,6 +581,14 @@ are resident.
   eager kernels) is not priced; the
   [decode iteration terms](#decode-iteration-outside-the-forwards) cover the
   wall only.
+- The H200 TP2/EP2 decode iteration terms over-price at low batch: against
+  the profiler-free FPM wall minus device time they price +10.4..+18.8 %
+  (+50..+108 us per iteration) at 1-6 requests in the c8, c12 and c16
+  captures, where about 80 % of the c12 decode steps run, because its FPM
+  steps up by about 100 us between 6 and 7 requests and the cell is measured
+  at 7-14. Inside the measured range they reach +10.9 % (+110 us) at 13
+  requests, and extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20
+  requests.
 - Accuracy has not been measured.
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):

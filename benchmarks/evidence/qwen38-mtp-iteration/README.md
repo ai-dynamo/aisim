@@ -37,7 +37,10 @@ checkpoint, EP size and KV dtype. The same captures give the MTP graph terms
 | `h200_sxm` | 4 / 4 | 6727601 | nsys | 7-10 | 447796 s42 c8, 447795 s42 c1 |
 
 The FPM step captures run without a profiler on the same deployments. Their first row per cell is the trace's own
-point and seed (the GB300 TP4/EP4 seed-42 capture ran with a recipe environment flag; its flag-free recapture is seed 7).
+point and seed, except GB300 TP4/EP4: its seed-42 capture ran with a recipe environment flag, so its row reads the
+flag-free recapture, seed 7. That is the step scorer's held-out seed, so the GB300 TP4/EP4 host idle (taken from that
+FPM, below) is fitted on the held-out seed and that cell's seed-7 iteration score is not held out; the seed-42 capture
+would give 126.6 us instead of 124.6.
 The raw trace exports and the per-iteration extracts are kept with the campaign evidence, not here.
 
 ## Method
@@ -60,9 +63,12 @@ Then per cell:
   smallest bucket's MEAN; its fixed part is that mean minus the smallest batch times the per-request part. Means: the
   H200 TP2/EP2 ReplaySSM commit is bimodal (20-25 % of iterations at 250-490 us). A negative slope (B300 TP4/EP4
   `other`, -1.45 us between its two buckets) is noise around a flat kind and is priced at the median bucket mean;
-- the in-span idle is the median of the bucket medians over the buckets whose traced span minus windows lies within
-  5 % of the FPM median at the same batch. Medians: a few traced iterations hold multi-ms host stalls (B300 TP1 at 12
-  requests: mean idle 345 us, median 108 us) that the FPM does not show at that rate (FPM mean minus median 7-30 us);
+- the in-span idle is the median of the bucket medians, leaving out the buckets whose traced span minus windows lies
+  more than 5 % from the FPM median at the same batch. A bucket without an FPM batch of 50 or more steps is kept
+  unchecked: H200 TP2/EP2 at 14, H200 TP4/EP4 at 10 and B200 TP1 at 8-9 requests. Keeping only the checked buckets
+  would give 145.6 us instead of 126.8 (H200 TP2/EP2), 119.9 instead of 111.0 (H200 TP4/EP4) and 127.6 instead of
+  128.4 (B200 TP1). Medians: a few traced iterations hold multi-ms host stalls (B300 TP1 at 12 requests: mean idle
+  345 us, median 108 us) that the FPM does not show at that rate (FPM mean minus median 7-30 us);
 - a cell with one bucket (GB300) takes the per-request parts of the B300 row at the same TP/EP size, labelled
   "per-request part from B300 (same SM103 kernels)" (the same ReplaySSM commit and sampling kernels), and its fixed
   parts from its bucket, so GB300 TP1 follows the B300 TP1 nsys row;
@@ -92,8 +98,12 @@ each; `*` marks extrapolated batches):
 | H200 TP2/EP2 | -1.2..+10.9 % | -2.5..+18.8 % (1-6, 15-20) |
 | H200 TP4/EP4 | -0.3..+2.9 % | -5.8..+9.1 % (1-6) |
 
-H200 TP2/EP2 below 7 requests is the outlier: its FPM rises by about 41 us per request at 1-6 requests and steps up by
-about 100 us between 6 and 7, so the 7-14 request line prices +10..+19 % above it at 2-6 requests.
+H200 TP2/EP2 is the outlier. Its FPM rises by about 41 us per request at 1-6 requests and steps up by about 100 us
+between 6 and 7, so in the c8, c12 and c16 captures the 7-14 request line prices +10.4..+18.8 % of wall minus device
+(+50..+108 us per iteration) above it at 1-6 requests, where about 80 % of the c12 decode steps run (54,458 of 67,944
+steps at batches with 50 or more). Inside the measured range it reaches +10.9 % (+110 us) at 13 requests (c12), and
+extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20 requests (c16). The c1 capture is within -2.5..+4.5 % at
+1-2 requests.
 
 B300 TP1 is measured at 9-12 requests (nsys) and extrapolated elsewhere. A CUPTI capture of B300 TP1 c24 (point 447136,
 job 1789062, 18 windows, 1,382 decode iterations at 2-29 requests) was run to validate it over 1-24 requests against
@@ -106,6 +116,35 @@ and again between 16 and 17 (bucket means 632 -> 726 and 733 -> 826 us).
 Tracer cross-checks on the same deployments: B200 TP1 CUPTI (job 3122874) against nsys at 3 requests: sampling +3.2 %,
 commit +1.7 %, other +8 us, kernel union +4.0 %, idle +0.3 us; GB300 TP1 nsys (job 2484192, quiesced start) against
 CUPTI at 2 requests: kernel union -2.6 %, idle +1.8 us.
+
+## Held-out step scores
+
+The step scorer splits an MTP decode iteration into its forward passes by operation name. The `iteration_*` operations
+match no forward pass, so the scorer must count them in the whole iteration only; the SGLang step scorer does so from
+ai-dynamo/aisim#1103 on (an earlier scorer reports every forward pass of such an iteration as unavailable).
+
+Scorer #1103 at `89e5d0e6`, seed 7 (held out), op data `843977fb`, the commit before these terms against the commit
+that adds them:
+
+| Point | Prefill / verify / draft / draft-extend MAPE | Iteration decode MAPE (bias) before | After |
+| --- | --- | --- | --- |
+| B300 TP1 c12 (447134) | 4.02 / 3.37 / 2.43 / 3.48 %, unchanged | 4.04 % (-4.01 %) | 2.82 % (+2.10 %) |
+| H200 TP2/EP2 c12 (447790) | 4.04 / 2.57 / 1.51 / 3.33 %, unchanged | 4.14 % (-4.04 %) | 2.48 % (+0.70 %) |
+
+Every forward-pass prediction is identical (295,973 and 207,185 forward rows). By batch at B300 TP1 c12 the iteration
+bias moves from -3.1 to +2.9 % at 1-4 requests, -6.2 to +0.5 % at 5-8 and -13.2 to -6.0 % at 9-12 (the QSA indexer
+switch past 9 requests is outside these terms).
+
+At one request (c1, same scorer and seed) the forward passes already over-price, so the iteration now does too:
+
+| Point | Verify bias | Draft bias | Iteration decode bias before | After |
+| --- | --- | --- | --- | --- |
+| B300 TP1 c1 (447135) | +2.64 % | +5.51 % | -3.37 % | +2.38 % |
+| H200 TP2/EP2 c1 (447793) | +3.50 % | +0.87 % | -1.77 % | +3.16 % |
+| H200 TP4/EP4 c1 (447795) | +4.27 % | +2.59 % | -1.26 % | +4.02 % |
+
+Before these terms the missing work between the forward timers cancelled that forward-pass bias; with it priced, the
+iteration over-prices by about the forward passes' bias, which is the overshoot the end-to-end c1 TPOT shows.
 
 ## Not priced
 
