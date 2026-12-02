@@ -181,6 +181,14 @@ class SchedulerPredictionConfig(StrictModel):
     scheduler_select_time_ms: NonNegativeFloat = Field(
         default=0.0, description="SGLang only: measured serial batch-selection cost per pass with model work."
     )
+    scheduler_recv_interval: PositiveInt = Field(
+        default=1,
+        description=(
+            "SGLang only (--scheduler-recv-interval, SGLang default 1): read arrivals once the weighted count of "
+            "scheduler iterations since the last read reaches N. Decode and verify iterations count 1, a prefill "
+            "1000, and an idle scheduler reads at once. Not modeled on a disaggregated decode worker."
+        ),
+    )
     prefill_schedule_interval: PositiveInt = Field(
         default=1, description="vLLM only: admit prefill once every N attention-DP group passes."
     )
@@ -2409,6 +2417,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_decode_interval", "sglang", 0),
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
+            ("scheduler_recv_interval", "sglang", 1),
             ("launch", "vllm", None),
             ("attention_dp_balance", "trtllm", None),
         ):
@@ -2424,6 +2433,10 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.scheduler_recv_interval != 1 and role == "decode":
+            raise ValueError(
+                f"workers.{role}.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker"
+            )
         if worker.scheduler.attention_dp_balance is not None and role != "aggregated":
             raise ValueError(f"workers.{role}.scheduler.attention_dp_balance is supported only for aggregated workers")
         if worker.scheduler.load_balance_method == "trtllm_adp" and (

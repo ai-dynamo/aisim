@@ -106,6 +106,16 @@ impl HostLoop {
         self.inbox.is_empty() && self.in_flight.is_none()
     }
 
+    /// Whether every launched forward has been observed.
+    pub(super) fn observed_every_forward(&self) -> bool {
+        self.in_flight.is_none()
+    }
+
+    /// Whether a delivered request waits for an iteration that receives it.
+    pub(super) fn has_inbox(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
     pub(super) fn unobserved_output_tokens(&self) -> usize {
         self.in_flight.as_ref().map_or(0, |batch| {
             batch
