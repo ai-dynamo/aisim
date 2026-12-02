@@ -116,9 +116,16 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 | `h200_sxm` | 2 | 92.7 | 128.0 | 47.23 + 1.035 r, 7-14 |
 | `h200_sxm` | 4 | 99.8 | 138.3 | 45.66 + 1.194 r, 7-10 |
 
-Cells not in the table are unmeasured. B200 TP2 reads the B200 TP1 graph terms
-(borrowed from TP1, unmeasured) and the target decode rows for its draft QSA
-call. Every other unmeasured GPU and TP counts its framework kernels.
+Cells not in the table are unmeasured, and each is labelled in the code:
+
+- B200 TP2 reads the B200 TP1 graph terms (borrowed from TP1, unmeasured) and
+  the target decode rows for its draft QSA call.
+- GB300 TP4 (the nsys capture hangs on GB300) takes the GB300 TP1 graph terms
+  plus the TP>1 increment measured on B300 (TP4 minus TP1: +7.3 us per draft
+  extend graph, -3.6 us per draft decode graph), so 71.1 and 69.3 us, and the
+  GB300 TP1 draft QSA attention (16.47 us): where TP sizes share measured rows
+  the attention does not change with TP (H200 TP2 and TP4).
+- Every other unmeasured GPU and TP counts its framework kernels.
 
 Both are reported with source `estimated`.
 
