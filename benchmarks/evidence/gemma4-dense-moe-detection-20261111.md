@@ -12,8 +12,8 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `236bd108c`, the review-round commit on top of the
-rebase of this branch onto `origin/main` `18306eeff`. It contains the
+The current code head is `460ec672a`, the review-round commit on top of the
+rebase of this branch onto `origin/main` `cb1273334`. It contains the
 omitted-MoE-pair rejection, the single-dimension fallback resolution, the
 pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
 described below, plus the capacity-path fixes recorded under
@@ -51,8 +51,8 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `236bd108c`, the review-round commit on the rebase of
-this branch directly onto `origin/main` `18306eeff`; no merge commit remains.
+The current code head is `460ec672a`, the review-round commit on the rebase of
+this branch directly onto `origin/main` `cb1273334`; no merge commit remains.
 The pre-rebase history included three merges of `main` (`24d06d418`,
 `1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
 those SHAs are historical labels as described at the top of this document. The
@@ -73,8 +73,8 @@ branch's workflow edit remains the single `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1`
 line. Main's moves to the pinned op-latency dataset (#857) and human commit
 authorship (#1008) are now part of the rebase base.
 
-Relative to `main` at `18306eeff` the branch changes 38 files
-(`git diff --name-only 18306eeff HEAD | wc -l`, this document included). The
+Relative to `main` at `cb1273334` the branch changes 38 files
+(`git diff --name-only cb1273334 HEAD | wc -l`, this document included). The
 rebase reapplied the branch hunks on top of main's current contents in every
 file, including `crates/core/src/perfmodel/fpm/model.rs` and
 `python/aisim/src/aisim_core/sdk/memory/kv_cache.py`, so no merge commit or
@@ -294,14 +294,14 @@ capacity pages now state the dense Gemma 4 `moe_ep_size` exception.
 
 ### Verification at the current head
 
-Local runs at `236bd108c`, after rebasing the branch onto `origin/main`
-`18306eeff`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
+Local runs at `460ec672a`, after rebasing the branch onto `origin/main`
+`cb1273334`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
 `aisim/_runtime.abi3.so` was put on `PYTHONPATH`, so the interpreter and
-extension agree on `ENGINE_SPEC_SCHEMA_VERSION` (30 in this tree and on
-`main`; an extension built from another branch with 31 fails unrelated
-`perfmodel::py` tests). The rebase also brought main's newer Gemma 4
+extension agree on `ENGINE_SPEC_SCHEMA_VERSION` (31 in this tree and on
+`main`; an extension built from another branch with a different value fails
+unrelated `perfmodel::py` tests). The rebase also brought main's newer Gemma 4
 KV-rate and wrapper-parity tests, which now pass an explicit MoE width
 because the omitted pair this branch rejects is the form those tests had
 used. The Rust suite also needs the composed systems root that #857 introduced:
@@ -318,15 +318,15 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `236bd108c` | 2,016 passed, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `236bd108c` | 480 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `236bd108c` | 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `236bd108c` | 1,484 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `236bd108c` | 6 passed; no skips |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `460ec672a` | 2,064 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `460ec672a` | 486 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `460ec672a` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `460ec672a` | 1,498 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `460ec672a` | 6 passed; no skips |
 | `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
 The pytest row is this command, run from the repository root at
-`236bd108c`:
+`460ec672a`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -349,11 +349,11 @@ The separate 2026-11-18 run below is a different, nine-path selection and is
 kept as historical context for its own SHA.
 
 The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
-because main added tests during the rebase. The pytest total is seventeen above
-the 1,999 recorded at `0f061a6c2` because these commits add sixteen tests and
-one routed parametrization. These are local results. The only commit after
-`236bd108c` updates this document. **No Full CI run exists for this branch**;
-admission remains with the maintainer.
+because main added tests during the rebase. The pytest total is above the 1,999
+recorded at `0f061a6c2` because these commits add sixteen tests and one routed
+parametrization and the rebase brought main's newer tests. These are local
+results. The only commit after `460ec672a` updates this document. **No Full CI
+run exists for this branch**; admission remains with the maintainer.
 
 ### Support-matrix artifacts at the current head
 
