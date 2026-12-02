@@ -4711,6 +4711,36 @@ pub(crate) mod tests {
         assert!(check(last, generation).is_err());
     }
 
+    #[test]
+    fn engine_construction_rejects_a_misplaced_prefill_host_floor() {
+        let floor = Op::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+        });
+        let mut context = vec![floor];
+        context.extend(context_ops());
+        let spec = EngineSpec::new(fixture_engine_config(None), context, generation_ops());
+        // Both construction paths validate before they touch any data.
+        let bytes = spec.to_bincode().unwrap();
+        let err = Engine::from_spec_bytes(&bytes, std::path::Path::new("/nonexistent"))
+            .err()
+            .expect("a misplaced floor is rejected");
+        assert!(err.to_string().contains("prefill host floor"));
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/vllm/0.24.0")).unwrap();
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0").unwrap();
+        let err = Engine::build(spec, Arc::new(db))
+            .err()
+            .expect("a misplaced floor is rejected");
+        assert!(err.to_string().contains("prefill host floor"));
+    }
+
     fn fixture_engine_config(nextn: Option<u32>) -> EngineConfig {
         EngineConfig {
             schema_version: crate::ENGINE_CONFIG_SCHEMA_VERSION,

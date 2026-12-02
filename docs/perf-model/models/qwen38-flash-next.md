@@ -109,13 +109,15 @@ The engine prices the prefill as `max(G + 0.162 H, H)`, where `G` is the GPU
 time of the other prefill ops; the floor op reports the difference from `G`.
 A host-bound prefill hides its GPU work behind the launches. A GPU-bound one
 leaves 0.162 of the host time exposed: measured as `(W - G) / H` (FPM wall,
-nsys GPU busy) on the only GPU-bound benchmark shapes, 512 new tokens x 4
+nsys GPU busy) on the benchmark shapes with `G > H`, 512 new tokens x 4
 requests on B200 and B300 TP1 (0.164 and 0.160). The value rests on those 2
-shapes of 2 GPUs; per-GPU values follow from more GPU-bound shapes.
+shapes of 2 GPUs, B300 being the cleaner point; per-GPU values follow from
+more GPU-bound shapes.
 
 | System | TP / EP | Launches (< 128 / >= 128 tokens) | Host us per launch |
 | --- | --- | --- | --- |
 | `b200_sxm` | 1 / 1 | 1511 / 1695 | 20.7 |
+| `b200_sxm` | 2 / 1 | 1632 / 1816 | 22.7 |
 | `b300_sxm` | 1 / 1 | 1575 / 1759 | 23.9 |
 | `b300_sxm` | 4 / 4 | 1660 / 1844 | 26.7 |
 | `gb300` | 1 / 1 | 1539 / 1723 | 34.5 |
@@ -127,9 +129,14 @@ Any other system, TP/EP size or SGLang version, and a prefill without MTP,
 get no floor. The agg estimator's composed steps pay the floor of their
 prefill, computed on the prefill-only GPU time, with or without decode
 requests (SGLang MTP runs the eager prefill and the graphed decode as
-separate forwards). A forward-pass rank that mixes prefill and decode prices
-no floor; SGLang MTP never schedules one. AFD rejects it. The calibration ran single-request forwards without a cached
-prefix, so the 128-token switch is applied to the new tokens per request.
+separate forwards). Such a composed step still prices its decode requests at
+their marginal cost inside the prefill forward, not as a separate graphed
+decode forward, so it is a lower bound at more than one request. A
+forward-pass rank that mixes prefill and decode prices no floor; SGLang MTP
+never schedules one. AFD rejects it. The calibration ran single-request
+forwards without a cached prefix, so the 128-token switch is applied to the
+new tokens per request. On B200 TP2 a two-request forward makes about 105
+fewer launches; the single-request count is used.
 
 ## Memory
 

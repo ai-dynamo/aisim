@@ -684,11 +684,14 @@ pub struct Qwen38PrefillHostOp {
 /// Share of the host floor that stays exposed when the GPU work is longer:
 /// `step = max(G + PREFILL_HOST_EXPOSED * H, H)`. Measured on the launch-cost
 /// benchmark (idle server, FPM wall `W`, nsys GPU busy `G`, `H` = launches x
-/// host us per launch below): the only GPU-bound shapes, 512 new tokens x 4
-/// requests, give `(W - G) / H` = 0.164 on B200 TP1 (job 3113698) and 0.160
-/// on B300 TP1 (job 1766473); 0.162 is their mean. It rests on these 2 shapes
-/// of 2 SKUs. Host-bound shapes hide the GPU work entirely (`W = H` within
-/// 1 % RMS on GB300 TP1 and TP4/EP4, jobs 2501126 and 2501128), hence no GPU
+/// host us per launch below) on the shapes whose GPU time exceeds `H`
+/// (`G > H`): 512 new tokens x 4 requests, `(W - G) / H` = 0.164 on B200 TP1
+/// (job 3113698) and 0.160 on B300 TP1 (job 1766473); 0.162 is their mean. It
+/// rests on these 2 shapes of 2 SKUs, and B300 is the cleaner point: B200's
+/// host-bound batch-4 shapes already run 1.6x their `H`, so its value may hold
+/// some of that batch host cost. Host-bound shapes hide the GPU work entirely
+/// (`W = H` within 1 % RMS on GB300 TP1 and TP4/EP4, jobs 2501126 and 2501128,
+/// partly by construction since `H` comes from the same shapes), hence no GPU
 /// term below `H`.
 pub const PREFILL_HOST_EXPOSED: f64 = 0.162;
 
@@ -700,12 +703,15 @@ const PREFILL_LONG_TOKENS: u32 = 128;
 /// forward in nsys (exactly constant within a shape). Host us per launch: the
 /// median wall of host-bound B=1 prefill forwards (FPM device timer, 32-512
 /// tokens, SGLang v0.5.23 release image, AgentX-free idle server) divided by
-/// the launch count. Jobs: B200 TP1 3113698; B300 TP1 1766473, TP4/EP4 1766474
+/// the launch count. Jobs: B200 TP1 3113698, TP2 3117086 (its launch count
+/// drops by about 105 from two requests per forward; the single-request count
+/// is kept, as serving prefills one request at a time); B300 TP1 1766473, TP4/EP4 1766474
 /// (all nine shapes, rank 0 waits in collectives); GB300 TP1 2501126, TP4/EP4
 /// 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278 (both upper bounds: GPU busy
 /// is near half of the wall).
-const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 7] = [
+const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 8] = [
     ("b200_sxm", 1, 1, 1511, 1695, 20.7),
+    ("b200_sxm", 2, 1, 1632, 1816, 22.7),
     ("b300_sxm", 1, 1, 1575, 1759, 23.9),
     ("b300_sxm", 4, 4, 1660, 1844, 26.7),
     ("gb300", 1, 1, 1539, 1723, 34.5),
@@ -931,8 +937,9 @@ pub(crate) mod tests {
         assert!((host(1).host_ms(&db, 32) - 1511.0 * 0.0207).abs() < 1e-9);
         assert!((host(1).host_ms(&db, 128) - 1695.0 * 0.0207).abs() < 1e-9);
         assert_eq!(host(1).query(&db, 4096).unwrap().source, Source::Empirical);
-        // No row for B200 TP2, nor for TP1 with another expert-parallel size.
-        assert_eq!(host(2).host_ms(&db, 4096), 0.0);
+        // B200 TP2 has its own row; TP4 and other expert-parallel sizes have none.
+        assert!((host(2).host_ms(&db, 4096) - 1816.0 * 0.0227).abs() < 1e-9);
+        assert_eq!(host(4).host_ms(&db, 4096), 0.0);
         let mut ep2 = host(1);
         ep2.moe_ep_size = 2;
         assert_eq!(ep2.host_ms(&db, 4096), 0.0);

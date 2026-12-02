@@ -295,10 +295,10 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
         estimator.close()
 
 
-@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * 20.7e-3), (2, 0.0)])
+@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * 20.7e-3), (2, 1632 * 22.7e-3), (4, 0.0)])
 def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     """SGLang's eager prefill is host-bound when short: the last context op is a host
-    floor H (launches x host time per launch, measured for b200_sxm TP1 and not TP2),
+    floor H (launches x host time per launch, measured for b200_sxm TP1 and TP2, not TP4),
     and the step is max(G + 0.162 H, H) of the other ops' time G. Only MTP
     prefills carry it (the launch counts were measured with MTP on)."""
     path = checkpoint()
@@ -361,6 +361,64 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     assert floor[0] == pytest.approx(max(gpu + 0.162 * host_ms, host_ms) - gpu)
     assert floor[2] == pytest.approx(floor[0])
     assert mixed[2]["latency_ms"] > mixed[0]["latency_ms"]
+
+
+@pytest.mark.parametrize(("ctx", "isl", "launches"), [(64, 256, 1511), (512, 256, 1695)])
+def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint, ctx, isl, launches):
+    """A chunked prefill (ctx < isl) and a step of several prefill requests (ctx > isl)
+    take the floor at min(ctx, isl - prefix) new tokens per request; decode work never
+    changes the share."""
+    model = build(checkpoint(), tp=1, nextn=3)
+    database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
+    host_ms = launches * 20.7e-3
+    shares = []
+    for gen in (0, 3):
+        step = estimate_mixed_step_breakdown_with_rust(
+            model, database, ctx_tokens=ctx, gen_tokens=gen, isl=isl, osl=2, prefix=0
+        )
+        shares.append(step["per_op_latency_ms"]["context_host_launch"])
+        if gen == 0:
+            gpu = step["latency_ms"] - shares[0]
+    assert shares[0] == pytest.approx(max(gpu + 0.162 * host_ms, host_ms) - gpu)
+    assert shares[1] == pytest.approx(shares[0])
+
+
+def test_forward_pass_mixed_rank_prices_no_floor(checkpoint):
+    """SGLang MTP never schedules a rank that mixes prefill and decode, so the forward-pass
+    estimator prices none there (the agg estimator's composed steps do)."""
+    config = ForwardPassPerfModelConfig(
+        model=checkpoint(),
+        system="b200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type="aggregated",
+        tp=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        nextn=3,
+        database_mode="HYBRID",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        step = {
+            "version": 1,
+            "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 64,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 4,
+                "sum_decode_kv_tokens": 4 * 4096,
+                "var_decode_kv_tokens": 0.0,
+            },
+        }
+        detail = estimator.estimate_forward_pass_detailed([step])
+        latency = {o["name"]: o["latency_ms"] for o in detail["ranks"][detail["max_rank"]]["operations"]}
+        assert latency.get("context_host_launch", 0.0) == 0.0
+    finally:
+        estimator.close()
 
 
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])
