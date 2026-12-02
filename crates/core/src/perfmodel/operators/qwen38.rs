@@ -355,6 +355,7 @@ impl Qwen38QsaOp {
         }
         DRAFT_QSA_ATTENTION_US
             .iter()
+            .chain(DRAFT_QSA_ATTENTION_UNMEASURED.iter().map(|(cell, _)| cell))
             .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
             .map(|&(_, _, lo, hi, base, per_row)| {
                 let rows = f64::from(batch.clamp(lo, hi));
@@ -377,7 +378,10 @@ impl Qwen38QsaOp {
 /// time this call on its own: it runs only inside the draft worker, on the
 /// selection the draft extend captured. A system and TP without a cell reads the
 /// target decode rows at the indexer budget instead.
-const DRAFT_QSA_ATTENTION_US: [(&str, u32, u32, u32, f64, f64); 6] = [
+/// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
+type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
+
+const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 6] = [
     ("b200_sxm", 1, 3, 9, 14.02, 1.268),
     ("b300_sxm", 1, 9, 12, 8.14, 1.809),
     ("b300_sxm", 4, 1, 1, 12.86, 0.0),
@@ -385,6 +389,15 @@ const DRAFT_QSA_ATTENTION_US: [(&str, u32, u32, u32, f64, f64); 6] = [
     ("h200_sxm", 2, 7, 14, 47.23, 1.035),
     ("h200_sxm", 4, 7, 10, 45.66, 1.194),
 ];
+
+/// Draft QSA cells without a capture, each with its derivation label. GB300 TP4/EP4
+/// takes the GB300 TP1 cell: where TP sizes share measured rows the attention does not
+/// change with TP (H200 TP2/EP2 and TP4/EP4 within 0.4 us at rows 7-10), and B300 TP1
+/// and TP4/EP4 share no rows to show a difference.
+const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 1] = [(
+    ("gb300", 4, 2, 2, 16.47, 0.0),
+    "unmeasured: GB300 TP1 + B300 TP>1 delta (none measurable)",
+)];
 
 /// The framework kernels and idle time of one replay of an MTP draft CUDA graph
 /// that no module op covers: the draft extend's (capture of its QSA top-k rows
@@ -419,9 +432,12 @@ pub struct Qwen38MtpGraphOp {
 /// H200 TP2/EP2 and TP4/EP4 have none and use all passes. Passes whose window
 /// exceeds 1.5x the median of their batch are left out. Jobs as for
 /// [`DRAFT_QSA_ATTENTION_US`]. Only the measured system and TP read a cell; a
-/// TP listed in [`MTP_GRAPH_BORROWED`] reads another TP's cell, and any other TP
+/// cell in [`MTP_GRAPH_UNMEASURED`] is derived and labelled, and any other TP
 /// counts its kernels (unmeasured).
-const MTP_GRAPH_US: [(&str, u32, f64, f64); 6] = [
+/// `(system, tp_size, draft_extend_us, draft_decode_us)`.
+type MtpGraphCell = (&'static str, u32, f64, f64);
+
+const MTP_GRAPH_US: [MtpGraphCell; 6] = [
     ("b200_sxm", 1, 67.7, 94.9),
     ("b300_sxm", 1, 78.2, 105.1),
     ("b300_sxm", 4, 85.5, 101.5),
@@ -430,12 +446,21 @@ const MTP_GRAPH_US: [(&str, u32, f64, f64); 6] = [
     ("h200_sxm", 4, 99.8, 138.3),
 ];
 
-/// `(system, tp_size, measured_tp_size)`: borrowed from another TP, unmeasured.
-/// B200 TP2/EP1 has no capture yet and reads the B200 TP1 cell; counting its
-/// kernels instead would drop the graph's idle time (draft step about 8 % low on
-/// AgentX seed 7). B300 TP1 and TP4/EP4 differ by 3.6 us (draft decode graph)
-/// and 7.3 us (draft extend graph).
-const MTP_GRAPH_BORROWED: [(&str, u32, u32); 1] = [("b200_sxm", 2, 1)];
+/// Graph cells without a capture, `((system, tp_size, draft_extend_us,
+/// draft_decode_us), label)`, derived from measured cells (a test keeps them in step):
+/// - B200 TP2/EP1 (capture pending) reads the B200 TP1 cell; counting its kernels
+///   instead would drop the graph's idle time (draft step about 8 % low on AgentX
+///   seed 7).
+/// - GB300 TP4/EP4 (nsys capture hangs on this system) is the GB300 TP1 cell plus the
+///   TP>1 increment measured on B300 (TP4/EP4 minus TP1: +7.3 us per draft extend
+///   graph, -3.6 us per draft decode graph).
+const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 2] = [
+    (("b200_sxm", 2, 67.7, 94.9), "borrowed from TP1, unmeasured"),
+    (
+        ("gb300", 4, 71.1, 69.3),
+        "unmeasured: GB300 TP1 + B300 TP>1 delta",
+    ),
+];
 
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
@@ -453,13 +478,10 @@ impl Qwen38MtpGraphOp {
         if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
             return None;
         }
-        let tp = MTP_GRAPH_BORROWED
-            .iter()
-            .find(|(system, tp, _)| *system == db.system && *tp == self.tp_size)
-            .map_or(self.tp_size, |&(_, _, measured)| measured);
         MTP_GRAPH_US
             .iter()
-            .find(|(system, cell_tp, ..)| *system == db.system && *cell_tp == tp)
+            .chain(MTP_GRAPH_UNMEASURED.iter().map(|(cell, _)| cell))
+            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
             .map(|&(_, _, extend, decode)| {
                 if self.graph == "draft_extend" {
                     extend
@@ -1116,6 +1138,38 @@ pub(crate) mod tests {
             0.0
         );
         assert!(mtp_graph("verify", 1, 3).query(&db).is_err());
+    }
+
+    #[test]
+    fn unmeasured_mtp_cells_follow_their_derivation() {
+        let cell = |system: &str, tp: u32| {
+            MTP_GRAPH_US
+                .iter()
+                .find(|(s, t, ..)| *s == system && *t == tp)
+                .map(|&(_, _, extend, decode)| (extend, decode))
+                .unwrap()
+        };
+        let derived = |system: &str, tp: u32| {
+            MTP_GRAPH_UNMEASURED
+                .iter()
+                .find(|((s, t, ..), _)| *s == system && *t == tp)
+                .map(|&((_, _, extend, decode), _)| (extend, decode))
+                .unwrap()
+        };
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.051 && (a.1 - b.1).abs() < 0.051;
+        assert!(close(derived("b200_sxm", 2), cell("b200_sxm", 1)));
+        let (g1, b1, b4) = (cell("gb300", 1), cell("b300_sxm", 1), cell("b300_sxm", 4));
+        assert!(close(
+            derived("gb300", 4),
+            (g1.0 + b4.0 - b1.0, g1.1 + b4.1 - b1.1)
+        ));
+        let gb300_tp1 = DRAFT_QSA_ATTENTION_US
+            .iter()
+            .find(|c| c.0 == "gb300" && c.1 == 1)
+            .unwrap();
+        let (gb300_tp4, _) = DRAFT_QSA_ATTENTION_UNMEASURED[0];
+        assert_eq!((gb300_tp4.4, gb300_tp4.5), (gb300_tp1.4, gb300_tp1.5));
     }
 
     fn b200_db(version: &str) -> (tempfile::TempDir, PerfDatabase) {
