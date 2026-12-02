@@ -19,3 +19,8 @@ MoE 1987/1978, GDN 666/635, mHC 1288/1209 us); QSA 1277/830 differs by context (
 kernels differently). The miss is idle: 92.2 (CUPTI) vs 187.9 (nsys) us per verify at the same batch; draft 11.7 vs
 22.3, draft extend 16.0 vs 19.4. Tracer-free FPM target_verify at bs 2 (seed 42): median 6398 us (IQR 6300-6521);
 CUPTI window 6620, nsys window 6105 (contexts differ, so the totals do not arbitrate the idle).
+
+FPM source (`../fpm_verify_bs2.py`, output `fpm_verify_bs2.txt`): the decode-only bs-2 steps of point 447622's
+published seed-42 step capture (aisim-data 2315f835, shards kept outside the repository, sha256 in the output). The
+median is 6398.2 us at both concurrency tiers. The IQR above is the concurrency-1 tier's (8600 passes); at concurrency 8,
+the tier of this CUPTI run, it is 6304-6501 us (88459 passes).
