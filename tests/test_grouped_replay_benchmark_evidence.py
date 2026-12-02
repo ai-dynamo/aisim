@@ -30,6 +30,8 @@ def verify_copy(copied):
         ("comparisons.json.gz", "invented intermediate value", "stage attribution differs for short"),
         ("comparisons.json.gz", "wrong queue control digest", "queue control output digest differs for short"),
         ("comparisons.json.gz", "missing queue control digest", "queue control output digest differs for short"),
+        ("comparisons.json.gz", "wrong prefill timing control", "decode prefill timing control differs for short"),
+        ("comparisons.json.gz", "wrong first prompt sample", "diagnostic evidence differs for short"),
         ("comparisons.json.gz", "wrong decode-cold output", "diagnostic evidence differs for short"),
         ("comparisons.json.gz", "missing decode-cold output", "diagnostic evidence differs for short"),
         ("comparisons.json.gz", "long mask endpoint", "diagnostic evidence differs for pd"),
@@ -81,6 +83,13 @@ def test_rehashed_evidence_must_still_match_the_recorded_runs(tmp_path, file, fa
             pair.pop()
         else:
             pair[1] = pair[0]
+    elif fault in {"wrong prefill timing control", "wrong first prompt sample"}:
+        stages = data["short"]["0.31.0 full_state_window both True False"]["stages"]
+        stage = next(stage for stage in stages if stage["cause"] == "decode_handoff_prefill_time")
+        if fault == "wrong prefill timing control":
+            stage["zero_price_control_output_sha256"] = "0" * 64
+        else:
+            stage["first_changed_sample"]["first_token_ms"][1] += 1
     elif file == "comparisons.json.gz":
         row = data["short"]["0.31.0 full_state_window both True False"]
         stage = next(stage for stage in row["stages"] if stage["cause"] == "destination_waiting_queue")

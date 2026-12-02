@@ -18,9 +18,9 @@ HERE = Path(__file__).resolve().parent
 TRACE_NAMES = ("warm", "cold", "kimi")
 WALL = {"wall_time_ms", "processed_tokens_per_s", "processed_output_tokens_per_s"}
 STAGE_SOURCES = {
-    "aggregate": ("48d70f8ce", "366606e69", "178c225c8", "1fd677fe6", "4c830ee59"),
-    "pd": ("da8b34af7", "0b17c18d4", "b9aa0cc1e", "178c225c8", "1fd677fe6", "4c830ee59"),
-    "short": ("da8b34af7", "0b17c18d4", "b9aa0cc1e", "2b0cf36cf", "178c225c8", "1fd677fe6", "4c830ee59"),
+    "aggregate": ("48d70f8ce", "366606e69", "178c225c8", "1fd677fe6", "4c830ee59", "3a7498c97"),
+    "pd": ("da8b34af7", "0b17c18d4", "b9aa0cc1e", "178c225c8", "1fd677fe6", "4c830ee59", "3a7498c97"),
+    "short": ("da8b34af7", "0b17c18d4", "b9aa0cc1e", "2b0cf36cf", "178c225c8", "1fd677fe6", "4c830ee59", "3a7498c97"),
 }
 
 
@@ -196,6 +196,11 @@ def run(args):
             if args.control == "decode-cold":
                 ranks["decode"]["rank"]["enable_prefix_caching"] = False
                 ranks["decode"]["rank"].pop("prefix_match_unit", None)
+            if args.control == "zero-decode-prefill":
+                timing = ranks["decode"]["rank"]["timing_model"]
+                if timing["type"] != "fixed":
+                    raise ValueError("zero-decode-prefill requires a fixed decode timing model")
+                timing["prefill_ms"] = 0
             if args.control == "full-prompt":
                 for role in ("prefill", "decode"):
                     ranks[role]["rank"]["kv_transfer_timing_mode"] = "full_prompt"
@@ -287,9 +292,9 @@ def verify_stages(suite, name, payload, row, predictions, short_masks, diagnosti
     if suite == "aggregate":
         warm = payload["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"]
         first = "aggregate_prefix_and_admission" if warm else "aggregate_sequence_admission"
-        causes = (first, "input_prefix_reuse", None, None)
+        causes = (first, "input_prefix_reuse", None, None, None)
     elif suite == "pd":
-        causes = ("input_prefix_reuse", "destination_admission", "destination_window", None, None)
+        causes = ("input_prefix_reuse", "destination_admission", "destination_window", None, None, None)
     else:
         groups = payload["spec"]["engine"]["decode"]["rank"]["kv_cache_groups"]
         recurrent = any(group["kind"] == "state" and group["prefix_cacheable"] for group in groups)
@@ -302,6 +307,7 @@ def verify_stages(suite, name, payload, row, predictions, short_masks, diagnosti
             "destination_window",
             "destination_waiting_queue",
             None,
+            "decode_handoff_prefill_time",
         )
 
     stages = row.get("stages")
@@ -329,6 +335,10 @@ def verify_stages(suite, name, payload, row, predictions, short_masks, diagnosti
             predictions[before][name]
         ):
             raise ValueError(f"queue control output digest differs for {suite} {name}")
+        if cause == "decode_handoff_prefill_time" and stage.get("zero_price_control_output_sha256") != digest(
+            predictions[before][name]
+        ):
+            raise ValueError(f"decode prefill timing control differs for {suite} {name}")
         details = {key: value for key, value in stage.items() if key not in {"cause", "fields"}}
         if (digest(details) if details else None) != diagnostic_hashes.get(cause):
             raise ValueError(f"diagnostic evidence differs for {suite} {name} {cause}")
@@ -493,7 +503,9 @@ def main():
     execute.add_argument("--out", required=True, type=Path, help="new output directory")
     execute.add_argument("--case", action="append", help="run only this matrix key (repeatable)")
     execute.add_argument("--expect", help="check every retained result against this revision key in manifest.json")
-    execute.add_argument("--control", choices=["decode-cold", "full-prompt"], help="alter only this input setting")
+    execute.add_argument(
+        "--control", choices=["decode-cold", "full-prompt", "zero-decode-prefill"], help="alter only this input setting"
+    )
     diff = commands.add_parser("compare", help="emit every changed field and its before/after values")
     diff.set_defaults(function=compare)
     diff.add_argument("before", type=Path)

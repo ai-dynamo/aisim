@@ -79,21 +79,25 @@
       },
       "0.31.0 full_state_window both True False": {
         "complete_local_transfer": "50d67396ec9c2f193e63b731ef9ee330adc67b9bb70fc040fc925d63dd37ce17",
+        "decode_handoff_prefill_time": "103f990fb95740e1a89150189cc25235700d2a293b99e683063175fd296baa63",
         "destination_admission": "b811bdddfbef6daf9d3cdba30f67c43a5274920ebfd49dc066abc1d9eb0b3015",
         "destination_waiting_queue": "812bf0012bf228027fbfc93b43802be332352946e194c506b1422a24cb0a7798"
       },
       "0.31.0 full_state_window both True True": {
         "complete_local_transfer": "51f4107518c6437688fbe165a0e358ed8b232bed206f85151ffa447593767f2d",
+        "decode_handoff_prefill_time": "ad4e935351c8af1594709a2145cee39ec2df99de247ccd4178b84c2f3a2594e3",
         "destination_waiting_queue": "774a536b0b7d5343b82cf49537358409519742c14971403e5038c4c35417d752",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.31.0 full_state_window decode True False": {
         "complete_local_transfer": "c64fc3de0e3bfcb0ec189341625dda39b469463dbe844e3344ad15df500bae78",
+        "decode_handoff_prefill_time": "aa2450d27679e24096778705221e79b4a8e18e8da4b828f7963f2b4e6b2418f7",
         "destination_waiting_queue": "fca32fdce499c4dc548f30204519998a84ac6e942becb1e9838a8fd60ff96a56",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.31.0 full_state_window decode True True": {
         "complete_local_transfer": "d2defc451ecbbb043bb013a3e77d7efe8b59fad983d038eb5128d2e1dc025393",
+        "decode_handoff_prefill_time": "25f36c00a77bae4c54d634433fad1d7b47b10e1aad572b45c50b678459cc31d1",
         "destination_waiting_queue": "2260c9fabde91d63471d8f14736ed2b69c4934837bb04bb8e5f44f784e075b2f",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
@@ -134,19 +138,23 @@
       },
       "0.32.0 full_state_window both True False": {
         "complete_local_transfer": "498258e3f8605e84a4e9119a2ba4770434a8263e31068f141b9e02f5804e5c2a",
+        "decode_handoff_prefill_time": "55a78c7d66241f97c0679f90e728fc4b9ffe8312af75a303cc0fd2453035a941",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.32.0 full_state_window both True True": {
         "complete_local_transfer": "a989e582c8a9840b7e56e2f1b8fd6e272bed1e8e4ef5fac74773bb93df1ce9b0",
+        "decode_handoff_prefill_time": "f81b90b4acb9c6d9bd69b90bd0b9a1bfd917f4b82a2e03d316f1078e0c108083",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.32.0 full_state_window decode True False": {
         "complete_local_transfer": "c64fc3de0e3bfcb0ec189341625dda39b469463dbe844e3344ad15df500bae78",
+        "decode_handoff_prefill_time": "aa2450d27679e24096778705221e79b4a8e18e8da4b828f7963f2b4e6b2418f7",
         "destination_waiting_queue": "fca32fdce499c4dc548f30204519998a84ac6e942becb1e9838a8fd60ff96a56",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.32.0 full_state_window decode True True": {
         "complete_local_transfer": "d2defc451ecbbb043bb013a3e77d7efe8b59fad983d038eb5128d2e1dc025393",
+        "decode_handoff_prefill_time": "25f36c00a77bae4c54d634433fad1d7b47b10e1aad572b45c50b678459cc31d1",
         "destination_waiting_queue": "2260c9fabde91d63471d8f14736ed2b69c4934837bb04bb8e5f44f784e075b2f",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
@@ -185,19 +193,23 @@
       },
       "0.33.0 full_state_window both True False": {
         "complete_local_transfer": "498258e3f8605e84a4e9119a2ba4770434a8263e31068f141b9e02f5804e5c2a",
+        "decode_handoff_prefill_time": "55a78c7d66241f97c0679f90e728fc4b9ffe8312af75a303cc0fd2453035a941",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.33.0 full_state_window both True True": {
         "complete_local_transfer": "a989e582c8a9840b7e56e2f1b8fd6e272bed1e8e4ef5fac74773bb93df1ce9b0",
+        "decode_handoff_prefill_time": "f81b90b4acb9c6d9bd69b90bd0b9a1bfd917f4b82a2e03d316f1078e0c108083",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.33.0 full_state_window decode True False": {
         "complete_local_transfer": "c64fc3de0e3bfcb0ec189341625dda39b469463dbe844e3344ad15df500bae78",
+        "decode_handoff_prefill_time": "aa2450d27679e24096778705221e79b4a8e18e8da4b828f7963f2b4e6b2418f7",
         "destination_waiting_queue": "fca32fdce499c4dc548f30204519998a84ac6e942becb1e9838a8fd60ff96a56",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },
       "0.33.0 full_state_window decode True True": {
         "complete_local_transfer": "d2defc451ecbbb043bb013a3e77d7efe8b59fad983d038eb5128d2e1dc025393",
+        "decode_handoff_prefill_time": "25f36c00a77bae4c54d634433fad1d7b47b10e1aad572b45c50b678459cc31d1",
         "destination_waiting_queue": "2260c9fabde91d63471d8f14736ed2b69c4934837bb04bb8e5f44f784e075b2f",
         "usable_destination_prefix": "fb57ea4b4caa2c1822f85709d7d422497f5c4a460a008782ea73aeb930a404a7"
       },

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import re
 import sys
+from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -1197,16 +1198,37 @@ def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_r
     _merge_resources([resources], legacy, source_references=True, observation_format="source_references")
     memory_copy = legacy["cell_observations"][0]["runtime_memory"]
     archived = json.loads(memory_copy["provenance"])
+    # A v1 probe can store the original formal snapshot without its normalized settings.
+    # A finalized cell receipt separately requires its runtime settings and source references.
+    probe = {
+        "schema_version": "aisimulate-onboarding-runtime-probe/v1",
+        "checkpoint": "checkpoint",
+        "configuration": "tp2",
+        "observations_index": "observations.json",
+        "model_metadata": {},
+        "user_overrides": {},
+        "source_artifacts": [
+            {"path": name, "sha256": "0" * 64} for name in ("observations.json", "launch.json", "model-config.json")
+        ],
+        "observed_resources": {
+            "runtime_memory": {"kv_cache_bytes": memory_copy["kv_cache_bytes"]},
+            "cache_groups": legacy["cell_observations"][0]["cache_groups"],
+        },
+    }
+    snapshot = deepcopy(archived)
+    snapshot["resolved_config"].setdefault("cache_config", {})["kv_cache_layout"] = "HND"
     for absent in (False, True):
-        record = dict(archived, runtime_settings=None)
+        record = dict(snapshot, runtime_settings=None)
         if absent:
             del record["runtime_settings"]
-        memory_copy["provenance"] = json.dumps(record)
-        captured_legacy = (json.dumps(legacy), None, "auto")
+        captured_legacy = (json.dumps({**probe, "nixl_observation": record}), None, "auto")
         assert _runtime.grouped_observation_requirement(captured_legacy, captured_legacy, recorded, recorded, 2) is None
     for settings in ("invalid", {"cache_config": "invalid"}):
-        memory_copy["provenance"] = json.dumps({**archived, "runtime_settings": settings})
-        malformed = (json.dumps(legacy), None, "auto")
+        malformed = (
+            json.dumps({**probe, "nixl_observation": {**snapshot, "runtime_settings": settings}}),
+            None,
+            "auto",
+        )
         with pytest.raises(ValueError, match="runtime_settings"):
             _runtime.grouped_observation_requirement(malformed, malformed, recorded, recorded, 2)
     runtime_model = archived["runtime_settings"]["model_config"]

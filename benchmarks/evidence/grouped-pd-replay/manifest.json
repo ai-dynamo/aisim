@@ -71,13 +71,13 @@
     }
   },
   "hashes": {
-    "cli-runs.json.gz": "6a696429ce4a86ede18a26eadc2f08ad727867538430f0a51f675ac4b666d0c0",
-    "comparisons.json.gz": "8351ed49962d0cd0960511c0abdfa28f7927c039a295ac4846a0b8321d7bcf66",
+    "cli-runs.json.gz": "05cf1dd60a31022bd8dc56e3bbb5c4215ce74ea87063f04e0a9e0bcb275b4dc8",
+    "comparisons.json.gz": "0f115a870277e291d54751ae96a0590096201155314aba90bcc062b0b0ef9759",
     "controls/admission-and-prefix.patch": "ee8986d151dbde9d8358fde0c74642ca6044fed7f0df8874077354f70fd646d4",
     "controls/destination-queue.patch": "b8b45dc8409a04526a5f6e58ce7eec0221143263a273003ab23bd9b146b47c72",
     "controls/historical-source.bundle": "6740c64fb90c4ead0bd46e4bb26cad8bc308848ee63c3d074b093898bdfa4842",
     "controls/sliding-window.patch": "1f2f9b38120f9f87ebc2a75ae9be15a7f191615f24eb5efb2c248e9724c89098",
-    "controls/stage-diagnostics.json": "f4552550b7a18a5b01abffcceb3f5ecaf73c77317c5bdf916f7181de141e9ccf",
+    "controls/stage-diagnostics.json": "5ca9f8673b133c90224af6bb7ef686e56d048aef5a1d36149778be57ccec3942",
     "inputs/checkpoint.json": "2f1ca5664cb5f96745232d1b1a51c901c567c08f5a7f677f89ec04b52cf89537",
     "inputs/cold.jsonl.gz": "36496edf369142f584a9a6bf4eb873edad4feb5788e76f0be1631fdc5842de32",
     "inputs/configs.json.gz": "5a7dcbbafdcbbad07bfd05dbdc4ed02d318abbfb9fc9fd1ff3179912611cd8c6",
@@ -85,10 +85,10 @@
     "inputs/kimi.jsonl.gz": "7823d8ca64f036af900bc00df1600faa0d9c4f63720d054abcb6737535238ca2",
     "inputs/short.json.gz": "24dce375fe5ccc48d24cba75bac3a28ebb295ad67386aa79fe2421344045fabe",
     "inputs/warm.jsonl.gz": "3bdc853716b64c1862ebb3dd3e5845254bf02fdbfeef586842b143437a047e59",
-    "predictions.json.gz": "e589b83ac288e0740f0577d34b1b4e9d14ab6ec2b7779f386963cdaf3d0154ec"
+    "predictions.json.gz": "dc85bb47b133b5fab1e36d1cdc16b70da267d0f68641ef2aa4b4474502fcf6c3"
   },
-  "implementation": "4c830ee5919714658a2127b02e70ba136e3adacd",
-  "implementation_tree": "09d9232a232deef73b8283decafda98b727e92e1",
+  "implementation": "3a7498c97baad2367e04e540fe14d7c4d2239433",
+  "implementation_tree": "392d3b8fcd14c571c558dd4e286592fb8f3c187c",
   "matrices": {
     "aggregate": {
       "cases": 22,
@@ -102,7 +102,8 @@
         "366606e69",
         "178c225c8",
         "1fd677fe6",
-        "4c830ee59"
+        "4c830ee59",
+        "3a7498c97"
       ]
     },
     "pd": {
@@ -118,7 +119,8 @@
         "b9aa0cc1e",
         "178c225c8",
         "1fd677fe6",
-        "4c830ee59"
+        "4c830ee59",
+        "3a7498c97"
       ]
     },
     "short": {
@@ -135,7 +137,8 @@
         "2b0cf36cf",
         "178c225c8",
         "1fd677fe6",
-        "4c830ee59"
+        "4c830ee59",
+        "3a7498c97"
       ]
     }
   },
@@ -159,6 +162,11 @@
       "native_sha256": "14d8954f277674434f3b4baa166604917658ea99164dee023375c74be7da4c25",
       "python": "Python 3.13.3",
       "source": "366606e69fcbf1bf2e1a89f76db3426e21e2bfc8"
+    },
+    "3a7498c97": {
+      "native_sha256": "199a083491195c5480473ac8e4e706dc155ffe31874508231ed922a99e1b54b3",
+      "python": "Python 3.12.12",
+      "source": "3a7498c97baad2367e04e540fe14d7c4d2239433"
     },
     "48d70f8ce": {
       "native_sha256": "fba269f6dddf46f00b3cff28446ad7979e1db582bedd312e7a4dd43e1b36f8eb",
@@ -216,6 +224,10 @@
     "366606e69": {
       "commit": "366606e69fcbf1bf2e1a89f76db3426e21e2bfc8",
       "tree": "5337a6774794c7808bd46eccd7f3b8146d225c22"
+    },
+    "3a7498c97": {
+      "commit": "3a7498c97baad2367e04e540fe14d7c4d2239433",
+      "tree": "392d3b8fcd14c571c558dd4e286592fb8f3c187c"
     },
     "48d70f8ce": {
       "commit": "48d70f8ce3603a15e685f52a57d75e3bd2cd1ad9",
