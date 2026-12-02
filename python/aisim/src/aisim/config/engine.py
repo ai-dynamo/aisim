@@ -166,7 +166,9 @@ class SglangOverlapFirstTokenConfig(StrictModel):
     )
     decode_result_processing_ms: NonNegativeFloat | None = Field(
         default=None,
-        description="The same for a decode pass's outputs. Unset uses result_processing_ms, delaying every output alike.",
+        description=(
+            "The same for a decode pass's outputs. Unset uses result_processing_ms, delaying every output alike."
+        ),
     )
     disable_consecutive_prefill_overlap: StrictBool = Field(
         default=False,
