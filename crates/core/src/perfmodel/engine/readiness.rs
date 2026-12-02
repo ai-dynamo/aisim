@@ -1003,7 +1003,7 @@ impl Availability<'_> {
                 }
             }
             // Measured constants in the operator: no table to cover.
-            Qwen38PrefillHost(_) => Ok(()),
+            Qwen38PrefillHost(_) | Qwen38MtpGraph(_) => Ok(()),
             Qwen38Qsa(_) | Qwen38Ple(_) | Qwen38Hc(_) => match self.db.database_mode {
                 DatabaseMode::Silicon => self.qwen38_silicon(op),
                 DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented(format!(

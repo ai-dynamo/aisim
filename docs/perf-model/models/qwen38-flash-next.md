@@ -68,32 +68,50 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
 - one draft extend of the MTP layer (input fusion, hyper-connections, a QSA
   layer that runs the indexer, the MoE block) at the verify width, with LM-head
   logits for one token per request;
-- the 26 framework kernels of the draft-extend CUDA graph that no module
-  table covers (the capture of the extend's QSA top-k rows that the draft
-  decodes reuse, the logits row gathers and softcap, copies), each at the
-  system's `mem_empirical_constant_latency`. That constant prices these
-  graph-replayed kernels about 20 us high per round on B200 and GB300 TP1.
-  At `nextn` 1 there are no draft decodes and SGLang skips the 18 top-k
-  capture kernels, so 8 remain (not measured);
+- the draft-extend CUDA graph's framework kernels that no module table
+  covers (the capture of the extend's QSA top-k rows that the draft decodes
+  reuse, the logits row gathers and softcap, copies) and its idle gaps;
 - `nextn - 1` single-token draft decodes at `batch` tokens, whose QSA reads
   the selection the draft extend captured and skips the indexer (role
-  `mtp_draft`), plus 8 framework kernels per decode (the top-1 draft sampling
-  and input and buffer copies) at the same constant latency.
+  `mtp_draft`), and the draft-decode graph's framework kernels (the selection
+  lookup that replaces the indexer, the top-1 draft sampling, input and buffer
+  copies) and idle gaps.
 
 The prefill adds one draft extend over the prompt. Each MTP forward also runs
 the shared token embedding and its all-reduce and two pre-fusion norms. The
 MTP layer's weights and its KV cache are counted; the embedding and LM head
 are shared with the target and counted once.
 
-SGLang runs the `mtp_draft` QSA call only inside the draft worker, so the
-collector cannot time it on its own. When the table has no `mtp_draft` rows,
-the draft decode reads the target decode rows of the same geometry at a
-context of at most `indexer_budget`. The draft attends a selection of about
-that size at any context, and a target row there scores nothing in the
-indexer. On top, it adds the selection lookup that replaces the indexer: 10
-launch-bound kernels on the side stream at the constant latency, minus the
-q/k/v projection they overlap. The result is reported with source
-`estimated`.
+On SGLang 0.5.23 two parts of the draft rounds are nsys-measured per-SKU op
+constants, not table rows (seed-42 AgentX nsys of SGLang serving):
+
+- **Framework kernels and idle gaps**, per replay of the draft-extend graph
+  and of the draft-decode graph: the exclusive time of the kernels no module
+  op covers plus the idle time inside the graph window, minus the model's own
+  small ops of that kind. Measured at `nextn` 3; another `nextn`, another
+  SGLang version or an unmeasured GPU counts the framework kernels instead (26
+  per draft extend, 8 at `nextn` 1 when SGLang skips the top-k capture, 8 per
+  draft decode) at `mem_empirical_constant_latency`. A GPU uses its nearest
+  measured TP size.
+- **The draft decode's QSA call apart from its projection GEMMs** (sparse
+  attention over the captured selection, K/V preparation, Q/K norm with RoPE,
+  output gate, draft-graph QSA metadata), per decode and layer, linear in the
+  draft's requests within each GPU's measured range and held at its ends
+  outside. The projection GEMMs come from the GEMM table. The collector cannot
+  time this call on its own: it runs only inside the draft worker, on the
+  selection its draft extend captured. Without a measured cell the draft
+  decode reads the target decode rows at a context of at most
+  `indexer_budget`, which still hold the indexer stage the draft skips.
+
+| System | TP | Draft extend graph (us) | Draft decode graph (us, both decodes) | Draft QSA attention (us per decode: base + per request, requests) |
+| --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 | 67.7 | 94.9 | 14.02 + 1.268 r, 3-9 |
+| `b300_sxm` | 1 | 81.9 | 111.7 | 8.14 + 1.809 r, 9-12 |
+| `b300_sxm` | 4 | 90.5 | 105.8 | 12.86, 1 |
+| `gb300` | 1 | 65.9 | 77.4 | 16.47, 2 |
+| `h200_sxm` | 2 | 102.5 | 139.6 | 47.23 + 1.035 r, 7-14 |
+
+Both are reported with source `estimated`.
 
 ## Prefill host floor
 

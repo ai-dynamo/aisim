@@ -54,13 +54,12 @@ from aisim_core.sdk.utils import _get_language_quantization_config
 # - 5 copies and small metadata kernels (``_fa2_valid_counts``, a buffer copy in
 #   the MoE block, the MTP input-fusion add).
 # nsys of the v0.5.23 graph counts these 26 at TP1 with a BF16 KV cache (B200,
-# GB300); the FP8 KV cache, TP4 and H200 add 2-9 more. Each kernel runs 1-3 us;
-# with the graph-node gap before it, the set takes 55-60 us per replay on B200 and
-# GB300 TP1 and 60-75 us on B300 and H200 (aisim-data-internal
+# GB300); the FP8 KV cache, TP4 and H200 add 2-9 more (aisim-data-internal
 # 639a307567bb5e1b35693815f83b8425c25cbf98,
-# evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys). They are priced at
-# the system's per-kernel ``mem_empirical_constant_latency`` (3 us): about 78 us, so 20 us high
-# on B200 and GB300 TP1 and close where the graph runs more glue kernels.
+# evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys). On SGLang 0.5.23 at
+# ``nextn`` 3 the Rust ``Qwen38MtpGraphOp`` prices them, with the graph's idle gaps,
+# at an nsys-measured per-SKU time per replay; elsewhere it falls back to this
+# count at the system's ``mem_empirical_constant_latency``.
 _DRAFT_EXTEND_GLUE_KERNELS = 26
 _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 
@@ -69,10 +68,11 @@ _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 # decode runs 3 kernels of the top-1 draft sampling (``_draft_topk1_partial_argmax_kernel``,
 # ``_draft_topk1_finalize_kernel`` and the logits copy) and 5 input and buffer
 # kernels (the step's position and token copies, the MTP input-fusion add, a
-# buffer copy in the MoE block). Its 10-kernel selection lookup, which replaces
-# the indexer, is priced with the QSA call (``Qwen38QsaOp`` role ``mtp_draft``).
-# nsys of the v0.5.23 graph counts these 8 per decode at TP1 and TP4 (B200,
-# GB300, B300; more on H200 TP2); evidence as for the draft extend above.
+# buffer copy in the MoE block), plus the 10-kernel selection lookup that
+# replaces the indexer on the side stream. nsys of the v0.5.23 graph counts the 8
+# per decode at TP1 and TP4 (B200, GB300, B300; more on H200 TP2); evidence as
+# for the draft extend above. ``Qwen38MtpGraphOp`` prices them per replay of the
+# draft decode graph as for the draft extend; the fallback counts these 8.
 _DRAFT_DECODE_GLUE_KERNELS = 8
 
 # Qwen3.5 per-layer ops the Qwen3.8 layer does not run: its RMSNorms live in
@@ -445,17 +445,25 @@ class Qwen38FlashModel(Qwen35Model):
         for op in self._mtp_layer_ops("draft_mtp_extend", context=False, role="target", count=1):
             # Logits only for each request's last accepted token.
             draft.append(self._token_scaled(op, 1, width) if op._name.endswith("_logits_gemm") else op)
-        # The graph's framework kernels (see _DRAFT_EXTEND_GLUE_KERNELS): launch-bound,
-        # so each is one memory op of no payload, the system's constant latency.
+        # The graph's framework kernels and idle gaps (see _DRAFT_EXTEND_GLUE_KERNELS).
         glue = (
             _DRAFT_EXTEND_GLUE_KERNELS if nextn > 1 else _DRAFT_EXTEND_GLUE_KERNELS - _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS
         )
-        draft.append(ops.ElementWise("draft_mtp_extend_glue", glue, 0, 0))
+        tp = self.config.tp_size
+        draft.append(self._mtp_graph("draft_mtp_extend_glue", "draft_extend", tp, nextn, glue))
         if nextn > 1:
             decode = self._mtp_layer_ops("draft_mtp_decode", context=False, role="mtp_draft", count=nextn - 1)
             draft.extend(self._token_scaled(op, 1, width) for op in decode)
-            draft.append(ops.ElementWise("draft_mtp_decode_glue", _DRAFT_DECODE_GLUE_KERNELS * (nextn - 1), 0, 0))
+            kernels = _DRAFT_DECODE_GLUE_KERNELS * (nextn - 1)
+            draft.append(self._mtp_graph("draft_mtp_decode_glue", "draft_decode", tp, nextn, kernels))
         return draft
+
+    @staticmethod
+    def _mtp_graph(name: str, graph: str, tp: int, nextn: int, fallback_kernels: int):
+        """One replay of an MTP draft graph's framework kernels and idle gaps."""
+        return _native(
+            "Qwen38MtpGraph", name=name, graph=graph, tp_size=tp, nextn=nextn, fallback_kernels=fallback_kernels
+        )
 
     # ------------------------------------------------------------------
     # Graph construction (called from Qwen35Model.__init__)

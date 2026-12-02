@@ -239,29 +239,42 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
     assert any(op._name == "draft_mtp_prefill_qsa" for op in model.context_ops)
 
 
-@pytest.mark.parametrize(("nextn", "kernels"), [(3, 26), (1, 8)])
-@pytest.mark.parametrize(("database_mode", "per_kernel_ms"), [("HYBRID", 3e-3), ("SOL", 0.0)])
-def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kernels, database_mode, per_kernel_ms):
-    """The draft graphs' framework kernels are memory ops of no payload: each costs
-    the system's constant latency (3 us in b200_sxm.yaml) at every batch, and nothing
-    under SOL. Only the decode round runs them: the draft extend's (without draft
-    decodes, nextn 1, SGLang skips the 18 that capture the top-k rows) and 8 per draft
-    decode (nextn - 1 of them)."""
+@pytest.mark.parametrize(
+    ("nextn", "kernels", "extend_ms", "decode_ms"), [(3, 26, 67.7e-3, 94.9e-3), (1, 8, 8 * 3e-3, 0.0)]
+)
+@pytest.mark.parametrize("database_mode", ["HYBRID", "SOL"])
+def test_mtp_draft_graphs_price_their_framework_kernels(
+    checkpoint, nextn, kernels, extend_ms, decode_ms, database_mode
+):
+    """Each replay of an MTP draft graph prices its framework kernels and idle gaps once:
+    on SGLang 0.5.23 at nextn 3 an nsys-measured per-SKU time (B200 TP2 takes the
+    measured B200 TP1 cell: 67.7 us per draft extend, 94.9 us per draft decode graph);
+    otherwise its kernel count at the system's constant latency (3 us in b200_sxm.yaml).
+    Without draft decodes (nextn 1) SGLang skips the 18 top-k capture kernels and there
+    is no draft decode graph. Nothing under SOL."""
     path = checkpoint()
     model = build(path, tp=2, nextn=nextn)
-    (glue,) = [s for s in _kinds(model.generation_ops, "Elementwise") if s["name"] == "draft_mtp_extend_glue"]
-    assert glue["scale_factor"] == kernels
-    assert glue["bytes_per_token"] == 0
-    decode_glue = [s for s in _kinds(model.generation_ops, "Elementwise") if s["name"] == "draft_mtp_decode_glue"]
-    decode_kernels = 8 * (nextn - 1)
-    expected = [(decode_kernels, 0)] if decode_kernels else []
-    assert [(s["scale_factor"], s["bytes_per_token"]) for s in decode_glue] == expected
+    (glue,) = [s for s in _kinds(model.generation_ops, "Qwen38MtpGraph") if s["name"] == "draft_mtp_extend_glue"]
+    assert glue == {
+        "name": "draft_mtp_extend_glue",
+        "graph": "draft_extend",
+        "tp_size": 2,
+        "nextn": nextn,
+        "fallback_kernels": kernels,
+    }
+    decode_glue = [s for s in _kinds(model.generation_ops, "Qwen38MtpGraph") if s["name"] == "draft_mtp_decode_glue"]
+    expected = [8 * (nextn - 1)] if nextn > 1 else []
+    assert [s["fallback_kernels"] for s in decode_glue] == expected
+    assert all(s["graph"] == "draft_decode" for s in decode_glue)
     assert not any("glue" in op._name for op in model.context_ops)
     assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=2, nextn=0).generation_ops)
+    if database_mode == "SOL":
+        extend_ms = decode_ms = 0.0
     config = ForwardPassPerfModelConfig(
         model=path,
         system="b200_sxm",
         backend="sglang",
+        backend_version="0.5.23",
         worker_type="aggregated",
         tp=2,
         moe_tp_size=2,
@@ -289,8 +302,8 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
             detail = estimator.estimate_forward_pass_detailed([step])
             operations = detail["ranks"][detail["max_rank"]]["operations"]
             latency = {o["name"]: o["latency_ms"] for o in operations}
-            assert latency["draft_mtp_extend_glue"] == pytest.approx(kernels * per_kernel_ms)
-            assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_kernels * per_kernel_ms)
+            assert latency["draft_mtp_extend_glue"] == pytest.approx(extend_ms)
+            assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_ms)
     finally:
         estimator.close()
 
