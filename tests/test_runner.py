@@ -1960,6 +1960,101 @@ def test_sglang_prediction_lowers_scheduler_recv_interval(mode, interval):
         assert "scheduler_recv_interval" not in deployment.decode_engine_args.get("sglang", {})
 
 
+@pytest.mark.parametrize(
+    "block",
+    [
+        None,
+        {},
+        {"result_processing_ms": 5.2, "disable_consecutive_prefill_overlap": True},
+        {"result_processing_ms": 5.2, "decode_result_processing_ms": 7.0},
+    ],
+)
+def test_sglang_prediction_lowers_overlap_output_release(block):
+    # MTP, which the block requires, needs default timing in a prediction config.
+    worker = {"kv_cache": {"capacity": {"type": "fixed", "blocks": 64}}}
+    if block is not None:
+        worker["scheduler"] = {"overlap_output_release": block}
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "backend": "sglang",
+                "model": "synthetic",
+                "hardware": "h200_sxm",
+                "nextn": 1,
+                "nextn_accepted": 0.0,
+                "workers": {"aggregated": worker},
+            }
+        }
+    )
+    role_args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    lowered = role_args.get("sglang", {}).get("overlap_output_release")
+    # Unset stays out of the native configuration; a block lowers with every default spelled out.
+    assert lowered == (
+        None
+        if block is None
+        else {
+            "result_processing_ms": 0.0,
+            "decode_result_processing_ms": None,
+            "disable_consecutive_prefill_overlap": False,
+            **block,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("block", "ttft_delay_ms", "tpot_delay_ms"),
+    [
+        ({"result_processing_ms": 3.0}, 3.0, 0.0),
+        ({"result_processing_ms": 3.0, "disable_consecutive_prefill_overlap": True}, 3.0, 0.0),
+        # A slower decode result moves only the last token: 2 ms over 3 token gaps.
+        ({"result_processing_ms": 3.0, "decode_result_processing_ms": 5.0}, 3.0, 2.0 / 3),
+    ],
+    ids=["uniform", "consecutive_prefill_overlap_disabled", "decode_slower"],
+)
+def test_sglang_overlap_output_release_reaches_native_replay_and_keeps_c1_tpot(block, ttft_delay_ms, tpot_delay_ms):
+    # One request at a time: every result follows the launch of the next pass, or its own end for the last
+    # one, so one processing time delays every token alike and TPOT stays as without the block.
+    def run(overlap):
+        args = _engine_args(backend="sglang")
+        # MTP that never accepts a draft: one token per decode pass.
+        args.update(aic_nextn=1, aic_nextn_accept_rates="0.0")
+        if overlap is not None:
+            args["sglang"] = {**args["sglang"], "overlap_output_release": overlap}
+        deployment = BackendDeploymentSpec(
+            deployment_mode="agg", backend="sglang", backend_version="test", agg_engine_args=args, num_workers=1
+        )
+        spec = _spec(deployment=deployment, workload={"isl": 8, "osl": 4, "concurrency": 1, "num_request_ratio": 3})
+        return EngineReplayRunnerFactory().create(0).run(spec).metrics
+
+    today, held = run(None), run(block)
+    for metrics in (today, held):
+        assert metrics["completed_requests"] == 3
+        assert metrics["total_output_tokens"] == 12
+    assert held["mean_ttft_ms"] == pytest.approx(today["mean_ttft_ms"] + ttft_delay_ms)
+    assert held["mean_tpot_ms"] == pytest.approx(today["mean_tpot_ms"] + tpot_delay_ms)
+    assert held["mean_e2e_latency_ms"] == pytest.approx(
+        today["mean_e2e_latency_ms"] + ttft_delay_ms + 3 * tpot_delay_ms
+    )
+
+
+def test_sglang_overlap_output_release_requires_capability_and_offline_replay() -> None:
+    from aisimulate.sweeper import RunnerCapabilities
+
+    deployment = replace(
+        _detokenization_deployment(None, 1),
+        agg_engine_args=_engine_args() | {"sglang": {"overlap_output_release": {"result_processing_ms": 5.0}}},
+    )
+    spec = _spec(deployment=deployment)
+    with pytest.raises(ValueError, match="does not support scheduler.overlap_output_release"):
+        RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
+    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    engine.require_compatible(spec)
+    with pytest.raises(ValueError, match="overlap_output_release requires offline replay"):
+        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
+            replace(spec, execution_mode="online")
+        )
+
+
 def test_sglang_pd_prefill_compiles_pipeline_stages():
     config = CorePredictionConfig.model_validate(
         {

@@ -578,6 +578,84 @@ def test_prediction_accepts_sglang_scheduler_recv_interval_on_prefill_but_not_de
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def test_prediction_sglang_overlap_output_release_is_opt_in_and_round_trips() -> None:
+    engine = _engine()
+    engine.update(backend="sglang", nextn=1, nextn_accepted=0.0)
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.overlap_output_release is None
+    assert (
+        config.model_dump(mode="json")["engine"]["workers"]["aggregated"]["scheduler"]["overlap_output_release"] is None
+    )
+
+    # An empty block models SGLang's defaults: consecutive-prefill overlap on and no processing time.
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_output_release": {}}}
+    overlap = CorePredictionConfig.model_validate({"engine": engine}).engine.workers.aggregated.scheduler
+    assert overlap.overlap_output_release.result_processing_ms == 0.0
+    assert overlap.overlap_output_release.decode_result_processing_ms is None
+    assert overlap.overlap_output_release.disable_consecutive_prefill_overlap is False
+
+    block = {
+        "result_processing_ms": 5.2,
+        "decode_result_processing_ms": 7.0,
+        "disable_consecutive_prefill_overlap": True,
+    }
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_output_release": block}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["scheduler"]["overlap_output_release"] == block
+    assert CorePredictionConfig.model_validate(dumped) == config
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"result_processing_ms": -1},
+        {"result_processing_ms": float("inf")},
+        {"result_processing_ms": "5"},
+        {"decode_result_processing_ms": -1},
+        {"disable_consecutive_prefill_overlap": 1},
+        {"ms": 5},
+    ],
+)
+def test_prediction_rejects_invalid_sglang_overlap_output_release(block) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", nextn=1, nextn_accepted=0.0)
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_output_release": block}}
+    with pytest.raises(ValidationError, match="overlap_output_release"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize(
+    ("worker", "message"),
+    [
+        ({"host_loop": True}, "requires host_loop=false and scheduler_select_time_ms=0"),
+        ({"scheduler": {"scheduler_select_time_ms": 1.0}}, "requires host_loop=false and scheduler_select_time_ms=0"),
+        ({"parallelism": {"attention_data": 2}}, "requires attention_data=1"),
+        ({}, r"requires MTP speculative decoding \(nextn\)"),
+    ],
+)
+def test_prediction_rejects_sglang_overlap_output_release_outside_its_scope(worker, message) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", nextn=1 if worker else 0, nextn_accepted=0.0 if worker else None)
+    worker = {**worker, "scheduler": {**worker.get("scheduler", {}), "overlap_output_release": {}}}
+    engine["workers"]["aggregated"] = worker
+    with pytest.raises(ValidationError, match=rf"workers.aggregated.scheduler.overlap_output_release {message}"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_prediction_rejects_sglang_overlap_output_release_on_disaggregated_workers(role) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {}, "decode": {}}
+    engine["workers"][role] = {"scheduler": {"overlap_output_release": {}}}
+    with pytest.raises(
+        ValidationError,
+        match=rf"workers.{role}.scheduler.overlap_output_release is supported only on aggregated workers",
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_serial_selection_cost_with_sglang_host_loop() -> None:
     engine = _engine()
     engine["backend"] = "sglang"
@@ -618,6 +696,8 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("vllm", "scheduler_select_time_ms", 1.5, "sglang"),
         ("vllm", "scheduler_recv_interval", 10, "sglang"),
         ("trtllm", "scheduler_recv_interval", 10, "sglang"),
+        ("vllm", "overlap_output_release", {}, "sglang"),
+        ("trtllm", "overlap_output_release", {"result_processing_ms": 5.0}, "sglang"),
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
@@ -2063,6 +2143,24 @@ def test_afd_prediction_rejects_scheduler_recv_interval():
     CorePredictionConfig.model_validate(raw)
     raw["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] = 10
     with pytest.raises(ValidationError, match="scheduler_recv_interval is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+def test_afd_prediction_rejects_sglang_overlap_output_release():
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {"overlap_output_release": {}},
+                },
+            },
+        },
+    }
+    with pytest.raises(ValidationError, match="overlap_output_release is unsupported for AFD"):
         CorePredictionConfig.model_validate(raw)
 
 

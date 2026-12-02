@@ -180,6 +180,7 @@ class EngineReplayRunnerFactory:
             supports_detokenization=True,
             supports_telemetry=True,
             supports_scheduler_launch=True,
+            supports_sglang_overlap_output_release=True,
             supports_sglang_host_loop=True,
             supported_trace_formats=(
                 "mooncake",

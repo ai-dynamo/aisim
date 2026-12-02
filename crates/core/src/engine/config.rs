@@ -423,6 +423,59 @@ pub struct SglangConfig {
         skip_serializing_if = "is_default_scheduler_recv_interval"
     )]
     pub scheduler_recv_interval: usize,
+    /// When an aggregated worker's overlap loop releases each pass's outputs,
+    /// first tokens included. Unset releases them when their pass ends, as
+    /// before; see [`SglangOverlapOutputReleaseConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_output_release: Option<SglangOverlapOutputReleaseConfig>,
+}
+
+/// Output release of SGLang's overlap scheduler loop
+/// (`event_loop_overlap`, v0.5.23 `scheduler.py:2061-2134`).
+///
+/// The loop processes every batch's result, which sends its tokens, after it
+/// has run the next batch (`scheduler.py:2109-2120`). Running a decode returns
+/// once it is launched; running a prefill returns once its forward ends. A
+/// pass's outputs therefore leave its kind's processing time after the next
+/// pass starts, after the next pass's forward ends when that pass is a
+/// prefill, or after the pass itself ends when nothing runs next. With
+/// `disable_consecutive_prefill_overlap`, a prefill followed by a prefill has
+/// its result processed before the next one runs (`scheduler.py:2096-2097`,
+/// `2136-2156`). Results leave in pass order. A request that the next pass
+/// retracts loses the outputs held for it, as `process_batch_result` skips a
+/// retracted request (`batch_result_processor.py:345`, `1023`). A rank holds them until
+/// the driver releases them through `GeneralizedMockerEngine::take_due_emissions`,
+/// as offline aggregated replay does with one attention-DP rank; other
+/// drivers must leave this unset.
+///
+/// Requires MTP (`aic_nextn`): the blocking prefill `run_batch` was measured on
+/// MTP deployments, while v0.5.23's non-speculative overlap path launches a
+/// prefill without waiting for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SglangOverlapOutputReleaseConfig {
+    /// Measured time from the moment the next batch is run (a decode's
+    /// launch, a prefill's forward end) to the release of a prefill pass's
+    /// outputs, in ms. Unset is zero.
+    pub result_processing_ms: f64,
+    /// The same for a decode pass's outputs. Unset uses
+    /// `result_processing_ms`, so every output is delayed alike.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_result_processing_ms: Option<f64>,
+    /// `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP` (SGLang default: false).
+    pub disable_consecutive_prefill_overlap: bool,
+}
+
+impl SglangOverlapOutputReleaseConfig {
+    /// Processing time of a prefill or a decode pass's result.
+    pub(crate) fn processing_ms(&self, prefill: bool) -> f64 {
+        if prefill {
+            self.result_processing_ms
+        } else {
+            self.decode_result_processing_ms
+                .unwrap_or(self.result_processing_ms)
+        }
+    }
 }
 
 const fn default_reserved_decode_tokens() -> usize {
@@ -461,6 +514,7 @@ impl Default for SglangConfig {
             swa_prefix_tails: None,
             scheduler_select_time_ms: 0.0,
             scheduler_recv_interval: default_scheduler_recv_interval(),
+            overlap_output_release: None,
         }
     }
 }
@@ -474,6 +528,14 @@ impl SglangConfig {
         ensure!(
             self.scheduler_recv_interval > 0,
             "sglang.scheduler_recv_interval must be positive"
+        );
+        ensure!(
+            self.overlap_output_release.is_none_or(|overlap| {
+                [overlap.processing_ms(true), overlap.processing_ms(false)]
+                    .iter()
+                    .all(|ms| ms.is_finite() && *ms >= 0.0)
+            }),
+            "sglang.overlap_output_release processing times must be finite and non-negative"
         );
         ensure!(
             self.max_prefill_tokens > 0,
@@ -2115,6 +2177,37 @@ impl EngineConfig {
                     )),
             "sglang.scheduler_recv_interval is unsupported for AFD"
         );
+        if self.sglang.overlap_output_release.is_some() {
+            ensure!(
+                self.backend == Backend::Sglang,
+                "sglang.overlap_output_release is supported only for backend=sglang"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "sglang.overlap_output_release is supported only on aggregated workers"
+            );
+            // The host loop already defers each forward's outputs by one
+            // iteration, and a non-overlapped worker has no deferred results.
+            ensure!(
+                !self.sglang.host_loop && self.sglang.scheduler_select_time_ms == 0.0,
+                "sglang.overlap_output_release requires host_loop=false and scheduler_select_time_ms=0"
+            );
+            ensure!(
+                self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
+                "sglang.overlap_output_release is unsupported for AFD"
+            );
+            // A prefill's blocking `run_batch` was measured only with MTP; the
+            // non-speculative overlap path has no host synchronization there.
+            ensure!(
+                self.aic_nextn.is_some(),
+                "sglang.overlap_output_release requires MTP speculative decoding (aic_nextn)"
+            );
+        }
         ensure!(
             self.sglang.swa_prefix_tails.is_none() || self.backend == Backend::Sglang,
             "sglang.swa_prefix_tails is supported only for backend=sglang"
@@ -4470,6 +4563,140 @@ mod tests {
         };
         external.sglang.scheduler_recv_interval = 10;
         external.validate().unwrap();
+    }
+
+    #[test]
+    fn sglang_overlap_output_release_is_opt_in_and_validates() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.overlap_output_release, None);
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded["sglang"].get("overlap_output_release").is_none());
+
+        // An empty block models SGLang's defaults: overlap on, no processing time.
+        let empty = serde_json::json!({
+            "backend": "sglang",
+            "aic_nextn": 1,
+            "sglang": {"overlap_output_release": {}},
+        });
+        let empty: EngineConfig = serde_json::from_value(empty).unwrap();
+        assert_eq!(
+            empty.sglang.overlap_output_release,
+            Some(SglangOverlapOutputReleaseConfig {
+                result_processing_ms: 0.0,
+                decode_result_processing_ms: None,
+                disable_consecutive_prefill_overlap: false,
+            })
+        );
+        empty.validate().unwrap();
+        let set = serde_json::json!({"backend": "sglang", "aic_nextn": 1, "sglang": {"overlap_output_release": {
+            "result_processing_ms": 5.2,
+            "decode_result_processing_ms": 7.0,
+            "disable_consecutive_prefill_overlap": true,
+        }}});
+        let set: EngineConfig = serde_json::from_value(set).unwrap();
+        set.validate().unwrap();
+        let overlap = set.sglang.overlap_output_release.unwrap();
+        assert_eq!(
+            (overlap.processing_ms(true), overlap.processing_ms(false)),
+            (5.2, 7.0)
+        );
+        // Unset, a decode pass's result takes the prefill pass's time.
+        let mut shared = overlap;
+        shared.decode_result_processing_ms = None;
+        assert_eq!(shared.processing_ms(false), 5.2);
+        let mut encoded = set.clone();
+        encoded.sglang.overlap_output_release = Some(shared);
+        let encoded = serde_json::to_value(encoded).unwrap();
+        assert!(
+            encoded["sglang"]["overlap_output_release"]
+                .get("decode_result_processing_ms")
+                .is_none()
+        );
+        let decoded: EngineConfig =
+            serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        assert_eq!(decoded.sglang, set.sglang);
+        let unknown = serde_json::json!({"backend": "sglang", "sglang": {"overlap_output_release": {"ms": 1}}});
+        assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            for (prefill_ms, decode_ms) in [(invalid, None), (1.0, Some(invalid))] {
+                let mut config = empty.clone();
+                config.sglang.overlap_output_release = Some(SglangOverlapOutputReleaseConfig {
+                    result_processing_ms: prefill_ms,
+                    decode_result_processing_ms: decode_ms,
+                    disable_consecutive_prefill_overlap: false,
+                });
+                let error = config.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains("processing times must be finite and non-negative"),
+                    "{error}"
+                );
+            }
+        }
+
+        let overlap = empty.sglang.overlap_output_release;
+        let with = |mut config: EngineConfig| {
+            config.validate().unwrap();
+            config.sglang.overlap_output_release = overlap;
+            config.validate().unwrap_err().to_string()
+        };
+        for (error, message) in [
+            (
+                with(EngineConfig::for_backend(Backend::Vllm)),
+                "supported only for backend=sglang",
+            ),
+            (
+                with(EngineConfig {
+                    worker_type: WorkerType::Prefill,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "supported only on aggregated workers",
+            ),
+            (
+                with(EngineConfig {
+                    worker_type: WorkerType::Decode,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "supported only on aggregated workers",
+            ),
+            (
+                with(EngineConfig {
+                    sglang: SglangConfig {
+                        host_loop: true,
+                        ..SglangConfig::default()
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "requires host_loop=false and scheduler_select_time_ms=0",
+            ),
+            (
+                with(EngineConfig {
+                    sglang: SglangConfig {
+                        scheduler_select_time_ms: 1.0,
+                        ..SglangConfig::default()
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "requires host_loop=false and scheduler_select_time_ms=0",
+            ),
+            (
+                with(EngineConfig {
+                    timing_model: TimingModelConfig::External {
+                        provider: "aic-afd".to_string(),
+                        config: serde_json::Value::Null,
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "sglang.overlap_output_release is unsupported for AFD",
+            ),
+            (
+                with(EngineConfig::for_backend(Backend::Sglang)),
+                "requires MTP speculative decoding",
+            ),
+        ] {
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]
