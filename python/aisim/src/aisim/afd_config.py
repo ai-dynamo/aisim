@@ -99,6 +99,8 @@ def validate_afd_worker(worker):
     for field in ("min_free_slots_delay", "prefill_max_requests", "prefill_delayer"):
         if scheduler is not None and getattr(scheduler, field, None) is not None:
             raise ValueError(f"scheduler.{field} is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "schedule_policy", None) is not None:
+        raise ValueError("scheduler.schedule_policy is unsupported for AFD")
     if scheduler is not None and (
         getattr(scheduler, "prefill_schedule_interval", 1) != 1
         or getattr(scheduler, "async_scheduling", None) is not None

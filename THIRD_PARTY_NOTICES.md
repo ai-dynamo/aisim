@@ -293,6 +293,35 @@ and `python/sglang/srt/managers/scheduler.py` at the same commit. Files that
 only wire this module into the scheduler, configuration and documentation cite
 SGLang's behavior and copy no SGLang code.
 
+## SGLang v0.5.23 shortest-prefill-first schedule policy
+
+The shortest-prefill-first parts of
+`crates/core/src/engine/scheduler/sglang/policy.rs`,
+`crates/core/src/engine/scheduler/sglang/prefill.rs` and
+`crates/core/src/engine/scheduler/sglang/request.rs` in this repository are
+translated and modified from SGLang v0.5.23 at immutable commit
+`297e54fd105e974cdf401e5b4d20253a22c16f90`: the uncached-work sort key, its
+duplicate-prefix and queue-entry tie-breaks, the continuing-chunk cap that
+reserves budget for shorter waiting requests, and the single-unfinished-chunk
+admission rule.
+
+Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths:
+`python/sglang/srt/managers/schedule_policy.py`
+(`SchedulePolicy._shortest_prefill_work`, `_sort_by_shortest_prefill`,
+`shortest_prefill_chunk_limit`, `PrefillAdder.add_chunked_req` and the
+shortest-prefill-first branch of `PrefillAdder` admission) and
+`python/sglang/srt/managers/scheduler.py` (the chunk-limit call before
+`add_chunked_req` and the queue-entry stamp in `_add_request_to_queue`).
+Copyright 2023-2026 SGLang Team. Apache-2.0; the license is at the pinned
+repository's `LICENSE` and its full text is included here as `LICENSE`.
+Modified for AISim's radix lease matching and queue: the entry time is a
+queue-assigned order rather than a clock, the match is the page-granular
+admission match replay already uses, and the policy's periodic log line and
+metrics are omitted. Files that only wire the policy into the scheduler,
+configuration and documentation cite SGLang's behavior and copy no SGLang code.
+
 ## SGLang native FPM counter correction
 
 The following repository-root files derive from

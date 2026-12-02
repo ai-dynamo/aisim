@@ -1613,7 +1613,8 @@ impl SglangCore {
         self.restore_retracted_decode();
         let mut admissions = self.promote_prebuilt_ready();
         let materialized_waiting = !self.prebuilt_ready.is_empty();
-        apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config);
+        let continuation_chunk_cap =
+            apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config);
         // Finished requests still belong to SGLang's running batch here.
         if self.running.is_empty() && self.finishing.is_empty() {
             self.batch_is_full = false;
@@ -1655,6 +1656,7 @@ impl SglangCore {
                 }),
                 self.finishing.len(),
                 self.prefill_delayer.as_ref().zip(delayer_pass.as_mut()),
+                continuation_chunk_cap,
             )
         } else {
             Default::default()

@@ -300,6 +300,11 @@ pub enum SglangSchedulePolicy {
     Fifo,
     /// Longest cached-prefix first for bounded waiting queues.
     Lpm,
+    /// Shortest uncached prefill first (SGLang `--schedule-policy shortest-prefill-first`). The
+    /// queue is sorted every pass by uncached prefill tokens, and a continuing chunk is capped to
+    /// leave room for shorter waiting requests. Requires prefix caching; aggregated and prefill
+    /// workers only.
+    ShortestPrefillFirst,
 }
 
 /// One frontend processing stage: a request-level black box served by a pool
@@ -2194,6 +2199,22 @@ impl EngineConfig {
             );
             ensure!(self.block_size == 1, "AFD requires block_size=1");
             afd.validate()?;
+        }
+        if self.sglang.schedule_policy == SglangSchedulePolicy::ShortestPrefillFirst {
+            ensure!(
+                self.backend == Backend::Sglang && self.afd.is_none(),
+                "sglang.schedule_policy=shortest_prefill_first requires backend=sglang without AFD"
+            );
+            // SGLang refuses the policy without a radix cache (`schedule_policy.py:333-335`), and its
+            // decode server serves the waiting queue in arrival order.
+            ensure!(
+                self.enable_prefix_caching,
+                "sglang.schedule_policy=shortest_prefill_first requires enable_prefix_caching=true"
+            );
+            ensure!(
+                self.worker_type != WorkerType::Decode,
+                "sglang.schedule_policy=shortest_prefill_first is not modeled on a decode worker"
+            );
         }
         ensure!(self.num_gpu_blocks > 0, "num_gpu_blocks must be positive");
         ensure!(self.block_size > 0, "block_size must be positive");

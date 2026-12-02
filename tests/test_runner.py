@@ -2096,6 +2096,41 @@ def test_sglang_prediction_lowers_admission_controls(mode):
     assert sglang["prefill_delayer"] == {"max_delay_passes": 30, "queue_min_ratio": 0.1}
 
 
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_sglang_prediction_lowers_shortest_prefill_first(mode):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+
+    def lowered(scheduler):
+        workers[role]["scheduler"] = scheduler
+        config = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "backend": "sglang",
+                    "model": "synthetic",
+                    "hardware": "h200_sxm",
+                    "mode": mode,
+                    "workers": workers,
+                }
+            }
+        )
+        deployment = prediction_to_replay_spec(config).backend_deployment
+        if mode == "disaggregated":
+            assert "schedule_policy" not in deployment.decode_engine_args.get("sglang", {})
+        return getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args").get("sglang", {})
+
+    # Unset and first-come-first-served stay out of the native configuration (its FIFO default).
+    assert "schedule_policy" not in lowered({})
+    assert "schedule_policy" not in lowered({"schedule_policy": "fcfs"})
+    assert lowered({"schedule_policy": "shortest_prefill_first"})["schedule_policy"] == "shortest_prefill_first"
+
+
 def test_sglang_pd_prefill_compiles_pipeline_stages():
     config = CorePredictionConfig.model_validate(
         {
