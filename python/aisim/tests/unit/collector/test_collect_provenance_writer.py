@@ -8056,3 +8056,106 @@ def test_finalize_raises_when_existing_sidecar_is_legacy_tier(tmp_path):
     # The legacy sidecar itself must be left untouched, not partially rebuilt.
     doc = yaml.safe_load((output_root / "collection_meta.yaml").read_text(encoding="utf-8"))
     assert doc == legacy_doc
+
+
+# --- The qwen38_module CLI's collection runs through collect.py ----------------------------
+
+_QWEN38_CONFIG = {
+    "hidden_size": 2560,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "indexer_n_heads": 4,
+    "indexer_head_dim": 128,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "max_position_embeddings": 262144,
+}
+
+
+def test_the_qwen38_module_cli_collects_through_collect_py_with_its_record(tmp_path, monkeypatch):
+    """`collect_qwen38_module` without --points hands its selected plan rows to collect.py,
+    which writes the collection record: the finalized parquet, collection_meta.yaml with the
+    collector hash, the runtime and the case-plan hash, and the errors file, where a failed
+    point of the row appears. The GPU work is stubbed below the row's point function."""
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    import collector.sglang.collect_qwen38_module as qmod
+
+    output_root = tmp_path / "out"
+    output_root.mkdir()
+    real_version = importlib.metadata.version
+    monkeypatch.setattr(importlib.metadata, "version", lambda pkg: "0.5.23" if pkg == "sglang" else real_version(pkg))
+    monkeypatch.setattr(qmod, "get_version", lambda _pkg: "0.5.23")
+    monkeypatch.setattr(qmod, "get_sm_version", lambda: 100)
+    # The module build and the device, as test_collect_qwen38_module stubs them.
+    runner = SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(layers=[None] * 4)))
+    for name, value in (
+        ("_checked_text_config", lambda _path: dict(_QWEN38_CONFIG)),
+        ("_qsa_overrides", lambda _config, _tp: (3, {})),
+        ("pinned_revision", lambda _path: "rev"),
+        ("cleanup_distributed", lambda: None),
+        ("load_model_runner", lambda *_args, **_kwargs: runner),
+        ("_validate_qsa_layer", lambda *_args: None),
+        ("kv_pool_capacity_tokens", lambda _runner: None),
+    ):
+        monkeypatch.setattr(qmod, name, value)
+    monkeypatch.setattr(qmod.torch.cuda, "get_device_name", lambda *_args: "GPU", raising=False)
+    monkeypatch.setattr(qmod.torch.cuda, "OutOfMemoryError", MemoryError, raising=False)
+    monkeypatch.setattr(qmod.torch, "OutOfMemoryError", MemoryError, raising=False)
+
+    def decode_point(_runner, _layer, _config, batch, x, _tp, _state, **_kwargs):
+        if (batch, x) == (8, 4096):
+            raise RuntimeError("stubbed kernel failure")
+        return 0.01 * batch, None, "k", True
+
+    monkeypatch.setattr(qmod, "_run_qsa_decode_point", decode_point)
+
+    def run_qwen38_module_worker(*row, perf_filename, device="cuda:0"):
+        # The real worker runs run_qwen38_module in a subprocess; here it runs in-process.
+        qmod.run_qwen38_module(*row, 0, os.path.dirname(perf_filename) or os.getcwd())
+
+    monkeypatch.setattr(qmod, "run_qwen38_module_worker", run_qwen38_module_worker)
+
+    args = SimpleNamespace(
+        component="qsa",
+        phase="generation",
+        model="Qwen/Qwen3.8-Flash-Next-FP8",
+        tp_size=2,
+        kv_cache_dtype="bfloat16",
+        indexer_dtype="bfloat16",
+        points=None,
+    )
+    (row,) = qmod._cli_rows(qmod.plan("qwen38_module", "sglang", 100).rows, args)
+    command = qmod._collect_command([row])
+    assert command[1].endswith("collector/collect.py")
+    assert command[2:7] == ["--backend", "sglang", "--model-cases-full", "--ops", "qwen38_module"]
+
+    # collect.py as the CLI runs it, in-process and sequential (--profile) for the test.
+    checkpoint_dir = tmp_path / "checkpoint"
+    monkeypatch.chdir(output_root)
+    monkeypatch.setattr(collect_mod.resource, "setrlimit", lambda *_args: None)
+    monkeypatch.setattr(
+        sys, "argv", ["collect.py", *command[2:], "--checkpoint-dir", str(checkpoint_dir), "--sm", "100", "--profile"]
+    )
+    collect_mod.main()
+
+    table = pq.read_table(output_root / "qwen38_module_perf.parquet").to_pylist()
+    points = [tuple(point) for point in row[8]]
+    assert len(table) == len(points) - 1
+    assert {(r["batch_size"], r["x"]) for r in table} == {(b, x) for b, _p, x in points} - {(8, 4096)}
+    assert {(r["component"], r["phase"], r["tp_size"]) for r in table} == {("qsa", "generation", 2)}
+
+    meta = yaml.safe_load((output_root / "collection_meta.yaml").read_text(encoding="utf-8"))
+    entry = meta["tables"]["qwen38_module_perf"]
+    assert meta["runtime"]["framework"] == "sglang" and meta["runtime"]["version"] == "0.5.23"
+    assert entry["collector_hash"] == provenance.collector_hash(collect_mod._REPO_ROOT)
+    case_id = collect_mod._run_case_id(row, "run_qwen38_module_worker", "sglang.qwen38_module")
+    assert entry["case_plan_hash"] == provenance.case_plan_hash([case_id])
+
+    (errors_file,) = output_root.glob("*/errors_sglang.qwen38_module.json")
+    errors = json.loads(errors_file.read_text(encoding="utf-8"))
+    errors = errors.get("errors", errors) if isinstance(errors, dict) else errors
+    (error,) = [e for e in errors if e.get("task_id") == case_id]
+    assert "b=8, prefix=0, x=4096: RuntimeError: stubbed kernel failure" in error["error_message"]
