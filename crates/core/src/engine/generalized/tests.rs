@@ -1291,3 +1291,69 @@ fn a_group_pricing_failure_poisons_the_engine_after_ranks_scheduled() -> Result<
     assert!(engine.execute_pass(1.0).is_err(), "the engine is poisoned");
     Ok(())
 }
+
+#[test]
+fn an_engine_drained_by_releasing_held_outputs_starts_a_new_wave() -> Result<()> {
+    // SGLang `overlap_first_token`: the only request finishes with its first
+    // token, which the rank holds 5 ms past the pass. Releasing it drains the
+    // engine, so the next arrival's pass is step 0 of a new wave, as after any
+    // other drain (SGLang resets `new_token_ratio` when idle).
+    use crate::engine::{
+        Backend, Command, EngineConfig, EngineFactory, Request, SglangConfig,
+        SglangOverlapFirstTokenConfig, TimingModelConfig,
+    };
+    let factory = EngineFactory::new(EngineConfig {
+        backend: Backend::Sglang,
+        num_gpu_blocks: 64,
+        block_size: 4,
+        max_num_seqs: 8,
+        max_num_batched_tokens: 64,
+        sglang: SglangConfig {
+            chunked_prefill_size: 64,
+            overlap_first_token: Some(SglangOverlapFirstTokenConfig {
+                result_processing_ms: 5.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        timing_model: TimingModelConfig::Fixed {
+            prefill_ms: 100.0,
+            decode_ms: 10.0,
+        },
+        aic_nextn: Some(1),
+        aic_nextn_accept_rates: Some("0.0".to_string()),
+        ..EngineConfig::default()
+    })?;
+    let mut engine = factory.build(EngineIdentity { worker_id: 1 }, NonZeroU32::MIN)?;
+    let submit = |engine: &mut crate::engine::Engine, n: u128, now_ms: f64| {
+        engine.apply_command_effects(
+            SchedulerCommand::new(
+                0,
+                Command::Submit(Request {
+                    cache_salt: None,
+                    request_id: uuid::Uuid::from_u128(n),
+                    tokens: vec![1, 2, 3, 4],
+                    max_output_tokens: 1,
+                    output_token_ids: Some(vec![10]),
+                    session_id: None,
+                    images: Vec::new(),
+                    kv_hint: None,
+                }),
+            ),
+            now_ms,
+        )
+    };
+    submit(&mut engine, 1, 0.0)?;
+    let started = engine.execute_pass(0.0)?.expect("a prefill pass");
+    engine.complete_pass(started.pass_id, started.end_ms)?;
+    assert!(!engine.is_drained(), "the first token is held");
+    assert_eq!(engine.next_wave_step(), 1);
+    assert_eq!(engine.next_emission_ms(), Some(105.0));
+    let released = engine.take_due_emissions(105.0)?;
+    assert_eq!(released.by_rank.len(), 1);
+    assert!(engine.is_drained());
+    assert_eq!(engine.next_wave_step(), 0);
+    submit(&mut engine, 2, 300.0)?;
+    assert_eq!(engine.next_wave_step(), 0);
+    Ok(())
+}
