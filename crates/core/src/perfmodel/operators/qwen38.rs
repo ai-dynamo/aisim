@@ -628,17 +628,25 @@ type MtpIterationCell = (&'static str, u32, u32, [(f64, f64); 3], f64, (u32, u32
 ///   negative slope (B300 TP4/EP4 `other`, -1.45 us over two buckets) is priced
 ///   flat at the median bucket mean. The parts do not overlap (summed kernel time
 ///   exceeds the kernel union by at most 0.2 us);
-/// - `host_idle`: the median over buckets of the bucket median GPU idle, over the
-///   buckets whose traced wall minus windows lies within 5 % of the profiler-free
-///   FPM `wall_time` minus device time at the same batch. Medians: a few traced
-///   iterations hold multi-ms host stalls the FPM does not show at that rate.
+/// - `host_idle`: the median over buckets of the bucket median GPU idle. A bucket
+///   is left out when its traced wall minus windows lies more than 5 % from the
+///   profiler-free FPM `wall_time` minus device time at the same batch; a bucket
+///   without an FPM batch of 50 or more steps to check against is kept (H200
+///   TP2/EP2 at 14, H200 TP4/EP4 at 10, B200 TP1 at 8-9 requests). Keeping only
+///   the checked buckets would give 145.6 us instead of 126.8 (H200 TP2/EP2),
+///   119.9 instead of 111.0 (H200 TP4/EP4) and 127.6 instead of 128.4 (B200 TP1).
+///   Medians: a few traced iterations hold multi-ms host stalls the FPM does not
+///   show at that rate.
 ///
 /// Against the profiler-free FPM (wall minus device time, median per batch, every
 /// batch with 50 steps or more of the cells' AgentX captures) the cells price
-/// -2.5..+5.0 % inside their measured ranges except H200 TP2/EP2 (-1.2..+10.9 %),
-/// and -6.0..+9.7 % outside them except H200 TP2/EP2 (-2.5..+18.8 %: its FPM
-/// steps up by about 100 us between batches 6 and 7, so the cell prices +10..+19 %
-/// above it at batches 2-6 of the larger-concurrency captures).
+/// -2.5..+5.0 % inside their measured ranges except H200 TP2/EP2 (-1.2..+10.9 %,
+/// +10.9 % at batch 13), and -6.0..+9.7 % outside them except H200 TP2/EP2
+/// (-2.5..+18.8 %). H200 TP2/EP2's FPM steps up by about 100 us between batches
+/// 6 and 7, so in its c8, c12 and c16 captures the cell prices +10.4..+18.8 %
+/// (+50..+108 us per iteration) above it at batches 1-6, where about 80 % of the
+/// c12 decode steps run, and +11.3 / +10.5 % (+139 / +140 us) at batches 18 / 20;
+/// its c1 capture is within -2.5..+4.5 % at batches 1-2.
 ///
 /// Captures (nsys unless noted): B200 TP1 jobs 3100201 / 3102470, B200 TP2/EP1
 /// 3119225, B300 TP1 1744000 / 1746959, B300 TP4/EP4 1744001 / 1744469, GB300 TP1
@@ -783,7 +791,7 @@ impl Qwen38MtpIterationOp {
     }
 
     /// The measured us of this part at `requests` running requests, if a cell applies.
-    pub fn measured_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
+    fn measured_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
         let (_, _, _, kernels, idle, _) = self.cell(db)?;
         let index = MTP_ITERATION_PARTS
             .iter()
@@ -795,8 +803,24 @@ impl Qwen38MtpIterationOp {
     }
 
     /// The running requests the cell read on `db` was measured at.
-    pub fn measured_requests(&self, db: &PerfDatabase) -> Option<(u32, u32)> {
+    fn measured_requests(&self, db: &PerfDatabase) -> Option<(u32, u32)> {
         self.cell(db).map(|(.., range)| *range)
+    }
+
+    /// `measured at <a-b> requests; extrapolated elsewhere` for the cell this op
+    /// prices on `db`; none without a cell and under SOL. Every iteration term of
+    /// one deployment reads the same cell, so the engine notes it once.
+    pub fn range_label(&self, db: &PerfDatabase) -> Option<String> {
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return None;
+        }
+        let (lowest, highest) = self.measured_requests(db)?;
+        let requests = match (lowest, highest) {
+            (1, 1) => "1 request".to_string(),
+            (lowest, highest) if lowest == highest => format!("{lowest} requests"),
+            (lowest, highest) => format!("{lowest}-{highest} requests"),
+        };
+        Some(format!("measured at {requests}; extrapolated elsewhere"))
     }
 
     /// `not measured` without a cell; for a derived part of a cell, its
@@ -1708,6 +1732,10 @@ pub(crate) mod tests {
         }
         let op = iteration("sampling", 1, 1, 3);
         assert_eq!(op.measured_requests(&db), Some((3, 9)));
+        assert_eq!(
+            op.range_label(&db).as_deref(),
+            Some("measured at 3-9 requests; extrapolated elsewhere")
+        );
         assert_eq!(op.query(&db, 8).unwrap().source, Source::Estimated);
         // B200 TP2/EP1 is its own cell.
         let tp2 = iteration("state_commit", 2, 1, 3);
@@ -1755,6 +1783,11 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(label("host_idle", 1), None);
+        // A cell measured at one batch says so.
+        assert_eq!(
+            iteration("other", 4, 4, 3).range_label(&gb300).as_deref(),
+            Some("measured at 1 request; extrapolated elsewhere")
+        );
         assert_eq!(
             label("host_idle", 4),
             Some("host idle from the FPM wall minus the traced kernels")
@@ -1799,10 +1832,12 @@ pub(crate) mod tests {
         // An unmeasured system.
         let (_h100, h100) = system_db("h100_sxm", "0.5.23");
         assert_eq!(op.query(&h100, 8).unwrap().latency_ms, 0.0);
-        // SOL prices nothing and notes nothing.
+        // SOL prices nothing and notes nothing; an unmeasured cell has no range.
+        assert_eq!(op.range_label(&v24), None);
         let sol = db.with_mode(DatabaseMode::Sol, crate::common::enums::TransferPolicy::ALL);
         assert_eq!(op.query(&sol, 8).unwrap().latency_ms, 0.0);
         assert_eq!(op.pricing_label(&sol), None);
+        assert_eq!(op.range_label(&sol), None);
     }
 
     #[test]

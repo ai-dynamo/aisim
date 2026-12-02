@@ -831,7 +831,8 @@ def test_prefill_graph_backend_is_validated_before_the_model(checkpoint):
 @pytest.mark.parametrize("backend", list(GRAPH_BACKEND_LABELS))
 def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, backend):
     """``aisim predict`` reports the floor's label as a note of the role's timing
-    provenance (prediction.json and the ``Timing (<role>) note:`` line)."""
+    provenance (prediction.json and the ``Timing (<role>) note:`` line), next to the
+    MTP decode-iteration terms' measured range."""
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
     from aisim.output import format_prediction_stdout
@@ -870,12 +871,14 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
     report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
     provenance = report.metadata["prediction_provenance"]["aggregated"]
     label = GRAPH_BACKEND_LABELS[backend]
-    if label is None:
-        assert "notes" not in provenance
-    else:
-        assert provenance["notes"] == [f"context_host_launch: {label}"]
-        lines = format_prediction_stdout({"prediction_provenance": {"aggregated": provenance}}, "table")
-        assert f"Timing (aggregated) note: context_host_launch: {label}" in lines.splitlines()
+    # The MTP decode-iteration terms note, once, the requests their cell was
+    # measured at (B200 TP1: 3-9), outside which they are extrapolated.
+    iteration = "iteration_verify_post_sampling: measured at 3-9 requests; extrapolated elsewhere"
+    floor = [] if label is None else [f"context_host_launch: {label}"]
+    assert provenance["notes"] == [*floor, iteration]
+    lines = format_prediction_stdout({"prediction_provenance": {"aggregated": provenance}}, "table").splitlines()
+    for note in provenance["notes"]:
+        assert f"Timing (aggregated) note: {note}" in lines
 
 
 def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(checkpoint):

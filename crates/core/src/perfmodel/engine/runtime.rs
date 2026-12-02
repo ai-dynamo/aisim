@@ -1500,28 +1500,49 @@ impl Engine {
     /// host floor notes a prefill CUDA-graph backend priced from the breakable
     /// table (see `Qwen38PrefillHostOp::pricing_label`); its MTP decode
     /// iteration terms note a deployment without a measured cell and a cell
-    /// with derived parts (see `Qwen38MtpIterationOp::pricing_label`). Only a
-    /// `worker_type` that runs prefill (aggregated or prefill) reads the context
-    /// ops, and only one that decodes (aggregated or decode) reads the
-    /// generation ops, so each disaggregated role notes only the prices it reads.
-    /// Empty when every price the role reads matches the deployment.
+    /// with derived parts (see `Qwen38MtpIterationOp::pricing_label`), and,
+    /// once per priced cell on its first term, the requests the cell was
+    /// measured at, outside which it is extrapolated
+    /// (`Qwen38MtpIterationOp::range_label`). Only a `worker_type` that runs
+    /// prefill (aggregated or prefill) reads the context ops, and only one that
+    /// decodes (aggregated or decode) reads the generation ops, so each
+    /// disaggregated role notes only the prices it reads. Empty when every price
+    /// the role reads matches the deployment.
     pub fn pricing_notes(&self, worker_type: ForwardPassWorkerType) -> Vec<String> {
         let prefills = worker_type != ForwardPassWorkerType::Decode;
         let decodes = worker_type != ForwardPassWorkerType::Prefill;
-        self.context_ops
+        // One range note per priced cell: (tp, ep, nextn) of the terms noted.
+        let mut ranged = Vec::new();
+        let mut notes = Vec::new();
+        for op in self
+            .context_ops
             .iter()
             .filter(|_| prefills)
             .chain(self.generation_ops.iter().filter(|_| decodes))
-            .filter_map(|op| match op {
-                Op::Qwen38PrefillHost(floor) => floor
-                    .pricing_label(&self.db)
-                    .map(|label| format!("{}: {label}", floor.name)),
-                Op::Qwen38MtpIteration(term) => term
-                    .pricing_label(&self.db)
-                    .map(|label| format!("{}: {label}", term.name)),
-                _ => None,
-            })
-            .collect()
+        {
+            match op {
+                Op::Qwen38PrefillHost(floor) => notes.extend(
+                    floor
+                        .pricing_label(&self.db)
+                        .map(|label| format!("{}: {label}", floor.name)),
+                ),
+                Op::Qwen38MtpIteration(term) => {
+                    let cell = (term.tp_size, term.moe_ep_size, term.nextn);
+                    if !ranged.contains(&cell)
+                        && let Some(range) = term.range_label(&self.db)
+                    {
+                        notes.push(format!("{}: {range}", term.name));
+                        ranged.push(cell);
+                    }
+                    notes.extend(
+                        term.pricing_label(&self.db)
+                            .map(|label| format!("{}: {label}", term.name)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        notes
     }
 
     fn validate_fpm_spec(spec: &EngineSpec) -> Result<Option<FpmExecutionBinding>, AicError> {
@@ -5122,8 +5143,13 @@ pub(crate) mod tests {
         // The static decode step prices them at the decode batch too.
         let step = |engine: &Engine| engine.decode_step_latency(requests, 4096, 2, 1.0).unwrap();
         assert!((step(&with) - step(&without) - iteration_ms).abs() < 1e-9);
-        // Measured cell: no pricing note.
-        assert!(with.pricing_notes(ForwardPassWorkerType::Aggregated).is_empty());
+        // Measured cell: one note on its first term, the requests it was
+        // measured at (B200 TP1: 3-9), outside which it is extrapolated.
+        assert_eq!(
+            with.pricing_notes(ForwardPassWorkerType::Aggregated),
+            vec!["iteration_sampling: measured at 3-9 requests; extrapolated elsewhere"]
+        );
+        assert!(without.pricing_notes(ForwardPassWorkerType::Aggregated).is_empty());
     }
 
     /// The agg estimator's composed step runs the iteration terms once with its
