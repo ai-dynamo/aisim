@@ -821,6 +821,10 @@ def _read_probe_artifact(root, reference):
 
 
 def _require_observation_owner(record, context):
+    if context is None:
+        raise _MismatchedProbeContext(
+            "saved runtime observation has no launch manifest to verify its original private delivery"
+        )
     if record.get("schema_version") != "aisimulate-runtime-observation/v1" or any(
         record.get(key) != context[key] for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
     ):
@@ -831,7 +835,8 @@ def _require_observation_owner(record, context):
 
 def _verify_recovery_observation_owners(root, phase, phase_dir, source, runtime_dir):
     """Check available envelopes before teardown, even when rank collection was incomplete."""
-    context = _read_probe_artifact(root, phase["launch_manifest"])
+    reference = phase.get("launch_manifest")
+    context = _read_probe_artifact(root, reference) if reference is not None else None
     for key in ("artifacts", "recovery_artifacts"):
         for reference in phase.get(key, []):
             if reference["kind"] == "observation":
@@ -1017,6 +1022,7 @@ def _resource_manifest_reference(root: Path, plan, cell, directory: Path) -> dic
 def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, persist=None) -> bool:
     """Verify saved launch ownership before any recovery command is allowed."""
 
+    from .private_inputs import sanitize_recovered_diagnostics
     from .runtime_instrumentation import load_instrumentation
 
     attempt_id = attempt["attempt_id"]
@@ -1030,37 +1036,43 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
     if bundle.sha256 != attempt["bundle"]["sha256"]:
         raise ValueError("saved runtime instrumentation SHA-256 mismatch")
     previous_plan = build_runtime_probe_plan(plan.configuration, plan.launch, bundle)
+
+    phases = attempt.get("phases", {})
+    if not set(phases) <= set(previous_plan.options.workload_kinds):
+        raise ValueError("saved runtime probe contains a phase outside its launch")
     verified = []
     for cell in previous_plan.cells:
-        phase = attempt.get("phases", {}).get(cell.workload_kind, {})
-        if phase.get("status") not in {"running", "interrupted", "cleanup_failed", "publication_pending"}:
+        phase = phases.get(cell.workload_kind)
+        if phase is None:
             continue
-        reference = phase.get("launch_manifest")
-        if reference is None:
-            raise ValueError("interrupted runtime probe has no saved launch manifest")
-        context_path = _verified_artifact(root, reference)
+        pending = phase.get("status") in {"running", "interrupted", "cleanup_failed", "publication_pending"}
         phase_dir = directory / cell.workload_kind
-        if context_path != phase_dir / CONTEXT_FILENAME:
-            raise ValueError("saved runtime launch path does not belong to this attempt/phase")
-        saved = read_json(context_path)
-        expected = launch_context(
-            previous_plan, cell, configuration=plan.configuration, attempt_id=attempt_id, saved_context=saved
-        )
-        if saved != expected:
-            raise ValueError("saved runtime launch context does not match its attempt identity")
+        reference = phase.get("launch_manifest")
+        if reference is not None:
+            context_path = contained_file(root, reference["path"])
+            if context_path != phase_dir / CONTEXT_FILENAME:
+                raise ValueError("saved runtime launch path does not belong to this attempt/phase")
+            saved = _read_probe_artifact(root, reference)
+            expected = launch_context(
+                previous_plan, cell, configuration=plan.configuration, attempt_id=attempt_id, saved_context=saved
+            )
+            if saved != expected:
+                raise ValueError("saved runtime launch context does not match its attempt identity")
+        elif phase.get("status") != "failed":
+            # Rendering can fail before a worker has a launch context.
+            raise ValueError("saved runtime probe phase has no launch manifest")
+        delivery = private_delivery_path(phase_dir)
+        source = delivery / "diagnostics" if delivery is not None else None
+        runtime_dir = delivery / "slurm-runtime" if delivery is not None and plan.options.executor == "slurm" else None
+        _verify_recovery_observation_owners(root, phase, phase_dir, source, runtime_dir)
+        if not pending:
+            continue
         resource_reference = phase.get("resource_manifest")
         if not isinstance(resource_reference, dict):
             raise ValueError("interrupted runtime probe has no saved resource manifest")
         manifest = _verified_artifact(root, resource_reference)
         if resource_reference != _resource_manifest_reference(root, previous_plan, cell, phase_dir):
             raise ValueError("saved runtime resource manifest identity mismatch")
-        verified.append((cell, phase, phase_dir, manifest))
-    recovered_publication = False
-    for cell, phase, phase_dir, manifest in verified:
-        resource = runner._cell_runner(previous_plan, cell, manifest, phase_dir)
-        from .private_inputs import sanitize_recovered_diagnostics
-
-        delivery = private_delivery_path(phase_dir)
         # Reclamation can be interrupted after removing the directory but
         # before deleting its receipt. Do not recreate that private delivery.
         rejected = phase.get("observation_error")
@@ -1073,16 +1085,37 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 incomplete = _phase_capture_error(root, phase, observation_artifacts(root, phase_dir))
                 if incomplete:
                     raise ValueError(incomplete)
-            delivery = None
-        with private_temporary_directory(root, prefix="aisimulate-probe-recovery-") as temporary:
-            resource.output_dir = delivery / "diagnostics" if delivery is not None else Path(temporary)
+            delivery = runtime_dir = None
+        verified.append((cell, phase, manifest, delivery, runtime_dir))
+
+    if not verified:
+        return False
+
+    recovered_publication = False
+    with private_temporary_directory(root, prefix="aisimulate-probe-recovery-") as temporary:
+        resources = []
+        # A later phase can expose foreign observations only during salvage.
+        # Retrieve and verify each pending phase before publishing or releasing any of them.
+        for cell, phase, manifest, delivery, runtime_dir in verified:
+            resource = runner._cell_runner(previous_plan, cell, manifest, manifest.parent)
+            resource.output_dir = (
+                delivery / "diagnostics" if delivery is not None else Path(temporary) / cell.workload_kind
+            )
             resource.output_dir.mkdir(parents=True, exist_ok=True)
             resource._private_values = ()
-            runtime_dir = (
-                delivery / "slurm-runtime" if delivery is not None and plan.options.executor == "slurm" else None
-            )
             if runtime_dir is not None:
                 resource.runtime_dir = runtime_dir
+            if not (
+                delivery is not None and plan.options.executor == "kubernetes" and phase.get("collection_succeeded")
+            ):
+                runner._salvage_artifacts(resource, cell.cell_id)
+            resources.append((cell, phase, resource, runtime_dir))
+        for _cell, phase, resource, runtime_dir in resources:
+            _verify_recovery_observation_owners(root, phase, resource.cell_dir, resource.output_dir, runtime_dir)
+
+        for cell, phase, resource, runtime_dir in resources:
+            phase_dir = resource.cell_dir
+            rejected = phase.get("observation_error")
 
             def publish():
                 _publish_probe_diagnostics(
@@ -1101,14 +1134,6 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                     runtime_dir=runtime_dir,
                 )
 
-            # Salvage can replace a local pod result or retrieve a new one.
-            # Verify both sets before either can authorize teardown.
-            _verify_recovery_observation_owners(root, phase, phase_dir, resource.output_dir, runtime_dir)
-            if not (
-                delivery is not None and plan.options.executor == "kubernetes" and phase.get("collection_succeeded")
-            ):
-                runner._salvage_artifacts(resource, cell.cell_id)
-                _verify_recovery_observation_owners(root, phase, phase_dir, resource.output_dir, runtime_dir)
             try:
                 if plan.options.executor == "kubernetes":
                     # Once the pod is gone this is the only copy. Publish the
@@ -1128,15 +1153,14 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                     if persist is not None:
                         persist()
             reclaim_delivery(phase_dir)
-        if completed:
-            phase.pop("diagnostic_error", None)
-            phase.pop("capture_error", None)
-            if phase.get("observation_error"):
-                phase["status"] = attempt["status"] = "failed"
-            else:
-                phase["status"] = "completed"
-                recovered_publication = True
-    phases = attempt.get("phases", {})
+            if completed:
+                phase.pop("diagnostic_error", None)
+                phase.pop("capture_error", None)
+                if phase.get("observation_error"):
+                    phase["status"] = attempt["status"] = "failed"
+                else:
+                    phase["status"] = "completed"
+                    recovered_publication = True
     if (
         recovered_publication
         and set(phases) == set(previous_plan.options.workload_kinds)
@@ -1447,8 +1471,8 @@ def probe_runtime(
                     phase["generator_request"] = str(phase_dir / "generator-request.json")
                     if execute:
                         runner._atomic_json(index_path, index)
-                        # Concrete credentials exist only in private, temporary
-                        # worker staging. Retained renders contain references.
+                        # Workers receive concrete credentials over stdin. Private
+                        # staging holds worker inputs and diagnostics until publication.
                         # Pyxis bind mounts need the campaign's shared storage;
                         # the login node's default temporary directory may be local.
                         delivery_directory = new_delivery_directory(root, phase_dir, plan.options.executor)

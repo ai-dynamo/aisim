@@ -27,6 +27,7 @@ from .test_k31_runtime_observations import (
     _decoder_cache_names,
     _kernel_view_fixture,
     _moe,
+    _resize_pool_slot,
     _set_state_dtypes,
 )
 from .test_runtime_observations import _replace_launch, _write
@@ -117,9 +118,17 @@ def inputs(tmp_path, monkeypatch, request):
                 specs = group.get("layer_specs", dict.fromkeys(group["layer_names"], group))
                 for name, spec in specs.items():
                     if name.endswith(".self_attn.attn"):
+                        block = spec["block_size_tokens"]
                         spec["cache_dtype_str"] = "fp8_ds_mla"
-                        spec["unpadded_page_size_bytes"] = 656 * spec["block_size_tokens"]
+                        spec["unpadded_page_size_bytes"] = 656 * block
+                        spec["page_size_padded"] = None  # The synthetic spec already fits the packed FP8 payload.
+                        spec["block_stride_alignment_bytes"] = 1 if block == 64 else 64 * 656
             if record["kind"] == "worker":
+                if not packed_indexer:
+                    # With 64-token manager pages neither FlashMLA nor the indexer subdivides a block.
+                    cache = record["cache"]
+                    group_page = cache["groups"][0]["spec_page_size_bytes"]
+                    _resize_pool_slot(cache, group_page - cache["tensor_allocations"][0]["block_stride"])
                 for name, components in record["cache"]["layer_components"].items():
                     if name.endswith(".self_attn.attn"):
                         components[0]["shape"][2] = 656

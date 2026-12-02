@@ -5654,7 +5654,8 @@ def test_real_renderer_archives_environment_digest_and_delivers_runtime_value(tm
         *expected,
     ]
 
-    monkeypatch.setattr(fpm_runner, "_command_env", lambda: {"PATH": os.environ["PATH"]})
+    for name in expected:
+        monkeypatch.delenv(name, raising=False)
 
     def transport(argv, *, stdin_text, **kwargs):
         assert json.loads(stdin_text) == expected and token not in str(argv)

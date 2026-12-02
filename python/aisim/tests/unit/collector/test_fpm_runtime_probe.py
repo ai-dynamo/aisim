@@ -3082,6 +3082,91 @@ def test_probe_checks_available_observation_ownership_before_teardown(tmp_path, 
         assert phase_dir in cleanups and len(executions) == 2
 
 
+@pytest.mark.parametrize(
+    ("decode_status", "source"),
+    [
+        ("running", "private"),
+        ("interrupted", "salvaged"),
+        ("cleanup_failed", "public"),
+        ("publication_pending", "private"),
+        ("completed", "archive"),
+        ("failed", "archive"),
+        ("failed", "unindexed"),
+    ],
+)
+def test_probe_preflights_both_phases_before_recovery(tmp_path, monkeypatch, decode_status, source):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "aggregated"
+    executions, cleanups, reclaims = [], [], []
+
+    class Tracked(_SyntheticExecutor):
+        def cleanup(self):
+            cleanups.append(self.cell.workload_kind)
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Tracked(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
+    output = tmp_path / "probe"
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    publish = runtime_probe._publish_probe_diagnostics
+
+    def interrupted_publication(directory, phase_dir, *args, **kwargs):
+        if phase_dir.name == "prefill" or source != "archive":
+            raise OSError("publication temporarily unavailable")
+        publish(directory, phase_dir, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime_probe, "_publish_probe_diagnostics", interrupted_publication)
+        first = runtime_probe.probe_runtime({"tp4": launch}, **kwargs)["configurations"]["tp4"]
+    assert first["phases"]["prefill"]["status"] == "publication_pending"
+    index_path = output / "observations.json"
+    index = json.loads(index_path.read_bytes())
+    phases = index["configurations"]["tp4"]["attempts"][0]["phases"]
+    prefill_dir, decode_dir = (
+        (output / phases[name]["launch_manifest"]["path"]).parent for name in ("prefill", "decode")
+    )
+    prefill_delivery = private_inputs.private_delivery_path(prefill_dir)
+    decode = phases["decode"]
+    decode["status"] = decode_status
+    if decode_status in {"running", "interrupted", "cleanup_failed"}:
+        decode.pop("collection_succeeded")
+    if source == "archive":
+        reference = next(ref for ref in decode["artifacts"] if ref["kind"] == "observation")
+        native = output / reference["path"]
+    else:
+        delivery = private_inputs.private_delivery_path(decode_dir)
+        native = next((delivery / "diagnostics" / "raw").rglob("synthetic-observation.json"))
+    foreign = {**json.loads(native.read_bytes()), "attempt_id": "a" * 32}
+    if source == "unindexed":
+        decode.pop("launch_manifest")
+        decode["artifacts"] = []
+    if source == "salvaged":
+
+        def salvage(resource, _cell):
+            if resource.cell.workload_kind == "decode":
+                native.write_text(json.dumps(foreign))
+
+        monkeypatch.setattr(runner, "_salvage_artifacts", salvage)
+    else:
+        if source == "public":
+            native = decode_dir / "raw" / native.name
+            native.parent.mkdir(exist_ok=True)
+        native.write_text(json.dumps(foreign))
+        if source == "archive":
+            reference.update(runner._file_metadata(native))
+    index_path.write_text(json.dumps(index))
+    before = index_path.read_bytes()
+    cleanups.clear()
+    monkeypatch.setattr(runtime_probe, "reclaim_delivery", lambda directory: reclaims.append(directory.name))
+    result = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["configurations"]["tp4"]
+    assert result["status"] == "failed" and "original private delivery" in str(result["diagnostics"])
+    assert cleanups == reclaims == []
+    assert index_path.read_bytes() == before
+    assert prefill_delivery.exists() and (prefill_dir / private_inputs.RECEIPT).is_file()
+    assert executions == [("tp4", "prefill"), ("tp4", "decode")]
+
+
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
 @pytest.mark.parametrize("retained", ["missing", "other_attempt"])
 def test_unavailable_probe_delivery_requires_a_matching_retained_observation(tmp_path, monkeypatch, executor, retained):

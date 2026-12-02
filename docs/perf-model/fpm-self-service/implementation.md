@@ -1630,7 +1630,7 @@ changing that bundle's bytes or source identity.
 | `precision` | `gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kv_cache_dtype`, and `comm_quant_mode`; optional selected backends and `enable_wideep`/`enable_eplb`. A complete existing profile can supply this exact precision identity. For an `fp8` KV cache, `fmha_quant_mode` is the checkpoint-native mode that the collector resolves, and the probe preview and the import refuse another label. For example, the packaged GLM-5.3-Flash FP8 and NVFP4 configurations resolve to `fp8`, and the NVFP4 configuration with `kv_cache_quant_algo: none` resolves to `bfloat16`. For a `bfloat16` KV cache, `fmha_quant_mode` is `bfloat16`, and the probe preview and the import refuse another label. The import also requires the label to equal the observed model dtype, so it accepts no label for a `bfloat16` KV cache of a float16 model. The probe preview refuses a `bfloat16` KV cache for an unquantized float16 checkpoint, whose `gemm_quant_mode` is `half`, under every `fmha_quant_mode`. Its text is `precision.kvcache_quant_mode='<label>' cannot be imported for an unquantized float16 checkpoint: the observation import accepts no FMHA label for it (a bfloat16 KV cache takes the label bfloat16, and the label must equal the compute dtype half)`. The preview makes this refusal for no other `gemm_quant_mode`. For a `half` KV cache, `fmha_quant_mode` is the compute dtype, `bfloat16` or `half`. The import checks it against the observed model dtype, and the probe preview does not check it. |
 | Collection fields | `max_num_tokens`, `max_batch_size`, `gpu_memory_utilization`, `prefill_cudagraph_policy`, an explicit capture size only with `explicit` policy, and `warmup_iterations`. Missing scheduler/fraction values use the documented 8,192/256/0.90 defaults. A missing `warmup_iterations` keeps the collector default of 5. Fresh inputs use runtime capture policy; saved legacy drafts retain their policy. |
 | `collection_deployment` | Existing executor/image/model-cache/mount/transport options. `container_mount` is a list. Explicit deployment flags override and save the selected configurations' deployment choices. |
-| `collection_deployment.extra_env` | Unique literal `{name, value}` environment entries for runtime probes and formal collection. `PYTHONHOME` is rejected to preserve the image's Python prefix. Campaign deployment archives retain environment references and value digests, except validated public warm-up, finalization-timeout and KDA-layout controls; new launches require matching caller environment values. Version detection, Collector provenance and the engine receive the same environment. The generated `collect-fpm --extra-env` option accepts a JSON list of these entries. |
+| `collection_deployment.extra_env` | Unique literal `{name, value}` environment entries for runtime probes and formal collection. `PYTHONHOME` is rejected to preserve the image's Python prefix. Campaign deployment archives retain environment references and value digests, except validated public warm-up, readiness and finalization timeouts, and KDA-layout controls; new launches require matching caller environment values. Version detection, Collector provenance and the engine receive the same environment. The generated `collect-fpm --extra-env` option accepts a JSON list of these entries. |
 | `resource_overrides` | Per-configuration metadata assumptions, if required for the model. Cache geometry can remain absent at probe entry. |
 
 Save source research and outstanding questions after each meaningful finding with `onboard checkpoint`, using its current revision. Register the local bundle files and source notes as input artifacts; do not put independent configurations' byte bounds into shared inputs. Probe and import also register their results, but they do not observe or save the agent's investigation automatically.
@@ -1639,13 +1639,15 @@ For an audited runtime assembled from mounted dependencies, `collection_deployme
 accepts unique literal `{name, value}` entries through the existing Generator environment
 interface. These entries remain part of the frozen launch and formal collection settings,
 and apply to package-version detection in the selected Kubernetes container.
-The campaign's `generator-overrides.json` and retained `generator-request.json` store each caller entry as
+The campaign's `generator-overrides.json` and retained `generator-request.json` store each private entry as
 `{name, value_from_env: name, value_sha256}` rather than retaining its value.
 Replay resolves these references from the caller's environment and rejects missing
 or changed values before launch. Recovery from retained measurements does not resolve
 credentials unless another worker must launch. The public KV warm-up switches and
-`FPM_FINALIZATION_TIMEOUT_SECONDS` remain literal; the timeout must be an integer
-string from 1 through 3,600, without leading zeros, signs or whitespace.
+the two timeout settings remain literal. `FPM_READINESS_TIMEOUT_SECONDS` defaults
+to 900 seconds and bounds worker rendezvous. Both it and
+`FPM_FINALIZATION_TIMEOUT_SECONDS` accept integer strings from 1 through 3,600
+without leading zeros, signs or whitespace.
 Probe plans, collection launch contexts, observation records/indexes and resource
 provenance also retain references and digests; the public `VLLM_SSM_CONV_STATE_LAYOUT`
 setting must be literal `SD` or `DS` for offline KDA validation; omission retains
@@ -1653,10 +1655,10 @@ the runtime default `SD`. Reviewing a reference-bound plan does
 not require replay credentials. Historical literal hashes still require the
 original values when they must be reconstructed for verification.
 Plan hashes cover the references and digests; historical literal archives remain
-readable. Generated execution manifests still contain the environment required by
-the runtime and must be handled as credentials when applicable. Runtime probe
-previews and retained probe evidence contain references only. Execution renders
-concrete values in private temporary worker staging, removed after verified teardown.
+readable. Generated Pod manifests and startup scripts contain public controls.
+At launch the collector supplies the verified private values to the worker over
+standard input. Probe previews and retained evidence identify private inputs by
+name and digest. Private worker staging holds diagnostics for recovery.
 Private Slurm worker staging requires `AISIMULATE_PRIVATE_DELIVERY_ROOT` to explicitly select
 caller-owned mode-0700 shared storage outside the campaign tree. The caller must
 choose a path readable at the same location on the compute nodes; a campaign's
