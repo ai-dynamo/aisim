@@ -94,6 +94,9 @@ def validate_afd_worker(worker):
         raise ValueError("scheduler.scheduler_recv_interval is unsupported for AFD")
     if scheduler is not None and getattr(scheduler, "overlap_output_release", None) is not None:
         raise ValueError("scheduler.overlap_output_release is unsupported for AFD")
+    for field in ("min_free_slots_delay", "prefill_max_requests", "prefill_delayer"):
+        if scheduler is not None and getattr(scheduler, field, None) is not None:
+            raise ValueError(f"scheduler.{field} is unsupported for AFD")
     if scheduler is not None and (
         getattr(scheduler, "prefill_schedule_interval", 1) != 1
         or getattr(scheduler, "async_scheduling", None) is not None

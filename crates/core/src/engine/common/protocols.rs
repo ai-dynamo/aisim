@@ -190,6 +190,12 @@ pub(crate) struct SglangArgs {
     pub num_reserved_decode_tokens: Option<usize>,
     pub disaggregation_decode_extra_slots: Option<usize>,
     pub swa_prefix_tails: Option<usize>,
+    /// SGLang `--min-free-slots-delay` as configured; the scheduler resolves it.
+    pub min_free_slots_delay: Option<usize>,
+    /// SGLang `--prefill-max-requests`.
+    pub prefill_max_requests: Option<usize>,
+    /// SGLang `--enable-prefill-delayer` and its controls.
+    pub prefill_delayer: Option<crate::engine::SglangPrefillDelayerConfig>,
     pub frontend: Option<FrontendConfig>,
 }
 

@@ -50,8 +50,8 @@ pub use config::{
     G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config, KvcrLocalG2Policy,
     NativeHostOffloadConfig, PassLaunchConfig, PreemptionMode, SglangConfig, SglangHiCacheConfig,
     SglangHiCacheWritePolicy, SglangMambaCacheConfig, SglangMambaStrategy,
-    SglangOverlapOutputReleaseConfig, SglangSchedulePolicy, SlidingWindowStateConfig,
-    StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
+    SglangOverlapOutputReleaseConfig, SglangPrefillDelayerConfig, SglangSchedulePolicy,
+    SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
 pub use fitted_timing::{FittedIterationTiming, missing_iteration_stores};
