@@ -578,6 +578,74 @@ def test_prediction_accepts_sglang_scheduler_recv_interval_on_prefill_but_not_de
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def test_prediction_sglang_overlap_first_token_is_opt_in_and_round_trips() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.overlap_first_token is None
+    assert config.model_dump(mode="json")["engine"]["workers"]["aggregated"]["scheduler"]["overlap_first_token"] is None
+
+    # An empty block models SGLang's defaults: consecutive-prefill overlap on and no processing time.
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_first_token": {}}}
+    overlap = CorePredictionConfig.model_validate({"engine": engine}).engine.workers.aggregated.scheduler
+    assert overlap.overlap_first_token.result_processing_ms == 0.0
+    assert overlap.overlap_first_token.disable_consecutive_prefill_overlap is False
+
+    block = {"result_processing_ms": 5.2, "disable_consecutive_prefill_overlap": True}
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_first_token": block}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["scheduler"]["overlap_first_token"] == block
+    assert CorePredictionConfig.model_validate(dumped) == config
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"result_processing_ms": -1},
+        {"result_processing_ms": float("inf")},
+        {"result_processing_ms": "5"},
+        {"disable_consecutive_prefill_overlap": 1},
+        {"ms": 5},
+    ],
+)
+def test_prediction_rejects_invalid_sglang_overlap_first_token(block) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_first_token": block}}
+    with pytest.raises(ValidationError, match="overlap_first_token"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize(
+    ("worker", "message"),
+    [
+        ({"host_loop": True}, "requires host_loop=false and scheduler_select_time_ms=0"),
+        ({"scheduler": {"scheduler_select_time_ms": 1.0}}, "requires host_loop=false and scheduler_select_time_ms=0"),
+        ({"parallelism": {"attention_data": 2}}, "requires attention_data=1"),
+    ],
+)
+def test_prediction_rejects_sglang_overlap_first_token_outside_its_scope(worker, message) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    worker = {**worker, "scheduler": {**worker.get("scheduler", {}), "overlap_first_token": {}}}
+    engine["workers"]["aggregated"] = worker
+    with pytest.raises(ValidationError, match=rf"workers.aggregated.scheduler.overlap_first_token {message}"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_prediction_rejects_sglang_overlap_first_token_on_disaggregated_workers(role) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {}, "decode": {}}
+    engine["workers"][role] = {"scheduler": {"overlap_first_token": {}}}
+    with pytest.raises(
+        ValidationError, match=rf"workers.{role}.scheduler.overlap_first_token is supported only on aggregated workers"
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_serial_selection_cost_with_sglang_host_loop() -> None:
     engine = _engine()
     engine["backend"] = "sglang"
@@ -618,6 +686,8 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("vllm", "scheduler_select_time_ms", 1.5, "sglang"),
         ("vllm", "scheduler_recv_interval", 10, "sglang"),
         ("trtllm", "scheduler_recv_interval", 10, "sglang"),
+        ("vllm", "overlap_first_token", {}, "sglang"),
+        ("trtllm", "overlap_first_token", {"result_processing_ms": 5.0}, "sglang"),
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
@@ -2063,6 +2133,24 @@ def test_afd_prediction_rejects_scheduler_recv_interval():
     CorePredictionConfig.model_validate(raw)
     raw["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] = 10
     with pytest.raises(ValidationError, match="scheduler_recv_interval is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+def test_afd_prediction_rejects_sglang_overlap_first_token():
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {"overlap_first_token": {}},
+                },
+            },
+        },
+    }
+    with pytest.raises(ValidationError, match="overlap_first_token is unsupported for AFD"):
         CorePredictionConfig.model_validate(raw)
 
 

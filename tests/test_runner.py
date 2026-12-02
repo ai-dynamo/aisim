@@ -1960,6 +1960,52 @@ def test_sglang_prediction_lowers_scheduler_recv_interval(mode, interval):
         assert "scheduler_recv_interval" not in deployment.decode_engine_args.get("sglang", {})
 
 
+@pytest.mark.parametrize(
+    "block", [None, {}, {"result_processing_ms": 5.2, "disable_consecutive_prefill_overlap": True}]
+)
+def test_sglang_prediction_lowers_overlap_first_token(block):
+    worker = {
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+        "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+    }
+    if block is not None:
+        worker["scheduler"] = {"overlap_first_token": block}
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "backend": "sglang",
+                "model": "synthetic",
+                "hardware": "h200_sxm",
+                "workers": {"aggregated": worker},
+            }
+        }
+    )
+    role_args = prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+    lowered = role_args.get("sglang", {}).get("overlap_first_token")
+    # Unset stays out of the native configuration; a block lowers with every default spelled out.
+    assert lowered == (
+        None if block is None else {"result_processing_ms": 0.0, "disable_consecutive_prefill_overlap": False, **block}
+    )
+
+
+def test_sglang_overlap_first_token_requires_capability_and_offline_replay() -> None:
+    from aisimulate.sweeper import RunnerCapabilities
+
+    deployment = replace(
+        _detokenization_deployment(None, 1),
+        agg_engine_args=_engine_args() | {"sglang": {"overlap_first_token": {"result_processing_ms": 5.0}}},
+    )
+    spec = _spec(deployment=deployment)
+    with pytest.raises(ValueError, match="does not support scheduler.overlap_first_token"):
+        RunnerCapabilities(supported_backend_topologies=(("*", "*"),)).require_compatible(spec)
+    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    engine.require_compatible(spec)
+    with pytest.raises(ValueError, match="overlap_first_token requires offline replay"):
+        replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
+            replace(spec, execution_mode="online")
+        )
+
+
 def test_sglang_pd_prefill_compiles_pipeline_stages():
     config = CorePredictionConfig.model_validate(
         {
