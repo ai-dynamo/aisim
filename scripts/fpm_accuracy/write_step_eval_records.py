@@ -123,11 +123,13 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None, scored
     empty when it was only asserted.
 
     ``scored_roots`` is what the scorer found at each configured root when it started (``inputs.systems_roots``: the
-    real path, or None for a root that did not exist). The revision is read from those, so a link that was retargeted
-    since is not what the result read, and the source is ``systems_paths``. A root the scorer did not record (a result
-    from before it did, a root that was absent at scoring time) is resolved here instead, at export time: that still
+    real path; the scorer refuses a root that does not exist). The revision is read from those, so a link that was
+    retargeted since is not what the result read, and the source is ``systems_paths``. A root the scorer did not record
+    (a result from before it did, or a null entry) is resolved here instead, at export time: that still
     refuses a contradiction, but its source is ``systems_paths (export-time)`` (``EXPORT_TIME``), which does not verify
-    what the scorer read. A revision in upper case is refused: the revision is lower-case hex.
+    what the scorer read. A revision in upper case is refused: the revision is lower-case hex. With a restored
+    state snapshot the configured roots are not evidence (a packed native snapshot replaces them): the pin is only
+    asserted.
     """
     resolved = (dataset_revisions or {}).get("op-latency")
     if resolved is not None:
@@ -136,6 +138,10 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None, scored
                 f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
             )
         return ["data pin"]
+    if (timing_config.get("estimator_config") or {}).get("state_snapshot"):
+        # a restored state snapshot may carry its own roots (a packed native one replaces systems_paths), so the
+        # configured roots are not evidence of what the estimator read: the pin is asserted by the producer
+        return []
     configured = timing_config.get("systems_paths") or []
     if scored_roots is not None and (
         not isinstance(scored_roots, list)

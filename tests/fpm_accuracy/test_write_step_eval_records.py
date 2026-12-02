@@ -544,6 +544,26 @@ def test_a_revision_is_verified_only_from_the_roots_the_scorer_recorded(tmp_path
             check(read, malformed)
 
 
+def test_a_restored_state_snapshot_makes_the_configured_roots_no_evidence_of_the_op_revision(tmp_path):
+    named = f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"
+    other = f"/cache/ai-dynamo__aisim-data-{'cd' * 20}-0123456789ab"
+    snapshot = {"estimator_config": {"state_snapshot": {"path": "/snapshots/one", "sha256": "ab" * 32}}}
+    for path in (named, other):  # neither a matching nor a contradicting configured root says what the snapshot read
+        config = {"systems_paths": [path], **snapshot}
+        assert writer.check_op_revision(config, SHA, None, [path]) == []
+    with pytest.raises(ValueError, match="differs from the data the result read"):  # without a snapshot it is refused
+        writer.check_op_revision({"systems_paths": [other]}, SHA, None, [other])
+    # the runtime's own report of a resolved revision still decides
+    with pytest.raises(ValueError, match="differs from the data the estimator resolved"):
+        writer.check_op_revision({"systems_paths": [named], **snapshot}, SHA, {"op-latency": "cd" * 20})
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    timing = {**RESULT["inputs"]["timing_config"], "systems_paths": [named], **snapshot}
+    inputs = {**RESULT["inputs"], "timing_config": timing, "systems_roots": [named]}
+    record, _ = writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, **kwargs)
+    check = next(a for a in record.assumptions if a.name == "op_data_revision_check")
+    assert (check.value, check.status) == ("asserted by the producer", "estimated")
+
+
 def test_a_root_retargeted_after_scoring_is_judged_by_what_the_scorer_found(tmp_path):
     first = tmp_path / f"ai-dynamo__aisim-data-{SHA}-0123456789ab"
     second = tmp_path / f"ai-dynamo__aisim-data-{'cd' * 20}-0123456789ab"

@@ -272,6 +272,8 @@ def system_spec_sha256(timing_config, resolved=None):
     system, roots = timing_config.get("system"), timing_config.get("systems_paths")
     if not system or not roots or any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
         return None  # decided from the configuration alone: no runtime is needed to say that nothing can be named
+    if restores_snapshot(timing_config):
+        return None  # a state snapshot may carry its own roots, which the estimator reads instead of these
     systems = runtime_module("aisim_core.data.systems")
     if resolved is not None:
         paths = [Path(found) / f"{system}.yaml" for found in resolved if found is not None]
@@ -283,16 +285,27 @@ def system_spec_sha256(timing_config, resolved=None):
     return digests.pop() if len(digests) == 1 else None
 
 
+def restores_snapshot(timing_config):
+    """Whether the configuration restores a saved estimator state (``estimator_config.state_snapshot``).
+
+    A packed native snapshot replaces ``systems_paths`` with the roots it carries and does not report that, so the
+    configured roots are then not what the estimator reads: neither their spec nor their revision is evidence.
+    """
+    estimator = timing_config.get("estimator_config")
+    return isinstance(estimator, dict) and bool(estimator.get("state_snapshot"))
+
+
 def resolved_roots(timing_config):
     """The directory each explicit ``systems_paths`` root names right now, or None when the roots are not explicit.
 
     One entry per configured root: its real path (links followed, ``~`` expanded) or None when it does not exist. The
     export reads the operation-data revision from these, which is what the scorer found, not from whatever a link
     points at on the day of the export. Omitted roots and the ``default`` token are resolved by the SDK from its
-    environment and cannot be named here, so they give None, like ``system_spec_sha256``.
+    environment and cannot be named here, so they give None, like ``system_spec_sha256``; so does a restored state
+    snapshot (``restores_snapshot``), whose own roots may replace the configured ones.
     """
     roots = timing_config.get("systems_paths")
-    if not roots or not isinstance(roots, list):
+    if not roots or not isinstance(roots, list) or restores_snapshot(timing_config):
         return None
     if any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
         return None
@@ -304,16 +317,12 @@ def bound_to_roots(timing_config, resolved):
     """``timing_config`` with each explicit ``systems_paths`` root replaced by the real path it was resolved to.
 
     The estimator then opens the directories that the recorded digest and ``inputs.systems_roots`` describe, even if a
-    link is retargeted after the resolution. A root that did not exist keeps its configured string. The configuration
-    that the result records is the one given, not this one.
+    link is retargeted after the resolution. Every explicit root is resolved (``score`` refuses one that does not
+    exist). The configuration that the result records is the one given, not this one.
     """
     if resolved is None:
         return timing_config
-    roots = [
-        found if found is not None else root
-        for found, root in zip(resolved, timing_config["systems_paths"], strict=True)
-    ]
-    return {**timing_config, "systems_paths": roots}
+    return {**timing_config, "systems_paths": list(resolved)}
 
 
 def build_estimator(timing_config):
@@ -1008,6 +1017,13 @@ def score(args):
     systems_roots = resolved_roots(
         timing_config
     )  # one resolution of the links: the digest, the record and the estimator
+    if systems_roots is not None and None in systems_roots:
+        # the estimator would open such a root by its configured string, so a link created while it is built could be
+        # read although the record names no directory for it
+        absent = [root for root, found in zip(timing_config["systems_paths"], systems_roots, strict=True) if not found]
+        raise ValueError(
+            f"systems_paths roots that do not exist: {absent}; the record could not name the data that is read"
+        )
     spec_sha256 = system_spec_sha256(timing_config, systems_roots)  # the spec the estimator is about to read
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")

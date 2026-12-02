@@ -320,8 +320,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   `systems_paths` when every root that holds `<system>.yaml` holds the same file, since the root that built the estimator
   is not reported; null when the roots differ, are omitted or `default` (the SDK resolves those from its environment or
   default dataset), or a data pin replaced them), the directory each explicit `systems_paths` root resolved to when scoring
-  started (`inputs.systems_roots`, one real path per root, null for a root that did not exist; null when the roots are
-  not explicit; the system spec digest, these roots and the estimator come from one resolution of the links, the estimator being given the resolved real paths, so a link that moves meanwhile cannot make them describe different data; a root that resolves differently by the end of the run is an error) and the resolved shifted-step mode of
+  started (`inputs.systems_roots`, one real path per root; a configured root that does not exist is refused before the estimator is built, since the estimator would open it by its configured string; null when the roots are
+  not explicit, or when the configuration restores a state snapshot (`estimator_config.state_snapshot`): a packed native snapshot replaces `systems_paths` with its own roots, so the configured roots and their spec are not what the estimator read, and the digest and roots are then null, the writer asserting the operation-data revision and needing `--assert-system-spec`; the system spec digest, these roots and the estimator come from one resolution of the links, the estimator being given the resolved real paths, so a link that moves meanwhile cannot make them describe different data; a root that resolves differently by the end of the run is an error) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result. `runtime.scorer` names the scorer
   file's SHA-256 and, in a git checkout, its commit and whether the file differed from it; `runtime.distribution` names the
@@ -348,7 +348,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   a `..` component names no revision. The revision is read from `inputs.systems_roots`, the directory the scorer
   found, so a link that was retargeted after scoring does not change what the record says (a pin that names another
   revision than the recorded directory is refused). A root the result did not record (a result scored before the field
-  existed, or a root that was absent when it was scored) can only be resolved at export: the writer still refuses a
+  existed, or one whose entry is null) can only be resolved at export: the writer still refuses a
   name that contradicts the pin, but records `systems_paths (export-time)` with status `estimated`, because the link
   could have pointed elsewhere when the scorer ran. A revision spelled in upper case is refused (the revision is
   lower-case hex). A directory is named by a whole `[<owner>__]aisim-data-<40 hex>[-<12 hex>]` component, and a root with two components that name different revisions is refused as ambiguous. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,

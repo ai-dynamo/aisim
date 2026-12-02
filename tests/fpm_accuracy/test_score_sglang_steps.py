@@ -2602,7 +2602,8 @@ def test_the_result_records_the_directory_each_systems_root_named_when_it_was_sc
     def recorded(**extra):
         return json.loads(score_root(root, monkeypatch, {**base, **extra}).read_text())["inputs"]["systems_roots"]
 
-    assert recorded(systems_paths=[str(link), str(tmp_path / "absent")]) == [str(real.resolve()), None]
+    assert recorded(systems_paths=[str(link)]) == [str(real.resolve())]
+    assert recorded(systems_paths=[str(link), str(real)]) == [str(real.resolve())] * 2
     assert scorer.resolved_roots({"systems_paths": ["~/no-such-aisim-data-root"]}) == [None]  # ``~`` is expanded
     for roots in ([], ["default"], ["DEFAULT ", str(real)], "text", [3]):  # the SDK resolves those, not the scorer
         assert recorded(systems_paths=roots) is None
@@ -2686,11 +2687,41 @@ def test_the_spec_digest_the_roots_and_the_estimator_come_from_one_resolution_of
     assert inputs["timing_config"]["systems_paths"] == [str(link)]  # the record keeps the configuration as given
 
 
-def test_an_estimator_is_bound_to_the_resolved_roots_and_a_missing_root_keeps_its_string():
-    config = {"nextn": 0, "systems_paths": ["/links/a", "/links/absent"]}
-    bound = scorer.bound_to_roots(config, ["/data/a", None])
-    assert bound["systems_paths"] == ["/data/a", "/links/absent"] and config["systems_paths"][0] == "/links/a"
+def test_an_estimator_is_bound_to_the_resolved_roots():
+    config = {"nextn": 0, "systems_paths": ["/links/a", "/links/b"]}
+    bound = scorer.bound_to_roots(config, ["/data/a", "/data/b"])
+    assert bound["systems_paths"] == ["/data/a", "/data/b"] and config["systems_paths"][0] == "/links/a"
     assert scorer.bound_to_roots({"nextn": 0}, None) == {"nextn": 0}  # roots that are not explicit are left alone
+
+
+def test_a_systems_root_that_does_not_exist_is_refused_before_an_estimator_is_built(tmp_path, monkeypatch):
+    real = tmp_path / "aisim-data-a"
+    real.mkdir()
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    base = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    built = []
+    for roots in ([str(tmp_path / "missing")], [str(tmp_path / "missing"), str(real)], [str(real), "~/no-such-root"]):
+        timing = root / "timing.json"
+        timing.write_text(json.dumps({**base, "systems_paths": roots}))
+        monkeypatch.setattr(scorer, "build_estimator", lambda cfg: built.append(cfg) or Ratio())
+        with pytest.raises(ValueError, match="systems_paths roots that do not exist"):
+            scorer.main(
+                [
+                    "score",
+                    "--shards",
+                    str(root),
+                    "--timing-config",
+                    str(timing),
+                    "--cell",
+                    "c",
+                    "--out",
+                    str(root / "r"),
+                ]
+            )
+    assert not built and not (root / "r").exists()  # nothing was built or written
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: Ratio())
+    assert json.loads(score_root(root, monkeypatch, {**base, "systems_paths": [str(real)]}).read_text())
 
 
 def test_a_scorer_that_changes_while_scoring_is_not_attributed_to_a_commit(tmp_path, monkeypatch):
