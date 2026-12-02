@@ -7,6 +7,7 @@ from the committed per-bucket and FPM tables; the Rust source must hold exactly
 what it prints.
 """
 
+import csv
 import importlib.util
 import re
 from pathlib import Path
@@ -60,8 +61,9 @@ def test_mtp_iteration_table_is_the_script_output(evidence):
 
 
 def test_mtp_iteration_lanes_are_the_served_lanes_of_the_evidence(script):
-    """Each cell's GDN verify lane and state dtype in the Rust key are the ones its traces served with, and every FPM
-    capture the evidence compares against served the same lane and dtype."""
+    """Each cell's GDN verify lane and state dtype in the Rust key are the ones its traces served with; the raw FPM
+    table holds one capture served on another lane (H200 TP2/EP2 c1, FlashInfer), which the script's filter leaves
+    out, and every capture it keeps served the cell's lane and dtype."""
     names = {"FlashInfer": "flashinfer", "ReplaySsm": "replayssm", "Triton": "triton"}
     block = RUST.read_text(encoding="utf-8").split("const MTP_ITERATION_LANE", 1)[1].split("];", 1)[0]
     rust = {
@@ -73,6 +75,17 @@ def test_mtp_iteration_lanes_are_the_served_lanes_of_the_evidence(script):
     buckets, fpm = script.load()
     served = {cell: {(r["gdn_verify_lane"], r["ssm_dtype"]) for r in rows.values()} for cell, rows in buckets.items()}
     assert rust == {cell: next(iter(lanes)) for cell, lanes in served.items()}
+    with open(SCRIPT.parent / "fpm_bybs.csv", newline="") as stream:
+        raw = list(csv.DictReader(stream))
+    off_lane = {
+        (r["capture"], r["gdn_verify_lane"], r["ssm_dtype"])
+        for r in raw
+        if (r["gdn_verify_lane"], r["ssm_dtype"]) not in served[(r["system"], int(r["tp"]), int(r["ep"]))]
+    }
+    assert off_lane == {("447793-s42-c1", "flashinfer", "float32")}
+    kept = {(cell, capture) for cell, captures in fpm.items() for capture in captures}
+    raw_captures = {((r["system"], int(r["tp"]), int(r["ep"])), r["capture"]) for r in raw}
+    assert raw_captures - kept == {(("h200_sxm", 2, 2), "447793-s42-c1")}
     for cell, captures in fpm.items():
         for rows in captures.values():
             assert {(r["gdn_verify_lane"], r["ssm_dtype"]) for r in rows.values()} == served[cell], cell
