@@ -71,6 +71,12 @@ pub(super) struct SglangConfig {
     /// one pass still holds its running slot and KV while the next pass is
     /// formed, without running in it.
     pub(super) hold_finishing_slots: bool,
+    /// Resolved `--min-free-slots-delay` (`None` disables it).
+    pub(super) min_free_slots: Option<usize>,
+    /// `--prefill-max-requests`: the most requests in one prefill batch.
+    pub(super) prefill_max_requests: Option<usize>,
+    /// `--enable-prefill-delayer` and its controls.
+    pub(super) prefill_delayer: Option<crate::engine::SglangPrefillDelayerConfig>,
     /// Frontend worker pools ahead of the scheduler inbox.
     pub(super) frontend: Option<FrontendConfig>,
 }
@@ -188,6 +194,14 @@ impl SglangConfig {
                 .unwrap_or(DEFAULT_VLM_CACHE_BYTES),
             host_loop: sglang.is_some_and(|s| s.host_loop),
             hold_finishing_slots: sglang.is_some_and(|s| s.hold_finishing_slots),
+            min_free_slots: sglang.and_then(|s| {
+                super::admission::resolve_min_free_slots(
+                    s.min_free_slots_delay,
+                    max_running_requests,
+                )
+            }),
+            prefill_max_requests: sglang.and_then(|s| s.prefill_max_requests),
+            prefill_delayer: sglang.and_then(|s| s.prefill_delayer),
             frontend: sglang.and_then(|s| s.frontend.clone()),
         }
     }

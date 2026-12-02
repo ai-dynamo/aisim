@@ -9,6 +9,7 @@
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 
 use super::super::AdmissionEvent;
+use super::admission::{PrefillDelayer, PrefillDelayerPass, min_free_slots_delays};
 use super::config::{SglangConfig, ceil_to_block};
 use super::request::{SglangRequest, WaitingQueue};
 use crate::engine::CacheTierAttribution;
@@ -40,6 +41,13 @@ pub(super) struct AdmitResult {
 /// when querying capacity so the offsets charge them exactly once; prefix locks
 /// remain excluded from the live evictable capacity.
 /// With no fresh-admission slot budget, only existing chunks may continue.
+///
+/// The v0.5.23 admission controls apply where SGLang applies them:
+/// `--min-free-slots-delay` before the adder is built (`scheduler.py:4103-4113`),
+/// `--prefill-max-requests` at each new request (`schedule_policy.py:1398-1399`),
+/// and the prefill delayer once a candidate fits (`schedule_policy.py:1158-1166`,
+/// `1445-1454`). `delayer` is the pass's delayer, if one is configured.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn get_new_batch_prefill(
     waiting: &mut WaitingQueue,
     kv_manager: &mut SglangKvManager,
@@ -48,6 +56,7 @@ pub(super) fn get_new_batch_prefill(
     running: &[SglangRequest],
     mut batch_is_full: bool,
     occupied_request_slots: Option<usize>,
+    mut delayer: Option<(&PrefillDelayer, &mut PrefillDelayerPass)>,
 ) -> AdmitResult {
     let mut total_offset: f64 = running
         .iter()
@@ -72,6 +81,17 @@ pub(super) fn get_new_batch_prefill(
             .max_running_requests
             .saturating_sub(running.len() + occupied)
     });
+    // `MinFreeSlotsDelayer`: with requests running and no chunk in flight, wait
+    // until enough request slots are free to admit several requests together.
+    if let (Some(min_free_slots), Some(slots)) = (config.min_free_slots, available_running_slots)
+        && !waiting.has_continuation()
+        && min_free_slots_delays(min_free_slots, running.len(), slots)
+    {
+        return AdmitResult::default();
+    }
+    // The delayer's queue length excludes the continuing chunk, which SGLang
+    // holds as `chunked_req` outside its waiting queue.
+    let delayer_waiting_len = waiting.len() - usize::from(waiting.has_continuation());
     // An in-flight chunk owns KV and must run before newly matched requests,
     // including under LPM or a full running batch.
     if waiting.has_continuation()
@@ -89,6 +109,14 @@ pub(super) fn get_new_batch_prefill(
             };
             if batch_is_full || can_run.len() >= slots {
                 batch_is_full = true;
+                waiting.push_front(req);
+                break;
+            }
+            // `--prefill-max-requests` counts a continuing chunk as well.
+            if config
+                .prefill_max_requests
+                .is_some_and(|limit| can_run.len() >= limit)
+            {
                 waiting.push_front(req);
                 break;
             }
@@ -172,6 +200,16 @@ pub(super) fn get_new_batch_prefill(
             } else {
                 req.budget_max_output_tokens.min(config.clip_max_new_tokens)
             };
+
+            // The candidate fits, so the delayer decides the pass now, before a
+            // host load-back is queued. A continuing chunk runs whatever it says.
+            if let Some((state, pass)) = delayer.as_mut()
+                && !pass.allows_prefill(state, running.len(), delayer_waiting_len)
+                && first_admission
+            {
+                waiting.push_front(req);
+                break 'requests;
+            }
 
             if host_tokens > 0 {
                 // SGLang's load-back counts `min(max_new_tokens - len(output_ids), reserve)`:
