@@ -551,9 +551,11 @@ note on how it priced an operation also has `notes`, a list of
 `Timing (<role>) note: ...` lines. A note says that a price comes from data
 measured on another configuration (see the
 [prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend)),
-that an operation has no measured data for the deployment and prices 0
-(`not measured`), or over which range a measured constant was taken and that
-it is extrapolated outside it (see the
+that an operation has no measured data for the deployment and prices 0 (for
+example `not measured for this system, TP/EP size, SGLang version or nextn; no
+term` or `not measured on this GDN verify lane / state dtype; no term`), or
+over which range a measured constant was taken and that it is extrapolated
+outside it (`measured at <a-b> requests; extrapolated elsewhere`; see the
 [Qwen3.8-Flash-Next decode iteration terms](../perf-model/models/qwen38-flash-next.md#decode-iteration-outside-the-forwards)).
 Malformed runner provenance fails before report
 output with a diagnostic naming the invalid field. These are the executed estimator's values, not the

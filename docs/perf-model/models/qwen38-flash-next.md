@@ -246,7 +246,8 @@ state dtype (`mamba_ssm_dtype`): the lane and dtype each capture served with.
 The state commit is a different kernel per lane (ReplaySSM's compact commit
 against the masked state scatters), and the other parts are not shown to be
 lane-independent: on H200 TP2/EP2 the FPM wall minus device time at one
-request is 540 us on the FlashInfer lane against 475-477 us on ReplaySSM. A
+request is 540 us on the FlashInfer lane (c1) against 475-477 us on
+ReplaySSM (c8, c12, c16; evidence `fpm_bybs.csv`). A
 deployment that serves with `--enable-linear-replayssm-spec` must set
 `linear_attention_replayssm_spec: true` (and any explicit decode or verify
 lane) for its cell to apply; otherwise its terms are 0 and noted
@@ -255,7 +256,7 @@ that declares no GDN lane flag resolves to SGLang v0.5.23's defaults:
 
 | Configuration without lane flags | Resolves to | Cell |
 | --- | --- | --- |
-| B200, BF16 state | FlashInfer | yes |
+| B200 TP1/EP1 or TP2/EP1, BF16 state | FlashInfer | yes |
 | B200, FP32 state (also when the checkpoint declares no state dtype) | Triton | no |
 | B300 or GB300, BF16 state | FlashInfer | no: needs `linear_attention_replayssm_spec: true` |
 | H200 TP2/EP2, FP32 state | Triton | no: needs `linear_attention_replayssm_spec: true` |
@@ -288,10 +289,12 @@ the per-request part averages over: the sampling kernels step up by about
 Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
 or `nextn` has no such term (0 ms), and the prediction provenance notes each
 `iteration_*` operation with why: `not measured on this GDN verify lane / state
-dtype; no term` for a measured system and TP/EP size, else `not measured for
-this system, TP/EP size, SGLang version or nextn; no term`. The GB300 kernel parts are noted "per-request part from B300
-(same SM103 kernels)" and the GB300 TP4/EP4 host idle "host idle from the FPM
-wall minus the traced kernels".
+dtype; no term` when the system and TP/EP size have a cell on SGLang 0.5.23 at
+`nextn` 3 and the deployment's GDN verify lane resolves to another lane or its
+state dtype differs, else `not measured for this system, TP/EP size, SGLang
+version or nextn; no term`. The GB300 kernel parts are noted "per-request part
+from B300 (same SM103 kernels)" and the GB300 TP4/EP4 host idle "host idle from
+the FPM wall minus the traced kernels".
 Under SOL the terms are 0. The agg estimator's composed mixed steps price
 them once per step that has decode requests, at its decode requests; a
 prefill-only composed step prices none. The derivation, the per-batch tables,
@@ -613,8 +616,10 @@ are resident.
   at 7-14. Inside the measured range they reach +10.9 % (+110 us) at 13
   requests, and extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20
   requests.
-- The decode iteration terms are measured at `nextn` 3 per system and TP/EP
-  size only. Elsewhere they price 0 (noted `not measured`), so a comparison
+- The decode iteration terms are measured at `nextn` 3 per system, TP/EP size,
+  GDN verify lane and state dtype only. Elsewhere they price 0 (noted `not
+  measured for this system, TP/EP size, SGLang version or nextn; no term` or
+  `not measured on this GDN verify lane / state dtype; no term`), so a comparison
   across `nextn` or TP/EP sizes, as a Sweeper ranking makes, favours the
   unmeasured configuration: B200 TP1 at 8 requests adds about 980 us per
   decode iteration at `nextn` 3 and nothing at `nextn` 2.
@@ -628,12 +633,18 @@ are resident.
   one request shows as an overshoot. H200 TP2/EP2 at one request serves on
   the FlashInfer lane, has no measured cell and so no term; its iteration bias
   stays at -1.8 %.
-- End to end, on 26 InferenceX AgentX serving points of SGLang 0.5.23, the
-  decode iteration terms brought TPOT within its gate at 15 points by the
-  end-to-end check (13 without them) and at 19 by the quantile check (16
-  without them). That was scored before the terms were keyed by the GDN
-  verify lane, with configurations that do not declare the serving lane
-  flags; a new baseline with the lane flags is being run.
+- End to end: of 26 InferenceX AgentX points (SGLang v0.5.23, MTP), the
+  number within gate (TTFT 10 %, TPOT 5 %, each plus 1 point; per point the
+  end-to-end error |sum of predicted / sum of silicon - 1| and the p5-p95
+  quantile error). With the GDN verify lane key, the served GDN lane flags
+  declared and the recipe's prefill-decode interval mapped (records
+  aisim-infx-cache `e066585f`): TTFT end to end 10, TTFT quantile 11, TPOT
+  end to end 16, TPOT quantile 16, all four 6. Before the lane key (records
+  `87155e82`): 11, 10, 15, 19 and 5. The counts move because the verify GDN
+  layers are now priced on the served lane, the interval mapping helps GB300
+  at concurrency 56 and 80 and exposes decode costs AISim does not model at
+  B200 with HiCache at concurrency 24, and B300 at concurrency 48 moves just
+  past the TPOT gate.
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
   - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us

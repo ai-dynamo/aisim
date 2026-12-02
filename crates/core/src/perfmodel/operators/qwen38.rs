@@ -775,8 +775,9 @@ const MTP_ITERATION_US: [MtpIterationCell; 8] = [
 /// dtype. The state commit is lane-specific (ReplaySSM compact commit against
 /// the masked state scatters), and the other parts are not shown to be
 /// lane-independent: on H200 TP2/EP2 the FPM wall minus device time at one
-/// request is 540 us on the FlashInfer lane (c1 capture) against 475-477 us on
-/// ReplaySSM (c8, c12, c16), so the whole row is keyed.
+/// request is 540 us on the FlashInfer lane (c1 capture, kept tagged in the
+/// evidence's `fpm_bybs.csv`) against 475-477 us on ReplaySSM (c8, c12, c16),
+/// so the whole row is keyed.
 const MTP_ITERATION_LANE: [((&str, u32, u32), GdnVerifyLane, &str); 8] = [
     (("b200_sxm", 1, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
     (("b200_sxm", 2, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
@@ -908,8 +909,9 @@ impl Qwen38MtpIterationOp {
         Some(format!("measured at {requests}; extrapolated elsewhere"))
     }
 
-    /// Why there is no term without a cell (another lane or dtype of a
-    /// measured deployment, or no measured deployment); for a derived part of a
+    /// Why there is no term without a cell (another resolved lane or dtype of a
+    /// measured deployment, or no measured deployment, which also covers an op
+    /// without lane inputs or whose lane does not resolve); for a derived part of a
     /// cell, its derivation (a kernel part's per-request part borrowed from
     /// B300, a host idle from the FPM); else none. SOL prices no term and has
     /// no label.
@@ -919,9 +921,13 @@ impl Qwen38MtpIterationOp {
         }
         let Some((system, tp, ep, ..)) = self.cell(db) else {
             let deployment = (db.system.as_str(), self.tp_size, self.moe_ep_size);
+            // Blame the lane only when the deployment resolves to one: a
+            // measured system and TP/EP size on SGLang 0.5.23 at nextn 3 whose
+            // lane or dtype differs from its cell's.
             let measured_elsewhere = db.backend == "sglang"
                 && db.version == "0.5.23"
                 && self.nextn == 3
+                && self.verify_lane(db).is_some()
                 && MTP_ITERATION_LANE
                     .iter()
                     .any(|(cell, ..)| *cell == deployment);
@@ -1971,11 +1977,14 @@ pub(crate) mod tests {
         assert!((iteration_us(&served, &b300, 8) - (18.2 + 49.01 * 8.0)).abs() < 1e-9);
         // Another lane, another state dtype or no lane inputs: no row, labelled.
         let flashinfer = lane_inputs(GdnVerifyLane::FlashInfer, "bfloat16");
+        // An FP32 state on ReplaySSM (a FlashInfer decode lane needs BF16 on SM100+,
+        // so this deployment leaves the decode lane to SGLang).
         let fp32 = GdnVerifyLaneInputs {
             mamba_ssm_dtype: "float32".into(),
+            linear_attention_decode_backend: None,
             ..replayssm.clone()
         };
-        for inputs in [Some(flashinfer), Some(fp32), None] {
+        for inputs in [Some(flashinfer), Some(fp32)] {
             for part in MTP_ITERATION_PARTS {
                 let op = with("b300_sxm", inputs.clone(), part);
                 assert_eq!(op.query(&b300, 32).unwrap().latency_ms, 0.0, "{inputs:?}");
@@ -1985,6 +1994,26 @@ pub(crate) mod tests {
                 );
                 assert_eq!(op.range_label(&b300), None);
             }
+        }
+        // Without lane inputs, or with inputs whose lane does not resolve, the op has
+        // no lane to blame: no term and the generic note.
+        let unresolvable = GdnVerifyLaneInputs {
+            linear_attention_decode_backend: Some("not-a-lane".into()),
+            ..replayssm.clone()
+        };
+        let unresolvable = GdnVerifyLaneInputs {
+            linear_attention_replayssm_spec: false,
+            ..unresolvable
+        };
+        for inputs in [None, Some(unresolvable)] {
+            let op = with("b300_sxm", inputs.clone(), "sampling");
+            assert_eq!(op.verify_lane(&b300), None, "{inputs:?}");
+            assert_eq!(op.query(&b300, 32).unwrap().latency_ms, 0.0, "{inputs:?}");
+            assert_eq!(
+                op.pricing_label(&b300),
+                Some("not measured for this system, TP/EP size, SGLang version or nextn; no term"),
+                "{inputs:?}"
+            );
         }
         // The lane is resolved as the GDN verify ops resolve it: H200 TP4/EP4 with a
         // FlashInfer decode lane and no ReplaySSM verifies on FlashInfer (its row);
