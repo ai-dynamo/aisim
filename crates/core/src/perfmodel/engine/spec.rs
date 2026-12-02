@@ -294,6 +294,19 @@ pub(crate) mod tests {
         }
     }
 
+    fn token_switch() -> crate::operators::op::TokenSwitchOp {
+        let mut fused = gemm();
+        fused.n += 96;
+        let mut ba = gemm();
+        ba.n = 96;
+        crate::operators::op::TokenSwitchOp {
+            name: "gdn_in_proj_gemm".into(),
+            max_tokens: 1024,
+            at_most: Box::new(OpSpec::Gemm(fused)),
+            above: vec![OpSpec::Gemm(gemm()), OpSpec::Gemm(ba)],
+        }
+    }
+
     fn embedding() -> EmbeddingOp {
         EmbeddingOp {
             name: "embedding".into(),
@@ -1000,6 +1013,8 @@ pub(crate) mod tests {
                 nextn: 3,
                 fallback_kernels: 26,
             }),
+            // Appended AFTER Qwen38MtpGraph (schema 31): the token-count switch.
+            OpSpec::TokenSwitch(token_switch()),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1061,7 +1076,8 @@ pub(crate) mod tests {
                 | OpSpec::Qwen38Hc(_)
                 | OpSpec::Qwen38PrefillHost(_)
                 | OpSpec::Qwen38MtpGraph(_)
-                | OpSpec::TokenScale(_) => {}
+                | OpSpec::TokenScale(_)
+                | OpSpec::TokenSwitch(_) => {}
             }
         }
         ops
@@ -1205,13 +1221,21 @@ pub(crate) mod tests {
             all_op_variants()
                 .iter()
                 .skip(51)
+                .take(5)
                 .map(index_of)
                 .collect::<Vec<_>>(),
             vec![51, 52, 53, 54, 55],
             "Qwen3.8 appended indices moved"
         );
+        // The token-count switch appends after them, in the same schema 31.
         assert_eq!(
+            index_of(&all_op_variants()[56]),
             56,
+            "TokenSwitch index moved"
+        );
+        assert!(matches!(all_op_variants()[56], OpSpec::TokenSwitch(_)));
+        assert_eq!(
+            57,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

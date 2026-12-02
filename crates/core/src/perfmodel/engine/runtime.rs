@@ -1227,6 +1227,13 @@ impl Engine {
                         invalid_attention |= child_invalid;
                     }
                 }
+                if let Op::TokenSwitch(switch) = op {
+                    for children in [std::slice::from_ref(switch.at_most.as_ref()), &switch.above] {
+                        let (child_measured, child_invalid) = inspect(children, context, true);
+                        measured |= child_measured;
+                        invalid_attention |= child_invalid;
+                    }
+                }
             }
             (measured, invalid_attention)
         }
@@ -1433,6 +1440,10 @@ impl Engine {
                         || contains_sd_round(&op.sol_ops)
                 }
                 Op::TokenScale(op) => contains_sd_round(std::slice::from_ref(&op.op)),
+                Op::TokenSwitch(op) => {
+                    contains_sd_round(std::slice::from_ref(&op.at_most))
+                        || contains_sd_round(&op.above)
+                }
                 Op::Dsv41Stage(op) => contains_sd_round(&op.children),
                 Op::Overlap(op) => contains_sd_round(&op.group_a) || contains_sd_round(&op.group_b),
                 Op::Fallback(op) => {
@@ -1506,6 +1517,9 @@ impl Engine {
             ops.iter().any(|op| match op {
                 Op::FpmForward(_) => true,
                 Op::TokenScale(o) => contains_fpm(std::slice::from_ref(&o.op)),
+                Op::TokenSwitch(o) => {
+                    contains_fpm(std::slice::from_ref(&o.at_most)) || contains_fpm(&o.above)
+                }
                 Op::Dsv41Stage(o) => contains_fpm(&o.children),
                 Op::Overlap(o) => contains_fpm(&o.group_a) || contains_fpm(&o.group_b),
                 Op::Fallback(o) => {

@@ -62,7 +62,7 @@ pub use moe_dispatch::{DispatchFlavor, MoEDispatchOp};
 pub use moe_expert_compute::MoeExpertComputeOp;
 pub use msa::MsaModuleOp;
 #[allow(unused_imports)]
-pub use op::{FallbackOp, Op, OverlapOp, RuntimeContext};
+pub use op::{FallbackOp, Op, OverlapOp, RuntimeContext, TokenSwitchOp};
 pub use vision::VisionEncoderOp;
 pub use wideep_mla::{WideEpContextMlaOp, WideEpGenerationMlaOp};
 

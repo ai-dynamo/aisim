@@ -188,6 +188,12 @@ fn glm53_tables(op: &Op, tables: &mut std::collections::BTreeSet<&'static str>) 
         Glm53Ffn(o) => &o.measured,
         Glm53Primitive(o) => &o.measured,
         TokenScale(o) => return glm53_tables(&o.op, tables),
+        TokenSwitch(o) => {
+            for child in o.ops() {
+                glm53_tables(child, tables);
+            }
+            return;
+        }
         Overlap(o) => {
             for child in o.group_a.iter().chain(&o.group_b) {
                 glm53_tables(child, tables);
@@ -230,6 +236,7 @@ pub(super) fn validate_glm53_kv<'a>(
         match op {
             Op::Glm53Attention(attention) => validate_glm53_kv_capability(db, attention),
             Op::TokenScale(o) => visit(db, &o.op),
+            Op::TokenSwitch(o) => o.ops().try_for_each(|c| visit(db, c)),
             Op::Overlap(o) => o
                 .group_a
                 .iter()
@@ -282,6 +289,7 @@ pub(super) fn validate_gdn_lanes<'a>(
                 o.verify_kernels(db).map(|_| ())
             }
             Op::TokenScale(o) => visit(db, &o.op),
+            Op::TokenSwitch(o) => o.ops().try_for_each(|c| visit(db, c)),
             Op::Overlap(o) => o
                 .group_a
                 .iter()
@@ -329,6 +337,7 @@ pub(super) fn validate_gdn_verify_selectors<'a>(
                 Ok(())
             }
             Op::TokenScale(o) => visit(db, verify, &o.op, found),
+            Op::TokenSwitch(o) => o.ops().try_for_each(|c| visit(db, verify, c, found)),
             Op::Overlap(o) => o
                 .group_a
                 .iter()
@@ -839,6 +848,14 @@ impl Availability<'_> {
                 }
             }
             TokenScale(scale) => return self.op(&scale.op),
+            // Either branch can run, so both need their data.
+            TokenSwitch(switch) => {
+                switch.validate()?;
+                for child in switch.ops() {
+                    self.op(child)?;
+                }
+                return Ok(());
+            }
             FpmForward(fpm) => return validate_fpm(self.db, fpm),
             // These families have no analytic/empirical implementation.
             MoeAllToAll(_) | MoeExpertCompute(_) | Dsv4MegaMoe(_)
@@ -1085,7 +1102,8 @@ impl Availability<'_> {
                 self.any(&["nccl_perf.parquet", "oneccl_perf.parquet"])
             }
             AfdTransfer(_) | AfdFAllGather(_) | AfdFReduceScatter(_) | AfdCombine(_) => Ok(()),
-            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_) => Ok(()),
+            Overlap(_) | Fallback(_) | TokenScale(_) | TokenSwitch(_) | FpmForward(_)
+            | Dsv41Stage(_) => Ok(()),
         }
     }
 }
@@ -1955,6 +1973,50 @@ mod tests {
                 validate(&db, [&overlap].into_iter()).is_ok(),
                 mode == DatabaseMode::Sol
             );
+        }
+    }
+
+    /// Either branch of a token switch can run, so readiness needs the data of
+    /// both: a GEMM without `gemm_perf` rows fails whether it runs at or above
+    /// `max_tokens`, except under SOL.
+    #[test]
+    fn token_switch_needs_the_rows_of_both_branches() {
+        use crate::operators::TokenSwitchOp;
+        let root = systems();
+        let gemm = Op::Gemm(GemmOp::new("gemm", 16, 16, GemmQuantMode::Bfloat16));
+        let embedding = Op::Embedding(EmbeddingOp::new(
+            "embedding",
+            16,
+            16,
+            GemmQuantMode::Bfloat16,
+        ));
+        let switch = |at_most: &Op, above: &Op| {
+            Op::TokenSwitch(TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 1024,
+                at_most: Box::new(at_most.clone()),
+                above: vec![embedding.clone(), above.clone()],
+            })
+        };
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+            DatabaseMode::Sol,
+        ] {
+            let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                .unwrap()
+                .with_mode(mode, TransferPolicy::ALL);
+            validate(&db, [&switch(&embedding, &embedding)].into_iter()).unwrap();
+            for op in [switch(&gemm, &embedding), switch(&embedding, &gemm)] {
+                let result = validate(&db, [&op].into_iter());
+                if mode == DatabaseMode::Sol {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("no rows in gemm_perf.parquet"), "{error}");
+                }
+            }
         }
     }
 

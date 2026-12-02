@@ -22,6 +22,12 @@ pub fn validate_afd_model_architecture(architecture: &str) -> Result<(), AicErro
 pub(crate) fn validate_pool_op(op: &Op, role: AfdPoolRole) -> Result<(), AicError> {
     match op {
         Op::TokenScale(o) => return validate_pool_op(&o.op, role),
+        Op::TokenSwitch(o) => {
+            for child in o.ops() {
+                validate_pool_op(child, role)?;
+            }
+            return Ok(());
+        }
         Op::Fallback(o) => {
             validate_pool_op(&o.primary, role)?;
             for child in &o.fallback {
