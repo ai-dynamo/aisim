@@ -26,7 +26,8 @@ pub enum HandoffFact {
     },
     DestinationReserved {
         handoff_id: HandoffId,
-        /// Missing source timing units: tokens for linear caches, bytes for grouped caches.
+        /// Footprint missing at the destination, in tokens for linear caches or bytes for grouped
+        /// caches. Adapters forward this value unchanged to the source timing model.
         transferable_prompt_tokens: usize,
     },
     TransferCompleted {

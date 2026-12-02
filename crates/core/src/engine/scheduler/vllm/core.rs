@@ -799,11 +799,10 @@ pub(crate) struct VllmCore {
     prefill_capacity_bound: bool,
     passes_executed: u64,
     belady_oracle: Option<BeladyOracle>,
-    /// With async scheduling, the boundary that completed the latest pass
-    /// that ran work: attention-DP ranks complete a pass together, at the end
-    /// of its slowest rank.
+    /// The boundary of the latest working pass for async scheduling or grouped decode lookups.
+    /// Attention-DP ranks complete a pass at the end of its slowest rank.
     last_pass_end_ms: Option<f64>,
-    /// Whether the pass awaiting its boundary ran work, with async scheduling.
+    /// Whether the pass awaiting its boundary ran work that these consumers track.
     pass_ran_work: bool,
     /// Requests that finished in the latest pass. vLLM frees their blocks when
     /// it processes that pass's outputs, after it has formed the next pass.
@@ -1018,6 +1017,14 @@ impl ReservedVllmDecode {
     fn cancel(self, kv_manager: &mut G1Manager) {
         let Self { request: _, kv } = self;
         kv_manager.cancel_destination(kv);
+    }
+}
+
+fn grouped_capacity_remedy(tokens: usize, chunked_prefill: bool) -> &'static str {
+    if tokens > 1 && chunked_prefill {
+        "reduce max_num_batched_tokens or increase cache memory"
+    } else {
+        "use a shorter sequence or increase cache memory"
     }
 }
 
@@ -3329,7 +3336,8 @@ impl VllmCore {
         // With async scheduling vLLM forms this pass while the previous one
         // runs, and processes the previous pass's outputs only afterwards,
         // unless that pass ran nothing or ended before now.
-        let previous_in_flight = self.last_pass_end_ms == Some(now_ms);
+        let previous_in_flight =
+            self.args.max_concurrent_batches > 1 && self.last_pass_end_ms == Some(now_ms);
         // vLLM frees skipped blocks on the processed token count, so a block
         // of the step in flight stays one step longer (v0.31 `mgr:549-556`,
         // v0.32 `mgr:552-559`, v0.33 `mgr:561-568`). A decode worker runs its
@@ -3933,6 +3941,18 @@ impl VllmCore {
                     break;
                 }
                 AdmissionDecision::Reject => {
+                    let first_forward = self.kv_manager.grouped().filter(|p| p.block_pool().is_none())
+                        .and_then(|pool| {
+                            let known = self.state.requests[&uuid].sequence.len();
+                            let chunk = if self.args.enable_chunked_prefill {
+                                known.min(self.args.max_num_batched_tokens.unwrap_or(usize::MAX))
+                            } else { known };
+                            let bytes = pool.required_bytes(0, chunk)?;
+                            (bytes > pool.capacity_bytes()).then(|| format!(
+                                "{chunk} scheduled tokens require {bytes} bytes in a {}-byte pool; {}",
+                                pool.capacity_bytes(), grouped_capacity_remedy(chunk, self.args.enable_chunked_prefill)
+                            ))
+                        });
                     tracing::warn!(
                         %uuid,
                         ?scheduling_policy,
@@ -3942,6 +3962,7 @@ impl VllmCore {
                             .get(&uuid)
                             .map(|request| request.sequence.num_input_tokens()),
                         max_model_len = self.args.max_model_len,
+                        grouped_first_forward = first_forward.as_deref(),
                         num_gpu_blocks = self.args.num_gpu_blocks,
                         grouped_minimum_forward_bytes = self
                             .kv_manager
@@ -4233,6 +4254,10 @@ impl VllmCore {
                 self.in_flight_requests.extend(scheduled.keys().copied());
                 self.pass_ran_work = !self.in_flight_requests.is_empty();
             }
+        } else if self.kv_manager.grouped_prefix_rules().is_some()
+            && self.args.worker_type == WorkerType::Decode
+        {
+            self.pass_ran_work = !scheduled.is_empty();
         }
         self.passes_executed += 1;
         self.state.debug_assert_invariants();
@@ -4875,14 +4900,15 @@ impl VllmCore {
                     })?;
                 anyhow::ensure!(
                     required <= blocks.capacity_blocks(),
-                    "request {uuid} grouped KV forward needs {required} blocks for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-block cache pool{}; reduce max_num_batched_tokens or increase cache memory",
+                    "request {uuid} grouped KV forward needs {required} blocks for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-block cache pool{}; {}",
                     blocks.capacity_blocks(),
                     match pool.fixed_request_blocks() {
                         0 => String::new(),
                         fixed => format!(
                             "; the fixed state blocks of one request take {fixed} blocks of this pool"
                         ),
-                    }
+                    },
+                    grouped_capacity_remedy(desired_tokens, self.args.enable_chunked_prefill)
                 );
             } else {
                 let required = pool
@@ -4892,14 +4918,15 @@ impl VllmCore {
                     })?;
                 anyhow::ensure!(
                     required <= pool.capacity_bytes(),
-                    "request {uuid} grouped KV forward needs {required} bytes for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-byte cache pool{}; reduce max_num_batched_tokens or increase cache memory",
+                    "request {uuid} grouped KV forward needs {required} bytes for {desired_tokens} scheduled tokens after {effective_computed_before} computed tokens, exceeding the entire {}-byte cache pool{}; {}",
                     pool.capacity_bytes(),
                     match pool.fixed_request_bytes() {
                         0 => String::new(),
                         fixed => format!(
                             "; the fixed state blocks of one request take {fixed} bytes of this pool"
                         ),
-                    }
+                    },
+                    grouped_capacity_remedy(desired_tokens, self.args.enable_chunked_prefill)
                 );
             }
         }

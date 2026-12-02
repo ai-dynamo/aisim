@@ -230,12 +230,6 @@ impl GroupedTransferRules {
         self.backoff_tokens
     }
 
-    /// The `block_size_tokens` of the full-attention groups, the transfer
-    /// unit. `None` without a full-attention group.
-    pub(crate) fn unit_block(&self) -> Option<usize> {
-        self.unit_block.map(|block| block as usize)
-    }
-
     /// The prompt tokens that the prefill rank computes and the decode rank
     /// loads. Only a prompt longer than the backoff loses the backoff tokens
     /// (V31 `nixl/base_scheduler.py:400-407`, `:424`, V32 `:396-403`, `:420`).
@@ -274,6 +268,7 @@ impl GroupedTransferRules {
     /// `:280-291`). The profile bounds the bytes of one group, not the number
     /// of groups, so a sum above `u64` saturates: a larger payload only
     /// lengthens the handoff.
+    #[cfg(test)]
     pub(crate) fn bytes_per_full_block(&self) -> u64 {
         self.groups
             .iter()
@@ -349,11 +344,22 @@ impl GroupedTransferRules {
         local_full_blocks: usize,
         hit: Option<&super::grouped_prefix::GroupedHit>,
     ) -> u64 {
-        let missing = self
-            .full_blocks(transfer_tokens)
-            .saturating_sub(local_full_blocks);
-        (missing as u64)
-            .saturating_mul(self.bytes_per_full_block())
+        use super::grouped_prefix::GroupHitBlocks;
+        // Pull and Push both request each group's unhashed blocks. A full-attention
+        // group that opted out of caching does not discard a sibling's retained pages.
+        let full = self.full_blocks(transfer_tokens);
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.kind == TransferKind::Full)
+            .map(|(index, group)| {
+                let kept = hit.map_or(local_full_blocks, |hit| match &hit.per_group[index] {
+                    GroupHitBlocks::Attention(keys) => keys.iter().flatten().count(),
+                    _ => 0,
+                });
+                (full.saturating_sub(kept) as u64).saturating_mul(group.bytes_per_block)
+            })
+            .fold(0, u64::saturating_add)
             .saturating_add(self.fixed_bytes_after_hits(transfer_tokens, hit))
     }
 

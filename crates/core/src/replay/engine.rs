@@ -125,15 +125,35 @@ fn timing_alias<'a>(
 ) -> anyhow::Result<Option<&'a Value>> {
     let value = config.get(name).filter(|v| !v.is_null());
     let fallback = config.get(legacy).filter(|v| !v.is_null());
+    if name.ends_with("_quant_mode") {
+        anyhow::ensure!(
+            value.into_iter().chain(fallback).all(Value::is_string),
+            "grouped timing {name} and {legacy} must be strings"
+        );
+    }
     if let (Some(a), Some(b)) = (value, fallback) {
         let equal = a == b
             || name.ends_with("_quant_mode")
-                && a.as_str()
-                    .zip(b.as_str())
-                    .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
+                && a.as_str().zip(b.as_str()).is_some_and(|(x, y)| {
+                    x.eq_ignore_ascii_case(y)
+                        || name == "kvcache_quant_mode"
+                            && crate::perfmodel::fpm::canonical_cache_dtype(x)
+                                .zip(crate::perfmodel::fpm::canonical_cache_dtype(y))
+                                .is_some_and(|(a, b)| a == b)
+                });
         anyhow::ensure!(equal, "conflicting timing aliases {name} and {legacy}");
     }
     Ok(value.or(fallback))
+}
+
+fn identity_string<'a>(value: Option<&'a Value>, field: &str) -> anyhow::Result<Option<&'a str>> {
+    value
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| anyhow::anyhow!("grouped {field} must be a string"))
+        })
+        .transpose()
 }
 
 impl ReplayRoleConfig {
@@ -142,7 +162,7 @@ impl ReplayRoleConfig {
     fn grouped_transfer_identity(
         &self,
     ) -> anyhow::Result<[crate::perfmodel::fpm::NixlIdentity; 2]> {
-        use crate::perfmodel::fpm::NixlIdentity;
+        use crate::perfmodel::fpm::{NixlIdentity, canonical_cache_dtype};
         use crate::perfmodel::{ForwardPassPerfModelConfig, FpmCacheGroup, FpmRuntimeMemoryConfig};
         use anyhow::{Context, bail, ensure};
 
@@ -190,7 +210,7 @@ impl ReplayRoleConfig {
             })
             .transpose()?;
         let mut selector = serde_json::json!({
-            "model": model.unwrap_or_default(), "system": config["system"].as_str().unwrap_or_default(),
+            "model": model.unwrap_or_default(), "system": identity_string(config.get("system"), "timing system")?.unwrap_or_default(),
             "backend": config.get("backend").cloned().unwrap_or_else(|| "vllm".into()), "worker_type": role,
             "backend_version": config["backend_version"], "tp": self.tensor_parallel_size,
             "attention_dp": self.dp_size, "cp_size": config["cp_size"], "dcp": config["dcp"],
@@ -245,7 +265,10 @@ impl ReplayRoleConfig {
             ("timing backend_version", timing.backend_version.as_deref()),
             (
                 "runtime_memory.runtime_framework_version",
-                memory.and_then(|m| m["runtime_framework_version"].as_str()),
+                identity_string(
+                    memory.and_then(|m| m.get("runtime_framework_version")),
+                    "runtime_framework_version",
+                )?,
             ),
         ] {
             if let Some(version) = version.filter(known)
@@ -261,8 +284,7 @@ impl ReplayRoleConfig {
         }
         if let Some(resources) = deployment.and_then(|d| d.get("resources")) {
             ensure!(
-                resources["cache_layout"]
-                    .as_str()
+                identity_string(resources.get("cache_layout"), "cache_layout")?
                     .is_none_or(|layout| layout == "grouped"),
                 "grouped rank requires a grouped selected deployment"
             );
@@ -285,16 +307,26 @@ impl ReplayRoleConfig {
             }
             Ok(declared.or(observed).map(str::to_owned))
         };
-        let model_dtype =
-            FpmRuntimeMemoryConfig::observed_model_dtype(config["model_dtype"].as_str())?;
+        let model_dtype = FpmRuntimeMemoryConfig::observed_model_dtype(identity_string(
+            config.get("model_dtype"),
+            "timing model_dtype",
+        )?)?;
         let mut observed = NixlIdentity::observed_for_phase(
-            memory.and_then(|m| m["model_dtype"].as_str()),
-            memory
-                .and_then(|m| m["provenance"].as_str())
-                .unwrap_or_default(),
+            identity_string(
+                memory.and_then(|m| m.get("model_dtype")),
+                "runtime memory model_dtype",
+            )?,
+            identity_string(
+                memory.and_then(|m| m.get("provenance")),
+                "runtime memory provenance",
+            )?
+            .unwrap_or_default(),
             Some(u64::from(self.tensor_parallel_size) * u64::from(self.dp_size)),
             Some(u64::from(self.tensor_parallel_size)),
-            profile.and_then(|p| p["architecture"].as_str()),
+            identity_string(
+                profile.and_then(|p| p.get("architecture")),
+                "profile architecture",
+            )?,
             role.as_str(),
         )?;
         if let Some(resources) = deployment.and_then(|d| d.get("resources")) {
@@ -373,18 +405,27 @@ impl ReplayRoleConfig {
         }
         let backend = source(
             "attention_backend",
-            config["attention_backend"].as_str(),
-            deployment.and_then(|d| d["attention_backend"].as_str()),
+            identity_string(config.get("attention_backend"), "timing attention_backend")?,
+            identity_string(
+                deployment.and_then(|d| d.get("attention_backend")),
+                "selected attention_backend",
+            )?,
         )?;
         let labels = NixlIdentity {
             model: model.map(str::to_owned),
             kv_cache_dtype: source(
                 "kv_cache_dtype",
                 timing_alias(config, "kvcache_quant_mode", "kv_cache_dtype")?
-                    .and_then(Value::as_str),
-                deployment.and_then(|d| d["kv_cache_dtype"].as_str()),
-            )?
-            .map(|s| s.to_ascii_lowercase()),
+                    .and_then(Value::as_str)
+                    .and_then(canonical_cache_dtype)
+                    .as_deref(),
+                identity_string(
+                    deployment.and_then(|d| d.get("kv_cache_dtype")),
+                    "selected kv_cache_dtype",
+                )?
+                .and_then(canonical_cache_dtype)
+                .as_deref(),
+            )?,
             attention_backend: backend.map(|s| s.to_ascii_lowercase()),
             model_dtype,
             ..NixlIdentity::default()

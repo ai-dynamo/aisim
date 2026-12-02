@@ -1011,9 +1011,8 @@ fn grouped_destination_pins_and_prices_the_cached_suffix_of_a_window() {
         let (hit, matched, no_read) = coordinator.lookup_destination(pool, &lease(49, 16), 49, 49);
         assert!(!no_read);
         assert_eq!(matched, if warm { 32 } else { 0 });
-        let local = coordinator.kept_full_attention_tokens(&hit) / 16;
         assert_eq!(
-            transfer.payload_bytes_after_hits(49, local, Some(&hit)),
+            transfer.payload_bytes_after_hits(49, 0, Some(&hit)),
             if warm {
                 2 * 64 + 2 * 96
             } else {

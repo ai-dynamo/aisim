@@ -4844,7 +4844,7 @@ fn observed_model_dtype(
         crate::perfmodel::fpm::NixlIdentity::observed(model_dtype, provenance, None, None, None)
             .map_err(invalid)?;
     if let Some(resources) = resources {
-        let selected: serde_json::Value = serde_json::from_str(resources)
+        let selected: serde_json::Value = crate::perfmodel::fpm::parse_observation_json(resources)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         identity
             .selected_memory(
@@ -4873,7 +4873,8 @@ fn nixl_worker_observations(
     previous_layouts: bool,
 ) -> PyResult<String> {
     let parse = |s: &str| {
-        serde_json::from_str(s).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+        crate::perfmodel::fpm::parse_observation_json(s)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     };
     Ok(crate::perfmodel::fpm::NixlIdentity::compact_observation(
         &parse(records)?,
@@ -4896,7 +4897,7 @@ fn nixl_observation_digest(
     cell: Option<&str>,
 ) -> PyResult<String> {
     let parse = |value: &str| {
-        serde_json::from_str(value).map_err(|e| {
+        crate::perfmodel::fpm::parse_observation_json(value).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("invalid worker observation: {e}"))
         })
     };
@@ -4955,16 +4956,16 @@ impl GroupedPdObservation {
             identity.check_declared_model(model)?;
             if let Some(memory) = memory {
                 identity.selected_memory(
-                    &serde_json::from_str(memory)
+                    &crate::perfmodel::fpm::parse_observation_json(memory)
                         .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
                     scheduler_limits.map(|(tokens, batch)| (Some(tokens), Some(batch))),
                 )?;
             }
             if let Some(groups) = groups {
-                identity
-                    .selected_groups(&serde_json::from_str(groups).map_err(|error| {
-                        crate::AicError::InvalidEngineConfig(error.to_string())
-                    })?)?;
+                identity.selected_groups(
+                    &crate::perfmodel::fpm::parse_observation_json(groups)
+                        .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
+                )?;
             }
             identity.select(
                 role,

@@ -1120,16 +1120,11 @@ pub(super) fn from_strides(
     ) else {
         return Ok(None);
     };
-    let storage_sizes: BTreeMap<_, _> = cache["storages"]
+    let storages: BTreeMap<_, _> = cache["storages"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|storage| {
-            Some((
-                storage["storage_id"].as_str()?,
-                storage["size_bytes"].as_u64()?,
-            ))
-        })
+        .filter_map(|storage| Some((storage["storage_id"].as_str()?, storage)))
         .collect();
     let mut candidates = LAYOUTS.to_vec();
     let mut measured = false;
@@ -1149,6 +1144,15 @@ pub(super) fn from_strides(
             let saved = tensors.get(name).unwrap_or(&Value::Null);
             let views = layer_views(saved, block_first);
             for view in views {
+                if allocation["host_resident"] == false
+                    && [allocation, view]
+                        .into_iter()
+                        .filter_map(|v| v["storage_id"].as_str().and_then(|id| storages.get(id)))
+                        .filter_map(|storage| storage["device"].as_str())
+                        .any(|name| name != "cuda" && !name.starts_with("cuda:"))
+                {
+                    return Err(conflict("kv_cache_layout storage device"));
+                }
                 let item = view
                     .get("element_size_bytes")
                     .map(|value| {
@@ -1166,13 +1170,14 @@ pub(super) fn from_strides(
                 if let (Some(size), Some(start), Some(item)) = (
                     view["storage_id"]
                         .as_str()
-                        .and_then(|id| storage_sizes.get(id)),
+                        .and_then(|id| storages.get(id))
+                        .and_then(|storage| storage["size_bytes"].as_u64()),
                     view["storage_offset_bytes"].as_u64(),
                     item,
                 ) {
                     let end = view_span(&dims[1..], item)
                         .and_then(|span| u128::from(start).checked_add(span));
-                    if end.is_none_or(|end| end > u128::from(*size)) {
+                    if end.is_none_or(|end| end > u128::from(size)) {
                         return Err(conflict("kv_cache_layout tensor storage bounds"));
                     }
                 }

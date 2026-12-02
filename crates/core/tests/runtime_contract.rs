@@ -181,6 +181,8 @@ fn grouped_cache_replay_emits_physical_bytes_without_scalar_block_capacity() {
     let rank = &mut spec.engine["rank"];
     rank["enable_prefix_caching"] = false.into();
     rank["max_num_batched_tokens"] = 128.into();
+    // Older saved cold grouped ranks can carry a release with no prefix or transfer rules.
+    rank["vllm_version"] = "0.30.0".into();
     rank["kv_cache_capacity_bytes"] = 4000.into();
     rank["kv_cache_groups"] = serde_json::json!([
         {"name":"full", "kind":"attention", "num_layers":1, "block_size_tokens":64, "page_size_bytes":64},
@@ -191,8 +193,6 @@ fn grouped_cache_replay_emits_physical_bytes_without_scalar_block_capacity() {
         .unwrap()
         .run()
         .unwrap();
-    // Older saved cold grouped ranks can carry a release with no prefix or transfer rules.
-    spec.engine["rank"]["vllm_version"] = "0.30.0".into();
     let report = Replayer::new(spec, ReplayEngineFactory::new())
         .unwrap()
         .with_telemetry_observer(
@@ -1261,7 +1261,7 @@ fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_publ
         })
         .expect("the prefill rank holds its source");
     // The 999 tokens fill one full-attention block of 13,045,120 bytes. The
-    // state bytes are one block of each state group, 52,120,960 bytes. Their
+    // five state components transfer 52,120,960 bytes in total. Their
     // sum is the 65,166,080 bytes that the live run measured for this prompt.
     assert_eq!(timing.full_prompt_tokens, 65_166_080);
     assert_eq!(timing.kv_bytes_per_token, Some(1));
@@ -1507,6 +1507,10 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             other["resources"]["runtime_memory"] =
                 json!({"model_dtype":"half", "runtime_framework_version":"0.33.0"});
             let mut config = serde_json::to_value(&timing).unwrap();
+            if case == "dtype_alias" {
+                row["kv_cache_dtype"] = "bfloat16".into();
+                config["kvcache_quant_mode"] = "bf16".into();
+            }
             if name == "decode" {
                 match case {
                     "sparse" => {
@@ -1538,6 +1542,9 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                         config.as_object_mut().unwrap().remove("backend");
                     }
                     "numeric_backend" => config["backend"] = 123.into(),
+                    "numeric_kvcache_quant_mode" => config["kvcache_quant_mode"] = 123.into(),
+                    "boolean_kvcache_quant_mode" => config["kv_cache_dtype"] = false.into(),
+                    "numeric_model_dtype" => config["model_dtype"] = 123.into(),
                     "null_backend" => config["backend"] = Value::Null,
                     "worker_type" => config["worker_type"] = "prefill".into(),
                     "dcp" | "tp" | "attention_dp" | "cp_size" => config[case] = 2.into(),
@@ -1565,6 +1572,7 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             "control",
             "unknown",
             "sparse",
+            "dtype_alias",
             "single_dcp",
             "absent_backend",
         ] {
@@ -1601,11 +1609,16 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             "attention_dp",
             "cp_size",
             "profile_dcp",
+            "numeric_kvcache_quant_mode",
+            "boolean_kvcache_quant_mode",
+            "numeric_model_dtype",
         ] {
             let error = run(provider, case).unwrap_err().to_string();
             let field = case
                 .strip_prefix("profile_")
                 .or_else(|| case.strip_prefix("conflicting_"))
+                .or_else(|| case.strip_prefix("numeric_"))
+                .or_else(|| case.strip_prefix("boolean_"))
                 .unwrap_or(case);
             assert!(error.contains(field), "{provider}/{case}: {error}");
         }
@@ -2010,7 +2023,7 @@ fn engine_refuses_kv_handoff_commands_of_the_opposite_role() {
 
 /// `disaggregated_grouped_spec` with a full-attention group and a Mamba-type
 /// state group of 16-token blocks and 100-byte pages, a pool of `pages` pages
-/// and no transfer delay. With `max_model_len`, the rank caches prefixes at a
+/// and the configured 1 ms handoff latency. With `max_model_len`, the rank caches prefixes at a
 /// 16-token hash block, so it runs in block mode.
 fn small_grouped_pd_spec(
     requests: Vec<ReplayRequest>,
@@ -2392,6 +2405,68 @@ fn grouped_destination_waits_for_room_for_its_whole_prompt() {
             Some(15.0),
             "{max_model_len:?}"
         );
+    }
+}
+
+#[test]
+fn grouped_destination_charges_each_missing_page_and_reuses_prior_steps() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        // The two full-attention groups have independent connector widths but share a pool page size.
+        let attention = |first: bool| {
+            serde_json::json!([
+                {"name":"first","kind":"attention","num_layers":1,"block_size_tokens":16,"page_size_bytes":65536,"prefix_cacheable":first,"transfer_bytes_per_block":65536},
+                {"name":"second","kind":"attention","num_layers":1,"block_size_tokens":16,"page_size_bytes":65536,"prefix_cacheable":!first,"transfer_bytes_per_block":131072}
+            ])
+        };
+        let state = serde_json::json!([
+            {"name":"state","kind":"state","num_layers":1,"block_size_tokens":16,"page_size_bytes":65536,"prefix_cacheable":true,"blocks_per_request":1,"prefill_checkpoint_blocks":0,"transfer_bytes_per_block":131072}
+        ]);
+        for (groups, unit, prompt, async_scheduling, cold, warm, reused) in [
+            (attention(true), 16, 33, false, 589824, 458752, 32),
+            (attention(false), 16, 33, false, 589824, 327680, 32),
+            (state.clone(), 4, 37, false, 131072, 0, 36),
+            (state, 4, 37, true, 131072, 0, 36),
+        ] {
+            let requests = [("cold", 0.0), ("warm", 100.0)].map(|(id, arrival)| {
+                let mut req = request(id, arrival, prompt, 1);
+                req.input_token_ids = Some((0..prompt as u32).collect());
+                req
+            });
+            let mut spec = small_grouped_pd_spec(requests.to_vec(), 96, Some(144));
+            let rank = &mut spec.engine["rank"];
+            rank["vllm_version"] = version.into();
+            rank["kv_cache_groups"] = groups;
+            rank["block_size"] = unit.into();
+            rank["prefix_match_unit"] = unit.into();
+            rank["kv_cache_capacity_bytes"] = (96 * 65536).into();
+            rank["async_scheduling"] = async_scheduling.into();
+            rank["kv_transfer_bandwidth"] = 1.0.into();
+            rank["kv_transfer_timing_mode"] = "destination_missing".into();
+            let mut prefill = rank.clone();
+            prefill["enable_prefix_caching"] = false.into();
+            prefill["prefix_match_unit"] = serde_json::Value::Null;
+            spec.engine["prefill"] = serde_json::json!({"rank":prefill});
+            let report = Replayer::new(spec, ReplayEngineFactory::new())
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(report.request_counts.completed_requests, 2);
+            for (id, bytes, expected_reuse) in [("cold", cold, 0), ("warm", warm, reused)] {
+                let request = record(&report, id);
+                let delay = request.destination_activated_ms.unwrap()
+                    - request.destination_reserved_ms.unwrap();
+                assert_eq!(
+                    (delay * 1e6).round() as u64,
+                    bytes,
+                    "{version} {id} {prompt}"
+                );
+                assert_eq!(
+                    request.decode_reused_input_tokens,
+                    Some(expected_reuse),
+                    "{version} {id} {prompt}"
+                );
+            }
+        }
     }
 }
 

@@ -1846,7 +1846,18 @@ impl EngineConfig {
             }),
             "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off"
         );
-        GroupedTransferRules::new(&self.kv_cache_groups)?;
+        let rules = GroupedTransferRules::new(&self.kv_cache_groups)?;
+        if self.worker_type == WorkerType::Prefill
+            && let Some(rate) = self.kv_transfer_bandwidth.filter(|&rate| rate > 0.0)
+        {
+            // Even the first nonempty handoff must have a representable duration.
+            // Replay also checks the actual source payload at the handoff boundary.
+            ensure!(
+                (rate * 1e9).is_finite()
+                    && super::transfer_delay_ms(rules.payload_bytes(1, 0) as f64, rate).is_finite(),
+                "grouped kv_transfer_bandwidth produces an unrepresentable transfer duration"
+            );
+        }
         Ok(())
     }
 
@@ -2425,15 +2436,6 @@ impl EngineConfig {
                 .is_none_or(|bandwidth| bandwidth.is_finite() && bandwidth >= 0.0),
             "kv_transfer_bandwidth must be finite and non-negative"
         );
-        if self.worker_type == WorkerType::Prefill
-            && !self.kv_cache_groups.is_empty()
-            && let Some(rate) = self.kv_transfer_bandwidth.filter(|&rate| rate > 0.0)
-        {
-            ensure!(
-                (rate * 1e9).is_finite(),
-                "grouped kv_transfer_bandwidth produces an unrepresentable transfer duration"
-            );
-        }
         // Only the prefill source prices the handoff, so a positive bandwidth
         // needs payload bytes rather than the topology's fallback latency.
         // Cache groups carry their own transfer bytes.
@@ -3807,11 +3809,11 @@ mod tests {
 
     #[test]
     fn grouped_prefill_bandwidth_must_fit_the_timing_divisor() {
-        for rate in [0.0, 1.0, 1e300] {
+        for rate in [0.0, 1.0, 1e-310, 1e300] {
             let mut wire = glm_pd_wire("prefill");
             wire["kv_transfer_bandwidth"] = rate.into();
             let rank: EngineConfig = serde_json::from_value(wire).unwrap();
-            if rate == 1e300 {
+            if matches!(rate, 1e-310 | 1e300) {
                 assert!(
                     rank.validate()
                         .unwrap_err()

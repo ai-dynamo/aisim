@@ -92,11 +92,19 @@ fn bracketed_note(text: &str) -> bool {
     let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) else {
         return false;
     };
-    label.starts_with(|c: char| c.is_ascii_alphabetic())
+    label.starts_with(char::is_alphanumeric)
         && label
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/'))
+        && serde_json::from_str::<Value>(label).is_err()
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// Parse saved JSON before a duplicate member can overwrite earlier evidence.
+pub(crate) fn parse_observation_json(text: &str) -> Result<Value, serde_json::Error> {
+    // Use the same recursively duplicate-checking visitor as ForwardPassPerfModelConfig.
+    let value: serde_yaml::Value = serde_json::from_str(text)?;
+    Value::deserialize(value).map_err(serde::de::Error::custom)
 }
 
 fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError> {
@@ -105,7 +113,7 @@ fn parse_provenance(provenance: Option<&str>) -> Result<Option<Value>, AicError>
         .trim_start_matches([' ', '\t', '\r', '\n'])
         .strip_prefix('\u{feff}')
         .unwrap_or(text);
-    match serde_json::from_str(json) {
+    match parse_observation_json(json) {
         Ok(Value::Array(_)) => Err(AicError::InvalidEngineConfig(
             "structured runtime memory provenance must be an object".into(),
         )),
@@ -216,11 +224,12 @@ fn mamba_element_bytes(dtype: &Value) -> Option<u64> {
     }
 }
 
-fn canonical_cache_dtype(dtype: &str) -> Option<String> {
-    match dtype {
-        "fp8_e4m3" | "fp8_e4m3fn" => Some("fp8".into()),
-        _ => FpmRuntimeMemoryConfig::normalize_model_dtype(dtype),
-    }
+pub(crate) fn canonical_cache_dtype(dtype: &str) -> Option<String> {
+    let name = FpmRuntimeMemoryConfig::normalize_model_dtype(dtype)?;
+    Some(match name.as_str() {
+        "fp8_e4m3" | "fp8_e4m3fn" => "fp8".into(),
+        _ => name,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -1030,6 +1039,12 @@ impl Worker {
     fn combine(&mut self, other: &Self) -> Result<(), AicError> {
         self.metadata.merge(&other.metadata)?;
         self.combine_backend_names(other)?;
+        if let Some(widths) = &other.transfer_widths {
+            self.transfer_widths = Some(match &self.transfer_widths {
+                Some(ours) if ours != widths => transfer_widths::Evidence::Contradictory,
+                _ => widths.clone(),
+            });
+        }
         for (ours, theirs) in [
             (&mut self.kv_cache_layout, &other.kv_cache_layout),
             (&mut self.gpu_cache_layout, &other.gpu_cache_layout),

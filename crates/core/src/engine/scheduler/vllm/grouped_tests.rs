@@ -555,7 +555,12 @@ fn grouped_oversized_decode_step_fails_without_partial_allocation_or_endless_pre
             .to_string()
             .contains("exceeding the entire 8-byte cache pool")
     );
-    assert!(error.to_string().contains("reduce max_num_batched_tokens"));
+    assert!(
+        error
+            .to_string()
+            .contains("use a shorter sequence or increase cache memory")
+    );
+    assert!(!error.to_string().contains("reduce max_num_batched_tokens"));
     // Without a state group the message has no sentence about fixed bytes.
     assert!(!error.to_string().contains("fixed state blocks"));
     assert_eq!(core.state.requests[&id].num_computed_tokens, 8);
@@ -601,9 +606,9 @@ fn grouped_oversized_decode_step_names_the_fixed_state_bytes() {
     assert!(error.contains("needs 14 bytes for 1 scheduled tokens after 8 computed tokens"));
     assert!(error.contains("exceeding the entire 10-byte cache pool"));
     assert!(error.contains("the fixed state blocks of one request take 2 bytes"));
-    assert!(error.contains("reduce max_num_batched_tokens"));
+    assert!(!error.contains("reduce max_num_batched_tokens"));
     // The sentence comes before the remedy.
-    assert!(error.contains("2 bytes of this pool; reduce max_num_batched_tokens"));
+    assert!(error.contains("2 bytes of this pool; use a shorter sequence"));
 }
 
 /// The uuids that `pass` admits.
@@ -5080,12 +5085,11 @@ fn grouped_destination_transfers_every_block_of_an_uncacheable_full_attention_gr
 }
 
 #[test]
-fn grouped_destination_transfers_every_unit_when_one_of_two_full_attention_groups_is_uncacheable() {
+fn grouped_destination_transfers_only_the_missing_pages_of_each_full_attention_group() {
     // Two full-attention groups of 16-token blocks at 100 bytes a page, one
     // prefix-cacheable and one not, in block mode on 20 pages. A transfer
-    // unit is one block of every full-attention group, and the group that is
-    // not prefix-cacheable keeps no hit block. So every unit moves, whatever
-    // the cacheable group keeps.
+    // unit in this fixture is two pages. The connector selects each group's
+    // missing pages independently.
     let mut groups = full_transfer_group();
     let mut uncached = group("uncached", 16, 100, None);
     uncached.prefix_cacheable = Some(false);
@@ -5117,12 +5121,12 @@ fn grouped_destination_transfers_every_unit_when_one_of_two_full_attention_group
     }
     // A prompt of 49 tokens that shares those 33 tokens loads cdiv(49, 16) =
     // 4 units. Its local prefix is the hit of 32 tokens of the cacheable
-    // group, which keeps 2 blocks. The other group keeps none, so all 4
-    // units move, not 4 - 32 / 16 = 2.
+    // group, which keeps 2 pages. The other group needs all 4 pages, so
+    // 6 pages cross the connector, or 3 two-page units.
     let second = HandoffId::new(Uuid::from_u128(1953));
     assert_eq!(
         reserve_grouped(&mut core, second, pd_request(1952, 49, 2)),
-        Some(4)
+        Some(3)
     );
 }
 
@@ -11005,14 +11009,15 @@ fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
                 .unwrap()
                 .lifecycle_events;
             // The uncached full-attention group forces a load at 64. Its
-            // 17-token window retains page 64. Four pairs of full pages, one
-            // state page and one window page cross the connector at 100 bytes each.
+            // 17-token window retains page 64. The cold transfer reads ten pages.
+            // With four full pages cached, six pages still cross the connector.
+            let expected = if warm { 600 } else { 1000 };
             assert!(matches!(
                 events.as_slice(),
                 [SchedulerLifecycleEvent::DestinationReserved {
-                    transferable_prompt_tokens: 1000,
+                    transferable_prompt_tokens,
                     ..
-                }]
+                }] if *transferable_prompt_tokens == expected
             ));
             if warm {
                 assert!(!block_pool(&core).key_hit(3, old_window).unwrap().is_active);
@@ -11026,11 +11031,9 @@ fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
 
 #[test]
 fn grouped_window_credit_uses_the_final_remote_or_local_resume_position() {
-    for (uncached, window_end, bytes, computed) in [
-        (true, 32, 1000, 64),
-        (true, 64, 900, 64),
-        (false, 32, 0, 32),
-    ] {
+    for (uncached, window_end, bytes, computed) in
+        [(true, 32, 600, 64), (true, 64, 500, 64), (false, 32, 0, 32)]
+    {
         let mut groups = full_and_state_transfer_groups();
         groups[1].prefill_checkpoint_blocks = Some(0);
         let mut window = group("window", 16, 100, Some(16));
