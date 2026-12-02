@@ -1,10 +1,10 @@
 {
   "base_commit": "b7bd9b9849589a302c4945b20847b3ea4b186d2a",
-  "reviewed_commit": "9087f6c2fa2690dae4c497a966dda988fb67619b",
+  "reviewed_commit": "d42601861cffe3fb8930b9e82b0a472242b471f9",
   "dynamo_runtime_scheduler_commit": "9abd2ef0d908c4bb323e1b8956ea76a5772a1d41",
   "source_database_sha256": "58a8c2314dd0c56596a4a06a486a024b7cdf56c9dc1047eb2b0a91488178b4f5",
-  "source_validator_sha256": "303ab24d37f3a043ff47c2d33d89071f19c098ca1ded1af6aec7ff4a40c8e253",
-  "release_wheel_sha256": "4fed55cd1c74a0e8eb48b4919a5ad0edbd3df4818c5463c682d78a0c4601ee3b",
+  "source_validator_sha256": "80389ce8a1d6d0026048cd8943c0bfe836f463e2e6a71aa7d77ed0ddbb49c7c8",
+  "release_wheel_sha256": "2c71ce364f1181bbce129c2f6f35edf0eb68742f17bfb5737b95e8614621aac2",
   "scenarios": {
     "parked-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,16],[0,16]],[[0,96],[0,96]],[[16,16],[16,16]],[[32,64],[32,64]],[[96,32],[96,64],[96,96],[96,224]]]},
     "split-and-rejoin-0-unique": {"prompts":[128,160,192,320],"seeds":[0,0,0,0],"dispatch_chunks":[[[0,32],[0,32]],[[32,16]],[[32,32]],[[0,96],[0,96]],[[48,48],[64,32]],[[96,32],[96,64],[96,96],[96,224]]]},
@@ -28,7 +28,7 @@
     {"id":"parked-0-unique-6-256-4096-9216-256-5312","scenario":"parked-0-unique","prefill_length_variances":[256.0,4096.0,9216.0,256.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"parked-0-unique-7-256-9216-9216-256-5312","scenario":"parked-0-unique","prefill_length_variances":[256.0,9216.0,9216.0,256.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"parked-0-unique-8-1024-6400-9216-1024-5312","scenario":"parked-0-unique","prefill_length_variances":[1024.0,6400.0,9216.0,1024.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
-    {"id":"parked-0-unique-9-4096-256-9216-4096-5312","scenario":"parked-0-unique","prefill_length_variances":[4096.0,256.0,9216.0,4096.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
+    {"id":"parked-0-unique-9-4096-256-9216-4096-5312","scenario":"parked-0-unique","prefill_length_variances":[4096.0,256.0,9216.0,4096.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-dc93bbd0953c","wheel":"reject-dc93bbd0953c"},
     {"id":"parked-0-unique-10-256-4096-256-9216-5312","scenario":"parked-0-unique","prefill_length_variances":[256.0,4096.0,256.0,9216.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"split-and-rejoin-0-unique-0-256-0-0-4096-256-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[256.0,0.0,0.0,4096.0,256.0,5312.0],"expected":"accept","base":"row-583436e07ae1","source":"row-583436e07ae1","wheel":"row-583436e07ae1"},
     {"id":"split-and-rejoin-0-unique-1-256-0-0-9216-256-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[256.0,0.0,0.0,9216.0,256.0,5312.0],"expected":"accept","base":"row-583436e07ae1","source":"row-583436e07ae1","wheel":"row-583436e07ae1"},
@@ -39,7 +39,7 @@
     {"id":"split-and-rejoin-0-unique-6-256-0-0-4096-9216-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[256.0,0.0,0.0,4096.0,9216.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"split-and-rejoin-0-unique-7-256-0-0-9216-9216-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[256.0,0.0,0.0,9216.0,9216.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"split-and-rejoin-0-unique-8-1024-0-0-6400-9216-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[1024.0,0.0,0.0,6400.0,9216.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
-    {"id":"split-and-rejoin-0-unique-9-4096-0-0-256-9216-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[4096.0,0.0,0.0,256.0,9216.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
+    {"id":"split-and-rejoin-0-unique-9-4096-0-0-256-9216-5312","scenario":"split-and-rejoin-0-unique","prefill_length_variances":[4096.0,0.0,0.0,256.0,9216.0,5312.0],"expected":"reject","base":"row-583436e07ae1","source":"reject-dc93bbd0953c","wheel":"reject-dc93bbd0953c"},
     {"id":"parked-0-duplicate-0-0-1024-0-0-6912","scenario":"parked-0-duplicate","prefill_length_variances":[0.0,1024.0,0.0,0.0,6912.000000000001],"expected":"accept","base":"row-8b30deb160e6","source":"row-8b30deb160e6","wheel":"row-8b30deb160e6"},
     {"id":"parked-0-duplicate-1-1024-0-1024-1024-6912","scenario":"parked-0-duplicate","prefill_length_variances":[1024.0,0.0,1024.0,1024.0,6912.000000000001],"expected":"accept","base":"row-8b30deb160e6","source":"row-8b30deb160e6","wheel":"row-8b30deb160e6"},
     {"id":"parked-0-duplicate-2-4096-9216-4096-4096-6912","scenario":"parked-0-duplicate","prefill_length_variances":[4096.0,9216.0,4096.0,4096.0,6912.000000000001],"expected":"accept","base":"row-8b30deb160e6","source":"row-8b30deb160e6","wheel":"row-8b30deb160e6"},
@@ -66,7 +66,7 @@
     {"id":"parked-2176-unique-6-256-4096-9216-256-5312","scenario":"parked-2176-unique","prefill_length_variances":[256.0,4096.0,9216.0,256.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"parked-2176-unique-7-256-9216-9216-256-5312","scenario":"parked-2176-unique","prefill_length_variances":[256.0,9216.0,9216.0,256.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"parked-2176-unique-8-1024-6400-9216-1024-5312","scenario":"parked-2176-unique","prefill_length_variances":[1024.0,6400.0,9216.0,1024.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
-    {"id":"parked-2176-unique-9-4096-256-9216-4096-5312","scenario":"parked-2176-unique","prefill_length_variances":[4096.0,256.0,9216.0,4096.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
+    {"id":"parked-2176-unique-9-4096-256-9216-4096-5312","scenario":"parked-2176-unique","prefill_length_variances":[4096.0,256.0,9216.0,4096.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-dc93bbd0953c","wheel":"reject-dc93bbd0953c"},
     {"id":"parked-2176-unique-10-256-4096-256-9216-5312","scenario":"parked-2176-unique","prefill_length_variances":[256.0,4096.0,256.0,9216.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"split-and-rejoin-2176-unique-0-256-0-0-4096-256-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[256.0,0.0,0.0,4096.0,256.0,5312.0],"expected":"accept","base":"row-c14a413571c3","source":"row-c14a413571c3","wheel":"row-c14a413571c3"},
     {"id":"split-and-rejoin-2176-unique-1-256-0-0-9216-256-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[256.0,0.0,0.0,9216.0,256.0,5312.0],"expected":"accept","base":"row-c14a413571c3","source":"row-c14a413571c3","wheel":"row-c14a413571c3"},
@@ -77,7 +77,7 @@
     {"id":"split-and-rejoin-2176-unique-6-256-0-0-4096-9216-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[256.0,0.0,0.0,4096.0,9216.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"split-and-rejoin-2176-unique-7-256-0-0-9216-9216-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[256.0,0.0,0.0,9216.0,9216.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
     {"id":"split-and-rejoin-2176-unique-8-1024-0-0-6400-9216-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[1024.0,0.0,0.0,6400.0,9216.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
-    {"id":"split-and-rejoin-2176-unique-9-4096-0-0-256-9216-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[4096.0,0.0,0.0,256.0,9216.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"},
+    {"id":"split-and-rejoin-2176-unique-9-4096-0-0-256-9216-5312","scenario":"split-and-rejoin-2176-unique","prefill_length_variances":[4096.0,0.0,0.0,256.0,9216.0,5312.0],"expected":"reject","base":"row-c14a413571c3","source":"reject-dc93bbd0953c","wheel":"reject-dc93bbd0953c"},
     {"id":"parked-2176-duplicate-0-0-1024-0-0-6912","scenario":"parked-2176-duplicate","prefill_length_variances":[0.0,1024.0,0.0,0.0,6912.000000000009],"expected":"accept","base":"row-12b9c1dce585","source":"row-12b9c1dce585","wheel":"row-12b9c1dce585"},
     {"id":"parked-2176-duplicate-1-1024-0-1024-1024-6912","scenario":"parked-2176-duplicate","prefill_length_variances":[1024.0,0.0,1024.0,1024.0,6912.000000000009],"expected":"accept","base":"row-12b9c1dce585","source":"row-12b9c1dce585","wheel":"row-12b9c1dce585"},
     {"id":"parked-2176-duplicate-2-4096-9216-4096-4096-6912","scenario":"parked-2176-duplicate","prefill_length_variances":[4096.0,9216.0,4096.0,4096.0,6912.000000000009],"expected":"accept","base":"row-12b9c1dce585","source":"row-12b9c1dce585","wheel":"row-12b9c1dce585"},
@@ -130,7 +130,7 @@
     {"id":"cached-fresh-entrants-14-9216-6400-1024-5312","scenario":"cached-fresh-entrants","prefill_length_variances":[9216.0,6400.0,1024.0,5312.0],"expected":"accept","base":"row-c14a413571c3","source":"row-c14a413571c3","wheel":"row-c14a413571c3"},
     {"id":"32-forced-0-2388-340-2388-2388-1364","scenario":"32-forced","prefill_length_variances":[2388.0,340.0,2388.0,2388.0,1364.0],"expected":"accept","base":"row-51d7f55b7b4c","source":"row-51d7f55b7b4c","wheel":"row-51d7f55b7b4c"},
     {"id":"32-forced-1-2388-340-2387.99999809-2388.00000191-1364","scenario":"32-forced","prefill_length_variances":[2388.0,340.0,2387.9999980896,2388.0000019104,1364.0],"expected":"accept","base":"row-51d7f55b7b4c","source":"row-51d7f55b7b4c","wheel":"row-51d7f55b7b4c"},
-    {"id":"32-forced-2-2388-340-340-2388-1364","scenario":"32-forced","prefill_length_variances":[2388.0,340.0,340.0,2388.0,1364.0],"expected":"reject","base":"row-51d7f55b7b4c","source":"reject-71741eaa7b22","wheel":"reject-71741eaa7b22"}
+    {"id":"32-forced-2-2388-340-340-2388-1364","scenario":"32-forced","prefill_length_variances":[2388.0,340.0,340.0,2388.0,1364.0],"expected":"reject","base":"row-51d7f55b7b4c","source":"reject-dc93bbd0953c","wheel":"reject-dc93bbd0953c"}
   ],
   "archives": [
     {
@@ -671,6 +671,9 @@
     "reject-71741eaa7b22": {
       "reject": "GLM rejected prefill variances require the same prompt twice at one offset"
     },
+    "reject-dc93bbd0953c": {
+      "reject": "GLM rejected prefill variances contradict the prompt lengths of continuing chunks"
+    },
     "row-12b9c1dce585": {
       "columns": 52,
       "latency_ms": 10.1,
@@ -733,12 +736,44 @@
     }
   },
   "base_native_source_sha256": "d0a84677d54af47661929cfa4946f02c0c8dbd3dc2e48df0258912c47cc3ccab",
-  "source_native_source_sha256": "c5526d45839e60c799da0d7e0cc5d608ba854c95798555f85a73ebba19966ee4",
+  "source_native_source_sha256": "af56a3aa720a5be4b96ce1890c0fc4328dc52ef884abd1b30156b5d44ae459af",
   "golden_diff": {
     "reference_commit": "0ed82d42863ffacd403ddc99c1c844bc97e9b1ec",
     "public_commit": "8cdaa03d9f851b2900287b14359d9304d492863e",
     "original_cases": 112,
-    "changed_cases": [],
+    "original_inputs_sha256": "e3e9b5bc3bef2f1b7489d18b18a3054b14e4e627f55149f9f237e69154c50e15",
+    "changed_cases": [
+      {
+        "id": "32-forced-2-2388-340-340-2388-1364",
+        "reference": "reject-71741eaa7b22",
+        "source": "reject-dc93bbd0953c",
+        "explanation": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset."
+      },
+      {
+        "id": "parked-0-unique-9-4096-256-9216-4096-5312",
+        "reference": "reject-71741eaa7b22",
+        "source": "reject-dc93bbd0953c",
+        "explanation": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset."
+      },
+      {
+        "id": "parked-2176-unique-9-4096-256-9216-4096-5312",
+        "reference": "reject-71741eaa7b22",
+        "source": "reject-dc93bbd0953c",
+        "explanation": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset."
+      },
+      {
+        "id": "split-and-rejoin-0-unique-9-4096-0-0-256-9216-5312",
+        "reference": "reject-71741eaa7b22",
+        "source": "reject-dc93bbd0953c",
+        "explanation": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset."
+      },
+      {
+        "id": "split-and-rejoin-2176-unique-9-4096-0-0-256-9216-5312",
+        "reference": "reject-71741eaa7b22",
+        "source": "reject-dc93bbd0953c",
+        "explanation": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset."
+      }
+    ],
     "review_cases": [
       {
         "id": "distinct-requests-4096",
@@ -766,9 +801,11 @@
         "explanation": "For two prompt lengths, variance 256 requires a difference of 32. A 64-token request finishes in the first dispatch and a 96-token request finishes in the next. The survivor cannot be both 96 and 64.",
         "reference": "row-b4df98b67067",
         "public": "reject-71741eaa7b22",
+        "corrected": "reject-71741eaa7b22",
+        "diagnostic_change": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset.",
         "base": "row-b4df98b67067",
-        "source": "reject-71741eaa7b22",
-        "wheel": "reject-71741eaa7b22"
+        "source": "reject-dc93bbd0953c",
+        "wheel": "reject-dc93bbd0953c"
       },
       {
         "id": "single-slot-256-0",
@@ -796,9 +833,11 @@
         "explanation": "The extra 160-token request reaches offset 64 after the measured pair. It cannot supply the survivor of the first dispatch. Setting the second variance to zero lets its 96-token survivor continue.",
         "reference": "row-7579b6373788",
         "public": "row-7579b6373788",
+        "corrected": "reject-71741eaa7b22",
+        "diagnostic_change": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset.",
         "base": "row-7579b6373788",
-        "source": "reject-71741eaa7b22",
-        "wheel": "reject-71741eaa7b22"
+        "source": "reject-dc93bbd0953c",
+        "wheel": "reject-dc93bbd0953c"
       },
       {
         "id": "later-160-256-0",
