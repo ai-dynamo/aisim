@@ -243,7 +243,7 @@ pub enum Op {
     TokenSwitch(TokenSwitchOp),
     /// Qwen3.8-Flash-Next MTP decode iteration's GPU work between the phase
     /// timers and its host idle (measured per-SKU op constants). Appended in
-    /// the unreleased schema 31.
+    /// the unreleased schema 32.
     Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp),
 }
 
