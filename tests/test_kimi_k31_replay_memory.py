@@ -62,6 +62,8 @@ def _payload(checkpoint, *, state_bytes=None):
         "engine": {
             "mode": "aggregated",
             "backend": "vllm",
+            # Formula-only tests need a runtime identity, not operation tables.
+            "backend_version": "0.32.0",
             "model": checkpoint,
             "hardware": "gb300",
             "context_length": 1024,
@@ -113,6 +115,60 @@ class _WireCapture:
         return json.dumps({"duration_ms": 1.0, "completed_requests": 0})
 
 
+def _tune_regression(model):
+    # Synthetic observations exercise resource admission, not prediction accuracy.
+    model.tune_with_fpms(
+        [
+            [
+                {
+                    "version": 1,
+                    "wall_time": 0.01 + index * 0.000001,
+                    "scheduled_requests": {
+                        "num_prefill_requests": int(index % 3 != 0),
+                        "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
+                        "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
+                        "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
+                    },
+                }
+            ]
+            for index in range(240)
+        ]
+    )
+
+
+def _fitted_replay_wire(tmp_path, metadata, *, backend="vllm", speculative=False):
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(metadata))
+    payload = _payload(str(checkpoint))
+    engine = payload["engine"]
+    engine.pop("attention_backend")
+    engine.pop("kvcache_quant_mode")
+    engine.update(
+        backend=backend,
+        backend_version="0.5.23" if backend == "sglang" else "0.32.0",
+        estimation_mode="fpm_regression",
+        fallback_policy="deny",
+        estimator_config={"fpm_regression": {"fit": {"kind": "spline"}}},
+    )
+    if speculative:
+        engine["speculation"] = {"kind": "mtp", "params": {"depth": 2}, "expected_accepted_tokens": 2}
+    timing = _saved_spec(payload).backend_deployment.agg_engine_args["timing_model"]["config"]
+    model = RustForwardPassPerfModel.best_available(timing)
+    _tune_regression(model)
+    saved = model.save_state_snapshot(tmp_path / "snapshot")
+    engine.update(
+        estimator_config=saved["estimator_config"],
+        backend_version=saved["backend_version"],
+        transfer_policy=saved["transfer_policy"],
+    )
+    capture = _WireCapture()
+    EngineReplayRunnerFactory(runtime=capture).create(0).run(_saved_spec(payload))
+    return json.loads(capture.payload)
+
+
 @pytest.mark.parametrize("direct_native", [False, True])
 @pytest.mark.parametrize("host_offload", [False, True])
 def test_k31_replay_requires_state_even_with_fixed_token_geometry(k31_checkpoint, direct_native, host_offload):
@@ -149,7 +205,10 @@ def test_k31_explicit_manual_state_survives_reload_and_native_execution(k31_chec
     [
         (None, "readable checkpoint metadata"),
         ({"architectures": ["Qwen3ForCausalLM"]}, None),
-        ({"architectures": ["Qwen3ForCausalLM"], "text_config": {"num_hidden_layers": 1}}, None),
+        (
+            {"architectures": ["Qwen3ForCausalLM"], "text_config": {"architectures": ["Qwen3ForCausalLM"]}},
+            None,
+        ),
         ({"architectures": ["Qwen3ForCausalLM"], "text_config": {}}, "must be a nonempty object"),
         (
             {"architectures": ["NemotronH_Omni_Reasoning_V3"], "llm_config": {"architectures": ["Qwen3ForCausalLM"]}},
@@ -180,25 +239,7 @@ def test_restored_non_kimi_regression_requires_metadata_or_manual_state(
     )
     timing = _saved_spec(payload).backend_deployment.agg_engine_args["timing_model"]["config"]
     original = RustForwardPassPerfModel.best_available(timing)
-    # Synthetic observations cover prefill, decode and locally mixed work;
-    # this verifies restoration/resource admission, not prediction accuracy.
-    original.tune_with_fpms(
-        [
-            [
-                {
-                    "version": 1,
-                    "wall_time": 0.01 + index * 0.000001,
-                    "scheduled_requests": {
-                        "num_prefill_requests": int(index % 3 != 0),
-                        "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
-                        "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
-                        "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
-                    },
-                }
-            ]
-            for index in range(240)
-        ]
-    )
+    _tune_regression(original)
     pinned = original.save_state_snapshot(tmp_path / "non-kimi-snapshot")
     payload["engine"].update(
         estimator_config=pinned["estimator_config"],
@@ -220,6 +261,91 @@ def test_restored_non_kimi_regression_requires_metadata_or_manual_state(
     else:
         with pytest.raises(RuntimeError, match="cannot verify replay cache architecture.*" + error):
             _runtime.run_replay_json(capture.payload)
+
+
+@pytest.mark.parametrize(
+    "wrapper, decoder",
+    [
+        ("Qwen3VLForConditionalGeneration", {"model_type": "kimi_k31", "linear_attn_config": {}}),
+        ("Qwen3VLForConditionalGeneration", {"architectures": ["Qwen3ForCausalLM"], "linear_attn_config": {}}),
+        ("Qwen3ForCausalLM", {"num_hidden_layers": 1}),
+        ("KimiK31ForConditionalGeneration", {"model_type": "kimi_k31"}),
+    ],
+)
+def test_fitted_replay_cannot_use_wrapper_to_admit_unidentified_or_stateful_decoder(tmp_path, wrapper, decoder):
+    wire = _fitted_replay_wire(tmp_path, {"architectures": [wrapper], "text_config": decoder})
+    with pytest.raises(RuntimeError, match="requires explicit state_cache geometry"):
+        _runtime.run_replay_json(json.dumps(wire))
+    # The same checkpoint remains usable with an explicit manual allocation.
+    wire["spec"]["engine"]["rank"].update(
+        num_gpu_blocks=64,
+        block_size=64,
+        kv_cache_bytes_per_token=TOKEN_BYTES,
+        state_cache={"bytes_per_request": BLOCK_BYTES},
+    )
+    result = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    assert result["completed_requests"] == 2
+    assert result["total_output_tokens"] == 4
+
+
+@pytest.mark.parametrize(
+    "pool, error",
+    [
+        (None, "requires explicit state_cache geometry"),
+        ({"max_states": 3}, "max_states must fit"),
+        ({"max_states": 16}, None),
+    ],
+)
+def test_fitted_sglang_replay_uses_declared_mamba_state_pool(tmp_path, pool, error):
+    wire = _fitted_replay_wire(tmp_path, {"architectures": ["Qwen3_5ForCausalLM"]}, backend="sglang")
+    rank = wire["spec"]["engine"]["rank"]
+    if pool is not None:
+        rank.setdefault("sglang", {})["mamba_cache"] = pool
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            _runtime.run_replay_json(json.dumps(wire))
+    else:
+        result = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+        assert result["completed_requests"] == 2
+        assert result["total_input_tokens"] == 64
+        assert result["total_output_tokens"] == 4
+        # Explicit pools retain the native prefix-caching constraint.
+        rank["enable_prefix_caching"] = False
+        with pytest.raises(RuntimeError, match="sglang.mamba_cache requires enable_prefix_caching=true"):
+            _runtime.run_replay_json(json.dumps(wire))
+
+
+@pytest.mark.parametrize("fitted", [False, True])
+def test_manual_state_replay_resolves_canonical_mtp_before_rank_validation(tmp_path, fitted):
+    if fitted:
+        wire = _fitted_replay_wire(tmp_path, {"architectures": ["Qwen3_5ForCausalLM"]}, speculative=True)
+    else:
+        payload = _payload("meta-llama/Meta-Llama-3.1-8B", state_bytes=BLOCK_BYTES)
+        payload["engine"].pop("attention_backend")
+        payload["engine"].pop("kvcache_quant_mode")
+        payload["engine"]["speculation"] = {"kind": "mtp", "params": {"depth": 2}, "expected_accepted_tokens": 2}
+        capture = _WireCapture()
+        EngineReplayRunnerFactory(runtime=capture).create(0).run(_saved_spec(payload))
+        wire = json.loads(capture.payload)
+    rank = wire["spec"]["engine"]["rank"]
+    rank.update(
+        num_gpu_blocks=64,
+        block_size=64,
+        kv_cache_bytes_per_token=TOKEN_BYTES,
+        state_cache={"bytes_per_request": BLOCK_BYTES},
+    )
+    rank.pop("aic_nextn", None)
+    rank["aic_nextn_accept_rates"] = "1,1"
+    inferred = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    rank["aic_nextn"] = 2
+    explicit = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    assert inferred["completed_requests"] == 2
+    assert inferred["total_output_tokens"] == 4
+    for metric in ("mean_e2e_latency_ms", "mean_ttft_ms", "mean_tpot_ms"):
+        assert inferred[metric] == explicit[metric]
+    rank["state_cache"]["num_speculative_states"] = 1
+    with pytest.raises(RuntimeError, match="num_speculative_states must match positive aic_nextn"):
+        _runtime.run_replay_json(json.dumps(wire))
 
 
 @pytest.mark.parametrize("state_bytes", [None, 2 * BLOCK_BYTES])

@@ -136,12 +136,14 @@ compiler and deployment generator do not expose or forward this option. The
 native-only scope is deliberate: state-slot capacity must come from the measured
 deployment, and automatic Python capacity inference is not qualified here.
 This option is separate from the Python `kv_cache.state_cache` configuration.
+Fitted timing can use this explicit state pool alongside fixed token blocks;
+fixed token blocks alone do not account for a recurrent decoder's state.
 
 All paths in this table are relative to native `EngineConfig`:
 
 | Field | Default | Rules |
 | --- | --- | --- |
-| `sglang.mamba_cache` | Absent (off) | Optional `SglangMambaCacheConfig`; native aggregated SGLang Replay only. |
+| `sglang.mamba_cache` | Absent (off) | Optional `SglangMambaCacheConfig`; native aggregated SGLang Replay, including fitted timing with an explicit state pool. |
 | `sglang.mamba_cache.prefill_checkpoint_interval` | `64` | Positive tokens; must be a multiple of `block_size`. |
 | `sglang.mamba_cache.decode_checkpoint_interval` | `256` | Positive tokens; must be a multiple of `prefill_checkpoint_interval`. |
 | `sglang.mamba_cache.max_states` | Required | Effective native `max_mamba_cache_size` in state slots, at least `4`; includes live state, retained waiting copies and resident checkpoints. |

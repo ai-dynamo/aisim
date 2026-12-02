@@ -3207,7 +3207,7 @@ fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> 
 /// loader and shared decoder selection to resolve memory capability only;
 /// trainer metadata and the model's spelling are not architecture evidence.
 fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<bool> {
-    let architectures = Python::attach(|py| -> PyResult<Vec<String>> {
+    let (architectures, unidentified_or_declared_state) = Python::attach(|py| -> PyResult<_> {
         let document = py
             .import("aisim_core.sdk.utils")?
             .call_method1("_load_model_config_from_model_path", (model_path,))?
@@ -3231,10 +3231,9 @@ fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<boo
                     )
                 })
         };
-        let mut architectures = Vec::new();
-        if let Some(value) = architecture(&document)? {
-            architectures.push(value);
-        }
+        let mut selected = document.clone();
+        let mut selected_architecture = architecture(&selected)?;
+        let mut architectures: Vec<_> = selected_architecture.iter().cloned().collect();
         let decoder_contract = py.import("aisim_core.decoder_config")?;
         let wrapper_problem: Option<String> = decoder_contract
             .call_method1("wrapper_key_problem", (&document,))?
@@ -3260,11 +3259,22 @@ fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<boo
             if let Some(message) = problem {
                 return Err(pyo3::exceptions::PyValueError::new_err(message));
             }
-            if let Some(value) = architecture(&decoder)? {
-                architectures.push(value);
+            selected_architecture = architecture(&decoder)?;
+            if let Some(value) = &selected_architecture {
+                architectures.push(value.clone());
             }
+            selected = decoder;
         }
-        Ok(architectures)
+        let markers: Vec<String> = decoder_contract
+            .call_method1(
+                "cache_layout_markers",
+                (&selected, selected_architecture.as_deref()),
+            )?
+            .extract()?;
+        Ok((
+            architectures,
+            selected_architecture.is_none() || !markers.is_empty(),
+        ))
     })
     .with_context(|| {
         format!(
@@ -3283,8 +3293,10 @@ fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<boo
         return Ok(true);
     }
     if fitted {
-        // A nested decoder, when present, owns the text cache.
-        return fitted_architecture_requires_state_cache(&architectures[architectures.len() - 1]);
+        // A nested decoder owns the text cache. A token-only wrapper cannot
+        // identify an unnamed child or override its cache-layout declaration.
+        return Ok(unidentified_or_declared_state
+            || fitted_architecture_requires_state_cache(&architectures[architectures.len() - 1])?);
     }
     Ok(false)
 }
@@ -3301,9 +3313,10 @@ fn validate_aic_state_cache(
     if !requires_state_cache {
         return Ok(());
     }
-    if role.rank.state_cache.is_some() {
-        // Manual geometry is the user's declaration, subject to the existing
-        // vLLM/G1 constraints; it is not runtime-qualified physical geometry.
+    if role.rank.state_cache.is_some() || role.rank.sglang.mamba_cache.is_some() {
+        // Explicit geometry is the user's declaration, subject to the native
+        // vLLM state-cache or SGLang Mamba-pool constraints. Factory validation
+        // also retains SGLang's DP/CP/PP restrictions.
         return role.rank.validate();
     }
     if let Some(resources) = resources {
@@ -3325,6 +3338,7 @@ fn validate_aic_state_cache(
     }
     bail!(
         "Replay of a recurrent or unregistered fitted decoder requires explicit state_cache geometry (vLLM G1 only) \
+         or sglang.mamba_cache.max_states under its native constraints, \
          or a qualified grouped or mamba_align FPM memory profile containing per-request state; \
          num_gpu_blocks and token-only KV capacity do not account for per-request state"
     )
@@ -3468,6 +3482,17 @@ fn resolve_role_timing(
         Some(resources) => Some(resources),
         None => memory_resources(&config)?,
     };
+    // Manual state validation reads scheduler depth (acceptance rates and
+    // scratch states), so resolve canonical speculation before validating it.
+    if let Some(speculation) = &config.speculation {
+        crate::engine::speculation::resolve_speculative_role(
+            &mut role.rank,
+            &speculation.kind,
+            &config.backend,
+            config.speculative_depth()?,
+            capacity_is_explicit,
+        )?;
+    }
     // Direct FPM graphs are empty. Canonical construction has already checked
     // this profile architecture against checkpoint metadata, including the
     // KimiLinear decoder nested in the K3.1 multimodal checkpoint.
@@ -3502,15 +3527,6 @@ fn resolve_role_timing(
     if let Some(fitted) = timing.fitted() {
         // The identity may not record attention DP; the engine's width decides.
         fitted.require_replay_role(role.dp_size, role.rank.decode_speedup_ratio)?;
-    }
-    if let Some(speculation) = &config.speculation {
-        crate::engine::speculation::resolve_speculative_role(
-            &mut role.rank,
-            &speculation.kind,
-            &config.backend,
-            config.speculative_depth()?,
-            capacity_is_explicit,
-        )?;
     }
     if let Some(model) = &timing.fpm_model
         && model.fpm_query_coverage()?.is_some()
@@ -8724,6 +8740,30 @@ mod tests {
                 serde_json::json!({"architectures": ["CustomWrapper"],
                 "text_config": {"architectures": ["Qwen3ForCausalLM"]}}),
                 Some(false),
+            ),
+            (
+                "unidentified-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3VLForConditionalGeneration"],
+                "text_config": {"model_type": "kimi_k31", "linear_attn_config": {}}}),
+                Some(true),
+            ),
+            (
+                "unnamed-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"],
+                "text_config": {"num_hidden_layers": 1}}),
+                Some(true),
+            ),
+            (
+                "conflicting-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3VLForConditionalGeneration"],
+                "text_config": {"architectures": ["Qwen3ForCausalLM"], "linear_attn_config": {}}}),
+                Some(true),
+            ),
+            (
+                "known-kimi-unnamed-decoder",
+                serde_json::json!({"architectures": ["KimiK31ForConditionalGeneration"],
+                "text_config": {"model_type": "kimi_k31"}}),
+                Some(true),
             ),
             ("missing-architecture", serde_json::json!({}), None),
         ] {
