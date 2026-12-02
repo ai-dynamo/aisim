@@ -647,6 +647,7 @@ mod hicache_tests {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(admitted.can_run[0].materialized_tokens, 8);
@@ -1199,6 +1200,7 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(result.can_run.len(), 1);
@@ -1235,6 +1237,7 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert!(result.can_run.is_empty());
@@ -1267,6 +1270,7 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         let continuation = first.can_run.pop().unwrap();
@@ -1289,6 +1293,7 @@ mod admission_v0522 {
             &[running],
             true,
             Some(0),
+            0,
             None,
         );
         assert_eq!(second.can_run.len(), 1);
@@ -1314,6 +1319,7 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         let continuation = first.can_run.pop().unwrap();
@@ -1331,6 +1337,7 @@ mod admission_v0522 {
             &[],
             false,
             None,
+            0,
             None,
         );
 
@@ -1370,6 +1377,7 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         let continuation = first.can_run.pop().unwrap();
@@ -1386,6 +1394,7 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(next.can_run[0].uuid, id);
@@ -2493,6 +2502,7 @@ fn fresh_prefill_tracks_cache_owned_prefix_pages_and_pressure_event() {
         &[],
         false,
         Some(0),
+        0,
         None,
     )
     .can_run
@@ -4563,6 +4573,7 @@ mod core_behavior {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert!(admit.can_run.is_empty());
@@ -7566,6 +7577,7 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(result.can_run.len(), admitted);
@@ -7603,6 +7615,7 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(result.can_run.len(), admitted);
@@ -7642,6 +7655,7 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(result.can_run.len() + waiting.len(), 1);
@@ -7718,6 +7732,7 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(result.can_run.len(), admitted);
@@ -7763,6 +7778,7 @@ mod requested_max_budget {
             &[running],
             false,
             Some(0),
+            0,
             None,
         );
         assert_eq!(result.can_run.len(), admitted);
@@ -8914,6 +8930,93 @@ mod admission_controls {
             held_passes.push(waited);
         }
         assert_eq!(held_passes, vec![0, 2]);
+    }
+
+    #[test]
+    fn finishing_requests_still_count_as_running_for_min_free_slots() {
+        // Three slots, threshold two. A and B finish in the same decode; under
+        // the finishing-slot hold they stay in SGLang's running batch while the
+        // next batch is formed, so that pass holds admission although one slot
+        // is free. Counting only the decoding requests would admit D alone.
+        let mut core = core(3, 64, |sglang| {
+            sglang.min_free_slots_delay = Some(2);
+            sglang.hold_finishing_slots = true;
+        });
+        let a = core.receive(direct_request(vec![1, 2, 3, 4], 2));
+        let b = core.receive(direct_request(vec![5, 6, 7, 8], 2));
+        let first = core.execute_hidden_pass(0.0);
+        assert_eq!(admitted(&first), vec![a, b]);
+        let waiting = (0..3)
+            .map(|index| core.receive(direct_request(vec![100 + index; 4], 2)))
+            .collect::<Vec<_>>();
+        // One free slot: held; A and B decode and finish.
+        let decode = core.execute_hidden_pass(first.end_ms);
+        assert!(decode.admissions.is_empty());
+        assert_eq!(core.finishing.len(), 2);
+        // A and B hold two slots and belong to the running batch: still held.
+        let formed = core.execute_hidden_pass(decode.end_ms);
+        assert!(formed.admissions.is_empty());
+        assert!(core.finishing.is_empty());
+        let next = core.execute_hidden_pass(formed.end_ms);
+        assert_eq!(admitted(&next), waiting);
+    }
+
+    #[test]
+    fn a_continuing_chunk_runs_while_the_prefill_delayer_holds() {
+        let mut core = core(8, 64, |sglang| {
+            sglang.prefill_delayer = Some(SglangPrefillDelayerConfig::default());
+        });
+        for index in 0..6 {
+            core.receive(direct_request(vec![index * 4 + 1; 4], 20));
+        }
+        let mut now_ms = core.execute_hidden_pass(0.0).end_ms;
+        // The first hold is skipped: G and the first 60-token chunk of L run.
+        let g = core.receive(direct_request(vec![100; 4], 20));
+        let l = core.receive(direct_request((1000..1100).collect(), 20));
+        let pass = core.execute_hidden_pass(now_ms);
+        assert_eq!(admitted(&pass), vec![g, l]);
+        now_ms = pass.end_ms;
+        // One free slot < 6: the delayer holds, but L's continuation runs.
+        core.receive(direct_request(vec![200; 4], 20));
+        let pass = core.execute_hidden_pass(now_ms);
+        assert!(pass.admissions.is_empty());
+        assert_eq!(pass.fpm.unwrap().num_prefill_requests, 1);
+        assert!(!core.waiting.has_continuation());
+    }
+
+    #[test]
+    fn passes_blocked_by_the_prefill_decode_interval_neither_count_nor_end_a_hold() {
+        let mut args = test_args(512, 1, 64);
+        args.max_num_seqs = Some(10);
+        args.prefill_decode_interval = 2;
+        args.sglang.as_mut().unwrap().prefill_delayer = Some(SglangPrefillDelayerConfig {
+            max_delay_passes: 3,
+            ..Default::default()
+        });
+        let mut core = SglangCore::new(args);
+        for index in 0..6 {
+            core.receive(direct_request(vec![index * 4 + 1; 4], 30));
+        }
+        let mut h = None;
+        let mut passes = Vec::new();
+        let mut now_ms = 0.0;
+        for index in 0..12 {
+            if index == 3 {
+                // Skipped first hold: G and L's first chunk run at pass 3.
+                core.receive(direct_request(vec![100; 4], 30));
+                core.receive(direct_request((1000..1100).collect(), 30));
+            }
+            if index == 4 {
+                h = Some(core.receive(direct_request(vec![200; 4], 30)));
+            }
+            let pass = core.execute_hidden_pass(now_ms);
+            now_ms = pass.end_ms;
+            passes.push(admitted(&pass));
+        }
+        // Pass 6 runs L's continuation and holds H (one held pass); the
+        // interval blocks passes 7 and 8; pass 9 is the second held pass, and
+        // max_delay_passes - 1 = 2 holds let H in at pass 10.
+        assert_eq!(pass_of(&passes, h.unwrap()), 10);
     }
 
     #[test]
