@@ -611,7 +611,21 @@ are resident.
   at 7-14. Inside the measured range they reach +10.9 % (+110 us) at 13
   requests, and extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20
   requests.
-- Accuracy has not been measured.
+- The decode iteration terms are measured at `nextn` 3 per system and TP/EP
+  size only. Elsewhere they price 0 (noted `not measured`), so a comparison
+  across `nextn` or TP/EP sizes, as a Sweeper ranking makes, favours the
+  unmeasured configuration: B200 TP1 at 8 requests adds about 980 us per
+  decode iteration at `nextn` 3 and nothing at `nextn` 2.
+- At one request the forward passes already price above SGLang's timers
+  (verify +2.6..+4.3 %, draft +0.9..+5.5 % on the held-out seed), which the
+  missing work between the timers used to hide. With the decode iteration
+  terms the iteration bias at one request moves from -3.4 / -1.8 / -1.3 % to
+  +2.4 / +3.2 / +4.0 % (B300 TP1, H200 TP2/EP2, H200 TP4/EP4), which the
+  end-to-end TPOT at one request shows as an overshoot.
+- End to end, on 26 InferenceX AgentX serving points of SGLang 0.5.23, the
+  decode iteration terms bring TPOT within its gate at 15 points by the
+  end-to-end check (13 without them) and at 19 by the quantile check (16
+  without them).
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
   - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us
