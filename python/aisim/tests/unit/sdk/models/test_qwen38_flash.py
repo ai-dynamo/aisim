@@ -764,6 +764,46 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
         assert f"Timing (aggregated) note: context_host_launch: {label}" in lines.splitlines()
 
 
+def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(checkpoint):
+    """A disaggregated decode role runs no prefill, so with the prefill graph
+    backend unset only the prefill role's provenance carries the floor's note."""
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory
+
+    worker = {
+        "parallelism": {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1},
+        "scheduler": {"max_batched_tokens": 8192, "max_sequences": 4},
+        "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 128}},
+    }
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "mode": "disaggregated",
+                "model": checkpoint(quant=NVFP4_NVIDIA_QUANT),
+                "hardware": "b200_sxm",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "estimation_mode": "op_level",
+                "database_mode": "HYBRID",
+                "nextn": 3,
+                "nextn_accepted": 1.5,
+                "workers": {"prefill": worker, "decode": worker},
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 64, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+    provenance = report.metadata["prediction_provenance"]
+    assert provenance["prefill"]["notes"] == [f"context_host_launch: {GRAPH_BACKEND_LABELS[None]}"]
+    assert "notes" not in provenance["decode"]
+
+
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])
 def test_prefill_host_floor_switches_launch_count_at_128_new_tokens(checkpoint, tokens, launches):
     config = ForwardPassPerfModelConfig(
