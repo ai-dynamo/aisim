@@ -83,6 +83,7 @@ KV_DTYPE_MODES = {"bfloat16": "bfloat16", "float8_e4m3fn": "fp8"}
 PREFILL_GRAPH_BACKENDS = frozenset({"breakable", "full", "disabled"})
 PREFILL_GRAPH_DEFAULT = "SGLang v0.5.23 CUDA default (cuda_graph_config.py:119-123)"
 RECV_INTERVAL_DEFAULT = "SGLang default (arg_groups/fields/schedule.py:204-207)"
+PREFILL_DECODE_INTERVAL_DEFAULT = "no recipe flag: the interval is disabled"
 KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
 HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
 # The worker's host pools (KV, Mamba state, indexer) must add up to the configured host size within this fraction.
@@ -484,6 +485,20 @@ def scheduler_recv_interval(recipe):
     return value, "recipe scheduler-recv-interval"
 
 
+def prefill_decode_interval(recipe):
+    """The SGLang ``--prefill-decode-interval`` a recipe sets, and where the value comes from.
+
+    SGLang blocks new prefill and chunk continuation for this many scheduler rounds after each EXTEND. A recipe without
+    the flag leaves it disabled (0).
+    """
+    value = recipe.get("prefill-decode-interval")
+    if value is None:
+        return 0, PREFILL_DECODE_INTERVAL_DEFAULT
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Unsupported prefill-decode-interval {value!r}: expected a non-negative integer")
+    return value, "recipe prefill-decode-interval"
+
+
 def not_modeled(workload):
     """Resolved server settings no mapping consumes, with their values, for the report."""
     effective = workload["server"]["effective"]
@@ -657,6 +672,7 @@ def replay_config(
                 "max_batched_tokens": args["chunked_prefill_size"],
                 "max_sequences": args["max_running_requests"],
                 "scheduler_recv_interval": scheduler_recv_interval(server["args"])[0],
+                "prefill_decode_interval": prefill_decode_interval(server["args"])[0],
             },
         }
     }
@@ -886,6 +902,9 @@ def run_point(
         ),
         "scheduler_recv_interval": dict(
             zip(("value", "source"), scheduler_recv_interval(point["workload"]["server"]["args"]), strict=True)
+        ),
+        "prefill_decode_interval": dict(
+            zip(("value", "source"), prefill_decode_interval(point["workload"]["server"]["args"]), strict=True)
         ),
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),
