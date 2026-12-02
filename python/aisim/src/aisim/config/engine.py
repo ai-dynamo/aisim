@@ -2025,7 +2025,7 @@ def grouped_pd_transfer_geometry(deployment, *, backend_version: str | None) -> 
         group.block_size_tokens for group in groups if group.kind == "attention" and group.sliding_window is None
     }
     if len(full_blocks) > 1:
-        raise ValueError(
+        raise GroupedTransferUnsupported(
             "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across "
             "full-attention groups"
         )

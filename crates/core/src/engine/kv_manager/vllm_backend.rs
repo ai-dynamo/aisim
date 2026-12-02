@@ -2259,7 +2259,7 @@ impl VllmKvManager {
         let prompt = sequence.num_input_tokens();
         let transfer = rules.transfer_tokens(prompt);
         let computed = rules.computed_after_load(prompt);
-        let (mut lease, hit, local_full_blocks, no_read) = match &mut self.grouped_prefix {
+        let (mut lease, hit, no_read) = match &mut self.grouped_prefix {
             Some(coordinator) => {
                 let pool = grouped.block_pool_mut().expect("block mode");
                 let reuse = matches!(mode, super::DestinationReservationMode::ReuseResidentPrefix)
@@ -2317,15 +2317,6 @@ impl VllmKvManager {
                         return VllmAcquire::CapacityExhausted;
                     }
                 }
-                // The decode rank pulls only the full-attention blocks that
-                // it lacks (`nixl/pull_scheduler.py:149-156`). A transfer unit
-                // is one block of every full-attention group, so the transfer
-                // leaves a unit out only where every such group keeps its hit
-                // block. A group that is not prefix-cacheable keeps none,
-                // though a state hit can still give `hit.tokens`.
-                let hit_blocks = rules.unit_block().map_or(0, |block| {
-                    coordinator.kept_full_attention_tokens(&hit) / block
-                });
                 let mut grouped_lease = GroupedLease::default();
                 // What the load still needs for its whole prompt, as vLLM's
                 // `_request_remaining_blocks` counts it (V31
@@ -2342,7 +2333,7 @@ impl VllmKvManager {
                     (coordinator.remaining_blocks(&block_lease, prompt, loaded, prompt)
                         + state_copy) as u64;
                 grouped_lease.block_lease = Some(block_lease);
-                (grouped_lease, Some(hit), hit_blocks, no_read)
+                (grouped_lease, Some(hit), no_read)
             }
             None => {
                 let free = grouped.capacity_bytes() - grouped.used_bytes();
@@ -2384,7 +2375,7 @@ impl VllmKvManager {
                 grouped_lease.first_pass_need =
                     remaining_bytes(grouped.groups(), transfer, prompt, limits)
                         .saturating_add(recompute_bytes);
-                (grouped_lease, None, 0, false)
+                (grouped_lease, None, false)
             }
         };
         lease.loaded_tokens = if no_read { 0 } else { transfer };
@@ -2404,12 +2395,8 @@ impl VllmKvManager {
                 payload_bytes: if no_read {
                     0
                 } else {
-                    usize::try_from(rules.payload_bytes_after_hits(
-                        transfer,
-                        local_full_blocks,
-                        hit.as_ref(),
-                    ))
-                    .unwrap_or(usize::MAX)
+                    usize::try_from(rules.payload_bytes_after_hits(transfer, 0, hit.as_ref()))
+                        .unwrap_or(usize::MAX)
                 },
                 hit,
             })),

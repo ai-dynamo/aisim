@@ -5080,12 +5080,12 @@ fn grouped_destination_transfers_every_block_of_an_uncacheable_full_attention_gr
 }
 
 #[test]
-fn grouped_destination_transfers_every_unit_when_one_of_two_full_attention_groups_is_uncacheable() {
+fn grouped_destination_prices_cached_and_uncacheable_full_attention_groups_separately() {
     // Two full-attention groups of 16-token blocks at 100 bytes a page, one
     // prefix-cacheable and one not, in block mode on 20 pages. A transfer
-    // unit is one block of every full-attention group, and the group that is
-    // not prefix-cacheable keeps no hit block. So every unit moves, whatever
-    // the cacheable group keeps.
+    // unit is 200 bytes, but missing pages are selected per group: the group
+    // that is not prefix-cacheable keeps no hit block, while the cacheable
+    // group's retained pages need no remote read.
     let mut groups = full_transfer_group();
     let mut uncached = group("uncached", 16, 100, None);
     uncached.prefix_cacheable = Some(false);
@@ -5116,13 +5116,12 @@ fn grouped_destination_transfers_every_unit_when_one_of_two_full_attention_group
         );
     }
     // A prompt of 49 tokens that shares those 33 tokens loads cdiv(49, 16) =
-    // 4 units. Its local prefix is the hit of 32 tokens of the cacheable
-    // group, which keeps 2 blocks. The other group keeps none, so all 4
-    // units move, not 4 - 32 / 16 = 2.
+    // 4 pages per group. The cacheable group keeps 2 blocks, while the other
+    // keeps none: (4 - 2) * 100 + 4 * 100 = 600 bytes, or 3 timing units.
     let second = HandoffId::new(Uuid::from_u128(1953));
     assert_eq!(
         reserve_grouped(&mut core, second, pd_request(1952, 49, 2)),
-        Some(4)
+        Some(3)
     );
 }
 
@@ -11005,14 +11004,15 @@ fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
                 .unwrap()
                 .lifecycle_events;
             // The uncached full-attention group forces a load at 64. Its
-            // 17-token window retains page 64. Four pairs of full pages, one
-            // state page and one window page cross the connector at 100 bytes each.
+            // 17-token window needs page 64, so the old window hit at 32 earns
+            // no credit. Cold: (4 + 4 + 1 + 1) * 100 = 1000 bytes. Warm: the
+            // cacheable full group retains all 4 pages, leaving 600 bytes.
             assert!(matches!(
                 events.as_slice(),
                 [SchedulerLifecycleEvent::DestinationReserved {
-                    transferable_prompt_tokens: 1000,
+                    transferable_prompt_tokens,
                     ..
-                }]
+                }] if *transferable_prompt_tokens == if warm { 600 } else { 1000 }
             ));
             if warm {
                 assert!(!block_pool(&core).key_hit(3, old_window).unwrap().is_active);
@@ -11027,8 +11027,11 @@ fn grouped_remote_load_does_not_credit_a_window_at_a_vetoed_local_resume() {
 #[test]
 fn grouped_window_credit_uses_the_final_remote_or_local_resume_position() {
     for (uncached, window_end, bytes, computed) in [
-        (true, 32, 1000, 64),
-        (true, 64, 900, 64),
+        // Four cached full-attention pages cost no transfer. The uncached
+        // full group moves 400 bytes, state 100, and the window 100 unless
+        // its retained page overlaps the final load at 64.
+        (true, 32, 600, 64),
+        (true, 64, 500, 64),
         (false, 32, 0, 32),
     ] {
         let mut groups = full_and_state_transfer_groups();

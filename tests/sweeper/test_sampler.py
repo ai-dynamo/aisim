@@ -260,6 +260,52 @@ def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
         assert pinned[0].handle.inner_suggestion.handle.final_measurement.metrics["objective"].value == 1.0
 
 
+@pytest.mark.parametrize("log_range", [False, True])
+def test_conditional_scheduler_arm_survives_independent_projection_rejection(monkeypatch, log_range):
+    from vizier import pyvizier as vz
+
+    from aisim.sweeper.sampler import ConditionalBranchSampler
+    from aisim.sweeper.search_space import _parallel_leaf_values
+
+    prefill = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    decode = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    legal = DisaggParallelConfig(prefill=prefill, decode=decode)
+    independent = {
+        name: (value,) for name, value in _parallel_leaf_values(legal).items() if name.startswith("prefill_")
+    }
+    independent["prefill_tp"] = (2, 4)
+    branch = BranchSpace(
+        deployment_mode="disagg",
+        parallel_configs=(legal,),
+        supported_backends={legal: frozenset({"vllm"})},
+        knob_choices={"backend": ["vllm"]},
+        parallel_custom_choices={"decode": (decode,)},
+        parallel_independent_choices=independent,
+        parallel_independent_log_ranges={"prefill_tp": (2, 4)} if log_range else {},
+        scheduler_domains=(((legal,), {"prefill_max_num_batched_tokens": range(128, 129)}),),
+    )
+
+    def factory(arm, _study_id, seed):
+        inner = SeededBayesianBranchSampler(arm, objectives=None, seed=seed)
+        # Exercise the real hybrid projector with a rejected TP2 proposal, then
+        # the arm's sole legal TP4 topology, independent of optimizer randomness.
+        proposals = iter([vz.TrialSuggestion(parameters={"prefill_tp": tp}) for tp in (2, 4)])
+        monkeypatch.setattr(inner._designer, "suggest", lambda count: [next(proposals) for _ in range(count)])
+        return inner
+
+    sampler = ConditionalBranchSampler(branch, sampler_factory=factory, study_id="scoped-independent", seed=17)
+    (miss,) = sampler.suggest(1)
+    assert "infeasible" in miss.infeasible_reason
+    sampler.observe_infeasible(miss, miss.infeasible_reason)
+    assert not sampler.exhausted
+    (valid,) = sampler.suggest(1)
+    assert valid.infeasible_reason is None
+    assert valid.parallel_config == legal
+    assert valid.selection["prefill_max_num_batched_tokens"] == 128
+    assert valid.projection.requested_features["prefill_tp"] == 4
+    sampler.observe(valid, {"objective": 1.0})
+
+
 def _conditional_branch() -> BranchSpace:
     parallel = ReplicaParallelConfig(
         ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1),

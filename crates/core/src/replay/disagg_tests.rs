@@ -2807,6 +2807,70 @@ fn grouped_destination_missing_mode_moves_the_missing_blocks_and_the_state() {
 }
 
 #[rstest::rstest]
+fn grouped_destination_prices_each_full_attention_groups_missing_pages(
+    #[values("0.31.0", "0.32.0", "0.33.0")] version: &str,
+    #[values(0, 1)] cached_group: usize,
+) {
+    let mut config = grouped_glm_disagg_config(version, false);
+    let groups = [64 * 1024, 128 * 1024]
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| crate::perfmodel::FpmCacheGroup {
+            name: format!("full_{index}"),
+            kind: crate::perfmodel::FpmCacheKind::Attention,
+            num_layers: 1,
+            block_size_tokens: 16,
+            // Prefix caching uses equal allocator pages; the connector's
+            // transfer widths can differ from those pages and from each other.
+            page_size_bytes: 128 * 1024,
+            sliding_window: None,
+            blocks_per_request: None,
+            prefix_cacheable: Some(index == cached_group),
+            transfer_bytes_per_block: Some(bytes),
+            prefill_checkpoint_blocks: None,
+            prefill_checkpoint_alignment: None,
+        })
+        .collect::<Vec<_>>();
+    for args in [&mut config.prefill_args, &mut config.decode_args] {
+        args.kv_cache_groups = groups.clone();
+        args.kv_transfer_timing_mode = KvTransferTimingMode::DestinationMissing;
+        args.kv_cache_capacity_bytes = Some(32 * 128 * 1024);
+        args.max_model_len = Some(128);
+        args.max_num_batched_tokens = 128;
+    }
+    // Only decode caches prefixes: the source always reports the full payload.
+    config.decode_args.enable_prefix_caching = true;
+    config.decode_args.prefix_match_unit = Some(16);
+    let requests = vec![request(1, 33, 2, 0.0), request(2, 33, 2, 1_000.0)];
+    let (untimed, _) = run_trace_collect(&config, requests.clone(), None, 1.0);
+    config.prefill_args.kv_transfer_bandwidth = Some(1.0);
+    let (timed, stats) = run_trace_collect(&config, requests.clone(), None, 1.0);
+    // Cold: 3 * (64 + 128) = 576 KiB. On the repeat the cached group
+    // retains 2 pages: 1 * 64 + 3 * 128 = 448 KiB, or, with the wider
+    // group cached, 3 * 64 + 1 * 128 = 320 KiB. This is a synthetic oracle.
+    let expected_bytes = [576 * 1024, if cached_group == 0 { 448 } else { 320 } * 1024];
+    for (request, bytes) in requests.iter().zip(expected_bytes) {
+        let uuid = request.uuid.unwrap();
+        assert_eq!(stats.destination_transfer_units[&uuid], bytes);
+        let baseline = untimed.snapshot(uuid).unwrap();
+        let delayed = timed.snapshot(uuid).unwrap();
+        let delay = delayed.first_token_ms.unwrap() - baseline.first_token_ms.unwrap();
+        assert!(
+            (delay - bytes as f64 / 1e6).abs() < 1e-6,
+            "{version}: {delay}"
+        );
+    }
+    assert_eq!(timed.finish().request_counts.completed_requests, 2);
+
+    // FullPrompt still prices the cold source payload on the repeat, even
+    // though the destination reservation reports its own smaller payload.
+    config.prefill_args.kv_transfer_timing_mode = KvTransferTimingMode::FullPrompt;
+    for delay in grouped_glm_transfer_ms(&config, &requests) {
+        assert!((delay - (576 * 1024) as f64 / 1e6).abs() < 1e-6);
+    }
+}
+
+#[rstest::rstest]
 fn grouped_decode_only_cache_reports_the_destination_hit(#[values(false, true)] capture: bool) {
     let mut config = grouped_glm_disagg_config("0.33.0", false);
     config.decode_args.enable_prefix_caching = true;

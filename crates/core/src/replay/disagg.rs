@@ -96,6 +96,7 @@ pub(crate) struct DisaggRuntimeStats {
     prefill_assignments: HashMap<Uuid, usize>,
     decode_assignments: HashMap<Uuid, usize>,
     handoff_ms: HashMap<Uuid, f64>,
+    destination_transfer_units: HashMap<Uuid, usize>,
     prefill_marked_count: usize,
     prefill_router_freed_count: usize,
     decode_router_freed_count: usize,
@@ -729,9 +730,14 @@ impl DisaggFlowState {
                         bail!("destination lifecycle request ID does not match its handoff");
                     }
                     #[cfg(test)]
-                    _stats
-                        .transition_log
-                        .push(DisaggTransition::DestinationReserved { uuid });
+                    {
+                        _stats
+                            .transition_log
+                            .push(DisaggTransition::DestinationReserved { uuid });
+                        _stats
+                            .destination_transfer_units
+                            .insert(uuid, transferable_prompt_tokens);
+                    }
                     if let Some(capture) = self.conformance_capture.as_mut() {
                         capture
                             .lifecycle

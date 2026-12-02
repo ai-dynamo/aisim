@@ -937,6 +937,8 @@ class ConditionalBranchSampler:
                 and all(len(values) == 1 for values in arm.knob_choices.values())
                 and not arm.integer_ranges
                 and not arm.float_ranges
+                and not arm.parallel_independent_choices
+                and not arm.parallel_independent_log_ranges
             ):
                 self._fixed_arms.add(len(self._samplers))
             arm_seed = (seed + int(arm_id[:8], 16)) % (2**31 - 1)

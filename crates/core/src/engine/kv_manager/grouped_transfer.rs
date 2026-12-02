@@ -230,12 +230,6 @@ impl GroupedTransferRules {
         self.backoff_tokens
     }
 
-    /// The `block_size_tokens` of the full-attention groups, the transfer
-    /// unit. `None` without a full-attention group.
-    pub(crate) fn unit_block(&self) -> Option<usize> {
-        self.unit_block.map(|block| block as usize)
-    }
-
     /// The prompt tokens that the prefill rank computes and the decode rank
     /// loads. Only a prompt longer than the backoff loses the backoff tokens
     /// (V31 `nixl/base_scheduler.py:400-407`, `:424`, V32 `:396-403`, `:420`).
@@ -349,12 +343,29 @@ impl GroupedTransferRules {
         local_full_blocks: usize,
         hit: Option<&super::grouped_prefix::GroupedHit>,
     ) -> u64 {
-        let missing = self
-            .full_blocks(transfer_tokens)
-            .saturating_sub(local_full_blocks);
-        (missing as u64)
-            .saturating_mul(self.bytes_per_full_block())
-            .saturating_add(self.fixed_bytes_after_hits(transfer_tokens, hit))
+        let full_blocks = self.full_blocks(transfer_tokens);
+        let Some(hit) = hit else {
+            return (full_blocks.saturating_sub(local_full_blocks) as u64)
+                .saturating_mul(self.bytes_per_full_block())
+                .saturating_add(self.fixed_bytes_after_hits(transfer_tokens, None));
+        };
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.kind == TransferKind::Full)
+            .map(|(index, group)| {
+                // A destination retains pages per group, including when another
+                // full-attention group opts out of prefix caching.
+                let retained = match &hit.per_group[index] {
+                    super::grouped_prefix::GroupHitBlocks::Attention(keys) => {
+                        keys.iter().flatten().count()
+                    }
+                    _ => 0,
+                };
+                (full_blocks.saturating_sub(retained) as u64).saturating_mul(group.bytes_per_block)
+            })
+            .fold(0, u64::saturating_add)
+            .saturating_add(self.fixed_bytes_after_hits(transfer_tokens, Some(hit)))
     }
 
     /// Use a byte as the common source and destination unit. The source reports

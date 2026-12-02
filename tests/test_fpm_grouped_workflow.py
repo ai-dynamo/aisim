@@ -7092,18 +7092,27 @@ def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
                 assert engine_args["max_num_seqs"] == sequences
 
 
-def test_mixed_search_keeps_aggregate_when_only_grouped_pd_windows_are_unsupported(
-    grouped_case,
-):
+@pytest.mark.parametrize("geometry", ["bounded_window", "mixed_full_blocks"])
+def test_mixed_search_keeps_aggregate_when_grouped_pd_geometry_is_unsupported(grouped_case, geometry):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search_space import enumerate_branches
 
     original, root = grouped_case
     profile = _with_transfer_markers(original)
+    error = "sliding-window" if geometry == "bounded_window" else "one block_size_tokens"
     for deployment in profile["deployments"]:
-        for group in deployment["resources"]["cache_groups"]:
-            if group.get("sliding_window"):
-                group["prefix_cacheable"] = False
+        groups = deployment["resources"]["cache_groups"]
+        if geometry == "bounded_window":
+            for group in groups:
+                if group.get("sliding_window"):
+                    group["prefix_cacheable"] = False
+        else:
+            # Both groups are valid full-attention caches; only their joint P/D
+            # timing geometry is unsupported. Aggregated replay can use them.
+            groups[:] = [
+                {**groups[0], "block_size_tokens": 16},
+                {**groups[0], "name": "other_full", "block_size_tokens": 32},
+            ]
     raw = {
         **_pd_search(profile, root),
         "deployment_mode": ["agg", "disagg"],
@@ -7113,10 +7122,21 @@ def test_mixed_search_keeps_aggregate_when_only_grouped_pd_windows_are_unsupport
     }
     workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
     config = SmartSearchConfig(search_space=raw, workload=workload)
-    with pytest.warns(UserWarning, match="disagg.*skipped.*sliding-window"):
+    with pytest.warns(UserWarning, match=f"disagg.*skipped.*{error}"):
         assert [b.deployment_mode for b in enumerate_branches(config, max_seq_len=128)] == ["agg"]
-    with pytest.raises(ValueError, match="sliding-window"):
+    with pytest.raises(ValueError, match=error):
         SmartSearchConfig(search_space={**raw, "deployment_mode": ["disagg"]}, workload=workload)
+    tensor_pin = {"tp": 2, "moe_tp": 2}
+    with pytest.raises(ValueError, match=error):
+        SmartSearchConfig(
+            search_space={
+                **raw,
+                "parallel_configs_by_mode": {"disagg": [{"prefill": tensor_pin, "decode": tensor_pin}]},
+            },
+            workload=workload,
+        )
+    with pytest.raises(ValueError, match=error):
+        CorePredictionConfig.model_validate(_pd_prediction(profile, root))
 
 
 def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
