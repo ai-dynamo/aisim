@@ -810,6 +810,7 @@ impl SglangCore {
             for request in std::mem::take(&mut self.finishing) {
                 self.complete_source(request, 0.0);
             }
+            self.publish_kv_events_if_idle();
         }
     }
 

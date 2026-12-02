@@ -445,6 +445,7 @@ impl RankEngine for SchedulerRank {
         // in flight frees them at its own boundary instead.
         if self.sglang_overlap.is_some() && !context.pass_in_flight {
             self.core.release_idle_finishing();
+            effects.kv_events.extend(self.core.drain_kv_events());
         }
         if effects.result != CoreCommandResult::Noop || suppressed_pending_output {
             self.apply_handoff_tracking_update(handoff_update);
@@ -1948,7 +1949,16 @@ mod tests {
         overlap: Option<SglangOverlapOutputReleaseConfig>,
         max_num_seqs: usize,
     ) -> SchedulerRank {
+        overlap_rank_with(overlap, max_num_seqs, false)
+    }
+
+    fn overlap_rank_with(
+        overlap: Option<SglangOverlapOutputReleaseConfig>,
+        max_num_seqs: usize,
+        emit_kv_events: bool,
+    ) -> SchedulerRank {
         let config = EngineConfig {
+            emit_kv_events,
             backend: Backend::Sglang,
             num_gpu_blocks: 64,
             block_size: 4,
@@ -2110,22 +2120,32 @@ mod tests {
 
     #[test]
     fn sglang_overlap_command_that_leaves_no_next_pass_frees_a_finishing_slot() {
-        // Max running 1: A finishes over 100..110 while B waits, so A holds
-        // the only slot. Cancelling B at 110 leaves no batch: the loop
-        // processes A's result at once, freeing the slot, so C, arriving
-        // later, prefills in the first pass.
+        // Max running 1: A decodes its last token over 130..140 while B waits,
+        // so A holds the only slot. Cancelling B at 140 leaves no batch: the
+        // loop processes A's result at once, freeing the slot and caching A's
+        // last full page, so C, arriving later, prefills in the first pass.
         let [a, b, c] = [1, 2, 3].map(|n| Uuid::from_u128(97_110 + n));
-        let mut rank = overlap_rank_with_slots(overlap(4.0, None, false), 1);
-        submit_at(&mut rank, a, 2, 0.0);
+        let mut rank = overlap_rank_with(overlap(4.0, None, false), 1, true);
+        submit_at(&mut rank, a, 5, 0.0);
         submit_at(&mut rank, b, 2, 0.0);
-        assert_eq!(overlap_pass(&mut rank, 0.0).0, 100.0);
-        let (end_ms, mut released) = overlap_pass(&mut rank, 100.0);
-        assert_eq!(end_ms, 110.0);
+        let (mut now_ms, mut released) = (0.0, Vec::new());
+        for _ in 0..5 {
+            let (end_ms, outputs) = overlap_pass(&mut rank, now_ms);
+            released.extend(outputs);
+            now_ms = end_ms;
+        }
+        assert_eq!(now_ms, 140.0);
         assert!(rank.is_ready(), "B waits");
-        cancel_at(&mut rank, b, 110.0, None);
+        let cancelled = cancel_at(&mut rank, b, 140.0, None);
         assert!(!rank.is_ready());
+        // Freeing A publishes its cached page with the command itself.
+        assert!(!cancelled.kv_events.is_empty());
+        assert!(rank.core.drain_kv_events().is_empty());
         released.extend(release_all(&mut rank));
-        assert_eq!(token_times(&released, a), vec![104.0, 114.0]);
+        assert_eq!(
+            token_times(&released, a),
+            vec![104.0, 114.0, 124.0, 134.0, 144.0]
+        );
         submit_at(&mut rank, c, 2, 200.0);
         rank.execute_pass(200.0).unwrap();
         assert!(rank.core.prefill_in_pass(), "C prefills at once");
