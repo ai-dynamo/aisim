@@ -550,6 +550,23 @@ def test_manifest_loses_only_the_working_dir(tmp_path, monkeypatch):
     assert labels["aiconfigurator.nvidia.com/cell"] == cell.cell_id
 
 
+def test_sglang_cell_keeps_private_environment_out_of_archived_scripts(tmp_path, monkeypatch):
+    secret = "synthetic-private-setting"
+    overrides = _with_environment(("SGLANG_PRIVATE_SETTING", secret))
+    plan = _plan(tmp_path, monkeypatch, generator_overrides=overrides)
+    cell = _cell(plan, "prefill")
+    retained = tmp_path / "retained"
+    worker = tmp_path / "worker"
+    for directory, resolve in ((retained, False), (worker, True)):
+        directory.mkdir()
+        _render_cell(plan, cell, directory, overrides, resolve_environment=resolve)
+    for path in retained.rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes(), path.name
+    assert "SGLANG_PRIVATE_SETTING" in (retained / "collector-runtime-env.sh").read_text()
+    assert f"export SGLANG_PRIVATE_SETTING={secret}" in (worker / "collector-runtime-env.sh").read_text()
+
+
 def test_runtime_environment_gets_the_gate_switch(tmp_path, monkeypatch):
     plan = _plan(tmp_path, monkeypatch)
     cell = _cell(plan, "decode")
@@ -562,10 +579,12 @@ def test_runtime_environment_gets_the_gate_switch(tmp_path, monkeypatch):
     assert sglang_text == vllm_text + "export AISIMULATE_SGLBENCH_GATE=1\n"
     # The gate still asks for the readiness budget before it looks at the switch.
     assert sglang_text.splitlines() == [
-        "# Generated Collector startup environment; engine settings remain in run.sh.",
-        "export FPM_READINESS_TIMEOUT_SECONDS=900",
+        "# Generated Collector deployment environment.",
         "export DYN_BENCH_KV_WARMUP=on",
         "export DYN_BENCH_PREFILL_REAL_SEED=on",
+        "export DYN_FPM_BENCHMARK_OUTPUT_PATH=/results/benchmark.json",
+        f"export FPM_RUN_ID={cell.cell_id}",
+        "export FPM_READINESS_TIMEOUT_SECONDS=900",
         "export AISIMULATE_SGLBENCH_GATE=1",
     ]
     # The switch travels in the collector's file only: fpm_env.sh exports the contract's names and no other.

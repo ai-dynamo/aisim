@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -1969,7 +1970,12 @@ def _render_cell(
         from . import sglang_fpm_builder
 
         return sglang_fpm_builder.render_cell(
-            plan, cell, cell_dir, generator_overrides, smoke=smoke, render_vllm_cell=_render_cell
+            plan,
+            cell,
+            cell_dir,
+            generator_overrides,
+            smoke=smoke,
+            render_vllm_cell=partial(_render_cell, resolve_environment=resolve_environment),
         )
     from aisim.generator.api import generate_from_request
     from aisim.generator.naive import build_naive_generator_params

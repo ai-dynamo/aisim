@@ -102,7 +102,7 @@ COLLECTION_CONTROL_NAMES = {
     "FPM_RESULT_WAIT_TIMEOUT_SECONDS",
     "FPM_FINALIZATION_TIMEOUT_SECONDS",
 }
-CONTENT_MODES = ("random", "sharegpt", "sharegpt_chain")
+CONTENT_MODES = ("", "random", "sharegpt", "sharegpt_chain")
 
 
 def validate_collection_control(name, value):
