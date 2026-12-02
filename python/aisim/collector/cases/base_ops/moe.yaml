@@ -84,8 +84,8 @@ common_case_values:
     # The 60- and 64-token points and the 72- to 256-token points extend the same
     # draw beyond that evidence, with no serving check yet. In the fitted range
     # Zipf's largest per-expert load is already about twice serving's; the kernels
-    # follow the distinct count there, but whether they still do at 72 to 256
-    # tokens, where that load would weigh, is not checked.
+    # follow the distinct count at 4 to 64 tokens, but whether they still do at
+    # 72 to 256 tokens, where that load would weigh, is not checked.
     # benchmarks/evidence/qwen38-moe-zipf-routing/ holds the fit; docs/perf-model/collector/moe-sampling.md
     # describes the draw.
     model_sweeps:

@@ -76,7 +76,7 @@ popularity `rank**-s` in a fresh random order. Every token selects `K` distinct
 experts by sampling without replacement in proportion to popularity
 (Plackett-Luce, computed as a Gumbel top-k), independently of the other tokens.
 No quota is fixed in advance, so the number of distinct experts a rank holds
-varies from draw to draw. At 1 to 64 tokens the Triton and FlashInfer TRT-LLM
+varies from draw to draw. At 4 to 64 tokens the Triton and FlashInfer TRT-LLM
 MoE kernels are bound by expert-weight reads, so their time follows that count.
 The router logits are the softmax over the one-hot top-k map, as for
 `power_law_logits_v3`. The case carries `s` in its `power_law_alpha` field.
@@ -106,7 +106,7 @@ sit below it). The `zipf_verify` sweep
 runs to 256 tokens (the 64-request verify graphs): its rows from 60 tokens up
 extend the same draw beyond that evidence, with no serving check yet. In the
 fitted range Zipf's largest per-expert load is about twice serving's. The
-kernels follow the distinct count at 1 to 64 tokens, so that does not move
+kernels follow the distinct count at 4 to 64 tokens, so that does not move
 those rows; at 72 to 256 tokens, where a kernel's time may start to follow the
 largest load, it is not checked.
 
