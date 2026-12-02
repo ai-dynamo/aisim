@@ -7,6 +7,8 @@ qwen38_module_perf row schema, and refusals before allocation."""
 import contextlib
 import importlib.util
 import json
+import os
+import shlex
 import sys
 import types
 from decimal import Decimal
@@ -700,10 +702,12 @@ def test_a_cli_collection_refuses_a_directory_with_an_earlier_run(monkeypatch, t
         mod._collect_rows([row], str(tmp_path))
 
 
-def _summary(root, total_errors):
-    logs = root / "model_cases_full_20261202_000000"
-    logs.mkdir()
-    (logs / "collection_summary_sglang.json").write_text(json.dumps({"summary": {"total_errors": total_errors}}))
+def _summary(root, total_errors, stamp="20261202_000000"):
+    logs = root / f"model_cases_full_{stamp}"
+    logs.mkdir(exist_ok=True)
+    summary = logs / "collection_summary_sglang.json"
+    summary.write_text(json.dumps({"summary": {"total_errors": total_errors}}))
+    return summary
 
 
 @pytest.mark.parametrize(
@@ -736,6 +740,65 @@ def test_a_cli_collection_fails_unless_every_selected_row_was_collected(
     assert mod._collect_rows([row], str(tmp_path)) == expected
     if message:
         assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("rerun_stamp", "rerun_errors", "table", "expected", "message"),
+    [
+        # The fixed rerun collects every row: the first run's failures are not its own.
+        ("20261202_000000", 0, True, 0, None),
+        # The rerun started in the same second and rewrote the first run's log directory.
+        ("20261201_000000", 0, True, 0, None),
+        ("20261202_000000", 1, True, 1, "1 failure record"),
+        # The rerun wrote no summary: the first run's does not stand in for it.
+        (None, None, False, 1, "wrote no collection summary"),
+    ],
+)
+def test_a_rerun_after_a_run_whose_every_row_failed_reads_only_its_own_summary(
+    monkeypatch, tmp_path, capsys, rerun_stamp, rerun_errors, table, expected, message
+):
+    """A run whose every row failed leaves only its log directory (collect.py finalizes
+    nothing), so a fixed rerun may use the same root; its exit code follows its own summary."""
+    mod = _import_module(monkeypatch)
+    row = ["qsa", "generation", "target", 2, "bfloat16", "bfloat16", "none", FP8, [[1, 0, 4096]]]
+    first = _summary(tmp_path, 2, stamp="20261201_000000")
+    os.utime(first, ns=(first.stat().st_atime_ns, first.stat().st_mtime_ns - 86_400 * 10**9))
+    assert mod._earlier_results(str(tmp_path)) == []
+
+    def rerun(_command, cwd, check):
+        if rerun_stamp is not None:
+            _summary(tmp_path, rerun_errors, stamp=rerun_stamp)
+        if table:
+            (tmp_path / "qwen38_module_perf.parquet").write_text("")
+            (tmp_path / "collection_meta.yaml").write_text("tables:\n  qwen38_module_perf: {status: complete}\n")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mod.subprocess, "run", rerun)
+    assert mod._collect_rows([row], str(tmp_path)) == expected
+    err = capsys.readouterr().err
+    if message:
+        assert message in err
+    if rerun_stamp != "20261201_000000":
+        assert "20261201_000000" not in err  # the first run's summary is never cited
+
+
+def test_the_printed_collect_command_round_trips_through_a_shell(monkeypatch, tmp_path, capsys):
+    """The --case-filter values hold spaces, quotes and brackets, and the output root may
+    hold spaces: the printed command, run from any directory, is the command the CLI ran."""
+    from collector.op_plans import plan
+
+    mod = _import_module(monkeypatch)
+    selected = mod._cli_rows(plan("qwen38_module", "sglang", 100).rows, _cli_args(phase="generation", tp_size=1))
+    output_root = str(tmp_path / "out dir's root")
+    ran = []
+    monkeypatch.setattr(
+        mod.subprocess, "run", lambda cmd, **_kwargs: ran.append(cmd) or types.SimpleNamespace(returncode=3)
+    )
+    assert mod._collect_rows(selected, output_root) == 3
+    (line,) = [line for line in capsys.readouterr().out.splitlines() if "collect.py command" in line]
+    shell = line.split("collect.py command: ", 1)[1]
+    assert shlex.split(shell) == ["cd", output_root, "&&", *ran[0]]
+    assert any("[" in arg and "'" in arg and " " in arg for arg in ran[0])
 
 
 def test_a_cli_collection_takes_no_device(monkeypatch):
