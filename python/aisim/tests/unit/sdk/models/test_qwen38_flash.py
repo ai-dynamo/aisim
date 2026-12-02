@@ -215,6 +215,7 @@ def test_mtp_target_verify_gdn_ops_carry_the_width_and_verify_lane(checkpoint):
         tp=2,
         nextn=3,
         linear_attention_decode_backend="flashinfer",
+        linear_attention_prefill_backend="flashinfer",
         linear_attention_verify_backend="triton",
         linear_attention_replayssm_spec=True,
     )
@@ -229,10 +230,13 @@ def test_mtp_target_verify_gdn_ops_carry_the_width_and_verify_lane(checkpoint):
             draft_tokens=4,
             linear_attention_verify_backend="triton",
             linear_attention_replayssm_spec=True,
+            linear_attention_prefill_backend="flashinfer",
         )
     assert {(op["phase"], op["draft_tokens"]) for op in decode.values()} == {("generation", 0)}
-    # Prefill GDN ops are the same with and without MTP; the draft runs no GDN layer.
-    assert _gdn_specs(mtp.context_ops) == _gdn_specs(plain.context_ops)
+    # Prefill GDN ops differ only by their lane; the draft runs no GDN layer.
+    assert _gdn_specs(mtp.context_ops) == {
+        name: dict(op, linear_attention_backend="flashinfer") for name, op in _gdn_specs(plain.context_ops).items()
+    }
     assert not any(name.startswith("draft_") for name in _gdn_specs([*mtp.context_ops, *mtp.generation_ops]))
     (recurrence,) = [op for op in mtp.generation_ops if op._name == "generation_gdn_recurrence"]
     assert (recurrence._phase, recurrence._draft_tokens) == ("verify", 4)

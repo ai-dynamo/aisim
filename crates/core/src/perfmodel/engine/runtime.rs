@@ -5813,6 +5813,7 @@ pub(crate) mod tests {
                 draft_tokens: 0,
                 linear_attention_verify_backend: None,
                 linear_attention_replayssm_spec: false,
+                linear_attention_prefill_backend: None,
             })
         };
         let decode = "fused_sigmoid_gating_delta_rule_update";
@@ -5899,6 +5900,7 @@ pub(crate) mod tests {
             draft_tokens: 4,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         };
         let recurrence = "fused_sigmoid_gating_delta_rule_update";
         let error_text = |result: Result<Engine, AicError>| match result {
@@ -5976,6 +5978,7 @@ pub(crate) mod tests {
                 draft_tokens: 0,
                 linear_attention_verify_backend: None,
                 linear_attention_replayssm_spec: false,
+                linear_attention_prefill_backend: None,
             })
         };
         let scan = |dtype: &str| gdn("context", "chunk_gated_delta_rule", dtype);

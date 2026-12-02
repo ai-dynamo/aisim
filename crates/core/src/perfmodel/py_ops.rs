@@ -2940,7 +2940,7 @@ impl PyGDNKernel {
     const _ENGINE_QUERY_SHAPE: &'static str = "module";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, mamba_ssm_dtype=String::from("float32"), *, linear_attention_backend=None, draft_tokens=0, linear_attention_verify_backend=None, linear_attention_replayssm_spec=false))]
+    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, mamba_ssm_dtype=String::from("float32"), *, linear_attention_backend=None, draft_tokens=0, linear_attention_verify_backend=None, linear_attention_replayssm_spec=false, linear_attention_prefill_backend=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -2959,6 +2959,7 @@ impl PyGDNKernel {
         draft_tokens: u32,
         linear_attention_verify_backend: Option<String>,
         linear_attention_replayssm_spec: bool,
+        linear_attention_prefill_backend: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
         cp_audit_gate("GDNKernel", false, seq_split)?;
         let inner = Op::Gdn(crate::operators::GdnOp {
@@ -2977,6 +2978,7 @@ impl PyGDNKernel {
             draft_tokens,
             linear_attention_verify_backend,
             linear_attention_replayssm_spec,
+            linear_attention_prefill_backend,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyGDNKernel))
     }
@@ -3013,6 +3015,10 @@ impl PyGDNKernel {
         kwargs.set_item(
             "linear_attention_replayssm_spec",
             o.linear_attention_replayssm_spec,
+        )?;
+        kwargs.set_item(
+            "linear_attention_prefill_backend",
+            o.linear_attention_prefill_backend.clone(),
         )?;
         Ok((args, kwargs))
     }
@@ -3090,6 +3096,15 @@ impl PyGDNKernel {
     #[getter(_linear_attention_replayssm_spec)]
     fn linear_attention_replayssm_spec(slf: PyRef<'_, Self>) -> PyResult<bool> {
         Ok(slf.as_super().gdn()?.linear_attention_replayssm_spec)
+    }
+
+    #[getter(_linear_attention_prefill_backend)]
+    fn linear_attention_prefill_backend(slf: PyRef<'_, Self>) -> PyResult<Option<String>> {
+        Ok(slf
+            .as_super()
+            .gdn()?
+            .linear_attention_prefill_backend
+            .clone())
     }
 }
 

@@ -117,7 +117,13 @@ describe. The serving configurations resolve as follows:
 | `h200_sxm` | 4 | FP32 | `--linear-attn-decode-backend flashinfer` | `flashinfer_gated_delta_rule_mtp` and `fused_qkv_split_gdn_prefill` |
 
 Set `linear_attention_decode_backend`, `linear_attention_verify_backend` and
-`linear_attention_replayssm_spec` to match. Rows exist for SGLang 0.5.23 on these
+`linear_attention_replayssm_spec` to match, and `linear_attention_prefill_backend`
+when the deployment passes `--linear-attn-prefill-backend`: an explicit
+FlashInfer verify beside a Triton decode verifies on FlashInfer only after a
+FlashInfer prefill, as in SGLang. Each verify convolution cell holds a
+`causal_conv1d_update` row per state dtype (the collector times it in each
+dtype's case); a BF16 deployment reads the BF16 row and an FP32 one the FP32 row,
+whatever their order in the table. Rows exist for SGLang 0.5.23 on these
 four systems, at 1-64 requests (SGLang's speculative CUDA-graph batch sizes),
 widths 3 and 4 (`nextn` 2 and 3) and 16, 8 and 4 key heads (TP1, TP2, TP4). Other
 batches and widths are interpolated or held at the nearest measured utilization.

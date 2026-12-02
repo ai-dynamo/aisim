@@ -138,8 +138,9 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   module variants and the Qwen38PrefillHost eager-prefill host floor. The
 //   same unreleased schema also gives `GdnOp` a
 //   tail-appended `linear_attention_backend` and, for the SGLang MTP
-//   target-verify phase, `draft_tokens`, `linear_attention_verify_backend`
-//   and `linear_attention_replayssm_spec` (positional bincode op-layout
+//   target-verify phase, `draft_tokens`, `linear_attention_verify_backend`,
+//   `linear_attention_replayssm_spec` and `linear_attention_prefill_backend`
+//   (positional bincode op-layout
 //   changes; the serde defaults cover JSON only) and `EngineConfig` the
 //   engine-wide SGLang `linear_attention_prefill_backend`,
 //   `linear_attention_decode_backend`, `linear_attention_verify_backend` and
