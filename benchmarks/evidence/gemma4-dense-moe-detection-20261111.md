@@ -12,7 +12,7 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `460ec672a`, the review-round commit on top of the
+The current code head is `a8addf89f`, the review-round commit on top of the
 rebase of this branch onto `origin/main` `cb1273334`. It contains the
 omitted-MoE-pair rejection, the single-dimension fallback resolution, the
 pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
@@ -51,7 +51,7 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `460ec672a`, the review-round commit on the rebase of
+The current code head is `a8addf89f`, the review-round commit on the rebase of
 this branch directly onto `origin/main` `cb1273334`; no merge commit remains.
 The pre-rebase history included three merges of `main` (`24d06d418`,
 `1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
@@ -292,9 +292,20 @@ count is routed (`test_raw_routed_probe_applies_the_gpt_oss_expert_default`,
 `test_estimate_kv_cache_rejects_an_omitted_pair_for_a_gpt_oss_wrapper`). Both
 capacity pages now state the dense Gemma 4 `moe_ep_size` exception.
 
+`a8addf89f` closes the parser gap for the other direction. A checkpoint that
+sets `text_config.enable_moe_block` to true but omits both expert counts used
+to normalize to `0` and classify dense, so the routed expert work it declares
+was priced away without an error. The parser now rejects that shape before the
+normalization (`test_gemma4_enabled_moe_block_without_routed_experts_raises`,
+`test_gemma4_enabled_moe_block_with_zero_routed_experts_raises`). Dense
+checkpoints keep `enable_moe_block` false and classify dense
+(`test_gemma4_disabled_moe_block_without_routed_experts_stays_dense`), and a
+malformed or one-sided value still reaches the classifier's existing type and
+consistency diagnostics.
+
 ### Verification at the current head
 
-Local runs at `460ec672a`, after rebasing the branch onto `origin/main`
+Local runs at `a8addf89f`, after rebasing the branch onto `origin/main`
 `cb1273334`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
@@ -318,15 +329,15 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `460ec672a` | 2,064 passed, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `460ec672a` | 486 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `460ec672a` | 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `460ec672a` | 1,498 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `460ec672a` | 6 passed; no skips |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, enabled-MoE-block-without-routing, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `a8addf89f` | 2,069 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `a8addf89f` | 486 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `a8addf89f` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `a8addf89f` | 1,498 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `a8addf89f` | 6 passed; no skips |
 | `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
 The pytest row is this command, run from the repository root at
-`460ec672a`:
+`a8addf89f`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -350,10 +361,11 @@ kept as historical context for its own SHA.
 
 The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
 because main added tests during the rebase. The pytest total is above the 1,999
-recorded at `0f061a6c2` because these commits add sixteen tests and one routed
-parametrization and the rebase brought main's newer tests. These are local
-results. The only commit after `460ec672a` updates this document. **No Full CI
-run exists for this branch**; admission remains with the maintainer.
+recorded at `0f061a6c2` because these commits add twenty-one tests and one
+routed parametrization and the rebase brought main's newer tests. These are
+local results. The only commit after `a8addf89f` updates this document. **No
+Full CI run exists for this branch**; admission remains with the
+maintainer.
 
 ### Support-matrix artifacts at the current head
 
@@ -510,10 +522,10 @@ pair. The bundled checkpoints pin that pair:
 All three declare `architectures=["Gemma4ForConditionalGeneration"]` and
 `model_type="gemma4"`, so the architecture alone cannot separate dense from
 routed. The configs also carry `text_config.enable_moe_block` (`false` dense,
-`true` routed), but no Python or Rust source reads that key; it appears only in
-a `gemma4.py` docstring. The parsed `num_experts`/`top_k_experts` fields that
-`check_is_moe()` uses are therefore the only dense/routed signal the model build
-consumes.
+`true` routed). The parser now reads that flag to reject an enabled block with
+no routed expert routing, and the Gemma 4 adapter validation also reads it; the
+parsed `num_experts`/`top_k_experts` pair remains the dense/routed signal that
+`check_is_moe()` and the model build price.
 
 The blob hashes are identical on `origin/main` (`f85518b36` and the current base
 `0809faae9`); this branch does not modify the bundled configs.
