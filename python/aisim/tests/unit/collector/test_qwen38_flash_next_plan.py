@@ -12,7 +12,7 @@ from collector import skips
 from collector.case_generator import get_common_gdn_test_cases
 from collector.framework_manifest import resolve_op_runtime
 from collector.op_catalog import family_for_perf_file, load_family_map
-from collector.op_plans import OP_PLANS, plan, qwen38_qsa_verify_coverage
+from collector.op_plans import OP_PLANS, plan
 from collector.registry_types import PerfFile
 
 pytestmark = pytest.mark.unit
@@ -361,26 +361,36 @@ def _module_cases(sm=100, backend="sglang"):
     return plan("qwen38_module", backend, sm).cases
 
 
-def _verify_plan(sm=100):
-    """The plan with the opt-in QSA verify points (collect_qwen38_module --phase verify)."""
-    with qwen38_qsa_verify_coverage():
-        return plan("qwen38_module", "sglang", sm)
+# The skips.py entry that leaves the QSA verify cases out until a GPU smoke passes.
+VERIFY_SKIP = {"backend": "sglang", "op": "qwen38_module", "phase": "verify"}
 
 
-# Opt-in verify cases per SM: TP 1, 2, 4 x KV bfloat16, fp8 x indexer bfloat16, fp8_e4m3 x
-# 16 batches x 7 contexts; FP8 KV leaves at SM80/86 (no FP8 tensor cores) and the FP8 indexer
-# where SGLang refuses it (collector/skips.py).
-OPT_IN_VERIFY_CASES = {80: 3 * 1 * 1 * 112, 89: 3 * 2 * 1 * 112, 90: 1344, 100: 1344, 103: 1344, 120: 3 * 2 * 1 * 112}
+def _verify_plan(monkeypatch, sm=100):
+    """The plan without the verify skips.py entry (the plan a new approval would restore),
+    for the tests of the declared verify points. It stays patched for the rest of the test."""
+    monkeypatch.setattr(skips, "SKIPS", [entry for entry in skips.SKIPS if entry != VERIFY_SKIP])
+    return plan("qwen38_module", "sglang", sm)
 
 
-@pytest.mark.parametrize("sm", sorted(OPT_IN_VERIFY_CASES))
-def test_the_default_plan_holds_no_qsa_verify_case(sm):
-    """Verify points are opt-in until the consumer prices them and the GPU smoke passes:
-    a full collection (collect.py, the getter) plans none, on every backend."""
-    for backend in ("sglang", "trtllm", "vllm"):
-        assert "verify" not in {case.phase for case in _module_cases(sm, backend)}
-    assert "verify" not in {case.phase for case in OP_PLANS["qwen38_module"].expand()}
-    assert len([case for case in _verify_plan(sm).cases if case.phase == "verify"]) == OPT_IN_VERIFY_CASES[sm]
+# Verify cases the entry leaves out per SM: TP 1, 2, 4 x KV bfloat16, fp8 x indexer bfloat16,
+# fp8_e4m3 x 16 batches x 7 contexts. Earlier entries already leave FP8 KV out at SM80/86 and
+# the FP8 indexer where SGLang refuses it, so those cases count under them.
+SKIPPED_VERIFY_CASES = {80: 3 * 1 * 1 * 112, 89: 3 * 2 * 1 * 112, 90: 1344, 100: 1344, 103: 1344, 120: 3 * 2 * 1 * 112}
+
+
+@pytest.mark.parametrize("sm", sorted(SKIPPED_VERIFY_CASES))
+def test_skips_leave_the_qsa_verify_cases_out_and_count_them(monkeypatch, sm):
+    """A full collection plans no verify case: the expansion declares them, and the skips.py
+    entry leaves them out, counted under it (--plan-only's removed regions)."""
+    assert VERIFY_SKIP in skips.SKIPS
+    assert "verify" in {case.phase for case in OP_PLANS["qwen38_module"].expand()}
+    op_plan = plan("qwen38_module", "sglang", sm)
+    assert "verify" not in {case.phase for case in op_plan.cases}
+    (region,) = [region for region in op_plan.removed if region.reason == repr(VERIFY_SKIP)]
+    assert (region.region, region.cases) == ("phase=verify", SKIPPED_VERIFY_CASES[sm])
+    # Without the entry the plan would hold them, and nothing else changes.
+    restored = _verify_plan(monkeypatch, sm)
+    assert [case for case in restored.cases if case.phase != "verify"] == op_plan.cases
 
 
 def test_qwen38_module_plans_only_the_declared_checkpoint():
@@ -419,17 +429,17 @@ VERIFY_KV_LENGTHS = (16384, 32768, 65536, 98304, 131072, 196608, 262144)
 
 
 @pytest.mark.parametrize("sm", [90, 100, 103])
-def test_qsa_verify_cases_time_every_request_count_to_16_at_each_context(sm):
-    verify = [case for case in _verify_plan(sm).cases if case.phase == "verify"]
-    assert {case.component for case in verify} == {"qsa"}
-    assert {case.role for case in verify} == {"target"}
-    by_key = Counter((case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in verify)
-    # Every TP shard, KV dtype and indexer dtype the decode rows declare, 16 x 7 points each.
+def test_qsa_verify_cases_time_every_request_count_to_16_at_each_context(monkeypatch, sm):
     decode_keys = {
         (case.tp_size, case.kv_cache_dtype, case.indexer_dtype)
         for case in _module_cases(sm)
         if (case.component, case.phase) == ("qsa", "generation")
     }
+    verify = [case for case in _verify_plan(monkeypatch, sm).cases if case.phase == "verify"]
+    assert {case.component for case in verify} == {"qsa"}
+    assert {case.role for case in verify} == {"target"}
+    by_key = Counter((case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in verify)
+    # Every TP shard, KV dtype and indexer dtype the decode rows declare, 16 x 7 points each.
     assert set(by_key) == decode_keys
     assert {tp for tp, _kv, _indexer in by_key} == {1, 2, 4}
     assert set(by_key.values()) == {16 * 7}
@@ -443,8 +453,8 @@ def test_qsa_verify_cases_time_every_request_count_to_16_at_each_context(sm):
         assert points == {(batch, x - 4, x) for batch in VERIFY_BATCHES for x in VERIFY_KV_LENGTHS}
 
 
-def test_qsa_verify_cases_are_distinct_from_decode_cases_and_unique():
-    cases = _verify_plan().cases
+def test_qsa_verify_cases_are_distinct_from_decode_cases_and_unique(monkeypatch):
+    cases = _verify_plan(monkeypatch).cases
     assert len(cases) == len(set(cases)) == len({str(case) for case in cases})
     # The persisted key of a verify row: (tp, dtypes, requests, q_len, x), one case each.
     verify_keys = Counter(
@@ -468,15 +478,14 @@ def _without_verify(sweep):
 def test_verify_declarations_leave_the_prefill_decode_and_ple_plan_unchanged(monkeypatch, sm):
     import collector.op_plans as op_plans
 
-    with_verify = _verify_plan(sm)
-    # The opt-in only adds the verify points: the default plan is the rest of it, unchanged.
+    # The skip leaves out only the verify points: the plan is the rest of the unskipped one.
     default = plan("qwen38_module", "sglang", sm)
+    with_verify = _verify_plan(monkeypatch, sm)
     assert [case for case in with_verify.cases if case.phase != "verify"] == default.cases
     assert [row for row in with_verify.rows if row[1] != "verify"] == default.rows
     declared = op_plans.get_base_common_case_values
     monkeypatch.setattr(op_plans, "get_base_common_case_values", lambda op: _without_verify(declared(op)))
-    with qwen38_qsa_verify_coverage():
-        without_verify = plan("qwen38_module", "sglang", sm)
+    without_verify = plan("qwen38_module", "sglang", sm)
 
     assert not [case for case in without_verify.cases if case.phase == "verify"]
     assert [case for case in with_verify.cases if case.phase != "verify"] == without_verify.cases
@@ -486,7 +495,7 @@ def test_verify_declarations_leave_the_prefill_decode_and_ple_plan_unchanged(mon
 def test_sglang_verify_rows_hold_one_draft_width_each(monkeypatch):
     import collector.op_plans as op_plans
 
-    rows = [row for row in _verify_plan(100).rows if row[1] == "verify"]
+    rows = [row for row in _verify_plan(monkeypatch, 100).rows if row[1] == "verify"]
     assert len(rows) == 3 * 2 * 2
     for row in rows:
         assert {x - prefix for _batch, prefix, x in row[8]} == {4}
@@ -498,7 +507,7 @@ def test_sglang_verify_rows_hold_one_draft_width_each(monkeypatch):
         "get_base_common_case_values",
         lambda op: {**declared(op), "qsa_verify_query_lengths": [3, 4]},
     )
-    rows = [row for row in _verify_plan(100).rows if row[1] == "verify"]
+    rows = [row for row in _verify_plan(monkeypatch, 100).rows if row[1] == "verify"]
     assert len(rows) == 2 * 3 * 2 * 2
     assert sorted(len({x - prefix for _batch, prefix, x in row[8]}) for row in rows) == [1] * len(rows)
 
@@ -525,8 +534,8 @@ def test_fp8_indexer_cases_run_only_where_sglang_accepts_them(sm, fp8_indexer):
     assert ("fp8_e4m3" in dtypes) == fp8_indexer
 
 
-def test_sglang_rows_time_every_case_once_on_one_build_per_key():
-    op_plan = _verify_plan(100)
+def test_sglang_rows_time_every_case_once_on_one_build_per_key(monkeypatch):
+    op_plan = _verify_plan(monkeypatch, 100)
     rows = op_plan.rows
     points = Counter()
     for component, phase, role, tp, kv, indexer, ple, model, row_points in rows:

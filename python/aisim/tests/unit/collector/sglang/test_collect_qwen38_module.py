@@ -598,16 +598,29 @@ def _cli_args(**overrides):
     return types.SimpleNamespace(**{**args, **overrides})
 
 
-def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
+def test_cli_runs_no_qsa_verify_case_while_skips_leave_them_out(monkeypatch):
     from collector.op_plans import plan
 
     mod = _import_module(monkeypatch)
-    # Verify points are opt-in: the default plan (a full collection) holds none, and
-    # --phase verify plans them.
-    assert "verify" not in {row[1] for row in plan("qwen38_module", "sglang", 103).rows}
-    assert mod._cli_plan_rows("generation", 103) == plan("qwen38_module", "sglang", 103).rows
-    rows = mod._cli_plan_rows("verify", 103)
-    assert "verify" not in {row[1] for row in plan("qwen38_module", "sglang", 103).rows}
+    rows = plan("qwen38_module", "sglang", 103).rows
+    assert "verify" not in {row[1] for row in rows}
+    # The CLI selects from the plan, so it cannot time a skipped case, --points or not.
+    for points in (None, ["8,118780,118784"]):
+        with pytest.raises(ValueError, match="no qsa verify plan row matches; collector/skips.py"):
+            mod._cli_rows(
+                rows, _cli_args(tp_size=1, kv_cache_dtype="bfloat16", indexer_dtype="bfloat16", points=points)
+            )
+
+
+def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
+    from collector import skips
+    from collector.op_plans import plan
+
+    mod = _import_module(monkeypatch)
+    # The verify rows as the plan would hold them without their skips.py entry.
+    verify_skip = {"backend": "sglang", "op": "qwen38_module", "phase": "verify"}
+    monkeypatch.setattr(skips, "SKIPS", [entry for entry in skips.SKIPS if entry != verify_skip])
+    rows = plan("qwen38_module", "sglang", 103).rows
     # An alias of the declared checkpoint selects the declared module rows.
     selected = mod._cli_rows(
         rows,
