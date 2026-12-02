@@ -54,7 +54,7 @@ pub use config::{
     G2Scope, G3OffloadConfig, G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config,
     KvcrLocalG2Policy, NativeHostOffloadConfig, NextnAcceptanceSampling, PassLaunchConfig,
     PreemptionMode, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
-    SglangMambaCacheConfig, SglangOverlapFirstTokenConfig, SglangSchedulePolicy,
+    SglangMambaCacheConfig, SglangOverlapOutputReleaseConfig, SglangSchedulePolicy,
     SlidingWindowStateConfig, SparseKvOffloadConfig, SpecStateMode, StateCacheConfig,
     TrtllmCapacityPolicy, TrtllmConfig, TrtllmHybridSnapshotConfig, WorkerType,
 };

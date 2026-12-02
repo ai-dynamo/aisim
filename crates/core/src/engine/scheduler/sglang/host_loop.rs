@@ -41,7 +41,7 @@
 //! prefill's forward ends, which would move the observation of the previous
 //! forward, and the next selection, to that end. The blocking line is not
 //! identified and was not measured on the deployments this loop serves, so the
-//! loop keeps its assumption; `sglang.overlap_first_token`, which models the
+//! loop keeps its assumption; `sglang.overlap_output_release`, which models the
 //! blocking for the non-host-loop pass, rejects `host_loop`.
 
 use std::collections::VecDeque;

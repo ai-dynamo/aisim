@@ -30,7 +30,7 @@ use crate::engine::{
     Admission, AttentionDpBalanceConfig, Backend, Command, CommandEffects, CommandResult,
     EngineConfig, ForwardPassMetrics, HandoffId, HostOffloadObserver, IterationMs, KvHintSource,
     LifecycleEvent, Metrics, Output, PassCompletionEffects, PassStartEffects, PendingPass,
-    PreemptionMode, RankWork, Request, SglangOverlapFirstTokenConfig, TimingModel,
+    PreemptionMode, RankWork, Request, SglangOverlapOutputReleaseConfig, TimingModel,
     TransferTimingMode, WorkerType, predict_group_iteration_ms,
 };
 
@@ -96,8 +96,8 @@ pub struct SchedulerRank {
     /// Outputs the engine loop has not returned yet: vLLM `launch`, or the
     /// results SGLang's overlap loop has not processed yet.
     held_outputs: Option<HeldOutputs>,
-    /// SGLang `overlap_first_token`; `None` holds outputs for vLLM `launch`.
-    sglang_overlap: Option<SglangOverlapFirstTokenConfig>,
+    /// SGLang `overlap_output_release`; `None` holds outputs for vLLM `launch`.
+    sglang_overlap: Option<SglangOverlapOutputReleaseConfig>,
     /// Whether the last resolved pass ran a prefill forward. Until the next
     /// pass resolves, it also describes the outputs held in `latest`.
     pass_prefilled: bool,
@@ -107,7 +107,7 @@ pub struct SchedulerRank {
 /// vLLM's engine loop returns a pass's outputs only after it launches the
 /// next pass (`launch`), which may be after the pass ends. SGLang's overlap
 /// loop processes a pass's result only after it has run the next batch
-/// (`overlap_first_token`).
+/// (`overlap_output_release`).
 #[derive(Default)]
 struct HeldOutputs {
     /// The latest pass's end and outputs, until the next pass is formed.
@@ -167,7 +167,7 @@ impl SchedulerRank {
     /// leave with their pass.
     fn hold_sglang_outputs(
         &mut self,
-        overlap: SglangOverlapFirstTokenConfig,
+        overlap: SglangOverlapOutputReleaseConfig,
         outputs: &mut Vec<Output>,
         end_ms: f64,
     ) {
@@ -402,9 +402,10 @@ impl SchedulerRank {
             prefill_schedule_interval,
             throttle_prefills: false,
             attention_dp_balance: config.attention_dp_balance,
-            held_outputs: (config.launch.is_some() || config.sglang.overlap_first_token.is_some())
-                .then(HeldOutputs::default),
-            sglang_overlap: config.sglang.overlap_first_token,
+            held_outputs: (config.launch.is_some()
+                || config.sglang.overlap_output_release.is_some())
+            .then(HeldOutputs::default),
+            sglang_overlap: config.sglang.overlap_output_release,
             pass_prefilled: false,
             afd_request_kv_capacity: None,
         })
@@ -2630,11 +2631,11 @@ mod tests {
         assert!(returned.iter().all(|output| output.request_id != c));
     }
 
-    // SGLang `overlap_first_token`: fixed 100 ms prefill and 10 ms decode
+    // SGLang `overlap_output_release`: fixed 100 ms prefill and 10 ms decode
     // passes. Scenarios are independently authored from the overlap loop's
     // documented behavior (v0.5.23 `scheduler.py:2061-2156`); no SGLang code
     // or test is copied.
-    fn overlap_rank(overlap: Option<SglangOverlapFirstTokenConfig>) -> SchedulerRank {
+    fn overlap_rank(overlap: Option<SglangOverlapOutputReleaseConfig>) -> SchedulerRank {
         let config = EngineConfig {
             backend: Backend::Sglang,
             num_gpu_blocks: 64,
@@ -2643,7 +2644,7 @@ mod tests {
             max_num_batched_tokens: 64,
             sglang: crate::engine::SglangConfig {
                 chunked_prefill_size: 64,
-                overlap_first_token: overlap,
+                overlap_output_release: overlap,
                 ..Default::default()
             },
             timing_model: TimingModelConfig::Fixed {
@@ -2670,8 +2671,8 @@ mod tests {
         result_processing_ms: f64,
         decode_result_processing_ms: Option<f64>,
         disable: bool,
-    ) -> Option<SglangOverlapFirstTokenConfig> {
-        Some(SglangOverlapFirstTokenConfig {
+    ) -> Option<SglangOverlapOutputReleaseConfig> {
+        Some(SglangOverlapOutputReleaseConfig {
             result_processing_ms,
             decode_result_processing_ms,
             disable_consecutive_prefill_overlap: disable,
@@ -2994,7 +2995,7 @@ mod tests {
             sglang: crate::engine::SglangConfig {
                 chunked_prefill_size: 32,
                 schedule_conservativeness: 0.3,
-                overlap_first_token: overlap(2.0, Some(3.0), false),
+                overlap_output_release: overlap(2.0, Some(3.0), false),
                 ..Default::default()
             },
             timing_model: TimingModelConfig::Fixed {
