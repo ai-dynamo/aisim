@@ -80,6 +80,8 @@ CONSUMED_ARGS = frozenset(
 )
 # The dtype the worker allocated its KV pools with (torch name) -> the engine's KV precision. Only these are mapped.
 KV_DTYPE_MODES = {"bfloat16": "bfloat16", "float8_e4m3fn": "fp8"}
+PREFILL_GRAPH_BACKENDS = frozenset({"breakable", "full", "disabled"})
+PREFILL_GRAPH_DEFAULT = "SGLang v0.5.23 CUDA default (cuda_graph_config.py:119-123)"
 KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
 HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
 # The worker's host pools (KV, Mamba state, indexer) must add up to the configured host size within this fraction.
@@ -449,6 +451,24 @@ def silicon_observations(point):
     return rows
 
 
+def prefill_graph_backend(recipe):
+    """The SGLang prefill CUDA-graph backend a recipe selects, and where the value comes from.
+
+    An explicit ``cuda-graph-backend-prefill`` wins. Otherwise ``disable-cuda-graph`` or ``disable-prefill-cuda-graph``
+    selects ``disabled``. With none of them SGLang v0.5.23 on CUDA resolves the setting to ``breakable``, which the
+    source names so a point that did not set it is not mistaken for one that did.
+    """
+    explicit = recipe.get("cuda-graph-backend-prefill")
+    if explicit is not None:
+        if explicit not in PREFILL_GRAPH_BACKENDS:
+            raise ValueError(f"Unsupported cuda-graph-backend-prefill {explicit!r}: expected one of breakable, full, disabled")
+        return explicit, "recipe cuda-graph-backend-prefill"
+    for flag in ("disable-cuda-graph", "disable-prefill-cuda-graph"):
+        if recipe.get(flag) is True:
+            return "disabled", f"recipe {flag}"
+    return "breakable", PREFILL_GRAPH_DEFAULT
+
+
 def not_modeled(workload):
     """Resolved server settings no mapping consumes, with their values, for the report."""
     effective = workload["server"]["effective"]
@@ -573,6 +593,7 @@ def replay_config(
         "fallback_policy": "deny",
         "estimator_config": {"correction": {"enabled": False}},
         "context_length": context_length,
+        "cuda_graph_backend_prefill": prefill_graph_backend(server["args"])[0],
         # The silicon's KV precision is explicit: AISim would otherwise infer FP8 for every quantized checkpoint.
         "kvcache_quant_mode": KV_DTYPE_MODES[server["effective"]["kv_cache"]["allocated_dtype"]],
         "nextn": 0,
@@ -844,6 +865,9 @@ def run_point(
         "replay_corpus": replay_corpus,
         "engine_overrides": engine_overrides or {},
         "serving_host_cpu": config.get("serving_host_cpu"),
+        "prefill_graph_backend": dict(
+            zip(("value", "source"), prefill_graph_backend(point["workload"]["server"]["args"]), strict=True)
+        ),
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},

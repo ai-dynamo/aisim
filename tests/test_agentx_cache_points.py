@@ -302,6 +302,7 @@ def test_replay_config_maps_the_resolved_settings(tmp_path):
     assert (engine["backend_version"], result["prediction_database_version"]) == ("0.5.23", "0.5.23")
     assert engine["context_length"] == 262144
     assert engine["nextn"] == 3 and engine["nextn_accepted"] == pytest.approx(1.32)
+    assert engine["cuda_graph_backend_prefill"] == "breakable"
     worker = engine["workers"]["aggregated"]
     assert worker["parallelism"] == {"tensor": 2, "moe_tensor": 1, "moe_expert": 2, "attention_data": 1, "replicas": 1}
     assert worker["kv_cache"] == {
@@ -484,6 +485,8 @@ def test_replay_config_follows_the_reviewed_glm_policy_for_the_same_facts(tmp_pa
         config_["engine"]["backend_version"] = "x"
     assert actual.pop("op_data_probe") is None
     assert actual["engine"].pop("kvcache_quant_mode") == "bfloat16"
+    # The recipe names no prefill graph backend, so the mapping states SGLang's default; the legacy bundle has no field.
+    assert actual["engine"].pop("cuda_graph_backend_prefill") == "breakable"
     # Cache points select the measured client instead of the legacy bundle's default.
     assert actual["traffic"]["source"].pop("client") == "agentx"
     assert actual["engine"].pop("nextn_accepted") == pytest.approx(expected["engine"].pop("nextn_accepted"))
@@ -547,6 +550,38 @@ def hicache_changes():
             "host_indexer_gb": 7.47,
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("recipe", "value", "source"),
+    [
+        ({}, "breakable", cache.PREFILL_GRAPH_DEFAULT),
+        ({"disable-cuda-graph": False}, "breakable", cache.PREFILL_GRAPH_DEFAULT),
+        ({"cuda-graph-backend-prefill": "breakable"}, "breakable", "recipe cuda-graph-backend-prefill"),
+        ({"cuda-graph-backend-prefill": "full"}, "full", "recipe cuda-graph-backend-prefill"),
+        ({"cuda-graph-backend-prefill": "disabled"}, "disabled", "recipe cuda-graph-backend-prefill"),
+        ({"disable-cuda-graph": True}, "disabled", "recipe disable-cuda-graph"),
+        ({"disable-prefill-cuda-graph": True}, "disabled", "recipe disable-prefill-cuda-graph"),
+        # An explicit backend wins over a disable flag.
+        ({"cuda-graph-backend-prefill": "full", "disable-cuda-graph": True}, "full", "recipe cuda-graph-backend-prefill"),
+    ],
+)
+def test_the_prefill_graph_backend_follows_the_recipe_and_names_its_source(tmp_path, recipe, value, source):
+    assert cache.prefill_graph_backend(recipe) == (value, source)
+    point = loaded(tmp_path)
+    point["workload"]["server"]["args"] = {**point["workload"]["server"]["args"], **recipe}
+    assert config(point)["engine"]["cuda_graph_backend_prefill"] == value
+
+
+@pytest.mark.parametrize("value", ["eager", "", "Breakable", True, 1])
+def test_an_unknown_prefill_graph_backend_is_refused(tmp_path, value):
+    with pytest.raises(ValueError, match="cuda-graph-backend-prefill"):
+        cache.prefill_graph_backend({"cuda-graph-backend-prefill": value})
+
+
+def test_the_prefill_graph_backend_may_not_be_overridden_by_an_engine_override(tmp_path):
+    with pytest.raises(ValueError, match="cuda_graph_backend_prefill"):
+        config(loaded(tmp_path), engine_overrides={"cuda_graph_backend_prefill": "full"})
 
 
 def test_a_hicache_point_maps_the_host_kv_pool_the_worker_allocated(tmp_path):
@@ -962,6 +997,7 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
         result["per_request_errors"]["ttft_ms"]["n"] == 3 and result["per_request_errors"]["tpot_ms"]["se"] is not None
     )
     assert result["not_modeled"] == {"mamba_ssm_dtype": "float32"}
+    assert result["prefill_graph_backend"] == {"value": "breakable", "source": cache.PREFILL_GRAPH_DEFAULT}
     assert result["pins"]["cache"] == {
         "repository": cache.CACHE_REPO,
         "revision": REVISION,
