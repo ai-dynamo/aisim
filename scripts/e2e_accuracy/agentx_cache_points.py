@@ -110,6 +110,9 @@ PREFILL_DELAYER_FLAGS = {
     "prefill-delayer-queue-min-ratio": "queue_min_ratio",
     "prefill-delayer-max-delay-ms": "max_delay_ms",
 }
+SCHEDULE_POLICY_DEFAULT = "no recipe flag: SGLang default fcfs (arg_groups/fields/schedule.py:86-102)"
+# Recipe --schedule-policy values the replay models -> workers.<role>.scheduler.schedule_policy.
+SCHEDULE_POLICIES = {"fcfs": "fcfs", "shortest-prefill-first": "shortest_prefill_first"}
 VERIFY_BACKEND_DEFAULT = "no recipe flag: the verify lane is unset (SGLang default)"
 # Requested recipe flags the mapping reads itself (prefill_graph_backend, scheduler_recv_interval,
 # prefill_decode_interval, linear_attention_verify_backend, the Mamba checkpoint settings, the model name fallback).
@@ -125,6 +128,7 @@ RECIPE_FLAGS_READ = frozenset(
         "linear-attn-verify-backend",
         "mamba-track-interval",
         "mamba-max-states-per-path",
+        "schedule-policy",
     }
 )
 # Recipe flags whose resolved setting the worker records under another name.
@@ -640,6 +644,20 @@ def prefill_admission(recipe, env=None):
     return fields, ("recipe " + ", ".join(sorted(flags))) if flags else ADMISSION_DEFAULT
 
 
+def schedule_policy(recipe):
+    """The SGLang ``--schedule-policy`` a recipe sets, as ``workers.aggregated.scheduler.schedule_policy``, and its source.
+
+    A recipe without the flag runs SGLang's first-come-first-served default and adds no field; a policy the replay
+    does not model is refused.
+    """
+    value = recipe.get("schedule-policy")
+    if value is None:
+        return None, SCHEDULE_POLICY_DEFAULT
+    if value not in SCHEDULE_POLICIES:
+        raise ValueError(f"Unsupported schedule-policy {value!r}: expected one of {', '.join(SCHEDULE_POLICIES)}")
+    return SCHEDULE_POLICIES[value], "recipe schedule-policy"
+
+
 def linear_attention_verify_backend(recipe):
     """The SGLang GDN verify backend a recipe sets (``--linear-attn-verify-backend``), and where the value comes from.
 
@@ -930,6 +948,7 @@ def replay_config(
                 "scheduler_recv_interval": scheduler_recv_interval(server["args"])[0],
                 "prefill_decode_interval": prefill_decode_interval(server["args"])[0],
                 **prefill_admission(server["args"], server.get("env_sglang"))[0],
+                **({"schedule_policy": policy} if (policy := schedule_policy(server["args"])[0]) is not None else {}),
             },
         }
     }
@@ -1176,6 +1195,9 @@ def run_point(
         ),
         "prefill_decode_interval": dict(
             zip(("value", "source"), prefill_decode_interval(point["workload"]["server"]["args"]), strict=True)
+        ),
+        "schedule_policy": dict(
+            zip(("value", "source"), schedule_policy(point["workload"]["server"]["args"]), strict=True)
         ),
         "mamba_cache": dict(zip(("value", "sources"), mamba, strict=True))
         if (mamba := mamba_cache_config(point_id, point["workload"]["server"])) is not None

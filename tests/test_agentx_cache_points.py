@@ -732,6 +732,30 @@ def test_the_prefill_decode_interval_follows_the_recipe_and_names_its_source(tmp
     assert config(point)["engine"]["workers"]["aggregated"]["scheduler"]["prefill_decode_interval"] == value
 
 
+@pytest.mark.parametrize(
+    ("recipe", "value", "source"),
+    [
+        ({}, None, cache.SCHEDULE_POLICY_DEFAULT),
+        ({"schedule-policy": "fcfs"}, "fcfs", "recipe schedule-policy"),
+        ({"schedule-policy": "shortest-prefill-first"}, "shortest_prefill_first", "recipe schedule-policy"),
+    ],
+)
+def test_the_schedule_policy_follows_the_recipe_and_names_its_source(tmp_path, recipe, value, source):
+    assert cache.schedule_policy(recipe) == (value, source)
+    point = loaded(tmp_path)
+    args = {k: v for k, v in point["workload"]["server"]["args"].items() if k != "schedule-policy"}
+    point["workload"]["server"]["args"] = {**args, **recipe}
+    scheduler = config(point)["engine"]["workers"]["aggregated"]["scheduler"]
+    assert scheduler.get("schedule_policy") == value
+    assert "schedule-policy" not in cache.not_modeled(point["workload"]).get("recipe_flags_not_modeled", {})
+
+
+@pytest.mark.parametrize("value", ["lpm", "random", "shortest_prefill_first", 1])
+def test_an_unmodeled_schedule_policy_is_refused(value):
+    with pytest.raises(ValueError, match="schedule-policy"):
+        cache.schedule_policy({"schedule-policy": value})
+
+
 @pytest.mark.parametrize("value", [-1, 1.5, "10", True, False])
 def test_an_invalid_prefill_decode_interval_is_refused(value):
     with pytest.raises(ValueError, match="prefill-decode-interval"):
@@ -1044,7 +1068,7 @@ def test_recipe_flags_the_resolved_settings_omit_and_no_mapping_reads_are_report
     point["workload"]["server"]["args"] = {
         **point["workload"]["server"]["args"],
         # Dropped before: the worker records no resolved value and no mapping reads them.
-        "schedule-policy": "shortest-prefill-first",
+        "stream-interval": 20,
         "strip-thinking-cache": True,
         "tokenizer-worker-num": 6,
         # Read by the mapping, recorded under another resolved name, or reported under the resolved name.
@@ -1055,7 +1079,7 @@ def test_recipe_flags_the_resolved_settings_omit_and_no_mapping_reads_are_report
     assert cache.not_modeled(point["workload"]) == {
         "mamba_ssm_dtype": "float32",
         "recipe_flags_not_modeled": {
-            "schedule-policy": "shortest-prefill-first",
+            "stream-interval": 20,
             "strip-thinking-cache": True,
             "tokenizer-worker-num": 6,
         },
@@ -1063,7 +1087,7 @@ def test_recipe_flags_the_resolved_settings_omit_and_no_mapping_reads_are_report
     # The tokenizer worker count is consumed only when the overrides lower the same count.
     lowered = {"tokenization": {"workers": 6, "per_input_token_us": 1.0}}
     assert cache.not_modeled(point["workload"], lowered)["recipe_flags_not_modeled"] == {
-        "schedule-policy": "shortest-prefill-first",
+        "stream-interval": 20,
         "strip-thinking-cache": True,
     }
     other = {"tokenization": {"workers": 1, "per_input_token_us": 1.0}}
