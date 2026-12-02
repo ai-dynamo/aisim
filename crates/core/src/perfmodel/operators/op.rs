@@ -287,41 +287,50 @@ impl TokenScaleOp {
 ///
 /// Invariant: both branches hold the same resident weights (they are two
 /// executions of one set of parameters), so [`Op::weight_bytes`] reads
-/// `at_most` alone. Builders must keep the branches' weights equal.
+/// `at_most` alone. [`Self::validate`] enforces it, and deserialization (JSON
+/// and bincode) runs `validate`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "TokenSwitchFields")]
 pub struct TokenSwitchOp {
     pub name: String,
     /// Largest token count that runs `at_most`.
-    #[serde(deserialize_with = "positive_max_tokens")]
     pub max_tokens: u32,
     pub at_most: Box<Op>,
     /// Ops summed in order above `max_tokens`.
-    #[serde(deserialize_with = "non_empty_above")]
     pub above: Vec<Op>,
 }
 
-fn positive_max_tokens<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    let max_tokens = u32::deserialize(d)?;
-    if max_tokens == 0 {
-        return Err(serde::de::Error::custom(
-            "token switch max_tokens must be positive",
-        ));
-    }
-    Ok(max_tokens)
+/// The serialized [`TokenSwitchOp`] fields, in its order, before validation.
+#[derive(Deserialize)]
+struct TokenSwitchFields {
+    name: String,
+    max_tokens: u32,
+    at_most: Box<Op>,
+    above: Vec<Op>,
 }
 
-fn non_empty_above<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
-    let above = Vec::<Op>::deserialize(d)?;
-    if above.is_empty() {
-        return Err(serde::de::Error::custom(
-            "token switch needs at least one op above max_tokens",
-        ));
+impl TryFrom<TokenSwitchFields> for TokenSwitchOp {
+    type Error = AicError;
+
+    fn try_from(fields: TokenSwitchFields) -> Result<Self, AicError> {
+        let op = Self {
+            name: fields.name,
+            max_tokens: fields.max_tokens,
+            at_most: fields.at_most,
+            above: fields.above,
+        };
+        op.validate()?;
+        Ok(op)
     }
-    Ok(above)
 }
+
+/// Relative tolerance of the equal-weights check: rounding in the per-op
+/// byte formulas, never a real difference in parameters.
+const TOKEN_SWITCH_WEIGHT_RTOL: f64 = 1e-9;
 
 impl TokenSwitchOp {
-    /// Reject directly constructed values that deserialization would refuse.
+    /// Reject a zero `max_tokens`, an empty `above` and branches
+    /// whose resident weights differ.
     pub fn validate(&self) -> Result<(), AicError> {
         if self.max_tokens == 0 {
             return Err(AicError::InvalidEngineConfig(
@@ -332,6 +341,17 @@ impl TokenSwitchOp {
             return Err(AicError::InvalidEngineConfig(
                 "token switch needs at least one op above max_tokens".into(),
             ));
+        }
+        let at_most = self.at_most.weight_bytes();
+        let above = self.above.iter().map(Op::weight_bytes).sum::<f64>();
+        // Written so that a NaN on either side fails.
+        let tolerance = TOKEN_SWITCH_WEIGHT_RTOL * at_most.abs().max(above.abs());
+        if !((at_most - above).abs() <= tolerance) {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "token switch {:?} branches must hold the same weights: at_most {at_most} B, \
+                 above {above} B",
+                self.name
+            )));
         }
         Ok(())
     }
@@ -1172,6 +1192,15 @@ mod tests {
         let separate = gemm("qkvz", 8192).weight_bytes() + gemm("ba", 48).weight_bytes();
         assert_eq!(switch.weight_bytes(), 36.0 * 8240.0 * 2560.0 * 2.0);
         assert_eq!(switch.weight_bytes(), separate);
+        // The equal-weights check admits this switch, also when deserialized.
+        let Op::TokenSwitch(qwen38) = &switch else {
+            unreachable!()
+        };
+        qwen38.validate().unwrap();
+        let json = serde_json::to_string(&switch).unwrap();
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), switch);
+        let bytes = bincode::serialize(&switch).unwrap();
+        assert_eq!(bincode::deserialize::<Op>(&bytes).unwrap(), switch);
         assert_eq!(switch.name(), "generation_gdn_in_proj_gemm");
         switch.set_name("renamed".into());
         assert_eq!(switch.name(), "renamed");
@@ -1199,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn token_switch_rejects_zero_max_tokens_and_empty_above() {
+    fn token_switch_rejects_zero_max_tokens_empty_above_and_unequal_weights() {
         let (_tmp, db) = one_row_gemm_db();
         for (invalid, message) in [
             (
@@ -1215,6 +1244,15 @@ mod tests {
                     ..gemm_switch()
                 },
                 "at least one op above max_tokens",
+            ),
+            // 2048 x 1024 x 2 B against 1024 x 1024 x 2 B: half the
+            // fused weights are missing above.
+            (
+                TokenSwitchOp {
+                    above: vec![bf16_gemm("first", 1024)],
+                    ..gemm_switch()
+                },
+                "branches must hold the same weights",
             ),
         ] {
             let op = Op::TokenSwitch(invalid);
