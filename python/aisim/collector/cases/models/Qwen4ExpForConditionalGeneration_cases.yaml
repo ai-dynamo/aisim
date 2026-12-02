@@ -112,11 +112,20 @@ model_case_values:
     # TP 4, 2, 1) and the BF16 LM head, which ParallelLMHead shards by vocabulary
     # (models/qwen3_vl.py Qwen3VLForConditionalGeneration; vocab 248320, a
     # multiple of the 64-row padding) to 248320 / tp for TP 1, 2, 4.
+    # Also the GDN input projection SGLang fuses on CUDA: finalize_fused_in_proj
+    # concatenates the BF16 in_proj_qkvz and in_proj_ba weights
+    # (models/qwen3_5.py:697-732), and _forward_input_proj runs them as one
+    # bf16_gemm_dispatch GEMM at up to 1024 tokens (:855-873), the dispatch the
+    # BF16 GEMM collector times (UnquantizedLinearMethod.apply,
+    # layers/quantization/unquant.py). Its width is
+    # (2 * num_k_heads * head_k_dim + 2 * num_v_heads * head_v_dim) / tp
+    # + 2 * num_v_heads / tp = (4096 + 12288 + 96) / tp: 16480, 8240 and 4120
+    # for TP 1, 2, 4. The base token grid gives the token counts (1 to 32768).
     - model_path: Qwen/Qwen3.8-Flash-Next-FP8
       model_aliases:
         - RadixArk/Qwen3.8-Flash-Next-NVFP4
         - nvidia/Qwen3.8-Flash-Next-NVFP4
-      output_feature_sizes: [1, 24, 48, 96, 62080, 124160, 248320]
+      output_feature_sizes: [1, 24, 48, 96, 4120, 8240, 16480, 62080, 124160, 248320]
       input_feature_sizes: [2560]
   gdn:
     # Every checkpoint config declares mamba_ssm_dtype float32 (H200 serving);
