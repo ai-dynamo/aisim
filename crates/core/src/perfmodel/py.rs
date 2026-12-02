@@ -1634,7 +1634,7 @@ mod builder_tests {
 
 /// Construct the public handle from the one canonical build request.
 fn build_engine_from_request(request: EngineBuildRequest) -> Result<AicEngine, AicError> {
-    let engine = compile_engine_from_request(request)?;
+    let engine = compile_engine_from_request(request, None)?;
     Ok(AicEngine::new(engine))
 }
 
@@ -1644,7 +1644,10 @@ fn build_engine_from_request(request: EngineBuildRequest) -> Result<AicEngine, A
 /// `Engine::build`).
 /// The public builder and [`compile_engine_to_engine`] both use this function,
 /// so Python argument names and defaults cannot drift.
-fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, AicError> {
+fn compile_engine_from_request(
+    request: EngineBuildRequest,
+    checkpoint_source: Option<&str>,
+) -> Result<Engine, AicError> {
     if request.cp_size == Some(0) {
         return Err(AicError::InvalidEngineConfig(
             "cp_size must be a positive integer, got 0".to_string(),
@@ -1739,9 +1742,15 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         }
         kwargs.set_item("kv_block_size", request.kv_block_size)?;
         kwargs.set_item("systems_path", systems_root_str)?;
+        let compiler = if let Some(source) = checkpoint_source {
+            kwargs.set_item("checkpoint_source", source)?;
+            "_compile_engine_with_checkpoint"
+        } else {
+            "compile_engine"
+        };
         engine_mod
             .call_method(
-                "compile_engine",
+                compiler,
                 (
                     request.model_path.as_str(),
                     request.system.as_str(),
@@ -1858,6 +1867,7 @@ pub(crate) fn speculation_replay_depth(
 /// Profile schema/identity facts supplied by Python without choosing an estimator.
 #[derive(serde::Deserialize)]
 pub(crate) struct ForwardPassProfileFacts {
+    pub source: String,
     pub profile: serde_json::Map<String, serde_json::Value>,
     pub registered: bool,
     pub supports_sol: bool,
@@ -1873,12 +1883,13 @@ pub(crate) struct ForwardPassProfileFacts {
 
 pub(crate) fn validate_forward_pass_profile(
     config: &crate::ForwardPassPerfModelConfig,
+    checkpoint_source: Option<&str>,
 ) -> Result<ForwardPassProfileFacts, AicError> {
     let json = serde_json::to_string(config)
         .map_err(|error| AicError::InvalidEngineConfig(error.to_string()))?;
     let facts = Python::attach(|py| -> PyResult<String> {
         py.import("aisim_core.sdk.fpm_profile")?
-            .call_method1("_validate_forward_pass_profile", (json,))?
+            .call_method1("_validate_forward_pass_profile", (json, checkpoint_source))?
             .extract()
     })
     .map_err(|error| AicError::InvalidEngineConfig(format!("fpm_profile: {error}")))?;
@@ -1890,6 +1901,7 @@ pub(crate) fn validate_forward_pass_profile(
 pub(crate) fn compile_forward_pass_model_to_engine(
     config: &crate::ForwardPassPerfModelConfig,
     systems_path: &str,
+    checkpoint_source: Option<&str>,
 ) -> Result<Engine, AicError> {
     let forward_model = config.estimation_mode.native_name().ok_or_else(|| {
         AicError::InvalidEngineConfig(
@@ -1901,7 +1913,7 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         && config.estimator_config.fpm_interpolation.method
             == crate::perfmodel::fpm::FpmInterpolationMethod::Sol
     {
-        let facts = validate_forward_pass_profile(config)?;
+        let facts = validate_forward_pass_profile(config, checkpoint_source)?;
         if let Some(reason) = facts.unsupported_sol_reason {
             return Err(AicError::InvalidEngineConfig(reason));
         }
@@ -1911,7 +1923,7 @@ pub(crate) fn compile_forward_pass_model_to_engine(
             .method
             .resolve(Some(facts.supports_sol))?;
     }
-    compile_engine_from_request(EngineBuildRequest {
+    let request = EngineBuildRequest {
         afd_pool_role: config.afd_pool_role,
         model_path: config.model.clone(),
         system: config.system.clone(),
@@ -1992,7 +2004,8 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         encoder_parallel: config
             .encoder_parallel
             .map(|parallel| parallel.as_str().to_owned()),
-    })
+    };
+    compile_engine_from_request(request, checkpoint_source)
 }
 
 /// Build a compiled [`Engine`] from a modular [`EngineConfig`] (the
@@ -2049,7 +2062,7 @@ pub(crate) fn compile_engine_to_engine(
         request.fmha_quant_mode = modes.remove("fmha_quant_mode");
         request.comm_quant_mode = modes.remove("comm_quant_mode");
     }
-    compile_engine_from_request(request)
+    compile_engine_from_request(request, None)
 }
 
 /// Restore profile precision shared by the native timing and memory bridges.

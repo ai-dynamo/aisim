@@ -713,13 +713,14 @@ def main() -> int:
     b.add_argument("--op", required=True, help="any op of the backend; family pins may select a different image")
     b.add_argument("--model-path", default=None, help="model identity for model-scoped runtime pins")
     b.add_argument("--build-arg", action="append", default=[], help="extra docker build args, e.g. http_proxy=...")
+    b.add_argument("--checkout", type=Path, default=PKG_ROOT, help="python/aisim checkout providing the image pins")
     for name in ("run", "finalize", "status"):
         p = sub.add_parser(name)
         p.add_argument("--plan", required=True, type=Path)
         p.add_argument("--root", required=True, type=Path, help="campaign root: one <op>/<shard>/ namespace per shard")
+        p.add_argument("--checkout", type=Path, default=PKG_ROOT, help="python/aisim checkout used by the worker")
         if name != "status":
             p.add_argument("--gpus", required=True, help="comma list of GPU indices for the pool")
-            p.add_argument("--checkout", type=Path, default=PKG_ROOT, help="python/aisim checkout to mount")
             p.add_argument("--image", default=None, help="override the manifest-derived collect image (A/B only)")
     h = sub.add_parser("_shard")  # internal: one shard in one container (spawned by run/finalize)
     h.add_argument("--backend", required=True)
@@ -732,6 +733,16 @@ def main() -> int:
     h.add_argument("--collector-ref", required=True)
     h.add_argument("--mode", required=True)
     args = ap.parse_args()
+    args.checkout = args.checkout.resolve()
+    # Bind imports before looking up a runtime pin, expanding cases, or checking a completed shard.
+    # Both the campaign and its fresh _shard process must use the collector that Docker will mount.
+    if not (args.checkout / "collector" / "__init__.py").is_file():
+        ap.error(f"{args.checkout} is not a python/aisim collector checkout")
+    sys.path.insert(0, str(args.checkout))
+    import collector
+
+    if Path(collector.__file__).resolve().parent != (args.checkout / "collector").resolve():
+        ap.error(f"the loaded collector does not belong to {args.checkout}")
     if args.cmd == "_shard":
         shard = Shard(**json.loads(args.shard))
         plan = Plan(backend=args.backend, sm=args.sm, shards=(shard,))
@@ -763,7 +774,7 @@ def main() -> int:
         plan,
         root=args.root.resolve(),
         gpus=gpus,
-        checkout=args.checkout.resolve(),
+        checkout=args.checkout,
         image_override=args.image,
         mode=args.cmd,
     )

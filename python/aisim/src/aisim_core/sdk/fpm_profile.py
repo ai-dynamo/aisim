@@ -177,20 +177,21 @@ def _load_pinned_checkpoint_config(model: str, revision: str) -> dict | None:
     return _download_hf_json(model, "config.json", revision=revision)
 
 
-def _validate_checkpoint_architecture(profile: FpmModelProfile) -> str:
+def _validate_checkpoint_architecture(profile: FpmModelProfile, *, source: str | None = None) -> str:
     """Verify raw checkpoint metadata without loading weights or remote code."""
     from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
-    from aisim_core.sdk.utils import HuggingFaceDownloadError, _load_local_config
+    from aisim_core.sdk.utils import HuggingFaceDownloadError, _load_local_config, _resolved_model_source
 
-    checkpoint = Path(profile.model).expanduser()
+    if source is None:
+        source = _resolved_model_source(profile.model)
     identity = f"{profile.model!r} at model_revision={profile.model_revision!r}"
     try:
-        if checkpoint.exists() or checkpoint.is_absolute() or profile.model.startswith(("./", "../", "~")):
-            metadata = _load_local_config(str(checkpoint))
+        if Path(source).is_absolute():
+            metadata = _load_local_config(source)
         else:
             # Bundled configs do not record their revision and cannot establish
             # the architecture of this pinned checkpoint.
-            metadata = _load_pinned_checkpoint_config(profile.model, profile.model_revision)
+            metadata = _load_pinned_checkpoint_config(source, profile.model_revision)
     except (HuggingFaceDownloadError, OSError, ValueError) as error:
         raise ValueError(
             f"cannot verify FPM profile architecture: config.json metadata for {identity} "
@@ -246,7 +247,7 @@ def _validate_checkpoint_architecture(profile: FpmModelProfile) -> str:
     return profile.architecture
 
 
-def _validate_forward_pass_profile(config_json: str) -> str:
+def _validate_forward_pass_profile(config_json: str, source: str | None = None) -> str:
     """Validate identity against checkpoint metadata and return registration facts.
 
     This path reads no timing data and does not construct an analytical model.
@@ -254,11 +255,14 @@ def _validate_forward_pass_profile(config_json: str) -> str:
     """
     config = json.loads(config_json)
     profile = _load_fpm_timing_profile(config["fpm_profile"])
-    from aisim_core.sdk.utils import _resolve_hf_revision
+    from aisim_core.sdk.utils import _resolved_model_source, _revision_for_resolved_source
 
     # Rust retains this normalized profile in the model and serialized config,
     # so eligibility, graph sidecars and replay all use the same Hub commit.
-    profile = profile.model_copy(update={"model_revision": _resolve_hf_revision(profile.model, profile.model_revision)})
+    if source is None:
+        source = _resolved_model_source(profile.model)
+    revision = _revision_for_resolved_source(source, profile.model_revision)
+    profile = profile.model_copy(update={"model_revision": revision})
     version = config.get("backend_version")
     if not isinstance(version, str) or version.lower() in _MUTABLE_REFERENCES | {"previous", "next"}:
         raise ValueError("fpm_profile requires a literal backend_version")
@@ -275,7 +279,7 @@ def _validate_forward_pass_profile(config_json: str) -> str:
         moe_ep_size=config.get("moe_ep_size"),
     )
     deployment.validate_overrides(**{key: config.get(key) for key in deployment.quantization_kwargs()})
-    analytical_architecture = _validate_checkpoint_architecture(profile)
+    analytical_architecture = _validate_checkpoint_architecture(profile, source=source)
     text_only = config.get("estimator_config", {}).get("fpm_interpolation", {}).get("text_only", False)
     if not text_only:
         # Preserve existing decoder-profile auto selection until the caller
@@ -309,6 +313,7 @@ def _validate_forward_pass_profile(config_json: str) -> str:
     return json.dumps(
         {
             "profile": profile.model_dump(mode="json"),
+            "source": source,
             # K2.5/K3 graphs retain MlaModule* fallback primaries whose SOL
             # rooflines are unsupported. Auto must use direct interpolation;
             # K3.1 has its own supported DSA/KDA graph.

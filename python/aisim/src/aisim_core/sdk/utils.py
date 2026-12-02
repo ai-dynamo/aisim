@@ -20,6 +20,7 @@ import os
 import re
 import tempfile
 import urllib.request
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
@@ -659,13 +660,6 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
     media = processor_cfg.get("media_proc_cfg", processor_cfg)
     if not isinstance(media, dict):
         raise ValueError("Kimi media_proc_cfg must be an object")
-    if (
-        media is not processor_cfg
-        and "max_patches" in processor_cfg
-        and ("in_patch_limit" in media or "max_patches" in media)
-        and processor_cfg["max_patches"] != media.get("in_patch_limit", media.get("max_patches"))
-    ):
-        raise ValueError("Kimi processor has conflicting inline and sidecar image-patch limits")
     video = processor_cfg.get("video_processor", {})
     if not isinstance(video, dict):
         raise ValueError("Kimi video processor config must be an object")
@@ -680,6 +674,15 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
         if not isinstance(size, dict) or size.get("max_height") != size.get("max_width"):
             raise ValueError("Kimi processor size requires identical max_height and max_width")
         return positive_int(size.get("max_height"), "size.max_height")
+
+    image_limits = {
+        positive_int(settings[key], key)
+        for settings in (processor_cfg, media)
+        for key in ("in_patch_limit", "max_patches")
+        if key in settings
+    }
+    if len(image_limits) > 1:
+        raise ValueError("Kimi processor has conflicting inline and sidecar image-patch limits")
 
     image_default_side = side_limit(processor_cfg, 512)
     side = positive_int(
@@ -714,10 +717,7 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
         raise ValueError("Kimi processor temporal chunk size must be 4")
     return {
         "resize_mode": "kimi",
-        "image_max_patches": positive_int(
-            media.get("in_patch_limit", media.get("max_patches", processor_cfg.get("max_patches", 16384))),
-            "max_patches",
-        ),
+        "image_max_patches": next(iter(image_limits), 16384),
         "video_max_patches": positive_int(
             media.get("in_patch_limit_each_frame", video.get("max_patches", 4096)), "video max_patches"
         ),
@@ -2593,9 +2593,7 @@ def _load_model_config_from_model_path(
 def _load_model_config_documents(
     model_path: str, *, model_revision: str | None = None, include_processor: bool = True
 ) -> tuple[dict, dict]:
-    source = _resolved_model_source(model_path)
-    if model_revision is not None:
-        model_revision = _revision_for_resolved_source(source, model_revision)
+    source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
     return _load_resolved_model_documents(source, model_revision=model_revision, include_processor=include_processor)
 
 
@@ -2608,8 +2606,7 @@ def _load_resolved_model_documents(
         normalized, checkpoint = _load_resolved_model_documents(
             model_path, model_revision=model_revision, include_processor=False
         )
-        processor_revision = None if Path(model_path).is_absolute() else model_revision
-        checkpoint = _attach_llama4_processor_config(dict(checkpoint), model_path, model_revision=processor_revision)
+        checkpoint = _attach_llama4_processor_config(dict(checkpoint), model_path, model_revision=model_revision)
         if "image_processor_config" in checkpoint:
             normalized = {**normalized, "image_processor_config": checkpoint["image_processor_config"]}
         return normalized, checkpoint
@@ -2653,10 +2650,23 @@ _load_resolved_model_config.cache_clear = _load_resolved_model_documents.cache_c
 
 def get_model_config_from_model_path(model_path: str, *, model_revision: str | None = None) -> dict:
     """Resolve moving Hub aliases before consulting immutable metadata caches."""
-    model_path = _resolved_model_source(model_path)
-    if model_revision is not None:
-        model_revision = _revision_for_resolved_source(model_path, model_revision)
-    return _get_model_config_from_resolved_path(os.path.expanduser(model_path), model_revision=model_revision)
+    source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    return _get_model_config_from_resolved_path(source, model_revision=model_revision)
+
+
+# Scoped to one compilation so indirect model lookups share its validated checkpoint.
+_compiling_checkpoint: ContextVar[tuple[str, str, str] | None] = ContextVar("compiling_checkpoint", default=None)
+
+
+def _resolve_model_checkpoint(model_path: str, revision: str | None) -> tuple[str, str | None]:
+    bound = _compiling_checkpoint.get()
+    if bound is not None and bound[0] == model_path:
+        _, source, pinned_revision = bound
+        if revision is not None and revision != pinned_revision:
+            raise ValueError(f"checkpoint revision {revision!r} conflicts with validated revision {pinned_revision!r}")
+        return source, pinned_revision
+    source = _resolved_model_source(model_path)
+    return source, _revision_for_resolved_source(source, revision) if revision is not None else None
 
 
 def _resolved_model_source(model_path: str) -> str:

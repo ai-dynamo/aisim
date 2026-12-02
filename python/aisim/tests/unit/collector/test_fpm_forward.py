@@ -1244,6 +1244,29 @@ def _kimi_k31_config(tmp_path):
     return path, text
 
 
+def test_k31_architecture_override_requires_checkpoint_identity(tmp_path):
+    path, _ = _kimi_k31_config(tmp_path)
+    config = json.loads(path.read_text())
+    config.pop("architectures")
+    config["text_config"].pop("architectures", None)
+    path.write_text(json.dumps(config))
+
+    with pytest.raises(ValueError, match="top-level architecture identity"):
+        build_collection_plan(
+            backend="vllm",
+            model_path=str(tmp_path),
+            model_config_path=str(path),
+            model_architecture="KimiK31ForConditionalGeneration",
+            system="b200_sxm",
+            selected_ops=set(),
+            has_model_cases=False,
+            collector_config={"aic_database_version": "0.1.dev24216+g266e88c05"},
+            options=FPMCollectionOptions.from_args(
+                _args(fpm_measure_power=False, fpm_kv_cache_dtypes=["fp8"], fpm_attention_backend="flashmla")
+            ),
+        )
+
+
 def test_kimi_k31_nested_dsa_keeps_native_runtime_without_op_data(tmp_path, monkeypatch):
     path, text = _kimi_k31_config(tmp_path)
     _forbid_templates_and_timing_data(monkeypatch)

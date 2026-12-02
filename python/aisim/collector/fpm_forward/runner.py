@@ -18,13 +18,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -77,6 +78,8 @@ from .planner import FPMCell, FPMCollectionPlan
 from .private_inputs import (
     RECEIPT,
     discard_diagnostics,
+    is_native_result,
+    private_temporary_directory,
     private_values,
     reclaim_delivery,
     redact,
@@ -1059,6 +1062,60 @@ class KubernetesCellRunner:
         if failures:
             raise RuntimeError(f"staged FPM fpm_exec.sh failed: {failures}")
 
+    def _collect_pod_results(self, pod: str, remote_manifest: dict, pod_root: Path) -> None:
+        values = getattr(self, "_private_values", ())
+        # kubectl cp and decompression can stop at any instruction. Keep the
+        # original diagnostic bytes and all transfer partials outside the archive.
+        staging = (
+            private_temporary_directory(
+                getattr(self, "_campaign_root", self.output_dir), prefix="aisimulate-pod-results-"
+            )
+            if values
+            else nullcontext(None)
+        )
+        with staging as temporary:
+            staged_raw = Path(temporary) / "raw" if temporary else None
+            for remote_name, expected in sorted(remote_manifest.items()):
+                if not isinstance(expected, dict):
+                    raise TypeError(f"pod {pod} returned invalid metadata for {remote_name!r}: {expected!r}")
+                copy_root = (
+                    staged_raw if staged_raw is not None and not is_native_result(Path(remote_name)) else pod_root
+                )
+                self._copy_result_file(pod, remote_name, expected, copy_root)
+            local_manifest = _file_manifest(pod_root)
+            staged_manifest = _file_manifest(staged_raw) if staged_raw is not None else {}
+            local_manifest.update(staged_manifest)
+            if local_manifest != remote_manifest:
+                missing = sorted(set(remote_manifest) - set(local_manifest))
+                unexpected = sorted(set(local_manifest) - set(remote_manifest))
+                mismatched = sorted(
+                    name
+                    for name in set(remote_manifest) & set(local_manifest)
+                    if remote_manifest[name] != local_manifest[name]
+                )
+                raise RuntimeError(
+                    f"failed to collect an exact /results copy from {pod}: "
+                    f"missing={missing!r}, unexpected={unexpected!r}, "
+                    f"mismatched={mismatched!r}"
+                )
+
+            if not staged_manifest:
+                return
+            redact_diagnostics(Path(temporary), values, cell=getattr(self, "_diagnostic_cell", None))
+            # The private staging and output filesystems can differ. Publish
+            # already sanitized files atomically from the output filesystem;
+            # an interrupted copy cannot leave a partial file in the pod tree.
+            with tempfile.TemporaryDirectory(prefix=".sanitized-results-", dir=self.output_dir) as ready:
+                partial = Path(ready) / "result"
+                for name in staged_manifest:
+                    source, target = staged_raw / name, pod_root / name
+                    if not source.exists():
+                        target.unlink(missing_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, partial)
+                    os.replace(partial, target)
+
     def collect(
         self,
         pods: list[str],
@@ -1082,24 +1139,7 @@ class KubernetesCellRunner:
             benchmark_observed = benchmark_observed or pod_has_benchmark
             pod_root = results_root / pod
             pod_root.mkdir(parents=True, exist_ok=True)
-            for remote_name, expected in sorted(remote_manifest.items()):
-                if not isinstance(expected, dict):
-                    raise TypeError(f"pod {pod} returned invalid metadata for {remote_name!r}: {expected!r}")
-                self._copy_result_file(pod, remote_name, expected, pod_root)
-            local_manifest = _file_manifest(pod_root)
-            if local_manifest != remote_manifest:
-                missing = sorted(set(remote_manifest) - set(local_manifest))
-                unexpected = sorted(set(local_manifest) - set(remote_manifest))
-                mismatched = sorted(
-                    name
-                    for name in set(remote_manifest) & set(local_manifest)
-                    if remote_manifest[name] != local_manifest[name]
-                )
-                raise RuntimeError(
-                    f"failed to collect an exact /results copy from {pod}: "
-                    f"missing={missing!r}, unexpected={unexpected!r}, "
-                    f"mismatched={mismatched!r}"
-                )
+            self._collect_pod_results(pod, remote_manifest, pod_root)
             logs = self._kubectl(
                 "logs",
                 "-n",
@@ -1111,9 +1151,6 @@ class KubernetesCellRunner:
             (logs_dir / f"{pod}.container.log").write_text(
                 redact(logs.stdout + logs.stderr, getattr(self, "_private_values", ()))
             )
-        redact_diagnostics(
-            self.output_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
-        )
         if require_benchmark and not benchmark_observed:
             raise RuntimeError("FPM cell result manifests contain no benchmark JSON files")
 
@@ -2245,8 +2282,8 @@ def _recover_completed_attempt(
 
     Recovery flips identity fields of the checkpoint entry; the passed-entry
     refresh loop that follows in ``run_collection`` owns the metadata of every
-    passed record. The one file that recovery writes is the producer receipt
-    of a GLM-5.3-Flash cell folder that holds none: the validation then
+    passed record. Recovery finalizes diagnostics and writes a missing
+    producer receipt for a GLM-5.3-Flash cell folder: the validation then
     compared the artifacts with the producer files of this checkout. A
     receipt that exists has just passed that validation for this plan, cell
     and attempt, and its digests are the ones that the comparison used, so
@@ -2261,16 +2298,41 @@ def _recover_completed_attempt(
     delete of the abandoned workload first.
     """
 
+    cell_dir = root / "cells" / cell.cell_id
     status = entry.get("status")
+
+    def sanitize() -> bool:
+        try:
+            sanitize_recovered_diagnostics(cell_dir, generator_overrides or {}, cell=cell, update=diagnostic_update)
+        except Exception as error:
+            logger.warning(
+                "Diagnostic sanitization failed during recovery for %s (%s)", cell.cell_id, type(error).__name__
+            )
+            return False
+        return True
+
+    # Old Kubernetes attempts could copy private diagnostics to the retained
+    # tree before a host interruption. Its local copy is never a live mount.
+    # Clean it even if the evidence or teardown later refuses recovery. A
+    # repeatability sample instead journals edits after validating its evidence.
+    sanitize_early = (
+        status != "passed"
+        and diagnostic_update is None
+        and getattr(plan.options, "executor", "kubernetes") == "kubernetes"
+    )
+    if sanitize_early and not sanitize():
+        try:
+            discard_diagnostics(cell_dir)
+        except OSError as error:
+            logger.warning("Cannot discard diagnostics for %s (%s)", cell.cell_id, type(error).__name__)
+        return None
     if (
         status not in FPM_RECOVERABLE_STATUSES
         or "cleanup_error" in entry
         or "private_cleanup_error" in entry
         or "private_sweep_cleanup_error" in entry
-        or "diagnostic_error" in entry
     ):
         return None
-    cell_dir = root / "cells" / cell.cell_id
     try:
         attempt_id = _required_attempt_id(entry, cell.cell_id)
         _validate_points_receipts(plan, cell, cell_dir / "raw", attempt_id, smoke=smoke)
@@ -2336,10 +2398,7 @@ def _recover_completed_attempt(
             )
             return None
 
-    try:
-        sanitize_recovered_diagnostics(cell_dir, generator_overrides or {}, cell=cell, update=diagnostic_update)
-    except (OSError, TypeError, ValueError) as error:
-        logger.warning("Diagnostic sanitization failed during recovery for %s (%s)", cell.cell_id, type(error).__name__)
+    if not sanitize_early and not sanitize():
         return None
     receipt = cell_dir / PRODUCER_RECEIPT_FILENAME
     try:
@@ -2361,6 +2420,8 @@ def _recover_completed_attempt(
         return None
 
     recovered = dict(entry)
+    recovered.pop("diagnostic_error", None)
+    recovered.pop("diagnostic_cleanup_error", None)
     original_error = {key: recovered.pop(key) for key in ("error_type", "error") if key in recovered}
     recovered.update(
         {
@@ -2620,8 +2681,10 @@ def _run_collection_impl(
                     entry.pop("private_cleanup_error", None)
                     entry.pop("private_sweep_cleanup_error", None)
                     previous_status = entry.pop("private_sweep_previous_status", "failed")
-                    if entry.get("status") == "cleanup_failed" and "diagnostic_error" not in entry:
-                        entry["status"] = "failed" if previous_status == "cleanup_failed" else previous_status
+                    if entry.get("status") == "cleanup_failed":
+                        if previous_status == "cleanup_failed" or "diagnostic_error" in entry:
+                            previous_status = "failed"
+                        entry["status"] = previous_status
                     _atomic_json(checkpoint_path, checkpoint)
             except Exception as error:
                 previous = checkpoint["cells"].get(cell.cell_id, {})
@@ -2905,6 +2968,7 @@ def _run_collection_impl(
             resource = _cell_runner(plan, cell, manifest, cell_dir)
             resource._private_values = sensitive_values
             resource._diagnostic_cell = cell
+            resource._campaign_root = Path(artifact_root)
             if private_delivery and getattr(plan.options, "executor", "kubernetes") == "slurm":
                 resource.runtime_dir = worker_dir / "slurm-runtime"
             # A prior invocation may have left the same-named workload alive

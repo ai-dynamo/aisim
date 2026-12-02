@@ -283,7 +283,8 @@ pub struct KdaOp {
     pub scale_factor: f64,
     /// KDA kernel name. Context uses `causal_conv1d_fn_qkv3` and
     /// `chunk_kda`; generation uses `causal_conv1d_update` and
-    /// `fused_recurrent_kda_packed_decode`; verify uses
+    /// `fused_recurrent_kda_packed_decode`, or the fused `kda_fused_decode`.
+    /// Verify uses
     /// `causal_conv1d_update` and `fused_sigmoid_gating_delta_rule_update`.
     pub kernel_source: String,
     /// "context" | "generation" | "verify" (matches Python; the SOL byte

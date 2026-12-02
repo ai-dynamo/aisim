@@ -1439,22 +1439,22 @@ def build_collection_plan(
         if (capability.model_config.payload.get("architectures") or [])[:1] == ["KimiK31ForConditionalGeneration"]
         else capability.architecture
     )
-    k31_listed = any(
+    k31_policy = policy_architecture == "KimiK31ForConditionalGeneration" or any(
         "KimiK31ForConditionalGeneration" in (config.get("architectures") or [])
         for config in (capability.model_config.payload, capability.model_config.effective_payload)
     )
-    if k31_listed and any(
+    if k31_policy and any(
         len(config.get("architectures") or []) > 1
         for config in (capability.model_config.payload, capability.model_config.effective_payload)
     ):
         # The pinned native adapter requires an exact single-entry identity.
         # Do not plan a collection that its probe and worker cannot attest.
         raise ValueError("Kimi K3.1 FPM collection requires single-entry architecture lists for wrapper and decoder")
-    if k31_listed and (capability.model_config.payload.get("architectures") or []) != [
+    if k31_policy and (capability.model_config.payload.get("architectures") or []) != [
         "KimiK31ForConditionalGeneration"
     ]:
         raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
-    if k31_listed and options.measure_power:
+    if k31_policy and options.measure_power:
         raise ValueError(
             "the pinned Kimi K3.1 runtime does not support power measurement; "
             "set --no-fpm-measure-power or collection.measure_power: false"

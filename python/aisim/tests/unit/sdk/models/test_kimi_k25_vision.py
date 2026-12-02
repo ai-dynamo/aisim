@@ -742,11 +742,15 @@ def test_kimi_rust_runtime_preserves_replicated_projector_work_and_weights(video
 
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("inline,sidecar", [(16384, 8192), (8192, 8192)])
-def test_mixed_kimi_processor_layout_rejects_conflicting_patch_limits(tmp_path, monkeypatch, remote, inline, sidecar):
+@pytest.mark.parametrize("nested", [True, False])
+def test_mixed_kimi_processor_layout_rejects_conflicting_patch_limits(
+    tmp_path, monkeypatch, remote, inline, sidecar, nested
+):
     from aisimulate_core.sdk import utils as utils_module
 
     raw = deepcopy(get_model_config_from_model_path("moonshotai/Kimi-K2.5")["raw_config"])
-    raw["preprocessor_config"] = {"media_proc_cfg": {"in_patch_limit": inline}}
+    inline_config = {"in_patch_limit": inline}
+    raw["preprocessor_config"] = {"media_proc_cfg": inline_config} if nested else inline_config
     files = {"config.json": raw, "preprocessor_config.json": {"max_patches": sidecar}}
     if remote:
         model_path = f"synthetic-kimi/mixed-patch-limits-{tmp_path.name}"

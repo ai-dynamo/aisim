@@ -1016,15 +1016,17 @@ fn causal_selector_base(
     })
 }
 
-type Select<'a> =
-    &'a dyn Fn(ForwardPassPerfModelConfig, Option<bool>) -> Result<ForwardPassPerfModel, AicError>;
+type Select<'a> = &'a dyn Fn(
+    ForwardPassPerfModelConfig,
+    Option<ProfileRegistration>,
+) -> Result<ForwardPassPerfModel, AicError>;
 
 /// Restore the model pinned by `config.estimator_config.state_snapshot`.
 /// `select` builds the estimator for a resolved configuration without the
 /// snapshot (`ForwardPassPerfModel::select` outside tests).
 pub(super) fn restore(
     config: ForwardPassPerfModelConfig,
-    registered: Option<bool>,
+    registered: Option<ProfileRegistration>,
     select: Select<'_>,
 ) -> Result<ForwardPassPerfModel, AicError> {
     restore_verified(config, registered, select).map_err(snapshot::as_snapshot_io)
@@ -1032,7 +1034,7 @@ pub(super) fn restore(
 
 fn restore_verified(
     config: ForwardPassPerfModelConfig,
-    registered: Option<bool>,
+    registered: Option<ProfileRegistration>,
     select: Select<'_>,
 ) -> Result<ForwardPassPerfModel, AicError> {
     let source = config

@@ -150,6 +150,19 @@ def test_pinned_llama4_uses_serving_processor_tile_limit(tmp_path, monkeypatch, 
     assert sorted(reads) == ["config.json", "hf_quant_config.json", "preprocessor_config.json"]
 
 
+@pytest.mark.parametrize("sidecar_limit", [None, 8])
+def test_pinned_local_llama4_uses_serving_processor_when_present(tmp_path, sidecar_limit):
+    raw = deepcopy(get_model_config_from_model_path(LLAMA4_MODEL_IDS[0])["raw_config"])
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    if sidecar_limit is not None:
+        processor = {"image_processor_type": "Llama4ImageProcessorFast", "max_patches": sidecar_limit}
+        (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
+
+    model = get_model(str(tmp_path), _model_config(), "trtllm", model_revision="b" * 40)
+
+    assert model.encoder_config.max_num_tiles == (sidecar_limit or raw["image_processor_config"]["max_patches"])
+
+
 def test_llama4_remote_processor_errors_are_not_silently_ignored(tmp_path, monkeypatch):
     raw = deepcopy(get_model_config_from_model_path(LLAMA4_MODEL_IDS[0])["raw_config"])
     raw.pop("image_processor_config")

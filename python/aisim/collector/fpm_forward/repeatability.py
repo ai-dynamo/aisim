@@ -43,11 +43,12 @@ from .native_artifact import (
     NativeCollection,
     NativePointMeasurement,
     _rank_artifacts,
+    _replace_producer_receipt,
     select_native_measurements,
     validate_native_collection,
 )
 from .planner import BackendPolicy, FPMCollectionPlan, _canonical_hash, _hash_stable_admission
-from .private_inputs import RECEIPT
+from .private_inputs import RECEIPT, is_native_result
 from .runner import (
     CHECKPOINT_SCHEMA,
     FPM_RECOVERABLE_STATUSES,
@@ -661,7 +662,7 @@ def _reconcile_diagnostic(attempt, files, cell_path):
         ".." in relative.parts
         or len(relative.parts) < 2
         or relative.parts[0] not in {"raw", "logs"}
-        or (relative.parts[0] == "raw" and relative.suffix == ".json" and "config" not in relative.name)
+        or (relative.parts[0] == "raw" and is_native_result(relative))
     ):
         raise ValueError("invalid repeatability diagnostic recovery path")
     before, after = pending["before"], pending["after"]
@@ -708,6 +709,8 @@ def _retry_sample_postprocessing(plan, selected, directory, attempt, generator_o
         _atomic_json(root / REPORT_FILENAME, report)
         if content is None:
             path.unlink()
+        elif path == directory / cell_path / PRODUCER_RECEIPT_FILENAME:
+            _replace_producer_receipt(path, content, staging_dir=root)
         else:
             # Keep staging outside the immutable sample manifest. Only the
             # sanitized bytes are staged, and replacement is atomic.

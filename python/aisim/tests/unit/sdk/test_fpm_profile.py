@@ -2426,6 +2426,54 @@ def test_registered_glm_auto_retains_sol_with_explicit_fp8_fmha(profile_dict, mo
     )
 
 
+@pytest.mark.parametrize("shadow_during", ["validation", "compilation"])
+def test_profile_graph_keeps_hub_geometry_when_a_local_checkpoint_appears(
+    profile_dict, checkpoint_configs, monkeypatch, tmp_path, shadow_during
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    model_id = "nvidia/GLM-5.2-NVFP4"
+    profile_dict.update(model=model_id, architecture="GlmMoeDsaForCausalLM")
+    profile_dict["deployments"][0].update(system="b200_sxm", tp=1, dp=8, moe_tp=1, moe_ep=8)
+    hub_config = checkpoint_configs[model_id]
+    hub_layers = hub_config["num_hidden_layers"]
+    local = tmp_path / model_id
+
+    def create_shadow():
+        local.mkdir(parents=True)
+        (local / "config.json").write_text(json.dumps({**hub_config, "num_hidden_layers": hub_layers - 1}))
+
+    if shadow_during == "validation":
+        validate = fpm_profile._validate_checkpoint_architecture
+
+        def validate_then_shadow(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            if not local.exists():
+                create_shadow()
+            return result
+
+        monkeypatch.setattr(fpm_profile, "_validate_checkpoint_architecture", validate_then_shadow)
+
+    get_model = engine.get_model
+    built_layers = []
+
+    def record_model(*args, **kwargs):
+        if shadow_during == "compilation":
+            create_shadow()
+        model = get_model(*args, **kwargs)
+        built_layers.append(model._num_layers)
+        return model
+
+    monkeypatch.setattr(engine, "get_model", record_model)
+    path = _write_external_profile_pair(profile_dict, tmp_path)
+    RustForwardPassPerfModel.best_available(
+        _request(profile_dict, estimator_config={"fpm_interpolation": {"method": "sol", "fpm_parquet_path": str(path)}})
+    )
+    assert built_layers == [hub_layers]
+    # A new independent request still selects the now-present local checkpoint.
+    assert utils.get_model_config_from_model_path(model_id, model_revision=PROFILE_REVISION)["layers"] == hub_layers - 1
+
+
 def test_profile_topology_accepts_dense_tp_without_moe_partition(profile_dict, monkeypatch):
     monkeypatch.setattr(engine, "compile_engine", _fail_graph)
     profile_dict["num_experts"] = 0
@@ -3153,6 +3201,26 @@ def test_auto_direct_invalid_database_does_not_fall_back_to_regression(profile_d
     request = _request(profile_dict, database_mode="SOL", estimation_mode="auto")
     with pytest.raises(ValueError, match="direct FPM interpolation requires database_mode='SILICON'"):
         RustForwardPassPerfModel.best_available(request)
+
+
+def test_profile_eligibility_keeps_hub_source_when_alias_resolution_creates_local_shadow(
+    profile_dict, tmp_path, monkeypatch
+):
+    import io
+
+    monkeypatch.chdir(tmp_path)
+    profile_dict["model_revision"] = "release-candidate"
+    local = tmp_path / profile_dict["model"]
+
+    def resolve(request, **kwargs):
+        local.mkdir(parents=True)
+        (local / "config.json").write_text(json.dumps({"architectures": ["DifferentLocalDecoder"]}))
+        return io.BytesIO(json.dumps({"sha": PROFILE_REVISION}).encode())
+
+    monkeypatch.setattr(utils.urllib.request, "urlopen", resolve)
+    resolved = _normalize(_request(profile_dict, "direct"))
+    assert resolved["fpm_profile"]["model_revision"] == PROFILE_REVISION
+    assert resolved["fpm_profile"]["architecture"] == "UnregisteredDecoderForCausalLM"
 
 
 def test_profile_alias_is_resolved_once_and_persisted_before_eligibility(profile_dict, checkpoint_configs, monkeypatch):

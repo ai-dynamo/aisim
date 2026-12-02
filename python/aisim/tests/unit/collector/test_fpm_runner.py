@@ -1040,6 +1040,68 @@ def test_collect_accepts_exact_remote_manifest(tmp_path):
     assert (tmp_path / "raw" / "pod-0" / "benchmark.json").read_bytes() == payloads["benchmark.json"]
 
 
+@pytest.mark.parametrize("failure", ["interrupted_copy", "redaction", None])
+def test_collect_only_publishes_sanitized_diagnostics(tmp_path, monkeypatch, failure):
+    import tempfile
+
+    runner = _runner(tmp_path)
+    # A campaign-local TMPDIR must still keep private bytes out of the archive.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    # A short private value can also occur in the native measurement.
+    runner._private_values = ("42",)
+    payloads = {
+        "benchmark.json": b'{"latency_ms": 42}\n',
+        "benchmark.repetitions.jsonl": b'{"elapsed":42}\n',
+        "nested/server-info.json": b'{"environment":"42"}',
+        "resolved-config.json": b'{"worker":"42"}',
+        "worker.log": b"debug 42",
+        "worker.bin": b"\xff42",
+        "third-party.json": b'{"schema_version":"aisimulate-runtime-observation/v1","value":"42"}',
+    }
+    raw = tmp_path / "raw" / "pod-0"
+    runner._remote_result_manifest = lambda pod: {name: _expected_meta(data) for name, data in payloads.items()}
+
+    def kubectl(*args, **kwargs):
+        if args[0] == "cp":
+            name = args[1].split(":/results/", 1)[1]
+            destination = Path(args[2])
+            destination.write_bytes(payloads[name])
+            if not name.startswith("benchmark"):
+                assert not destination.is_relative_to(tmp_path)
+                assert not (raw / name).exists()
+                if failure == "interrupted_copy":
+                    raise KeyboardInterrupt
+        return subprocess.CompletedProcess(args, 0, stdout="worker 42", stderr="")
+
+    runner._kubectl = kubectl
+    if failure == "redaction":
+
+        def deny_redaction(*args, **kwargs):
+            raise OSError("redaction failed")
+
+        monkeypatch.setattr(fpm_runner, "redact_diagnostics", deny_redaction)
+
+    if failure:
+        with pytest.raises(KeyboardInterrupt if failure == "interrupted_copy" else OSError):
+            runner.collect(["pod-0"])
+        assert sorted(path.name for path in raw.rglob("*") if path.is_file()) == [
+            "benchmark.json",
+            "benchmark.repetitions.jsonl",
+        ]
+    else:
+        runner.collect(["pod-0"])
+        assert json.loads((raw / "nested/server-info.json").read_text()) == {"environment": "<redacted>"}
+        assert json.loads((raw / "resolved-config.json").read_text()) == {"worker": "<redacted>"}
+        assert (raw / "worker.log").read_text() == "debug <redacted>"
+        assert (tmp_path / "logs/pod-0.container.log").read_text() == "worker <redacted>"
+        assert not (raw / "worker.bin").exists()
+        assert (raw / "third-party.json").read_bytes() == payloads["third-party.json"]
+    for name in ("benchmark.json", "benchmark.repetitions.jsonl"):
+        assert (raw / name).read_bytes() == payloads[name]
+
+
 def test_collect_accepts_headless_worker_without_benchmark_artifact(tmp_path):
     runner = _runner(tmp_path)
     payloads = {
@@ -3056,7 +3118,11 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(
                     cell.cell_id: {
                         "status": "cleanup_failed" if initial_cleanup_error else "interrupted",
                         "attempt_id": "a1",
-                        **({"cleanup_error": "initial teardown failed"} if initial_cleanup_error else {}),
+                        **(
+                            {"cleanup_error": "initial teardown failed", "diagnostic_error": "failed rewrite"}
+                            if initial_cleanup_error
+                            else {}
+                        ),
                     }
                 },
             }
@@ -3104,7 +3170,8 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(
     assert Path(delivery.name).exists() == repeated_failure
 
 
-def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tmp_path):
+@pytest.mark.parametrize("status", ["interrupted", "failed"])
+def test_plain_resume_recovers_complete_attempt_without_rerun(monkeypatch, tmp_path, status):
     cell = _cell()
     plan = _plan(cell)
     artifact_root = tmp_path / "artifacts"
@@ -3121,12 +3188,15 @@ def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tm
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
     checkpoint_path = checkpoint_dir / "fpm_forward_smoke.json"
+    entry = {"status": status, "attempt_id": "attempt-1"}
+    if status == "failed":
+        entry.update(diagnostic_error="cannot sanitize", diagnostic_cleanup_error="cannot discard")
     checkpoint_path.write_text(
         json.dumps(
             {
                 "schema": fpm_runner.CHECKPOINT_SCHEMA,
                 "plan_sha256": plan.sha256,
-                "cells": {cell.cell_id: {"status": "interrupted", "attempt_id": "attempt-1"}},
+                "cells": {cell.cell_id: entry},
             }
         )
     )
@@ -3150,11 +3220,14 @@ def test_plain_resume_recovers_interrupted_attempt_without_rerun(monkeypatch, tm
     assert errors == []
     record = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
     assert record["status"] == "passed"
-    assert record["artifact_recovery"]["original_status"] == "interrupted"
+    assert record["artifact_recovery"]["original_status"] == status
+    assert "diagnostic_error" not in record and "diagnostic_cleanup_error" not in record
 
 
-@pytest.mark.parametrize("failed_step", ["cleanup_error", "diagnostic_error"])
-def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, failed_step):
+@pytest.mark.parametrize(
+    "failure", ["cleanup_error", "private_cleanup_error", "private_sweep_cleanup_error", "redaction", "wrong_attempt"]
+)
+def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, monkeypatch, failure):
     cell = _cell()
     plan = _plan(cell)
     root = tmp_path / "artifacts" / plan.sha256[:16] / "smoke"
@@ -3172,13 +3245,44 @@ def test_recovery_requires_verified_cleanup_and_diagnostics(tmp_path, failed_ste
         "attempt_id": "attempt-1",
         "error_type": "RuntimeError",
         "error": "result copy was interrupted",
-        failed_step: "finalization failed",
+        "diagnostic_error": "previous rewrite failed",
     }
 
-    assert fpm_runner._recover_completed_attempt(plan, cell, root, entry) is None
-    del entry[failed_step]
+    if failure.endswith("cleanup_error"):
+        entry[failure] = "teardown failed"
+    elif failure == "wrong_attempt":
+        entry["attempt_id"] = "attempt-2"
+
+    with monkeypatch.context() as scoped:
+        if failure == "redaction":
+
+            def deny_redaction(*args, **kwargs):
+                raise OSError("diagnostic storage still unavailable")
+
+            scoped.setattr(fpm_runner, "sanitize_recovered_diagnostics", deny_redaction)
+        assert fpm_runner._recover_completed_attempt(plan, cell, root, entry) is None
+    assert entry["diagnostic_error"] == "previous rewrite failed"
+    entry.pop(failure, None)
+    entry["attempt_id"] = "attempt-1"
     recovered = fpm_runner._recover_completed_attempt(plan, cell, root, entry)
     assert recovered is not None and recovered["status"] == "passed"
+
+
+@pytest.mark.parametrize("status", ["cleanup_failed", "running"])
+def test_legacy_kubernetes_resume_scrubs_diagnostics_even_if_recovery_is_ineligible(tmp_path, status):
+    cell = _cell()
+    plan = _plan(cell)
+    raw = tmp_path / "cells" / cell.cell_id / "raw/pod-0"
+    raw.mkdir(parents=True)
+    diagnostics = raw / "server-info.json"
+    diagnostics.write_text('{"private": "old-secret"}')
+    benchmark = raw / "benchmark.json"
+    benchmark.write_bytes(b'{"latency": 42}\n')
+    overrides = {"K8sConfig": {"extra_env": [{"name": "PRIVATE_TOKEN", "value": "old-secret"}]}}
+    entry = {"status": status, "attempt_id": "attempt-1"}
+    assert fpm_runner._recover_completed_attempt(plan, cell, tmp_path, entry, generator_overrides=overrides) is None
+    assert json.loads(diagnostics.read_bytes()) == {"private": "<redacted>"}
+    assert benchmark.read_bytes() == b'{"latency": 42}\n'
 
 
 @pytest.mark.parametrize("private_cleanup", [False, True])
@@ -5265,14 +5369,14 @@ def test_k31_prefill_acceptance_and_recovery_require_zero_history(tmp_path, hist
 
 
 @pytest.mark.parametrize("status", ["passed", "failed"])
-@pytest.mark.parametrize("marker", ["kvwarm_fake_fallback", "kvwarm_real_kv", "disabled"])
+@pytest.mark.parametrize("marker", ["kvwarm_fake_fallback", "kvwarm_real_kv", "disabled", "contradictory-row"])
 def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_path, monkeypatch, status, marker):
     from .test_fpm_forward import _WARM_ELIGIBLE, _synthetic_decode_cell
 
     _, cell, source = _synthetic_decode_cell(
         tmp_path,
         kvwarm=_WARM_ELIGIBLE,
-        markers=("kvwarm_real_kv" if marker == "disabled" else marker,),
+        markers=("kvwarm_real_kv" if marker in {"disabled", "contradictory-row"} else marker,),
         parallel_strategy="pure_tp" if marker == "disabled" else "tp",
     )
     plan = _plan(cell)
@@ -5285,10 +5389,11 @@ def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_p
     cell_dir = artifact_root / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
     shutil.copytree(source, cell_dir)
     payload = json.loads((cell_dir / "raw/pod-0/benchmark.json").read_text())
-    if marker == "disabled":
-        (cell_dir / "raw/pod-0/benchmark.json").write_text(
-            json.dumps({**payload, "kvwarm": {**payload["kvwarm"], "enabled": False}})
-        )
+    if marker in {"disabled", "contradictory-row"}:
+        invalid = {**payload, "kvwarm": {**payload["kvwarm"], "enabled": False}}
+        if marker == "contradictory-row":
+            invalid["results"] = [{**payload["results"][0], "kv_seed_regime": "real_kv"}]
+        (cell_dir / "raw/pod-0/benchmark.json").write_text(json.dumps(invalid))
     checkpoint_dir = tmp_path / "checkpoint"
     checkpoint_dir.mkdir()
     checkpoint_path = checkpoint_dir / "fpm_forward_smoke.json"

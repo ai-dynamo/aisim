@@ -13,7 +13,6 @@ import json
 import math
 import re
 import shutil
-import tempfile
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -38,7 +37,14 @@ from .entry import _load_generator_overrides
 from .model_capability import ResolvedModelConfig, load_model_config
 from .planner import FPMCell, _backend_policies, _canonical_hash
 from .private_inputs import delivery_directory as new_delivery_directory
-from .private_inputs import private_values, reclaim_delivery, redact, redact_diagnostics, slurm_delivery_path
+from .private_inputs import (
+    private_temporary_directory,
+    private_values,
+    reclaim_delivery,
+    redact,
+    redact_diagnostics,
+    slurm_delivery_path,
+)
 from .runtime_instrumentation import contained_file, read_json, validate_sha256
 from .topology import enumerate_fpm_topologies, topology_strategy
 from .types import ParallelTopology
@@ -797,14 +803,16 @@ def _snapshot_probe_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any
     return artifacts
 
 
-def _publish_probe_diagnostics(source: Path, phase_dir: Path, sanitize, *, runtime_dir: Path | None = None):
+def _publish_probe_diagnostics(
+    source: Path, phase_dir: Path, sanitize, *, campaign_root: Path, runtime_dir: Path | None = None
+):
     """Snapshot privately, sanitize completely, then publish only sanitized bytes.
 
     Workers may still be writing after failed teardown. Sanitizing the live
     directory before copying it would allow a later write to bypass redaction.
     Neither sanitization nor private cleanup failure can expose these originals.
     """
-    with tempfile.TemporaryDirectory(prefix="aisimulate-probe-diagnostics-") as temporary:
+    with private_temporary_directory(campaign_root, prefix="aisimulate-probe-diagnostics-") as temporary:
         snapshot = Path(temporary)
 
         def copy_files(origin, target, *, inputs=None):
@@ -985,7 +993,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
         # before deleting its receipt. Do not recreate that private delivery.
         if delivery is not None and not delivery.exists():
             delivery = None
-        with tempfile.TemporaryDirectory(prefix="aisimulate-probe-recovery-") as temporary:
+        with private_temporary_directory(root, prefix="aisimulate-probe-recovery-") as temporary:
             resource.output_dir = delivery / "diagnostics" if delivery is not None else Path(temporary)
             resource.output_dir.mkdir(parents=True, exist_ok=True)
             resource._private_values = ()
@@ -1004,6 +1012,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
                             item["name"]: item["value"] for item in plan._environment or [] if "value" in item
                         },
                     ),
+                    campaign_root=root,
                     runtime_dir=delivery / "slurm-runtime" if delivery is not None else None,
                 )
 
@@ -1296,6 +1305,7 @@ def probe_runtime(
                         resource.output_dir.mkdir()
                         resource._private_values = sensitive_values
                         resource._diagnostic_cell = cell
+                        resource._campaign_root = root
                         if plan.options.executor == "slurm":
                             resource.runtime_dir = worker_dir / "slurm-runtime"
                         resource.cleanup()
@@ -1368,6 +1378,7 @@ def probe_runtime(
                                 resource.output_dir,
                                 phase_dir,
                                 lambda snapshot: redact_diagnostics(snapshot, sensitive_values, cell=cell),
+                                campaign_root=root,
                                 runtime_dir=resource.runtime_dir if plan.options.executor == "slurm" else None,
                             )
                         if phase["status"] == "publication_pending":

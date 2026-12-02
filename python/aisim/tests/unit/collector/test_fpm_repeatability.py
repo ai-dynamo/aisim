@@ -6,7 +6,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -1953,7 +1955,7 @@ def test_complete_failed_native_observation_requires_cpu_recovery_without_replac
 
 
 @pytest.mark.parametrize("interruption", [None, "before-replace", "after-replace"])
-def test_glm_recovery_accounts_for_a_new_producer_receipt(tmp_path, monkeypatch, interruption):
+def test_glm_recovery_accounts_for_a_new_producer_receipt(tmp_path, monkeypatch, request, interruption):
     from .test_fpm_runner import _glm_cell_to_recover
 
     plan, cell, cell_dir, _, checkpoint_dir = _glm_cell_to_recover(tmp_path / "setup", status="failed")
@@ -1976,6 +1978,8 @@ def test_glm_recovery_accounts_for_a_new_producer_receipt(tmp_path, monkeypatch,
     selected = {"cell_id": cell.cell_id}
     receipt = target / "producer-receipt.json"
 
+    old_umask = os.umask(0o002)
+    request.addfinalizer(lambda: os.umask(old_umask))
     replace_file = repeatability.os.replace
 
     def interrupted_replace(source, destination):
@@ -2010,6 +2014,7 @@ def test_glm_recovery_accounts_for_a_new_producer_receipt(tmp_path, monkeypatch,
     name = str(receipt.relative_to(directory))
     assert {key: value for key, value in attempt["files"].items() if key != name} == before
     assert json.loads(receipt.read_bytes())["attempt_id"] == "attempt-1"
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o664
     assert attempt["evidence"] == evidence
 
 

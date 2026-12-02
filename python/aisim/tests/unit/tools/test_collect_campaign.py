@@ -234,7 +234,7 @@ def test_campaign_images_are_keyed_by_shard_model(monkeypatch, tmp_path):
             plan,
             root=tmp_path / "out",
             gpus=[0],
-            checkout=tmp_path,
+            checkout=c.PKG_ROOT,
             image_override=None,
             mode="run",
         )
@@ -1125,3 +1125,51 @@ def test_native_multi_event_coverage_uses_closed_producer_ledger(tmp_path):
     atomic_write_reservation_path(tracker._path).write_bytes(b"incomplete replacement")
     assert c.shard_state(tmp_path, shard, plan.backend, sm=plan.sm) == "finalized"
     assert not tracker._path.exists()  # Status leaves recovery to the collector.
+
+
+def test_campaign_uses_mounted_checkout_for_native_case_coverage(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    from collector import case_generator
+    from collector.sglang.collect_kimi_k31_dsa_v1 import MODEL
+
+    c = _load()
+    worker = tmp_path / "worker"
+    shutil.copytree(c.PKG_ROOT / "collector", worker / "collector", ignore=shutil.ignore_patterns("__pycache__"))
+    (worker / "src").symlink_to(c.PKG_ROOT / "src", target_is_directory=True)
+    cases = worker / "collector/cases/base_ops"
+    recipe = cases / "mla_module.yaml"
+    config = yaml.safe_load(recipe.read_text())
+    config["common_case_values"]["mla_module_plan"]["generation_sequence_lengths"].append(4097)
+    recipe.write_text(yaml.safe_dump(config))
+    subprocess.run(["git", "init", "-q", worker], check=True)
+    subprocess.run(["git", "add", "collector", "src"], cwd=worker, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-qm", "cases"],
+        cwd=worker,
+        check=True,
+    )
+    shard = c.Shard("kimi_k31_dsa_generation_module", "tp1", case_filter=", 96, 'fp8',", model_path=MODEL)
+    plan = c.Plan("sglang", 103, (shard,))
+    plan_path = tmp_path / "plan.yaml"
+    plan_path.write_text(yaml.safe_dump(c.asdict(plan)))
+    root = tmp_path / "campaign"
+    out = c.shard_dir(root, shard)
+    out.mkdir(parents=True)
+    monkeypatch.setattr(case_generator, "BASE_OP_CASES_DIR", cases)
+    monkeypatch.setattr(case_generator, "_load_base_cases_data", case_generator._load_base_cases_data.__wrapped__)
+    _publish_native_table(out, "generation", plan, shard)
+    (out / "DONE").touch()
+
+    def invoke(command, *options):
+        return subprocess.run(
+            [sys.executable, str(_TOOL), command, "--plan", str(plan_path), "--root", str(root), *options],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    assert "incomplete-provenance" in invoke("status")
+    assert "finalized" in invoke("status", "--checkout", str(worker))
+    assert "run: 0/1 shards" in invoke("run", "--checkout", str(worker), "--gpus", "0")

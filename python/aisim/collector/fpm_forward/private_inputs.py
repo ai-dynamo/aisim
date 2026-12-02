@@ -13,9 +13,10 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from aisim.fpm_contract import FPM_RESOLVED_CONFIG_GLOB
+from aisim.fpm_contract import FPM_BENCHMARK_RESULT_GLOB, FPM_RESOLVED_CONFIG_GLOB
 
 from .config import archive_generator_overrides, resolve_archived_generator_overrides
+from .runtime_instrumentation import OBSERVATION_SCHEMA
 
 RECEIPT = ".private-delivery.json"
 
@@ -41,6 +42,23 @@ def redact(text, values):
     return text
 
 
+def is_native_result(path: Path) -> bool:
+    """Recognize collector-owned measurement, sidecar and identity filenames."""
+    return (
+        path.name in {"collector-provenance.json", "point_manifest_receipt.json", ".execution-run.json"}
+        or ("config" not in path.name and path.match(FPM_BENCHMARK_RESULT_GLOB))
+        or path.name.endswith((".repetitions.jsonl", ".token-streams.jsonl"))
+        or any(
+            path.match(pattern) for pattern in ("fpm-cpu-*.json", "fpm-memory-*.json", "fpm-execution-worker-*.json")
+        )
+    )
+
+
+def _observation_envelope(payload):
+    # External observer bundles choose the filename and bind the original bytes.
+    return isinstance(payload, dict) and payload.get("schema_version") == OBSERVATION_SCHEMA
+
+
 def redact_diagnostics(directory, values, *, cell=None, update=None):
     """Sanitize retained text after exact transport verification, before archival."""
     if not values:
@@ -54,7 +72,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                 # Native measurements and source-bound observation envelopes are
                 # structured evidence, not diagnostic config dumps. Replacing a
                 # short environment value in their numeric JSON would corrupt it.
-                if name == "raw" and path.suffix == ".json" and "config" not in path.name:
+                if name == "raw" and is_native_result(path):
                     continue
                 try:
                     original = path.read_text()
@@ -71,6 +89,8 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                     except ValueError:
                         pass  # Preserve malformed diagnostic text, with secrets removed.
                     else:
+                        if name == "raw" and _observation_envelope(payload):
+                            continue
                         markers = {}
                         if name == "raw" and path.match(FPM_RESOLVED_CONFIG_GLOB) and cell is not None:
                             markers = {
@@ -151,8 +171,17 @@ def discard_diagnostics(directory, *, keep=(), update=None):
         for path in root.rglob("*"):
             if path in keep or not (path.is_symlink() or path.is_file()):
                 continue
-            if name == "raw" and path.suffix == ".json" and "config" not in path.name:
-                continue
+            if name == "raw" and not path.is_symlink():
+                if is_native_result(path):
+                    continue
+                if path.suffix == ".json":
+                    try:
+                        payload = json.loads(path.read_bytes())
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        if _observation_envelope(payload):
+                            continue
             if update is None:
                 path.unlink()
             else:
@@ -216,9 +245,17 @@ class SlurmDelivery:
         reclaim_delivery(self.cell_dir)
 
 
+def private_temporary_directory(campaign, *, prefix):
+    campaign = Path(campaign).resolve()
+    scratch = Path(tempfile.gettempdir()).resolve()
+    # TMPDIR may point into the campaign being archived.
+    parent = campaign.parent if scratch.is_relative_to(campaign) else scratch
+    return tempfile.TemporaryDirectory(dir=parent, prefix=prefix)
+
+
 def delivery_directory(campaign, cell_dir, executor):
     return (
         SlurmDelivery(campaign, cell_dir)
         if executor == "slurm"
-        else tempfile.TemporaryDirectory(prefix="aisimulate-delivery-")
+        else private_temporary_directory(campaign, prefix="aisimulate-delivery-")
     )

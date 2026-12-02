@@ -499,6 +499,18 @@ def _transfer_policy_tokens(database: Any, override: str | list[str] | None = No
 # --------------------------------------------------------------------------- #
 
 
+def _compile_engine_with_checkpoint(model_path: str, *args, checkpoint_source: str, **kwargs) -> bytes:
+    """Build the graph and its sidecars from the checkpoint verified during selection."""
+    from aisim_core.sdk.utils import _compiling_checkpoint
+
+    profile = json.loads(kwargs["fpm_profile"])
+    token = _compiling_checkpoint.set((model_path, checkpoint_source, profile["model_revision"]))
+    try:
+        return compile_engine(model_path, *args, **kwargs)
+    finally:
+        _compiling_checkpoint.reset(token)
+
+
 def compile_engine(
     model_path: str,
     system: str,

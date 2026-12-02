@@ -462,16 +462,20 @@ def write_producer_receipt(
     if update is not None:
         update(path, content)
         return path
-    temporary = cell_dir / f".{path.name}.{secrets.token_hex(16)}"
+    _replace_producer_receipt(path, content, staging_dir=cell_dir)
+    return path
+
+
+def _replace_producer_receipt(path: Path, content: bytes, *, staging_dir: Path) -> None:
+    temporary = staging_dir / f".{path.name}.{secrets.token_hex(16)}"
     # Shared campaigns use the umask to grant read and group write access to these provenance identifiers and digests.
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 & ~stat.S_IWOTH)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(content.decode())
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return path
 
 
 def _producer_receipt(cell: FPMCell, raw_root: Path, *, plan_sha256: str, attempt_id: str) -> dict[str, str] | None:
@@ -4483,7 +4487,7 @@ def validate_native_collection(
                 and kvwarm is not None
                 and (not kvwarm["enabled"] or not kvwarm["warm_eligible"])
             ):
-                raise ValueError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
+                raise KvWarmProtocolError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
             if benchmark_id in seed_regimes and seed_regimes[benchmark_id] != seed_regime:
                 raise ValueError(f"native DP ranks disagree on per-point KV seed regime: {path}")
             seed_regimes[benchmark_id] = seed_regime

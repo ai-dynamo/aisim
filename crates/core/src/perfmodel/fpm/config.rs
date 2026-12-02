@@ -485,6 +485,13 @@ impl<'de> Deserialize<'de> for ForwardPassPerfModelConfig {
     }
 }
 
+/// Checkpoint facts held only while selecting and building a model.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ProfileRegistration {
+    pub registered: bool,
+    pub source: String,
+}
+
 impl ForwardPassPerfModelConfig {
     pub fn new(
         model: impl Into<String>,
@@ -603,7 +610,9 @@ impl ForwardPassPerfModelConfig {
 
     /// Retain registry availability for native candidate selection without
     /// adding transient registry facts to the serialized request.
-    pub(crate) fn resolve_with_registration(self) -> Result<(Self, Option<bool>), AicError> {
+    pub(crate) fn resolve_with_registration(
+        self,
+    ) -> Result<(Self, Option<ProfileRegistration>), AicError> {
         // Normalization already reads snapshot members (learned artifacts and
         // checkpoints), so their I/O failures are snapshot I/O, never missing
         // performance data, exactly as during restoration.
@@ -614,7 +623,7 @@ impl ForwardPassPerfModelConfig {
         }
     }
 
-    fn normalize(mut self) -> Result<(Self, Option<bool>), AicError> {
+    fn normalize(mut self) -> Result<(Self, Option<ProfileRegistration>), AicError> {
         self.estimator_config.resolve_defaults();
         // Resolve the inputs a snapshot owns against its directory before
         // anything validates or reads them.
@@ -681,7 +690,7 @@ impl ForwardPassPerfModelConfig {
             }
             #[cfg(feature = "python")]
             {
-                let facts = crate::py::validate_forward_pass_profile(&self)?;
+                let facts = crate::py::validate_forward_pass_profile(&self, None)?;
                 if self.estimation_mode == EstimationMode::FpmInterpolation
                     && self.estimator_config.fpm_interpolation.method
                         == super::FpmInterpolationMethod::Sol
@@ -715,7 +724,13 @@ impl ForwardPassPerfModelConfig {
                     && (self.estimator_config.fpm_interpolation.method
                         != super::FpmInterpolationMethod::Auto
                         || facts.supports_sol_state);
-                (Some(facts.registered), Some(supports_sol))
+                (
+                    Some(ProfileRegistration {
+                        registered: facts.registered,
+                        source: facts.source,
+                    }),
+                    Some(supports_sol),
+                )
             }
             #[cfg(not(feature = "python"))]
             return Err(invalid_config(

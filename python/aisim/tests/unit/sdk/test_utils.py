@@ -2458,7 +2458,6 @@ def test_moving_hub_alias_resolves_before_metadata_caches(monkeypatch, model_inf
         return raw
 
     monkeypatch.setattr(utils, "_revision_for_resolved_source", resolve)
-    monkeypatch.setattr(helpers, "_revision_for_resolved_source", resolve)
     monkeypatch.setattr(utils, "_download_hf_json", download)
     utils.get_model_config_from_model_path.cache_clear()
     utils._load_model_config_from_model_path.cache_clear()
@@ -2510,6 +2509,37 @@ def test_local_to_hub_source_switch_does_not_reuse_cached_geometry(tmp_path, mon
     )
     after = load("org/model", model_revision="b" * 40)
     assert after["layers"] == before["layers"] + 7
+
+
+def test_unpinned_model_info_keeps_selected_hub_geometry(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from aisim_core.sdk.models import helpers
+
+    monkeypatch.chdir(tmp_path)
+    model = "test/unpinned-source-race"
+    local = tmp_path / model
+    hub_layers = _QWEN3VL_HF_CONFIG["text_config"]["num_hidden_layers"]
+    local_config = deepcopy(_QWEN3VL_HF_CONFIG)
+    local_config["text_config"]["num_hidden_layers"] = hub_layers + 7
+
+    resolve_source = utils._resolved_model_source
+
+    def select_then_create_shadow(path):
+        source = resolve_source(path)
+        local.mkdir(parents=True)
+        (local / "config.json").write_text(json.dumps(local_config))
+        return source
+
+    monkeypatch.setattr(utils, "_download_hf_config", lambda _: deepcopy(_QWEN3VL_HF_CONFIG))
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_resolved_model_source", select_then_create_shadow)
+        assert helpers._get_model_info(model)["layers"] == hub_layers
+    assert helpers._get_model_info(model)["layers"] == hub_layers + 7
+    (local / "config.json").unlink()
+    local.rmdir()
+    assert helpers._get_model_info(model)["layers"] == hub_layers
 
 
 def test_qwen_partial_sidecar_cannot_invert_pixel_budget(tmp_path):
@@ -2568,8 +2598,17 @@ def test_pinned_processor_ignores_local_directory_created_during_download(tmp_pa
         return raw
 
     monkeypatch.setattr(fpm_profile, "_load_pinned_checkpoint_config", load)
-    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+
+    def download(model, filename, *, revision, raise_on_404):
+        assert (model, revision) == (source, "c" * 40)
+        if filename == "preprocessor_config.json":
+            return {"min_pixels": 3136, "max_pixels": 1003520}
+        assert filename == "hf_quant_config.json"
+        return None
+
+    monkeypatch.setattr(utils, "_download_hf_json", download)
     parsed = utils.get_model_config_from_model_path(source, model_revision=revision)
+    assert (parsed["extra_params"].min_pixels, parsed["extra_params"].max_pixels) == (3136, 1003520)
     parsed["raw_config"]["text_config"]["hidden_size"] = -1
     assert raw["text_config"]["hidden_size"] == _QWEN3VL_HF_CONFIG["text_config"]["hidden_size"]
 
