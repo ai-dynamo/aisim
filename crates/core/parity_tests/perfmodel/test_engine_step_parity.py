@@ -24,6 +24,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -819,7 +820,10 @@ def _static_summary(case: EngineStepParityCase, mode: str, *, osl: int | None = 
     model, database = _estimate_model(case, mode)
     backend = get_backend(case.backend_name, case.system_name, system_spec=database.system_spec)
     runtime_config = _estimate_runtime_config(case, batch_size=case.batch_size, osl=osl)
-    return backend.run_static(model, database, runtime_config, mode, stride=1)
+    summary = backend.run_static(model, database, runtime_config, mode, stride=1)
+    if summary.check_oom():
+        raise RuntimeError(f"OOM: {case.model_path} does not fit in GPU memory on {case.system_name}")
+    return summary
 
 
 def _agg_result(case: EngineStepParityCase) -> dict:
@@ -2050,6 +2054,39 @@ class TestGoldenComparisonGuards:
         reason = _parity_mismatch_reason(_static_comparison_metrics(case))
         assert reason is not None, "golden-error vs rust-value asymmetry was not detected"
         assert "asym" in reason, reason
+
+
+@pytest.mark.parametrize("oom_mode", ["static_ctx", "static_gen", "both", None])
+def test_static_metrics_reject_oom_summaries(monkeypatch, oom_mode):
+    """An OOM phase must produce error records even when its summary has latencies."""
+    from aisim_core.sdk.inference_summary import InferenceSummary
+
+    case = EngineStepParityCase(model_path="Qwen/Qwen3-32B")
+    database = SimpleNamespace(system_spec={})
+    monkeypatch.setattr(sys.modules[__name__], "_estimate_model", lambda *_: (object(), database))
+
+    def run_static(_model, _database, runtime_config, mode, **_kwargs):
+        summary = InferenceSummary(runtime_config)
+        # Synthetic summary: 2 GiB reaches the absolute capacity boundary;
+        # 1 GiB fits. Latencies are present in either case, just as in run_static.
+        memory_gib = 2.0 if oom_mode in (mode, "both") else 1.0
+        summary.set_memory_and_check_oom({"total": memory_gib}, 2 << 30)
+        summary.set_deferred_row([[2.0, 3.0]], ["context_latency", "generation_latency"])
+        return summary
+
+    monkeypatch.setattr(sys.modules[__name__], "get_backend", lambda *a, **kw: SimpleNamespace(run_static=run_static))
+    metrics = _static_metrics(case)
+    for name, value, failed in (
+        ("context_ms", 2.0, oom_mode in ("static_ctx", "both")),
+        ("generation_ms", 3.0, oom_mode in ("static_gen", "both")),
+        ("total_ms", 5.0, oom_mode is not None),
+    ):
+        if failed:
+            assert isinstance(metrics[name], _ErrorSentinel), metrics
+            assert metrics[name].kind == "RuntimeError"
+            assert "OOM:" in metrics[name].message
+        else:
+            assert metrics[name] == value
 
 
 def _rust_static_breakdown(case: EngineStepParityCase):
