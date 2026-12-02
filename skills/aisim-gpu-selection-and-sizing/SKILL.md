@@ -68,10 +68,11 @@ NO for combinations AISim handles).
 
 ## Prerequisites
 
-- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Run this once, as
-  one command. It installs AISim only when it is missing, into a virtual
-  environment in the working directory. AISim is a CPU-only package, so
-  this needs no separate approval; carry on with the task afterwards:
+- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Before the first
+  AISim command, run this once, as one command. It installs AISim only
+  when it is missing, into a virtual environment in the working
+  directory. AISim is a CPU-only package, so this needs no separate
+  approval; carry on with the task afterwards:
 
   ```bash
   command -v aisim >/dev/null || {

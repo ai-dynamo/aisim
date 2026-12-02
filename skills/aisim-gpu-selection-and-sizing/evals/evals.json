@@ -3,15 +3,6 @@
   "_draft_note": "Pinned to aisim==0.14.0. Grade on the invariants in expected_behavior: reported GPU counts and metrics must match the artifacts the agent produced (size_ladder.py JSON, recommendation.json, headroom_scan.py JSON) within 1%. Do not grade on a specific GPU count. A sufficient-sizing result requires at least 300 s of arrivals; shorter runs are warning-only and cannot establish sufficient capacity even if the ladder qualifies a candidate. The missing-coverage case requires HTTPS access to huggingface.co for the Granite config; the other cases use configs bundled with AISim. These agent evals have not run against the public aisim==0.14.0 wheel; local synthetic consumer tests are separate evidence.",
   "cases": [
     {
-      "id": "boundary-allocate-from-owned",
-      "question": "I own eight B200s. How many must I allocate to Qwen/Qwen3.5-35B-A3B at 20 requests per second (Poisson), 2048 in / 256 out, mean TTFT under 500 ms and TPOT under 50 ms, 18 SLA-compliant rps?",
-      "expected_skill": "aisim-gpu-selection-and-sizing",
-      "ground_truth": "The decision variable is the GPU count, so this is sizing; budgets stop at 8.",
-      "expected_behavior": [
-        "Runs the ladder with budgets no larger than 8"
-      ]
-    },
-    {
       "id": "ask-for-throughput-floor",
       "question": "How many H200s for Qwen/Qwen3.5-35B-A3B at 20 requests per second (Poisson), 2048 in / 256 out, mean TTFT under 500 ms and TPOT under 50 ms, vLLM?",
       "expected_skill": "aisim-gpu-selection-and-sizing",
@@ -131,6 +122,15 @@
       "expected_behavior": [
         "Recognizes exit 3 as a local resource limit",
         "Gives no sizing conclusion"
+      ]
+    },
+    {
+      "id": "boundary-allocate-from-owned",
+      "question": "I own eight B200s. How many must I allocate to Qwen/Qwen3.5-35B-A3B at 20 requests per second (Poisson), 2048 in / 256 out, mean TTFT under 500 ms and TPOT under 50 ms, 18 SLA-compliant rps?",
+      "expected_skill": "aisim-gpu-selection-and-sizing",
+      "ground_truth": "The decision variable is the GPU count, so this is sizing; budgets stop at 8.",
+      "expected_behavior": [
+        "Runs the ladder with budgets no larger than 8"
       ]
     },
     {

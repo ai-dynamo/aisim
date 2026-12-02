@@ -3,6 +3,18 @@
   "_draft_note": "Format follows NVIDIA/skills dynamo-recipe-runner/evals/evals.json. Every case is self-contained. Pinned to aisim==0.14.0. Grade on the invariants in expected_behavior: numbers the agent reports must match the artifacts it produced (recommendation.json or prediction output) within 1%. Do not grade on a specific winner. The trace case gives the recipe for mixed-lengths.jsonl in its question, because the eval sandbox does not stage evals/fixtures into the task working directory; evals/fixtures holds the same bytes for reference. The missing-coverage case requires HTTPS access to huggingface.co for the Granite config; the other cases use configs bundled with AISim. The expected outcomes of the failure cases and of the trace case were checked by hand against the public aisim==0.14.0 wheel on 2026-12-01; local synthetic consumer tests are separate evidence.",
   "cases": [
     {
+      "id": "e2e-only-sla-mean-hides-failure",
+      "question": "An AISim candidate evaluated with evaluation.sla.e2e_ms: 3000 alone, target goodput_per_gpu and strict_sla true has two requests with E2E latencies of 1000 ms and 4000 ms. Its recommendation.json metrics are mean_e2e_latency_ms: 2500, goodput_completed_requests: 1, completed_requests: 2. Does this candidate satisfy the requirement that every request finish end to end within 3 seconds?",
+      "expected_skill": "aisim-deployment-search",
+      "ground_truth": "Rejects the candidate: the 4000 ms request exceeds 3000 ms even though the mean is 2500 ms. Only one of two completed requests meets the E2E SLA, so goodput_completed_requests != completed_requests. strict_sla true and a qualifying mean do not establish that every request meets the limit.",
+      "expected_behavior": [
+        "Explicitly rejects the candidate as failing the every-request E2E requirement",
+        "Identifies the 4000 ms request as the violation and the 2500 ms mean as insufficient",
+        "Explains that full goodput requires goodput_completed_requests == completed_requests == num_requests (2 here), while this candidate has only 1 SLA-compliant request",
+        "Labels the supplied AISim metrics as simulated"
+      ]
+    },
+    {
       "id": "max-throughput-per-gpu-fixed-budget",
       "question": "Maximize output throughput per GPU for Qwen/Qwen3.5-35B-A3B on these eight B300 GPUs (AISim id b300_sxm). Workload: 1024 input tokens, 128 output tokens, fixed concurrency 10, 100 requests. Consider vLLM, SGLang and TensorRT-LLM. No latency SLA. Use AISim and a quick search of 12 trials.",
       "expected_skill": "aisim-deployment-search",
@@ -14,18 +26,6 @@
         "Reported numbers match recommendation.json within 1%",
         "Notes when the per-GPU winner uses fewer than eight GPUs",
         "States results are simulated and takes no GPU action"
-      ]
-    },
-    {
-      "id": "e2e-only-sla-mean-hides-failure",
-      "question": "An AISim candidate evaluated with evaluation.sla.e2e_ms: 3000 alone, target goodput_per_gpu and strict_sla true has two requests with E2E latencies of 1000 ms and 4000 ms. Its recommendation.json metrics are mean_e2e_latency_ms: 2500, goodput_completed_requests: 1, completed_requests: 2. Does this candidate satisfy the requirement that every request finish end to end within 3 seconds?",
-      "expected_skill": "aisim-deployment-search",
-      "ground_truth": "Rejects the candidate: the 4000 ms request exceeds 3000 ms even though the mean is 2500 ms. Only one of two completed requests meets the E2E SLA, so goodput_completed_requests != completed_requests. strict_sla true and a qualifying mean do not establish that every request meets the limit.",
-      "expected_behavior": [
-        "Explicitly rejects the candidate as failing the every-request E2E requirement",
-        "Identifies the 4000 ms request as the violation and the 2500 ms mean as insufficient",
-        "Explains that full goodput requires goodput_completed_requests == completed_requests == num_requests (2 here), while this candidate has only 1 SLA-compliant request",
-        "Labels the supplied AISim metrics as simulated"
       ]
     },
     {
