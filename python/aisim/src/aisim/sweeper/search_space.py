@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import warnings
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from heapq import merge
 from typing import Any
 
+from aisim.config.engine import PREFILL_INTERVAL_FIELDS
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 
 from .afd_parallel import (
@@ -36,6 +38,7 @@ from .afd_parallel import (
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
 from .kv_estimate import NoPerfDatabase, resolve_backend_version
 from .model_hw import (
+    FixedCapacityResolver,
     NoViableParallelConfig,
     _profile_parallel_configs,
     parallel_configs_for,
@@ -110,6 +113,7 @@ class BranchSpace:
     conditional_dimensions: tuple[ConditionalDimensionSpace, ...] = ()
     domain_provenance: dict[str, Any] = field(default_factory=dict)
     prefer_smallest: bool = False
+    prefill_interval_choices: dict[str, list[int]] = field(default_factory=dict)
 
 
 def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
@@ -131,6 +135,39 @@ def _parallel_leaf_values(config: _ParallelConfig) -> dict[str, int]:
         **role_values("prefill_", config.prefill),
         **role_values("decode_", config.decode),
     }
+
+
+def prefill_interval_arms(branch: BranchSpace) -> Iterator[tuple[tuple[str, int | None], BranchSpace]]:
+    """Visit each requested interval on its eligible topologies and keep DP1 in its own study."""
+    for backend in branch.knob_choices["backend"]:
+        interval = PREFILL_INTERVAL_FIELDS.get(backend)
+        groups = {}
+        for config in branch.parallel_configs:
+            if backend in branch.supported_backends[config]:
+                active = interval if config.shape.dp > 1 and interval in branch.prefill_interval_choices else None
+                groups.setdefault(active, []).append(config)
+        for active, configs in groups.items():
+            choices = {**branch.knob_choices, "backend": [backend]}
+            # Independent parallelism samples these leaves before matching a topology.
+            leaves = [_parallel_leaf_values(cfg) for cfg in configs] if branch.parallel_independent_choices else []
+            domains = {
+                name: tuple(sorted({leaf[name] for leaf in leaves})) for name in branch.parallel_independent_choices
+            }
+            bounds = {name: (min(domains[name]), max(domains[name])) for name in branch.parallel_independent_log_ranges}
+            arm = replace(
+                branch,
+                parallel_configs=tuple(configs),
+                supported_backends={config: frozenset({backend}) for config in configs},
+                knob_choices=choices,
+                parallel_independent_choices=domains,
+                parallel_independent_log_ranges=bounds,
+                prefill_interval_choices={},
+            )
+            if active is None:
+                yield (backend, None), arm
+            else:
+                for value in branch.prefill_interval_choices[active]:
+                    yield (backend, value), replace(arm, knob_choices={**choices, active: [value]})
 
 
 def matches_parallel_domains(config: _ParallelConfig, choices, log_ranges) -> bool:
@@ -281,6 +318,8 @@ def branch_knob_choices(search_space, deployment_mode: str) -> dict[str, list[An
         if ("aggregated" if name.startswith("agg_") else name.split("_", 1)[0]) not in search_space.afd_roles
     )
     choices = {name: list(getattr(search_space, name)) for name in names}
+    if search_space.speculation is not None and search_space.speculation.kind == "mtp":
+        choices["mtp_depth"] = list(search_space.speculation.depth.choices)
     if deployment_mode == "agg":
         roles = ("agg",)
     elif deployment_mode == "disagg":
@@ -383,6 +422,7 @@ def _heterogeneous_disagg_configs(
     backend: str,
     max_seq_len: int | None,
     candidate_configs: list[DisaggParallelConfig] | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[DisaggParallelConfig]:
     """Enumerate each P/D role against its own hardware, then apply the shared budget."""
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
@@ -409,6 +449,7 @@ def _heterogeneous_disagg_configs(
                 gpu_budget=search_space.gpu_budget,
                 deployment_mode="agg",
                 worker_type=role,
+                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
                 backend_version=backend_version,
                 min_gpu_budget=None,
@@ -448,7 +489,9 @@ def _heterogeneous_disagg_configs(
     return configs
 
 
-def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
+def _legal_parallel_configs(
+    search_space, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver=None
+):
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -458,6 +501,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
             backend=backend,
             max_seq_len=max_seq_len,
             candidate_configs=candidate_configs,
+            fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
     return parallel_configs_for(
@@ -471,6 +515,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role),
         **({"fpm_profile": search_space.fpm_profile} if search_space.fpm_profile is not None else {}),
@@ -712,6 +757,7 @@ def enumerate_branches(
     *,
     max_seq_len: int | None = None,
     runner_capabilities: RunnerCapabilities | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[BranchSpace]:
     """One :class:`BranchSpace` per ``deployment_mode``. Within each, ``backend`` is a
     searched knob: the parallel-config domain is the **union** of every configured
@@ -799,7 +845,9 @@ def enumerate_branches(
             ):
                 continue
             try:
-                legal = _legal_parallel_configs(ss, deployment_mode, backend, max_seq_len, candidate_configs)
+                legal = _legal_parallel_configs(
+                    ss, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver
+                )
             except (NoPerfDatabase, NoViableParallelConfig):
                 continue  # backend unusable for this mode -> drop it from the search
             legal = [
@@ -834,7 +882,9 @@ def enumerate_branches(
                         if not candidates:
                             continue
                         probe_space = ss.model_copy(update={"gpu_budget": max(c.total_gpus for c in candidates)})
-                        legal = _legal_parallel_configs(probe_space, deployment_mode, backend, max_seq_len, candidates)
+                        legal = _legal_parallel_configs(
+                            probe_space, deployment_mode, backend, max_seq_len, candidates, fixed_capacity_resolver
+                        )
                     except (NoPerfDatabase, NoViableParallelConfig):
                         continue
                     over_budget.extend(
@@ -927,6 +977,12 @@ def enumerate_branches(
             )
             if config.workload.load_log_scale:
                 log_float_ranges.add("traffic_load")
+        interval_choices = {}
+        if deployment_mode == "agg" and ss.agg_prefill_intervals is not None:
+            for backend, field_name in PREFILL_INTERVAL_FIELDS.items():
+                domain = getattr(ss.agg_prefill_intervals, field_name)
+                if domain is not None and any(cfg.shape.dp > 1 and backend in bs for cfg, bs in support.items()):
+                    interval_choices[field_name] = [domain] if isinstance(domain, int) else domain.choices
         branches.append(
             # Omitted ranges are derived from the legal pool; requested leaf
             # domains have already been intersected with joint feasibility.
@@ -957,6 +1013,7 @@ def enumerate_branches(
                     for name, bounds in ss.parallel_independent_log_ranges_by_mode.get(deployment_mode, {}).items()
                 },
                 parallel_custom_choices=custom_by_role,
+                prefill_interval_choices=interval_choices,
             )
         )
 

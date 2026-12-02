@@ -111,6 +111,29 @@ def test_saved_afd_search_does_not_invent_ordinary_estimator_overrides(mode, afd
     assert restored.search_space.role_estimator_controls == smart.search_space.role_estimator_controls
 
 
+def test_afd_interval_search_is_rejected_but_fixed_interval_survives_replay_compilation():
+    raw = recommendation("aggregated", ("aggregated",))
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["scheduler"] = {"prefill_decode_interval": {"choices": [0, 4]}}
+    with pytest.raises(ValidationError, match="prefill_decode_interval search is unsupported for AFD"):
+        CoreRecommendationConfig.model_validate(raw)
+
+    worker["scheduler"]["prefill_decode_interval"] = 4
+    config = CoreRecommendationConfig.model_validate(raw)
+    smart = recommendation_to_sweeper(config)
+    (branch,) = enumerate_branches(smart, max_seq_len=2048)
+    suggestion = RandomBranchSampler(branch, seed=7).suggest(1)[0]
+    sample = unroll_sample(
+        search_space=smart.search_space, selection=suggestion.selection, parallel_config=suggestion.parallel_config
+    )
+    deployment = build_backend_deployment(sample, backend_version="0.5.14")
+    spec = ReplaySpec(backend_deployment=deployment, workload=smart.workload.model_dump(), goal={})
+    saved = CorePredictionConfig.model_validate(_candidate_prediction(config, sample, spec, adapter_sections={}))
+    recompiled = prediction_to_replay_spec(saved)
+    execution = _materialize_engine_execution_spec(recompiled, trace_block_size=1, record_per_request=False)
+    assert execution["spec"]["engine"]["rank"]["prefill_decode_interval"] == 4
+
+
 @pytest.mark.parametrize(("mode", "afd_roles"), COMBINATIONS)
 def test_explicit_legacy_fpm_selection_on_afd_is_rejected_instead_of_overwritten(mode, afd_roles):
     smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(recommendation(mode, afd_roles)))
@@ -424,6 +447,36 @@ def test_afd_worker_accepts_empty_common_parameter_blocks(key):
     raw = prediction()
     raw["engine"]["workers"]["decode"][key] = {}
     CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize(("mode", "afd_roles"), COMBINATIONS)
+@pytest.mark.parametrize("scheduler", [None, {}, {"max_sequences": 4}, {"prefill_schedule_interval": 1}])
+def test_afd_recommendation_preserves_omitted_prefill_interval(mode, afd_roles, scheduler):
+    raw = recommendation(mode, afd_roles)
+    if scheduler is not None:
+        for role in afd_roles:
+            raw["engine"]["workers"][role]["scheduler"] = scheduler
+    source = CoreRecommendationConfig.model_validate(raw)
+    restored = CoreRecommendationConfig.model_validate_json(source.model_dump_json())
+    for role in afd_roles:
+        saved_worker = restored.engine.workers.model_dump(mode="json")[role]
+        assert saved_worker.get("scheduler") == scheduler
+
+
+@pytest.mark.parametrize(
+    "config_type,raw_factory,interval",
+    [
+        (CorePredictionConfig, prediction, 2),
+        (CoreRecommendationConfig, recommendation, 2),
+        (CoreRecommendationConfig, recommendation, {"choices": [1]}),
+        (CoreRecommendationConfig, recommendation, {"choices": [1, 2]}),
+    ],
+)
+def test_afd_rejects_vllm_prefill_interval_controls(config_type, raw_factory, interval):
+    raw = raw_factory()
+    raw["engine"]["workers"]["decode"]["scheduler"] = {"prefill_schedule_interval": interval}
+    with pytest.raises(ValidationError, match="vLLM scheduling controls are unsupported"):
+        config_type.model_validate(raw)
 
 
 @pytest.mark.parametrize("missing", ["prefill", "decode"])
@@ -1515,6 +1568,7 @@ def test_common_afd_timing_and_search_domains_survive_saved_prediction():
     )
     restored = prediction_to_replay_spec(CorePredictionConfig.model_validate(saved))
     restored_meta = restored.backend_deployment.performance_model_metadata["aggregated"]
+    assert restored.backend_deployment.agg_engine_args["max_num_seqs"] == suggestion.selection["agg_max_num_seqs"]
     assert restored_meta["quant"] == meta["quant"]
     assert restored_meta["estimator"]["database_mode"] == "SOL"
 

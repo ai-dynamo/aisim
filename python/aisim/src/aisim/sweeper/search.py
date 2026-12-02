@@ -51,6 +51,7 @@ from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key
 from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, resolve_kv_load
+from .model_hw import FixedCapacityResolver
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -759,6 +760,21 @@ def _materialize_one(
             if prediction_config_factory is not None
             else None
         )
+        if (
+            "mtp_depth" in sample
+            and prediction_config is not None
+            and any(
+                worker.get("kv_cache", {}).get("state_cache") is not None
+                for worker in prediction_config["engine"]["workers"].values()
+            )
+        ):
+            from ..compiler import prediction_to_replay_spec
+            from ..config.cli import CorePredictionConfig
+
+            # Predict resolves hybrid state geometry for this topology and draft depth.
+            compiled = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction_config))
+            replay_spec = replace(replay_spec, backend_deployment=compiled.backend_deployment)
+            runner_factory.capabilities().require_compatible(replay_spec)
         if encoder is not None and prediction_config_factory is not None:
             from ..config.epd import validate_epd_prediction_mapping
 
@@ -1235,6 +1251,7 @@ class Sweeper:
         show_progress: bool = True,
         prediction_config_factory: Callable[[dict[str, Any], ReplaySpec], dict[str, Any]] | None = None,
         output_requirements: ReplayOutputRequirements | None = None,
+        fixed_capacity_resolver: FixedCapacityResolver | None = None,
     ) -> None:
         self._runner_factory = runner_factory
         self._output_requirements = output_requirements
@@ -1242,6 +1259,7 @@ class Sweeper:
         self._sampler_factory = sampler_factory
         self._show_progress = show_progress
         self._prediction_config_factory = prediction_config_factory
+        self._fixed_capacity_resolver = fixed_capacity_resolver
 
     def run(
         self,
@@ -1320,6 +1338,7 @@ class Sweeper:
             config,
             max_seq_len=config.search_space.context_length,
             runner_capabilities=capabilities,
+            **({"fixed_capacity_resolver": self._fixed_capacity_resolver} if self._fixed_capacity_resolver else {}),
         )
         if encoder_catalog is not None:
             branches = add_encoder_choices(branches, encoder_catalog)
