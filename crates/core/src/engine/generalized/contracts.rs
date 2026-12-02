@@ -307,11 +307,12 @@ pub trait RankEngine: Sized {
         false
     }
 
-    /// Prepare this rank for the next shared attention-DP group pass.
+    /// Prepare this rank for the next shared attention-DP group pass, which
+    /// starts at `now_ms`.
     ///
     /// `wave_step` starts at zero and resets after every rank drains. The
     /// default is a no-op for rank engines without group-step scheduling.
-    fn prepare_group_pass(&mut self, _wave_step: u64, _dp_size: NonZeroU32) {}
+    fn prepare_group_pass(&mut self, _wave_step: u64, _dp_size: NonZeroU32, _now_ms: f64) {}
 
     /// Whether this rank scheduled an EXTEND/prefill in the prepared pass.
     /// Reset the observation in `prepare_group_pass`, including for idle ranks.

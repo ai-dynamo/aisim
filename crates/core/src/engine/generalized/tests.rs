@@ -99,7 +99,7 @@ impl RankEngine for FakeRank {
         self.external_wait
     }
 
-    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: NonZeroU32) {
+    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: NonZeroU32, _now_ms: f64) {
         self.prepared_steps
             .borrow_mut()
             .push((self.identity.dp_rank, wave_step, dp_size.get()));
