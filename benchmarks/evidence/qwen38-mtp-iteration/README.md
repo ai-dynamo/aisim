@@ -116,7 +116,8 @@ Then per cell:
   jobs served with (table above; `MTP_ITERATION_LANE` in the code): B200 FlashInfer BF16, B300 and GB300 ReplaySSM
   BF16, H200 TP2/EP2 ReplaySSM FP32, H200 TP4/EP4 FlashInfer FP32. The state commit is lane-specific, and the other
   parts cannot be shown lane-independent: the H200 TP2/EP2 c1 point (447793) serves on the FlashInfer lane and its
-  FPM wall minus device time at one request is 540 us against 475-477 us on ReplaySSM (c8, c12, c16);
+  FPM wall minus device time at one request is 540 us against 475-477 us on ReplaySSM (c8, c12, c16); its rows stay in
+  `fpm_bybs.csv`, tagged `flashinfer,float32`, and `recompute.py` leaves them out of the comparison;
 - a cell with one bucket (GB300) takes the per-request parts of the B300 row at the same TP/EP size, labelled
   "per-request part from B300 (same SM103 kernels)" (the same ReplaySSM commit and sampling kernels), and its fixed
   parts from its bucket, so GB300 TP1 follows the B300 TP1 nsys row;
