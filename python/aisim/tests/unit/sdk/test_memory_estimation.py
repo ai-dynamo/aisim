@@ -7449,28 +7449,21 @@ def test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair(monkeypatch):
         )
 
 
-def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_architecture(monkeypatch):
+def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_architecture(monkeypatch, tmp_path):
     # The parser refuses an architecture outside AIC's registry, so
     # `check_is_moe` cannot classify it from the parsed config. Its raw
     # declaration still routes experts and the naive fallback prices them, so
     # an omitted pair at tp_size=4 is as ambiguous as for a supported routed
     # checkpoint and must not silently price 1x1.
     from aisim_core.sdk import perf_database
-    from aisim_core.sdk.memory import kv_cache as kv_cache_module
-
-    def _unknown_architecture(*args, **kwargs):
-        raise ValueError("Unknown architecture or model family: MysteryMoEForCausalLM")
 
     def _unreachable(*args, **kwargs):
         pytest.fail("an omitted MoE pair must be rejected before the database lookup")
 
-    monkeypatch.setattr(kv_cache_module, "check_is_moe", _unknown_architecture)
-    monkeypatch.setattr(kv_cache_module, "validate_dense_gemma4_moe_ep", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        kv_cache_module,
-        "_load_model_config_from_model_path",
-        lambda *args, **kwargs: {"architectures": ["MysteryMoEForCausalLM"], "num_experts": 8},
-    )
+    # Supply real offline metadata so validation can precede the database
+    # without authorizing checkpoint downloads for an unbundled remote ID.
+    raw = {**_RAW_UNSUPPORTED, "architectures": ["MysteryMoEForCausalLM"], "num_experts": 8}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
     monkeypatch.setattr(perf_database, "get_database", _unreachable)
     monkeypatch.setattr(
         memory.NaiveKVCacheEstimator,
@@ -7481,7 +7474,7 @@ def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_arch
         InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
     ):
         memory.estimate_kv_cache(
-            "example/Mystery-MoE",
+            str(tmp_path),
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,
@@ -7742,6 +7735,155 @@ def _fallback_without_database(monkeypatch):
         raise RuntimeError("perf DB not available")
 
     monkeypatch.setattr(perf_database, "get_database", _missing_database)
+
+
+@pytest.mark.parametrize("allow_naive_fallback", [False, True])
+def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, allow_naive_fallback):
+    from aisim_core.sdk import perf_database, utils
+    from aisim_core.sdk.memory import kv_cache
+
+    events = []
+
+    def _missing_database(*args, **kwargs):
+        events.append("database")
+        raise RuntimeError("perf DB not available")
+
+    def _download(*args, **kwargs):
+        events.append("download")
+        raise RuntimeError("checkpoint download attempted")
+
+    monkeypatch.setattr(perf_database, "get_database", _missing_database)
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    message = "HF download is disabled" if allow_naive_fallback else "perf DB not available"
+    with pytest.raises(ValueError, match=message):
+        memory.estimate_kv_cache(
+            "offline-policy/unbundled-checkpoint",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            allow_naive_fallback=allow_naive_fallback,
+            allow_hf_config_download=False,
+        )
+    assert events == ["database"]
+
+
+def test_kv_fallback_downloads_checkpoint_metadata_when_enabled(monkeypatch):
+    from aisim_core.sdk import utils
+    from aisim_core.sdk.memory import kv_cache
+
+    _fallback_without_database(monkeypatch)
+    downloads = []
+
+    def _download(model_path):
+        downloads.append(model_path)
+        return dict(_RAW_UNSUPPORTED)
+
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    model_path = "offline-policy/opted-in-checkpoint"
+    out = memory.estimate_kv_cache(
+        model_path,
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+        allow_hf_config_download=True,
+    )
+    assert downloads and set(downloads) == {model_path}
+    assert out["source"] == "naive_fallback"
+    assert out["kv_size_per_token_bytes"] == 196_608
+
+
+def test_kv_native_remote_checkpoint_loading_stays_after_database(monkeypatch):
+    from aisim_core.sdk import perf_database, utils
+
+    raw = utils._load_pre_downloaded_hf_config("Qwen/Qwen3-32B")
+    get_database = perf_database.get_database
+    events = []
+
+    def _database(*args, **kwargs):
+        events.append("database")
+        return get_database(*args, **kwargs)
+
+    def _download(model_path):
+        events.append("download")
+        return raw
+
+    monkeypatch.setattr(perf_database, "get_database", _database)
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    # The download flag governs fallback. A successful native database lookup
+    # retains the historical remote model build, with width validation intact.
+    out = memory.estimate_kv_cache(
+        "offline-policy/native-remote-checkpoint",
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_hf_config_download=False,
+    )
+    assert events[:2] == ["database", "download"]
+    assert out["source"] == "native"
+    assert out["total_kv_size_tokens"] > 0
+
+
+@pytest.mark.parametrize("local_config", [False, True])
+@pytest.mark.parametrize("corrupt_experts", [False, True])
+def test_kv_checkpoint_policy_preserves_gemma4_validation(monkeypatch, tmp_path, local_config, corrupt_experts):
+    from aisim_core.sdk import perf_database, utils
+
+    raw = json.loads(files("aisim_core").joinpath("model_configs/nvidia--Gemma-4-31B-IT-NVFP4_config.json").read_text())
+    if corrupt_experts:
+        raw["text_config"]["num_experts"] = 128
+    downloads = []
+    database_calls = []
+
+    def _download(model_path):
+        downloads.append(model_path)
+        return raw
+
+    def _missing_database(*args, **kwargs):
+        database_calls.append(True)
+        raise RuntimeError("perf DB not available")
+
+    monkeypatch.setattr(perf_database, "get_database", _missing_database)
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    if local_config:
+        (tmp_path / "config.json").write_text(json.dumps(raw))
+        model_path = str(tmp_path)
+    else:
+        model_path = f"offline-policy/remote-gemma4-{corrupt_experts}"
+    message = "inconsistent expert metadata" if corrupt_experts else "dense Gemma 4 variants require moe_ep_size=1"
+    with pytest.raises(InvalidEngineConfigurationError, match=message):
+        memory.estimate_kv_cache(
+            model_path,
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            moe_ep_size=2,
+            allow_naive_fallback=True,
+            allow_hf_config_download=not local_config,
+        )
+    assert bool(downloads) is not local_config
+    assert bool(database_calls) is not local_config
 
 
 def test_estimate_kv_cache_naive_fallback_infers_a_single_omitted_moe_dimension(monkeypatch):

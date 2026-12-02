@@ -1397,6 +1397,11 @@ def _model_is_moe(model_path: str) -> bool:
     return _classify_checkpoint_moe(model_path)[0]
 
 
+def _checkpoint_config_is_local(model_path: str) -> bool:
+    """Whether checkpoint metadata can be read without a Hugging Face download."""
+    return os.path.isdir(model_path) or model_path in DefaultHFModels
+
+
 def _resolve_moe_dimensions(
     *,
     is_moe: bool,
@@ -1586,12 +1591,24 @@ class KVCacheEstimator:
             moe_backend=moe_backend,
             moe_kernel_source=moe_kernel_source,
         )
-        # Preflight the Gemma 4 classification and dense expert-parallelism rule
-        # before the perf-DB lookup. Otherwise corrupt expert metadata only
-        # surfaces in get_model() below, and a dense checkpoint with moe_ep_size>1
-        # is rejected there too; either way a failing database lookup raises
-        # first and the caller's naive fallback re-estimates the same
-        # configuration. Metadata that cannot be fetched or parsed at all is not
+        load_database = partial(
+            perf_database.get_database,
+            system,
+            backend,
+            "current" if backend_version is None else backend_version,
+            systems_paths=systems_path,
+            allow_missing_data=True,
+        )
+        # Preserve the native path's database-before-download ordering for
+        # unbundled HF IDs. If the database is unavailable, only the fallback's
+        # policy-aware loader may decide whether to download checkpoint metadata.
+        # Local/bundled configs still get the validation-before-database gates.
+        database = None if _checkpoint_config_is_local(model_path) else load_database()
+        # Preflight local Gemma 4 classification and dense expert parallelism
+        # before the perf-DB lookup. Otherwise a failing database could hide the
+        # model's rejection of corrupt metadata or dense moe_ep_size>1, letting
+        # the caller's naive fallback re-estimate the same configuration.
+        # Metadata that cannot be fetched or parsed at all is not
         # this gate's concern: the build path below reports it with its own
         # error type, exactly as it did before this check existed.
         try:
@@ -1658,13 +1675,8 @@ class KVCacheEstimator:
         apply_nextn(model_config, nextn)
         # Capacity needs model/system metadata, including when external FPM
         # timing has no backend data directory.
-        database = perf_database.get_database(
-            system,
-            backend,
-            "current" if backend_version is None else backend_version,
-            systems_paths=systems_path,
-            allow_missing_data=True,
-        )
+        if database is None:
+            database = load_database()
         resolve_sglang_mla_compute(model_config, model_path, backend, database.version, database.system_spec)
         resolve_trtllm_mla_compute(model_config, model_path, backend, database.system_spec)
         model = get_model(model_path, model_config, backend, database=database)
@@ -4374,19 +4386,23 @@ def estimate_kv_cache(
         # checkpoint with explicit expert parallelism. Metadata that stays
         # unreadable keeps the historical fallback path, as it did before the
         # gate existed.
-        try:
-            validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
-        except InvalidEngineConfigurationError:
-            raise
-        except Exception:
-            pass
+        can_read_config = allow_hf_config_download or _checkpoint_config_is_local(model_path)
+        if can_read_config:
+            try:
+                validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
+            except InvalidEngineConfigurationError:
+                raise
+            except Exception:
+                pass
         version = _config_only_backend_version(system, backend, backend_version, systems_path)
         # Price the layout the native build would have resolved. The fallback
         # shards expert weights by moe_tp_size * moe_ep_size and never sees
         # ModelConfig, so leaving the raw values here would shard an omitted
         # width by 1 and disagree with a native build of the same request.
         fallback_moe_tp, fallback_moe_ep = _resolve_moe_dimensions(
-            is_moe=_model_is_moe(model_path),
+            # With no offline config, from_model_path below reports the missing
+            # metadata. Do not download it just to classify the fallback layout.
+            is_moe=_model_is_moe(model_path) if can_read_config else False,
             tp_size=int(tp_size),
             attention_dp_size=int(attention_dp_size),
             cp_size=int(cp_size),
