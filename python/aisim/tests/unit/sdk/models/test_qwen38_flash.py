@@ -363,14 +363,17 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     assert mixed[2]["latency_ms"] > mixed[0]["latency_ms"]
 
 
-@pytest.mark.parametrize(("ctx", "isl", "launches"), [(64, 256, 1511), (512, 256, 1695)])
-def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint, ctx, isl, launches):
-    """A chunked prefill (ctx < isl) and a step of several prefill requests (ctx > isl)
-    take the floor at min(ctx, isl - prefix) new tokens per request; decode work never
-    changes the share."""
-    model = build(checkpoint(), tp=1, nextn=3)
+@pytest.mark.parametrize(
+    ("tp", "ctx", "isl", "host_ms"),
+    [(2, 64, 256, 1632 * 22.7e-3), (1, 192, 96, 1511 * 20.7e-3)],
+)
+def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint, tp, ctx, isl, host_ms):
+    """A chunked prefill (ctx < isl, host-bound here) and a step of two 96-token prefill
+    requests (ctx > isl: 96 new tokens per request, below the 128-token switch although
+    the step has 192) take the floor at min(ctx, isl - prefix) new tokens per request;
+    decode work never changes the share, even when the prefill is host-bound."""
+    model = build(checkpoint(), tp=tp, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
-    host_ms = launches * 20.7e-3
     shares = []
     for gen in (0, 3):
         step = estimate_mixed_step_breakdown_with_rust(
@@ -416,7 +419,7 @@ def test_forward_pass_mixed_rank_prices_no_floor(checkpoint):
         }
         detail = estimator.estimate_forward_pass_detailed([step])
         latency = {o["name"]: o["latency_ms"] for o in detail["ranks"][detail["max_rank"]]["operations"]}
-        assert latency.get("context_host_launch", 0.0) == 0.0
+        assert latency["context_host_launch"] == 0.0
     finally:
         estimator.close()
 

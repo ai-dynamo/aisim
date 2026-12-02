@@ -684,8 +684,9 @@ pub struct Qwen38PrefillHostOp {
 /// Share of the host floor that stays exposed when the GPU work is longer:
 /// `step = max(G + PREFILL_HOST_EXPOSED * H, H)`. Measured on the launch-cost
 /// benchmark (idle server, FPM wall `W`, nsys GPU busy `G`, `H` = launches x
-/// host us per launch below) on the shapes whose GPU time exceeds `H`
-/// (`G > H`): 512 new tokens x 4 requests, `(W - G) / H` = 0.164 on B200 TP1
+/// host us per launch below) on the TP1 shapes whose GPU time exceeds `H`
+/// (`G > H`; at TP>1 rank 0's GPU spins in collectives while it waits for the
+/// other ranks, so `G` is not its compute): 512 new tokens x 4 requests, `(W - G) / H` = 0.164 on B200 TP1
 /// (job 3113698) and 0.160 on B300 TP1 (job 1766473); 0.162 is their mean. It
 /// rests on these 2 shapes of 2 SKUs, and B300 is the cleaner point: B200's
 /// host-bound batch-4 shapes already run 1.6x their `H`, so its value may hold
@@ -701,11 +702,14 @@ const PREFILL_LONG_TOKENS: u32 = 128;
 /// `(system, tp_size, moe_ep_size, launches below PREFILL_LONG_TOKENS,
 /// launches at or above it, host us per launch)`. Launches: CUDA launch API calls per prefill
 /// forward in nsys (exactly constant within a shape). Host us per launch: the
-/// median wall of host-bound B=1 prefill forwards (FPM device timer, 32-512
-/// tokens, SGLang v0.5.23 release image, AgentX-free idle server) divided by
-/// the launch count. Jobs: B200 TP1 3113698, TP2 3117086 (its launch count
-/// drops by about 105 from two requests per forward; the single-request count
-/// is kept, as serving prefills one request at a time); B300 TP1 1766473, TP4/EP4 1766474
+/// median, over the cell's host-bound shapes (GPU busy under half the wall; 32-512
+/// tokens x 1-4 requests), of the FPM wall divided by the launch count (FPM device
+/// timer, SGLang v0.5.23 release image, AgentX-free idle server). Jobs: B200 TP1
+/// 3113698, TP2 3117086 (its launch count drops by about 105 from two requests
+/// per forward; the single-request count is kept, as serving prefills one request
+/// at a time; its single-request walls of 42.0 and 44.2 ms at 32 and 128 tokens
+/// sit 12 % and 7 % above this floor, and the 32-token one is bimodal); B300 TP1
+/// 1766473, TP4/EP4 1766474
 /// (all nine shapes, rank 0 waits in collectives); GB300 TP1 2501126, TP4/EP4
 /// 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278 (both upper bounds: GPU busy
 /// is near half of the wall).

@@ -109,7 +109,7 @@ The engine prices the prefill as `max(G + 0.162 H, H)`, where `G` is the GPU
 time of the other prefill ops; the floor op reports the difference from `G`.
 A host-bound prefill hides its GPU work behind the launches. A GPU-bound one
 leaves 0.162 of the host time exposed: measured as `(W - G) / H` (FPM wall,
-nsys GPU busy) on the benchmark shapes with `G > H`, 512 new tokens x 4
+nsys GPU busy) on the TP1 benchmark shapes with `G > H`, 512 new tokens x 4
 requests on B200 and B300 TP1 (0.164 and 0.160). The value rests on those 2
 shapes of 2 GPUs, B300 being the cleaner point; per-GPU values follow from
 more GPU-bound shapes.
