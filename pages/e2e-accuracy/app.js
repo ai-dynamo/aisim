@@ -154,6 +154,10 @@ function renderSnapshot() {
     identityLine.textContent += ` · Configuration: ${counts.verified ?? 0} verified, ${counts.estimated ?? 0} estimated (assumptions) · ${snapshot.campaign.selected - snapshot.campaign.published} excluded`;
   }
   scopeClaim.textContent = scope.claim;
+  // A wheel without the legacy CLI records no entry point and every AIC point as unsupported.
+  const published = state.rawData?.totals ?? totals;
+  const noBaseline = snapshot.aic_source && snapshot.aic_source.cli_entry_point === undefined &&
+    published.aic.status_counts?.unsupported === published.rows;
   provenanceContent.innerHTML = `
     <p>
       Measurements: <a href="${escapeHtml(snapshot.measurement_source_url)}">${escapeHtml(
@@ -172,7 +176,7 @@ function renderSnapshot() {
       ? `<a href="https://github.com/ai-dynamo/aisim/commit/${escapeHtml(snapshot.evaluated_revision.commit_sha)}">${escapeHtml(snapshot.evaluated_revision.branch)} @ ${escapeHtml(snapshot.evaluated_revision.commit_sha.slice(0, 12))}</a>`
       : "Not recorded in this historical snapshot"}</p>
     <p>AIC (legacy CLI) source: ${snapshot.aic_source
-      ? `<a href="${snapshot.aic_source.repository}/commit/${snapshot.aic_source.commit_sha}">AISim ${escapeHtml(snapshot.aic_source.branch)} @ ${snapshot.aic_source.commit_sha.slice(0, 12)}</a> (${escapeHtml(snapshot.aic_source.cli_entry_point ?? "bundled aiconfigurator CLI")})`
+      ? `<a href="${snapshot.aic_source.repository}/commit/${snapshot.aic_source.commit_sha}">AISim ${escapeHtml(snapshot.aic_source.branch)} @ ${snapshot.aic_source.commit_sha.slice(0, 12)}</a> (${escapeHtml(noBaseline ? "no legacy CLI in this wheel; AIC results are unsupported" : snapshot.aic_source.cli_entry_point ?? "bundled aiconfigurator CLI")})`
       : "Repository provenance was not recorded in this historical snapshot"}</p>
     ${snapshot.campaign ? `<p>Accuracy campaign: <a href="https://github.com/ai-dynamo/aisim/actions/runs/${escapeHtml(snapshot.campaign.run_id)}">GitHub Actions run</a> (advisory)<br />
       Selected operating points: ${escapeHtml(snapshot.campaign.selected)}; published comparison points: ${escapeHtml(snapshot.campaign.published)}.<br />
