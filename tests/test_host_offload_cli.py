@@ -466,8 +466,8 @@ def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
         {
             "tp_size": 4,
             "pp_size": 1,
-            "moe_tp_size": 1,
-            "moe_ep_size": 1,
+            "moe_tp_size": None,
+            "moe_ep_size": None,
             "backend": "vllm",
             "backend_version": None,
             "attention_dp_size": 1,
@@ -632,6 +632,8 @@ def test_saved_prediction_preserves_kv_layout_precision_and_parallelism(
                 "attention_backend": "flashmla",
                 "cp_size": 2,
                 "dcp_size": 2,
+                "system": "h200_sxm",
+                "systems_paths": None,
                 "kvcache_quant_mode": "fp8",
             },
         )
