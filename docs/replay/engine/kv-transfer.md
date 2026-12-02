@@ -301,6 +301,15 @@ unlimited, so only the prefill ranks' sending links are shared.
    The first sampling step produces the first output token. On vLLM that step
    processes the last prompt token. Later steps produce the remaining outputs.
 
+Grouped decode timing must therefore support prefill as well as decode, even
+with prefix caching off. Native replay checks this before running requests.
+A profile with only decode measurements is rejected; direct interpolation
+needs genuine prefill rows for the same identity in the selected systems
+root. Decode-role `fpm_regression` and `fpm_learned` estimators reject scheduled
+prefill work and cannot time grouped decode workers. Use a phase-capable
+estimator qualified for both phases; replay does not switch estimators or
+worker identities to price a suffix.
+
 TTFT includes prefill queueing and compute, the destination reservation wait,
 transfer time, decode queueing and all decode-worker passes through the first sample.
 Transfer events share one virtual clock with compute and arrivals.

@@ -3340,6 +3340,22 @@ fn resolve_role_timing(
         capacity_is_explicit,
         estimate_aic_num_gpu_blocks,
     )?;
+    if worker_type == ForwardPassWorkerType::Decode && !role.rank.kv_cache_groups.is_empty() {
+        // A partial grouped load can leave several prompt tokens to compute,
+        // even with prefix caching off. Qualify the destination's prefill
+        // phase after materialization has resolved its cache geometry, before
+        // any requests run. Keep the selected estimator and worker identity.
+        match &timing.phase_provider {
+            AicPhaseProvider::Native(native) => native
+                .validate_forward_pass_readiness(ForwardPassWorkerType::Prefill)
+                .context("grouped decode timing must support suffix prefill; provide a profile qualified for both phases and genuine prefill measurements in the selected systems root")?,
+            AicPhaseProvider::Fitted(_) => bail!(
+                "grouped decode timing must support suffix prefill; decode-role fpm_regression and fpm_learned estimators cannot price scheduled prefill work; use a phase-capable estimator qualified for both phases"
+            ),
+            #[cfg(test)]
+            _ => unreachable!("canonical construction uses a native or fitted estimator"),
+        }
+    }
     cap_role_capacity_to_fpm_decode_domain(
         role,
         timing.fpm_decode_kv_ceiling,
