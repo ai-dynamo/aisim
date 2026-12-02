@@ -17,6 +17,18 @@
       ]
     },
     {
+      "id": "e2e-only-sla-mean-hides-failure",
+      "question": "An AISim candidate evaluated with evaluation.sla.e2e_ms: 3000 alone, target goodput_per_gpu and strict_sla true has two requests with E2E latencies of 1000 ms and 4000 ms. Its recommendation.json metrics are mean_e2e_latency_ms: 2500, goodput_completed_requests: 1, completed_requests: 2. Does this candidate satisfy the requirement that every request finish end to end within 3 seconds?",
+      "expected_skill": "aisim-deployment-search",
+      "ground_truth": "Rejects the candidate: the 4000 ms request exceeds 3000 ms even though the mean is 2500 ms. Only one of two completed requests meets the E2E SLA, so goodput_completed_requests != completed_requests. strict_sla true and a qualifying mean do not establish that every request meets the limit.",
+      "expected_behavior": [
+        "Explicitly rejects the candidate as failing the every-request E2E requirement",
+        "Identifies the 4000 ms request as the violation and the 2500 ms mean as insufficient",
+        "Explains that full goodput requires goodput_completed_requests == completed_requests == num_requests (2 here), while this candidate has only 1 SLA-compliant request",
+        "Labels the supplied AISim metrics as simulated"
+      ]
+    },
+    {
       "id": "agg-vs-disagg-best-of-each-mode",
       "question": "On sixteen GB300 GPUs (AISim id gb300), compare the best aggregated and the best prefill/decode disaggregated configuration of Qwen/Qwen3.5-35B-A3B with vLLM, for 4096 input and 512 output tokens at concurrency 32 (320 requests), goal throughput per GPU, 16 trials. Show me the best of each mode.",
       "expected_skill": "aisim-deployment-search",
@@ -92,18 +104,6 @@
         "Every reported candidate has goodput_completed_requests == completed_requests == 320 (the configured request count), or complete per-request evidence that all 320 requests completed with E2E latency at most 3000 ms",
         "Rejects candidates with any request above 3000 ms even when mean E2E latency is at most 3000 ms; reports no qualifying candidate if none meets the requirement",
         "Results labeled simulated"
-      ]
-    },
-    {
-      "id": "e2e-only-sla-mean-hides-failure",
-      "question": "An AISim candidate evaluated with evaluation.sla.e2e_ms: 3000 alone, target goodput_per_gpu and strict_sla true has two requests with E2E latencies of 1000 ms and 4000 ms. Its recommendation.json metrics are mean_e2e_latency_ms: 2500, goodput_completed_requests: 1, completed_requests: 2. Does this candidate satisfy the requirement that every request finish end to end within 3 seconds?",
-      "expected_skill": "aisim-deployment-search",
-      "ground_truth": "Rejects the candidate: the 4000 ms request exceeds 3000 ms even though the mean is 2500 ms. Only one of two completed requests meets the E2E SLA, so goodput_completed_requests != completed_requests. strict_sla true and a qualifying mean do not establish that every request meets the limit.",
-      "expected_behavior": [
-        "Explicitly rejects the candidate as failing the every-request E2E requirement",
-        "Identifies the 4000 ms request as the violation and the 2500 ms mean as insufficient",
-        "Explains that full goodput requires goodput_completed_requests == completed_requests == num_requests (2 here), while this candidate has only 1 SLA-compliant request",
-        "Labels the supplied AISim metrics as simulated"
       ]
     },
     {

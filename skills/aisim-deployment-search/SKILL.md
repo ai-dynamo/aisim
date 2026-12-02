@@ -70,20 +70,28 @@ NO for combinations AISim handles).
 
 ## Prerequisites
 
-- `aisim` 0.14.x in a Python 3.11 to 3.13 environment; check with
-  `aisim --version`. If it is missing, install it and carry on with the
-  task. It is a CPU-only package installed into a virtual environment in
-  the working directory, so it needs no separate approval:
+- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Run this once, as
+  one command. It installs AISim only when it is missing, into a virtual
+  environment in the working directory. AISim is a CPU-only package, so
+  this needs no separate approval; carry on with the task afterwards:
 
   ```bash
-  python3 -m venv .venv-aisim
-  .venv-aisim/bin/python -m pip install "aisim==0.14.0"
-  .venv-aisim/bin/aisim --version    # expect 0.14.0
+  command -v aisim >/dev/null || {
+    python3 -m venv .venv-aisim 2>/dev/null || {
+      python3 -m venv --without-pip .venv-aisim
+      python3 -c "import urllib.request as u; u.urlretrieve('https://bootstrap.pypa.io/get-pip.py', 'get-pip.py')"
+      .venv-aisim/bin/python get-pip.py
+    }
+    .venv-aisim/bin/python -m pip install -q "aisim==0.14.0"
+  }
+  PATH="$PWD/.venv-aisim/bin:$PATH" aisim --version    # expect 0.14.x
   ```
 
-  Then run `.venv-aisim/bin/aisim`, or put `.venv-aisim/bin` first on
-  `PATH`. Tell the user what you installed. If the environment has no
-  `pip`, or an installation exists under an old name, follow
+  The inner fallback covers Python images that ship without `pip`. Shell
+  state may not carry over between commands, so start later commands
+  with `export PATH="$PWD/.venv-aisim/bin:$PATH"` when AISim was
+  installed this way. Tell the user what you installed. If an
+  installation exists under an old name, follow
   [references/install-and-support.md](references/install-and-support.md).
   If AISim cannot be installed, report the installation error and stop.
 - Model metadata: AISim ships configs for about 95 models. For any other model it
@@ -105,6 +113,8 @@ NO for combinations AISim handles).
 
 Work through the steps without pausing between them. Stop only for a
 missing input (step 1) or for approval before GPUs are used (step 6).
+Keep the number of commands small: write each YAML file with a shell
+heredoc in the same command that runs it.
 Always finish with a written answer: what ran, the numbers from the saved
 artifacts labeled as simulated, or the failure and its message.
 
@@ -317,8 +327,8 @@ namespace, and duration. An initial request to “deploy the winner” leaves
 the pick open. In the answer that reports the CPU result, name the
 proposed pick, its GPU count and the target, ask the user to confirm them
 and the duration, and end there. Until they do, leave the cluster alone:
-no `kubectl` or `helm` commands, and no reading of kubeconfig or
-credential files. After confirmation, follow
+run no `kubectl` or `helm` commands and do not inspect how this machine
+connects to it. After confirmation, follow
 [references/gpu-spot-check.md](references/gpu-spot-check.md): render
 Dynamo launch scripts for the pick with `aisim.generator` (on CPU), launch
 on the user's host or cluster, and benchmark with the same arrival process

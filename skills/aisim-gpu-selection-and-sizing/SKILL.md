@@ -68,25 +68,30 @@ NO for combinations AISim handles).
 
 ## Prerequisites
 
-- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Check with
-  `aisim --version`. If it is missing, install it and carry on with the
-  task. It is a CPU-only package installed into a virtual environment in
-  the working directory, so it needs no separate approval:
+- `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Run this once, as
+  one command. It installs AISim only when it is missing, into a virtual
+  environment in the working directory. AISim is a CPU-only package, so
+  this needs no separate approval; carry on with the task afterwards:
 
   ```bash
-  python3 -m venv .venv-aisim
-  .venv-aisim/bin/python -m pip install "aisim==0.14.0"
-  .venv-aisim/bin/aisim --version    # expect 0.14.0
+  command -v aisim >/dev/null || {
+    python3 -m venv .venv-aisim 2>/dev/null || {
+      python3 -m venv --without-pip .venv-aisim
+      python3 -c "import urllib.request as u; u.urlretrieve('https://bootstrap.pypa.io/get-pip.py', 'get-pip.py')"
+      .venv-aisim/bin/python get-pip.py
+    }
+    .venv-aisim/bin/python -m pip install -q "aisim==0.14.0"
+  }
+  PATH="$PWD/.venv-aisim/bin:$PATH" aisim --version    # expect 0.14.x
   ```
 
-  Put `.venv-aisim/bin` first on `PATH` so the scripts find `aisim` and
-  PyYAML, and tell the user what you installed. If `python3 -m venv`
-  fails because the environment has no `pip`, create it with
-  `python3 -m venv --without-pip .venv-aisim`, download
-  `https://bootstrap.pypa.io/get-pip.py`, run it with
-  `.venv-aisim/bin/python`, then install as above. The PyPI installer
-  fetches the wheel from `pypi.nvidia.com`. If setup fails, report the
-  error and stop; it says nothing about the model or hardware.
+  The inner fallback covers Python images that ship without `pip`. Shell
+  state may not carry over between commands, so start later commands
+  with `export PATH="$PWD/.venv-aisim/bin:$PATH"` when AISim was
+  installed this way; the scripts then find `aisim` and PyYAML. Tell the
+  user what you installed. The PyPI installer fetches the wheel from
+  `pypi.nvidia.com`. If setup fails, report the error and stop; it says
+  nothing about the model or hardware.
 - Network: none for the roughly 95 models whose configs ship with AISim.
   For other models, AISim fetches `config.json` from huggingface.co over
   HTTPS, and `HF_HUB_OFFLINE` does not stop that fetch. Gated models also
@@ -104,9 +109,10 @@ NO for combinations AISim handles).
 ## Instructions
 
 Work through the steps without pausing between them. Stop only when step
-1 says an input is missing. Always finish with a written answer: what
-ran, the numbers from the saved artifacts labeled as simulated, or the
-failure and its message.
+1 says an input is missing. Keep the number of commands small: write
+each YAML file with a shell heredoc in the same command that runs it.
+Always finish with a written answer: what ran, the numbers from the saved
+artifacts labeled as simulated, or the failure and its message.
 
 ### 1. Pin the sizing question
 

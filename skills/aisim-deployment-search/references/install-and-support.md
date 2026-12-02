@@ -21,7 +21,7 @@ without `pip` and add it from the PyPA bootstrap script:
 
 ```bash
 python3 -m venv --without-pip .venv-aisim
-curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
+python3 -c "import urllib.request as u; u.urlretrieve('https://bootstrap.pypa.io/get-pip.py', 'get-pip.py')"
 .venv-aisim/bin/python get-pip.py
 .venv-aisim/bin/python -m pip install "aisim==0.14.0"
 ```
