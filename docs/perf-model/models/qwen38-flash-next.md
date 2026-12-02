@@ -105,14 +105,16 @@ launch. Both were measured on SGLang v0.5.23 for each system and TP/EP size
 (on B200, B300 and GB300 a forward below 128 new tokens per request makes
 about 180 fewer launches; the H200 count does not change). The H200 host
 times are upper bounds: there the GPU is busy about half of the wall.
-The engine prices the prefill as `max(G + 0.162 H, H)`, where `G` is the GPU
+The engine prices the prefill as `max(G + 0.181 H, H)`, where `G` is the GPU
 time of the other prefill ops; the floor op reports the difference from `G`.
 A host-bound prefill hides its GPU work behind the launches. A GPU-bound one
-leaves 0.162 of the host time exposed: measured as `(W - G) / H` (FPM wall,
-nsys GPU busy) on the TP1 benchmark shapes with `G > H`, 512 new tokens x 4
-requests on B200 and B300 TP1 (0.164 and 0.160). The value rests on those 2
-shapes of 2 GPUs, B300 being the cleaner point; per-GPU values follow from
-more GPU-bound shapes.
+leaves 0.181 of the host time exposed: measured as `(W - G) / H` (FPM wall,
+nsys kernel union on rank 0) on 12 GPU-bound TP1 benchmark shapes, 2048 and
+4096 new tokens x 1 and 2 requests. The per-GPU medians are close (B200
+0.171, B300 0.184, GB300 0.177), so one value serves every GPU; 0.181 is the
+mean of the 12 shapes. TP>1 shapes are left out because rank 0's GPU spins in
+collectives there, so its busy time is not compute. H200 has no TP1 serving
+cell and uses the same value.
 
 | System | TP / EP | Launches (< 128 / >= 128 tokens) | Host us per launch |
 | --- | --- | --- | --- |

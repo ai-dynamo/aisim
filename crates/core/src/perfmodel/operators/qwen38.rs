@@ -683,18 +683,19 @@ pub struct Qwen38PrefillHostOp {
 
 /// Share of the host floor that stays exposed when the GPU work is longer:
 /// `step = max(G + PREFILL_HOST_EXPOSED * H, H)`. Measured on the launch-cost
-/// benchmark (idle server, FPM wall `W`, nsys GPU busy `G`, `H` = launches x
-/// host us per launch below) on the TP1 shapes whose GPU time exceeds `H`
-/// (`G > H`; at TP>1 rank 0's GPU spins in collectives while it waits for the
-/// other ranks, so `G` is not its compute): 512 new tokens x 4 requests, `(W - G) / H` = 0.164 on B200 TP1
-/// (job 3113698) and 0.160 on B300 TP1 (job 1766473); 0.162 is their mean. It
-/// rests on these 2 shapes of 2 SKUs, and B300 is the cleaner point: B200's
-/// host-bound batch-4 shapes already run 1.6x their `H`, so its value may hold
-/// some of that batch host cost. Host-bound shapes hide the GPU work entirely
-/// (`W = H` within 1 % RMS on GB300 TP1 and TP4/EP4, jobs 2501126 and 2501128,
-/// partly by construction since `H` comes from the same shapes), hence no GPU
-/// term below `H`.
-pub const PREFILL_HOST_EXPOSED: f64 = 0.162;
+/// benchmark (idle server, FPM wall `W`, nsys kernel union `G` on rank 0, `H`
+/// = launches x host us per launch below) as `(W - G) / H` on 12 GPU-bound TP1
+/// shapes, 2048 and 4096 new tokens x 1 and 2 requests (aisim-data-internal
+/// f50d7ab1): per-system medians 0.171 on B200 (job 3117534), 0.184 on B300
+/// (job 1772104) and 0.177 on GB300 (job 2505988), so one value fits all
+/// systems; 0.181 is the mean of the 12 shapes. TP>1 cells are left out: rank
+/// 0's GPU spins in collectives while it waits for the other ranks, so `G` is
+/// not its compute (GB300 TP4/EP4: `G` 87.8 ms against `W` 69.3 ms). H200 has no
+/// TP1 serving cell and uses the same value. Host-bound shapes hide the GPU
+/// work entirely (`W = H` within 1 % RMS on GB300 TP1 and TP4/EP4, jobs 2501126
+/// and 2501128, partly by construction since `H` comes from the same shapes),
+/// hence no GPU term below `H`.
+pub const PREFILL_HOST_EXPOSED: f64 = 0.181;
 
 /// Per-request new tokens from which a forward runs the long launch count.
 const PREFILL_LONG_TOKENS: u32 = 128;
@@ -962,9 +963,9 @@ pub(crate) mod tests {
         // Host-bound: the GPU work hides behind the launches.
         assert_eq!(floored_prefill_ms(10.0, 35.0), 35.0);
         // GPU-bound: a measured share of the host time stays exposed.
-        assert!((floored_prefill_ms(50.0, 35.0) - (50.0 + 0.162 * 35.0)).abs() < 1e-12);
+        assert!((floored_prefill_ms(50.0, 35.0) - (50.0 + PREFILL_HOST_EXPOSED * 35.0)).abs() < 1e-12);
         // The crossover is continuous.
-        assert!((floored_prefill_ms(35.0 * (1.0 - 0.162), 35.0) - 35.0).abs() < 1e-12);
+        assert!((floored_prefill_ms(35.0 * (1.0 - PREFILL_HOST_EXPOSED), 35.0) - 35.0).abs() < 1e-12);
         // No floor leaves the GPU time unchanged.
         assert_eq!(floored_prefill_ms(50.0, 0.0), 50.0);
     }
