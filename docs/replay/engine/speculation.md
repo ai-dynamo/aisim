@@ -97,9 +97,11 @@ For a linear EAGLE3 draft, use `kind: eagle3`,
 `params: {num_speculative_tokens: 3}`, and the draft checkpoint path or validated
 configuration required by the scheme. Standalone `draft_model` still requires
 its checkpoint path; retained `draft_config` does not replace checkpoint access.
-Scheme-specific model and backend checks remain unchanged. Explicit MTP is
-rejected for Kimi-K3 (`KimiK3ForConditionalGeneration`), the architecture in the
-DSPARK capability gate. MiniMax EAGLE3 remains unsupported.
+Scheme-specific model and backend checks remain unchanged. Under OP timing,
+the DSPARK capability gate rejects explicit MTP for Kimi-K3
+(`KimiK3ForConditionalGeneration`). An explicit vLLM `fpm_regression` does not
+compile that OP graph; it follows the fitted-snapshot requirements below.
+MiniMax EAGLE3 remains unsupported.
 Selecting a scheme does not override these model-family gates.
 
 Replay uses the existing NextN executor for a linear chain of 1–5 draft tokens.
@@ -116,16 +118,35 @@ The selected scheme may impose a narrower backend/model constraint. Use default
 timing so the canonical constructor retains draft costs; fixed and polynomial
 timing are rejected for generic schemes. OP/SOL support and estimator fallback
 follow the [cost-model contract](../../perf-model/configuration.md#speculative-decoding-configuration):
-an explicit FPM request with `fallback_policy: deny` fails, while an allowed
-fallback can select OP without discarding the scheme.
+an unsupported explicit FPM request with `fallback_policy: deny` fails, while an
+allowed fallback can select OP without discarding the scheme. An explicit vLLM
+`fpm_regression` accepts MTP directly instead: a matching `state_snapshot`
+fitted at depth N times `kind: mtp` with `depth: N` as legacy `nextn: N`, and
+requires `fallback_policy: deny`. Without a snapshot, `fallback_policy: allow`
+still selects the regression, then Runner preflight rejects its untrained fit;
+it does not retry OP. Select `estimation_mode: op_level` explicitly for OP
+timing. See
+[engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
+An explicit `fpm_learned` artifact trained on MTP-on step captures also accepts
+MTP (`nextn: N` or `kind: mtp` with `depth: N`) on vLLM or SGLang workers. It
+prices each speculative decode step as one measured round and requires the
+artifact's recorded training depth (`metadata.nextn`) to equal N; an artifact
+trained without MTP is rejected. Each decode request is queried at its verify
+width: SGLang supplies `nextn + 1` for every request, while vLLM supplies each
+request's scheduled query width, which can be smaller at token or context
+limits, and includes the padding a one-token waiting request computes.
+Such a model also rejects `draft_length` scaling, since the round is already
+measured. See
+[learned MTP](../../perf-model/fpm_ml/configuration.md#mtp-speculative-decoding).
+Other schemes remain rejected for both fitted estimators.
 
 `kind: mtp` also supports [G2 host offload](kv-cache.md#host-offload-g2)
 on aggregated and P/D vLLM workers with prefix caching enabled and
-any `attention_data`, including agentic traffic on static workers. An
-aggregated worker needs `host_offload.scope: dp_rank_local`; with a uniform
-token cache it uses synchronous, single-module MTP with a uniform shared
-FullAttention cache. Prefill and decode workers take either scope. They, and
-workers with a sliding-window state cache, keep the lifecycle described
+any `attention_data`, including agentic traffic on static workers. Every
+worker type takes a local or a shared pool. An aggregated worker with a uniform
+token cache uses synchronous, single-module MTP with a uniform shared
+FullAttention cache. Prefill and decode workers, and workers with a
+sliding-window state cache, keep the lifecycle described
 under [MTP](#mtp); see [what G2 supports](kv-cache.md#supported). Separate
 draft models, other speculative schemes,
 asynchronous scheduling, and G3 are outside this combined

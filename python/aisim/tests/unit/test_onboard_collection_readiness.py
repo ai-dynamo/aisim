@@ -31,6 +31,55 @@ def _read(case):
     return assess_readiness(case["request"], case["root"], case["checkpoint"].parent)
 
 
+@pytest.mark.parametrize(
+    "quality_case", [{"measure_power": False}, {"measure_power": True}], indirect=True, ids=["legacy", "powered"]
+)
+@pytest.mark.parametrize("bound", [False, True], ids=["discovered", "bound"])
+def test_readiness_rejects_measure_power_mismatch(quality_case, monkeypatch, bound):
+    case = quality_case
+    request = case["request"]
+    saved_options = json.loads((case["campaign"] / "collection-plan.json").read_text())["options"]
+    if request.collection.measure_power:
+        assert saved_options["measure_power"] is True
+    else:
+        # The historical frozen payload omits the option and loads as False.
+        assert "measure_power" not in saved_options
+    kwargs = {}
+    if bound:
+        # This fixture supplies native timing artifacts; runtime-memory
+        # compatibility is independent of the power-option comparison.
+        monkeypatch.setattr(
+            "aisim.support.runtime.verify_collection_runtime_bindings", lambda *_: {"status": "compatible"}
+        )
+        kwargs["runtime_bindings"] = [
+            {
+                "phase": cell.workload_kind,
+                "plan": {"path": str(case["campaign"] / "collection-plan.json")},
+                "checkpoint": {"path": str(case["checkpoint"])},
+            }
+            for cell in case["plan"].cells
+        ]
+
+    def read(value):
+        return assess_readiness(value, case["root"], case["checkpoint"].parent, **kwargs)
+
+    assert read(request)["ready_for_full_collection"]
+    mismatched = request.model_copy(
+        update={
+            "collection": request.collection.model_copy(update={"measure_power": not request.collection.measure_power})
+        }
+    )
+    report = read(mismatched)
+    assert report["status"] == "blocked"
+    assert not report["ready_for_full_collection"]
+    if bound:
+        assert set(report["blockers"]) == {
+            f"{phase}: measure_power differs from the request" for phase in request.collection_phases
+        }
+    else:
+        assert "saved collection differs from the reviewed onboarding request" in " ".join(report["blockers"])
+
+
 def _decode(report):
     return next(item for item in report["selected_cells"] if item["cell"]["workload_kind"] == "decode")
 
@@ -830,13 +879,11 @@ def test_readiness_blocks_a_glm_smoke_whose_protocol_names_nine_repetitions(tmp_
     request, root = _glm_smoke(tmp_path, monkeypatch, shape=_then(_glm_producer_shape(tmp_path), _nine_repetitions))
     report = assess_readiness(request, root, root / "fpm-checkpoint")
     assert not report["ready_for_full_collection"]
-    message = "measurement_protocol.producer must be the GLM-5.3-Flash producer's record: expected "
+    message = "expected 10 saved raw samples"
     assert {item["cell"]["workload_kind"] for item in report["selected_cells"]} == {"prefill", "decode"}
     for item in report["selected_cells"]:
         assert item["status"] != "ready"
-        assert any(message in blocker and "'measurement_repeats': 9" in blocker for blocker in item["blockers"]), item[
-            "blockers"
-        ]
+        assert any(message in blocker for blocker in item["blockers"]), item["blockers"]
 
 
 def test_measurement_reader_holds_each_glm_cell_to_the_producer_protocol(tmp_path, monkeypatch):
@@ -845,7 +892,10 @@ def test_measurement_reader_holds_each_glm_cell_to_the_producer_protocol(tmp_pat
     from collector.fpm_forward.native_artifact import validate_native_collection
     from collector.fpm_forward.repeatability import load_repeatability_source
 
-    _request, root = _glm_smoke(tmp_path, monkeypatch, shape=_then(_glm_producer_shape(tmp_path), _nine_repetitions))
+    def misstate_protocol(_phase, payload):
+        payload["measurement_protocol"]["producer"]["measurement_repeats"] = 9
+
+    _request, root = _glm_smoke(tmp_path, monkeypatch, shape=_then(_glm_producer_shape(tmp_path), misstate_protocol))
     (campaign,) = [path / "smoke" for path in (root / "fpm-artifacts").iterdir()]
     plan = load_repeatability_source(campaign)
     assert {cell.workload_kind for cell in plan.cells} == {"prefill", "decode"}

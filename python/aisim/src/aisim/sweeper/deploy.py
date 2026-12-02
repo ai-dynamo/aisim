@@ -13,9 +13,14 @@ from ..capacity import estimate_kv_bytes_per_token, materialize_aic_num_gpu_bloc
 from ..config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control, omit_inactive_moe_controls
 from ..config.engine import NgramSpeculationConfig, resolve_block_size
 from .replay import BackendDeploymentSpec, EncoderPoolSpec, ForwardPassEstimatorSpec
+from .sample import sample_systems_paths
 
 # `--chunked-prefill-size` when SGLang is launched without one.
 SGLANG_DEFAULT_CHUNKED_PREFILL_SIZE = 8192
+
+
+class InfeasibleEngineSetting(ValueError):
+    """An engine setting of a candidate that its FPM profile cannot run."""
 
 
 def _role_prefix(role: str) -> str:
@@ -55,8 +60,8 @@ def _performance_model_metadata(sample: dict[str, Any], role: str, *, backend_ve
         config["fpm_parquet_path"] = sample[f"{role}_fpm_parquet_path"]
     if sample.get("speculation") is not None:
         config["speculation"] = NgramSpeculationConfig.model_validate(sample["speculation"]).cost_config()
-    if sample.get("systems_paths") is not None:
-        config["systems_paths"] = sample["systems_paths"]
+    if (paths := sample_systems_paths(sample, role)) is not None:
+        config["systems_paths"] = paths
     return {"provider": "aic", "config": config}
 
 
@@ -110,10 +115,11 @@ def _engine_args_payload(
         if sample.get("aic_nextn") or sample.get("speculation") is not None:
             raise ValueError("decode_radix_cache is incompatible with speculative decoding for SGLang decode")
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
-    if sample.get("systems_paths") is not None and sample.get(f"{role}_timing_model") is not None:
+    paths = sample_systems_paths(sample, role)
+    if paths is not None and sample.get(f"{role}_timing_model") is not None:
         from .forward_pass_estimator import resolve_systems_paths
 
-        payload["systems_path"] = list(resolve_systems_paths(sample["systems_paths"]))
+        payload["systems_path"] = list(resolve_systems_paths(paths))
     if role in ("agg", "prefill") and backend == "sglang":
         # Ahead of the capacity materialization below, which deducts the tower and cache.
         payload.update(_native_vl_engine_args(sample, role))
@@ -127,6 +133,8 @@ def _engine_args_payload(
     context_length = sample.get(f"{role}_context_length") or sample.get("context_length")
     if context_length is not None:
         payload["max_model_len"] = int(context_length)
+    if role == "agg" and payload["enable_prefix_caching"] and sample.get("fpm_profile") is not None:
+        _add_grouped_prefix_caching(payload, sample, backend_version=backend_version)
     if moe_tp * moe_ep > 1:
         payload["aic_moe_tp_size"] = moe_tp
         payload["aic_moe_ep_size"] = moe_ep
@@ -220,12 +228,66 @@ def _engine_args_payload(
             payload["kv_transfer_bandwidth"] = float(sample["kv_transfer_bandwidth"])
         if sample.get("kv_transfer_timing_mode") is not None:
             payload["kv_transfer_timing_mode"] = sample["kv_transfer_timing_mode"]
+    chunk = sample.get(f"{role}_chunked_prefill_size")
+    if backend == "sglang" and chunk is not None:
+        if int(chunk) // attention_dp < block_size:
+            raise ValueError(
+                f"{role}_chunked_prefill_size={chunk} must provide at least one "
+                f"block ({block_size} tokens) per attention_data rank ({attention_dp})"
+            )
+        payload.setdefault("sglang", {})["chunked_prefill_size"] = int(chunk)
+        payload["sglang"]["max_prefill_tokens"] = int(sample[f"{role}_max_num_batched_tokens"])
     return payload
+
+
+def _add_grouped_prefix_caching(payload: dict[str, Any], sample: dict[str, Any], *, backend_version: str) -> None:
+    """Give a grouped FPM rank with prefix caching the keys that the Rust gate needs, after the shared check."""
+    from aisim_core.sdk.fpm_profile import load_fpm_profile
+
+    from ..config.engine import grouped_prefix_caching_requirements
+
+    profile = load_fpm_profile(sample["fpm_profile"])
+    # A profile without grouped deployments keeps its candidate path as it was.
+    if all(deployment.resources.cache_layout != "grouped" for deployment in profile.deployments):
+        return
+    deployment = profile.select(
+        model=str(sample["model_name"]),
+        system=_role_hardware_sku(sample, "agg"),
+        backend=str(sample["backend"]),
+        backend_version=backend_version,
+        tp_size=int(sample["tp"]),
+        pp_size=int(sample["pp"]),
+        attention_dp_size=int(sample["attention_dp"]),
+        moe_tp_size=int(sample["moe_tp"]),
+        moe_ep_size=int(sample["moe_ep"]),
+    )
+    if deployment.resources.cache_layout != "grouped":
+        return
+    # The search gate checks the largest budget of the domain. Each candidate is checked with its own, before replay.
+    try:
+        payload["prefix_match_unit"] = grouped_prefix_caching_requirements(
+            deployment,
+            backend_version=backend_version,
+            architecture=profile.architecture,
+            prefix_match_unit=None,
+            max_batched_tokens=int(sample["agg_max_num_batched_tokens"]),
+            field="agg_enable_prefix_caching",
+        )
+    except ValueError as exc:
+        raise InfeasibleEngineSetting(str(exc)) from exc
+    payload["vllm_version"] = deployment.backend_version
+    # vLLM always sizes its pool with a model length, and the Rust gate refuses a rank without one.
+    payload.setdefault("max_model_len", profile.context_length)
 
 
 def _profile_kv_args(sample: dict[str, Any], role: str, backend_version: str) -> dict[str, Any]:
     if sample.get("fpm_profile") is None:
-        return {}
+        return {
+            "backend": sample["backend"],
+            "backend_version": backend_version,
+            "system": _role_hardware_sku(sample, role),
+            "systems_paths": sample_systems_paths(sample, role),
+        }
     prefix = _role_prefix(role)
     return {
         "fpm_profile": sample["fpm_profile"],
@@ -394,6 +456,10 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
         transfer = estimate_kv_bytes_per_token(
             sample["model_name"],
             tp_size=topology["a_tp_size"],
+            backend=sample["backend"],
+            backend_version=backend_version,
+            system=topology.get("a_system") or _role_hardware_sku(sample, "prefill"),
+            systems_paths=sample_systems_paths(sample, "prefill"),
             pp_size=1,
             moe_tp_size=1,
             moe_ep_size=1,  # Per-request A-replica geometry, not the F-pool width.

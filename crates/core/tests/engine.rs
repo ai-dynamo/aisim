@@ -1720,6 +1720,52 @@ fn engine_replay_preserves_exact_output_token_plan() {
     assert_eq!(report.per_request[0].output_length, 3);
 }
 
+/// An inline request may author `output_tokens` above its exact `output_token_ids`. SGLang
+/// then budgets admission from the authored maximum, as it reserves room for
+/// `max_new_tokens`, while generation stops at the exact tokens.
+///
+/// A 52-token pool, and three requests at time 0 with 8-token prompts and 4 exact outputs.
+/// Each runs one 10 ms prefill pass and three 1 ms decode passes.
+/// - Authoring 4 output tokens, a request reserves 8 + 4 + 4 = 16 and 3 * 16 = 48 fits: all
+///   three are admitted at 0 and end at 13.
+/// - Authoring 20, the first reserves 8 + 20 + 4 = 32 and leaves 20, less than the 32 the
+///   next needs. While it runs it holds 12 tokens and holds back the rest of its maximum at
+///   the 0.7 ratio, at most 52 - 12 - 17 * 0.7 = 28.1 free, so the next waits until it ends:
+///   they are admitted at 0, 13 and 26.
+#[rstest::rstest]
+#[case::the_exact_count(4, [0.0, 0.0, 0.0])]
+#[case::above_the_exact_count(20, [0.0, 13.0, 26.0])]
+fn engine_replay_budgets_sglang_admission_from_the_authored_maximum(
+    #[case] output_tokens: usize,
+    #[case] admitted_ms: [f64; 3],
+) {
+    let mut config = engine_config(TimingModelConfig::Fixed {
+        prefill_ms: 10.0,
+        decode_ms: 1.0,
+    });
+    config.rank.backend = Backend::Sglang;
+    config.rank.num_gpu_blocks = 13;
+    let mut replay = spec(config);
+    replay.requests = (0..3u32)
+        .map(|n| {
+            let prompt = (100 * n..100 * n + 8).collect();
+            let mut request =
+                request_with_tokens(&format!("request-{n}"), 0.0, prompt, output_tokens);
+            request.output_token_ids = Some((1000 * (n + 1)..1000 * (n + 1) + 4).collect());
+            request
+        })
+        .collect();
+
+    let report = run_engine_replay(replay).unwrap();
+    assert_eq!(report.per_request.len(), 3);
+    for (record, admitted) in report.per_request.iter().zip(admitted_ms) {
+        assert_eq!(record.first_admit_ms, Some(admitted));
+        assert_eq!(record.first_token_ms, Some(admitted + 10.0));
+        assert_eq!(record.terminal_time_ms, admitted + 13.0);
+        assert_eq!(record.output_length, 4);
+    }
+}
+
 #[test]
 fn engine_replay_rejects_an_out_of_range_preassigned_dp_rank() {
     let mut config = engine_config(TimingModelConfig::Fixed {
@@ -2218,6 +2264,56 @@ fn native_trtllm_disaggregated_replay_completes() {
     assert_eq!(report.request_counts.completed_requests, 1);
     assert_eq!(report.request_counts.total_input_tokens, 4);
     assert_eq!(report.request_counts.total_output_tokens, 2);
+}
+
+#[test]
+fn sglang_scheduler_selection_delays_productive_passes_without_changing_forward_metrics() {
+    let mut config = sglang_interval_config(2);
+    config.sglang.scheduler_select_time_ms = 1.5;
+    let mut engine = sglang_interval_engine(config, 2);
+    let mut now_ms = 0.0;
+    for rank in 0..2 {
+        submit_interval_request(&mut engine, rank, u128::from(rank) + 1, 8, 2, now_ms);
+    }
+    // Both ranks select work in parallel. Each productive pass adds 1.5 ms
+    // once to the group clock. Deferred rounds and forward metrics keep their
+    // existing boundaries.
+    let first = step_interval_engine(&mut engine, &mut now_ms);
+    assert_eq!(first.duration_ms, 8.5);
+    for rank in &first.ranks {
+        assert_eq!(rank.forward_pass_metrics.duration_ms, 7.0);
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            step_interval_engine(&mut engine, &mut now_ms).duration_ms,
+            0.0
+        );
+    }
+    let last_prefill = step_interval_engine(&mut engine, &mut now_ms);
+    assert_eq!(last_prefill.duration_ms, 8.5);
+    let decode = step_interval_engine(&mut engine, &mut now_ms);
+    assert_eq!(decode.duration_ms, 3.5);
+    for rank in &decode.ranks {
+        assert_eq!(rank.forward_pass_metrics.duration_ms, 2.0);
+    }
+    assert_eq!(now_ms, 20.5);
+}
+
+#[test]
+fn sglang_scheduler_selection_is_excluded_from_idle_rank_telemetry() {
+    let mut config = sglang_interval_config(0);
+    config.sglang.scheduler_select_time_ms = 1.5;
+    let mut engine = sglang_interval_engine(config, 2);
+    let mut now_ms = 0.0;
+    submit_interval_request(&mut engine, 0, 1, 4, 2, now_ms);
+
+    let prefill = step_interval_engine(&mut engine, &mut now_ms);
+    assert_eq!(prefill.duration_ms, 8.5);
+    assert_interval_work(&prefill, 0, 1, 0);
+    assert_interval_work(&prefill, 1, 0, 0);
+    for rank in &prefill.ranks {
+        assert_eq!(rank.forward_pass_metrics.duration_ms, 7.0);
+    }
 }
 
 #[test]

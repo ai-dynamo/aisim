@@ -56,7 +56,7 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError as InvalidEngi
 from aisim_core.sdk.fpm_profile import (
     FpmDeploymentProfile,
     FpmModelProfile,
-    load_fpm_profile,
+    _load_fpm_timing_profile,
 )
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import (
@@ -555,7 +555,7 @@ def compile_engine(
             fpm_parquet_path = options_path
     except (ValueError, TypeError, KeyError) as exc:
         raise InvalidEngineConfigurationError(str(exc)) from exc
-    profile = load_fpm_profile(fpm_profile) if fpm_profile is not None else None
+    profile = _load_fpm_timing_profile(fpm_profile) if fpm_profile is not None else None
     if fpm_interpolation not in (None, "sol", "direct") or (profile is not None and fpm_interpolation is None):
         raise InvalidEngineConfigurationError("FPM compilation requires a resolved method from best_available(config)")
     if fpm_interpolation == "direct" and profile is None:
@@ -728,12 +728,22 @@ def compile_engine(
         and model_config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
     ):
         resolve_trtllm_mla_compute(model_config, model_path, backend, load_system_spec(system, systems_path))
+    database = _maybe_load_database(
+        system,
+        backend,
+        literal_version,
+        systems_path,
+        database_mode,
+        shared_layer,
+        transfer_policy,
+        strict_provenance,
+    )
     if afd_pool_role is None:
-        model = get_model(model_path, model_config, backend)
+        model = get_model(model_path, model_config, backend, literal_version, database=database)
     else:
         from aisim_core.sdk.models.afd import build_afd_model
 
-        model = build_afd_model(model_path, model_config, backend, afd_pool_role)
+        model = build_afd_model(model_path, model_config, backend, afd_pool_role, literal_version)
     if deployment is not None and forward_model == "fpm":
         from aisim_core.sdk.fpm_identity import LEGACY_EXECUTION_IDENTITY
 
@@ -745,16 +755,6 @@ def compile_engine(
                 raise InvalidEngineConfigurationError(
                     "registered SOL construction does not preserve the requested FPM profile identity"
                 )
-    database = _maybe_load_database(
-        system,
-        backend,
-        literal_version,
-        systems_path,
-        database_mode,
-        shared_layer,
-        transfer_policy,
-        strict_provenance,
-    )
 
     spec_json = build_engine_spec_json(
         model,
@@ -865,7 +865,7 @@ def _direct_fpm_spec_json(
                 "original_fmha_quant_mode": deployment.fmha_quant_mode if fpm_fmha_quant_mode is not None else None,
                 # Direct interpolation ignores this legacy operation field.
                 # Zero here is not an inferred resource or memory bound.
-                "weight_bytes": deployment.resources.weights_bytes or 0,
+                "weight_bytes": (deployment.resources.weights_bytes or 0) if deployment.resources is not None else 0,
                 "verify_width": 1,
                 "sol_ops": [],
                 "interpolation": "direct",
@@ -1500,11 +1500,10 @@ class EngineHandle:
         seq_imbalance_correction_scale: float = 1.0,
         gen_seq_imbalance_correction_scale: float = 1.0,
     ) -> tuple[
-        list[_PerOpValueWithMetadata],
-        list[_PerOpValueWithMetadata],
-        list[_PerOpValueWithMetadata],
+        tuple[list[_PerOpValueWithMetadata], list[_PerOpValueWithMetadata], list[_PerOpValueWithMetadata]],
+        float | None,
     ]:
-        """Internal mixed-step per-op stream with inline-first fallback metadata."""
+        """Internal mixed-step per-op stream with fallback metadata and optional native coverage."""
         return self._engine._mixed_step_breakdown_per_op_with_metadata(
             int(ctx_tokens),
             int(gen_tokens),

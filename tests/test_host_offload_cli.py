@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -24,8 +25,8 @@ from aisim.config.engine import KvCachePredictionConfig
 from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
 from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.deploy import build_backend_deployment
-from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
-from aisim.sweeper.replay import ReplayOutputRequirements, ReplaySpec
+from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
+from aisim.sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerCapabilities
 from aisim.sweeper.sample import unroll_sample
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -126,6 +127,7 @@ def _mtp_host_engine(*, mode="aggregated", expected=1.5) -> dict:
     return engine
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("agentic", [False, True])
 def test_canonical_mtp_host_config_roundtrips_and_preserves_cost_identity(
     agentic,
@@ -166,10 +168,6 @@ def test_canonical_mtp_host_config_roundtrips_and_preserves_cost_identity(
     [
         ({"scheduler": {"async_scheduling": True}}, "async_scheduling=false"),
         (
-            {"kv_cache": {"host_offload": {"scope": "cluster_shared", "num_host_blocks": 16}}},
-            "dp_rank_local",
-        ),
-        (
             {"kv_cache": {"g3_offload": {"scope": "worker_local", "num_g3_blocks": 16}}},
             "no g3_offload",
         ),
@@ -190,20 +188,44 @@ def test_canonical_mtp_host_config_preserves_composition_limits(change, error) -
         CorePredictionConfig.model_validate({"engine": engine})
 
 
-def test_canonical_mtp_host_config_takes_attention_dp() -> None:
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_canonical_mtp_host_rejects_launch_without_a_recurrent_state_cache() -> None:
     engine = _mtp_host_engine()
-    engine["workers"]["aggregated"]["parallelism"]["attention_data"] = 2
+    worker = engine["workers"]["aggregated"]
+    worker["kv_cache"]["host_offload"]["connector"] = "offloading_v0_32"
+    worker["scheduler"]["launch"] = {
+        "decode_ms": 2,
+        "piecewise_ms": 5,
+        "eager_ms": 10,
+        "max_cudagraph_capture_size": 512,
+        "eager_queue_fraction": 0.4,
+    }
+    # Once the rank's state layout is known, the runner selects synchronous scheduling for this uniform G2.
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    with pytest.raises(RuntimeError, match="launch requires vLLM async_scheduling"):
+        EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("scope", ["dp_rank_local", "cluster_shared"])
+def test_canonical_mtp_host_config_takes_attention_dp_and_either_scope(scope) -> None:
+    engine = _mtp_host_engine()
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"]["attention_data"] = 2
+    worker["kv_cache"]["host_offload"]["scope"] = scope
     runtime = _RecordingRuntime()
     config = CorePredictionConfig.model_validate({"engine": engine})
     EngineReplayRunnerFactory(runtime=runtime).create(0).run(prediction_to_replay_spec(config))
     lowered = runtime.execution_spec["spec"]["engine"]
     assert lowered["dp_size"] == 2
     assert lowered["rank"]["aic_nextn"] == 2
+    assert lowered["rank"]["native_host_offload"].get("scope", "dp_rank_local") == scope
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_canonical_mtp_host_config_takes_prefill_and_decode_workers_without_kvcr() -> None:
     engine = _mtp_host_engine(mode="disaggregated")
-    # These workers take either pool scope; an aggregated worker only a local pool.
+    # These workers take either pool scope too.
     engine["workers"]["prefill"]["kv_cache"]["host_offload"]["scope"] = "cluster_shared"
     runtime = _RecordingRuntime()
     config = CorePredictionConfig.model_validate({"engine": engine})
@@ -235,6 +257,7 @@ def test_host_offload_stays_unsupported_with_an_afd_worker(canonical_mtp) -> Non
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("expected", [0.0, 2.0])
 def test_canonical_mtp_native_replay_restores_an_evicted_host_prefix(expected) -> None:
     from aisim import _runtime
@@ -414,6 +437,8 @@ def test_agentic_g2_public_config_preserves_role_scopes_through_native_payload(
 def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
     monkeypatch,
 ) -> None:
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+
     engine = _prediction_engine()
     engine["workers"]["aggregated"]["parallelism"]["tensor"] = 4
     engine["workers"]["aggregated"]["kv_cache"]["host_offload"] = _host_offload()
@@ -436,9 +461,87 @@ def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
             "pp_size": 1,
             "moe_tp_size": 1,
             "moe_ep_size": 1,
+            "backend": "vllm",
+            "backend_version": None,
+            "system": "h200_sxm",
+            "systems_paths": None,
             "kvcache_quant_mode": None,
         }
     ]
+
+
+def test_fixed_timing_host_offload_compiles_without_an_op_dataset(monkeypatch):
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+
+    def unexpected_catalog():
+        pytest.fail("fixed timing and dense cache geometry do not use the performance catalog")
+
+    monkeypatch.setattr("aisim_core.sdk.perf_database.get_systems_paths", unexpected_catalog)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", unexpected_catalog)
+    engine = _prediction_engine()
+    engine.update(model="Qwen/Qwen3-0.6B", backend_version="0.32.0")
+    engine["workers"]["aggregated"]["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+    assert deployment.agg_engine_args["kv_cache_bytes_per_token"] == 114_688
+
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"]["preset"] = False
+    config = CoreRecommendationConfig.model_validate(
+        {"engine": engine, "optimization": {"constraints": {"max_candidate_gpus": 1}}}
+    )
+    sample = unroll_sample(
+        search_space=recommendation_to_sweeper(config).search_space,
+        selection={
+            "backend": "vllm",
+            "deployment_mode": "agg",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 4,
+        },
+        parallel_config=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+    )
+    assert (
+        build_backend_deployment(sample, backend_version="0.32.0").agg_engine_args["kv_cache_bytes_per_token"]
+        == 114_688
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "tensor", "moe_expert", "bytes_per_token"),
+    [
+        # Full-attention layers only: 16 * 2 (K, V) * 4 KV heads * 256 head_dim * 2 bytes.
+        ("Qwen/Qwen3.5-27B", 1, 1, 16 * 2 * 4 * 256 * 2),
+        # TP8 shards the 2 KV heads to one replicated head: 15 * 2 * 1 * 256 * 2.
+        ("Qwen/Qwen3.5-397B-A17B", 8, 8, 15 * 2 * 1 * 256 * 2),
+        ("Qwen/Qwen3.8-2.4T-A95B", 8, 8, 23 * 2 * 1 * 256 * 2),
+        # Kimi K3 keeps a 512 + 64 element MLA latent on 24 layers; its 69 KDA layers hold recurrent state.
+        ("moonshotai/Kimi-K3", 8, 8, 24 * (512 + 64) * 2),
+    ],
+)
+def test_linear_attention_hybrid_auto_geometry_counts_only_full_attention_layers(
+    monkeypatch, model, tensor, moe_expert, bytes_per_token
+) -> None:
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    engine = _prediction_engine()
+    engine.update(model=model, backend_version="0.32.0")
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"].update(tensor=tensor, moe_expert=moe_expert)
+    worker["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+
+    assert deployment.agg_engine_args["kv_cache_bytes_per_token"] == bytes_per_token
+
+
+def test_linear_attention_hybrid_auto_transfer_geometry_counts_only_full_attention_layers() -> None:
+    engine = _prediction_engine(mode="disaggregated")
+    engine.update(model="Qwen/Qwen3.5-27B", backend_version="0.32.0")
+    engine["kv_transfer"] = {"bandwidth_gb_per_second": 400.0, "timing_mode": "destination_missing"}
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+
+    # The prefill worker is TP2: 16 full-attention layers * 2 (K, V) * 2 KV heads * 256 head_dim * 2 bytes.
+    assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 16 * 2 * 2 * 256 * 2
+    assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == 16 * 2 * 2 * 256 * 2
 
 
 def test_prediction_auto_transfer_geometry_uses_prefill_source_shape(
@@ -550,6 +653,94 @@ def test_recommendation_carries_fixed_host_descriptor_without_search_dimension()
     assert "host" not in space.engine_float_ranges
 
 
+@pytest.mark.parametrize(
+    ("feature", "valid_shared", "override_role", "can_size", "root_source"),
+    [
+        ("transfer", True, None, True, "explicit"),
+        ("transfer", False, "prefill", True, "explicit"),
+        ("transfer", True, "prefill", False, "explicit"),
+        ("transfer", True, "decode", True, "explicit"),
+        ("aggregated", False, "aggregated", True, "explicit"),
+        ("prefill", True, "prefill", False, "explicit"),
+        ("decode", False, "decode", True, "explicit"),
+        ("transfer", True, None, True, "environment"),
+        ("transfer", False, None, False, "environment"),
+        ("transfer", False, None, True, "default"),
+    ],
+)
+def test_recommendation_and_prediction_use_the_same_worker_roots_for_auto_kv(
+    tmp_path, monkeypatch, feature, valid_shared, override_role, can_size, root_source
+):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    raw = _load_pre_downloaded_hf_config("zai-org/GLM-5-FP8")
+    (tmp_path / "config.json").write_text(json.dumps({**raw, "architectures": ["LocalMultimodal"], "text_config": raw}))
+    hopper, empty = tmp_path / "hopper", tmp_path / "empty"
+    hopper.mkdir()
+    empty.mkdir()
+    (hopper / "h200_sxm.yaml").write_text("gpu: {sm_version: 90}\n")
+    mode = "aggregated" if feature == "aggregated" else "disaggregated"
+    engine = _prediction_engine(mode=mode)
+    engine.update(model=str(tmp_path), backend_version="0.33.0")
+    shared = str(hopper if valid_shared else empty)
+    if root_source == "explicit":
+        engine["systems_paths"] = [shared]
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", shared)
+        if root_source == "default":
+            engine["systems_paths"] = ["default"]
+    for role, worker in engine["workers"].items():
+        worker["parallelism"]["tensor"] = 1
+        worker["timing"] = {"type": "default"}
+        if role == override_role:
+            worker["timing"]["systems_paths"] = [str(empty if valid_shared else hopper)]
+    if feature == "transfer":
+        engine["kv_transfer"] = {"bytes_per_token": "auto", "bandwidth_gb_per_second": 80}
+    else:
+        engine["workers"][feature]["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+    prediction = CorePredictionConfig.model_validate({"engine": engine})
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {"preset": False, **worker["parallelism"]}
+    config = CoreRecommendationConfig.model_validate(
+        {"engine": engine, "optimization": {"constraints": {"max_candidate_gpus": 2}}}
+    )
+    space = recommendation_to_sweeper(config).search_space
+    selection = {"backend": "vllm", "deployment_mode": "agg" if mode == "aggregated" else "disagg"}
+    for role in engine["workers"]:
+        prefix = "agg" if role == "aggregated" else role
+        selection.update({f"{prefix}_max_num_batched_tokens": 8192, f"{prefix}_max_num_seqs": 4})
+    rank = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    sample = unroll_sample(
+        search_space=space,
+        selection=selection,
+        parallel_config=rank if mode == "aggregated" else DisaggParallelConfig(rank, rank),
+    )
+    source = engine["workers"]["prefill" if feature == "transfer" else feature]
+    paths = source["timing"].get("systems_paths", engine.get("systems_paths", [shared]))
+    if can_size and root_source != "default":
+        assert (
+            estimate_kv_bytes_per_token(
+                str(tmp_path), tp_size=1, pp_size=1, backend_version="0.33.0", system="h200_sxm", systems_paths=paths
+            )
+            == 100_152
+        )
+    for compile_deployment in (
+        lambda: prediction_to_replay_spec(prediction).backend_deployment,
+        lambda: build_backend_deployment(sample, backend_version="0.33.0"),
+    ):
+        if not can_size:
+            with pytest.raises(ValueError, match="sparse MLA.*target GPU"):
+                compile_deployment()
+        elif feature == "transfer":
+            deployment = compile_deployment()
+            assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 100_152
+            assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == 100_152
+        else:
+            role = "agg" if feature == "aggregated" else feature
+            assert getattr(compile_deployment(), f"{role}_engine_args")["kv_cache_bytes_per_token"] == 100_152
+
+
 def test_recommendation_materializes_concrete_host_offload_prediction() -> None:
     engine = _recommendation_engine()
     cache = engine["workers"]["aggregated"]["kv_cache"]
@@ -631,7 +822,7 @@ def test_native_speculative_field_is_not_part_of_public_engine_schema() -> None:
 
 
 def _kvcr_defaults() -> dict:
-    return {"latency_to_first_byte_ms": 1.0, "bandwidth_gbps": 50.0}
+    return {"latency_to_first_byte_ms": 1.0, "bandwidth_gbps": 32.0}
 
 
 @pytest.mark.parametrize(
@@ -731,6 +922,47 @@ def test_kvcr_defaults_and_overrides() -> None:
         "latency_to_first_byte_ms": 0.0,
         "bandwidth_gbps": 0.0,
     }
+    # KVCR-owned memory is part of the descriptor only when configured.
+    cache["kvcr"] = {"local_g2": {"num_blocks": 4}}
+    assert KvCachePredictionConfig.model_validate(cache).kvcr.model_dump() == {
+        **_kvcr_defaults(),
+        "local_g2": {"num_blocks": 4, "policy": "lru", "copy_bandwidth_gbps": 6.0},
+    }
+    for local_g2 in ({"num_blocks": 0}, {"num_blocks": 4, "policy": "g3_lru"}, {"policy": "fifo"}):
+        cache["kvcr"] = {"local_g2": local_g2}
+        with pytest.raises(ValidationError, match="local_g2"):
+            KvCachePredictionConfig.model_validate(cache)
+    # KVCR-owned disk needs the memory it takes evicted blocks from.
+    cache["kvcr"] = {"g3": {"num_blocks": 8}}
+    with pytest.raises(ValidationError, match="kvcr.g3 requires kvcr.local_g2"):
+        KvCachePredictionConfig.model_validate(cache)
+
+
+@pytest.mark.parametrize("tier", ["local_g2", "g3"])
+@pytest.mark.parametrize("num_blocks", [1, (1 << 64) - 1])
+def test_kvcr_block_count_accepts_u64_boundaries(tier: str, num_blocks: int) -> None:
+    cache = {
+        "bytes_per_token": 131_072,
+        "host_offload": _host_offload(),
+        "kvcr": {"local_g2": {"num_blocks": 4}} | {tier: {"num_blocks": num_blocks}},
+    }
+    config = KvCachePredictionConfig.model_validate(cache)
+    assert getattr(config.kvcr, tier).num_blocks == num_blocks
+    assert KvCachePredictionConfig.model_validate_json(config.model_dump_json()) == config
+
+
+@pytest.mark.parametrize("tier", ["local_g2", "g3"])
+@pytest.mark.parametrize("num_blocks", [0, -1, 1 << 64, True, 1.0])
+def test_kvcr_block_count_rejects_values_outside_rust_contract(tier: str, num_blocks: object) -> None:
+    engine = _prediction_engine()
+    engine["workers"]["aggregated"]["kv_cache"].update(
+        bytes_per_token=131_072,
+        host_offload=_host_offload(),
+        kvcr={"local_g2": {"num_blocks": 4}} | {tier: {"num_blocks": num_blocks}},
+    )
+    with pytest.raises(ValidationError) as error:
+        CorePredictionConfig.model_validate({"engine": engine})
+    assert any(issue["loc"][-3:] == ("kvcr", tier, "num_blocks") for issue in error.value.errors())
 
 
 def test_kvcr_defaults_match_the_rust_runtime() -> None:
@@ -747,6 +979,159 @@ def test_kvcr_defaults_match_the_rust_runtime() -> None:
     }
     launch = json.loads(_runtime.engine_launch_from_replay_role_json(json.dumps(role)))
     assert launch["engine"]["kvcr"] == KvcrConfig().model_dump() == _kvcr_defaults()
+    # The same holds for the tiers KVCR owns.
+    role["rank"]["kvcr"] = {"local_g2": {"num_blocks": 4}, "g3": {"num_blocks": 8}}
+    launch = json.loads(_runtime.engine_launch_from_replay_role_json(json.dumps(role)))
+    assert launch["engine"]["kvcr"] == KvcrConfig(**role["rank"]["kvcr"]).model_dump()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_kvcr_g3_requires_an_explicit_runner_capability(nested) -> None:
+    engine = _prediction_engine()
+    cache = engine["workers"]["aggregated"]["kv_cache"]
+    cache.update(bytes_per_token=256, host_offload=_host_offload(), kvcr={"local_g2": {"num_blocks": 4}})
+
+    def spec() -> ReplaySpec:
+        built = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine}))
+        args = built.backend_deployment.agg_engine_args
+        deployment = replace(built.backend_deployment, agg_engine_args={"rank": args} if nested else args)
+        return replace(built, backend_deployment=deployment)
+
+    assert RunnerCapabilities().supports_kvcr_g3 is False
+    capabilities = EngineReplayRunnerFactory().capabilities()
+    unsupported = replace(capabilities, supports_kvcr_g3=False)
+    # KVCR-owned memory alone needs no capability.
+    unsupported.require_compatible(spec())
+    cache["kvcr"]["g3"] = {"num_blocks": 8}
+    capabilities.require_compatible(spec())
+    with pytest.raises(ValueError, match="runner does not support kvcr.g3"):
+        unsupported.require_compatible(spec())
+
+
+def test_predict_cli_spills_to_kvcr_g3_through_the_real_runtime(tmp_path, capsys) -> None:
+    engine = _prediction_engine()
+    engine["model"] = str(ROOT / "tests/e2e/configs/unified_cli/fixtures/tiny-model")
+    engine["workers"]["aggregated"]["kv_cache"].update(
+        bytes_per_token=256,
+        host_offload={"num_host_blocks": 8, "d2h_bandwidth_gbps": 0},
+        kvcr={
+            "local_g2": {"num_blocks": 1, "copy_bandwidth_gbps": 0},
+            "g3": {"num_blocks": 8, "latency_to_first_byte_ms": 0, "write_bandwidth_gbps": 0},
+        },
+    )
+    # Distinct synthetic prompts make the second completed store evict the
+    # first from KVCR memory. Generation gives each G2 store time to complete.
+    config = {
+        "engine": engine,
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 33, "output_tokens": 4},
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"requests": 2},
+        },
+    }
+    path = tmp_path / "g3.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "predict",
+                "--stack",
+                "engine",
+                "--config",
+                str(path),
+                "--format",
+                "json",
+                "--output-dir",
+                str(tmp_path / "g3"),
+            ]
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["completed_requests"] == 2
+    assert report["kvcr"]["g3"]["stored_blocks"] > 0
+
+
+def _polled_cpu_tier_hits_ttft(tmp_path, capsys, connector: str, launch: bool) -> list[float]:
+    """TTFT of each CPU-tier hit in 8 four-turn sessions on the tiny-model fixture through `aisim predict`."""
+    engine = _prediction_engine()
+    engine["model"] = str(ROOT / "tests/e2e/configs/unified_cli/fixtures/tiny-model")
+    engine["context_length"] = 8192
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"] = {"replicas": 1, "tensor": 1, "attention_data": 1}
+    worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 64}
+    if launch:
+        worker["scheduler"]["launch"] = {
+            "decode_ms": 2,
+            "piecewise_ms": 5,
+            "eager_ms": 10,
+            "max_cudagraph_capture_size": 512,
+            "eager_queue_fraction": 0.4,
+        }
+    worker["kv_cache"] = {
+        "block_size": 16,
+        "prefix_caching": True,
+        "bytes_per_token": 131072,
+        "capacity": {"type": "fixed", "blocks": 1024},
+        "host_offload": {
+            "scope": "dp_rank_local",
+            "num_host_blocks": 16384,
+            "d2h_bandwidth_gbps": 50,
+            "h2d_bandwidth_gbps": 50,
+            "latency_to_first_byte_ms": 0,
+            "connector": connector,
+        },
+    }
+    worker["timing"] = {"type": "fixed", "prefill_ms": 20, "decode_ms": 10}
+    config = {
+        "engine": engine,
+        "traffic": {
+            "source": {
+                "type": "synthetic-session",
+                "new_input_tokens_per_turn": 1024,
+                "output_tokens_per_turn": 64,
+                "session": {"turns": 4, "shared_prefix_ratio": 0, "prefix_groups": 0, "inter_turn_delay_ms": 1000},
+            },
+            "load": {"type": "constant_rate", "sessions_per_second": 1},
+            "stop": {"sessions": 8},
+        },
+    }
+    name = f"{connector}-{'launch' if launch else 'no-launch'}"
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    out = tmp_path / name
+    argv = ["predict", "--stack", "engine", "--config", str(path), "--format", "json"]
+    assert cli.main([*argv, "--capture-per-request", "--output-dir", str(out)]) == 0
+    assert json.loads(capsys.readouterr().out)["completed_requests"] == 32
+    records = [json.loads(line) for line in (out / "requests.jsonl").read_text().splitlines()]
+    return [
+        record["first_token_ms"] - record["arrival_time_ms"]
+        for record in records
+        if (record["first_admission_host_reused_input_tokens"] or 0) > 0
+    ]
+
+
+def test_launch_polls_v0_32_cpu_tier_loads_through_the_real_runtime(tmp_path, capsys) -> None:
+    # Every later turn of each session restores its earlier turns from the CPU
+    # tier. Without `launch`, a restored request joins the first pass decided
+    # after its copy ends with either v0.32 connector. With `launch`, it waits
+    # for vLLM to poll the connector: the offloading copy starts when the
+    # issuing pass's GPU work ends and a later pass sees it, while SimpleCPU's
+    # starts at that pass's launch end and the next pass sees it. Each hit
+    # therefore takes two more 10 ms decode passes with offloading.
+    ttft = {
+        (connector, launch): _polled_cpu_tier_hits_ttft(tmp_path, capsys, connector, launch)
+        for connector in ("offloading_v0_32", "simple_cpu_v0_32")
+        for launch in (False, True)
+    }
+    assert {len(hits) for hits in ttft.values()} == {8}
+    assert ttft[("offloading_v0_32", False)] == ttft[("simple_cpu_v0_32", False)]
+    gaps = {
+        round(offloading - simple, 6)
+        for offloading, simple in zip(ttft[("offloading_v0_32", True)], ttft[("simple_cpu_v0_32", True)], strict=True)
+    }
+    assert gaps == {20.0}
+    assert min(ttft[("simple_cpu_v0_32", True)]) > max(ttft[("simple_cpu_v0_32", False)])
 
 
 def test_kvcr_supports_the_prefill_role_and_rejects_the_decode_role() -> None:
@@ -888,9 +1273,9 @@ def test_authored_kv_hints_pull_through_the_python_runtime() -> None:
     # Four blocks of 4 tokens at 250,000 bytes per token.
     assert (kvcr["blocks"], kvcr["bytes"]) == (4, 4_000_000)
     # Default timing: the pull starts at b's arrival (rank 0 is idle), waits 1 ms
-    # for its first byte, then moves 4 MB at 50 GB/s.
+    # for its first byte, then moves 4 MB at 32 GB/s.
     assert kvcr["source_wait_ms"] == 0.0
-    assert kvcr["remote_deliver_ms"] == 1.08
+    assert kvcr["remote_deliver_ms"] == 1.125
     assert kvcr["loaded_blocks"] == 4
     assert "bypassed" not in kvcr
     # b reuses all four blocks from its own G2, where the pull put them.

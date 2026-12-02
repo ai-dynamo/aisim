@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from typing import Any
 from aisim.fpm_profile import FpmResourceProfile
 
 from .config_profile import _linear_layout_gap, linear_runtime_resources
-from .plan import _plan_documents, check_plan, plan_lock, request_id
+from .plan import _plan_documents, check_plan, plan_lock, prefix_caching_note, request_id
 from .schema import FPMDeployment, SupportRequest
 
 _SCHEMA = "aisimulate-onboarding-finalization/v1"
@@ -300,6 +301,7 @@ def _verify_collection(
     from collector.fpm_forward.database import (
         aggregate_cell,
         published_dense_synthetic_cells,
+        published_median_policy,
         validate_formal_database_commit,
     )
     from collector.fpm_forward.glm53flash_points import GLM_POINTS_ORIGIN, glm_plan_manifest
@@ -422,7 +424,8 @@ def _verify_collection(
     metadata = _inside(Path(database["metadata"]), root / "systems/data")
     if parquet.name != "fpm_forward_perf.parquet" or metadata != parquet.with_name("fpm_forward_perf.metadata.json"):
         raise ValueError("collector checkpoint does not reference a canonical formal FPM pair")
-    published = validate_formal_database_commit(parquet, metadata, frozen)
+    checkpoint_rows = database.get("cell_rows")
+    published = validate_formal_database_commit(parquet, metadata, frozen, expected_cell_rows=checkpoint_rows)
     dense_cells = published_dense_synthetic_cells(published)
     snapshots = {path: _digest(path.read_bytes()) for path in (checkpoint_path, collection_path, parquet, metadata)}
     rows, observations = [], []
@@ -464,7 +467,13 @@ def _verify_collection(
                 snapshots[path] = _digest(path.read_bytes())
         rows.extend(
             aggregate_cell(
-                frozen, cell, cell_dir, expected_attempt_id=attempt, dense_synthetic_kv=cell.cell_id in dense_cells
+                frozen,
+                cell,
+                cell_dir,
+                expected_attempt_id=attempt,
+                deployment=deployment,
+                dense_synthetic_kv=cell.cell_id in dense_cells,
+                median_policy=published_median_policy(published, cell, checkpoint_rows),
             )
         )
         if probe_manifest is None:
@@ -483,6 +492,7 @@ def _verify_collection(
                     expected_gpu_memory_utilization=request.collection.memory_fraction,
                     expected_model_revision=request.identity.model_revision,
                     expected_compilation_config=expected_graph,
+                    deployment=deployment,
                 )
             )
     runtime_compatibility = None
@@ -647,6 +657,9 @@ def run_finalization(args: argparse.Namespace) -> int:
         memory_config=args.memory_config,
         collection_report=args.collection_report,
     )
+    note = prefix_caching_note(SupportRequest.from_yaml(result["request"]))
+    if note is not None:
+        print(note, file=sys.stderr)
     print(json.dumps(result, indent=2, sort_keys=True))
     print("Runtime memory resolved. Review the new profile before accepting it in the onboarding checkpoint.")
     return 0

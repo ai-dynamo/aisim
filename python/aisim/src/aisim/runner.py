@@ -172,11 +172,13 @@ class EngineReplayRunnerFactory:
             supports_mtp_expected_acceptance=True,
             supports_generic_speculation=True,
             supports_mtp_host_offload=True,
+            supports_kvcr_g3=True,
             supported_engine_model_controls=ENGINE_MODEL_CONTROL_FIELDS,
             supports_state_cache=True,
             supports_grouped_kv_cache=True,
             supports_tokenization=True,
             supports_detokenization=True,
+            supports_telemetry=True,
             supports_scheduler_launch=True,
             supports_sglang_host_loop=True,
             supported_trace_formats=(
@@ -389,6 +391,10 @@ class EngineReplayRunner:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
             execution_spec["tokenization"] = dict(spec.backend_deployment.tokenization)
+        if spec.backend_deployment.extra_cpu_overhead is not None:
+            if "spec" not in execution_spec:
+                execution_spec = {"spec": execution_spec}
+            execution_spec["extra_cpu_overhead"] = dict(spec.backend_deployment.extra_cpu_overhead)
         if spec.backend_deployment.detokenization is not None:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
@@ -961,14 +967,7 @@ def _materialize_engine_execution_spec(
         "requests": requests,
     }
     if use_workload_driver:
-        traffic = {
-            key: value for key, value in spec.workload.items() if key in _RUNTIME_TRAFFIC_FIELDS and value is not None
-        }
-        images = spec.workload.get("images")
-        if images is not None and spec.backend_deployment.encoder is None:
-            traffic.update(_image_traffic_fields(spec.backend_deployment, images))
-        if traffic.get("trace_format") not in {"dynamo", "weka"}:
-            traffic.setdefault("trace_block_size", trace_block_size)
+        traffic = materialize_runtime_traffic(spec, trace_block_size=trace_block_size)
         trace_format = traffic.get("trace_format")
         if trace_format in {"agentic_mooncake", "dynamo", "weka"}:
             requires_agentic_model = trace_format != "dynamo" or traffic.get("agentic_lanes") is not None
@@ -997,6 +996,29 @@ def _materialize_engine_execution_spec(
                 traffic["execution_model"] = execution_model
         return {"spec": execution_spec, "traffic": traffic}
     return execution_spec
+
+
+def materialize_runtime_traffic(spec: ReplaySpec, *, trace_block_size: int) -> dict[str, JSONValue]:
+    """Build the traffic payload the native workload builder deserializes.
+
+    The payload has no ``execution_model``, which agentic input requires. A
+    synthetic concurrency load without its own ``concurrency`` takes
+    ``spec.concurrency``, so the builder makes the closed-loop workload the spec
+    asks for. Rate-driven loads stay open-loop.
+    """
+
+    traffic = {
+        key: value for key, value in spec.workload.items() if key in _RUNTIME_TRAFFIC_FIELDS and value is not None
+    }
+    images = spec.workload.get("images")
+    if images is not None and spec.backend_deployment.encoder is None:
+        traffic.update(_image_traffic_fields(spec.backend_deployment, images))
+    if traffic.get("trace_format") not in {"dynamo", "weka"}:
+        traffic.setdefault("trace_block_size", trace_block_size)
+    closed_loop = traffic.get("source_type") != "trace" and traffic.get("load_type", "concurrency") == "concurrency"
+    if closed_loop and spec.concurrency is not None:
+        traffic.setdefault("concurrency", _positive_int(spec.concurrency, "concurrency"))
+    return traffic
 
 
 def _vision_role_args(deployment: BackendDeploymentSpec) -> Mapping[str, JSONValue] | None:
@@ -1817,17 +1839,13 @@ def _materialize_engine_role(
             kind == "mtp"
             and backend == "vllm"
             and rank.get("enable_prefix_caching", True) is True
-            and (
-                role != "aggregated"
-                or (isinstance(host_offload, Mapping) and host_offload.get("scope", "dp_rank_local") == "dp_rank_local")
-            )
             and rank.get("g3_offload") is None
             and rank.get("prefix_match_unit") is None
             and not rank.get("kv_cache_groups")
         ):
             raise ValueError(
-                f"{kind} speculation with host_offload supports only vllm MTP with prefix caching, "
-                "scope=dp_rank_local on aggregated workers, and uniform G1/G2 without G3"
+                f"{kind} speculation with host_offload supports only vllm MTP with prefix caching "
+                "and uniform G1/G2 without G3"
             )
     if rank.get("async_scheduling") is not None and not isinstance(rank["async_scheduling"], bool):
         raise ValueError(f"engine provider {role} async_scheduling must be a boolean")

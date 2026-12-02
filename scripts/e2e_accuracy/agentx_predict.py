@@ -4,9 +4,10 @@
 
 import argparse
 import hashlib
-import importlib
 import importlib.resources
+import inspect
 import json
+import os
 import sys
 import time
 from dataclasses import asdict
@@ -15,6 +16,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.e2e_accuracy.simulation_features import build as build_features
 from scripts.release.package_identity import runtime_module
+
+
+def _op_data_root():
+    """Where the evaluated wheel reads operation tables.
+
+    A wheel from the pinned-dataset release composes its root from the dataset. Older release wheels (for example
+    ``release/0.14.0``) have no ``aisim_core.data.default_systems`` and package their tables, so read those.
+    """
+    try:
+        default_systems = runtime_module("aisim_core.data.default_systems")
+    except ImportError:
+        return importlib.resources.files(runtime_module("aisim_core")) / "systems/data"
+    return Path(default_systems.default_systems_path()) / "data"
 
 
 def predict(config_path, output):
@@ -33,14 +47,19 @@ def predict(config_path, output):
         return {"outcome": "unsupported", "reason": "replay_telemetry_unavailable"}
     config = json.loads(config_path.read_text())
     engine = config["engine"]
-    version = config.pop("prediction_database_version", None) or database.get_latest_database_version(
-        system=engine["hardware"], backend=engine["backend"]
-    )
+    pinned = config.pop("prediction_database_version", None)
+    host_cpu = config.pop("serving_host_cpu", None)
+    version = pinned or database.get_latest_database_version(system=engine["hardware"], backend=engine["backend"])
     if not version:
         return {"outcome": "unsupported", "reason": "database_unavailable"}
+    if pinned:
+        # A reviewed pin names the collection the accuracy baselines were scored on. It leaves the
+        # query slots when newer collections are promoted and stays readable as a raw data
+        # coordinate; this process serves one prediction, so the opt-in reaches nothing else.
+        os.environ["AIC_ALLOW_UNLISTED_VERSIONS"] = "1"
     engine["backend_version"] = version
     try:
-        data_root = importlib.resources.files(runtime_module("aisim_core")) / "systems/data"
+        data_root = _op_data_root()
     except ImportError:
         return {"outcome": "unsupported", "reason": "database_unavailable", "prediction_backend_version": version}
     relative = (
@@ -52,7 +71,15 @@ def predict(config_path, output):
     if not data_file.is_file():
         return {"outcome": "unsupported", "reason": "database_unavailable", "prediction_backend_version": version}
     parsed = api.CorePredictionConfig.model_validate(config)
-    spec = compiler.prediction_to_replay_spec(parsed)
+    # AgentX replays real chat requests: apply the measured serving-path CPU overhead where the wheel has it, only
+    # when the operator stated the serving nodes' host CPU (no receipt records it; the SKU does not determine it).
+    overhead = (
+        {"cpu_overhead_endpoint": "chat", "cpu_overhead_host_cpu": host_cpu}
+        if host_cpu is not None
+        and "cpu_overhead_host_cpu" in inspect.signature(compiler.prediction_to_replay_spec).parameters
+        else {}
+    )
+    spec = compiler.prediction_to_replay_spec(parsed, **overhead)
     factory = api.EngineReplayRunnerFactory()
     try:
         factory.capabilities().require_compatible(spec)

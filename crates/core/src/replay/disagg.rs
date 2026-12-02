@@ -526,7 +526,7 @@ impl DisaggFlowState {
         if let Some(sample) = placement.cache_sample {
             traffic.on_admission(sample.overlap_blocks, sample.isl_blocks);
         }
-        let input_tokens = self.state(placement.request_id)?.input_length()?;
+        let input_tokens = self.state(placement.request_id)?.input_tokens;
         collector.on_prefill_route_overlap(
             placement.request_id,
             placement.reported_overlap_tokens.min(input_tokens),
@@ -540,7 +540,7 @@ impl DisaggFlowState {
         placement: Placement,
         collector: &mut TraceCollector,
     ) -> Result<()> {
-        let input_tokens = self.state(placement.request_id)?.input_length()?;
+        let input_tokens = self.state(placement.request_id)?.input_tokens;
         collector.on_decode_route_overlap(
             placement.request_id,
             placement.reported_overlap_tokens.min(input_tokens),
@@ -589,9 +589,7 @@ impl DisaggFlowState {
     ) -> Result<(DirectRequest, HandoffId)> {
         let handoff_id = self.state(uuid)?.handoff_id;
         Ok((
-            self.state_mut(uuid)?
-                .materialize_original_request()?
-                .clone(),
+            self.state_mut(uuid)?.build_destination_request()?,
             handoff_id,
         ))
     }
@@ -988,11 +986,7 @@ impl DisaggFlowState {
         if !signal.rejected {
             let (input_tokens, requested_output_tokens) = {
                 let state = self.state(signal.uuid)?;
-                let original = state.original_request()?;
-                (
-                    original.tokens.len(),
-                    original.effective_max_output_tokens(),
-                )
+                (state.input_tokens, state.output_tokens)
             };
             let actual_output_tokens =
                 collector.actual_output_length(signal.uuid).ok_or_else(|| {
@@ -1381,13 +1375,23 @@ where
         sink: ReplayTelemetryCaptureSink,
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
-        let mut runtime = self.with_telemetry_observer(interval_ms, Box::new(sink.clone()));
+        let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime
     }
 
     pub(crate) fn with_telemetry_observer(
+        mut self,
+        sample_interval_ms: f64,
+        observer: Box<dyn ReplayTelemetryObserver>,
+    ) -> Self {
+        // Observers can drive closed-loop policies; capture exports stay unchanged.
+        self.collector.enable_completion_feedback();
+        self.with_telemetry_runtime(sample_interval_ms, observer)
+    }
+
+    fn with_telemetry_runtime(
         mut self,
         sample_interval_ms: f64,
         observer: Box<dyn ReplayTelemetryObserver>,
@@ -1564,7 +1568,7 @@ where
                 .ok_or_else(|| {
                     anyhow!("offline prefill placement references unknown scheduler {worker_idx}")
                 })?;
-        let input_tokens = self.state(uuid)?.input_length()?;
+        let input_tokens = self.state(uuid)?.input_tokens;
         let tokenization = self
             .tokenization
             .as_mut()
@@ -3385,6 +3389,10 @@ where
                 }),
         );
         let snapshot = ReplayTelemetrySnapshot {
+            // A baseline is gauge-only: pending latency pairs wait for the next sample.
+            completion_feedback: self
+                .collector
+                .completion_feedback_snapshot(kind != ReplayTelemetrySampleKind::Baseline),
             host_caches,
             sample_ordinal,
             kind,
@@ -3586,6 +3594,7 @@ where
             || self.traffic.telemetry_has_observations()
             || self.prefill_engine.telemetry_has_interval_observations()
             || self.decode_engine.telemetry_has_interval_observations()
+            || self.collector.completion_feedback_pending()
         {
             self.publish_telemetry_sample(ReplayTelemetrySampleKind::Final)?;
         }

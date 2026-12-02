@@ -103,7 +103,7 @@ fn eight_block_budget_fits_two_requests_then_reuses_released_capacity() {
             4
         );
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 128);
-        assert_eq!(lease.state.as_ref().unwrap().working.len(), 2);
+        assert_eq!(lease.state.as_ref().unwrap().blocks.working.len(), 2);
         assert_eq!(manager.num_inactive_blocks(), 0);
         leases.push((owner, lease));
     }
@@ -144,7 +144,7 @@ fn failed_growth_preserves_existing_work_and_checkpoint() {
     allocated(manager.allocate_lease(owner, &mut lease, 4, 0));
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 4);
     manager.begin_step();
-    let before_work = lease.state.as_ref().unwrap().working.clone();
+    let before_work = lease.state.as_ref().unwrap().blocks.working.clone();
     let before_token = lease.entries[0].copy;
     let before_counts = (manager.num_active_blocks(), manager.num_inactive_blocks());
 
@@ -155,7 +155,7 @@ fn failed_growth_preserves_existing_work_and_checkpoint() {
     assert_eq!(lease.allocated_tokens(), 4);
     assert_eq!(lease.resident_block_count(), 1);
     assert_eq!(lease.entries[0].copy, before_token);
-    assert_eq!(lease.state.as_ref().unwrap().working, before_work);
+    assert_eq!(lease.state.as_ref().unwrap().blocks.working, before_work);
     assert_eq!(lease.state.as_ref().unwrap().computed_tokens, 4);
     assert!(checkpoint(&manager, &lease, 1));
     assert_eq!(
@@ -349,14 +349,15 @@ fn restored_requests_have_distinct_work_without_overwriting_shared_checkpoint() 
                 .state
                 .as_ref()
                 .unwrap()
+                .blocks
                 .working
                 .iter()
                 .all(|&id| manager.pool.is_private(id))
         );
         readers.push((owner, sequence, lease));
     }
-    let first_work = readers[0].2.state.as_ref().unwrap().working.clone();
-    let second_work = &readers[1].2.state.as_ref().unwrap().working;
+    let first_work = readers[0].2.state.as_ref().unwrap().blocks.working.clone();
+    let second_work = &readers[1].2.state.as_ref().unwrap().blocks.working;
     assert!(first_work.iter().all(|id| !second_work.contains(id)));
     assert_eq!(readers[0].2.entries[0].copy, readers[1].2.entries[0].copy);
     let (owner, sequence, lease) = &mut readers[0];
@@ -422,7 +423,7 @@ fn long_decode_keeps_one_working_state_and_one_latest_checkpoint() {
     let (mut sequence, mut lease) = request(owner, 4, 4, true, 80);
     allocated(manager.allocate_lease(owner, &mut lease, 4, 0));
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 4);
-    let initial_work = lease.state.as_ref().unwrap().working.clone();
+    let initial_work = lease.state.as_ref().unwrap().blocks.working.clone();
     for before in 4..84 {
         manager.begin_step();
         let (_, opened) = sequence.generate_token();
@@ -437,7 +438,7 @@ fn long_decode_keeps_one_working_state_and_one_latest_checkpoint() {
             before,
             before + 1,
         );
-        assert_eq!(lease.state.as_ref().unwrap().working, initial_work);
+        assert_eq!(lease.state.as_ref().unwrap().blocks.working, initial_work);
         assert_eq!(lease.state.as_ref().unwrap().computed_tokens, before + 1);
         assert_eq!(
             manager.num_active_blocks(),
@@ -465,12 +466,12 @@ fn preemption_and_requeue_release_work_and_restore_saved_state() {
     allocated(manager.allocate_lease(owner, &mut lease, 8, 0));
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
     manager.begin_step(); // The previous pass completed before preemption.
-    let old_work = lease.state.as_ref().unwrap().working.clone();
+    let old_work = lease.state.as_ref().unwrap().blocks.working.clone();
     manager.preempt_lease(owner, &mut lease);
     assert_eq!(manager.num_active_blocks(), 0);
     assert_eq!(lease.allocated_tokens(), 0);
     assert_eq!(lease.resident_block_count(), 0);
-    assert!(lease.state.as_ref().unwrap().working.is_empty());
+    assert!(lease.state.as_ref().unwrap().blocks.working.is_empty());
     assert_eq!(lease.state.as_ref().unwrap().computed_tokens, 0);
     manager.begin_step();
     let cost = manager.get_lease_prefill_cost(&sequence, &lease);
@@ -481,6 +482,7 @@ fn preemption_and_requeue_release_work_and_restore_saved_state() {
             .state
             .as_ref()
             .unwrap()
+            .blocks
             .working
             .iter()
             .all(|id| !old_work.contains(id))
@@ -516,9 +518,9 @@ fn full_pool_publishes_working_state_without_a_second_copy() {
     let owner = Uuid::from_u128(1);
     let (mut sequence, mut lease) = request(owner, 8, 4, true, 0);
     allocated(manager.allocate_lease(owner, &mut lease, 8, 0));
-    let working = lease.state.as_ref().unwrap().working.clone();
+    let working = lease.state.as_ref().unwrap().blocks.working.clone();
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
-    assert_eq!(lease.state.as_ref().unwrap().working, working);
+    assert_eq!(lease.state.as_ref().unwrap().blocks.working, working);
     assert_eq!(manager.num_active_blocks(), 4);
     assert_eq!(manager.num_inactive_blocks(), 0);
     manager.begin_step();
@@ -565,6 +567,339 @@ fn newly_published_checkpoint_becomes_restorable_only_next_step() {
     );
     manager.finish_lease(owner, lease);
     clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
+fn waiting_lookup_reuses_a_state_miss_until_a_state_or_a_longer_overlap_ends_it() {
+    let mut manager = manager(16, 4, 1, true);
+    manager.configure_prefix_match_unit(Some(4));
+    let (query, mut waiting) = request(Uuid::from_u128(2), 17, 4, true, 0);
+    let hashes = (0..4)
+        .map(|block| waiting.sequence_hash(block).unwrap())
+        .collect::<Vec<_>>();
+    let cached = |manager: &VllmKvManager, waiting: &mut BlockRequestLease| {
+        manager
+            .get_waiting_lease_prefill_cost(&query, waiting)
+            .cached_tokens
+    };
+
+    // A 9-token prompt publishes its state at token 8, hidden from lookups
+    // until the next step.
+    let owner = Uuid::from_u128(1);
+    let (mut sequence, mut lease) = request(owner, 9, 4, true, 0);
+    allocated(manager.allocate_lease(owner, &mut lease, 8, 0));
+    manager.begin_step();
+    manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
+    assert_eq!(cached(&manager, &mut waiting), 0);
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    assert_eq!(cached(&manager, &mut waiting), 0);
+    manager.begin_step();
+    assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+    assert_eq!(cached(&manager, &mut waiting), 8);
+    manager.finish_lease(owner, lease);
+    clear_reclaimable_and_assert_empty(&mut manager);
+
+    // Three token blocks hit, so a state at token 16 is out of reach until
+    // the fourth block is cached too.
+    for &hash in &hashes[..3] {
+        seed_key(&mut manager, CacheKey::Token(hash));
+    }
+    let state = |block: usize| CacheKey::State {
+        prefix: hashes[block],
+        slot: 0,
+    };
+    seed_key(&mut manager, state(3));
+    assert_eq!(cached(&manager, &mut waiting), 0);
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    seed_key(&mut manager, CacheKey::Token(hashes[3]));
+    assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+    assert_eq!(cached(&manager, &mut waiting), 16);
+    clear_reclaimable_and_assert_empty(&mut manager);
+
+    // A state that becomes visible inside the overlap ends the miss.
+    for &hash in &hashes[..3] {
+        seed_key(&mut manager, CacheKey::Token(hash));
+    }
+    assert_eq!(cached(&manager, &mut waiting), 0);
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    seed_key(&mut manager, state(1));
+    assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+    assert_eq!(cached(&manager, &mut waiting), 8);
+    clear_reclaimable_and_assert_empty(&mut manager);
+
+    // Preemption drops the miss: the request resumes with a longer sequence.
+    assert_eq!(cached(&manager, &mut waiting), 0);
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    manager.preempt_lease(waiting.owner(), &mut waiting);
+    assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+}
+
+#[test]
+fn waiting_state_miss_is_bypassed_when_a_host_load_lands_private_state() {
+    let mut manager = manager(16, 4, 1, true);
+    manager.configure_prefix_match_unit(Some(4));
+    let owner = Uuid::from_u128(1);
+    let (query, mut waiting) = request(owner, 17, 4, true, 0);
+    let hashes = (0..3)
+        .map(|block| waiting.sequence_hash(block).unwrap())
+        .collect::<Vec<_>>();
+    for &hash in &hashes {
+        seed_key(&mut manager, CacheKey::Token(hash));
+    }
+    assert_eq!(
+        manager
+            .get_waiting_lease_prefill_cost(&query, &mut waiting)
+            .cached_tokens,
+        0
+    );
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    let epoch = manager
+        .state_cache
+        .as_ref()
+        .unwrap()
+        .lookup_epoch(&manager.pool);
+
+    // Land a host prefix at token 8, below the last prompt boundary (16).
+    // This uses the real load path and leaves its state private: neither the
+    // visibility epoch nor the token block after the old overlap changes.
+    let reservation =
+        match manager.reserve_external_prefix_lease(owner, &waiting, 0, &hashes[..2], true) {
+            VllmAcquire::Ready(reservation) => reservation,
+            VllmAcquire::CapacityExhausted => panic!("host load should fit"),
+        };
+    manager.activate_destination_lease(owner, &query, &mut waiting, reservation);
+    let state = waiting.state.as_ref().unwrap();
+    assert_eq!(state.computed_tokens, 8);
+    assert!(!state.blocks.working.is_empty());
+    assert!(
+        state
+            .blocks
+            .working
+            .iter()
+            .all(|&copy| manager.pool.is_private(copy))
+    );
+    assert_eq!(
+        manager
+            .state_cache
+            .as_ref()
+            .unwrap()
+            .lookup_epoch(&manager.pool),
+        epoch
+    );
+    assert!(
+        manager
+            .pool
+            .prefix_hit(waiting.sequence_hash(3).unwrap())
+            .is_none()
+    );
+    assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+    let cost = manager.get_waiting_lease_prefill_cost(&query, &mut waiting);
+    assert_eq!(cost.cached_tokens, 8);
+    // Prefix lookup still selects the older inactive token copies, rather
+    // than the duplicate copies owned by this load.
+    assert_eq!(cost.active_cached_tokens, 0);
+    assert_eq!(cost.new_tokens, 9);
+    assert_eq!(cost.new_blocks, 3);
+    assert!(waiting.state_miss.is_none());
+    manager.finish_lease(owner, waiting);
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
+fn waiting_state_miss_survives_a_duplicate_visible_state_copy() {
+    let mut manager = manager(16, 4, 1, true);
+    manager.configure_prefix_match_unit(Some(4));
+    let (query, mut waiting) = request(Uuid::from_u128(1), 17, 4, true, 0);
+    for block in 0..3 {
+        seed_key(
+            &mut manager,
+            CacheKey::Token(waiting.sequence_hash(block).unwrap()),
+        );
+    }
+    // A visible state beyond the attention overlap cannot restore this request.
+    let key = CacheKey::State {
+        prefix: waiting.sequence_hash(3).unwrap(),
+        slot: 0,
+    };
+    let first = seed_key(&mut manager, key);
+    assert_eq!(
+        manager
+            .get_waiting_lease_prefill_cost(&query, &mut waiting)
+            .cached_tokens,
+        0
+    );
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    let epoch = manager.pool.state_visibility_epoch();
+    let second = seed_key(&mut manager, key);
+    assert_ne!(first, second);
+    assert_eq!(manager.pool.state_visibility_epoch(), epoch);
+    assert!(manager.repeated_state_miss(&query, &waiting).is_some());
+    let cost = manager.get_waiting_lease_prefill_cost(&query, &mut waiting);
+    assert_eq!(
+        cost.cached_tokens,
+        manager
+            .get_lease_prefill_cost(&query, &waiting)
+            .cached_tokens
+    );
+    assert_eq!(cost.cached_tokens, 0);
+    assert_eq!(cost.active_cached_tokens, 0);
+    assert_eq!(cost.new_tokens, 17);
+    assert_eq!(cost.new_blocks, 5);
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
+fn waiting_sub_block_lookup_never_memoizes_a_state_miss() {
+    let mut manager = manager(16, 6, 1, true);
+    manager.configure_prefix_match_unit(Some(2));
+    let (query, mut waiting) = fine_request(Uuid::from_u128(1), 17, 6, 2, 0);
+    for block in 0..2 {
+        seed_key(
+            &mut manager,
+            CacheKey::Token(waiting.sequence_hash(block).unwrap()),
+        );
+    }
+    let partial = waiting.state_hash(16, 6).unwrap();
+    seed_key(
+        &mut manager,
+        CacheKey::State {
+            prefix: partial,
+            slot: 0,
+        },
+    );
+    // The state exists, but the partial attention page is not yet available.
+    for _ in 0..2 {
+        assert_eq!(
+            manager
+                .get_waiting_lease_prefill_cost(&query, &mut waiting)
+                .cached_tokens,
+            0
+        );
+        assert!(waiting.state_miss.is_none());
+        assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+    }
+    let epoch = manager.pool.state_visibility_epoch();
+    seed_key(&mut manager, CacheKey::Token(partial));
+    assert_eq!(manager.pool.state_visibility_epoch(), epoch);
+    // A new partial-page alias changes the answer without a new full block
+    // or state key. Every waiting pass must therefore do the full lookup.
+    for _ in 0..2 {
+        assert_eq!(
+            manager
+                .get_waiting_lease_prefill_cost(&query, &mut waiting)
+                .cached_tokens,
+            16
+        );
+        assert!(waiting.state_miss.is_none());
+    }
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
+fn waiting_speculative_drop_lookup_never_memoizes_a_state_miss() {
+    let mut manager = manager(16, 4, 1, true);
+    manager.configure_state_cache(
+        Some(crate::engine::StateCacheConfig {
+            bytes_per_request: 4,
+            sliding_window: None,
+            num_speculative_states: Some(2),
+            prefill_checkpoint: false,
+            junction_checkpoints: false,
+        }),
+        Some(1),
+        true,
+    );
+    manager.configure_prefix_match_unit(Some(4));
+    assert!(manager.state_cache.as_ref().unwrap().speculative_drop());
+    let (query, mut waiting) = request(Uuid::from_u128(1), 17, 4, true, 4);
+    for block in 0..3 {
+        seed_key(
+            &mut manager,
+            CacheKey::Token(waiting.sequence_hash(block).unwrap()),
+        );
+    }
+    seed_key(
+        &mut manager,
+        CacheKey::State {
+            prefix: waiting.sequence_hash(2).unwrap(),
+            slot: 0,
+        },
+    );
+    // Attention hits token 12, but dropping one unit bounds state reuse at 8.
+    for _ in 0..2 {
+        assert_eq!(
+            manager
+                .get_waiting_lease_prefill_cost(&query, &mut waiting)
+                .cached_tokens,
+            0
+        );
+        assert!(waiting.state_miss.is_none());
+        assert!(manager.repeated_state_miss(&query, &waiting).is_none());
+    }
+    seed_key(
+        &mut manager,
+        CacheKey::Token(waiting.sequence_hash(3).unwrap()),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            manager
+                .get_waiting_lease_prefill_cost(&query, &mut waiting)
+                .cached_tokens,
+            12
+        );
+        assert!(waiting.state_miss.is_none());
+    }
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
+fn hybrid_hit_below_the_overlap_counts_only_its_own_active_blocks() {
+    // Cover both shorter-side branches, including the long-overlap case from
+    // review: a one-block state hit beneath 4,096 cached attention blocks.
+    for (overlap, full) in [(3, 1), (3, 2), (4096, 1), (4096, 4095)] {
+        let cached_tokens = full * 4;
+        let mut manager = manager(overlap + 4, 4, 1, true);
+        manager.configure_prefix_match_unit(Some(4));
+        let (query, mut waiting) = request(Uuid::from_u128(1), (overlap + 1) * 4 + 1, 4, true, 0);
+        let hashes = (0..overlap)
+            .map(|block| waiting.sequence_hash(block).unwrap())
+            .collect::<Vec<_>>();
+        for &hash in &hashes {
+            seed_key(&mut manager, CacheKey::Token(hash));
+        }
+        let state = CacheKey::State {
+            prefix: hashes[full - 1],
+            slot: 0,
+        };
+        seed_key(&mut manager, state);
+        for indices in [
+            vec![overlap - 1],
+            (0..overlap).collect(),
+            (0..overlap).step_by(3).collect(),
+        ] {
+            let pinned = indices
+                .iter()
+                .map(|&index| hashes[index])
+                .collect::<Vec<_>>();
+            let pins = manager.pool.reserve(&pinned, 0).unwrap().reservation;
+            // The previous algorithm scanned every block before the state hit.
+            let previous_active = hashes[..full]
+                .iter()
+                .filter(|&&hash| manager.pool.prefix_hit(hash).unwrap().is_active)
+                .count()
+                * 4;
+            assert_eq!(
+                previous_active,
+                indices.iter().filter(|&&index| index < full).count() * 4
+            );
+            let cost = manager.get_waiting_lease_prefill_cost(&query, &mut waiting);
+            assert_eq!(cost.cached_tokens, cached_tokens);
+            assert_eq!(cost.active_cached_tokens, previous_active);
+            assert!(waiting.state_miss.is_none());
+            manager.pool.cancel(pins);
+        }
+        clear_reclaimable_and_assert_empty(&mut manager);
+    }
 }
 
 #[test]
@@ -617,7 +952,7 @@ fn continued_write_requires_checkpoint_capacity_before_mutating_state() {
         allocated(manager.allocate_lease(owner, &mut lease, 8, 0));
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
         manager.begin_step();
-        let working = lease.state.as_ref().unwrap().working.clone();
+        let working = lease.state.as_ref().unwrap().blocks.working.clone();
         assert!(working.iter().all(|&id| !manager.pool.is_private(id)));
         let (_, opened) = sequence.generate_token();
         assert!(opened);
@@ -629,7 +964,7 @@ fn continued_write_requires_checkpoint_capacity_before_mutating_state() {
             ));
             assert_eq!(lease.allocated_tokens(), 8);
             assert_eq!(lease.state.as_ref().unwrap().computed_tokens, 8);
-            assert_eq!(lease.state.as_ref().unwrap().working, working);
+            assert_eq!(lease.state.as_ref().unwrap().blocks.working, working);
             assert!(working.iter().all(|&id| !manager.pool.is_private(id)));
             assert!(checkpoint(&manager, &lease, 2));
             assert_eq!(manager.num_active_blocks(), 4);
@@ -640,7 +975,7 @@ fn continued_write_requires_checkpoint_capacity_before_mutating_state() {
         allocated(manager.allocate_lease(owner, &mut lease, 9, 0));
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 8, 9);
         assert_eq!(lease.state.as_ref().unwrap().computed_tokens, 9);
-        assert_eq!(lease.state.as_ref().unwrap().working, working);
+        assert_eq!(lease.state.as_ref().unwrap().blocks.working, working);
         assert!(working.iter().all(|&id| manager.pool.is_private(id)));
         assert_eq!(manager.num_active_blocks(), 5);
         assert_eq!(
@@ -671,7 +1006,7 @@ fn aligned_progress_reserves_transition_peak_before_replacing_checkpoint() {
     allocated(manager.allocate_lease(owner, &mut lease, 8, 0));
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
     manager.begin_step();
-    let working = lease.state.as_ref().unwrap().working.clone();
+    let working = lease.state.as_ref().unwrap().blocks.working.clone();
     assert!(matches!(
         manager.allocate_lease(owner, &mut lease, 12, 0),
         NativeAllocation::CapacityExhausted
@@ -685,7 +1020,7 @@ fn aligned_progress_reserves_transition_peak_before_replacing_checkpoint() {
     assert_eq!(manager.num_active_blocks(), 7);
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 8, 12);
     manager.begin_step();
-    assert_eq!(lease.state.as_ref().unwrap().working, working);
+    assert_eq!(lease.state.as_ref().unwrap().blocks.working, working);
     assert!(!checkpoint(&manager, &lease, 2));
     assert!(checkpoint(&manager, &lease, 3));
     assert_eq!(manager.num_active_blocks(), 5);
@@ -705,7 +1040,10 @@ fn active_state_source_is_not_charged_twice_during_restore_admission() {
     let (query, mut reader) = request(Uuid::from_u128(2), 12, 4, true, 0);
     let cost = manager.get_lease_prefill_cost(&query, &reader);
     assert_eq!(cost.cached_tokens, 8);
-    assert_eq!(manager.state_restore_overhead(&reader, 8), 2);
+    assert_eq!(
+        manager.admission_requirement(&reader, 12, &cost, 0),
+        AllocationRequirement::Blocks(3)
+    );
     allocated(manager.allocate_lease(reader.owner(), &mut reader, 12, 2));
     assert_eq!(manager.num_active_blocks(), 7);
     manager.finish_lease(reader.owner(), reader);
@@ -877,7 +1215,7 @@ fn kda_physical_pages_retain_and_restore_both_real_checkpoints() {
         assert_eq!(cost.cached_tokens, expected);
         allocated(manager.allocate_lease(owner, &mut reader, length, expected / 128));
         assert_eq!(reader.computed_state_tokens(), Some(expected));
-        assert_eq!(reader.state.as_ref().unwrap().working.len(), 1);
+        assert_eq!(reader.state.as_ref().unwrap().blocks.working.len(), 1);
         assert_eq!(reader.resident_block_count(), length.div_ceil(1536));
         manager.finish_lease(owner, reader);
     }
@@ -1059,10 +1397,10 @@ fn kda_unpublished_turnover_source_survives_until_the_next_request_allocation() 
     let (mut sequence, mut lease) = fine_request(owner, 25, 6, 2, 0);
     allocated(manager.allocate_lease(owner, &mut lease, 6, 0));
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 6);
-    let first = lease.state.as_ref().unwrap().working[0];
+    let first = lease.state.as_ref().unwrap().blocks.working[0];
     manager.begin_step();
     allocated(manager.allocate_lease(owner, &mut lease, 12, 0));
-    let second = lease.state.as_ref().unwrap().working[0];
+    let second = lease.state.as_ref().unwrap().blocks.working[0];
     assert_ne!(first, second);
     assert!(manager.pool.is_private(first));
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 6, 12);
@@ -1076,7 +1414,7 @@ fn kda_unpublished_turnover_source_survives_until_the_next_request_allocation() 
     allocated(manager.allocate_lease(owner, &mut lease, 18, 0));
     assert!(!manager.pool.is_private(first));
     assert!(manager.pool.is_private(second));
-    assert_ne!(second, lease.state.as_ref().unwrap().working[0]);
+    assert_ne!(second, lease.state.as_ref().unwrap().blocks.working[0]);
     manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 12, 18);
     assert_eq!(manager.num_active_blocks(), 3 + 2);
     manager.preempt_lease(owner, &mut lease);
@@ -1101,13 +1439,13 @@ fn kda_turnover_pressure_does_not_overwrite_current_state_or_invent_a_checkpoint
         "old source is still needed this pass"
     );
     manager.begin_step();
-    let work = lease.state.as_ref().unwrap().working.clone();
+    let work = lease.state.as_ref().unwrap().blocks.working.clone();
     assert!(!manager.can_compute(&lease, 18, 18)); // KV3 + source1 + dest1 > capacity4
     assert!(matches!(
         manager.allocate_lease(owner, &mut lease, 18, 0),
         NativeAllocation::CapacityExhausted
     ));
-    assert_eq!(lease.state.as_ref().unwrap().working, work);
+    assert_eq!(lease.state.as_ref().unwrap().blocks.working, work);
     assert_eq!(lease.computed_state_tokens(), Some(12));
     assert_eq!(lease.allocated_tokens(), 12);
     assert!(fine_checkpoint(&manager, &lease, 12));
@@ -1249,7 +1587,7 @@ fn kda_alignment_does_not_rotate_state_when_prefix_caching_is_disabled() {
     for end in [6, 12, 17] {
         allocated(manager.allocate_lease(owner, &mut lease, end, 0));
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, before, end);
-        let id = lease.state.as_ref().unwrap().working[0];
+        let id = lease.state.as_ref().unwrap().blocks.working[0];
         assert_eq!(*working.get_or_insert(id), id);
         assert_eq!(manager.num_active_blocks(), end.div_ceil(6) + 1);
         assert_eq!(manager.num_inactive_blocks(), 0);
@@ -1370,6 +1708,59 @@ fn sliding_window_turn_resumes_at_prompt_boundary_after_decode_crosses_a_block()
             );
             manager.finish_lease(next, lease);
         }
+    }
+}
+
+#[test]
+fn whole_prompt_state_admission_and_chunk_allocation_charge_physical_width() {
+    // EAGLE drops the 8-token attention hit to the 4-token state. Its two
+    // inactive state slots, the new working state and one scratch state take
+    // six blocks. Only the final chunk needs two more for the checkpoint.
+    for (target, checkpoint, active) in [(8, None, 8), (13, Some(8), 12)] {
+        let mut manager = manager(12, 4, 2, true);
+        manager.configure_state_cache(
+            Some(crate::engine::StateCacheConfig {
+                bytes_per_request: 8,
+                sliding_window: None,
+                num_speculative_states: Some(1),
+                prefill_checkpoint: true,
+                junction_checkpoints: false,
+            }),
+            Some(1),
+            true,
+        );
+        manager.configure_prefix_match_unit(Some(4));
+        let owner = Uuid::from_u128(801);
+        let (request, mut lease) = fine_request(owner, 13, 4, 4, 0);
+        let prefix = lease.state_hash(4, 4).unwrap();
+        for position in [4, 8] {
+            seed_key(
+                &mut manager,
+                CacheKey::Token(lease.state_hash(position, 4).unwrap()),
+            );
+        }
+        for slot in 0..2 {
+            seed_key(&mut manager, CacheKey::State { prefix, slot });
+        }
+        let cost = manager.get_lease_prefill_cost(&request, &lease);
+        assert_eq!(cost.cached_tokens, 4);
+        assert_eq!(
+            manager.admission_requirement(&lease, 13, &cost, 0),
+            AllocationRequirement::Blocks(12)
+        );
+        assert_eq!(manager.num_active_blocks(), 0);
+
+        lease.set_prefill_checkpoint(checkpoint);
+        allocated(manager.allocate_lease(owner, &mut lease, target, 1));
+        assert_eq!(manager.num_active_blocks(), active);
+        let state = lease.state.as_ref().unwrap();
+        assert_eq!(state.speculative.len(), 2);
+        assert_eq!(
+            state.blocks.checkpoint.len(),
+            if checkpoint.is_some() { 2 } else { 0 }
+        );
+        manager.finish_lease(owner, lease);
+        clear_reclaimable_and_assert_empty(&mut manager);
     }
 }
 

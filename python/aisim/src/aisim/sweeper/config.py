@@ -24,7 +24,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
@@ -38,9 +37,15 @@ from ..config.common import (
     SystemsPath,
     SystemsRoot,
     is_active_engine_model_control,
+    load_config_with_text,
     requested_backend_version,
 )
-from ..config.engine import NgramSpeculationConfig, ReplayEstimationMode
+from ..config.engine import (
+    NgramSpeculationConfig,
+    PositiveInt,
+    ReplayEstimationMode,
+    grouped_prefix_caching_requirements,
+)
 from .ais_perf_model import lower_search_space
 
 
@@ -660,6 +665,7 @@ class SearchSpace(BaseModel):
     prefill_max_num_batched_tokens: list[int] = [8192, 16384, 32768]
     prefill_max_num_seqs: list[int] = [1, 2, 4, 8, 16, 32, 64, 128, 256]
     # pinned
+    prefill_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
     prefill_block_size: int | list[int] | None = 64
     prefill_gpu_memory_utilization: float | list[float] | None = 0.9
     prefill_enable_prefix_caching: bool = True
@@ -676,6 +682,7 @@ class SearchSpace(BaseModel):
     decode_max_num_batched_tokens: list[int] = [8192]
     decode_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
+    decode_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
     decode_block_size: int | list[int] | None = 64
     decode_gpu_memory_utilization: float | list[float] | None = 0.9
     decode_enable_prefix_caching: bool = False
@@ -693,6 +700,7 @@ class SearchSpace(BaseModel):
     agg_max_num_batched_tokens: list[int] = [8192, 16384, 32768]
     agg_max_num_seqs: list[int] = [256, 512, 1024]
     # pinned
+    agg_chunked_prefill_size: PositiveInt | list[PositiveInt] | None = None
     agg_block_size: int | list[int] | None = 64
     agg_gpu_memory_utilization: float | list[float] | None = 0.9
     agg_enable_prefix_caching: bool = True
@@ -767,6 +775,12 @@ class SearchSpace(BaseModel):
     @model_validator(mode="after")
     def _validate_search_choices(self) -> SearchSpace:
         """Every backend dimension is a non-empty subset of its allowed choices."""
+        for role in ("agg", "prefill", "decode"):
+            chunk = getattr(self, f"{role}_chunked_prefill_size")
+            if chunk == []:
+                raise ValueError(f"{role}_chunked_prefill_size must list at least one choice")
+            if chunk is not None and set(self.backend) != {"sglang"}:
+                raise ValueError(f"{role}_chunked_prefill_size requires backend=sglang")
         if self.fpm_profile is not None:
             from aisim_core.sdk.fpm_profile import load_fpm_profile
 
@@ -1239,7 +1253,7 @@ class SearchSpace(BaseModel):
         profile = load_fpm_profile(self.fpm_profile)
         if not any(deployment.resources.cache_layout == "grouped" for deployment in profile.deployments):
             return self
-        from .search_space import _fpm_parallel_configs, _parallel_role
+        from .search_space import _fpm_parallel_configs, _parallel_role, _role_runtime
 
         for mode in self.deployment_mode:
             configs = _fpm_parallel_configs(self, mode)
@@ -1262,7 +1276,15 @@ class SearchSpace(BaseModel):
                     if role != "agg" or self.aic_nextn or self.speculation is not None:
                         raise ValueError("grouped FPM cache requires aggregated vLLM without speculative decoding")
                     if self.agg_enable_prefix_caching:
-                        raise ValueError("grouped FPM cache requires agg_enable_prefix_caching=false for cold replay")
+                        # The search has no prefix_match_unit. Each candidate is checked again with its own budget.
+                        grouped_prefix_caching_requirements(
+                            deployment,
+                            backend_version=self.requested_backend_version("vllm"),
+                            architecture=profile.architecture,
+                            prefix_match_unit=None,
+                            max_batched_tokens=_role_runtime(self, "vllm", "agg")[0],
+                            field="agg_enable_prefix_caching",
+                        )
                     if self.agg_native_host_offload is not None:
                         raise ValueError("grouped FPM cache supports only HBM without host offload")
                     if self.agg_num_gpu_blocks is not None or self.agg_kv_bytes_per_token != "auto":
@@ -1480,7 +1502,7 @@ class SmartSearchConfig(BaseModel):
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> SmartSearchConfig:
-        """Load + validate one YAML file into the nested config.
+        """Load + validate one YAML or JSON file into the nested config.
 
         Relative paths inside ``search_space.ais_perf_model`` start at the
         folder of the file. The key written twice, or a key written twice
@@ -1488,8 +1510,7 @@ class SmartSearchConfig(BaseModel):
         fields in the file give one deprecation warning, raised only after
         the file validated.
         """
-        text = Path(path).read_text()
-        data = yaml.safe_load(text)
+        data, text = load_config_with_text(path)
         reject_repeated_keys(text, "search", path)
         data = anchor_paths(data, config_folder(path), "search")
         config = cls.model_validate(data)

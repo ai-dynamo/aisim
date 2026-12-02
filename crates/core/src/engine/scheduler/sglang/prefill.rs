@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-FileCopyrightText: Copyright 2023-2026 SGLang Team
 // SPDX-License-Identifier: Apache-2.0
+// Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
+// Copyright 2023-2024 SGLang Team and contributors.
+// Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/managers/schedule_batch.py
+// See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 
@@ -35,6 +39,7 @@ pub(super) struct AdmitResult {
 /// AISim allocates each selected request immediately. Add those new pages back
 /// when querying capacity so the offsets charge them exactly once; prefix locks
 /// remain excluded from the live evictable capacity.
+/// With no fresh-admission slot budget, only existing chunks may continue.
 pub(super) fn get_new_batch_prefill(
     waiting: &mut WaitingQueue,
     kv_manager: &mut SglangKvManager,
@@ -42,13 +47,13 @@ pub(super) fn get_new_batch_prefill(
     new_token_ratio: f64,
     running: &[SglangRequest],
     mut batch_is_full: bool,
-    occupied_request_slots: usize,
+    occupied_request_slots: Option<usize>,
 ) -> AdmitResult {
     let mut total_offset: f64 = running
         .iter()
         .map(|req| {
             let remaining_output = req
-                .remaining_output_tokens()
+                .remaining_budget_tokens()
                 .min(config.clip_max_new_tokens);
             remaining_output as f64 * new_token_ratio
         })
@@ -62,9 +67,11 @@ pub(super) fn get_new_batch_prefill(
     let mut admissions = Vec::new();
     let mut prefill_fpm = Vec::new();
 
-    let available_running_slots = config
-        .max_running_requests
-        .saturating_sub(running.len() + occupied_request_slots);
+    let available_running_slots = occupied_request_slots.map(|occupied| {
+        config
+            .max_running_requests
+            .saturating_sub(running.len() + occupied)
+    });
     // An in-flight chunk owns KV and must run before newly matched requests,
     // including under LPM or a full running batch.
     if waiting.has_continuation()
@@ -75,10 +82,16 @@ pub(super) fn get_new_batch_prefill(
     }
     'requests: while let Some(mut req) = waiting.pop_front() {
         let first_admission = req.materialized_tokens == 0;
-        if first_admission && (batch_is_full || can_run.len() >= available_running_slots) {
-            batch_is_full = true;
-            waiting.push_front(req);
-            break;
+        if first_admission {
+            let Some(slots) = available_running_slots else {
+                waiting.push_front(req);
+                break;
+            };
+            if batch_is_full || can_run.len() >= slots {
+                batch_is_full = true;
+                waiting.push_front(req);
+                break;
+            }
         }
         // SGLang `Req.init_next_round_input(tree_cache)`: a waiting request matches its whole
         // prompt against the radix tree once, capped at `input_len - 1` so a request that must
@@ -99,6 +112,12 @@ pub(super) fn get_new_batch_prefill(
         } else {
             Default::default()
         };
+        if first_admission
+            && !kv_manager.check_mamba_match_capacity(&mut req.kv_lease, matched.device_tokens)
+        {
+            waiting.push_front(req);
+            break;
+        }
         let mut host_tokens = matched.host_tokens;
         let (start, chunk_tokens, output_reserve) = loop {
             let cached_prefix = matched.device_tokens + host_tokens;
@@ -118,7 +137,7 @@ pub(super) fn get_new_batch_prefill(
             let remaining_total = capacity as f64 - total_offset;
             let whole_request_tokens = (extend_input + host_tokens) as f64
                 + req
-                    .remaining_output_tokens()
+                    .remaining_budget_tokens()
                     .min(config.clip_max_new_tokens) as f64
                 + config.block_size as f64;
             if first_admission && whole_request_tokens >= remaining_total {
@@ -151,14 +170,28 @@ pub(super) fn get_new_batch_prefill(
             let output_reserve = if chunk_tokens < extend_input {
                 0
             } else {
-                req.max_output_tokens.min(config.clip_max_new_tokens)
+                req.budget_max_output_tokens.min(config.clip_max_new_tokens)
             };
 
             if host_tokens > 0 {
+                // SGLang's load-back counts `min(max_new_tokens - len(output_ids), reserve)`:
+                // a retracted request's sequence already holds its generated outputs.
+                let load_reserve = output_reserve.min(req.remaining_budget_tokens());
                 let required = host_tokens
                     + ceil_to_block(chunk_tokens, config.block_size)
-                    + output_reserve
+                    + load_reserve
                     + config.block_size;
+                // A load the whole pool cannot hold would wait for ever. Recompute the prefix
+                // instead, as SGLang re-selects without the host hit when a load-back commits
+                // nothing.
+                let pool = kv_manager
+                    .cache()
+                    .total_tokens()
+                    .saturating_sub(matched.device_tokens);
+                if required > pool {
+                    host_tokens = 0;
+                    continue;
+                }
                 match kv_manager.load_host_prefix(
                     &req.kv_lease,
                     &req.sequence_tokens,
@@ -211,6 +244,7 @@ pub(super) fn get_new_batch_prefill(
             waiting.push_front(req);
             break;
         };
+        kv_manager.prepare_prefill_checkpoint(&mut lease, prefix_len, chunk_end);
         let tokens_computed = chunk_end.saturating_sub(prefix_len);
         // Cache reuse is what the radix tree supplied at admission; a continuation's `prefix_len`
         // is the request's own earlier chunks and must not be reported as a cache hit.

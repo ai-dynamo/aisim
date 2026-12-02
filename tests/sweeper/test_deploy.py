@@ -24,6 +24,26 @@ def test_deployment_preserves_context_limit_for_all_backends(backend):
     assert deployment.agg_engine_args["max_model_len"] == 4096
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
+def test_explicit_chunk_payload_is_local_to_sglang(backend):
+    sample = unroll_sample(
+        search_space=_space(),
+        selection=_agg_selection(backend=backend),
+        parallel_config=AGG_MOE,
+    )
+    # Exercise the lowering boundary independently of SearchSpace validation.
+    sample["agg_chunked_prefill_size"] = 32768
+    deployment = build_backend_deployment(sample, backend_version=BACKEND_VERSION)
+
+    if backend == "sglang":
+        assert deployment.agg_engine_args["sglang"] == {
+            "chunked_prefill_size": 32768,
+            "max_prefill_tokens": 16384,
+        }
+    else:
+        assert "sglang" not in deployment.agg_engine_args
+
+
 def _space(**overrides) -> SearchSpace:
     values = {"model_name": "example/model", "hardware_sku": "example_sku"}
     values.update(overrides)
@@ -299,11 +319,11 @@ def test_fixed_host_offload_descriptor_lowers_into_aggregated_engine_args():
 
 
 def test_disagg_auto_transfer_geometry_uses_prefill_source_shape(monkeypatch):
-    monkeypatch.setattr(
-        deploy_module,
-        "estimate_kv_bytes_per_token",
-        lambda _model, **shape: 10_000 * shape["tp_size"] + shape["pp_size"],
-    )
+    def estimate(_model, *, backend, **shape):
+        assert backend == "sglang" and shape["backend_version"] == BACKEND_VERSION
+        return 10_000 * shape["tp_size"] + shape["pp_size"]
+
+    monkeypatch.setattr(deploy_module, "estimate_kv_bytes_per_token", estimate)
     parallel = DisaggParallelConfig(
         prefill=ReplicaParallelConfig(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=1), 1),
         decode=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), 1),
@@ -325,6 +345,7 @@ def test_disagg_auto_transfer_geometry_uses_prefill_source_shape(monkeypatch):
         parallel_config=parallel,
     )
 
+    sample["backend"] = "sglang"
     deployment = build_backend_deployment(sample, backend_version=BACKEND_VERSION)
 
     assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 20_001

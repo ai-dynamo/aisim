@@ -13,6 +13,27 @@ distributed with those packages.
 Unless otherwise stated, AISim file paths in this document are relative
 to `python/aisim/` in the repository source tree.
 
+## NVIDIA Agent Skills CI request workflow
+
+The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified
+copy of `.github/workflows/request-nvskills-ci.yml` in NVIDIA/skills at immutable
+commit `bdc6bf92f4f76c741f0d499415f75c2ee7ceab6f`.
+
+Upstream source:
+https://github.com/NVIDIA/skills/blob/bdc6bf92f4f76c741f0d499415f75c2ee7ceab6f/.github/workflows/request-nvskills-ci.yml
+
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0, as specified for source code in the upstream README.
+Upstream license:
+https://github.com/NVIDIA/skills/blob/bdc6bf92f4f76c741f0d499415f75c2ee7ceab6f/LICENSE-APACHE
+
+The full Apache-2.0 license text is included here as `LICENSE`. The pinned
+upstream source has no separate NOTICE file on this workflow's ancestor paths.
+Modified for AISim by adding SPDX/provenance headers and pinning the reusable
+workflow reference to the same immutable commit instead of `main`, and by
+disabling default token permissions while retaining the request job's explicit
+read scopes.
+
 ## SGLang v0.5.22 HiCache residency and merged backups
 
 The merged backup submission in repository-root
@@ -466,11 +487,74 @@ Copyright contributors to the vLLM project. Copyright 2023-2024 SGLang Team.
 These source files are licensed under the Apache License, Version 2.0; see the
 [public SGLang license at the reference revision](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/LICENSE).
 
+The SGLang LLaVA lookup in `src/aisim_core/sdk/memory/kv_cache.py` and `sglang_text_architectures.txt` follows [the SGLang config-class dispatch](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/models/llava.py) and the Transformers packages pinned by SGLang 0.5.6.post2 through 0.5.23. The table derives its names from the [Transformers auto configuration](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/auto/configuration_auto.py) and [causal-LM mapping](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/auto/modeling_auto.py) in versions 4.57.1, 5.3.0, 5.6.0, 5.8.1, 5.12.1 and 5.19.0. The dispatched decoder also uses the [GPT-2 attribute map](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gpt2/configuration_gpt2.py), [Qwen2MoE layer pattern](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen2_moe/configuration_qwen2_moe.py), [Ministral 3 defaults](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/ministral3/configuration_ministral3.py) and [SGLang's routed-layer predicate](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/models/deepseek_v2.py). Copyright the HuggingFace Team and contributors to the SGLang project.
+
+AISim groups the public SGLang model class names in `src/aisim_core/sdk/memory/sglang_multimodal_architectures.txt` by release and distinguishes the stock entrypoints from the declared multimodal classes. The Transformers fallback entries are derived from the pinned Hugging Face config classes, their auto model mappings, and their exported PyTorch modeling classes and inherited attention-backend compatibility declarations. The table retains the AutoConfig identifiers of those composite configurations, including the [LLaVA configuration](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/llava/configuration_llava.py). The release-specific alternatives use the [public Transformers exports](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/__init__.py) and the loader’s per-class compatibility check. The [Transformers auto model factory](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/auto/auto_factory.py) identifies factories that can accompany a model class. Copyright the HuggingFace Team. The [pretrained base class](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/modeling_utils.py) credits the Google AI Language Team Authors, Facebook AI Research authors, the HuggingFace Inc. team and NVIDIA Corporation (2018). The [watermark detector](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/generation/watermarking.py) credits the HuggingFace Inc. team and Google DeepMind (2024). These sources use Apache-2.0. SGLang loads every declared dynamic class before checking the installed model under its [v0.5.9 loader](https://github.com/sgl-project/sglang/blob/bbe9c7eeb520b0a67e92d133dfc137a3688dc7f2/python/sglang/srt/model_loader/utils.py) and handles import failures under its [v0.5.10 loader](https://github.com/sgl-project/sglang/blob/1519acf37c23f2189adb93f57ca9cd2db1bebf18/python/sglang/srt/model_loader/utils.py). AISim checks the structure of the supplied [Transformers dynamic class references](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/dynamic_module_utils.py), copyright 2021 The HuggingFace Inc. team, Apache-2.0. SGLang selects its modeling backend in its [model loader](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/model_loader/utils.py). The declarations come from `python/sglang/srt/configs/model_config.py` in SGLang v0.5.6.post2 through v0.5.23, copyright 2023–2024 SGLang Team. The stock names are the Python classes exposed by `EntryClass` in the corresponding SGLang wheels. The selection order in `src/aisim_core/sdk/memory/kv_cache.py` adapts SGLang’s registry, copyright contributors to the vLLM project. Both sources are licensed under Apache-2.0. [v0.5.6.post2 multimodal classes](https://github.com/sgl-project/sglang/blob/5c8bd8b51b53b9b39eb1edec582ee43b21002106/python/sglang/srt/configs/model_config.py), [v0.5.23 multimodal classes](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/configs/model_config.py#L2391-L2473), [stock model entries](https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/models), [registry resolution](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/models/registry.py), [SGLang license](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/LICENSE).
+
+The selected Qwen3 decoder uses the fixed [dense text constructor](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen3_vl/configuration_qwen3_vl.py) and [MoE text constructor](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen3_vl_moe/configuration_qwen3_vl_moe.py) of the Transformers Qwen3-VL checkpoint classes. Copyright the HuggingFace Team and the Qwen team, licensed under Apache-2.0.
+
+The Idefics2 fallback follows the [Transformers child configuration](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/idefics2/configuration_idefics2.py) and [exported model classes](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/idefics2/modeling_idefics2.py), copyright the HuggingFace Team. Native Qwen selection follows [vLLM’s text config remapping](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/transformers_utils/config.py), [Qwen3 decoder and output head](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/qwen3.py), and [Qwen3 MoE rank-local projections](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/qwen3_moe.py), copyright contributors to the vLLM project. These sources are licensed under Apache-2.0.
+
+The registered multimodal decoder path in `src/aisim_core/sdk/memory/kv_cache.py` uses the parent model dtype retained by [vLLM's submodel configuration](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/config/vllm.py) and its [model loader](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/model_loader/base_loader.py). Its encoder-only cache handling follows the [native decoder layers](https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models) and [EncoderOnlyAttention](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/attention/encoder_only_attention.py) in vLLM v0.33.0. Copyright contributors to the vLLM project.
+
+The selected-decoder cache and weight estimates in `src/aisim_core/sdk/memory/kv_cache.py` and the RoPE checks in `src/aisim_core/sdk/utils.py` adapt the released vLLM attention, weight and quantization rules. Copyright contributors to the vLLM project, the vLLM team, DeepSeek-AI, the Swiss AI Initiative, Google Inc., EleutherAI and the HuggingFace Inc. team. Licensed under Apache-2.0. [Llama projections](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/llama.py), [OPT projections](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/opt.py), [Gemma 4 RoPE](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/gemma4.py), [Apertus attention](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/apertus.py), [DeepSeek encoder attention in v0.29.0rc1](https://github.com/vllm-project/vllm/blob/33898f832c53c3e98999e0ec2c689f61ee92a9bc/vllm/model_executor/models/deepseek_v2.py), [FP8 layers](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/fp8.py), [checkpoint quantization settings](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/model_loader/weight_utils.py), [ModelOpt weight algorithm](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/modelopt.py), [packed W8 group scales](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_wNa16.py), [Marlin group sizes](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/utils/marlin_utils.py), [OneVision module names](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/llava_onevision.py), [group activation formats in v0.10.1rc1](https://github.com/vllm-project/vllm/blob/0fc8fa751a4321d6531467537ff77cf3c1c70260/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [packed group formats in v0.10.2rc1](https://github.com/vllm-project/vllm/blob/b8a93076d36eff5cff8a89f99a7370d0cc6f0e98/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [compressed-tensors attention groups in v0.15.0rc0](https://github.com/vllm-project/vllm/blob/cf1167e50b809f18efd21fb3418dd75d2805b14f/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [compressed-tensors activation ordering in v0.30.0rc1](https://github.com/vllm-project/vllm/blob/a00a3544b93edbd66c8eda7285e4468f1202dc4b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py).
+
+The MXFP8 exclusion and dtype handling in `src/aisim_core/sdk/memory/kv_cache.py` adapts the serving runtime’s module renaming and selection of checkpoint dtypes. Copyright contributors to the vLLM project. Licensed under Apache-2.0. [ModelOpt exclusion matching](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/modelopt.py), [OneVision checkpoint names](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/llava_onevision.py), [checkpoint dtype selection](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/transformers_utils/model_arch_config_convertor.py). The recognized header dtype names follow the [safetensors v0.8.0 PyTorch mapping](https://github.com/huggingface/safetensors/blob/a406ca3e7a90598be0cd05a50069cb9bf5ef6ba6/bindings/python/py_src/safetensors/torch.py). Copyright the safetensors contributors. [Apache License 2.0](https://github.com/huggingface/safetensors/blob/a406ca3e7a90598be0cd05a50069cb9bf5ef6ba6/LICENSE).
+
+The same estimates adapt the source configuration defaults and aliases from Transformers v5.19.0. Copyright Google Inc., the BigCode team, Salesforce authors, EleutherAI, the OpenAI Team Authors, NVIDIA CORPORATION, the Qwen team, Alibaba Group and the HuggingFace teams. Licensed under Apache-2.0. [Gemma](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gemma/configuration_gemma.py), [GPT-2](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gpt2/configuration_gpt2.py), [GPT-J](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gptj/configuration_gptj.py), [GPT-Neo](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gpt_neo/configuration_gpt_neo.py), [GPTBigCode](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gpt_bigcode/configuration_gpt_bigcode.py), [CodeGen](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/codegen/configuration_codegen.py), [OpenAI GPT](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/openai/configuration_openai.py), [GPT-Sw3 registration](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/auto/configuration_auto.py), [Qwen2MoE](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen2_moe/configuration_qwen2_moe.py).
+
+The native FP8 weight and scale estimates in `src/aisim_core/sdk/memory/kv_cache.py` and their tests in `tests/unit/sdk/test_memory_estimation.py` adapt the [vLLM v0.32.0 FP8 linear method](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/fp8.py), [FP8 parameter allocation](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/utils/fp8_utils.py), and [QKV tensor-parallel partitioning](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/linear.py) to calculate rank-local bytes without allocating tensors. The expert exclusion check follows the [SGLang v0.5.9 selector](https://github.com/sgl-project/sglang/blob/bbe9c7eeb520b0a67e92d133dfc137a3688dc7f2/python/sglang/srt/layers/quantization/fp8.py) and [v0.5.10rc0 selector](https://github.com/sgl-project/sglang/blob/9b0c470a6a13bedc860c6836f5d07b6c2f62e61a/python/sglang/srt/layers/quantization/fp8.py). Copyright contributors to the vLLM project and the SGLang Team. The test uses dimensions and quantization settings from the [InternLM Intern-S1-mini-FP8 configuration](https://huggingface.co/internlm/Intern-S1-mini-FP8/blob/6809eb525d995d6ad8fbe46fecabe55398df61c9/config.json). These sources are licensed under the Apache License, Version 2.0.
+
+The ordinary decoder cache precision rules in `src/aisim_core/sdk/memory/kv_cache.py` adapt SGLang v0.5.20 checkpoint selection and automatic dtype resolution to calculate memory without loading tensors. Copyright 2023-2024 SGLang Team. [Checkpoint metadata](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/model_loader/checkpoint_quantization.py), [ModelOpt config](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/layers/quantization/modelopt_quant.py), [FP8 config](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/layers/quantization/fp8.py), [compressed-tensors config](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py), [cache dtype](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/mem_cache/kv_cache_dtype.py), [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE).
+
+AISim applies the release that introduced each automatic cache dtype. The SGLang sources are [ModelOpt flat metadata in v0.5.15](https://github.com/sgl-project/sglang/blob/f63458b5beaceabbd9d749b9fc956370e1b649e6/python/sglang/srt/layers/quantization/modelopt_quant.py), [FP8 in v0.5.18](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/layers/quantization/fp8.py) and [compressed tensors in v0.5.19](https://github.com/sgl-project/sglang/blob/0bcd822377da7b5718e674eaf9c870d349424dd1/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py). These sources carry the same copyright and Apache license.
+
+The explicit cache dtype checks in `src/aisim_core/sdk/memory/kv_cache.py` use SGLang’s released CLI values. SGLang first accepts the literal `nvfp4` in v0.5.16. Copyright 2023-2024 SGLang Team. [v0.5.15.post1 cache dtype choices](https://github.com/sgl-project/sglang/blob/0b3bb0cbe31873994c9f989fddfe2f87ca839fdd/python/sglang/srt/server_args.py), [v0.5.16 cache dtype choices](https://github.com/sgl-project/sglang/blob/fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1/python/sglang/srt/server_args.py), [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1/LICENSE).
+
+The SGLang rules in `src/aisim_core/sdk/memory/kv_cache.py` and `src/aisim_core/sdk/utils.py` adapt the [v0.5.9 MXFP8 registration](https://github.com/sgl-project/sglang/blob/bbe9c7eeb520b0a67e92d133dfc137a3688dc7f2/python/sglang/srt/layers/quantization/__init__.py), [v0.5.20 FP8 and MXFP8 linear and expert block checks](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/layers/quantization/fp8.py), [ModelOpt sidecar selection, pool KV heads and sparse-index layer selection](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/configs/model_config.py) and the sparse MLA cache defaults from [v0.5.10](https://github.com/sgl-project/sglang/blob/1519acf37c23f2189adb93f57ca9cd2db1bebf18/python/sglang/srt/server_args.py) and [v0.5.20](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/arg_groups/overrides.py). AISim validates the local weight dimensions and estimates the sparse cache from the target GPU. Copyright 2023-2024 SGLang Team. Licensed under the [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE).
+
+The selected decoder reads Kimi-K2 expert defaults from the [Kimi-K2.5 text configuration](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/configs/kimi_k25.py). The default decoder comes from the [LLaVA](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/llava/configuration_llava.py), [LLaVA-NeXT](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/llava_next/configuration_llava_next.py), [LLaVA-NeXT-Video](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/llava_next_video/configuration_llava_next_video.py), [LLaVA-OneVision](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/llava_onevision/configuration_llava_onevision.py) configuration. The selected Llama and Qwen2 dimensions and Qwen2 sliding-window settings follow [LlamaConfig](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/llama/configuration_llama.py) and [Qwen2Config](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen2/configuration_qwen2.py) from Transformers v5.19.0, Copyright the HuggingFace Team, Apache-2.0. Its SGLang cache checks follow the [v0.5.7 value dimension](https://github.com/sgl-project/sglang/blob/232982a0dee4f0f9545189a7d9b6b9bb802e4910/python/sglang/srt/model_executor/model_runner_kv_cache_mixin.py) and [v0.5.19 zero-value fallback](https://github.com/sgl-project/sglang/blob/0bcd822377da7b5718e674eaf9c870d349424dd1/python/sglang/srt/configs/model_config.py). Its dense FP8 partition checks use the [Qwen3 attention projections](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/qwen3.py) and [Qwen2 gated MLP](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/qwen2.py). Copyright SGLang contributors. Licensed under the [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE).
+
+The selected decoder and the registered Gemma 4 model in `src/aisim_core/sdk/models/gemma4.py` follow SGLang’s [v0.5.20 flat Gemma 4 fields](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/utils/hf_transformers/config.py) and [v0.5.22 effective per-layer attention shapes](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/utils/hf_transformers/config.py), adapted in `src/aisim_core/sdk/utils.py` for checkpoint-only sizing. The expert checks use the [Mixtral module prefixes](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/mixtral.py), [Qwen3-VL language model prefix](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/qwen3_vl.py), [v0.5.16 MXFP8 block initialization](https://github.com/sgl-project/sglang/blob/fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1/python/sglang/srt/layers/quantization/fp8.py), the [DeepSeek routed layer selection](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/deepseek_v2.py), the [SGLang module-path matching rule](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/layers/quantization/utils.py), the [SGLang FP8 fused-expert exclusion rule](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/layers/quantization/fp8.py), the [DSA pool's index width](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/mem_cache/memory_pool.py) and [v0.5.18 index-cache allocation](https://github.com/sgl-project/sglang/blob/71de97b264b04dcd514cf904003028aefe9775c8/python/sglang/srt/mem_cache/index_key_cache.py) to check which modules and layers allocate quantized storage. Copyright SGLang contributors. Licensed under the [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE).
+
+The FP8 estimates in `src/aisim_core/sdk/memory/kv_cache.py` also adapt SGLang’s [v0.5.23 block-FP8 expert weights and scales](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/layers/quantization/fp8.py), [v0.5.13 DeepSeek MLA prefill context parallelism](https://github.com/sgl-project/sglang/blob/28b095c01005d4a3a2a5b637b7d028b07fba31b2/python/sglang/srt/server_args.py), [v0.5.20 dense TP override](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py), [LLaVA language model prefix](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/llava.py), [Qwen3-MoE expert prefix](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/qwen3_moe.py), [DeepSeek dense and routed layer selection](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/deepseek_v2.py), [model-selected packed projections](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/model_loader/loader.py), [0.5.10rc0 exclusion normalization](https://github.com/sgl-project/sglang/blob/9b0c470a6a13bedc860c6836f5d07b6c2f62e61a/python/sglang/srt/layers/quantization/fp8.py), and [0.5.22 per-layer tensor-parallel checks](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/layers/quantization/fp8.py). Copyright SGLang contributors. [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE).
+
+The per-backend Step-3.7 cache geometry in `src/aisim_core/sdk/memory/kv_cache.py` adapts the sliding KV-head selection from [SGLang v0.5.20 `python/sglang/srt/configs/model_config.py`](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/configs/model_config.py) and its [Step attention implementation](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/step3p5.py). AISim checks agreement with the model’s sliding KV-head count and computes a rank-local byte estimate. Copyright 2023-2024 SGLang Team. Licensed under the [Apache License, Version 2.0](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE).
+
 ## vLLM
 
-Selected synchronous MTP scheduling, uniform full-attention KV allocation, and
-host-offload behaviors in the following repository-root paths are adapted and
-modified from vLLM `v0.32.0` at commit
+The stock class inventory in `src/aisim_core/sdk/memory/vllm_text_architectures.txt` and decoder selection in `src/aisim_core/sdk/memory/vllm_registry.py` adapt the vLLM model registries and their multimodal declarations to select a generation wrapper and its language model without loading weights. Copyright contributors to the vLLM project. Licensed under the Apache License, Version 2.0. [v0.31.0 registry](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/model_executor/models/registry.py), [v0.32.0 registry](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/registry.py), [v0.33.0 registry](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/registry.py), [architecture suffixes](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/model.py). The multimodal class inventory includes registered implementations that inherit the [vLLM multimodal interface](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/interfaces.py), including [HCXVisionV2](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/hyperclovax_vision_v2.py). For releases outside the three recorded native resolvers, the table also identifies multimodal names from the v0.7.0 through v0.30.0 minor releases and v0.34.0. [v0.7.0 registry](https://github.com/vllm-project/vllm/blob/5204ff5c3feeb96e8a6eea65dfcb78395f90d4d8/vllm/model_executor/models/registry.py), [v0.20.0 registry](https://github.com/vllm-project/vllm/blob/88d34c6409e9fb3c7b8ca0c04756f061d2099eb1/vllm/model_executor/models/registry.py), [v0.30.0 registry](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/model_executor/models/registry.py), [v0.34.0 registry](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/model_executor/models/registry.py). The table also records public names in the permitted Transformers wheels (5.10.4 through 5.20.2) that can prevent a native fallback or shadow a custom AutoModel. AISim groups the names, supported AutoConfig model types and their default causal LM classes by vLLM release. The table distinguishes exports that fail the registry’s pretrained-model subclass check in every permitted wheel, including the [tokenizer utility AddedToken](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/tokenization_utils_base.py) and [PyTorch-enabled exports](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/__init__.py) such as the [checkpoint conversion operation Chunk](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/core_model_loading.py), copyright 2025 The HuggingFace Inc. team. Copyright the HuggingFace Team, Apache-2.0. Transformers 5.10.4 wheel SHA-256 is `8c5b99b141b53619435a76629b0284f04d27ff46d788b463fc0ecb23b8ff130e`. [Transformers 5.10.4 wheel](https://files.pythonhosted.org/packages/d7/f1/d66881f28d3e64002a21d043c7c8db306c0ad5a711c85337ff551bfbc040/transformers-5.10.4-py3-none-any.whl), [v5.20.2 configuration mapping](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/models/auto/auto_mappings.py), [v5.20.2 modeling utilities](https://github.com/huggingface/transformers/blob/18329f1065382e54db698e242cf98bd3f3e5a766/src/transformers/modeling_utils.py).
+
+The config-only selection in `src/aisim_core/sdk/memory/kv_cache.py` follows the fixed Llama text model in [vLLM v0.32.0 Idefics3](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/idefics3.py) and its [SmolVLM subclass](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/smolvlm.py). AISim uses the decoder dimensions without loading weights. Copyright contributors to the vLLM project and 2024 the HuggingFace Inc. team. Licensed under the Apache License, Version 2.0.
+
+The wrapper selection in `src/aisim_core/sdk/memory/kv_cache.py` and `src/aisim_core/sdk/memory/vllm_registry.py` uses the registered [vLLM Intern-S1 language model](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/interns1.py) with the text configuration defaults of the checkpoint. AISim adapts the [Intern-S1-mini configuration constructor](https://huggingface.co/internlm/Intern-S1-mini/blob/0f25c8f60f4190a18dd6620c94bdccedbebc208d/configuration_interns1.py) to resolve the default Qwen3 text configuration. Copyright contributors to the vLLM project and 2025 the HuggingFace Inc. team. Both sources use the Apache License, Version 2.0.
+
+The native registry and resolver also match the [v0.31.0rc5](https://github.com/vllm-project/vllm/tree/db9527a46873454610df6dbedf79a36d6bf1a7f6) and [v0.33.0rc3](https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5) tags. DeepSeek rank-local MLA projections, gated MLPs and expert placement follow the [vLLM DeepSeek V2/V3 implementation](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/deepseek_v2.py). Geometry for explicit language models using a different config follows [Phi3Config](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/phi3/configuration_phi3.py) and [GemmaConfig](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gemma/configuration_gemma.py). Copyright the vLLM contributors, Microsoft, Google and the HuggingFace Team. Licensed under the Apache License, Version 2.0.
+
+AISim resolves the selected text constructor and its cache projections using the vLLM v0.32.0 submodel, Qwen2 and OPT implementations, SGLang v0.5.20 model selection and cache pools, and Transformers v5.19.0 InternVL, Mistral and OPT configuration defaults. The OPT source credits 2023 the vLLM team and 2022 the Fairseq Authors and the HuggingFace Inc. team. Copyright contributors to the vLLM project, 2023–2024 SGLang Team, and the HuggingFace Team. All three projects use the Apache License, Version 2.0. [vLLM submodel configuration](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py), [Qwen2](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/qwen2.py), [OPT](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/opt.py), [SGLang LLaVA](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/models/llava.py), [SGLang cache pools](https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/configs/model_config.py), [OPTConfig](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/opt/configuration_opt.py), [InternVLConfig](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/internvl/configuration_internvl.py), [MistralConfig](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/mistral/configuration_mistral.py).
+
+The config-only weight estimate reserves the colocated vision transformer and connector using the vLLM v0.32.0 [LLaVA](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/llava.py), [OneVision](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/llava_onevision.py) and [Intern-S1](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/interns1.py) model definitions and the Transformers v5.19 [LLaVA](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/llava/configuration_llava.py), [OneVision](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/llava_onevision/configuration_llava_onevision.py) and [InternVL](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/internvl/configuration_internvl.py) constructor defaults. Its weight-class, packed activation and fused-exclusion checks adapt vLLM’s [ModelOpt](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/modelopt.py), [compressed-tensors](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py) and [module matching](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/quantization/utils/config_utils.py) rules. The packed INT activation selectors follow [v0.23.0rc2](https://github.com/vllm-project/vllm/blob/78743ab5bffd381e88f97e1c8ba20473b0ae6d75/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py) and [v0.26.0rc1](https://github.com/vllm-project/vllm/blob/e5949f10009c8b1803e2e37f5610b4dd047d432f/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py). The multimodal compressed-tensors unit fixture uses synthetic dimensions and exclusions.
+
+The ordinary decoder cache precision rules in `src/aisim_core/sdk/memory/kv_cache.py` adapt the ModelOpt cache dtype and compressed-tensors attention rules from vLLM v0.33.0 to calculate rank-local bytes. The explicit BF16 check adapts the [XPU platform](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/platforms/xpu.py) and its inherited [dtype preference](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/platforms/interface.py), [multimodal model dtype selection](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/transformers_utils/model_arch_config_convertor.py), [local safetensors headers](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/transformers_utils/config.py), [lossless dtype promotion](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/utils/torch_utils.py), [automatic model dtype](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/config/model.py), [CUDA dtype preference](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/platforms/cuda.py), and [vLLM’s model and cache dtype validation](https://github.com/vllm-project/vllm/blob/2365177ddda7714502e4df7a1669cc79c0a4dfd0/vllm/config/vllm.py). Copyright contributors to the vLLM project. [ModelOpt cache dtype](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/utils/torch_utils.py), [checkpoint loader](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/transformers_utils/config.py), [attention](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/attention/attention.py), [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
+
+AISim distinguishes [automatic FP8 in v0.14.0](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/utils/torch_utils.py), [ModelOpt NVFP4 in v0.20.0](https://github.com/vllm-project/vllm/blob/88d34c6409e9fb3c7b8ca0c04756f061d2099eb1/vllm/utils/torch_utils.py) and [compressed-tensors cache selection in v0.22.0](https://github.com/vllm-project/vllm/blob/0b3ba88f165976e77ca5e6a7a3f5bba4562b80af/vllm/model_executor/layers/attention/attention.py). These sources carry the same copyright and Apache license.
+
+The selected decoder’s cache checks use the vLLM v0.33.0 dtype declarations, SM120 sparse cache layout, and query quantization group size. Copyright contributors to the vLLM project. [Cache dtype choices](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/config/cache.py), [SM120 sparse attention](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py), [DeepSeek indexer](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/deepseek_v2.py), [quantization group constraints](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/quantization/utils/fp8_utils.py), [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
+
+The Gemma 4 cache geometry in `src/aisim_core/sdk/utils.py` adapts vLLM’s [v0.31.0rc1 expert width selection](https://github.com/vllm-project/vllm/blob/ee09ef4a60bcf8bba3d8cd2e32e584a460c0c459/vllm/model_executor/models/gemma4.py), release-specific global config reads and per-layer selection of KV heads and head dimensions. AISim represents one shape for each attention layer type. Copyright contributors to the vLLM project, the vLLM team, Google Inc. and the HuggingFace Inc. team. [v0.27.1 flat fields](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/gemma4.py), [v0.28.0rc1 per-layer configuration adapter](https://github.com/vllm-project/vllm/blob/cd6ae1e0a08845eb4e186ca7fdbb25cfc7008014/vllm/transformers_utils/configs/gemma4.py), [v0.32.0 per-layer attention](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/gemma4.py), [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/LICENSE).
+
+The sparse MLA cache rules in `src/aisim_core/sdk/memory/kv_cache.py` adapt the [v0.33.0 sparse attention dtype selection](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/attention/mla_attention.py), the [DeepSeek V3.2 BF16 override](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/config.py), the [SM120 automatic cache format introduced in v0.24.0rc1](https://github.com/vllm-project/vllm/blob/7b3d595eb197d714052ce296cc8b124f0dc8af31/vllm/model_executor/layers/attention/mla_attention.py) and the GLM override [introduced in v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/config.py) to determine the rank-local transfer format. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
+
+The selected decoder adapts vLLM's [per-tensor validation in v0.14.0](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [per-head validation in v0.15.0rc1](https://github.com/vllm-project/vllm/blob/58996f3589434d99c320e6ee2460a231135f9641/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [NVFP4 dtype in v0.20.0rc1](https://github.com/vllm-project/vllm/blob/5a532c7e0b8b07d9715e64e3ca3546d7b9e5b35a/vllm/config/cache.py), [sparse index allocation in v0.24.0rc1](https://github.com/vllm-project/vllm/blob/7b3d595eb197d714052ce296cc8b124f0dc8af31/vllm/model_executor/models/deepseek_v2.py) and [FP8 block refinement in v0.29.0rc1](https://github.com/vllm-project/vllm/blob/33898f832c53c3e98999e0ec2c689f61ee92a9bc/vllm/model_executor/layers/fused_moe/oracle/fp8.py) to estimate storage without instantiating the runtime. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
+
+The native expert models and config-only reader in `src/aisim_core/sdk/models/`, `src/aisim_core/sdk/memory/kv_cache.py` and `src/aisim_core/sdk/utils.py` adapt vLLM’s [0.28.0 FP8 alignment checks](https://github.com/vllm-project/vllm/blob/2cf0a6915ce544dc493a0990f2ea38d81601128a/vllm/model_executor/layers/quantization/fp8.py), [0.33.0 Triton expert selection](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/fused_moe/experts/triton_moe.py) and [CUDA FP8 capability](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/platforms/cuda.py). The Gemma 4 model follows the [per-rank attention constructor](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/gemma4.py) and [initialized text window](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/gemma4/configuration_gemma4.py). The SGLang cache reader follows its [0.5.23 text execution dtype](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/configs/model_config.py). Modified for AISim. Copyright contributors to the vLLM project, the Hugging Face team and the SGLang team. Licensed under Apache-2.0.
+
+The scheduler-capacity bound in `src/aisim_core/sdk/memory/kv_cache.py` adapts and modifies the uniform-page grouping in vLLM’s `_get_kv_cache_groups_uniform_page_size`. AISim uses the physical row width and number of padded groups to bound independent cold requests, including one reserved row. The source functions are in [v0.14.0 `vllm/v1/core/kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/core/kv_cache_utils.py), [v0.31.0 `kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_utils.py), [v0.32.0 `kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_utils.py) and [v0.33.0 `vllm/v1/core/kv_cache_planning.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_planning.py). Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
+
+Selected synchronous MTP scheduling, uniform full-attention KV allocation,
+host-offload behaviors, and the async engine's CPU-tier load polling in the
+following repository-root paths are adapted and modified from vLLM `v0.32.0` at
+commit
 `5df63a7203cdb9328d824a27b682e77c7b9928be`:
 
 - `crates/core/src/engine/cache/vllm_block_pool.rs`
@@ -482,9 +566,10 @@ modified from vLLM `v0.32.0` at commit
 - `crates/core/src/engine/scheduler/vllm/tests.rs`
 - `crates/core/src/engine/scheduler/vllm/mtp_offload_tests.rs`
 - `crates/core/src/engine/scheduler/vllm/native_mtp_tests.rs`
-- `docs/replay/engine/kv-cache.md` (MTP with host offload)
+- `docs/replay/engine/kv-cache.md` (MTP with host offload; CPU-tier loads)
 - `docs/replay/engine/speculation.md` (MTP with host offload)
 - `docs/replay/features.md` (MTP/G2 composition boundaries)
+- `docs/replay/engine/workers.md` (CPU-tier loads)
 
 Upstream source and regression scenarios:
 
@@ -495,6 +580,13 @@ Upstream source and regression scenarios:
 - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 - https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/v1/kv_connector/unit/offloading_connector/test_scheduler.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/core.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/model_runner.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/kv_connector.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_offload/cpu/gpu_worker.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/simple_kv_offload/copy_backend.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/simple_kv_offload/manager.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/simple_kv_offload/worker.py
 
 Copyright contributors to the vLLM project.
 
@@ -534,6 +626,7 @@ identify the modified source material.
 
 The repository-root files `crates/core/src/engine/scheduler/vllm/core.rs`,
 `crates/core/src/engine/kv_manager/{state_cache_manager,vllm_backend}.rs`,
+`crates/core/src/engine/kv_manager/state_cache_manager/align.rs`,
 `crates/core/src/engine/cache/vllm_block_pool.rs`,
 `crates/core/src/engine/kv_manager/g1_manager.rs`,
 and `crates/core/src/engine/kv_manager/state_cache_tests.rs` adapt the align-mode
@@ -593,6 +686,217 @@ These are modified Rust and Python simulations of the behavior: a retained
 boundary is one whole-state copy, and no upstream source file is vendored.
 
 
+The repository-root files `crates/core/src/engine/kv_manager/grouped_prefix.rs`,
+`crates/core/src/engine/kv_manager/state_cache_manager.rs`,
+`crates/core/src/engine/kv_manager/state_cache_manager/{align,grouped}.rs`,
+`crates/core/src/engine/kv_manager/grouped_prefix_tests.rs` (its test module,
+with cases ported from the upstream tests) and
+`crates/core/src/engine/kv_manager/grouped.rs` adapt rules of vLLM v0.31.0,
+immutable commit `db9527a46873454610df6dbedf79a36d6bf1a7f6`, of vLLM
+v0.32.0, immutable commit `5df63a7203cdb9328d824a27b682e77c7b9928be`, and of
+vLLM v0.33.0, immutable commit `4ba787ec9959e566d3b587a796dff07673324da5`.
+From `kv_cache_coordinator.py`, `block_pool.py` and
+`single_type_kv_cache_manager.py`, the block mode of `grouped.rs` adapts the one
+block pool of all groups, the capacity cost of a cached hit block that leaves
+the free queue and the tail-first free order of a request's cached blocks.
+The state cache manager and its grouped module adapt the state block lifecycle
+in `single_type_kv_cache_manager.py`: the running block, a hit block, the previous
+running block, partial-hit copy sources and destinations, and the prefill
+checkpoint block of v0.32.0. The grouped module models when each state key
+becomes visible and which positions to search for a reusable state.
+In `grouped_prefix.rs`, one rule table keyed by the vLLM version holds the three
+rows. The v0.33.0 row follows the rules of v0.32.0, which the listed v0.33.0
+files keep for a cache without speculative decoding.
+From `kv_cache_coordinator.py`, `grouped_prefix.rs` adapts the hybrid cache-hit
+lookup over the spec groups, the hit alignment, the scheduler block, the pinning
+of the hit blocks before an allocation and the release of the groups in group
+order. From `single_type_kv_cache_manager.py`, it adapts the hit rules of each
+attention group type, the copy of an attention hit that ends inside a block
+and the cached partial-tail entry. From `kv_cache_manager.py`, it adapts the hit cap,
+the junction of a hit, the whole-prompt block count of an admission and the
+release of the skipped blocks before an allocation. From `sched/scheduler.py`,
+the state cache manager adapts the release of a copied hit block at the end of
+its step. Its align module adapts the prefill split and retention boundaries,
+including the checkpoint branch of v0.32.0 and the checkpoint position and
+validity tests in `kv_cache_interface.py`. The grouped coordinator adapts the
+admission cap of a sliding-window group from that same interface.
+From `block_pool.py`, it adapts the lookup of one spec group and the free order
+of cached blocks. From `kv_cache_utils.py`, it adapts the rule that the hash
+block divides the block of every prefix-cacheable group. From `engine/core.py`,
+it adapts the block of the align split, which is the smallest block of the
+prefix-cacheable groups. From `config/vllm.py`, it adapts the bound on in-flight
+tokens that the admission cap uses. The test module ports cases from the
+upstream tests listed below.
+From v0.31.0 and v0.32.0, `crates/core/src/engine/kv_manager/vllm_backend.rs`
+adapts, from `kv_cache_manager.py`, the whole-prompt admission cost of
+`allocate_slots`, its test of the first chunk before the hit blocks are
+pinned and the prefill end of a request that resumes after a preemption, and
+`grouped_prefix.rs` counts the blocks of that first chunk.
+`crates/core/src/engine/scheduler/vllm/policy.rs` adapts the whole-prompt test
+of `allocate_slots` and, from `sched/scheduler.py`, the token budget of a prompt
+without chunked prefill and the stop of the waiting loop at a request that does
+not fit, whose hit is searched again at the next step.
+`crates/core/src/engine/scheduler/vllm/core.rs` adapts, from
+`sched/scheduler.py`, the point where the copied hit blocks of a scheduling
+pass are released: after the waiting loop, at the end of the pass.
+`crates/core/src/engine/scheduler/vllm/grouped_tests.rs` holds the scheduler
+tests of these rules.
+`crates/core/src/engine/config.rs` and `grouped_prefix.rs` adapt the startup
+check of `kv_cache_utils.py` that the pool holds one request of `max_model_len`
+tokens, with the size of each group from `kv_cache_interface.py`, summed per
+group.
+In v0.33.0 that check is in `kv_cache_planning.py`. `config.rs` also refuses
+`prefill_schedule_interval` above 1 on the v0.33.0 row, because
+`sched/scheduler.py` of v0.33.0 applies that interval without data parallelism
+and the simulation does not.
+From `sched/scheduler.py` and `kv_cache_interface.py`, `grouped_prefix.rs` also
+adapts the rule that only a rank with a Mamba layer in align mode splits its
+prefill.
+`crates/core/src/engine/scheduler/vllm/core.rs` and `vllm_backend.rs` adapt the
+release of the skipped blocks of a completed source.
+
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_coordinator.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/kv_cache_interface.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_utils.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/block_pool.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/engine/core.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/config/vllm.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_coordinator.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_cache_interface.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_utils.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/block_pool.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/core.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/tests/v1/core/test_mamba_align_chunk_split.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_coordinator.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/kv_cache_interface.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_utils.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_planning.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/block_pool.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/engine/core.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/config/vllm.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/LICENSE
+https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/LICENSE
+https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE
+
+These are modified Rust simulation adaptations, restricted to no speculative
+decoding, no EAGLE and the default retention only. The identified upstream
+revisions have no root NOTICE file. The
+repository's Apache-2.0 LICENSE supplies the license text; no upstream source
+file is vendored.
+
+
+The repository-root file `crates/core/src/engine/kv_manager/grouped_transfer.rs`
+adapts the P/D transfer rules of vLLM's NIXL connector and KV cache manager
+from vLLM v0.31.0, immutable commit `db9527a46873454610df6dbedf79a36d6bf1a7f6`,
+and from vLLM v0.32.0, immutable commit
+`5df63a7203cdb9328d824a27b682e77c7b9928be`: the block clip of each cache
+group, the whole-block reads of a full-attention group, the in-window block
+count of a decode rank for a sliding-window group, the prefill backoff and
+truncation, the blocks that a decode rank pulls, the state pairing and the
+copy on each TP rank. The rules count the same blocks in both versions and
+take the bytes that the connector reads for one block of each group from the
+profile, so one set of rules covers both.
+`crates/core/src/engine/scheduler/vllm/grouped_tests.rs` holds the scheduler
+tests of these rules.
+
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/tp_mapping.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/single_type_kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/kv_cache_interface.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/tp_mapping.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/utils.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py
+- https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_cache_interface.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/LICENSE
+https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/LICENSE
+
+This is a modified Rust simulation adaptation, restricted to no speculative
+decoding, no HiSparse, no bounded replay window and no `all` Mamba cache mode.
+No upstream method body is copied. The identified upstream revisions have no
+root NOTICE file. The repository's Apache-2.0 LICENSE supplies the license
+text, and no upstream source file is vendored.
+
+
+The repository-root file
+`python/aisim/collector/fpm_forward/runtime_observations.py` adapts the region
+rule of vLLM's NIXL connector from vLLM v0.33.0, immutable commit
+`4ba787ec9959e566d3b587a796dff07673324da5`: the regions that the connector
+registers for the layers of a model with Mamba layers and a ring, the group ID
+of a shared region, the SSM and scratch marks, and the regions that one block
+of each cache group reads. The runtime probe import computes the
+`transfer_bytes_per_block` of each cache group from them.
+`python/aisim/tests/unit/collector/test_runtime_observations.py` holds the
+tests of this rule.
+
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/ssm_conv_transfer_utils.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/worker/utils.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE
+
+This is a modified Python adaptation, restricted to storage of whole block
+rows, MLA attention layers, Mamba groups of two or more layers and a ring. No
+upstream method body is copied. The identified upstream revision has no root
+NOTICE file. The repository's Apache-2.0 LICENSE supplies the license text, and
+no upstream source file is vendored.
+
+
+The repository-root file `python/aisim/collector/fpm_forward/glm53flash_points.py`
+adapts rules of vLLM v0.33.0, immutable commit
+`4ba787ec9959e566d3b587a796dff07673324da5`, for a Mamba cache in align mode
+with prefix caching. From `sched/scheduler.py`, `glm_align_stop` adapts the
+stops of the last prefill chunk: the last cacheable block boundary and, for a
+start inside a block, the next block boundary. From `kv_cache_interface.py`,
+`glm_align_stop` adapts the position of the prefill checkpoint and the validity
+test of a checkpoint inside the chunk, and `glm_point_blocks` adapts the one
+block of a ring group. From `single_type_kv_cache_manager.py`,
+`glm_point_blocks` adapts the blocks that a request holds in a Mamba group when
+it is admitted: its running block, the cached block of its prefix and the
+checkpoint block. The planner generates the GLM-5.3-Flash point list with these
+rules. `_glm_align_stop` in
+`python/aisim/collector/fpm_forward/runtime/glm53flash/glm53flash_prefix_scheduler.py`
+holds the same adaptation of the chunk stops and of the checkpoint test. The
+producer refuses a prefill point that vLLM would split.
+
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/kv_cache_interface.py
+- https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/single_type_kv_cache_manager.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE
+
+This is a modified Python adaptation, restricted to no EAGLE, no speculative
+blocks, no hash lookahead tokens, no partial hash hits, no shared-prefix
+junction stop and no async scheduling. No upstream method body is copied. The identified upstream
+revision has no root NOTICE file. The repository's Apache-2.0 LICENSE supplies
+the license text, and no upstream source file is vendored.
+
+
 The inference-mode scope and MSA query-position metadata integration in
 `collector/vllm/collect_mla_module.py` and
 `collector/vllm/collect_msa_module.py` are adapted (modified) from serving
@@ -609,6 +913,21 @@ https://github.com/vllm-project/vllm/tree/dd10e03f95f94edbea1975c67ace3a35ec9a8a
 Copyright contributors to the vLLM project. Licensed under Apache-2.0;
 modifications adapt the serving contracts to synthetic collector batches.
 
+The capture-dependent DSA choices of `_dsa_serving_capture_parity` in
+`collector/vllm/collect_mla_module.py` are adapted (modified) from vLLM
+`v0.32.0` at commit `5df63a7203cdb9328d824a27b682e77c7b9928be`:
+
+- [`vllm/models/deepseek_v32/attention.py`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/models/deepseek_v32/attention.py)
+  (`_should_prepare_mqa_query`: when the W_UK BMM and the MQA query quantization run).
+- [`vllm/model_executor/layers/sparse_attn_indexer.py`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/layers/sparse_attn_indexer.py)
+  (the dense-MHA early return of `sparse_attn_indexer`).
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/LICENSE
+
+Both predicates are modified: the CUDA-stream capture term is replaced by
+whether serving captures a step of that size. No upstream file is vendored.
+
 
 The independently written Rust deferred-queue and post-lookup-touch behavior in
 `crates/core/src/engine/scheduler/vllm/{core,host_offload}.rs`
@@ -620,6 +939,51 @@ The upstream project is copyright contributors to the vLLM project and licensed
 under Apache-2.0. These repository-root-relative files adapt behavioral contracts;
 no upstream method bodies are copied. The Rust implementation and fixtures are
 modified for simulation and do not reproduce native filesystem timing.
+
+The KVCR model in these repository-root files is an independently written,
+modified Rust simulation adaptation of behavioral contracts of vLLM and KVCR:
+
+- `crates/core/src/engine/kvcr.rs`
+- `crates/core/src/engine/scheduler/vllm/kvcr.rs`
+- `crates/core/src/engine/scheduler/vllm/kvcr_g3.rs`
+- the KVCR call sites in `crates/core/src/engine/scheduler/vllm/host_offload.rs`
+- their tests in those files and in `crates/core/tests/kvcr_replay.rs`
+- the KVCR sections of `docs/replay/engine/kv-cache.md`
+
+vLLM at commit `68e478651a20e3d23bf939912c38883d511ac3ee`:
+
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/v1/kv_offload/tiering/kvcr/manager.py
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/v1/kv_offload/tiering/manager.py
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/v1/kv_offload/base.py
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/v1/kv_offload/cpu/manager.py
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/v1/kv_offload/cpu/policies/lru.py
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+- https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/68e478651a20e3d23bf939912c38883d511ac3ee/LICENSE
+
+KVCR at commit `ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71`:
+
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/runtime/core.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/runtime/policy_runtime.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/policy.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/backends/local_dram.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/backends/local_dram_pools.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/backends/local_disk.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/backends/remote_fw_dram.py
+- https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/src/kvcr/backends/remote_sources.py
+
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. Licensed under Apache-2.0:
+https://github.com/ai-dynamo/kvcr/blob/ca61ea0cb1cdbaa86dc6b33ab9007be3e9276f71/LICENSE
+
+No upstream method bodies or test fixtures are copied. The adaptation models
+which blocks a rank pulls from a hinted peer and when the pull starts and
+lands, which blocks KVCR-owned memory stores, evicts and promotes, the order
+its LRU and FIFO policies keep, and how long each operation protects the
+blocks it reads. With `kvcr.g3` it also models which blocks that
+memory writes to KVCR's disk tier and reads back, what a write and a read hold
+meanwhile, and the order the disk tier keeps.
 
 The `offloading_v0_32` and `simple_cpu_v0_32` G2 connector profiles in
 repository-root files `crates/core/src/engine/host_offload/tier.rs` and
@@ -1367,6 +1731,16 @@ c. If you institute litigation or other proceedings against Meta or any entity (
 
 ## Hugging Face Transformers
 
+The GPT-OSS window size and alternating attention counts in `src/aisim_core/sdk/memory/kv_cache.py` derive from Transformers v5.24.0 when the exported config omits its defaults. Copyright 2025 The HuggingFace Team. [GPT-OSS configuration](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/gpt_oss/configuration_gpt_oss.py), [Apache License, Version 2.0](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/LICENSE).
+
+The selected text decoder in `src/aisim_core/sdk/memory/kv_cache.py` and the Gemma4 parser in `src/aisim_core/sdk/utils.py` adapt cache head dimensions, KV head counts, routed expert counts and intermediate widths, Qwen3 attention layouts, and Gemma4 global K/V heads and effective sliding windows from [Transformers v5.24.0](https://github.com/huggingface/transformers/tree/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models), including the [Gemma3 sliding-window pattern](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/gemma3/configuration_gemma3.py). The upstream paths are `src/transformers/models/<model>/configuration_<model>.py` for `deepseek_v3`, `gemma3`, `gemma4`, `glm4_moe`, `gpt_oss`, `llama`, `llama4`, `minimax_m2`, `mistral`, `mixtral`, `qwen2`, `qwen2_moe`, `qwen3`, `qwen3_moe`, `qwen3_vl` and `qwen3_vl_moe`. The individual files identify Mistral AI, Mixtral AI and HuggingFace Inc. (2023), the Qwen team, Alibaba Group and HuggingFace Inc. (2024), bzantium, Google Inc., the Qwen Team, the LLAMA4 team, the MiniMax AI Team, ZhipuAI Inc. and HuggingFace Inc. (2025), and the HuggingFace Team (2026) as copyright holders. Licensed under the [Apache License, Version 2.0](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/LICENSE).
+
+The selected decoder geometry in `src/aisim_core/sdk/memory/kv_cache.py` also adapts the [Qwen3 constructor](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen3/configuration_qwen3.py) and [DeepSeek-V3 constructor](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/deepseek_v3/configuration_deepseek_v3.py) for dense FFN and MLA dimensions. Copyright 2024 the Qwen team, Alibaba Group and the HuggingFace Inc. team, and 2025 bzantium and the HuggingFace Inc. team. [Apache License, Version 2.0](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/LICENSE).
+
+The Gemma 4 release checks in `src/aisim_core/sdk/utils.py` adapt the rules for Gemma4TextConfig defaults, global attribute access, removing redundant per-layer overrides, and resolving or serializing individual Gemma attention layers. Copyright 2026 the HuggingFace Team and NVIDIA CORPORATION. [Transformers v5.14.1 heterogeneous configuration](https://github.com/huggingface/transformers/blob/a08ace4bbd97e721c98751deec37d87b026acadc/src/transformers/integrations/heterogeneity/configuration_utils.py), [v5.19.0 Gemma 4 configuration](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/gemma4/configuration_gemma4.py), [inherited configuration defaults](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/configuration_utils.py), [Apache License, Version 2.0](https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/LICENSE). The inherited rotary attributes follow the Transformers [v5.16.1](https://github.com/huggingface/transformers/blob/93c8b7b485963a10800c91f55304db6be211c2bd/src/transformers/modeling_rope_utils.py) and [v5.17.0](https://github.com/huggingface/transformers/blob/856157a2f3e9594954310df18fdccc31ffddebe9/src/transformers/modeling_rope_utils.py) readers.
+
+The default sliding/full layer count in `src/aisim_core/sdk/memory/kv_cache.py` is derived from [`Gemma4TextConfig` in Transformers v5.24.0](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/gemma4/configuration_gemma4.py). AISim counts the periodic full layers and the required final full layer directly. Copyright 2026 the HuggingFace Team. Licensed under the [Apache License, Version 2.0](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/LICENSE).
+
 The `rotate_half` function in `collector/trtllm/collect_mla.py` is copied from
 `transformers.models.llama.modeling_llama.rotate_half` in the Hugging Face
 Transformers project at tag `v4.57.1`:
@@ -1650,6 +2024,11 @@ model weights or collection implementation are bundled in these directories.
 
 - Source: https://huggingface.co/datasets/nvidia/aisimulate-fpm-dataset/tree/dbfcdd9eb62ea733efbc3f0cbd78277f2960061a
 - Immutable revision: `dbfcdd9eb62ea733efbc3f0cbd78277f2960061a`.
+- Current location: https://huggingface.co/datasets/ai-dynamo/aisim-data. The
+  files moved there byte-identically (same SHA-256) from `data/<rest>` to
+  `data/fpm/<rest>`; each `hf_dataset.json` pins the `ai-dynamo/aisim-data`
+  commit and the `data/fpm/` paths. The source revision above and its old
+  paths remain resolvable in `nvidia/aisimulate-fpm-dataset`.
 - Original paths: configuration `manifest.json` files and `fpm/*.metadata.json`
   under `data/MiniMaxAI--MiniMax-M2.7/`, `data/deepseek-ai--DeepSeek-V4-Pro/`,
   `data/deepseek-ai--DeepSeek-V4-Flash-0731/`, `data/nvidia--GLM-5.2-NVFP4/`,
@@ -2087,89 +2466,20 @@ retain their raw JSONL request values, dependencies, hashes, and timestamps.
 See the adjacent fixture README and `agentx.json` manifest for the source,
 play identities, counts, and content checksum.
 
-## NVIDIA Dynamo CI handoff compatibility
+## NVIDIA Dynamo CI callback contract
 
-The exact-source rewrite in `scripts/performance/build_simulation_dynamo.py`
-is adapted and modified from NVIDIA Dynamo's `lib/mocker/src/common/handoff.rs`
-at commit `def3b79b15c266805540a678dd400aeb6ccada1d`:
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/common/handoff.rs
-
-Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
-Upstream license: https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/LICENSE
-The adaptation adds zero recurrent-state bytes to the legacy token-only DTO
-conversion for CI builds against the newer AISim handoff API. It preserves
-the upstream copyright header and marks the modified conversion in the output.
-
-## NVIDIA Dynamo CI struct-literal compatibility
-
-The exact-source rewrites in `scripts/performance/build_simulation_dynamo.py`
-and their regression fixtures in `tests/test_ci_workflow_contracts.py`
-are adapted and modified from NVIDIA Dynamo's
-`lib/mocker/src/grouped_scheduler/compatibility.rs` and
-`lib/mocker/src/replay/offline/extensions/kv_router/mod.rs`,
-`lib/mocker/src/replay/offline/entrypoints.rs`,
-`lib/mocker/src/replay/offline/extensions/kv_events/mod.rs`, and
-`lib/bindings/python/rust/llm/replay.rs` at commit
-`def3b79b15c266805540a678dd400aeb6ccada1d`:
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/grouped_scheduler/compatibility.rs
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/replay/offline/extensions/kv_router/mod.rs
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/replay/offline/entrypoints.rs
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/replay/offline/extensions/kv_events/mod.rs
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/bindings/python/rust/llm/replay.rs
-
-Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
-Upstream license: https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/LICENSE
-The adaptation adds `None` for new optional AISim fields to the native
-request and offline KV-router placement struct literals for CI builds against
-newer AISim APIs. It also sets an empty image list for the pinned text-only
-request when AISim requires `images: Vec<ImageSpec>`, rejecting image inputs
-instead of adding multimodal support to Dynamo's adapter. Both offline replay
-specifications disable the encoder pool; the Python binding's synthetic trace
-explicitly retains text-only traffic with `images: None`. The lifecycle conversion explicitly
-rejects host-loop TTFT milestones, which its legacy DTO cannot represent.
-The Weka import adapter retains the default recorded client when the AISim
-API adds the client selection field.
-It preserves the upstream copyright headers and marks each modification in the output.
-
-The replay compatibility rewrite in the same script adapts
-`lib/mocker/src/engine_adapter.rs` at that same immutable revision:
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/engine_adapter.rs
-Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-Licensed under Apache-2.0 as above. The modified adapter explicitly sets prefill
-context parallelism to 1 in four replay descriptors, preserving the pinned
-adapter's topology. It also disables the SGLang host loop and takes the vision
-cache capacity from the canonical SGLang default, preserving text-only behavior.
-Its upstream copyright header is retained and each modified literal is marked
-in the generated output.
-
-## NVIDIA Dynamo CI speculation compatibility
-
-The exact-source rewrite in `scripts/performance/build_simulation_dynamo.py`
-and its regression fixture in `tests/test_ci_workflow_contracts.py` are adapted
-and modified from NVIDIA Dynamo's
-`lib/bindings/python/rust/llm/ais_callback.rs` at commit
-`def3b79b15c266805540a678dd400aeb6ccada1d`:
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/bindings/python/rust/llm/ais_callback.rs
+The callback contract harness in `scripts/performance/check_dynamo_callback.py`
+compiles NVIDIA Dynamo's `lib/bindings/python/rust/llm/ais_callback.rs` at commit
+`df666fbc6284e540ea0f5cac613da7f992b1fc7b` with the real AISim core. It does not change the
+callback. It only appends the AISim contract tests to a temporary copy. Its
+minimal trait interfaces are adapted from `lib/mocker/src/common/perf_model.rs`
+and `lib/router/scheduler/src/prefill_load.rs` at the same immutable commit:
+https://github.com/ai-dynamo/dynamo/blob/df666fbc6284e540ea0f5cac613da7f992b1fc7b/lib/mocker/src/common/perf_model.rs
+https://github.com/ai-dynamo/dynamo/blob/df666fbc6284e540ea0f5cac613da7f992b1fc7b/lib/router/scheduler/src/prefill_load.rs
 
 Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
-Upstream license: https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/LICENSE
-The adaptation reads the serialized Ngram identity instead of the removed
-enum accessor, retaining legacy `nextn`, accepting disabled speculation, and
-rejecting other replay schemes.
-It preserves the upstream copyright header and marks the modified conversion
-in the output.
-
-The callback contract harness in `scripts/performance/check_dynamo_callback.py`
-compiles that entire adapted callback with the real AISim core. Its minimal
-trait interfaces are adapted from `lib/mocker/src/common/perf_model.rs` and
-`lib/kv-router/src/scheduling/prefill_load.rs` at the same immutable commit:
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/mocker/src/common/perf_model.rs
-https://github.com/ai-dynamo/dynamo/blob/def3b79b15c266805540a678dd400aeb6ccada1d/lib/kv-router/src/scheduling/prefill_load.rs
-
-These files carry the same NVIDIA copyright and Apache-2.0 license above.
+Upstream license: https://github.com/ai-dynamo/dynamo/blob/df666fbc6284e540ea0f5cac613da7f992b1fc7b/LICENSE
 The harness modifies their module placement to test the callback independently
 of the Dynamo scheduler; it does not replace callback or estimator behavior.
 
@@ -2472,8 +2782,9 @@ Copyright contributors to the vLLM project. Licensed under Apache-2.0.
 The full license text is reproduced in `LICENSE`.
 
 The same revision supplies the fine-grained MTP lookup and prefill-boundary
-behavior in repository-root `crates/core/src/engine/kv_manager/vllm_backend.rs`
-and `crates/core/src/engine/scheduler/vllm/core.rs`.
+behavior in repository-root `crates/core/src/engine/kv_manager/vllm_backend.rs`,
+`crates/core/src/engine/kv_manager/state_cache_manager/align.rs` and
+`crates/core/src/engine/scheduler/vllm/core.rs`.
 The source paths are `vllm/v1/core/single_type_kv_cache_manager.py`,
 `vllm/v1/core/kv_cache_coordinator.py`, `vllm/v1/core/kv_cache_manager.py`,
 `vllm/v1/core/sched/scheduler.py`, and `vllm/v1/kv_cache_interface.py`.
@@ -2486,7 +2797,8 @@ adapts `vllm/v1/core/kv_cache_utils.py` at that revision.
 ## vLLM Mamba2 prefill checkpoints and the EAGLE drop switch
 
 The internal prefill checkpoints in repository-root
-`crates/core/src/engine/kv_manager/{state_cache_manager,vllm_backend}.rs` and
+`crates/core/src/engine/kv_manager/{state_cache_manager,vllm_backend}.rs`,
+`crates/core/src/engine/kv_manager/state_cache_manager/align.rs` and
 `crates/core/src/engine/scheduler/vllm/core.rs`, the
 `disable_eagle_block_drop` switch, and the tests in
 `crates/core/src/engine/scheduler/vllm/hybrid_prefix_tests.rs` (which also cover
@@ -2503,3 +2815,41 @@ https://github.com/vllm-project/vllm/blob/43b4aaea3e40e20ef53ce2bfecfa1b72060bf2
 
 These are modified Rust simulation adaptations; no upstream source file is
 vendored.
+
+
+## SGLang extra-buffer hybrid prefix checkpoints
+
+Modified checkpoint ownership/tracking contracts in repository-root
+`crates/core/src/engine/cache/radix_cache.rs`, `engine/kv_manager/sglang_backend.rs`,
+`engine/scheduler/sglang/{config,core,decode,prefill,tests}.rs`, and their configuration
+plumbing (`engine/{config,mod}.rs`, `engine/common/protocols.rs`, `engine/scheduler/rank.rs`;
+all abbreviated engine paths are under `crates/core/src/`) derive from SGLang
+commit `94602c9c2b7cbdb8efd5c52802dac6a1c180089e`.
+Original paths under `python/sglang/srt/`: `mem_cache/{mamba_radix_cache,memory_pool}.py`,
+`runtime_context.py`, `managers/{schedule_batch,scheduler}.py`, and
+`managers/scheduler_components/batch_result_processor.py`.
+Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt
+Copyright 2023-2024 SGLang Team and contributors; `runtime_context.py` is
+Copyright 2023-2026 SGLang Team. Apache-2.0 (included in `LICENSE`).
+Upstream license: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE
+The simulation adaptation rejects state/KV eviction pressure; no upstream GPU
+allocator, production prompts, or external trace fixtures are included.
+
+## AIConfigurator PR #1613 migration
+
+The following repository-root paths contain modified adaptations of the
+AIConfigurator contribution at immutable commit `d1fe4661bca3af24daab50300f196f6d9ff75d1f`:
+
+- `docs/perf-model/extending.md` from
+  https://github.com/ai-dynamo/aiconfigurator/blob/d1fe4661bca3af24daab50300f196f6d9ff75d1f/docs/add_a_new_model.md
+- `python/aisim/src/aisim_core/sdk/operations/README.md` from
+  https://github.com/ai-dynamo/aiconfigurator/blob/d1fe4661bca3af24daab50300f196f6d9ff75d1f/docs/add_a_new_model.md
+
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+The contribution was submitted by xinjun.jiang. Licensed under Apache-2.0;
+the license text is included in the repository and Python distribution.
+Upstream license:
+https://github.com/ai-dynamo/aiconfigurator/blob/d1fe4661bca3af24daab50300f196f6d9ff75d1f/LICENSE
+
+Modified for AISim's current layout and contracts; source links are
+preserved beside the adapted content.

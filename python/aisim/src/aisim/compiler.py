@@ -33,6 +33,7 @@ from .config.engine import (
     HostWorkerPredictionConfig,
     VisionPredictionConfig,
     WorkerPredictionConfig,
+    fpm_profile_deployment,
     has_afd,
     is_afd_worker,
     resolve_block_size,
@@ -52,8 +53,20 @@ def prediction_to_replay_spec(
     *,
     adapter_specs: dict[str, AdapterReplaySpec] | None = None,
     execution_mode: str = "offline",
+    cpu_overhead_endpoint: str | None = None,
+    cpu_overhead_host_cpu: str | None = None,
 ) -> ReplaySpec:
-    """Compile one concrete public prediction config."""
+    """Compile one concrete public prediction config.
+
+    ``cpu_overhead_endpoint`` (for example ``"chat"``) opts in to the measured serving-path CPU overhead of the
+    pinned ``host-cost`` dataset (:mod:`aisim_core.host_cost.replay`) for offline token replay without adapters. It
+    fills ``engine.tokenization`` and ``engine.extra_cpu_overhead`` only where the config leaves them unset, and only
+    for a deployment that has been measured; there is no default for any other. ``cpu_overhead_host_cpu`` is the
+    serving nodes' host CPU model (for example ``"Intel(R) Xeon(R) Platinum 8559C"``) and is required with it: a
+    system name does not say which CPU its hosts have, and a measurement is used only on the CPU it was taken on.
+    """
+    if (cpu_overhead_endpoint is None) != (cpu_overhead_host_cpu is None):
+        raise ValueError("cpu_overhead_endpoint and cpu_overhead_host_cpu must be given together")
 
     if (
         config.engine.speculation is not None
@@ -73,6 +86,10 @@ def prediction_to_replay_spec(
     workload, concurrency = _traffic(config)
     deployment = _deployment(config.engine, workload=workload)
     deployment = _pin_estimator_version_aliases(deployment, config.engine)
+    if cpu_overhead_endpoint is not None and execution_mode == "offline" and not adapter_specs:
+        deployment = _apply_measured_cpu_overhead(
+            deployment, config.engine, cpu_overhead_endpoint, cpu_overhead_host_cpu
+        )
     metadata = dict(deployment.performance_model_metadata)
     for role, field in (
         ("aggregated", "agg_engine_args"),
@@ -258,6 +275,77 @@ def _tokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None
     }
 
 
+def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
+    extra = getattr(engine, "extra_cpu_overhead", None)
+    if extra is None or not extra.active:
+        return None
+    return {"base_ms": extra.base_ms, "per_input_token_ms": extra.per_input_token_us / 1000.0}
+
+
+def _apply_measured_cpu_overhead(
+    deployment: BackendDeploymentSpec, engine: EnginePredictionConfig, endpoint: str, host_cpu: str
+) -> BackendDeploymentSpec:
+    """Fill the CPU-overhead stages the config leaves unset from the measured data of this exact deployment."""
+    if engine.tokenization is not None and engine.extra_cpu_overhead is not None:
+        return deployment  # the caller set both; caller-set fields always win
+    if has_afd(engine.workers) or engine.workers.encoder is not None:
+        return deployment
+    worker = engine.workers.aggregated if engine.mode == "aggregated" else engine.workers.prefill
+    if worker is None or worker.frontend is not None or worker.host_profile is not None:
+        return deployment  # an SGLang frontend stage already prices the request path
+    system = worker.hardware or engine.hardware
+    version = deployment.backend_version
+    if not version or version in {"current", "previous", "next"}:
+        if worker.timing.type != "default":
+            # A self-contained timing model reads no performance data, so it has no version to key a measurement by
+            # (and resolving one would compose the default operation tables). Set ``engine.backend_version``.
+            return deployment
+        # An omitted version is the documented ``current`` default; resolve it (and any alias the estimator did not
+        # pin) as the runtime does: the ``current`` slot, else the latest version under slotless roots.
+        from aisim_core.sdk.perf_database import get_latest_database_version, resolve_query_version
+
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        roots = list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths))
+        try:
+            version = (
+                get_latest_database_version(system, engine.backend, systems_paths=roots)
+                if version in {None, "", "current"}
+                else resolve_query_version(system, engine.backend, version, systems_paths=roots)
+            )
+        except ValueError:
+            version = None
+        if not version:
+            return deployment  # no version to resolve: nothing to key a measurement by
+    from aisim_core.host_cost.replay import measured_overhead
+
+    measured = measured_overhead(
+        backend=engine.backend,
+        backend_version=version,
+        endpoint=endpoint,
+        system=system,
+        host_cpu=host_cpu,
+        model=engine.model,
+    )
+    if measured is None:
+        return deployment
+    updates: dict[str, JSONValue] = {}
+    if engine.tokenization is None:
+        tokenization = measured.tokenization
+        updates["tokenization"] = {
+            "workers": tokenization["workers"],
+            "base_ms": tokenization["base_ms"],
+            "per_input_token_ms": tokenization["per_input_token_us"] / 1000.0,
+        }
+    if engine.extra_cpu_overhead is None and measured.extra_cpu_overhead is not None:
+        extra = measured.extra_cpu_overhead
+        updates["extra_cpu_overhead"] = {
+            "base_ms": extra["base_ms"],
+            "per_input_token_ms": extra["per_input_token_us"] / 1000.0,
+        }
+    return replace(deployment, **updates) if updates else deployment
+
+
 def _detokenization(engine: EnginePredictionConfig) -> dict[str, JSONValue] | None:
     detokenization = getattr(engine, "detokenization", None)
     if detokenization is None or not detokenization.active:
@@ -326,6 +414,7 @@ def _deployment(
         "backend": engine.backend,
         "backend_version": engine.backend_version or "",
         "tokenization": _tokenization(engine),
+        "extra_cpu_overhead": _extra_cpu_overhead(engine),
         "detokenization": _detokenization(engine),
     }
     if mode == "agg":
@@ -580,6 +669,14 @@ def _roles_with_afd_deployment(engine, *, workload):
                 else estimate_kv_bytes_per_token(
                     engine.model,
                     tp_size=worker.afd.tp_a,
+                    backend=engine.backend,
+                    backend_version=version,
+                    system=worker.afd.a_system or engine.hardware,
+                    systems_paths=list(
+                        resolve_systems_paths(
+                            (worker.timing.systems_paths if worker.timing else None) or engine.systems_paths
+                        )
+                    ),
                     pp_size=1,
                     moe_tp_size=1,
                     moe_ep_size=1,  # KV belongs to one A replica, independently of F-pool EP.
@@ -895,6 +992,12 @@ def _worker_engine_args(
     if capacity.type == "default" and memory_fraction is None:
         memory_fraction = 0.88 if backend == "sglang" else 0.9
     block_size = resolve_block_size(backend, cache.block_size)
+    chunk = worker.scheduler.chunked_prefill_size
+    if chunk is not None and chunk // parallel.attention_data < block_size:
+        raise ValueError(
+            f"workers.{role}.scheduler.chunked_prefill_size={chunk} must provide at least one "
+            f"block ({block_size} tokens) per attention_data rank ({parallel.attention_data})"
+        )
     payload: dict[str, JSONValue] = {
         "worker_type": role,
         "engine_type": backend,
@@ -911,6 +1014,8 @@ def _worker_engine_args(
         "enable_prefix_caching": cache.prefix_caching,
         "startup_time": worker.startup_seconds,
     }
+    if worker.wait_power_w is not None:
+        payload["wait_power_w"] = worker.wait_power_w
     if backend == "sglang" and role == "decode" and cache.decode_radix_cache:
         payload["sglang"] = {"disaggregation_decode_enable_radix_cache": True}
     if worker.scheduler.async_scheduling is not None:
@@ -957,6 +1062,18 @@ def _worker_engine_args(
         payload["max_model_len"] = effective_context_length
     if cache.prefix_match_unit is not None:
         payload["prefix_match_unit"] = cache.prefix_match_unit
+    deployment = (
+        fpm_profile_deployment(engine, worker, role)
+        if engine.fpm_profile is not None and cache.prefix_caching
+        else None
+    )
+    if deployment is not None and deployment.resources.cache_layout == "grouped":
+        # The rank hashes at the profile's hash_block_size_tokens and follows the grouped rules of the deployment's
+        # backend_version.
+        payload["prefix_match_unit"] = (
+            cache.prefix_match_unit or deployment.resources.runtime_memory.hash_block_size_tokens
+        )
+        payload["vllm_version"] = deployment.backend_version
     if cache.state_cache is not None:
         payload["state_cache"] = {"bytes_per_request": cache.state_cache.bytes_per_request}
         if (window := cache.state_cache.resolved_sliding_window()) is not None:
@@ -1129,6 +1246,11 @@ def _worker_engine_args(
                 frontend=worker.frontend,
             )
         )
+    if chunk is not None:
+        payload.setdefault("sglang", {}).update(
+            chunked_prefill_size=chunk,
+            max_prefill_tokens=worker.scheduler.max_batched_tokens,
+        )
     # After the host arguments, which replace the `sglang` entry.
     swa_prefix_tails = _swa_prefix_tails(engine, worker, role)
     if swa_prefix_tails is not None:
@@ -1143,6 +1265,8 @@ def _worker_engine_args(
         # Replay-only: the runner moves it to the decode pool's placement.
         payload["load_balance_method"] = worker.scheduler.load_balance_method
     if backend == "sglang":
+        if worker.scheduler.scheduler_select_time_ms:
+            payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms
         # SGLang chunks a prefill at `--chunked-prefill-size`, the public `max_batched_tokens`. Without it
         # the scheduler keeps its 8192 default, and a PD prefill or aggregate worker launched with a smaller
         # chunk is priced on passes several times larger than any it runs. Replay chunks whole pages,
@@ -1152,8 +1276,12 @@ def _worker_engine_args(
             sglang = payload.setdefault("sglang", {})
             assert isinstance(sglang, dict)
             sglang.setdefault("chunked_prefill_size", worker.scheduler.max_batched_tokens)
-        if isinstance(sglang, dict) and isinstance(chunk := sglang.get("chunked_prefill_size"), int):
-            sglang["chunked_prefill_size"] = max(block_size, chunk // block_size * block_size)
+        if (
+            isinstance(sglang, dict)
+            and chunk is None
+            and isinstance(fallback := sglang.get("chunked_prefill_size"), int)
+        ):
+            sglang["chunked_prefill_size"] = max(block_size, fallback // block_size * block_size)
     return payload
 
 
@@ -1209,6 +1337,7 @@ def _resolve_kv_bytes_per_token(
 ) -> int:
     if configured != "auto":
         return configured
+    paths = worker.timing.systems_paths or engine.systems_paths
     parallel = worker.parallelism
     return estimate_kv_bytes_per_token(
         engine.model,
@@ -1216,13 +1345,14 @@ def _resolve_kv_bytes_per_token(
         pp_size=parallel.pipeline,
         moe_tp_size=parallel.moe_tensor,
         moe_ep_size=parallel.moe_expert,
+        backend=engine.backend,
+        backend_version=engine.backend_version,
+        system=worker.hardware or engine.hardware,
+        **({"systems_paths": paths} if engine.fpm_profile is None else {}),
         **(
             {
                 "fpm_profile": engine.fpm_profile.model_dump(mode="json"),
                 "worker_type": role,
-                "system": worker.hardware or engine.hardware,
-                "backend": engine.backend,
-                "backend_version": engine.backend_version,
                 "attention_dp_size": parallel.attention_data,
             }
             if engine.fpm_profile is not None

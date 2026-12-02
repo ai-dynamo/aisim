@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextvars
+import fcntl
 import json
 import os
 import re
@@ -24,6 +26,8 @@ if TYPE_CHECKING:
 
 _RECOMMENDATION_NAME = re.compile(r"^[0-9]{4}\.yaml$")
 _COMPACT_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+_STRICT_COMPACT_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
+_INDENTED_JSON = json.JSONEncoder(indent=2, sort_keys=True)
 
 
 # Files a finished run leaves behind. Their presence means the directory holds
@@ -140,9 +144,9 @@ def _unfinished_run_leftovers(root: Path) -> dict[str, _Fingerprint] | None:
 def _clear_unfinished_run(root: Path, leftovers: dict[str, _Fingerprint]) -> None:
     """Remove the fingerprinted leftovers, stopping at the first file that changed.
 
-    Each file is checked again just before it is removed, and the runtime report
-    goes last, so a directory another process starts using keeps its evidence.
-    No output-directory lock exists yet; see the PR notes on the remaining race.
+    Runs under the output-directory lock. Each file is still checked again just
+    before it is removed, and the runtime report goes last, so a process that
+    writes without the lock (an older AISim, or anything else) keeps its evidence.
     """
 
     for name in sorted(leftovers, key=lambda item: item == _RUNTIME_REPORT):
@@ -164,6 +168,147 @@ def _clear_unfinished_run(root: Path, leftovers: dict[str, _Fingerprint]) -> Non
         raise ValueError(f"output directory {root} changed while AISim was preparing it; choose a new --output-dir")
 
 
+# One AISim run owns an output directory at a time. The lock is an advisory
+# flock on the directory itself, so it adds no file to the directory. It is
+# taken before the directory is inspected or cleaned. Inside an
+# ``OutputDirectoryOwnership`` scope (the CLI), it is held until the scope ends,
+# after the last report write; outside one, it covers preparation only.
+#
+# The supervisor hands its locked descriptor to its worker explicitly: the
+# worker inherits the open descriptor (``pass_fds``) and its number in
+# ``AISIM_OUTPUT_DIR_LOCK_FD``. Holding the same open file description, the
+# worker keeps the lock even if the supervisor exits first. A process that sees
+# the variable without the matching locked descriptor gets no exemption.
+OUTPUT_LOCK_FD_ENVIRONMENT = "AISIM_OUTPUT_DIR_LOCK_FD"
+_inherited_descriptor: int | None = None
+_owner: contextvars.ContextVar[OutputDirectoryOwnership | None] = contextvars.ContextVar(
+    "aisim_output_directory_owner", default=None
+)
+
+
+def adopt_inherited_output_lock() -> None:
+    """Take the supervisor's lock descriptor, if any, and hide it from grandchildren."""
+
+    global _inherited_descriptor
+    raw = os.environ.pop(OUTPUT_LOCK_FD_ENVIRONMENT, None)
+    if raw is None:
+        return
+    try:
+        descriptor = int(raw)
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            return
+        os.set_inheritable(descriptor, False)
+    except (ValueError, OSError):
+        return
+    _inherited_descriptor = descriptor
+
+
+def discard_inherited_output_lock() -> None:
+    """Close an adopted descriptor that no preparation claimed."""
+
+    global _inherited_descriptor
+    descriptor, _inherited_descriptor = _inherited_descriptor, None
+    if descriptor is not None:
+        os.close(descriptor)
+
+
+def _identity(status: os.stat_result) -> tuple[int, int]:
+    return status.st_dev, status.st_ino
+
+
+def _take_inherited(root: Path) -> int | None:
+    """Return the inherited descriptor when it is a held lock on ``root``."""
+
+    global _inherited_descriptor
+    descriptor = _inherited_descriptor
+    if descriptor is None:
+        return None
+    try:
+        if _identity(os.fstat(descriptor)) != _identity(os.stat(root)):
+            return None
+        # Re-locking our own open file description succeeds; any other holder fails.
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, BlockingIOError):
+        return None
+    _inherited_descriptor = None
+    return descriptor
+
+
+def _lock(root: Path) -> int:
+    descriptor = _take_inherited(root)
+    if descriptor is not None:
+        return descriptor
+    descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise ValueError(f"output path {root} is not a directory")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(
+                f"another AISim run is using output directory {root}; "
+                "wait for it to finish or choose a different --output-dir"
+            ) from exc
+        # The path must still name the locked directory.
+        if _identity(os.fstat(descriptor)) != _identity(os.stat(root)):
+            raise ValueError(f"output directory {root} was replaced while AISim was locking it")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+class OutputDirectoryOwnership:
+    """Run-scoped ownership of output-directory locks.
+
+    Locks taken by ``prepare_output_directory`` inside the scope are held until
+    it ends. Re-entry for the same directory within one scope reuses the lock.
+    A scope opened inside another (a command that runs ``predict`` in-process
+    on a directory it prepared) also reuses the enclosing scope's locks, which
+    stay owned by the enclosing scope. Any unrelated scope, in this process or
+    another, is refused.
+    """
+
+    def __init__(self) -> None:
+        self._held: dict[tuple[int, int], int] = {}
+        self._token: contextvars.Token | None = None
+        self._parent: OutputDirectoryOwnership | None = None
+
+    def __enter__(self) -> OutputDirectoryOwnership:
+        self._parent = _owner.get()
+        self._token = _owner.set(self)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self._token is not None:
+            _owner.reset(self._token)
+            self._token = None
+        self._parent = None
+        self.release()
+
+    def descriptor_for(self, root: str | Path) -> int | None:
+        """The held lock descriptor for ``root``, for handing to a worker."""
+
+        try:
+            descriptor = self._held.get(_identity(os.stat(root)))
+        except OSError:
+            return None
+        if descriptor is None and self._parent is not None:
+            return self._parent.descriptor_for(root)
+        return descriptor
+
+    def _holds(self, root: Path) -> bool:
+        return self.descriptor_for(root) is not None
+
+    def _keep(self, descriptor: int) -> None:
+        self._held[_identity(os.fstat(descriptor))] = descriptor
+
+    def release(self) -> None:
+        held, self._held = self._held, {}
+        for descriptor in held.values():
+            os.close(descriptor)
+
+
 def prepare_output_directory(path: str | Path, *, overwrite: bool) -> Path:
     """Create an output directory without deleting unrelated user files.
 
@@ -177,13 +322,34 @@ def prepare_output_directory(path: str | Path, *, overwrite: bool) -> Path:
     root = Path(path)
     if root.exists() and not root.is_dir():
         raise ValueError(f"output path {root} exists and is not a directory")
-    if root.exists() and any(root.iterdir()) and not overwrite:
+    root.mkdir(parents=True, exist_ok=True)
+    # Lock before inspecting, so no other run can write between the check and the cleanup.
+    owner = _owner.get()
+    if owner is not None and owner._holds(root):
+        descriptor = None
+    else:
+        descriptor = _lock(root)
+    try:
+        _prepare_locked(root, overwrite=overwrite)
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    if descriptor is not None:
+        if owner is not None:
+            owner._keep(descriptor)
+        else:
+            os.close(descriptor)
+    return root
+
+
+def _prepare_locked(root: Path, *, overwrite: bool) -> None:
+    if any(root.iterdir()) and not overwrite:
         leftovers = _unfinished_run_leftovers(root)
         if leftovers is None:
             raise ValueError(_non_empty_message(root))
         _clear_unfinished_run(root, leftovers)
         sys.stderr.write(f"aisim: reusing {root}: removed diagnostics left by a failed run\n")
-    root.mkdir(parents=True, exist_ok=True)
     if overwrite:
         for name in sorted(_KNOWN_FILES):
             target = root / name
@@ -194,7 +360,6 @@ def prepare_output_directory(path: str | Path, *, overwrite: bool) -> Path:
             for target in recommendations.iterdir():
                 if _RECOMMENDATION_NAME.fullmatch(target.name) and (target.is_file() or target.is_symlink()):
                     target.unlink()
-    return root
 
 
 def _non_empty_message(root: Path) -> str:
@@ -251,18 +416,44 @@ def _open_result(path: Path, *, exclusive: bool):
 
 def write_prediction_report(root: Path, report: dict[str, Any], *, exclusive: bool = False) -> Path:
     path = root / "prediction.json"
-    # json.dump writes the chunks json.dumps would join, so a large per-request
+    # The report is written in pieces, so a large per-request
     # report is never held as one string. A failed encoding leaves no report, as before.
     output = _open_result(path, exclusive=exclusive)
     identity = _file_identity(output)
     try:
         with output:
-            json.dump(report, output, indent=2, sort_keys=True)
+            _write_with_compact_rows(output, report, "\n")
             output.write("\n")
     except BaseException:
         _unlink_if_same(path, identity)
         raise
     return path
+
+
+def _write_with_compact_rows(output: TextIO, value: Any, newline: str) -> None:
+    """Write ``value`` as json.dump does with indent=2 and sorted keys, but each per-request row on one line.
+
+    json.dump encodes an indented document in Python, a chunk per token. A row goes through the C
+    encoder instead, as in requests.jsonl. ``newline`` is the line break at the depth of ``value``.
+    """
+
+    if not (isinstance(value, dict) and value and all(isinstance(key, str) for key in value)):
+        # Encoded JSON has no newline inside a string, so this only indents the value.
+        for chunk in _INDENTED_JSON.iterencode(value):
+            output.write(chunk.replace("\n", newline))
+        return
+    inner = newline + "  "
+    for index, key in enumerate(sorted(value)):
+        output.write(("," if index else "{") + inner + _INDENTED_JSON.encode(key) + ": ")
+        item = value[key]
+        if key == "per_request" and isinstance(item, list) and item:
+            for position, row in enumerate(item):
+                output.write(("," if position else "[") + inner + "  ")
+                output.write(_COMPACT_JSON.encode(row))
+            output.write(inner + "]")
+        else:
+            _write_with_compact_rows(output, item, inner)
+    output.write(newline + "}")
 
 
 def write_fpm_coverage(root: Path, coverage: dict[str, Any]) -> Path:
@@ -313,7 +504,8 @@ def write_telemetry(root: Path, telemetry: dict[str, Any], *, exclusive: bool = 
             with _open_result(path, exclusive=exclusive) as output:
                 created.append((path, _file_identity(output)))
                 for record in telemetry[stream]:
-                    json.dump(record, output, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    # One C-encoder call per row; json.dump walks the row in Python, one write per token.
+                    output.write(_STRICT_COMPACT_JSON.encode(record))
                     output.write("\n")
     except BaseException:
         for path, identity in created:
@@ -434,31 +626,6 @@ def format_prediction_stdout(
     return table
 
 
-def write_prediction_stdout(
-    output: TextIO,
-    summary: dict[str, Any],
-    output_format: str,
-    *,
-    details: dict[str, Any] | None = None,
-    power_diagnostics: dict[str, Any] | None = None,
-    diagnostics_top_n: int = 12,
-) -> None:
-    """Write format_prediction_stdout's text without building JSON output as one string."""
-
-    if output_format == "json":
-        _write_compact_json(output, _prediction_json_payload(summary, details, power_diagnostics))
-        return
-    output.write(
-        format_prediction_stdout(
-            summary,
-            output_format,
-            details=details,
-            power_diagnostics=power_diagnostics,
-            diagnostics_top_n=diagnostics_top_n,
-        )
-    )
-
-
 def _prediction_json_payload(
     summary: dict[str, Any],
     details: dict[str, Any] | None,
@@ -471,37 +638,6 @@ def _prediction_json_payload(
             **({"details": details} if details is not None else {}),
         }
     return summary if details is None else {"summary": summary, "details": details}
-
-
-def _write_compact_json(output: TextIO, value: Any, _enclosing: frozenset[int] = frozenset()) -> None:
-    """Write _COMPACT_JSON.encode(value) piecewise.
-
-    Objects are walked key by key and lists element by element, so a large
-    per-request list is never one string. Every leaf and list element goes
-    through the same encoder, keeping the bytes identical.
-    """
-
-    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
-        if id(value) in _enclosing:
-            raise ValueError("Circular reference detected")
-        enclosing = _enclosing | {id(value)}
-        output.write("{")
-        for index, key in enumerate(sorted(value)):
-            if index:
-                output.write(",")
-            output.write(_COMPACT_JSON.encode(key))
-            output.write(":")
-            _write_compact_json(output, value[key], enclosing)
-        output.write("}")
-    elif isinstance(value, list):
-        output.write("[")
-        for index, item in enumerate(value):
-            if index:
-                output.write(",")
-            output.write(_COMPACT_JSON.encode(item))
-        output.write("]")
-    else:
-        output.write(_COMPACT_JSON.encode(value))
 
 
 def format_recommendation_stdout(rows: list[dict[str, Any]], output_format: str) -> str:
