@@ -68,6 +68,10 @@ The first six methods take the names and call order of vLLM's
 | `make_stats` | After commands and passes |
 | `is_drained` | To decide whether the rank owns anything still |
 
+`schedule` receives `throttle_prefills`: true on the passes of an attention-DP
+group where `prefill_schedule_interval` asks ranks to defer new prefills. The
+replay only passes the flag; whether to honor it is the scheduler's decision.
+
 A simulated forward returns only a duration, which is known before the forward
 ends. A scheduler therefore decides a pass and its outputs in `schedule`,
 receives the duration in `resolve_pass`, and releases what the pass finished in
