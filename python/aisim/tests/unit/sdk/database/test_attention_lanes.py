@@ -243,11 +243,13 @@ def _route_lane_density_through_the_stub(monkeypatch):
     monkeypatch.setattr(_etv, "fetch_attention_lane_density", _fetch)
 
 
-def test_engine_spec_schema_version_includes_kimi_k31():
-    """The Kimi K3.1 layout follows AFD v30."""
+def test_engine_spec_schema_version_includes_kimi_k31_and_the_msa_architecture():
+    """Schema 31 adds the Kimi K3.1 DSA layout on top of AFD v30; schema 32
+    adds the MSA module's per-checkpoint architecture between ``scale_factor``
+    and ``num_heads``."""
     from aisim.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 31
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 32
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():

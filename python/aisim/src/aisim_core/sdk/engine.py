@@ -165,6 +165,10 @@ from aisim_core.sdk.rust_engine_step import (
 #   independent F-node width.
 # - 31 (Kimi K3.1 DSA): DsaModuleOp records the sparse attention backend and
 #   cache layout. Legacy JSON defaults apply; v30 binary specs require recompilation.
+# - 32 (MSA architecture identity): `MsaModuleOp` gained the checkpoint's own
+#   `architecture` between `scale_factor` and `num_heads` (positional bincode),
+#   so Qwen QSA rows resolve on their own identity instead of the hardcoded M3
+#   architecture.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 ENGINE_SPEC_SCHEMA_VERSION = aisim_core.engine_spec_schema_version()

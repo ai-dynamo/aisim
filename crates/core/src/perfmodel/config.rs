@@ -137,7 +137,12 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 // - 31 (Kimi K3.1 DSA): DsaModuleOp carries an optional explicit sparse
 //   attention backend/cache layout at its tail. JSON defaults preserve legacy
 //   operators; positional bincode payloads from v30 must be rejected.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
+// - 32 (MSA per-checkpoint architecture): `MsaModuleOp` gained the
+//   checkpoint's own `architecture` between `scale_factor` and `num_heads`
+//   (positional bincode), so a Qwen QSA row resolves on its own identity
+//   instead of the hardcoded M3 one. The serde default covers JSON only;
+//   schema-31 bincode payloads are rejected.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

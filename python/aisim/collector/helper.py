@@ -31,7 +31,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +45,12 @@ EXIT_CODE_RESTART = 10  # Exit code to indicate restart is needed
 # contain (registry-only op, or a stale shard plan). Distinct from argparse's 2 so a
 # scheduler can mark the shard terminal instead of retrying it.
 EXIT_CODE_OPS_NOT_IN_PLAN = 3
+# A measurement child exits with this when it could not durably persist a row:
+# the perf-log file, not the measured point, is broken, so the parent turns the
+# exit into a FatalCollectError and the op's remaining cases are dropped. The
+# child cannot raise the class across the process boundary, so the code is the
+# signal (see the MSA module collectors' subprocess entrypoints).
+EXIT_CODE_FATAL_PERSIST = 4
 PERF_TRANSACTION_FILENAME = ".perf-finalization.transaction.json"
 SIDECAR_TRANSACTION_FILENAME = ".collection_meta.transaction.json"
 SIDECAR_STAGING_FILENAME = ".collection_meta.pending.yaml"
@@ -63,7 +69,21 @@ class WorkerRestartSignal:
 WORKER_RESTART = WorkerRestartSignal()
 
 
-class PerfLogError(RuntimeError):
+class FatalCollectError(RuntimeError):
+    """A failure that makes every remaining task of the same collection fail.
+
+    Distinct from a point-scoped failure (an OOM, a shape the device cannot
+    run): the broken resource is shared by the whole op — a perf-log file whose
+    header is incompatible, an unowned inode, a parked ``.retained`` twin — so
+    re-entering it from the next queued case only repeats the same error and
+    burns one case setup per remaining point (C3.3 heal 2026-11-01 lost 15 min
+    of H200 per case to exactly this). The executor stops the collection when
+    this reaches it and leaves the never-dispatched points out of the failed
+    ledger, so a plain ``--resume`` queues them again.
+    """
+
+
+class PerfLogError(FatalCollectError):
     """A measured performance row could not be durably persisted.
 
     Persistence is part of task completion, so this exception must propagate to
@@ -96,9 +116,11 @@ def worker_heartbeat() -> None:
     global _WORKER_HEARTBEAT
     sink = _WORKER_HEARTBEAT
     if sink is None:
-        # collect.py imports this module as ``helper`` while the op modules import
-        # ``collector.helper``: two module objects, so a sink registered through
-        # one has to be found from the other.
+        # The two canonical spellings (``helper`` when ``collect.py`` runs from
+        # the collector directory, ``collector.helper`` from the package) share
+        # one module object -- see the alias block at the end of this file --
+        # so this scan only covers a copy loaded under a third name, such as a
+        # spec loader in tests.
         for name in ("helper", "collector.helper"):
             other = sys.modules.get(name)
             if other is not None and getattr(other, "_WORKER_HEARTBEAT", None) is not None:
@@ -454,6 +476,7 @@ def benchmark_with_power(
     explicit_graph_cleanup: bool = False,
     num_eager_warmups: int | None = None,
     min_warmup_seconds: float = 0.0,
+    capture_context: Callable[[], object] | None = None,
 ):
     """
     Context manager that handles warmup, graph capture, timing, and power monitoring.
@@ -488,6 +511,13 @@ def benchmark_with_power(
                          to ~30% slower for up to ~0.1 s: on B200 a 1-token MoE layer
                          timed 0.110 ms after 3 replay warmups, 0.084 ms (steady)
                          after ~0.1 s of them. Default 0 keeps the count-only warmup.
+        capture_context: Zero-argument callable returning a context manager that
+                         is entered around the graph capture only. Frameworks
+                         whose model code branches on a process-global capture
+                         flag (SGLang's ``model_capture_mode``) need that flag set
+                         while their kernels are captured, or they take their
+                         eager branch inside the capture and fail. Defaults to
+                         None, i.e. a bare capture.
 
     Yields:
         dict with keys:
@@ -583,10 +613,14 @@ def benchmark_with_power(
             g = graph_cls()
             if explicit_graph_cleanup:
                 original_stream = dev_mod.current_stream()
+            # Framework capture flags must be set for the capture itself, not for
+            # the surrounding benchmark: model code that branches on them would
+            # otherwise take the eager path inside a stream that cannot host it.
+            capture_scope = nullcontext() if capture_context is None else capture_context()
             try:
                 if explicit_graph_cleanup:
                     try:
-                        with graph_ctx(g):
+                        with capture_scope, graph_ctx(g):
                             for _ in range(repeat_n):
                                 kernel_func()
                     finally:
@@ -594,7 +628,7 @@ def benchmark_with_power(
                         # context restores the caller's current stream.
                         dev_mod.set_stream(original_stream)
                 else:
-                    with graph_ctx(g):
+                    with capture_scope, graph_ctx(g):
                         for _ in range(repeat_n):
                             kernel_func()
                 dev_mod.synchronize()
@@ -4661,3 +4695,20 @@ def get_device_str():
     elif torch.xpu.is_available():
         return "xpu"
     raise RuntimeError("No supported device (need CUDA or XPU)")
+
+
+# ``collector/helper.py`` is imported under two names: ``collector.helper`` by
+# the package modules (``collect.py`` under ``-m``, every op module), and plain
+# ``helper`` when ``collect.py`` runs as a script with ``collector/`` on
+# ``sys.path``. Two module objects would define two ``FatalCollectError``
+# classes and two sets of runtime state, so a ``PerfLogError`` raised through
+# one spelling would not be the ``FatalCollectError`` the executor checks.
+# Register whichever spelling loads first under both names; the second spelling
+# then resolves to this module instead of executing the file again.
+if __name__ in ("helper", "collector.helper"):
+    _helper_module = sys.modules[__name__]
+    sys.modules.setdefault("helper", _helper_module)
+    sys.modules.setdefault("collector.helper", _helper_module)
+    _collector_package = sys.modules.get("collector")
+    if _collector_package is not None:
+        _collector_package.helper = _helper_module
