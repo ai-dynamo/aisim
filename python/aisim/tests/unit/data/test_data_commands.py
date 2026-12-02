@@ -194,7 +194,7 @@ class FakeModelHub:
         return MODEL_SHA
 
     def read_file(self, repo, sha, filename):
-        self.calls.append(("read", repo, filename))
+        self.calls.append(("read", repo, sha, filename))
         if repo in self.denied:
             raise hf_model_files.HuggingFaceHTTPError(f"HTTP {self.denied[repo]} for {repo}", self.denied[repo])
         return b'{"architectures": ["LlamaForCausalLM"]}' if filename == "config.json" else None
@@ -962,9 +962,12 @@ def test_fetch_model_config_defaults_to_the_manifest_and_fails_only_for_unreacha
 def test_fetch_model_config_selects_models_and_a_revision(run):
     status, out, _ = run("fetch", "--category", "model-config", "--model", f"{ALPHA}, {BETA}")
     assert status == 0 and [e["model"] for e in json.loads(out)["models"]] == [ALPHA, BETA]
+    run.hub.calls.clear()
     status, out, _ = run("fetch", "--category", "model-config", "--model", ALPHA, "--revision", "e" * 40)
     entry = json.loads(out)["models"][0]
     assert status == 0 and entry["revision"] == "e" * 40 and ("resolve", ALPHA, "e" * 40) not in run.hub.calls
+    reads = [call for call in run.hub.calls if call[0] == "read"]
+    assert reads and all(call[1:3] == (ALPHA, "e" * 40) for call in reads)  # every file comes from that commit
     # A bundled model with an explicit revision is cached: the FPM profile reads its pinned config that way.
     status, out, _ = run("fetch", "--category", "model-config", "--model", BUNDLED, "--revision", "f" * 40)
     assert json.loads(out)["models"][0]["status"] == "fetched"
