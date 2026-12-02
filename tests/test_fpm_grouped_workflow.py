@@ -3503,7 +3503,8 @@ def test_aggregate_group_without_warm_support_preserves_cold_pd(grouped_case, mo
     assert [branch.deployment_mode for branch in branches] == ["disagg"]
 
 
-def test_warm_pd_search_checks_transfer_evidence_before_warm_filter(grouped_case):
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_warm_pd_search_checks_transfer_evidence_before_warm_filter(grouped_case, role):
     from aisim.sweeper.config import SearchSpace
 
     source, root = grouped_case
@@ -3512,7 +3513,7 @@ def test_warm_pd_search_checks_transfer_evidence_before_warm_filter(grouped_case
     del cold["runtime_memory"]["hash_block_size_tokens"]
     cold["runtime_memory"].update(enable_prefix_caching=False, mamba_cache_mode="none")
     del cold["cache_groups"][0]["transfer_bytes_per_block"]
-    search = {**_pd_search(profile, root), "prefill_enable_prefix_caching": True}
+    search = {**_pd_search(profile, root), f"{role}_enable_prefix_caching": True}
     with pytest.raises(ValueError, match="transfer_bytes_per_block"):
         SearchSpace.model_validate(search)
     pin = {"tp": 1, "attention_dp": 2, "moe_ep": 2}

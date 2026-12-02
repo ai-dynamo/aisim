@@ -290,6 +290,13 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
     domains = search_space.parallel_independent_by_mode.get(deployment_mode, {})
     bounds = search_space.parallel_independent_log_ranges_by_mode.get(deployment_mode, {})
     role_choices = {role: {_replica_from_dict(entry) for entry in entries} for role, entries in custom.items()}
+    mixed_modes = len(set(search_space.deployment_mode)) > 1
+    skip_transfer_errors = ()
+    if not (raw_pinned or custom):
+        if mixed_modes:
+            skip_transfer_errors = (GroupedTransferUnsupported,)
+        elif not (search_space.prefill_enable_prefix_caching or search_space.decode_enable_prefix_caching):
+            skip_transfer_errors = (GroupedTransferEvidenceError,)
 
     def replica_counts(role, shape, maximum, pinned):
         prefix = "" if role == "agg" else f"{role}_"
@@ -335,19 +342,11 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         if raw_pinned
         else None,
         require_pinned_pairs=bool(raw_pinned),
-        skip_transfer_errors=(
-            ()
-            if raw_pinned or custom
-            else (
-                GroupedTransferUnsupported
-                if len(set(search_space.deployment_mode)) > 1
-                else GroupedTransferEvidenceError,
-            )
-        ),
+        skip_transfer_errors=skip_transfer_errors,
         filter_warm_aggregate=(
             deployment_mode == "agg"
             and search_space.agg_enable_prefix_caching
-            and len(set(search_space.deployment_mode)) > 1
+            and mixed_modes
             and not (raw_pinned or custom)
         ),
         validate_grouped_role=validate_grouped_role,
