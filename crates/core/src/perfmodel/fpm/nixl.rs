@@ -92,11 +92,18 @@ fn bracketed_note(text: &str) -> bool {
     let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) else {
         return false;
     };
-    // An operator's label may include timestamps, build metadata, or issue numbers.
-    // JSON object, string and list syntax still identifies a malformed structured record.
-    label.chars().any(char::is_alphanumeric)
-        && !label.contains(['[', '{', '}', '"', ',', '\r', '\n'])
-        && serde_json::from_str::<Value>(label).is_err()
+    // The first unquoted word distinguishes a label such as "on-call, GPU 0" from
+    // an array starting with a JSON value. A date or build identifier is a whole word.
+    let first = label
+        .trim_start()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    !first.is_empty()
+        && !first.starts_with(['"', '[', '{', '}'])
+        && !label.contains(['\r', '\n'])
+        && label.chars().any(char::is_alphanumeric)
+        && serde_json::from_str::<serde::de::IgnoredAny>(first).is_err()
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
@@ -3739,6 +3746,8 @@ mod tests {
     fn runtime_provenance_distinguishes_operator_labels_from_json_structure() {
         for note in [
             "[on-call: GPU 0] manual capture",
+            "[on-call, GPU 0] manual capture",
+            "[operator (rack #2), retired] checked",
             "[v0.33.0+cuda] manual capture",
             "[#421] operator note",
             "[2026-12-01] manual capture",
@@ -3748,6 +3757,7 @@ mod tests {
         for corrupt in [
             "[1]",
             "[true] trailing",
+            "[true, interrupted] notes",
             "[1,] operator",
             r#"[{"runtime":"#,
             r#"["name"] trailing"#,

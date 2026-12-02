@@ -337,24 +337,30 @@ def runtime_probe_manifest(request: SupportRequest) -> dict[str, Any] | None:
     return _probe_provenance(runtime.provenance)
 
 
+def _invalid_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a JSON value")
+
+
 def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
     if not isinstance(provenance, str):
         return None
     text = provenance.lstrip(" \t\r\n").removeprefix("\ufeff")
     try:
-        value = json.loads(text, object_pairs_hook=_unique_object)
+        value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_invalid_json_constant)
     except ValueError as error:
         start = re.sub(r"^[\s\ufeff]+", "", provenance)
         if not start.startswith(("{", "[")):
             return None
-        # Operator labels allow punctuation, including timestamps, issue numbers and build metadata.
-        # Keep JSON strings, containers and separators on the structured-record error path.
-        label = re.match(r'^\[([^\[\]{}",\r\n]+)\](?:\s|$)', start)
+        # A comma or quote within an operator's unquoted label is ordinary text. An array starts
+        # with a JSON value, a string, or a container. A date or build identifier is a whole word.
+        label = re.match(r"^\[([^\]\r\n]+)\](?:\s|$)", start)
         if label and any(char.isalnum() for char in label[1]):
-            try:
-                json.loads(label[1])
-            except json.JSONDecodeError:
-                return None
+            first = re.split(r"[,\s]", label[1].lstrip(), maxsplit=1)[0]
+            if first and first[0] not in '"[{}':
+                try:
+                    json.loads(first, parse_int=str, parse_float=str, parse_constant=_invalid_json_constant)
+                except ValueError:
+                    return None
         raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
     if not isinstance(value, (dict, list)):
         return None
