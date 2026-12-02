@@ -1185,3 +1185,80 @@ def test_a_revision_is_named_only_by_a_whole_aisim_data_path_component():
         f"/cache/aisim-data-{SHA[:-1]}/systems",  # not a whole revision
     ):
         assert named(path) == [], path
+
+
+# The readers of ``aisim-eval/v1`` records in this repository do not look at the prediction path: a step record is an
+# ordinary ``fpm``-layer record to them. These tests run the writer's real output through each of them.
+
+
+def written_step_record(tmp_path, monkeypatch):
+    """Real scorer output through the writer command into a dataset root: ``(root, record file, record)``."""
+    systems = pytest.importorskip("aisim_core.data.systems")
+    scorer, shard, pairs, out = scored_cell(tmp_path, monkeypatch)
+    manifest = tmp_path / "aisim-manifest.json"
+    artifact = {**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}
+    manifest.write_text(json.dumps({**MANIFEST, "artifacts": [artifact]}))
+    pin = tmp_path / "op_latency_pin.json"
+    pin.write_bytes(PIN)
+    root = tmp_path / "dataset"
+    command = [
+        "--pairs", str(pairs), "--result", str(out), "--manifest", str(manifest), "--dataset-revision", SHA,
+        "--code-version", SHA, "--op-latency-pin", str(pin), "--root", str(root),
+        "--evaluator-revision", recorded_scorer_revision(json.loads(out.read_text())),
+        "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
+    ]  # fmt: skip
+    assert writer.main(command) == 0
+    (published,) = list(root.rglob("eval/**/*.json"))
+    return root, published, load_record(published)
+
+
+def test_the_catalog_reads_a_step_record_as_the_accuracy_of_its_fpm_cell(tmp_path, monkeypatch):
+    catalog = pytest.importorskip("aisim_core.data.catalog")
+    root, _, record = written_step_record(tmp_path, monkeypatch)
+    identity = record.truth.identity
+    assert (record.truth.layer, record.prediction.code_path, record.tier) == ("fpm", writer.CODE_PATH, "submitted")
+    rows = catalog.build_catalog(root, write=False)
+    key = ("fpm", identity.model, identity.hardware, identity.framework)
+    (row,) = [r for r in rows if (r.layer, r.model, r.hardware, r.framework) == key]
+    # nothing in the catalog tells the prediction path apart: the latest complete scored record is the cell's accuracy
+    assert (row.acc_record_id, row.acc_tier, row.acc_mape_pct) == (
+        record.record_id,
+        "submitted",
+        record.results.mape_pct,
+    )
+    assert row.acc_prediction_fingerprint == record.prediction.fingerprint and row.n_eval_records == 1
+    assert (row.status, row.stale_reason) == ("have", None)  # the record's spec is the packaged one
+    assert [r.acc_record_id for r in rows if r.acc_record_id is not None] == [record.record_id]  # no other cell moves
+
+
+def test_the_mirror_tree_check_accepts_a_step_record_and_refuses_a_changed_file(tmp_path, monkeypatch):
+    mirror = pytest.importorskip("aisim_core.data.mirror")
+    root, published, record = written_step_record(tmp_path, monkeypatch)
+
+    def eval_findings():
+        report = mirror.validate_tree(root, profile="mirror", allow_empty=True)
+        return report.eval_records, [f.code for f in report.errors if f.code.startswith("eval-")]
+
+    assert eval_findings() == (1, [])  # at its identity path, every artifact verifies, no competing successor
+    per_case = published.parent / record.findings[0].path
+    per_case.write_bytes(per_case.read_bytes() + b"x")
+    assert eval_findings() == (0, ["eval-record-invalid"])
+
+
+def test_a_step_record_is_promoted_only_with_all_its_files_and_the_configuration_it_evaluated(tmp_path, monkeypatch):
+    promote = pytest.importorskip("aisim_core.data.promote")
+    root, _, record = written_step_record(tmp_path, monkeypatch)
+    request = promote.PromotionRequest(
+        target_repo="ai-dynamo/aisim-data", source_commit="a" * 40, directories=["eval"], requested_by="test"
+    )
+    files = {p.relative_to(root).as_posix(): "0" * 64 for p in root.rglob("*") if p.is_file()}
+
+    def codes(selected):
+        plan = promote.PromotionPlan(request, files=dict(selected))
+        promote._check_closure(root, plan, {})
+        return sorted({f.code for f in plan.findings})
+
+    # the record names the configuration it evaluated, which has to be promoted with it (none is in this tree)
+    assert record.truth.configuration_ids and codes(files) == ["eval-truth-not-selected"]
+    without_tables = {name: digest for name, digest in files.items() if not name.endswith(".parquet")}
+    assert codes(without_tables) == ["closure", "eval-truth-not-selected"]  # a file the record points at is left out

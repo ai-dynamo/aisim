@@ -387,6 +387,20 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 
   A step record is `submitted` tier. This tool ships no predictor for `verify_record`, so step records are not
   verifier-compatible and stay out of the verify/attest flow. A `--manifest` that lists one artifact more than once is refused.
+- Readers of step records. A step record is an ordinary `aisim-eval/v1` record (`truth.layer` `fpm`,
+  `prediction.code_path` `op_model_step`, tier `submitted`, status `complete`): no reader in this repository looks at the
+  prediction path, so publishing one changes what these readers show for its cell, and the published step records are
+  read by them as well (`tests/fpm_accuracy/test_write_step_eval_records.py` runs the writer's real output through each of the first three).
+
+  | Reader | How it treats a step record |
+  |---|---|
+  | `aisim_core.data.catalog` (`build_catalog`, `Catalog`) | Reads every record under `eval/` into its (`fpm`, model, hardware, framework) cell. The cell's `acc_*` columns come from the latest complete record with a MAPE by `created_at`, whatever its prediction path, so a step record is the cell's accuracy (`acc_tier` `submitted`, `acc_record_id`, `acc_mape_pct`, `n_eval_records`) until a later record of any path replaces it. The cell is `stale` when the record's `spec_sha256` is not the packaged spec of its hardware. |
+  | `aisim_core.data.mirror.validate_tree` | The record sits at its identity path, each truth and finding artifact (the truth table and the per-case Parquet) verifies, and a superseding record is not of a lower tier. A changed file is `eval-record-invalid`. |
+  | `aisim_core.data.promote` | The closure needs every file the record names and the configuration it evaluated (`truth.configuration_ids`) in the same selection; internal to public promotion also needs the public label and approvals. |
+  | `aisim_core.data.validate` (PR validation) | Re-verification needs a predictor factory for the record; none is registered for `op_model_step` (`no_predictor` fails closed), so a step record is not attested `verified` there. |
+  | `aisim-benchmark-plan` (`plan_catalog.py`) | Counts only `verified` or `qualified` accuracy with a matching prediction fingerprint as reusable, so a cell that has only step records is listed under `evaluate_only`. |
+  | `aisim-benchmark-evaluate` (`check_eval_record.py`) | Without `--predictor` it loads the record, checks that its file name is its content hash and reports its `gpu_time` findings. |
+  | AISimLab (`aisimlab doctor --lint`, an external tool) | Lints the records against its producer conventions. |
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored
   the same shard under two labels (compared by the digest of the file, and by that of the decompressed rows where the
