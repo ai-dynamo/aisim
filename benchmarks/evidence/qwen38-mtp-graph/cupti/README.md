@@ -131,6 +131,7 @@ the measured cells are kept for the draft extend. The GB300 TP4/EP4 verify term 
 | `calibrate.py` | Rule 2 calibration table |
 | `famdiff.py` | Per-family exclusive time and framework kernels by name, CUPTI against nsys, for one phase (`PH`) |
 | `whatif_seed7.py`, `whatif_seed7.txt` | Seed-7 what-if of the GB300 TP4/EP4 cells on the bundle's scored pairs |
+| `fpm_verify_bs2.py` | Tracer-free GB300 TP1 target-verify time at batch 2 from the published FPM step capture (aisim-data 2315f835), against the CUPTI and nsys verify windows; output `gb300-tp1-2513385/fpm_verify_bs2.txt` |
 | `gb300-tp1-2513385/` | GB300 TP1 per-batch medians (`mtp`, `verify`), `calibration.md`, `RESULT.md`, `check.json`, the verify families against nsys 2484192 (`famdiff_verify_cupti_vs_nsys.txt`) |
 | `gb300-tp4-2514194/` | GB300 TP4/EP4 per-batch medians, `RESULT.md`, `check.json`, the draft framework kernels against B300 TP4/EP4 nsys 1744469 (`famdiff_draft_vs_b300tp4_nsys.txt`, `PH=draft`) |
 

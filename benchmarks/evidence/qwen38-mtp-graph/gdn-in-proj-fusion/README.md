@@ -53,6 +53,14 @@ pred' = pred - ba(bs) + in_proj(bs) x ba_SOL / in_proj_SOL (memory-bound growth 
   `bf16_gemm_dispatch` kernel at the same shape.
 - Prefill: SGLang also fuses at <= 1024 prefill tokens. The change applies the same switch to the context ops.
 
+## Step at the switch (after the change, c3340d4fb)
+`switch_step.py` prices `context_gdn_in_proj_gemm` for a one-request B200 TP2 prefill of 1023-1026 tokens on build
+c3340d4fb (op data 257447fc), and the two separate GEMMs from the same deployment with the switch turned off in-process.
+The merged GEMM is interpolated in N (no exact-width rows), so it is 1.12 ms per forward at 1024 tokens where the two
+GEMMs are 1.29 ms (ratio 0.87), and 1.37 ms at 1025 tokens, a +21.9 % step (`switch_step.txt`). Of that 0.25 ms step,
+0.17 ms is the merged GEMM's price below the two GEMMs at 1024 tokens and 0.08 ms the two GEMMs' own rise from 1024 to
+1025 tokens (`in_proj_qkvz` 1.116 to 1.192 ms).
+
 ## Files
 
 | File | Content |
@@ -60,6 +68,7 @@ pred' = pred - ba(bs) + in_proj(bs) x ba_SOL / in_proj_SOL (memory-bound growth 
 | `gemm_mech.py`, `run.sh` | Per verify pass: AISim's GEMM ops against the nsys GEMM kernels (name, count, us) |
 | `<point>-bs<bs>.txt` | Its output per cell: 447675 B200 TP1, 447676 B200 TP2/EP1, 447622 GB300 TP1, 447134 B300 TP1, 447141 B300 TP4/EP4, 447790 H200 TP2/EP2, 447796 H200 TP4/EP4 |
 | `whatif_ba.py`, `whatif_ba.txt` | Seed-7 what-if of the fused GEMM on the bundle's scored pairs (cell, MAPE and bias before and after, ba op at the commonest batch, pairs) |
+| `switch_step.py`, `switch_step.txt` | B200 TP2 `context_gdn_in_proj_gemm` at 1023-1026 prefill tokens, with and without the switch (build, op data pin and checkpoint config sha256 in the output) |
 
 The nsys captures, published step captures and scored pairs these scripts read are kept with the campaign evidence,
 not here.

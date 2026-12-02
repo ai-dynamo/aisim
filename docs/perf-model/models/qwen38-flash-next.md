@@ -295,7 +295,11 @@ above `in_proj_qkvz` alone, and near 1024 tokens at 0.75-0.91 of the two
 separate GEMMs, where SGLang's switch implies about 1. Every prediction
 therefore steps up at 1025 tokens: on B200 TP2 this operation is 1.12 ms per
 forward at 1024 tokens, where the two GEMMs would be 1.29 ms, and 1.37 ms at
-1025 tokens. The exact merged widths are in the collector's
+1025 tokens (one-request prefill at c3340d4fb on op data `257447fc`;
+[`switch_step.py`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.py),
+output in
+[`switch_step.txt`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.txt)).
+The exact merged widths are in the collector's
 `Qwen4ExpForConditionalGeneration` GEMM row (#1073) but not yet collected.
 
 ## GDN verification
