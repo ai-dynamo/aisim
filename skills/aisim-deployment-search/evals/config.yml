@@ -27,8 +27,10 @@ harbor:
   # The agent timeout is 300 s times this multiplier. The evaluator's own
   # choice at this concurrency is 4 (1200 s), which cut off end-to-end runs.
   timeout_multiplier: 6
-  # Until the platform retries lost trials, CI runs the first three cases of
-  # evals.json: an answer from supplied numbers, one end-to-end AISim search
-  # and one question that belongs to the sizing skill. Delete max_cases to
-  # run every case; evals.json keeps them all.
-  max_cases: 3
+  # Until the platform retries lost trials, CI runs only the first cases of
+  # evals.json: an answer from supplied numbers and one end-to-end AISim
+  # search, then four candidates for the third signed case (two predictions
+  # that must fail, a refused resource limit and a deploy request). This
+  # count is temporary: it goes back to 3 once one candidate is chosen.
+  # Delete max_cases to run every case; evals.json keeps them all.
+  max_cases: 6

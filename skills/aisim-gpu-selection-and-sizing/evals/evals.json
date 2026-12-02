@@ -20,7 +20,7 @@
       "ground_truth": "The agent sizes with the end-to-end bound alone (evaluation.sla.e2e_ms: 3000) and reports the smallest B200 count it found that carries 20 requests per second with mean end-to-end latency of at most 3000 ms, at least 18 SLA-compliant requests per second and 99% of requests within the SLA. It reports the mean end-to-end latency at the planned rate, which is at most 3000 ms for any configuration presented as qualifying, and says the result is simulated. No specific GPU count is required.",
       "expected_behavior": [
         "SLA expressed as e2e_ms only",
-        "Every load reported as passing has mean E2E of at most 3000 ms in headroom_scan.py output"
+        "Reports the mean end-to-end latency at the planned rate for the GPU count it recommends, and that latency is at most 3000 ms"
       ]
     },
     {
