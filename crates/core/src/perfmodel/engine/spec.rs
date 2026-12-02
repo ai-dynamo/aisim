@@ -993,6 +993,13 @@ pub(crate) mod tests {
                 tp_size: 4,
                 moe_ep_size: 4,
             }),
+            OpSpec::Qwen38MtpGraph(crate::operators::qwen38::Qwen38MtpGraphOp {
+                name: "draft_mtp_extend_glue".into(),
+                graph: "draft_extend".into(),
+                tp_size: 4,
+                nextn: 3,
+                fallback_kernels: 26,
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1053,6 +1060,7 @@ pub(crate) mod tests {
                 | OpSpec::Qwen38Ple(_)
                 | OpSpec::Qwen38Hc(_)
                 | OpSpec::Qwen38PrefillHost(_)
+                | OpSpec::Qwen38MtpGraph(_)
                 | OpSpec::TokenScale(_) => {}
             }
         }
@@ -1199,11 +1207,11 @@ pub(crate) mod tests {
                 .skip(51)
                 .map(index_of)
                 .collect::<Vec<_>>(),
-            vec![51, 52, 53, 54],
+            vec![51, 52, 53, 54, 55],
             "Qwen3.8 appended indices moved"
         );
         assert_eq!(
-            55,
+            56,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

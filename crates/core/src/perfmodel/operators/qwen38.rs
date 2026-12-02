@@ -303,11 +303,33 @@ impl Qwen38QsaOp {
         if batch == 0 || x == 0 {
             return Ok(PerformanceResult::zero());
         }
+        if let Some(attention_ms) = self.draft_attention_ms(db, batch) {
+            // The MTP draft decode's QSA: the projection GEMMs from the GEMM table
+            // plus an nsys-measured per-SKU op constant for the rest of the call.
+            let (qkv, out, _) = self.projection_values();
+            let gemm = |label: &str, n: f64, k: f64| {
+                GemmOp::new(
+                    format!("{}.{label}", self.name),
+                    n as u32,
+                    k as u32,
+                    self.projection_quant_mode,
+                )
+                .query(db, batch, None)
+                .map(|r| r.latency_ms)
+            };
+            let h = f64::from(self.hidden_size);
+            let latency = gemm("qkv_proj", qkv, h)? + gemm("o_proj", h, out)? + attention_ms;
+            return Ok(PerformanceResult::new(
+                latency * self.scale_factor,
+                Source::Estimated,
+            ));
+        }
         let measured = db.qwen38.query_qsa(self, batch, prefix, x, &|b, p, w| {
             Ok(self.sol(spec, b, p, w)?.latency_ms)
         })?;
-        // The MTP draft decode borrows the target decode rows, read at the
-        // indexer budget, and adds its selection lookup: report it as estimated.
+        // Without a measured draft cell the MTP draft decode borrows the target
+        // decode rows, read at the indexer budget: report it as estimated. Those
+        // rows still hold the indexer stage the draft skips, so they price it high.
         let borrowed = db.qwen38.borrows_target_rows(self)?;
         let source = if borrowed {
             Source::Estimated
@@ -315,50 +337,131 @@ impl Qwen38QsaOp {
             Source::Silicon
         };
         match measured {
-            Some(latency) => {
-                let lookup = if borrowed {
-                    self.draft_lookup_exposed_ms(db, batch)?
-                } else {
-                    0.0
-                };
-                Ok(PerformanceResult::new(
-                    (latency + lookup) * self.scale_factor,
-                    source,
-                ))
-            }
+            Some(latency) => Ok(PerformanceResult::new(latency * self.scale_factor, source)),
             None => miss(db, "QSA attention", analytical),
         }
     }
 }
 
 impl Qwen38QsaOp {
-    /// Exposed time of the MTP draft decode's selection lookup. In place of the
-    /// indexer the draft reads the selection its draft extend captured
-    /// (qwen_sparse_attn_backend.py `lookup_mtp_sparse_indices`,
-    /// `QSAMTPSharedSparseIndices.lookup`: two index gathers, dtype copies, the
-    /// tail add and compare, `where` and the tail write). These launch-bound
-    /// kernels, each at the system's constant memory-op latency, run on the
-    /// indexer's side stream while the main stream runs the q/k/v projection,
-    /// and the KV write waits for both; the part beyond the projection is
-    /// exposed. The borrowed target row covers the projection.
-    fn draft_lookup_exposed_ms(&self, db: &PerfDatabase, batch: u32) -> Result<f64, AicError> {
-        let lookup = DRAFT_LOOKUP_KERNELS * query_mem_op(db, 0.0).latency_ms;
-        let (qkv, _, _) = self.projection_values();
-        let projection = GemmOp::new(
-            format!("{}.qkv_proj", self.name),
-            qkv as u32,
-            self.hidden_size,
-            self.projection_quant_mode,
-        )
-        .query(db, batch, None)?
-        .latency_ms;
-        Ok((lookup - projection).max(0.0))
+    /// The MTP draft decode's QSA call apart from its projection GEMMs, per
+    /// layer, in ms: the sparse attention over the selection its draft extend
+    /// captured, the K/V preparation and write, the Q/K norm with RoPE, the
+    /// output gate and the draft graph's QSA metadata. `None` outside SGLang
+    /// 0.5.23, for the target role, or without a measured cell.
+    fn draft_attention_ms(&self, db: &PerfDatabase, batch: u32) -> Option<f64> {
+        if self.role != "mtp_draft" || db.backend != "sglang" || db.version != "0.5.23" {
+            return None;
+        }
+        DRAFT_QSA_ATTENTION_US
+            .iter()
+            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
+            .map(|&(_, _, lo, hi, base, per_row)| {
+                let rows = f64::from(batch.clamp(lo, hi));
+                (base + per_row * rows) / 1000.0
+            })
     }
 }
 
-/// Kernels of the MTP draft decode's selection lookup (see
-/// `Qwen38QsaOp::draft_lookup_exposed_ms`).
-const DRAFT_LOOKUP_KERNELS: f64 = 10.0;
+/// nsys-measured per-SKU op constant, not a table row: the MTP draft decode's QSA
+/// call apart from its projection GEMMs, in us per decode and layer, as
+/// `base + per_row * rows` (rows = requests in the draft decode). Measured as the
+/// exclusive kernel time of the non-GEMM QSA kernels in the draft CUDA graph
+/// (seed-42 AgentX nsys of SGLang v0.5.23 serving; two decodes per graph), fitted
+/// linear in rows only inside each cell's measured batch range and held at the
+/// nearest end outside it. GB300 TP1 and B300 TP4 cover a single batch region.
+/// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
+/// 3100201 + 3102470 (rows 3-9), GB300 TP1 2484192 (rows 2), B300 TP1 1744000 +
+/// 1746959 (rows 9-12), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
+/// 6676519 (rows 7-14). The collector cannot time this call on its own: it runs
+/// only inside the draft worker, on the selection the draft extend captured.
+const DRAFT_QSA_ATTENTION_US: [(&str, u32, u32, u32, f64, f64); 5] = [
+    ("b200_sxm", 1, 3, 9, 14.02, 1.268),
+    ("b300_sxm", 1, 9, 12, 8.14, 1.809),
+    ("b300_sxm", 4, 1, 1, 12.86, 0.0),
+    ("gb300", 1, 2, 2, 16.47, 0.0),
+    ("h200_sxm", 2, 7, 14, 47.23, 1.035),
+];
+
+/// The framework kernels and idle time of one replay of an MTP draft CUDA graph
+/// that no module op covers: the draft extend's (capture of its QSA top-k rows
+/// for the draft decodes, logits row gathers and softcap, copies) or one replay
+/// of the draft decode graph, which runs all `nextn - 1` draft decodes (their
+/// selection lookup on the side stream, top-1 sampling, copies). An
+/// nsys-measured per-SKU op constant: for SGLang 0.5.23 at `nextn` 3 it prices
+/// the graph's framework time and its idle gaps; otherwise it falls back to
+/// `fallback_kernels` at the system's memory-op constant.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38MtpGraphOp {
+    pub name: String,
+    /// `draft_extend` or `draft_decode`.
+    pub graph: String,
+    pub tp_size: u32,
+    pub nextn: u32,
+    pub fallback_kernels: u32,
+}
+
+/// `(system, tp_size, draft_extend_us, draft_decode_us)`: per graph replay, the
+/// exclusive time of the framework kernels (nsys family `other`) plus the idle
+/// time inside the graph window, minus the model's own ops of that family (the
+/// embedding, two pre-fusion norms and the shared merge at 3 us each, per
+/// forward), as medians over the seed-42 nsys passes of SGLang v0.5.23 serving.
+/// Exclusive time gives each instant to one kernel (critical stream first) and
+/// idle is the rest of the window, so the parts are disjoint. TP>1 cells use
+/// batch-1 passes (B300 TP4/EP4, rank skew under nsys inflates the rest); H200
+/// TP2/EP2 has none and uses all passes. Passes whose window exceeds 1.5x the
+/// median of their batch are left out. Jobs as for [`DRAFT_QSA_ATTENTION_US`]. A
+/// system without its TP uses its nearest measured TP: B300 TP1 and TP4/EP4
+/// agree within 6 % (draft) and 10 % (draft extend).
+const MTP_GRAPH_US: [(&str, u32, f64, f64); 5] = [
+    ("b200_sxm", 1, 67.7, 94.9),
+    ("b300_sxm", 1, 81.9, 111.7),
+    ("b300_sxm", 4, 90.5, 105.8),
+    ("gb300", 1, 65.9, 77.4),
+    ("h200_sxm", 2, 102.5, 139.6),
+];
+
+impl Qwen38MtpGraphOp {
+    pub fn validate(&self) -> Result<(), AicError> {
+        if !matches!(self.graph.as_str(), "draft_extend" | "draft_decode") {
+            return Err(config_error(format!(
+                "MTP graph {:?} is neither draft_extend nor draft_decode",
+                self.graph
+            )));
+        }
+        Ok(())
+    }
+
+    /// The measured time of one graph replay in us, when a cell applies.
+    fn measured_us(&self, db: &PerfDatabase) -> Option<f64> {
+        if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
+            return None;
+        }
+        MTP_GRAPH_US
+            .iter()
+            .filter(|(system, ..)| *system == db.system)
+            .min_by_key(|(_, tp, ..)| (tp.abs_diff(self.tp_size), *tp))
+            .map(|&(_, _, extend, decode)| {
+                if self.graph == "draft_extend" {
+                    extend
+                } else {
+                    decode
+                }
+            })
+    }
+
+    pub fn query(&self, db: &PerfDatabase) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return Ok(PerformanceResult::new(0.0, Source::Empirical));
+        }
+        if let Some(us) = self.measured_us(db) {
+            return Ok(PerformanceResult::new(us / 1000.0, Source::Estimated));
+        }
+        Ok(query_mem_op(db, 0.0).scaled(f64::from(self.fallback_kernels)))
+    }
+}
 
 /// The PLE (per-layer n-gram embedding) forward on gathered rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -864,7 +967,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mtp_draft_decode_reads_budget_rows_and_adds_the_exposed_lookup() {
+    fn mtp_draft_decode_reads_budget_rows_without_a_measured_cell() {
         use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
         use crate::perf_database::qwen38::tests::write_rows;
 
@@ -912,14 +1015,13 @@ pub(crate) mod tests {
             };
             draft.query(&db, &ctx).unwrap()
         };
-        // Ten lookup kernels at 3 us (b200_sxm.yaml) = 0.030 ms against a 0.010 ms
-        // projection: 0.020 ms exposed, added to the budget row, per layer.
+        // B200 TP2 has no measured draft cell: the target rows at the budget.
         let one = at(1, 65536);
         assert_eq!(one.source, Source::Estimated);
-        assert!((one.latency_ms - 2.0 * (0.040 + 0.020)).abs() < 1e-9);
+        assert!((one.latency_ms - 2.0 * 0.040).abs() < 1e-9);
         // The context does not matter past the budget.
         assert!((at(1, 4096).latency_ms - one.latency_ms).abs() < 1e-9);
-        // A 0.040 ms projection hides the lookup.
+        // The batch reads its own budget row.
         assert!((at(8, 65536).latency_ms - 2.0 * 0.050).abs() < 1e-9);
         // The target decode reads its own rows at the full context, no lookup.
         let target = qsa(false);
@@ -932,6 +1034,88 @@ pub(crate) mod tests {
             (target.query(&db, &ctx).unwrap().latency_ms - 0.090 * target.scale_factor).abs()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn mtp_draft_decode_adds_the_measured_attention_to_its_projection_gemms() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        let (root, _) = b200_db("0.5.23");
+        let gemm = root.path().join("data/b200_sxm/gemm/sglang/0.5.23");
+        std::fs::create_dir_all(&gemm).unwrap();
+        // TP1 geometry: q/k/v with the gate (2*24 + 2*2) * 256 wide, o_proj 24 * 256 deep.
+        write_parquet(
+            &gemm.join("gemm_perf.parquet"),
+            &[
+                Col::Str("gemm_dtype", vec!["bfloat16"; 4]),
+                Col::I64("m", vec![1, 8, 1, 8]),
+                Col::I64("n", vec![13312, 13312, 2560, 2560]),
+                Col::I64("k", vec![2560, 2560, 6144, 6144]),
+                Col::F64("latency", vec![0.012, 0.030, 0.008, 0.020]),
+            ],
+        );
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+        let mut draft = qsa(false);
+        draft.role = "mtp_draft".into();
+        draft.tp_size = 1;
+        draft.scale_factor = 2.0;
+        let at = |batch| {
+            let ctx = RuntimeContext {
+                batch_size: batch,
+                s: 65536,
+                ..RuntimeContext::default()
+            };
+            draft.query(&db, &ctx).unwrap()
+        };
+        // B200 TP1 measured 14.02 + 1.268 us per row for rows 3-9; one row holds at 3.
+        let one = at(1);
+        assert_eq!(one.source, Source::Estimated);
+        let attention = (14.02 + 1.268 * 3.0) / 1000.0;
+        assert!((one.latency_ms - 2.0 * (0.012 + 0.008 + attention)).abs() < 1e-9);
+        let eight = (14.02 + 1.268 * 8.0) / 1000.0;
+        assert!((at(8).latency_ms - 2.0 * (0.030 + 0.020 + eight)).abs() < 1e-9);
+    }
+
+    fn mtp_graph(graph: &str, tp_size: u32, nextn: u32) -> Qwen38MtpGraphOp {
+        Qwen38MtpGraphOp {
+            name: format!("{graph}_glue"),
+            graph: graph.into(),
+            tp_size,
+            nextn,
+            fallback_kernels: 26,
+        }
+    }
+
+    #[test]
+    fn mtp_graph_prices_the_measured_replay_or_falls_back_to_its_kernels() {
+        let (_root, db) = b200_db("0.5.23");
+        let us = |op: Qwen38MtpGraphOp| op.query(&db).unwrap().latency_ms * 1000.0;
+        assert!((us(mtp_graph("draft_extend", 1, 3)) - 67.7).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_decode", 1, 3)) - 94.9).abs() < 1e-9);
+        // B200 TP2 takes the nearest measured TP of its system.
+        assert!((us(mtp_graph("draft_extend", 2, 3)) - 67.7).abs() < 1e-9);
+        // Measured at nextn 3 only: other depths keep the kernel count at 3 us.
+        assert!((us(mtp_graph("draft_extend", 1, 1)) - 26.0 * 3.0).abs() < 1e-9);
+        let (_other, v24) = b200_db("0.5.24");
+        assert!(
+            (mtp_graph("draft_extend", 1, 3)
+                .query(&v24)
+                .unwrap()
+                .latency_ms
+                - 0.078)
+                .abs()
+                < 1e-12
+        );
+        let sol = b200_db("0.5.23")
+            .1
+            .with_mode(DatabaseMode::Sol, crate::common::enums::TransferPolicy::ALL);
+        assert_eq!(
+            mtp_graph("draft_extend", 1, 3)
+                .query(&sol)
+                .unwrap()
+                .latency_ms,
+            0.0
+        );
+        assert!(mtp_graph("verify", 1, 3).query(&db).is_err());
     }
 
     fn b200_db(version: &str) -> (tempfile::TempDir, PerfDatabase) {
