@@ -237,6 +237,10 @@ pub enum Op {
     /// Qwen3.8-Flash-Next MTP draft graph's framework kernels and idle time
     /// (an nsys-measured per-SKU op constant). Appended.
     Qwen38MtpGraph(crate::operators::qwen38::Qwen38MtpGraphOp),
+    /// One unit of work whose runtime implementation depends on the forward's
+    /// token count: `at_most` up to `max_tokens` tokens, the sequential `above`
+    /// ops past it. Appended in the unreleased schema 31.
+    TokenSwitch(TokenSwitchOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -272,6 +276,69 @@ impl TokenScaleOp {
         u32::try_from(scaled).map_err(|_| {
             AicError::InvalidEngineConfig("draft query token count exceeds u32".into())
         })
+    }
+}
+
+/// One unit of work that the runtime executes differently by the forward's
+/// token count (`RuntimeContext::num_tokens`): up to and including
+/// `max_tokens` tokens it runs `at_most`; above that it runs the `above` ops
+/// one after another. Example: SGLang fuses the Qwen3.5 GDN input projections
+/// into one GEMM only up to 1024 rows.
+///
+/// Invariant: both branches hold the same resident weights (they are two
+/// executions of one set of parameters), so [`Op::weight_bytes`] reads
+/// `at_most` alone. Builders must keep the branches' weights equal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenSwitchOp {
+    pub name: String,
+    /// Largest token count that runs `at_most`.
+    #[serde(deserialize_with = "positive_max_tokens")]
+    pub max_tokens: u32,
+    pub at_most: Box<Op>,
+    /// Ops summed in order above `max_tokens`.
+    #[serde(deserialize_with = "non_empty_above")]
+    pub above: Vec<Op>,
+}
+
+fn positive_max_tokens<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let max_tokens = u32::deserialize(d)?;
+    if max_tokens == 0 {
+        return Err(serde::de::Error::custom(
+            "token switch max_tokens must be positive",
+        ));
+    }
+    Ok(max_tokens)
+}
+
+fn non_empty_above<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
+    let above = Vec::<Op>::deserialize(d)?;
+    if above.is_empty() {
+        return Err(serde::de::Error::custom(
+            "token switch needs at least one op above max_tokens",
+        ));
+    }
+    Ok(above)
+}
+
+impl TokenSwitchOp {
+    /// Reject directly constructed values that deserialization would refuse.
+    pub fn validate(&self) -> Result<(), AicError> {
+        if self.max_tokens == 0 {
+            return Err(AicError::InvalidEngineConfig(
+                "token switch max_tokens must be positive".into(),
+            ));
+        }
+        if self.above.is_empty() {
+            return Err(AicError::InvalidEngineConfig(
+                "token switch needs at least one op above max_tokens".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every op of both branches: `at_most`, then `above` in order.
+    pub fn ops(&self) -> impl Iterator<Item = &Op> {
+        std::iter::once(self.at_most.as_ref()).chain(&self.above)
     }
 }
 
@@ -343,6 +410,8 @@ impl Op {
             Op::MeasuredComposite(o) => o.weight_bytes,
             Op::Glm53Primitive(o) => o.weight_bytes(),
             Op::TokenScale(o) => o.op.weight_bytes(),
+            // Both branches hold the same weights (`TokenSwitchOp` invariant).
+            Op::TokenSwitch(o) => o.at_most.weight_bytes(),
             Op::Gemm(o) => o.weights_bytes(),
             Op::Embedding(o) => o.weights_bytes(),
             Op::Moe(o) => o.weight_bytes(),
@@ -420,6 +489,7 @@ impl Op {
             Op::MeasuredComposite(o) => &o.name,
             Op::Glm53Primitive(o) => &o.name,
             Op::TokenScale(o) => o.op.name(),
+            Op::TokenSwitch(o) => &o.name,
             Op::Gemm(o) => &o.name,
             Op::Embedding(o) => &o.name,
             Op::Elementwise(o) => &o.name,
@@ -484,6 +554,7 @@ impl Op {
             Op::MeasuredComposite(o) => o.name = name,
             Op::Glm53Primitive(o) => o.name = name,
             Op::TokenScale(o) => o.op.set_name(name),
+            Op::TokenSwitch(o) => o.name = name,
             Op::Gemm(o) => o.name = name,
             Op::Embedding(o) => o.name = name,
             Op::Elementwise(o) => o.name = name,
@@ -530,6 +601,13 @@ impl Op {
     pub fn set_scale_factor(&mut self, scale_factor: f64) {
         match self {
             Op::TokenScale(o) => o.op.set_scale_factor(scale_factor),
+            // Each branch repeats the same work.
+            Op::TokenSwitch(o) => {
+                o.at_most.set_scale_factor(scale_factor);
+                for op in &mut o.above {
+                    op.set_scale_factor(scale_factor);
+                }
+            }
             Op::MeasuredComposite(o) => o.scale_factor = scale_factor,
             Op::Gemm(o) => o.scale_factor = scale_factor,
             Op::Embedding(o) => o.scale_factor = scale_factor,
@@ -672,7 +750,9 @@ impl Op {
     /// or fallback queries its members at its own context, and a token scale
     /// queries its op at a scaled one. A token scale that scales up has no
     /// field: scaling the other of batch size and token count can overflow
-    /// `u32`. `None` also for ops that read several fields (attention, the
+    /// `u32`. A token switch chooses its branch by the token count, so it has
+    /// a field only when every op of both branches reads the token count.
+    /// `None` also for ops that read several fields (attention, the
     /// whole-model forward) or none of the rank walks' fields.
     pub(crate) fn memo_field(&self) -> Option<MemoField> {
         fn common<'o>(ops: impl IntoIterator<Item = &'o Op>) -> Option<MemoField> {
@@ -705,6 +785,7 @@ impl Op {
             Op::TokenScale(op) if op.numerator <= op.denominator => op.op.memo_field(),
             Op::Overlap(op) => common(op.group_a.iter().chain(&op.group_b)),
             Op::Fallback(op) => common(std::iter::once(op.primary.as_ref()).chain(&op.fallback)),
+            Op::TokenSwitch(op) => common(op.ops()).filter(|field| *field == MemoField::NumTokens),
             _ => None,
         }
     }
@@ -740,6 +821,17 @@ impl Op {
                     ..*ctx
                 };
                 op.op.query(db, &scaled)
+            }
+            Op::TokenSwitch(op) => {
+                op.validate()?;
+                if ctx.num_tokens <= op.max_tokens {
+                    op.at_most.query(db, ctx)
+                } else {
+                    // The fallback chain's sequential sum. Unlike that chain it
+                    // keeps the SOL decomposition, which these ops export as
+                    // separate list entries.
+                    Ok(query_sequence(&op.above, db, ctx)?.clamp_non_negative())
+                }
             }
             Op::Gemm(op) => op.query(db, ctx.num_tokens, None),
             Op::Embedding(op) => op.query(db, ctx.num_tokens),
@@ -798,14 +890,8 @@ impl Op {
                 // seeds and `plus`'s zero-identity rule make zero-valued
                 // members (empty groups, nested empty composites, zero-cost
                 // legs) source-NEUTRAL instead of poisoning the tag to Mixed.
-                let mut total_a = PerformanceResult::new(0.0, Source::Empirical);
-                for inner in &op.group_a {
-                    total_a = total_a.plus(inner.query(db, ctx)?);
-                }
-                let mut total_b = PerformanceResult::new(0.0, Source::Empirical);
-                for inner in &op.group_b {
-                    total_b = total_b.plus(inner.query(db, ctx)?);
-                }
+                let total_a = query_sequence(&op.group_a, db, ctx)?;
+                let total_b = query_sequence(&op.group_b, db, ctx)?;
                 let latency_ms = total_a.latency_ms.max(total_b.latency_ms);
                 let energy_wms = total_a.energy_wms + total_b.energy_wms;
                 let merged = total_a.plus(total_b);
@@ -849,10 +935,7 @@ impl Op {
                         // latency AND energy both accumulate and an empty (or
                         // all-zero) chain keeps the empirical seed tag via
                         // `plus`'s zero-identity rule.
-                        let mut total = PerformanceResult::new(0.0, Source::Empirical);
-                        for inner in &op.fallback {
-                            total = total.plus(inner.query(db, ctx)?);
-                        }
+                        let total = query_sequence(&op.fallback, db, ctx)?;
                         // `with_energy` (sol: None) keeps the pre-existing
                         // composed-result behavior: only the SOURCE semantics
                         // change in this fix, not the SOL decomposition.
@@ -890,6 +973,22 @@ impl Op {
             Op::AfdCombine(op) => op.query(db, ctx.num_tokens),
         }
     }
+}
+
+/// Ops run one after another, summed with `PerformanceResult::plus` from a
+/// zero empirical seed (Python `total = PerformanceResult(0.0, energy=0.0,
+/// source="empirical"); total += op.query(...)`): latency and energy add,
+/// and zero-valued members are source-neutral, so an empty or all-zero
+/// sequence reports `empirical`. The first error is returned.
+fn query_sequence(
+    ops: &[Op],
+    db: &PerfDatabase,
+    ctx: &RuntimeContext,
+) -> Result<PerformanceResult, AicError> {
+    ops.iter().try_fold(
+        PerformanceResult::new(0.0, Source::Empirical),
+        |total, op| Ok(total.plus(op.query(db, ctx)?)),
+    )
 }
 
 #[cfg(test)]
@@ -974,6 +1073,166 @@ mod tests {
                 assert_eq!(wrapped.name(), "draft_renamed");
                 let bytes = bincode::serialize(&wrapped).unwrap();
                 assert_eq!(bincode::deserialize::<Op>(&bytes).unwrap(), wrapped);
+            }
+        }
+    }
+
+    /// BF16 GEMM rows at 128 and 129 tokens for two widths (k = 1024): a
+    /// switch at 128 tokens hits measured rows on both sides.
+    fn switch_gemm_db() -> (tempfile::TempDir, PerfDatabase) {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let data =
+            crate::perf_database::energy_test_fixtures::write_energy_systems_root(tmp.path());
+        write_parquet(
+            &data.join("gemm_perf.parquet"),
+            &[
+                Col::Str("gemm_dtype", vec!["bfloat16"; 4]),
+                Col::I64("m", vec![128, 129, 128, 129]),
+                Col::I64("n", vec![1024, 1024, 2048, 2048]),
+                Col::I64("k", vec![1024; 4]),
+                Col::F64("latency", vec![1.0, 1.25, 3.0, 3.5]),
+                Col::F64("power", vec![100.0, 120.0, 200.0, 220.0]),
+            ],
+        );
+        let db = PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0").expect("db must load");
+        (tmp, db)
+    }
+
+    fn bf16_gemm(name: &str, n: u32) -> Op {
+        Op::Gemm(GemmOp::new(name, n, 1024, GemmQuantMode::Bfloat16))
+    }
+
+    /// The fused (n = 2048) GEMM up to 128 tokens; two n = 1024 GEMMs above.
+    fn gemm_switch() -> TokenSwitchOp {
+        TokenSwitchOp {
+            name: "in_proj".into(),
+            max_tokens: 128,
+            at_most: Box::new(bf16_gemm("fused", 2048)),
+            above: vec![bf16_gemm("first", 1024), bf16_gemm("second", 1024)],
+        }
+    }
+
+    #[test]
+    fn token_switch_takes_at_most_through_max_tokens_and_the_sum_above() {
+        let (_tmp, db) = switch_gemm_db();
+        let switch = Op::TokenSwitch(gemm_switch());
+        let at = |num_tokens| RuntimeContext {
+            num_tokens,
+            ..ctx()
+        };
+        // At max_tokens: the fused row (128, 2048, 1024) of the fixture,
+        // 3.0 ms at 200 W = 600 W*ms.
+        let at_most = switch.query(&db, &at(128)).unwrap();
+        assert_eq!(at_most.latency_ms, 3.0);
+        assert_eq!(at_most.energy_wms, 600.0);
+        assert_eq!(at_most.source, Source::Silicon);
+        // One token more: the (129, 1024, 1024) row twice, as the two
+        // separate ops would report: 2 x 1.25 ms and 2 x 1.25 ms x 120 W.
+        let above = switch.query(&db, &at(129)).unwrap();
+        assert_eq!(above.latency_ms, 2.5);
+        assert_eq!(above.energy_wms, 300.0);
+        assert_eq!(above.source, Source::Silicon);
+        // The branch reads the token count alone, so results memoize by it.
+        assert_eq!(switch.memo_field(), Some(MemoField::NumTokens));
+        let batch_op = Op::MlaBmm(crate::operators::MlaBmmOp::new(
+            "bmm",
+            32,
+            GemmQuantMode::Bfloat16,
+            true,
+        ));
+        let mixed = Op::TokenSwitch(TokenSwitchOp {
+            above: vec![batch_op.clone()],
+            ..gemm_switch()
+        });
+        assert_eq!(mixed.memo_field(), None);
+        let batch_only = Op::TokenSwitch(TokenSwitchOp {
+            at_most: Box::new(batch_op.clone()),
+            above: vec![batch_op],
+            ..gemm_switch()
+        });
+        assert_eq!(batch_only.memo_field(), None);
+    }
+
+    #[test]
+    fn token_switch_keeps_its_name_weights_and_scale_across_branches() {
+        // Qwen3.8-Flash-Next TP2: 36 GDN layers, in_proj_qkvz N = 8192 and
+        // in_proj_ba N = 48 against hidden 2560, fused to N = 8240 (BF16).
+        let gemm = |name: &str, n| {
+            let mut op = GemmOp::new(name, n, 2560, GemmQuantMode::Bfloat16);
+            op.scale_factor = 36.0;
+            Op::Gemm(op)
+        };
+        let mut switch = Op::TokenSwitch(TokenSwitchOp {
+            name: "generation_gdn_in_proj_gemm".into(),
+            max_tokens: 1024,
+            at_most: Box::new(gemm("fused", 8240)),
+            above: vec![gemm("qkvz", 8192), gemm("ba", 48)],
+        });
+        // 36 x 8240 x 2560 x 2 B, equal to the two separate GEMMs' weights.
+        let separate = gemm("qkvz", 8192).weight_bytes() + gemm("ba", 48).weight_bytes();
+        assert_eq!(switch.weight_bytes(), 36.0 * 8240.0 * 2560.0 * 2.0);
+        assert_eq!(switch.weight_bytes(), separate);
+        assert_eq!(switch.name(), "generation_gdn_in_proj_gemm");
+        switch.set_name("renamed".into());
+        assert_eq!(switch.name(), "renamed");
+        switch.set_scale_factor(1.0);
+        let Op::TokenSwitch(inner) = &switch else {
+            unreachable!()
+        };
+        assert_eq!(inner.at_most.name(), "fused");
+        for op in inner.ops() {
+            assert!(matches!(op, Op::Gemm(g) if g.scale_factor == 1.0));
+        }
+        assert_eq!(switch.weight_bytes(), 8240.0 * 2560.0 * 2.0);
+        assert_eq!(switch.seq_split(), 1);
+        assert!(!switch.is_logits_gemm());
+    }
+
+    #[test]
+    fn token_switch_round_trips_through_json_and_bincode() {
+        let switch = Op::TokenSwitch(gemm_switch());
+        let json = serde_json::to_string(&switch).unwrap();
+        assert!(json.starts_with(r#"{"TokenSwitch":{"name":"in_proj","max_tokens":128,"#));
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), switch);
+        let bytes = bincode::serialize(&switch).unwrap();
+        assert_eq!(bincode::deserialize::<Op>(&bytes).unwrap(), switch);
+    }
+
+    #[test]
+    fn token_switch_rejects_zero_max_tokens_and_empty_above() {
+        let (_tmp, db) = one_row_gemm_db();
+        for (invalid, message) in [
+            (
+                TokenSwitchOp {
+                    max_tokens: 0,
+                    ..gemm_switch()
+                },
+                "max_tokens must be positive",
+            ),
+            (
+                TokenSwitchOp {
+                    above: vec![],
+                    ..gemm_switch()
+                },
+                "at least one op above max_tokens",
+            ),
+        ] {
+            let op = Op::TokenSwitch(invalid);
+            let json = serde_json::to_string(&op).unwrap();
+            let error = serde_json::from_str::<Op>(&json).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+            let bytes = bincode::serialize(&op).unwrap();
+            assert!(bincode::deserialize::<Op>(&bytes).is_err());
+            // Directly constructed values fail at query, in every branch.
+            for num_tokens in [1, 128, 129] {
+                let ctx = RuntimeContext {
+                    num_tokens,
+                    ..ctx()
+                };
+                assert!(matches!(
+                    op.query(&db, &ctx),
+                    Err(AicError::InvalidEngineConfig(error)) if error.contains(message)
+                ));
             }
         }
     }

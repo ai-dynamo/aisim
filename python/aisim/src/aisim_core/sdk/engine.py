@@ -164,10 +164,10 @@ from aisim_core.sdk.rust_engine_step import (
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
-# Schema 31 appends the Qwen3.8 module ops and GdnOp's SGLang
-# `linear_attention_backend` lane; EngineConfig carries the engine-wide
-# `linear_attention_{prefill,decode,verify}_backend` selectors and
-# `linear_attention_replayssm_spec`.
+# Schema 31 appends the Qwen3.8 module ops, the TokenSwitch token-count
+# branch and GdnOp's SGLang `linear_attention_backend` lane; EngineConfig
+# carries the engine-wide `linear_attention_{prefill,decode,verify}_backend`
+# selectors and `linear_attention_replayssm_spec`.
 ENGINE_SPEC_SCHEMA_VERSION = aisim_core.engine_spec_schema_version()
 ENGINE_CONFIG_SCHEMA_VERSION = 1
 

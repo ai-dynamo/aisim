@@ -371,6 +371,11 @@ fn validate_ops(ops: &[Op], spec: &EngineSpec, context: bool) -> Result<(), AicE
                 validate_ops(&op.group_a, spec, context)?;
                 validate_ops(&op.group_b, spec, context)?;
             }
+            Op::TokenSwitch(op) => {
+                op.validate()?;
+                validate_ops(std::slice::from_ref(op.at_most.as_ref()), spec, context)?;
+                validate_ops(&op.above, spec, context)?;
+            }
             Op::Fallback(_)
             | Op::TokenScale(_)
             | Op::FpmForward(_)
@@ -477,6 +482,33 @@ mod tests {
         ];
         validate_ops(&generation, &spec, false)
             .expect("generation CSA and HCA modules share generation_attention");
+    }
+
+    #[test]
+    fn token_switch_branches_are_validated_like_overlap_groups() {
+        use crate::common::enums::GemmQuantMode;
+        use crate::operators::{GemmOp, TokenSwitchOp};
+        let spec = spec();
+        let gemm = |name: &str| Op::Gemm(GemmOp::new(name, 16, 16, GemmQuantMode::Bfloat16));
+        let switch = |above: Vec<Op>| {
+            Op::TokenSwitch(TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 1024,
+                at_most: Box::new(gemm("fused")),
+                above,
+            })
+        };
+        validate_ops(&[switch(vec![gemm("a"), gemm("b")])], &spec, true).expect("plain branches");
+        // A measured scope in a branch must still match the profile's phase.
+        let error = validate_ops(&[switch(vec![measured("context_scope")])], &spec, false)
+            .expect_err("decode profile with a prefill scope")
+            .to_string();
+        assert!(
+            error.contains("measured scope identity or phase mismatch"),
+            "{error}"
+        );
+        validate_ops(&[switch(vec![gemm("a"), gemm("a")])], &spec, true)
+            .expect_err("repeated name within a branch");
     }
 
     #[test]

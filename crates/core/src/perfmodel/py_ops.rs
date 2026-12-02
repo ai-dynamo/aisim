@@ -182,7 +182,8 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Qwen38MtpGraph(_)
         | Op::MeasuredComposite(_)
         | Op::Dsv41Linear(_)
-        | Op::TokenScale(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),
+        | Op::TokenScale(_)
+        | Op::TokenSwitch(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),
         // Vision is never wrapped: compile decomposes it into child ops.
         other => Err(PyTypeError::new_err(format!(
             "no Python class wrapper for engine op variant {:?}",
@@ -4588,6 +4589,10 @@ pub(crate) fn reject_retired_ops(ops: &[Op]) -> Result<(), String> {
             Op::Glm53Ffn(o) => reject_retired_ops(&o.children)?,
             Op::Glm53Primitive(o) => reject_retired_ops(&o.children)?,
             Op::TokenScale(o) => reject_retired_ops(std::slice::from_ref(&o.op))?,
+            Op::TokenSwitch(o) => {
+                reject_retired_ops(std::slice::from_ref(&o.at_most))?;
+                reject_retired_ops(&o.above)?;
+            }
             _ => {}
         }
     }

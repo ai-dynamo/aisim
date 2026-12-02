@@ -238,7 +238,8 @@ mod tests {
         // v29: EngineSpec carries the optional vision section (SGLang VL host loop).
         // v30: append native AFD communication ops and source-ordered pool plan.
         // v31: append the Qwen3.8 QSA/PLE/HC module ops, the prefill host
-        //     floor and the MTP graph term; GdnOp gained the
+        //     floor, the MTP graph term and the TokenSwitch token-count
+        //     branch; GdnOp gained the
         //     tail-appended SGLang linear_attention_backend lane and the
         //     verify-phase draft_tokens and verify, ReplaySSM and prefill
         //     lane selectors.
