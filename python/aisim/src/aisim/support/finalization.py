@@ -204,6 +204,7 @@ def _merge_resources(
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
     include_page_or_query_geometry: bool = True,
+    include_mla_region_sizes: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -301,6 +302,7 @@ def _merge_resources(
                     include_transfer_widths=include_transfer_widths,
                     include_packed_members=include_packed_members,
                     include_page_or_query_geometry=include_page_or_query_geometry,
+                    include_mla_region_sizes=include_mla_region_sizes,
                 )
             evidence["artifacts"] = [
                 {
@@ -356,6 +358,7 @@ def _finalized_resources(
     Every other profile, such as a config-derived one, gets the merged grouped measurements, as before.
     """
     from .runtime import (
+        _has_mla_region_sizes,
         _has_page_or_query_geometry,
         _has_selected_class_bounds,
         _old_worker_projection,
@@ -390,6 +393,7 @@ def _finalized_resources(
         include_selected_names=not saved_workers
         or not all(_old_worker_projection(rows, ("backend_selected_names",)) for rows in saved_workers),
         include_class_bounds=not saved_workers or any(_has_selected_class_bounds(rows) for rows in saved_workers),
+        include_mla_region_sizes=not saved_workers or any(_has_mla_region_sizes(rows) for rows in saved_workers),
         include_page_or_query_geometry=not saved_workers
         or any(_has_page_or_query_geometry(rows) for rows in saved_workers),
         include_packed_members=not saved_workers

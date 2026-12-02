@@ -925,14 +925,46 @@ fn grouped_pd_local_submit_rejects_an_empty_prompt_before_registering_it() {
             .unwrap_err();
         assert!(error.to_string().contains("nonempty prompt"));
         assert!(core.is_drained());
-        core.apply_command(SchedulerCommand::Submit(pd_request(1, 4, 2)))
-            .unwrap();
-        let mut forwards = 0;
-        for step in 0..2 {
-            let pass = core.execute_pass(&mut TraceCollector::default(), step as f64);
-            forwards += pass.decode_acceptance.forwards;
+        core.apply_command(SchedulerCommand::Submit(DirectRequest {
+            output_token_ids: Some(vec![101, 102]),
+            ..pd_request(1, 4, 2)
+        }))
+        .unwrap();
+        let mut trace = TraceCollector::default();
+        for (step, token) in [101, 102].into_iter().enumerate() {
+            let pass = core.execute_pass(&mut trace, step as f64);
+            let [output] = pass.output_signals.as_slice() else {
+                panic!("expected one output on step {step}");
+            };
+            assert_eq!(
+                (
+                    output.uuid,
+                    output.token_id,
+                    output.completed,
+                    output.rejected
+                ),
+                (Uuid::from_u128(1), Some(token), step == 1, false)
+            );
+            let decode = usize::from(role == WorkerType::Decode && step == 1);
+            assert_eq!(
+                (
+                    pass.decode_acceptance.forwards,
+                    pass.decode_acceptance.accepted_tokens
+                ),
+                (decode, decode)
+            );
+            if role == WorkerType::Decode {
+                let fpm = pass.fpm.unwrap();
+                assert_eq!(
+                    (
+                        fpm.num_prefill_requests,
+                        fpm.sum_prefill_tokens,
+                        fpm.num_decode_requests
+                    ),
+                    if step == 0 { (1, 4, 0) } else { (0, 0, 1) }
+                );
+            }
         }
-        assert_eq!(forwards, if role == WorkerType::Decode { 2 } else { 0 });
         assert!(core.is_drained());
     }
 }

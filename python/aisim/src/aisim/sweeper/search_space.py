@@ -558,7 +558,7 @@ def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRan
             merged[-1] = range(merged[-1].start, max(merged[-1].stop, interval.stop))
         else:
             merged.append(interval)
-    if len(merged) == 1 and len(merged[0]) <= MAX_DISCRETE_SCHEDULER_VALUES:
+    if len(merged) == 1:
         return (merged[0].start, merged[0][-1])
     return IntegerRangeUnion(tuple(merged))
 

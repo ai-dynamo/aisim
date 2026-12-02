@@ -442,6 +442,10 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert "packed MLA member pages" in role("prefill", 64, names=("a",)).requirement(role("decode", 64, names=("b",)))
     assert "packed MLA member pages" in role("prefill", 64, layout="LBNHC").requirement(role("decode", 64))
     assert sender.requirement(role("decode", 64, layout="LBNHC")) is None
+    # The two contiguous 64-byte pages fit the split row. A single observed
+    # 48-byte page conflicts even when the receiver registers each layer separately.
+    narrow = role("prefill", 64, size=48)
+    assert "packed MLA member pages" in narrow.requirement(role("decode", 64, layout="LBNHC"))
     layer_first = role("decode", 64, layout="LBNHC")
     assert "packed MLA member pages" in role("prefill", 64, separate_groups=True).requirement(layer_first)
     other_name = role("decode", 64, names=("a", "c"), layout="LBNHC")
@@ -462,48 +466,102 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert role("prefill", 64, pp=2).requirement(role("decode", 128, pp=2)) is None
 
 
-def test_packed_mla_worker_pairing_uses_the_same_layout_and_backend_on_each_tp_rank():
+def _packed_mla_worker_role(phase, placements, *, tp=2, dp_ranks=None, complete=True, marker=None):
     from aisim import _runtime
 
-    def role(phase, placements):
-        workers = [
-            {
-                "phase": phase,
-                "tp_rank": rank,
-                "dp_rank": 0,
-                "backends": [name.lower()],
-                "recorded_backend_sets": [[name]],
-                "backend_name_source": "declared",
-                "host_buffer": False,
-                "permit_permute": None,
-                "requires_hma": False,
-                "use_mla": True,
-                "single_head_mla": True,
-                "kv_cache_layout": layout,
-                "gpu_cache_layout": layout,
-                "transfer_mode": "pull",
-                "runtime_version": "0.33.0",
-                "packed_mla_members": {"a": [0, 64], "b": [offset, 64]},
-            }
-            for rank, name, layout, offset in placements
-        ]
-        archive = {
-            "source": "runtime_observations",
-            "rank_capacities": [{"phase": phase} for _ in workers],
-            "worker_observations": workers,
+    if dp_ranks is None:
+        dp_ranks = [0] * len(placements)
+    workers = [
+        {
+            "phase": phase,
+            "tp_rank": rank,
+            "dp_rank": dp,
+            "backends": [name.lower()],
+            "recorded_backend_sets": [[name]],
+            "backend_name_source": "declared",
+            "host_buffer": False,
+            "permit_permute": None,
+            "requires_hma": False,
+            "use_mla": True,
+            "single_head_mla": True,
+            "kv_cache_layout": layout,
+            "gpu_cache_layout": layout,
+            "transfer_mode": "pull",
+            "runtime_version": "0.33.0",
+            "packed_mla_members": {"a": [0, 64], "b": [offset, 64]},
         }
-        return _runtime.GroupedPdObservation(
-            phase, (json.dumps(archive), None, "auto"), ("bfloat16", "0.33.0", None, 2), 2
-        )
+        for dp, (rank, name, layout, offset) in zip(dp_ranks, placements, strict=True)
+    ]
+    archive = {
+        "source": "runtime_observations",
+        "rank_capacities": [{"phase": phase} for _ in workers],
+        "worker_observations": workers,
+    }
+    if not complete:
+        archive = {"worker_observations": workers}
+    if marker is not None:
+        dp, layout = marker
+        row = {"kind": "worker", "phase": phase, "dp_rank": dp, "cache": {"kv_cache_layout": layout}}
+        archive = {"artifacts": [{"evidence": row}], "phases": {phase: archive}}
+    return _runtime.GroupedPdObservation(
+        phase, (json.dumps(archive), None, "auto"), ("bfloat16", "0.33.0", None, len(workers) if complete else tp), tp
+    )
 
+
+def test_packed_mla_worker_pairing_uses_the_same_layout_and_backend_on_each_tp_rank():
     packed = "BLHNC"
-    anonymous = role("prefill", [(None, "A", packed, 64), (None, "B", packed, 128)])
-    assert anonymous.requirement(role("decode", [(None, "A", packed, 128), (None, "B", packed, 64)]))
-    assert anonymous.requirement(role("decode", [(None, "B", packed, 128), (None, "A", packed, 64)])) is None
-    ranked = role("prefill", [(0, "A", packed, 64), (1, "A", packed, 128)])
-    assert ranked.requirement(role("decode", [(0, "A", None, 128), (1, "A", packed, 128)]))
-    assert ranked.requirement(role("decode", [(0, "A", None, 128), (1, "A", None, 128)])) is None
-    assert ranked.requirement(role("decode", [(0, "A", None, 64), (1, "A", packed, 128)])) is None
+    anonymous = _packed_mla_worker_role("prefill", [(None, "A", packed, 64), (None, "B", packed, 128)])
+    assert anonymous.requirement(_packed_mla_worker_role("decode", [(None, "A", packed, 128), (None, "B", packed, 64)]))
+    assert (
+        anonymous.requirement(_packed_mla_worker_role("decode", [(None, "B", packed, 128), (None, "A", packed, 64)]))
+        is None
+    )
+    ranked = _packed_mla_worker_role("prefill", [(0, "A", packed, 64), (1, "A", packed, 128)])
+    assert ranked.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 128), (1, "A", packed, 128)]))
+    assert ranked.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 128), (1, "A", None, 128)])) is None
+    assert ranked.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 64), (1, "A", packed, 128)])) is None
+
+    # The only unknown rank must match under the decoder's one established engine layout.
+    uniform = _packed_mla_worker_role("prefill", [(None, "A", packed, 64), (None, "A", packed, 128)])
+    assert uniform.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 128), (1, "A", packed, 128)]))
+    assert uniform.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 128), (1, "A", None, 128)])) is None
+
+
+@pytest.mark.parametrize(
+    ("p_rank", "d_rank", "compatible"), [(None, None, True), (None, 0, True), (0, 1, True), (0, 0, False)]
+)
+def test_partial_packed_mla_captures_reject_only_a_known_same_rank_conflict(p_rank, d_rank, compatible):
+    source = _packed_mla_worker_role("prefill", [(p_rank, "A", "BLHNC", 64)], complete=False)
+    dest = _packed_mla_worker_role("decode", [(d_rank, "A", "BLHNC", 128)], complete=False)
+    assert (source.requirement(dest) is None) == compatible
+
+
+def test_uniform_packed_mla_respects_each_named_engine_layout():
+    source = _packed_mla_worker_role("prefill", [(None, "A", "BLHNC", 64)] * 2, dp_ranks=[None] * 2)
+    for offset, marker, compatible in ((128, "BLHNC", False), (128, "LBHNC", True), (64, "BLHNC", True)):
+        dest = _packed_mla_worker_role(
+            "decode", [(None, "A", None, offset)] * 4, dp_ranks=[None] * 4, marker=(0, marker)
+        )
+        assert (source.requirement(dest) is None) == compatible
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_packed_mla_maps_must_match_every_dp_replica_at_the_same_tp_rank(reverse):
+    def compare(a, b, tp, recorded_dp):
+        def role(phase, maps):
+            placements = [(None, "A", "BLHNC", 64 if name == "X" else 128) for name in maps]
+            ranks = [i // tp if recorded_dp else None for i in range(len(maps))]
+            return _packed_mla_worker_role(phase, placements, tp=tp, dp_ranks=ranks)
+
+        p, d = (b, a) if reverse else (a, b)
+        return role("prefill", p).requirement(role("decode", d))
+
+    for known in (False, True):
+        assert compare("XXXY", "XY", 2, known)
+        assert compare("XYYX", "XY", 2, known) is None
+    assert compare("X" * 25 + "Y" * 23, "X" * 16 + "Y" * 16, 16, False)
+    assert compare("X" * 24 + "Y" * 24, "X" * 16 + "Y" * 16, 16, False) is None
+    assert compare("X" * 64, "X" * 32, 16, False) is None
 
 
 @pytest.mark.parametrize("compact", [False, True])

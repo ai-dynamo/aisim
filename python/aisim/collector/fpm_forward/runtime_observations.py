@@ -726,8 +726,6 @@ def _layer_views(
         runtime_memory._kernel_state_count(tokens, 1) == 0
         and type(kernel[0]) is int
         and kernel[0] > 0
-        and type(kernel[1]) is int
-        and kernel[1] > 0
         and group_kernel % kernel[0] == 0
     ):
         expected = kernel
@@ -771,6 +769,8 @@ def _layer_views(
         pages = stride or ratio
         if shape[0] != (count - 1) * pages + ratio or strides[0] * pages != block_stride:
             raise ValueError("kernel tensor block coverage contradicts pool block geometry")
+        if kernel != group_kernel and stride == 0:
+            raise ValueError(f"layer view kernel block contradicts its cache spec: {name}")
         _view_extent(shape, strides, item_size, region + start, size)
         within = item_size + (ratio - 1) * strides[0]
         within += sum((dimension - 1) * stride for dimension, stride in zip(shape[1:], strides[1:], strict=True))

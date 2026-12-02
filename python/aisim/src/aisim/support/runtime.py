@@ -466,6 +466,13 @@ def _has_page_or_query_geometry(rows: list[dict[str, Any]]) -> bool:
     )
 
 
+def _has_mla_region_sizes(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and any(
+        isinstance(row, dict) and isinstance(pages := row.get("gpu_mla_pages"), dict) and "block_tokens" in pages
+        for row in rows
+    )
+
+
 def _worker_observations(
     evidence: dict[str, Any],
     architecture: str | None = None,
@@ -482,6 +489,7 @@ def _worker_observations(
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
     include_page_or_query_geometry: bool = True,
+    include_mla_region_sizes: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -527,6 +535,11 @@ def _worker_observations(
                     attention.get("architecture") == "NemotronHForCausalLM" and attention.get("ordered_architecture")
                 ):
                     del worker["uniform_attention"]
+    if not include_mla_region_sizes:
+        for worker in workers:
+            if pages := worker.get("gpu_mla_pages"):
+                pages.pop("block_tokens", None)
+                pages.pop("region_widths", None)
     if not include_packed_members:
         for worker in workers:
             worker.pop("packed_mla_members", None)
@@ -603,6 +616,7 @@ def _observed_transfer_settings(
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
     include_page_or_query_geometry: bool = True,
+    include_mla_region_sizes: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -636,6 +650,7 @@ def _observed_transfer_settings(
             include_transfer_widths=include_transfer_widths,
             include_packed_members=include_packed_members,
             include_page_or_query_geometry=include_page_or_query_geometry,
+            include_mla_region_sizes=include_mla_region_sizes,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -934,6 +949,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
                 include_packed_members=not _old_worker_projection(workers, ("packed_mla_members",)),
                 include_page_or_query_geometry=_has_page_or_query_geometry(workers),
+                include_mla_region_sizes=_has_mla_region_sizes(workers),
             )
             if "worker_observations" in fresh:
                 fresh["worker_observations"].sort(key=_json)

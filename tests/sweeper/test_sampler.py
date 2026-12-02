@@ -228,7 +228,6 @@ def test_seeded_bayesian_rejects_invalid_batch_before_registering_trials(monkeyp
 @pytest.mark.parametrize("top", [95, 100_000_000])
 def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
     from aisim.sweeper.sampler import _expand_conditional_arms
-    from aisim.sweeper.search_space import IntegerRangeUnion
 
     base = _branch()
     varying, fixed = base.parallel_configs[:2]
@@ -246,7 +245,7 @@ def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
         from vizier import pyvizier as vz
 
         arm = _expand_conditional_arms(branch)[0][1]
-        assert isinstance(arm.integer_ranges[name], IntegerRangeUnion)
+        assert arm.integer_ranges[name] == (64, top)
         space, decoders = vz.SearchSpace(), {}
         _add_integer_parameters(space.root, vz, arm, decoders)
         assert space.parameters[0].type == vz.ParameterType.DOUBLE

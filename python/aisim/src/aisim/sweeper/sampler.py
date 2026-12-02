@@ -164,8 +164,13 @@ def _add_integer_parameters(root, vz, branch, decoders):
         decoders[knob] = lambda value: round(float(value))
         if not isinstance(bounds, IntegerRangeUnion):
             minimum, maximum = bounds
-            root.add_int_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
-        elif len(bounds) <= MAX_DISCRETE_SCHEDULER_VALUES:
+            values = range(minimum, maximum + 1)
+            scheduler = knob.endswith(("_max_num_batched_tokens", "_max_num_seqs"))
+            if not scheduler or len(values) <= MAX_DISCRETE_SCHEDULER_VALUES:
+                root.add_int_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
+                continue
+            bounds = IntegerRangeUnion((values,))
+        if len(bounds) <= MAX_DISCRETE_SCHEDULER_VALUES:
             root.add_discrete_param(knob, feasible_values=list(bounds), scale_type=scale)
         else:
             # Vizier enumerates integer ranges. A unit interval represents the feasible
@@ -869,10 +874,7 @@ def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace
             ]
             for name, values in allowed.items():
                 if name in integers and len(values) > 1:
-                    if isinstance(values, range) and len(values) > MAX_DISCRETE_SCHEDULER_VALUES:
-                        integers[name] = IntegerRangeUnion((values,))
-                    else:
-                        integers[name] = (values[0], values[-1])
+                    integers[name] = (values[0], values[-1])
                 else:
                     integers.pop(name, None)
                     floats.pop(name, None)

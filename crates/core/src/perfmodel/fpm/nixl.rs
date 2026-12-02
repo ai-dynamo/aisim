@@ -3488,24 +3488,54 @@ impl NixlIdentity {
                 compared
             })
         }
-        let incompatible = |test: &dyn Fn(&Worker, &Worker) -> bool| {
+        let same_rank_conflict = |test: &dyn Fn(&Worker, &Worker) -> bool| {
             self.workers.iter().any(|p| {
                 decode
                     .workers
                     .iter()
                     .any(|d| p.tp_rank.is_some() && p.tp_rank == d.tp_rank && test(p, d))
-            }) || has_no_peer(&self.workers, &decode.workers, test)
+            })
+        };
+        let incompatible = |test: &dyn Fn(&Worker, &Worker) -> bool| {
+            same_rank_conflict(test)
+                || has_no_peer(&self.workers, &decode.workers, test)
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
         let push = mode == Some(TransferMode::Push);
+        let prefill_tp = self.identified_tp_size();
+        let decode_tp = decode.identified_tp_size();
+        let bound_tp = match (prefill_tp, decode_tp) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => prefill_tp.or(decode_tp).filter(|&tp| tp > 0),
+        };
+        let tp = bound_tp.filter(|_| prefill_tp.is_some() && decode_tp.is_some());
         if self
             .workers
             .iter()
             .chain(&decode.workers)
             .any(|w| w.packed_mla_members.is_some() || w.gpu_mla_pages.is_some())
-            && incompatible(&|p, d| layout::packed_members_conflict(p, d, (layouts, layouts), push))
         {
-            return Some(("packed MLA member pages", "prefill".into(), "decode".into()));
+            let pages = |p: &Worker, d: &Worker| {
+                layout::packed_members_conflict(p, d, (layouts, layouts), push)
+            };
+            // An incomplete multi-rank capture may omit the true peer of an anonymous
+            // worker. A named same-rank conflict or an exhausted full peer roster proves a mismatch.
+            let conflict = if bound_tp.is_some_and(|t| t > 1) {
+                same_rank_conflict(&pages)
+                    || decode
+                        .rosters
+                        .iter()
+                        .any(|r| has_no_peer(&self.workers, r, pages))
+                    || self
+                        .rosters
+                        .iter()
+                        .any(|r| has_no_peer(&decode.workers, r, |d, p| pages(p, d)))
+            } else {
+                incompatible(&pages)
+            };
+            if conflict {
+                return Some(("packed MLA member pages", "prefill".into(), "decode".into()));
+            }
         }
         // Push receives on prefill and also handshakes on decode before sending
         // its registration. Pull receives on decode and always hashes the first backend.
@@ -3563,13 +3593,6 @@ impl NixlIdentity {
                 ));
             }
         }
-        let prefill_tp = self.identified_tp_size();
-        let decode_tp = decode.identified_tp_size();
-        let bound_tp = match (prefill_tp, decode_tp) {
-            (Some(a), Some(b)) if a != b => None,
-            _ => prefill_tp.or(decode_tp).filter(|&tp| tp > 0),
-        };
-        let tp = bound_tp.filter(|_| prefill_tp.is_some() && decode_tp.is_some());
         let excludes_backend = |p: &Worker, d: &Worker| {
             if checked != Some(TransferMode::Push) {
                 return p.excludes_first(
@@ -3724,6 +3747,23 @@ impl NixlIdentity {
         }
         for p in &self.rosters {
             for d in &decode.rosters {
+                if let Some(tp) = tp
+                    && !layout::anonymous_packed_routable(
+                        [(p, &self.workers), (d, &decode.workers)],
+                        tp as usize,
+                        layouts,
+                        push,
+                        version,
+                        no_repack,
+                        &|a, b| !excludes_backend(a, b),
+                    )
+                {
+                    return Some((
+                        "packed MLA member pages",
+                        "prefill workers".into(),
+                        "decode workers".into(),
+                    ));
+                }
                 // With unequal DP populations there is no one-to-one mapping of the full worker
                 // sets. Exact TP coordinates have already been checked above.
                 if p.len() != d.len() || p.iter().chain(d).all(|w| w.tp_rank.is_some()) {

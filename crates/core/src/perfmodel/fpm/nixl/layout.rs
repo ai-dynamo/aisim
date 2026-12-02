@@ -397,6 +397,312 @@ pub(super) fn engines_routable(
     fits(&first) || choose(&mut domains, &fits)
 }
 
+/// A complete captured roster occupies each physical slot exactly once. Known TP or
+/// DP coordinates and the engine's shared physical order restrict each placement.
+struct PackedRoster<'a> {
+    workers: &'a [Worker],
+    observations: &'a [Worker],
+    slots: Vec<Option<usize>>,
+    used: Vec<bool>,
+    orders: Vec<u8>,
+}
+
+impl<'a> PackedRoster<'a> {
+    fn new(workers: &'a [Worker], observations: &'a [Worker], tp: usize, layouts: u8) -> Self {
+        let engines = workers.len() / tp;
+        let mut orders = vec![layouts; engines];
+        for worker in observations {
+            if let Some(dp) = worker.dp_rank.or((engines == 1).then_some(0))
+                && let Some(order) = orders.get_mut(dp as usize)
+            {
+                *order &= possible_gpu(worker);
+            }
+        }
+        Self {
+            workers,
+            observations,
+            slots: vec![None; workers.len()],
+            used: vec![false; workers.len()],
+            orders,
+        }
+    }
+
+    fn allows(&self, index: usize, slot: usize, tp: usize) -> bool {
+        let w = &self.workers[index];
+        w.tp_rank.is_none_or(|r| r == (slot % tp) as u64)
+            && w.dp_rank.is_none_or(|r| r == (slot / tp) as u64)
+            && possible_gpu(w) & self.orders[slot / tp] != 0
+    }
+
+    fn possible_orders(&self, w: &Worker) -> u8 {
+        let engines = w
+            .dp_rank
+            .and_then(|dp| self.orders.get(dp as usize))
+            .copied()
+            .unwrap_or_else(|| self.orders.iter().fold(0, |all, order| all | order));
+        engines & possible_gpu(w)
+    }
+
+    fn assigned(&self, tp: usize) -> Option<Deployment> {
+        let mut ranks = Vec::with_capacity(self.workers.len());
+        for (slot, index) in self.slots.iter().enumerate() {
+            let mut w = self.workers[(*index)?].clone();
+            w.dp_rank = Some((slot / tp) as u64);
+            w.tp_rank = Some((slot % tp) as u64);
+            ranks.push(w);
+        }
+        // Separate named observations can complete the same hardware coordinates.
+        ranks.extend(
+            self.observations
+                .iter()
+                .filter(|w| w.tp_rank.is_some() && w.dp_rank.is_some())
+                .cloned(),
+        );
+        let mut deployment =
+            Deployment::from_workers(&ranks, Some(self.workers.len() as u64), Some(tp as u64))
+                .ok()?;
+        for (engine, &order) in deployment.engines.iter_mut().zip(&self.orders) {
+            // A separate observation may identify a DP engine without identifying its TP rank.
+            engine.layouts &= order;
+        }
+        Some(deployment)
+    }
+}
+
+/// Every DP replica of rank i must route to every peer replica at that rank.
+fn packed_counts_fit(
+    roles: &[PackedRoster; 2],
+    compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
+) -> bool {
+    let (p, d) = (roles[0].workers, roles[1].workers);
+    let pair = |a: &Worker, b: &Worker| {
+        compatible(
+            a,
+            b,
+            roles[0].possible_orders(a),
+            roles[1].possible_orders(b),
+        )
+    };
+    // For integral ratios, match individual workers to the required number of
+    // peers with the existing augmenting-path matcher. Expand only to the larger width.
+    if p.len().is_multiple_of(d.len()) {
+        let peers: Vec<_> = (0..p.len()).map(|i| &d[i % d.len()]).collect();
+        return super::roster::can_pair(p, &peers, |a, b| pair(a, b));
+    }
+    if d.len().is_multiple_of(p.len()) {
+        let peers: Vec<_> = (0..d.len()).map(|i| &p[i % p.len()]).collect();
+        return super::roster::can_pair(d, &peers, |b, a| pair(a, b));
+    }
+    // With different replica denominators, bound each cohort's demand by its share
+    // of compatible peers. This disproves unequal map counts without replicating
+    // the rosters up to their least common multiple. Exact placement follows.
+    let cohorts = roles.each_ref().map(|role| {
+        let mut groups = BTreeMap::new();
+        for w in role.workers {
+            let mut same = w.clone();
+            same.dp_rank = None;
+            *groups
+                .entry((same, role.possible_orders(w)))
+                .or_insert(0u128) += 1;
+        }
+        groups
+    });
+    for side in 0..2 {
+        let peer = 1 - side;
+        for ((w, domain), n) in &cohorts[side] {
+            let eligible: u128 = cohorts[peer]
+                .iter()
+                .filter(|((other, order), _)| {
+                    if side == 0 {
+                        compatible(w, other, *domain, *order)
+                    } else {
+                        compatible(other, w, *order, *domain)
+                    }
+                })
+                .map(|(_, count)| *count)
+                .sum();
+            if n * roles[peer].workers.len() as u128 > eligible * roles[side].workers.len() as u128
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Check packed PP1 handoffs whose complete rosters lost some coordinates. A rank in
+/// each DP engine must route to that TP rank in every peer engine under one GPU order.
+pub(super) fn anonymous_packed_routable(
+    cells: [(&[Worker], &[Worker]); 2],
+    tp: usize,
+    layouts: u8,
+    push: bool,
+    version: Option<&str>,
+    no_repack: bool,
+    backend: &impl Fn(&Worker, &Worker) -> bool,
+) -> bool {
+    let [(p, _), (d, _)] = cells;
+    if tp == 0
+        || [p, d]
+            .iter()
+            .any(|r| !r.len().is_multiple_of(tp) || !r.iter().any(has_packed_evidence))
+        || p.iter()
+            .chain(d)
+            .all(|w| w.tp_rank.is_some() && w.dp_rank.is_some())
+    {
+        return true;
+    }
+    let mut roles = cells.map(|(r, observed)| PackedRoster::new(r, observed, tp, layouts));
+    if roles.iter().any(|r| r.orders.contains(&0)) {
+        return false;
+    }
+    let compatible = |p: &Worker, d: &Worker, a: u8, b: u8| {
+        (p.tp_rank.is_none() || d.tp_rank.is_none() || p.tp_rank == d.tp_rank)
+            && backend(p, d)
+            && !packed_members_conflict(p, d, (a, b), push)
+    };
+    let assignment_fits = |roles: &[PackedRoster; 2]| {
+        let Some(p) = roles[0].assigned(tp) else {
+            return false;
+        };
+        let Some(d) = roles[1].assigned(tp) else {
+            return false;
+        };
+        let (remote, local) = if push { (&d, &p) } else { (&p, &d) };
+        engines_routable(remote, local, version, no_repack, layouts, push)
+    };
+    // Identical workers add no placement constraint. This also avoids enumerating a large
+    // homogeneous historical roster merely because its coordinate columns were absent.
+    let anonymous = |w: &Worker| {
+        let mut w = w.clone();
+        w.tp_rank = None;
+        w.dp_rank = None;
+        w
+    };
+    let uniform = |rows: &[Worker]| {
+        let first = anonymous(&rows[0]);
+        rows.iter().skip(1).all(|w| anonymous(w) == first)
+    };
+    if uniform(p) && uniform(d) {
+        if !backend(&p[0], &d[0]) {
+            return false;
+        }
+        for role in &mut roles {
+            role.slots.fill(Some(0));
+        }
+        return assignment_fits(&roles);
+    }
+    if !packed_counts_fit(&roles, &compatible) {
+        return false;
+    }
+
+    // Visit the most constrained slots first. Peers at the same TP rank then
+    // immediately constrain one another across every DP replica.
+    let mut slots: Vec<_> = roles
+        .iter()
+        .enumerate()
+        .flat_map(|(side, r)| (0..r.slots.len()).map(move |slot| (side, slot)))
+        .collect();
+    slots.sort_by_cached_key(|&(side, s)| {
+        let r = &roles[side];
+        (
+            (0..r.workers.len()).filter(|&i| r.allows(i, s, tp)).count(),
+            s % tp,
+            s / tp,
+            side,
+        )
+    });
+    let candidates = roles.each_ref().map(|role| {
+        let mut workers: Vec<_> = (0..role.workers.len()).collect();
+        workers.sort_unstable_by_key(|&i| &role.workers[i]);
+        workers
+    });
+    let free_tp = roles
+        .iter()
+        .all(|r| r.observations.iter().all(|w| w.tp_rank.is_none()));
+    // A free TP column label is shared between the roles. Select a canonical
+    // ordering of the first prefill engine; every real placement has one such relabeling.
+    let mut pending = vec![(0usize, None::<usize>, 0u8); slots.len()];
+    let mut depth = 0;
+    loop {
+        let (side, slot) = slots[depth];
+        let dp = slot / tp;
+        let (next, last, prior_order) = &mut pending[depth];
+        if let Some(previous) = roles[side].slots[slot].take() {
+            roles[side].used[previous] = false;
+            roles[side].orders[dp] = *prior_order;
+        }
+        let mut placed = false;
+        while let Some(&index) = candidates[side].get(*next) {
+            *next += 1;
+            let r = &roles[side];
+            let w = &r.workers[index];
+            if r.used[index]
+                || !r.allows(index, slot, tp)
+                || last.is_some_and(|j| r.workers[j] == *w)
+            {
+                continue;
+            }
+            *last = Some(index);
+            if free_tp
+                && side == 0
+                && dp == 0
+                && r.slots[..tp].iter().enumerate().any(|(rank, chosen)| {
+                    chosen.is_some_and(|j| {
+                        (rank < slot && r.workers[j] > *w) || (rank > slot && r.workers[j] < *w)
+                    })
+                })
+            {
+                continue;
+            }
+            let old = r.orders[dp];
+            let domain = old & possible_gpu(w);
+            let peer = &roles[1 - side];
+            if peer
+                .slots
+                .iter()
+                .enumerate()
+                .skip(slot % tp)
+                .step_by(tp)
+                .any(|(s, assigned)| {
+                    assigned.is_some_and(|i| {
+                        let other = &peer.workers[i];
+                        let other_order = peer.orders[s / tp];
+                        if side == 0 {
+                            !compatible(w, other, domain, other_order)
+                        } else {
+                            !compatible(other, w, other_order, domain)
+                        }
+                    })
+                })
+            {
+                continue;
+            }
+            *prior_order = old;
+            roles[side].slots[slot] = Some(index);
+            roles[side].used[index] = true;
+            roles[side].orders[dp] = domain;
+            placed = true;
+            break;
+        }
+        if placed {
+            if depth + 1 == slots.len() {
+                if assignment_fits(&roles) {
+                    return true;
+                }
+            } else {
+                depth += 1;
+            }
+        } else {
+            pending[depth] = (0, None, 0);
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 // The 0.31 and 0.33 probes record a list of block-first views for each layer.
 pub(super) fn block_first_probe(version: Option<&str>) -> bool {
     version.is_some_and(|v| matches!(v.split('+').next(), Some("0.31.0" | "0.33.0")))
@@ -839,13 +1145,13 @@ fn layer_order(left: &str, right: &str) -> std::cmp::Ordering {
     parts(left).cmp(parts(right))
 }
 
-fn attention_address(
+fn attention_region(
     group: &Value,
     name: &str,
     view: &Value,
     bytes: u64,
     blocks: u64,
-) -> Option<u64> {
+) -> Option<(u64, Option<u64>)> {
     let start = view["storage_offset_bytes"].as_u64()?;
     let shape = view["shape"].as_array()?;
     let steps = view["stride_bytes"].as_array()?;
@@ -878,10 +1184,10 @@ fn attention_address(
     let segment = num.checked_mul(stride)?;
     let block_major = bytes.checked_sub(segment).is_some_and(|tail| tail < stride);
     Some(if block_major {
-        if contiguous_page(group, name, view, &dims[1..], item).is_some() {
-            start
+        if let Some(width) = contiguous_page(group, name, view, &dims[1..], item) {
+            (start, u64::try_from(width).ok())
         } else {
-            0
+            (0, None)
         }
     } else {
         // The connector can split a plane-major cache into several regions.
@@ -889,7 +1195,7 @@ fn attention_address(
         if dims.iter().try_fold(item, |n, (d, _)| n.checked_mul(*d))? != segment {
             return None;
         }
-        start
+        (start, Some(page / (pool / kernel)))
     })
 }
 
@@ -942,7 +1248,7 @@ fn gpu_region_owners(rank: &Value, block_first: bool) -> Option<BTreeSet<String>
                     start
                 }
                 "attention" if views.len() == 1 && ordinary_spec(concrete_spec(group, name)?) => {
-                    attention_address(group, name, first, bytes, blocks)?
+                    attention_region(group, name, first, bytes, blocks)?.0
                 }
                 _ => return None,
             };
@@ -979,22 +1285,47 @@ pub(super) fn packed_mla_members(
     packed_gpu_members(cache, false)
 }
 
-fn packed_gpu_members(cache: &Value, bound_views: bool) -> Option<BTreeMap<String, (u64, u64)>> {
+/// The connector uses one physical kernel block size across all participating layers.
+fn mla_block_sizes(cache: &Value) -> Option<(u64, u64)> {
     let groups = cache["groups"].as_array()?;
     let kernels = cache["model_runner"]["kernel_block_sizes"].as_array()?;
     let block = groups.first()?["block_size_tokens"]
         .as_u64()
-        .filter(|n| *n > 0)?;
+        .filter(|&n| n > 0)?;
     let kernel = kernels.first()?.as_u64().filter(|&n| n > 0)?;
-    if !block.is_multiple_of(kernel) {
+    if kernels.len() != groups.len()
+        || !block.is_multiple_of(kernel)
+        || groups
+            .iter()
+            .zip(kernels)
+            .any(|(g, k)| g["block_size_tokens"] != block || *k != kernel)
+    {
         return None;
     }
+    // Compressed layers do not participate in the connector's kernel selection.
+    let proven = block == kernel
+        || groups.iter().any(|g| {
+            g["layer_names"].as_array().is_some_and(|ns| {
+                !ns.is_empty()
+                    && ns.iter().all(|n| {
+                        n.as_str().is_some_and(|name| {
+                            super::roster::participates_in_transfer_kernel(&g["layer_specs"][name])
+                        })
+                    })
+            })
+        });
+    proven.then_some((block, kernel))
+}
+
+fn packed_gpu_members(cache: &Value, bound_views: bool) -> Option<BTreeMap<String, (u64, u64)>> {
+    let groups = cache["groups"].as_array()?;
+    let (block, kernel) = mla_block_sizes(cache)?;
     let ratio = block / kernel;
     let [storage] = cache["storages"].as_array()?.as_slice() else {
         return None;
     };
     let device = storage["device"].as_str()?;
-    if !(device == "cuda" || device.starts_with("cuda:")) || groups.len() != kernels.len() {
+    if !(device == "cuda" || device.starts_with("cuda:")) {
         return None;
     }
     let size = storage["size_bytes"].as_u64()?;
@@ -1005,21 +1336,14 @@ fn packed_gpu_members(cache: &Value, bound_views: bool) -> Option<BTreeMap<Strin
     let views = cache["layer_tensors"].as_object()?;
     let mut members = BTreeMap::new();
     let mut row_stride = None;
-    let mut transfer_kernel_proven = ratio == 1;
-    for (group, selected) in groups.iter().zip(kernels) {
-        if group["kind"] != "attention"
-            || !single_head_mla(group)
-            || group["block_size_tokens"] != block
-            || selected.as_u64()? != kernel
-        {
+    for group in groups {
+        if group["kind"] != "attention" || !single_head_mla(group) {
             return None;
         }
         let names = group["layer_names"].as_array()?;
-        let mut participates = !names.is_empty();
         for name in names {
             let name = name.as_str()?;
             let spec = &group["layer_specs"][name];
-            participates &= super::roster::participates_in_transfer_kernel(spec);
             let [view] = views.get(name)?.as_array()?.as_slice() else {
                 return None;
             };
@@ -1063,12 +1387,8 @@ fn packed_gpu_members(cache: &Value, bound_views: bool) -> Option<BTreeMap<Strin
                 return None;
             }
         }
-        // Compressed layers are absent from the connector's kernel selection. One wholly
-        // participating group proves no larger common divisor than this measured kernel.
-        transfer_kernel_proven |= participates;
     }
-    (transfer_kernel_proven && !members.is_empty() && members.len() == views.len())
-        .then_some(members)
+    (!members.is_empty() && members.len() == views.len()).then_some(members)
 }
 
 /// Physical PP1 MLA GPU pages observed independently of the connector selected for serving.
@@ -1081,6 +1401,10 @@ pub(super) struct MlaPages {
     shared_groups: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     region_names: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    region_widths: BTreeMap<String, u64>,
 }
 
 impl MlaPages {
@@ -1111,6 +1435,8 @@ impl MlaPages {
                 .filter(|g| g["layer_names"].as_array().is_some_and(|n| !n.is_empty()))
                 .count()
                 > 1;
+        let block_tokens = mla_block_sizes(cache).map(|(_, kernel)| kernel);
+        let mut region_widths = BTreeMap::new();
         // A packed sender advertises every participating layer in its member map. For a
         // layer-first receiver, use NIXL registration addresses to establish the region names.
         let region_names = (|| {
@@ -1135,19 +1461,31 @@ impl MlaPages {
                         return None;
                     };
                     let storage = view["storage_id"].as_str()?;
-                    let address =
-                        attention_address(group, name, view, *stores.get(storage)?, blocks)?;
+                    let (address, width) =
+                        attention_region(group, name, view, *stores.get(storage)?, blocks)?;
                     if !names.insert(name.to_owned()) || !addresses.insert((storage, address)) {
                         return None;
+                    }
+                    if view["kernel_block_stride"] == 0
+                        && block_tokens
+                            .is_some_and(|kernel| view["kernel_block_size_tokens"] == kernel)
+                        && let Some(width) = width
+                    {
+                        region_widths.insert(name.to_owned(), width);
                     }
                 }
             }
             (!names.is_empty() && names.len() == views.len()).then_some(names)
         })();
+        if region_names.is_none() {
+            region_widths.clear();
+        }
         (members.is_some() || region_names.is_some()).then_some(Self {
             members,
             shared_groups,
             region_names,
+            block_tokens,
+            region_widths,
         })
     }
 
@@ -1163,6 +1501,24 @@ impl MlaPages {
                 return Err(conflict("cache region names"));
             }
             self.region_names = Some(other.clone());
+        }
+        if let Some(other) = other.block_tokens {
+            if self
+                .block_tokens
+                .replace(other)
+                .is_some_and(|ours| ours != other)
+            {
+                return Err(conflict("physical transfer block size"));
+            }
+        }
+        for (name, &width) in &other.region_widths {
+            if self
+                .region_widths
+                .insert(name.clone(), width)
+                .is_some_and(|ours| ours != width)
+            {
+                return Err(conflict("cache region widths"));
+            }
         }
         self.shared_groups |= other.shared_groups;
         Ok(())
@@ -1229,6 +1585,19 @@ pub(super) fn packed_members_conflict(
                 return false;
             }
             if !push && receiver.is_empty() {
+                if let (Some(remote), Some(local)) = (p_pages.and_then(|p| p.block_tokens), d_pages)
+                    && let Some(tokens) = local.block_tokens
+                    && (remote == 0
+                        || tokens == 0
+                        || !tokens.is_multiple_of(remote)
+                        || local.region_widths.iter().any(|(n, width)| {
+                            sender.get(n).is_some_and(|(_, remote_width)| {
+                                width / (tokens / remote) != *remote_width
+                            })
+                        }))
+                {
+                    continue;
+                }
                 if p_pages.is_some_and(|pages| pages.shared_groups) {
                     continue;
                 }
@@ -1558,6 +1927,46 @@ pub(super) fn from_strides(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn split_mla_regions_use_the_receiver_to_sender_physical_block_ratio() {
+        let maps = |bytes| BTreeMap::from([("a".to_owned(), bytes)]);
+        let sender = Worker {
+            host_buffer: Some(false),
+            use_mla: Some(true),
+            gpu_cache_layout: Layouts::named("BLHNC"),
+            gpu_mla_pages: Some(MlaPages {
+                block_tokens: Some(16),
+                members: Some(BTreeMap::from([("a".to_owned(), (0, 64))])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (tokens, width, conflict) in [
+            (Some(16), 64, false),
+            (Some(16), 32, true),
+            (Some(32), 128, false),
+            (Some(32), 64, true),
+            (Some(24), 96, true),
+            (None, 32, false),
+        ] {
+            let destination = Worker {
+                host_buffer: Some(false),
+                use_mla: Some(true),
+                gpu_cache_layout: Layouts::named("LBHNC"),
+                gpu_mla_pages: Some(MlaPages {
+                    block_tokens: tokens,
+                    region_widths: maps(width),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                packed_members_conflict(&sender, &destination, (ALL, ALL), false),
+                conflict
+            );
+        }
+    }
 
     fn registered_layers(rank: &Value) -> Option<BTreeSet<String>> {
         super::registered_layers(rank, block_first_probe(rank["runtime"]["version"].as_str()))
