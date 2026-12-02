@@ -59,7 +59,7 @@ engine:
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.<role>.scheduler.scheduler_recv_interval` | `1` (SGLang's default) | predict only | SGLang only (`--scheduler-recv-interval`). Positive integer; `1` reads arrivals on every scheduler iteration. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang receive interval](#sglang-receive-interval). |
-| `workers.aggregated.scheduler.overlap_first_token` | Unset | predict only | SGLang only, on aggregated workers with `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. `{result_processing_ms, disable_consecutive_prefill_overlap}`: a finishing prefill's first tokens leave when SGLang's overlap loop processes its result, after the next batch has run. Unset releases them at the prefill's pass end. `result_processing_ms` defaults to `0` and is measured on the deployment; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap first token](#sglang-overlap-first-token). |
+| `workers.aggregated.scheduler.overlap_first_token` | Unset | predict only | SGLang only, on aggregated workers with MTP (`nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-first-token). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.<role>.scheduler.async_scheduling` | On except with ngram drafts or MTP + G2 without a recurrent state cache | predict only | vLLM only. Boolean. Both exceptions require synchronous scheduling. See [vLLM async scheduling](#vllm-async-scheduling). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
@@ -745,79 +745,104 @@ and the weights in
 
 <a id="sglang-overlap-first-token"></a>
 
-### SGLang overlap first token
+### SGLang overlap-loop output release
 
 SGLang runs its overlap scheduler loop by default. Each iteration runs the
 next batch before it processes the previous batch's result, and processing a
-prefill's result is what sends its first token to the client:
+result is what sends that batch's tokens to the client, first tokens and
+decode tokens alike:
 
 - running a decode returns once the decode is launched;
-- running a prefill returns only once its forward ends, so the first token of
-  a prefill followed by another prefill waits for that whole second prefill.
+- running a prefill returns only once its forward ends, so the tokens of a
+  pass followed by a prefill wait for that whole prefill.
 
-`overlap_first_token` models when a finishing prefill's first tokens leave:
+`overlap_first_token` models when each pass's outputs leave:
 
-| Next pass | First tokens leave at |
+| Next pass | Outputs leave at |
 | --- | --- |
-| Prefill | the end of that prefill's forward + `result_processing_ms` |
-| Decode | the start of that decode + `result_processing_ms` |
-| None: nothing to run | the end of this prefill's pass + `result_processing_ms` |
+| Prefill | the end of that prefill's forward + the processing time |
+| Decode | the start of that decode + the processing time |
+| None: nothing to run | the end of this pass + the processing time |
+
+The processing time is `result_processing_ms` for a prefill pass and
+`decode_result_processing_ms` for a decode pass.
 
 ```yaml
 engine:
   backend: sglang
+  nextn: 3
   workers:
     aggregated:
       scheduler:
         overlap_first_token:
           result_processing_ms: 5
+          decode_result_processing_ms: 7
           disable_consecutive_prefill_overlap: false
 ```
 
 `disable_consecutive_prefill_overlap: true` mirrors
 `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP=1`: SGLang then processes a
-prefill's result before it runs a following prefill, so that row also becomes
-the end of this prefill's pass + `result_processing_ms`.
+prefill's result before it runs a following prefill, so a prefill followed by
+a prefill releases its outputs at the end of its own pass +
+`result_processing_ms`. A decode followed by a prefill still waits for it.
 
 Defaults:
 
-- Without `overlap_first_token`, first tokens leave at their pass end, as
-  before.
+- Without `overlap_first_token`, outputs leave at their pass end, as before.
+- `result_processing_ms` defaults to `0`, and an unset
+  `decode_result_processing_ms` takes the value of `result_processing_ms`.
+  Replay neither fits nor assumes a value; measure them on your deployment.
+  The values in the example are only an illustration.
 - `disable_consecutive_prefill_overlap` defaults to `false`, SGLang's default.
-- `result_processing_ms` defaults to `0`. Replay neither fits nor assumes a
-  value; measure it on your deployment. The value in the example is only an
-  illustration. With `disable_consecutive_prefill_overlap: true`, a
-  `result_processing_ms` of `0` gives the same result as leaving the block
-  unset.
 
-Measure `result_processing_ms` from step records that carry, for each batch,
-the host time at which `run_batch` starts and the time at which
-`process_batch_result` ends. Take every prefill step that sends a first token
-and is followed by a decode step, and take the median of the time from the
-decode's `run_batch` start to the end of the prefill's result processing. It
-contains the decode's launch and the processing of the prefill's result.
+The field requires MTP (`nextn` above 0): a prefill's `run_batch` was
+measured to block only on deployments with MTP, while SGLang v0.5.23 launches
+a prefill without speculative decoding without waiting for its forward.
 
-SGLang processes results in order, so while first tokens are held, the
-outputs of later passes wait behind them; decode tokens otherwise still leave
-at their pass end. Cancelling a request drops its held first token, and a
-request that finishes with its first token stays owned by the worker until
-that token leaves.
+One processing time for both pass kinds delays every token alike, so TTFT and
+end-to-end latency grow by it and TPOT, (last token - first token) / (output
+tokens - 1), does not change. Different values change TPOT by their
+difference / (output tokens - 1). Decode tokens followed by a prefill wait for
+that prefill, which changes the time between tokens and, when the last token
+waits, TPOT.
+
+Measure both values from step records that carry, for each batch, the host
+time at which `run_batch` starts, the time at which `process_batch_result`
+ends, and the batch's device time:
+
+- `result_processing_ms`: for every prefill step that sends a first token and
+  is followed by a decode step, the median time from the decode's
+  `run_batch` start to the end of the prefill's result processing;
+- `decode_result_processing_ms`: for every decode step followed by a decode
+  step, the median time from the later of the next decode's `run_batch` start
+  and this decode's device end to the end of this decode's result processing.
+  The overlap loop launches the next decode while this one still runs, and
+  replay already spends that time in the pass.
+
+Results leave in pass order. Cancelling a request drops its held outputs, and
+a request stays owned by the worker until its last output leaves. When a pass
+retracts a request, the output the previous pass produced for it is dropped,
+as SGLang skips a retracted request when it processes that result; the request
+generates the token again after readmission.
 
 Not modeled:
 
 - The host time between a prefill's forward end and the start of the next
-  pass, such as processing the previous decode's result and selecting the
-  next batch. The next pass still starts when the prefill ends.
-- The processing time of decode results.
+  pass, such as processing the previous result and selecting the next batch.
+  The next pass still starts when the prefill ends.
+- Both processing times include the next decode's launch. Behind a prefill's
+  forward, SGLang processes a result a few milliseconds sooner.
 - The wait of a prefill for a decode that is still on the GPU.
 - The SGLang line at which running a prefill blocks has not been identified.
-  The blocking was measured on deployments with MTP speculative decoding; it
-  is not verified without speculation.
 - The host loop, attention DP, disaggregated and AFD workers, which reject the
-  field. Only offline replay (`--stack engine`) releases the held tokens.
+  field. Only offline replay (`--stack engine`) releases the held outputs.
 
 Behavior follows SGLang v0.5.23
-[`event_loop_overlap` and `is_disable_overlap_for_batch`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L2061-L2156)
+[`event_loop_overlap` and `is_disable_overlap_for_batch`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L2061-L2156),
+the retracted-request skips in
+[`batch_result_processor.py:345`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L345)
+and
+[`:1023`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L1023)
 and the flag's default in
 [`environ.py:693`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L693).
 
@@ -831,7 +856,7 @@ received at iteration boundaries and a forward's outputs become visible one
 iteration later. The host loop assumes that running a prefill returns at its
 launch, as running a decode does. Measured deployments with MTP block until
 the prefill's forward ends (see
-[SGLang overlap first token](#sglang-overlap-first-token)); there, the host
+[SGLang overlap-loop output release](#sglang-overlap-first-token)); there, the host
 loop releases the outputs before a prefill up to one prefill forward early and
 selects the next batch before that prefill ends. `frontend` or `host_profile`
 adds the request path ahead of the scheduler as pools of black-box stages and

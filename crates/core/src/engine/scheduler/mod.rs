@@ -374,6 +374,15 @@ impl EngineCore {
         }
     }
 
+    /// SGLang overlap loop: forget the last `count` output tokens of a
+    /// request retracted before its previous result was processed.
+    pub(crate) fn discard_retracted_output_tokens(&mut self, request_id: Uuid, count: usize) {
+        match self {
+            Self::Sglang(core) => core.discard_retracted_output_tokens(request_id, count),
+            Self::Vllm(_) => unreachable!("only SGLang ranks hold overlap-loop results"),
+        }
+    }
+
     /// Duration of the last resolved SGLang forward, excluding preselection waits.
     pub(crate) fn last_forward_ms(&self) -> Option<f64> {
         match self {

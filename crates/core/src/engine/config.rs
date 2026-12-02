@@ -423,37 +423,59 @@ pub struct SglangConfig {
         skip_serializing_if = "is_default_scheduler_recv_interval"
     )]
     pub scheduler_recv_interval: usize,
-    /// When an aggregated worker's overlap loop releases a finishing prefill's
-    /// first tokens. Unset releases them when the prefill's pass ends, as
+    /// When an aggregated worker's overlap loop releases each pass's outputs,
+    /// first tokens included. Unset releases them when their pass ends, as
     /// before; see [`SglangOverlapFirstTokenConfig`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_first_token: Option<SglangOverlapFirstTokenConfig>,
 }
 
-/// First-token release of SGLang's overlap scheduler loop
+/// Output release of SGLang's overlap scheduler loop
 /// (`event_loop_overlap`, v0.5.23 `scheduler.py:2061-2134`).
 ///
-/// The loop processes a batch's result, which sends a finishing prefill's
-/// first token, after it has run the next batch. Running a decode returns
+/// The loop processes every batch's result, which sends its tokens, after it
+/// has run the next batch (`scheduler.py:2109-2120`). Running a decode returns
 /// once it is launched; running a prefill returns once its forward ends. A
-/// prefill's first tokens therefore leave `result_processing_ms` after the
-/// next pass starts, or after the next pass's forward ends when that pass is a
-/// prefill too. With `disable_consecutive_prefill_overlap`, a prefill followed
-/// by a prefill has its result processed before the next one runs
-/// (`scheduler.py:2096-2097`, `2136-2156`). Later outputs wait behind held
-/// first tokens, as the loop processes results in order. A rank holds them
-/// until the driver releases them through
-/// `GeneralizedMockerEngine::take_due_emissions`, as offline aggregated
-/// replay does with one attention-DP rank; other drivers must leave this unset.
+/// pass's outputs therefore leave its kind's processing time after the next
+/// pass starts, after the next pass's forward ends when that pass is a
+/// prefill, or after the pass itself ends when nothing runs next. With
+/// `disable_consecutive_prefill_overlap`, a prefill followed by a prefill has
+/// its result processed before the next one runs (`scheduler.py:2096-2097`,
+/// `2136-2156`). Results leave in pass order. A request that the next pass
+/// retracts loses the outputs held for it, as `process_batch_result` skips a
+/// retracted request (`batch_result_processor.py:345`, `1023`). A rank holds them until
+/// the driver releases them through `GeneralizedMockerEngine::take_due_emissions`,
+/// as offline aggregated replay does with one attention-DP rank; other
+/// drivers must leave this unset.
+///
+/// Requires MTP (`aic_nextn`): the blocking prefill `run_batch` was measured on
+/// MTP deployments, while v0.5.23's non-speculative overlap path launches a
+/// prefill without waiting for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SglangOverlapFirstTokenConfig {
     /// Measured time from the moment the next batch is run (a decode's
-    /// launch, a prefill's forward end) to the first token's release, in ms.
-    /// Unset is zero.
+    /// launch, a prefill's forward end) to the release of a prefill pass's
+    /// outputs, in ms. Unset is zero.
     pub result_processing_ms: f64,
+    /// The same for a decode pass's outputs. Unset uses
+    /// `result_processing_ms`, so every output is delayed alike.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_result_processing_ms: Option<f64>,
     /// `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP` (SGLang default: false).
     pub disable_consecutive_prefill_overlap: bool,
+}
+
+impl SglangOverlapFirstTokenConfig {
+    /// Processing time of a prefill or a decode pass's result.
+    pub(crate) fn processing_ms(&self, prefill: bool) -> f64 {
+        if prefill {
+            self.result_processing_ms
+        } else {
+            self.decode_result_processing_ms
+                .unwrap_or(self.result_processing_ms)
+        }
+    }
 }
 
 const fn default_reserved_decode_tokens() -> usize {
@@ -509,9 +531,11 @@ impl SglangConfig {
         );
         ensure!(
             self.overlap_first_token.is_none_or(|overlap| {
-                overlap.result_processing_ms.is_finite() && overlap.result_processing_ms >= 0.0
+                [overlap.processing_ms(true), overlap.processing_ms(false)]
+                    .iter()
+                    .all(|ms| ms.is_finite() && *ms >= 0.0)
             }),
-            "sglang.overlap_first_token.result_processing_ms must be finite and non-negative"
+            "sglang.overlap_first_token processing times must be finite and non-negative"
         );
         ensure!(
             self.max_prefill_tokens > 0,
@@ -2176,6 +2200,12 @@ impl EngineConfig {
                             if matches!(provider.as_str(), "afd" | "aic-afd")
                     ),
                 "sglang.overlap_first_token is unsupported for AFD"
+            );
+            // A prefill's blocking `run_batch` was measured only with MTP; the
+            // non-speculative overlap path has no host synchronization there.
+            ensure!(
+                self.aic_nextn.is_some(),
+                "sglang.overlap_first_token requires MTP speculative decoding (aic_nextn)"
             );
         }
         ensure!(
@@ -4544,22 +4574,45 @@ mod tests {
         assert!(encoded["sglang"].get("overlap_first_token").is_none());
 
         // An empty block models SGLang's defaults: overlap on, no processing time.
-        let empty = serde_json::json!({"backend": "sglang", "sglang": {"overlap_first_token": {}}});
+        let empty = serde_json::json!({
+            "backend": "sglang",
+            "aic_nextn": 1,
+            "sglang": {"overlap_first_token": {}},
+        });
         let empty: EngineConfig = serde_json::from_value(empty).unwrap();
         assert_eq!(
             empty.sglang.overlap_first_token,
             Some(SglangOverlapFirstTokenConfig {
                 result_processing_ms: 0.0,
+                decode_result_processing_ms: None,
                 disable_consecutive_prefill_overlap: false,
             })
         );
         empty.validate().unwrap();
-        let set = serde_json::json!({"backend": "sglang", "sglang": {"overlap_first_token": {
+        let set = serde_json::json!({"backend": "sglang", "aic_nextn": 1, "sglang": {"overlap_first_token": {
             "result_processing_ms": 5.2,
+            "decode_result_processing_ms": 7.0,
             "disable_consecutive_prefill_overlap": true,
         }}});
         let set: EngineConfig = serde_json::from_value(set).unwrap();
         set.validate().unwrap();
+        let overlap = set.sglang.overlap_first_token.unwrap();
+        assert_eq!(
+            (overlap.processing_ms(true), overlap.processing_ms(false)),
+            (5.2, 7.0)
+        );
+        // Unset, a decode pass's result takes the prefill pass's time.
+        let mut shared = overlap;
+        shared.decode_result_processing_ms = None;
+        assert_eq!(shared.processing_ms(false), 5.2);
+        let mut encoded = set.clone();
+        encoded.sglang.overlap_first_token = Some(shared);
+        let encoded = serde_json::to_value(encoded).unwrap();
+        assert!(
+            encoded["sglang"]["overlap_first_token"]
+                .get("decode_result_processing_ms")
+                .is_none()
+        );
         let decoded: EngineConfig =
             serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
         assert_eq!(decoded.sglang, set.sglang);
@@ -4568,16 +4621,19 @@ mod tests {
         assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
 
         for invalid in [-1.0, f64::NAN, f64::INFINITY] {
-            let mut config = empty.clone();
-            config.sglang.overlap_first_token = Some(SglangOverlapFirstTokenConfig {
-                result_processing_ms: invalid,
-                disable_consecutive_prefill_overlap: false,
-            });
-            let error = config.validate().unwrap_err().to_string();
-            assert!(
-                error.contains("result_processing_ms must be finite and non-negative"),
-                "{error}"
-            );
+            for (prefill_ms, decode_ms) in [(invalid, None), (1.0, Some(invalid))] {
+                let mut config = empty.clone();
+                config.sglang.overlap_first_token = Some(SglangOverlapFirstTokenConfig {
+                    result_processing_ms: prefill_ms,
+                    decode_result_processing_ms: decode_ms,
+                    disable_consecutive_prefill_overlap: false,
+                });
+                let error = config.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains("processing times must be finite and non-negative"),
+                    "{error}"
+                );
+            }
         }
 
         let overlap = empty.sglang.overlap_first_token;
@@ -4634,6 +4690,10 @@ mod tests {
                     ..EngineConfig::for_backend(Backend::Sglang)
                 }),
                 "sglang.overlap_first_token is unsupported for AFD",
+            ),
+            (
+                with(EngineConfig::for_backend(Backend::Sglang)),
+                "requires MTP speculative decoding",
             ),
         ] {
             assert!(error.contains(message), "{error}");

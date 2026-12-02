@@ -580,7 +580,7 @@ def test_prediction_accepts_sglang_scheduler_recv_interval_on_prefill_but_not_de
 
 def test_prediction_sglang_overlap_first_token_is_opt_in_and_round_trips() -> None:
     engine = _engine()
-    engine["backend"] = "sglang"
+    engine.update(backend="sglang", nextn=1, nextn_accepted=0.0)
     config = CorePredictionConfig.model_validate({"engine": engine})
     assert config.engine.workers.aggregated.scheduler.overlap_first_token is None
     assert config.model_dump(mode="json")["engine"]["workers"]["aggregated"]["scheduler"]["overlap_first_token"] is None
@@ -589,9 +589,14 @@ def test_prediction_sglang_overlap_first_token_is_opt_in_and_round_trips() -> No
     engine["workers"]["aggregated"] = {"scheduler": {"overlap_first_token": {}}}
     overlap = CorePredictionConfig.model_validate({"engine": engine}).engine.workers.aggregated.scheduler
     assert overlap.overlap_first_token.result_processing_ms == 0.0
+    assert overlap.overlap_first_token.decode_result_processing_ms is None
     assert overlap.overlap_first_token.disable_consecutive_prefill_overlap is False
 
-    block = {"result_processing_ms": 5.2, "disable_consecutive_prefill_overlap": True}
+    block = {
+        "result_processing_ms": 5.2,
+        "decode_result_processing_ms": 7.0,
+        "disable_consecutive_prefill_overlap": True,
+    }
     engine["workers"]["aggregated"] = {"scheduler": {"overlap_first_token": block}}
     config = CorePredictionConfig.model_validate({"engine": engine})
     dumped = config.model_dump(mode="json")
@@ -605,13 +610,14 @@ def test_prediction_sglang_overlap_first_token_is_opt_in_and_round_trips() -> No
         {"result_processing_ms": -1},
         {"result_processing_ms": float("inf")},
         {"result_processing_ms": "5"},
+        {"decode_result_processing_ms": -1},
         {"disable_consecutive_prefill_overlap": 1},
         {"ms": 5},
     ],
 )
 def test_prediction_rejects_invalid_sglang_overlap_first_token(block) -> None:
     engine = _engine()
-    engine["backend"] = "sglang"
+    engine.update(backend="sglang", nextn=1, nextn_accepted=0.0)
     engine["workers"]["aggregated"] = {"scheduler": {"overlap_first_token": block}}
     with pytest.raises(ValidationError, match="overlap_first_token"):
         CorePredictionConfig.model_validate({"engine": engine})
@@ -623,11 +629,12 @@ def test_prediction_rejects_invalid_sglang_overlap_first_token(block) -> None:
         ({"host_loop": True}, "requires host_loop=false and scheduler_select_time_ms=0"),
         ({"scheduler": {"scheduler_select_time_ms": 1.0}}, "requires host_loop=false and scheduler_select_time_ms=0"),
         ({"parallelism": {"attention_data": 2}}, "requires attention_data=1"),
+        ({}, r"requires MTP speculative decoding \(nextn\)"),
     ],
 )
 def test_prediction_rejects_sglang_overlap_first_token_outside_its_scope(worker, message) -> None:
     engine = _engine()
-    engine["backend"] = "sglang"
+    engine.update(backend="sglang", nextn=1 if worker else 0, nextn_accepted=0.0 if worker else None)
     worker = {**worker, "scheduler": {**worker.get("scheduler", {}), "overlap_first_token": {}}}
     engine["workers"]["aggregated"] = worker
     with pytest.raises(ValidationError, match=rf"workers.aggregated.scheduler.overlap_first_token {message}"):

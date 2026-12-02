@@ -155,14 +155,18 @@ class PassLaunchConfig(StrictModel):
 
 
 class SglangOverlapFirstTokenConfig(StrictModel):
-    """When SGLang's overlap loop releases a finishing prefill's first tokens, measured on the deployment."""
+    """When SGLang's overlap loop releases each pass's outputs, measured on the deployment."""
 
     result_processing_ms: NonNegativeFloat = Field(
         default=0.0,
         description=(
             "Measured time from the moment the next batch is run (a decode's launch, a prefill's forward end) to the "
-            "first token's release, in ms. Unset is zero."
+            "release of a prefill pass's outputs, in ms. Unset is zero."
         ),
+    )
+    decode_result_processing_ms: NonNegativeFloat | None = Field(
+        default=None,
+        description="The same for a decode pass's outputs. Unset uses result_processing_ms, delaying every output alike.",
     )
     disable_consecutive_prefill_overlap: StrictBool = Field(
         default=False,
@@ -225,9 +229,10 @@ class SchedulerPredictionConfig(StrictModel):
     overlap_first_token: SglangOverlapFirstTokenConfig | None = Field(
         default=None,
         description=(
-            "SGLang aggregated workers only: release a finishing prefill's first tokens when the overlap loop "
-            "processes its result, after the next batch has run (a decode's launch, a prefill's forward end) plus "
-            "result_processing_ms. Unset releases them at the prefill's pass end."
+            "SGLang aggregated workers with MTP only: release each pass's outputs, first tokens included, when the "
+            "overlap loop processes its result, after the next batch has run (a decode's launch, a prefill's forward "
+            "end) plus the measured processing time. Unset releases them at their pass end. MTP is required because "
+            "a prefill's blocking run_batch was measured only with it."
         ),
     )
 
@@ -1986,7 +1991,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
 
 
 def _validate_prediction_overlap_first_token(engine: EnginePredictionConfig) -> None:
-    """`scheduler.overlap_first_token` holds an aggregated SGLang rank's first tokens past its pass."""
+    """`scheduler.overlap_first_token` holds an aggregated SGLang rank's outputs past their pass."""
     for role in ("prefill", "decode"):
         worker = getattr(engine.workers, role)
         if worker is not None and not is_afd_worker(worker) and worker.scheduler.overlap_first_token is not None:
@@ -2000,6 +2005,10 @@ def _validate_prediction_overlap_first_token(engine: EnginePredictionConfig) -> 
         )
     if worker.parallelism.attention_data != 1:
         raise ValueError("workers.aggregated.scheduler.overlap_first_token requires attention_data=1")
+    # A prefill's blocking run_batch was measured only with MTP; SGLang's non-speculative overlap path launches a
+    # prefill without waiting for it.
+    if not engine.nextn:
+        raise ValueError("workers.aggregated.scheduler.overlap_first_token requires MTP speculative decoding (nextn)")
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
