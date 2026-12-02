@@ -180,6 +180,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Qwen38Hc(_)
         | Op::Qwen38PrefillHost(_)
         | Op::Qwen38MtpGraph(_)
+        | Op::Qwen38MtpIteration(_)
         | Op::MeasuredComposite(_)
         | Op::Dsv41Linear(_)
         | Op::TokenScale(_)

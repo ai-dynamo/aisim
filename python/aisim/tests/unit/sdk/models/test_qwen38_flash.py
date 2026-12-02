@@ -8,6 +8,7 @@ vendored; these tests write a synthetic config with the published geometry.
 
 import json
 import os
+import re
 from collections import Counter
 
 import pyarrow.parquet as pq
@@ -475,6 +476,119 @@ def test_composed_mixed_step_prices_the_verify_graph_once(checkpoint):
         model, database, ctx_tokens=64, gen_tokens=0, isl=512, osl=2, prefix=0
     )
     assert not set(graphs) & {name for name, ms in prefill["per_op_latency_ms"].items() if ms}
+
+
+# MTP_ITERATION_US rows of qwen38.rs: (fixed us, per-request us) of the sampling,
+# GDN state commit and other eager kernels between the forwards' timers, and the
+# flat host idle, per decode iteration.
+MTP_ITERATION = {
+    ("b200_sxm", 1, 1): (((278.0, 25.90), (17.3, 34.76), (53.9, 2.16)), 128.4),
+    ("h200_sxm", 2, 2): (((283.1, 37.96), (9.7, 10.14), (58.1, 1.32)), 126.8),
+}
+MTP_ITERATION_KERNELS = ("verify_post_sampling", "verify_post_state_commit", "verify_post_other")
+# The forward passes of a decode iteration in the SGLang step scorer
+# (scripts/fpm_accuracy/score_sglang_steps.py ``FORWARDS``): operation-name patterns.
+DECODE_FORWARD_PATTERNS = (r"generation_", r"draft_.*_decode_", r"draft_.*_extend_")
+
+
+def _mtp_decode_step(requests, nextn):
+    """A decode-only step in the operation-level convention (requests packed by the verify width)."""
+    width = nextn + 1
+    return {
+        "version": 1,
+        "scheduled_requests": {
+            "num_prefill_requests": 0,
+            "sum_prefill_tokens": 0,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": width * requests,
+            "sum_decode_kv_tokens": width * requests * 65536,
+            "var_decode_kv_tokens": 0.0,
+        },
+    }
+
+
+@pytest.mark.parametrize(("system", "quant", "tp", "ep"), [("b200_sxm", "nvfp4", 1, 1), ("h200_sxm", "fp8", 2, 2)])
+def test_mtp_iteration_terms_price_the_work_between_the_forwards(checkpoint, system, quant, tp, ep):
+    """Each MTP decode iteration prices, once, the GPU work SGLang runs outside the
+    forwards' DeviceTimer windows (sampling, the GDN state commit, other eager
+    kernels: a measured fixed part plus a measured per-request mean times the
+    running requests) and its flat host idle. The ``iteration_`` names match none of
+    the step scorer's forward-pass patterns, so they add to the iteration only:
+    every other decode op still matches exactly one forward pass."""
+    quant = {"nvfp4": NVFP4_NVIDIA_QUANT, "fp8": FP8_QUANT}[quant]
+    path = checkpoint(quant=quant)
+    model = build(path, tp=tp, ep=ep, nextn=3)
+    names = [*(f"iteration_{name}" for name in MTP_ITERATION_KERNELS), "iteration_host_idle"]
+    parts = ["sampling", "state_commit", "other", "host_idle"]
+    assert _kinds(model.generation_ops, "Qwen38MtpIteration") == [
+        {"name": name, "part": part, "tp_size": tp, "moe_ep_size": ep, "nextn": 3}
+        for name, part in zip(names, parts, strict=True)
+    ]
+    assert not _kinds(model.context_ops, "Qwen38MtpIteration")
+    plain = build(checkpoint(quant=quant, name="plain"), tp=tp, ep=ep, nextn=0)
+    assert not _kinds(plain.generation_ops, "Qwen38MtpIteration")
+    kernels, idle = MTP_ITERATION[(system, tp, ep)]
+    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, system, tp, ep, 3, "HYBRID"))
+    try:
+        for requests in (1, 8, 24):
+            step = _mtp_decode_step(requests, 3)
+            detail = estimator.estimate_forward_pass_detailed([step])
+            operations = detail["ranks"][detail["max_rank"]]["operations"]
+            latency = {o["name"]: o["latency_ms"] for o in operations}
+            expected = [(fixed + per_request * requests) / 1000 for fixed, per_request in kernels] + [idle / 1000]
+            for name, ms in zip(names, expected, strict=True):
+                assert latency[name] == pytest.approx(ms, rel=1e-12), (name, requests)
+                assert {o["source"] for o in operations if o["name"] == name} == {"estimated"}
+            for operation in operations:
+                hits = sum(bool(re.match(pattern, operation["name"])) for pattern in DECODE_FORWARD_PATTERNS)
+                assert hits == (0 if operation["name"].startswith("iteration_") else 1), operation["name"]
+            # The iteration's price holds them on top of the forward passes.
+            total = estimator.estimate_forward_pass_time_ms([step])
+            assert total == pytest.approx(sum(o["latency_ms"] for o in operations), rel=1e-12)
+            forwards = sum(o["latency_ms"] for o in operations if not o["name"].startswith("iteration_"))
+            assert total - forwards == pytest.approx(sum(expected), rel=1e-9)
+    finally:
+        estimator.close()
+
+
+@pytest.mark.parametrize(("nextn", "database_mode"), [(1, "HYBRID"), (3, "SOL")])
+def test_mtp_iteration_terms_are_zero_where_not_measured(checkpoint, nextn, database_mode):
+    """The terms are measured at nextn 3 on SGLang 0.5.23 only; another depth prices
+    none (the engine notes them as not measured), and SOL prices none."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
+    model = build(path, tp=1, nextn=nextn)
+    assert len(_kinds(model.generation_ops, "Qwen38MtpIteration")) == 4
+    estimator = RustForwardPassPerfModel.best_available(
+        _forward_pass_config(path, "b200_sxm", 1, 1, nextn, database_mode)
+    )
+    try:
+        detail = estimator.estimate_forward_pass_detailed([_mtp_decode_step(4, nextn)])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        terms = [o["latency_ms"] for o in operations if o["name"].startswith("iteration_")]
+        assert terms == [0.0] * 4
+    finally:
+        estimator.close()
+
+
+def test_composed_mixed_step_prices_the_iteration_terms_with_its_decode_work(checkpoint):
+    """The agg estimator's composed step with decode requests prices the iteration
+    terms once at its running requests (B200 TP1: sampling 278.0 + 25.90 us per
+    request); a prefill-only composed step prices none of them."""
+    model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT), tp=1, nextn=3)
+    database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
+    (kernels, idle) = MTP_ITERATION[("b200_sxm", 1, 1)]
+    for gen in (3, 8):
+        per_op = estimate_mixed_step_breakdown_with_rust(
+            model, database, ctx_tokens=64, gen_tokens=gen, isl=512, osl=2, prefix=0
+        )["per_op_latency_ms"]
+        for name, (fixed, per_request) in zip(MTP_ITERATION_KERNELS, kernels, strict=True):
+            assert per_op[f"iteration_{name}"] == pytest.approx((fixed + per_request * gen) / 1000, rel=1e-12)
+        assert per_op["iteration_host_idle"] == pytest.approx(idle / 1000, rel=1e-12)
+    prefill = estimate_mixed_step_breakdown_with_rust(
+        model, database, ctx_tokens=64, gen_tokens=0, isl=512, osl=2, prefix=0
+    )
+    assert not [name for name, ms in prefill["per_op_latency_ms"].items() if name.startswith("iteration_") and ms]
 
 
 @pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * B200_TP1_US), (2, 1632 * B200_TP2_US)])

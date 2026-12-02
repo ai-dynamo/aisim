@@ -1017,6 +1017,14 @@ pub(crate) mod tests {
             }),
             // Appended AFTER Qwen38MtpGraph (schema 32): the token-count switch.
             OpSpec::TokenSwitch(token_switch()),
+            // Appended AFTER TokenSwitch (schema 31): the MTP decode iteration term.
+            OpSpec::Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp {
+                name: "iteration_verify_post_sampling".into(),
+                part: "sampling".into(),
+                tp_size: 4,
+                moe_ep_size: 4,
+                nextn: 3,
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1079,7 +1087,8 @@ pub(crate) mod tests {
                 | OpSpec::Qwen38PrefillHost(_)
                 | OpSpec::Qwen38MtpGraph(_)
                 | OpSpec::TokenScale(_)
-                | OpSpec::TokenSwitch(_) => {}
+                | OpSpec::TokenSwitch(_)
+                | OpSpec::Qwen38MtpIteration(_) => {}
             }
         }
         ops
@@ -1237,8 +1246,18 @@ pub(crate) mod tests {
             "TokenSwitch index moved"
         );
         assert!(matches!(all_op_variants()[56], OpSpec::TokenSwitch(_)));
+        // The MTP decode-iteration term appends after it, in the same schema 31.
         assert_eq!(
+            index_of(&all_op_variants()[57]),
             57,
+            "Qwen38MtpIteration index moved"
+        );
+        assert!(matches!(
+            all_op_variants()[57],
+            OpSpec::Qwen38MtpIteration(_)
+        ));
+        assert_eq!(
+            58,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

@@ -79,7 +79,11 @@ Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
   the selection the draft extend captured and skips the indexer (role
   `mtp_draft`), and the draft-decode graph's framework kernels (the selection
   lookup that replaces the indexer, the top-1 draft sampling, input and buffer
-  copies) and idle gaps.
+  copies) and idle gaps;
+- once per decode iteration, the eager GPU work SGLang runs between the
+  forwards (sampling, the GDN state commit, other kernels) and its host idle,
+  outside every forward pass (see
+  [Decode iteration outside the forwards](#decode-iteration-outside-the-forwards)).
 
 The prefill adds one draft extend over the prompt. Each MTP forward also runs
 the shared token embedding and its all-reduce and two pre-fusion norms. The
@@ -176,6 +180,79 @@ work; a prefill-only composed step prices none of them.
 | `gb300` | 4 | 267.1 | unmeasured: the GB300 TP1 value |
 | `h200_sxm` | 2 | 926.9 | 7-14 |
 | `h200_sxm` | 4 | 1008.2 | 7-10 |
+
+### Decode iteration outside the forwards
+
+SGLang times the three forwards of a decode iteration (draft decode graph,
+target verify, draft-extend graph) separately, but the iteration's wall
+(`FpmTiming`: first timed start to last timed end) also holds the eager GPU
+work it runs between them and the GPU idle while the host launches that work.
+With `nextn > 0` each decode iteration prices it once, as four operations
+named `iteration_*` that belong to no forward pass, so the verify, draft and
+draft-extend prices are unchanged and only the iteration grows:
+
+- `iteration_verify_post_sampling`: the verify's speculative sampling
+  (FlashInfer top-k/top-p renorm, the tree speculative sampling, softmax,
+  argmax);
+- `iteration_verify_post_state_commit`: the GDN state commit of the accepted
+  tokens (the ReplaySSM compact commit, or the masked state and conv-window
+  scatters of the other GDN lanes);
+- `iteration_verify_post_other`: every other eager kernel there (index and
+  copy kernels, the accept bookkeeping, the TP broadcast, eager rows between
+  the forwards);
+- `iteration_host_idle`: the GPU idle inside the wall.
+
+Each kernel part is a fixed part plus a per-request part times the running
+requests; the host idle is flat in batch. All are measured on SGLang 0.5.23 at
+`nextn` 3 per system and TP/EP size from the seed-42 AgentX serving captures
+of the [MTP graph terms](#mtp-nextn) (nsys; GB300 with CUPTI through
+SGLang's torch-profiler window), per decode iteration on rank 0:
+
+- per batch size (running requests) with at least 5 traced iterations, the
+  mean of each part's summed kernel time. Means, not medians: the H200 TP2/EP2
+  state commit is bimodal (20-25 % of its iterations take 250-490 us). The
+  per-request part is the median of the slopes from the smallest batch to
+  each larger one, the fixed part the smallest batch's mean minus its batch
+  times that. A negative slope is priced flat;
+- the host idle is the median of the per-batch median idle over the batches
+  whose traced iteration matches the profiler-free FPM (wall minus timed
+  device time) within 5 %.
+
+A cell with one captured batch (GB300) takes the per-request parts of B300 at
+the same TP/EP size. The GB300 TP4/EP4 CUPTI capture stalls the host (about
+940 us more idle per iteration than its FPM shows), so its idle is the FPM
+median minus the traced kernels. Values in us per decode iteration, `r` =
+running requests:
+
+| System | TP / EP | Sampling | State commit | Other | Host idle | Measured requests |
+| --- | --- | --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 / 1 | 278.0 + 25.90 r | 17.3 + 34.76 r | 53.9 + 2.16 r | 128.4 | 3-9 |
+| `b200_sxm` | 2 / 1 | 293.4 + 23.91 r | 14.6 + 18.28 r | 76.0 + 1.21 r | 133.9 | 2-4 |
+| `b300_sxm` | 1 / 1 | 178.3 + 30.22 r | 18.2 + 49.01 r | 45.8 + 1.43 r | 107.0 | 9-12 |
+| `b300_sxm` | 4 / 4 | 213.0 + 28.89 r | 9.8 + 12.99 r | 74.2 (flat) | 118.3 | 1-2 |
+| `gb300` | 1 / 1 | 216.6 + 30.22 r | 12.6 + 49.01 r | 60.0 + 1.43 r | 114.0 | 2 (per-request parts: B300 TP1) |
+| `gb300` | 4 / 4 | 214.8 + 28.89 r | 9.9 + 12.99 r | 78.5 (flat) | 124.6 (FPM minus kernels) | 1 (per-request parts: B300 TP4/EP4) |
+| `h200_sxm` | 2 / 2 | 283.1 + 37.96 r | 9.7 + 10.14 r | 58.1 + 1.32 r | 126.8 | 7-14 |
+| `h200_sxm` | 4 / 4 | 247.2 + 41.74 r | 15.1 + 18.73 r | 65.6 + 1.09 r | 111.0 | 7-10 |
+
+Outside its measured requests a cell is **extrapolated** linearly; batches
+past the largest CUDA-graph size or the captured concurrency do not fail.
+Against the profiler-free FPM wall minus device time (median per batch, every
+batch with 50 or more steps of each cell's AgentX captures) the sum of the
+four terms is within -2.5..+5.0 % inside the measured requests (H200 TP2/EP2
+-1.2..+10.9 %) and within -6.0..+9.7 % when extrapolated, except H200
+TP2/EP2: its FPM steps up by about 100 us between 6 and 7 requests, so the
+extrapolation prices +10..+19 % above it at 2-6 requests. B300 TP1 rests on
+9-12 requests and stays within -6.0..+3.7 % at 1-24 requests.
+
+Every other system, TP/EP size, SGLang version or `nextn` has no such term
+(0 ms) and the prediction provenance notes each `iteration_*` operation as
+`not measured`; the derived GB300 cells are noted with their derivation.
+Under SOL the terms are 0. The agg estimator's composed mixed steps price
+them once per step that has decode requests, at its decode requests; a
+prefill-only composed step prices none. The derivation, the per-batch tables
+and the FPM comparison are in
+[`benchmarks/evidence/qwen38-mtp-iteration/`](../../../benchmarks/evidence/qwen38-mtp-iteration/README.md).
 
 ### MoE routing of the verify forward
 
@@ -491,6 +568,11 @@ are resident.
   [Prefill host floor](#prefill-host-floor)).
 - QSA verification is priced as `nextn + 1` decode tokens per request; its
   shared-KV verify kernel has no width channel.
+- The time between two decode iterations (after one iteration's wall and
+  before the next one's, about 60-130 us on SGLang 0.5.23, about half of it
+  eager kernels) is not priced; the
+  [decode iteration terms](#decode-iteration-outside-the-forwards) cover the
+  wall only.
 - Accuracy has not been measured.
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):

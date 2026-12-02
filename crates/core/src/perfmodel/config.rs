@@ -153,7 +153,9 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   bincode wire, so their serde defaults also read older payloads). It also
 //   gives `Qwen38PrefillHostOp` a tail-appended `cuda_graph_backend_prefill`
 //   (positional) and `EngineConfig` the engine-wide SGLang
-//   `cuda_graph_backend_prefill` for identity.
+//   `cuda_graph_backend_prefill` for identity. The same schema
+//   appends the Qwen38MtpIteration MTP decode-iteration term (variant 57),
+//   after TokenSwitch.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
 
 /// Static engine identity and setup information carried by an

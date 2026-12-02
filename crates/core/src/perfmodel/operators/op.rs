@@ -241,6 +241,10 @@ pub enum Op {
     /// token count: `at_most` up to `max_tokens` tokens, the sequential `above`
     /// ops past it. Appended in the unreleased schema 32.
     TokenSwitch(TokenSwitchOp),
+    /// Qwen3.8-Flash-Next MTP decode iteration's GPU work between the phase
+    /// timers and its host idle (measured per-SKU op constants). Appended in
+    /// the unreleased schema 31.
+    Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -425,6 +429,7 @@ impl Op {
             Op::Qwen38Hc(o) => o.weight_bytes(),
             Op::Qwen38PrefillHost(_) => 0.0,
             Op::Qwen38MtpGraph(_) => 0.0,
+            Op::Qwen38MtpIteration(_) => 0.0,
             Op::Glm53Router(o) => o.weight_bytes(),
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
@@ -504,6 +509,7 @@ impl Op {
             Op::Qwen38Hc(o) => &o.name,
             Op::Qwen38PrefillHost(o) => &o.name,
             Op::Qwen38MtpGraph(o) => &o.name,
+            Op::Qwen38MtpIteration(o) => &o.name,
             Op::Glm53Router(o) => &o.name,
             Op::Glm53Ffn(o) => &o.name,
             Op::MeasuredComposite(o) => &o.name,
@@ -569,6 +575,7 @@ impl Op {
             Op::Qwen38Hc(o) => o.name = name,
             Op::Qwen38PrefillHost(o) => o.name = name,
             Op::Qwen38MtpGraph(o) => o.name = name,
+            Op::Qwen38MtpIteration(o) => o.name = name,
             Op::Glm53Router(o) => o.name = name,
             Op::Glm53Ffn(o) => o.name = name,
             Op::MeasuredComposite(o) => o.name = name,
@@ -683,8 +690,9 @@ impl Op {
             Op::Qwen38Qsa(o) => o.scale_factor = scale_factor,
             Op::Qwen38Ple(o) => o.scale_factor = scale_factor,
             Op::Qwen38Hc(o) => o.scale_factor = scale_factor,
-            Op::Qwen38PrefillHost(_) => {} // one floor per forward
-            Op::Qwen38MtpGraph(_) => {}    // one graph replay
+            Op::Qwen38PrefillHost(_) => {}  // one floor per forward
+            Op::Qwen38MtpGraph(_) => {}     // one graph replay
+            Op::Qwen38MtpIteration(_) => {} // once per decode iteration
         }
     }
 
@@ -716,6 +724,12 @@ impl Op {
     /// idle time of one graph replay per verify forward.
     pub fn is_mtp_graph(&self) -> bool {
         matches!(self, Op::Qwen38MtpGraph(_))
+    }
+
+    /// A Qwen3.8 MTP decode iteration term: GPU work between the forwards'
+    /// timers or host idle, once per decode iteration and in no forward pass.
+    pub fn is_mtp_iteration(&self) -> bool {
+        matches!(self, Op::Qwen38MtpIteration(_))
     }
 
     /// True if this op's name matches Python's mix-step filter for the
@@ -836,6 +850,7 @@ impl Op {
             Op::Qwen38Hc(op) => op.query(db, ctx.num_tokens),
             Op::Qwen38PrefillHost(op) => op.query(db, ctx.s),
             Op::Qwen38MtpGraph(op) => op.query(db),
+            Op::Qwen38MtpIteration(op) => op.query(db, ctx.batch_size),
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),
