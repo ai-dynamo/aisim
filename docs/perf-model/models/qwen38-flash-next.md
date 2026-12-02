@@ -651,7 +651,8 @@ are resident.
   `linear_attention_decode_backend`, `linear_attention_verify_backend`, and
   the checkpoint's `mamba_ssm_dtype`; see the cell table above): without
   them the resolved lane may have no cell, and the iteration prices no term
-  (noted `not measured`). For example, H200 TP4/EP4 needs
+  (noted `not measured on this GDN verify lane / state dtype; no term`). For
+  example, H200 TP4/EP4 needs
   `linear_attention_decode_backend: flashinfer` and the Blackwell cells a
   BF16 state. The KV dtype the captures ran with (B300 TP1 FP8) is not part
   of the key.
@@ -665,18 +666,18 @@ are resident.
   one request shows as an overshoot. H200 TP2/EP2 at one request serves on
   the FlashInfer lane, has no measured cell and so no term; its iteration bias
   stays at -1.8 %.
-- End to end: of 26 InferenceX AgentX points (SGLang v0.5.23, MTP), the
-  number within gate (TTFT 10 %, TPOT 5 %, each plus 1 point; per point the
-  end-to-end error |sum of predicted / sum of silicon - 1| and the p5-p95
-  quantile error). With the GDN verify lane key, the served GDN lane flags
-  declared and the recipe's prefill-decode interval mapped (records
-  aisim-infx-cache `e066585fe47abe8da871052b2dde4f699233518e`): TTFT end to end 10, TTFT quantile 11, TPOT
-  end to end 16, TPOT quantile 16, all four 6. Before the lane key (records
-  `87155e82e05ca640e28b800b4966375a2f59c675`): 11, 10, 15, 19 and 5. The counts move because the verify GDN
-  layers are now priced on the served lane, the interval mapping helps GB300
-  at concurrency 56 and 80 and exposes decode costs AISim does not model at
-  B200 with HiCache at concurrency 24, and B300 at concurrency 48 moves just
-  past the TPOT gate.
+- End to end: of 26 InferenceX AgentX points (SGLang v0.5.23, MTP), the number
+  within gate (TTFT 10 %, TPOT 5 %, each plus 1 point; per point the end-to-end
+  error |sum of predicted / sum of silicon - 1| and the p5-p95 quantile error).
+  With the GDN verify lane key, the served GDN lane flags declared and the
+  recipe's prefill-decode interval mapped (records aisim-infx-cache
+  `e066585fe47abe8da871052b2dde4f699233518e`): TTFT end to end 10, TTFT quantile
+  11, TPOT end to end 16, TPOT quantile 16, all four 6. Before the lane key
+  (records `87155e82e05ca640e28b800b4966375a2f59c675`): 11, 10, 15, 19 and 5.
+  The counts move because the verify GDN layers are now priced on the served
+  lane, the interval mapping helps GB300 at concurrency 56 and 80 and exposes
+  decode costs AISim does not model at B200 with HiCache at concurrency 24, and
+  B300 at concurrency 48 moves just past the TPOT gate.
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
   - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us
