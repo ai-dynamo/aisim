@@ -82,6 +82,7 @@ CONSUMED_ARGS = frozenset(
 KV_DTYPE_MODES = {"bfloat16": "bfloat16", "float8_e4m3fn": "fp8"}
 PREFILL_GRAPH_BACKENDS = frozenset({"breakable", "full", "disabled"})
 PREFILL_GRAPH_DEFAULT = "SGLang v0.5.23 CUDA default (cuda_graph_config.py:119-123)"
+RECV_INTERVAL_DEFAULT = "SGLang default (arg_groups/fields/schedule.py:204-207)"
 KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
 HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
 # The worker's host pools (KV, Mamba state, indexer) must add up to the configured host size within this fraction.
@@ -469,6 +470,20 @@ def prefill_graph_backend(recipe):
     return "breakable", PREFILL_GRAPH_DEFAULT
 
 
+def scheduler_recv_interval(recipe):
+    """The SGLang ``--scheduler-recv-interval`` a recipe sets, and where the value comes from.
+
+    SGLang reads new requests from the tokenizer socket only once the weighted count of scheduler iterations since the
+    last read reaches this value. A recipe without the flag runs at SGLang's default of 1, which the source names.
+    """
+    value = recipe.get("scheduler-recv-interval")
+    if value is None:
+        return 1, RECV_INTERVAL_DEFAULT
+    if type(value) is not int or value < 1:
+        raise ValueError(f"Unsupported scheduler-recv-interval {value!r}: expected a positive integer")
+    return value, "recipe scheduler-recv-interval"
+
+
 def not_modeled(workload):
     """Resolved server settings no mapping consumes, with their values, for the report."""
     effective = workload["server"]["effective"]
@@ -641,6 +656,7 @@ def replay_config(
             "scheduler": {
                 "max_batched_tokens": args["chunked_prefill_size"],
                 "max_sequences": args["max_running_requests"],
+                "scheduler_recv_interval": scheduler_recv_interval(server["args"])[0],
             },
         }
     }
@@ -867,6 +883,9 @@ def run_point(
         "serving_host_cpu": config.get("serving_host_cpu"),
         "prefill_graph_backend": dict(
             zip(("value", "source"), prefill_graph_backend(point["workload"]["server"]["args"]), strict=True)
+        ),
+        "scheduler_recv_interval": dict(
+            zip(("value", "source"), scheduler_recv_interval(point["workload"]["server"]["args"]), strict=True)
         ),
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),

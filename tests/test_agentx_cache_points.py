@@ -310,7 +310,7 @@ def test_replay_config_maps_the_resolved_settings(tmp_path):
         "prefix_caching": True,
         "capacity": {"type": "fixed", "blocks": 100},
     }
-    assert worker["scheduler"] == {"max_batched_tokens": 8192, "max_sequences": 16}
+    assert worker["scheduler"] == {"max_batched_tokens": 8192, "max_sequences": 16, "scheduler_recv_interval": 1}
     source, load = result["traffic"]["source"], result["traffic"]["load"]
     assert source["paths"] == [str((tmp_path / "traces.jsonl").resolve())]
     assert (source["format"], source["block_size"], source["nested_timestamp_basis"]) == ("weka", 64, "absolute")
@@ -487,6 +487,7 @@ def test_replay_config_follows_the_reviewed_glm_policy_for_the_same_facts(tmp_pa
     assert actual["engine"].pop("kvcache_quant_mode") == "bfloat16"
     # The recipe names no prefill graph backend, so the mapping states SGLang's default; the legacy bundle has no field.
     assert actual["engine"].pop("cuda_graph_backend_prefill") == "breakable"
+    assert actual["engine"]["workers"]["aggregated"]["scheduler"].pop("scheduler_recv_interval") == 1
     # Cache points select the measured client instead of the legacy bundle's default.
     assert actual["traffic"]["source"].pop("client") == "agentx"
     assert actual["engine"].pop("nextn_accepted") == pytest.approx(expected["engine"].pop("nextn_accepted"))
@@ -582,6 +583,28 @@ def test_an_unknown_prefill_graph_backend_is_refused(tmp_path, value):
 def test_the_prefill_graph_backend_may_not_be_overridden_by_an_engine_override(tmp_path):
     with pytest.raises(ValueError, match="cuda_graph_backend_prefill"):
         config(loaded(tmp_path), engine_overrides={"cuda_graph_backend_prefill": "full"})
+
+
+@pytest.mark.parametrize(
+    ("recipe", "value", "source"),
+    [
+        ({}, 1, cache.RECV_INTERVAL_DEFAULT),
+        ({"scheduler-recv-interval": 1}, 1, "recipe scheduler-recv-interval"),
+        ({"scheduler-recv-interval": 10}, 10, "recipe scheduler-recv-interval"),
+    ],
+)
+def test_the_scheduler_recv_interval_follows_the_recipe_and_names_its_source(tmp_path, recipe, value, source):
+    assert cache.scheduler_recv_interval(recipe) == (value, source)
+    point = loaded(tmp_path)
+    args = {k: v for k, v in point["workload"]["server"]["args"].items() if k != "scheduler-recv-interval"}
+    point["workload"]["server"]["args"] = {**args, **recipe}
+    assert config(point)["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "10", True, False])
+def test_an_invalid_scheduler_recv_interval_is_refused(value):
+    with pytest.raises(ValueError, match="scheduler-recv-interval"):
+        cache.scheduler_recv_interval({"scheduler-recv-interval": value})
 
 
 def test_a_hicache_point_maps_the_host_kv_pool_the_worker_allocated(tmp_path):
@@ -998,6 +1021,7 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
     )
     assert result["not_modeled"] == {"mamba_ssm_dtype": "float32"}
     assert result["prefill_graph_backend"] == {"value": "breakable", "source": cache.PREFILL_GRAPH_DEFAULT}
+    assert result["scheduler_recv_interval"] == {"value": 1, "source": cache.RECV_INTERVAL_DEFAULT}
     assert result["pins"]["cache"] == {
         "repository": cache.CACHE_REPO,
         "revision": REVISION,
