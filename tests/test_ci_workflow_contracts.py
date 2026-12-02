@@ -1856,9 +1856,7 @@ def test_migrated_workflows_keep_reviewed_safety_fixes() -> None:
     assert "cancel-in-progress" not in collector["concurrency"]
 
     collect_commands = _run_commands(prediction["jobs"]["collect"])
-    report_commands = _run_commands(prediction["jobs"]["report"])
     assert "NO_HARNESS" in collect_commands
-    assert "pyyaml==6.0.3" in report_commands
     for workflow in (prediction, platform_wheels):
         concurrency_group = workflow["concurrency"]["group"]
         assert "github.event_name == 'push'" in concurrency_group
@@ -2046,12 +2044,17 @@ def test_manylinux_build_propagates_repair_failure(tmp_path, monkeypatch):
     assert not any(command[:2] == ("auditwheel", "show") for command, _ in calls)
 
 
-def test_prediction_gate_owns_report_dependencies_and_pre_harness_fallback() -> None:
+def test_prediction_gate_collects_static_grid_only_and_keeps_pre_harness_fallback() -> None:
     jobs = _workflow("prediction-regression-gate.yml")["jobs"]
     report_commands = _run_commands(jobs["report"])
     collect_commands = _run_commands(jobs["collect"])
 
-    assert "python -m pip install pyyaml==6.0.3" in report_commands
+    # The scheduling and silicon collectors are retired, so each side runs the static grid alone.
+    gate_tools = "python tools/prediction_regression_gate"
+    assert re.findall(r"python tools/\S+", collect_commands) == [f"{gate_tools}/collect_static.py"]
+    # The report reads the snapshots with the standard library only.
+    assert re.findall(r"python tools/\S+", report_commands) == [f"{gate_tools}/report.py"]
+    assert "pip install" not in report_commands
     assert "NO_HARNESS.txt" in collect_commands
     assert "predates the prediction-regression harness" in collect_commands
 
