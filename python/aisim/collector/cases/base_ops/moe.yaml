@@ -73,12 +73,17 @@ common_case_values:
     # Sweeps a model row adds with model_sweeps (its TP/EP layouts and quant
     # modes), never crossed with the grid above. zipf_verify: Zipf routing
     # (collector/helper.py zipf_topk_ids; exponent in power_law_alpha) at the
-    # MTP target-verify token counts of batch 1 to 16 with 4 tokens a request.
+    # MTP target-verify token counts, 4 tokens a request: every batch to 16
+    # (64 tokens), then up to the 64-request verify graphs the deployments
+    # capture (256 tokens; SGLang's speculative graph batches step by 4 to 64,
+    # arg_groups/cuda_graph_hook.py:500-532). Past a sweep's last row a lookup
+    # holds that row's utilization, while the busiest rank's distinct experts
+    # keep growing (about 113, 159 and 207 at 64, 128 and 256 tokens at EP2).
     # benchmarks/evidence/qwen38-moe-zipf-routing/ holds the fit; docs/perf-model/collector/moe-sampling.md
     # describes the draw.
     model_sweeps:
       zipf_verify:
-        token_counts: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64]
+        token_counts: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 96, 112, 128, 160, 192, 224, 256]
         token_expert_distributions:
         - name: zipf
           power_law_alpha: 1.04

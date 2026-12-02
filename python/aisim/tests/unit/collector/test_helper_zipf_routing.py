@@ -171,7 +171,10 @@ def _golden_routing(num_tokens: int, ep: int):
 # (tokens, ep): sha256 of the five draws' [5, tokens, 10] int64 ids (little-endian, C order)
 # and each draw's distinct experts per EP rank after the busiest-rank swap. At 28 tokens and
 # EP4, draw 2 breaks a tie in distinct experts by token slots (rank 3 onto rank 0); at 4
-# tokens and EP4, draws 1 and 3 break ties in both by the lowest rank (ranks 1 and 0).
+# tokens and EP4, draws 1 and 3 break ties in both by the lowest rank (ranks 1 and 0). 128
+# tokens (32 verify requests) pins the sweep's extension past 64 tokens, which has no
+# published rows yet; a7974eb85's top-k gives the same ids there too, and at EP4 draw 3
+# breaks a tie in distinct experts by token slots (rank 3 onto rank 0).
 ZIPF_GOLDEN = {
     (32, 2): (
         "3fea688f179ee9f59c9cb3ea9b7d8918afb8bd09cc80c663f7691400451cd28d",
@@ -188,6 +191,14 @@ ZIPF_GOLDEN = {
     (4, 4): (
         "9aef52e817601cd4a52966efb61c4f353a1e0d74e1b2651ccdf8cc2c8d2db2e0",
         [[11, 7, 6, 7], [10, 3, 7, 10], [11, 5, 4, 8], [8, 8, 6, 6], [10, 9, 8, 7]],
+    ),
+    (128, 2): (
+        "e27cb39aa832b0b915b6d8974f66c747d7ebed88364504eacb75ed230a72b859",
+        [[161, 154], [162, 153], [153, 139], [156, 143], [145, 137]],
+    ),
+    (128, 4): (
+        "97ac2bc807b3826cc9319921e2596a5a4bccb681b96c7b81f875dd5e53edb73d",
+        [[82, 79, 80, 74], [86, 78, 76, 75], [80, 73, 70, 69], [78, 71, 78, 72], [79, 66, 66, 71]],
     ),
 }
 
