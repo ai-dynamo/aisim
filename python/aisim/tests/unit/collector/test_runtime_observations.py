@@ -6898,6 +6898,38 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
                 _merge_resources([cell], {}, source_references=True)
 
 
+@pytest.mark.parametrize("layout", ["glm_tp4", "mamba_hybrid"])
+def test_declared_widths_bind_an_audited_ds_split_error_only_on_its_supported_layout(tmp_path, layout):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout=layout)
+    resources = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase="prefill", attempt_id="attempt-001"
+    )["resources"]
+    source = json.loads(resources["runtime_memory"]["provenance"])
+    artifact = next(
+        a
+        for a in source["artifacts"]
+        if a["evidence"]["kind"] == "worker" and a["evidence"]["cache"]["prefix_caching"]["enable_prefix_caching"]
+    )
+    rank = artifact["evidence"]
+    rank["cache"].setdefault("nixl_transfer", {}).update(
+        conv_state_layout="DS", source_files=runtime_observations.NIXL_TRANSFER_SOURCE_HASHES, error="split failed"
+    )
+    artifact["sha256"] = hashlib.sha256((json.dumps(rank, sort_keys=True) + "\n").encode()).hexdigest()
+    groups = resources["cache_groups"]
+    evidence = (json.dumps(source), None, "auto")
+    field = "transfer_bytes_per_block"
+    declared = json.dumps([{**g, field: g.get(field, g["page_size_bytes"])} for g in groups])
+    if layout == "glm_tp4":
+        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+            _runtime.GroupedPdObservation("prefill", evidence, groups=declared)
+    else:
+        _runtime.GroupedPdObservation("prefill", evidence, groups=declared)
+    omitted = json.dumps([{k: v for k, v in group.items() if k != field} for group in groups])
+    _runtime.GroupedPdObservation("prefill", evidence, groups=omitted)
+
+
 def test_selected_widths_preserve_every_measurement_of_the_same_rank_across_cells(tmp_path):
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources

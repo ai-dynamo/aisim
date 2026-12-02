@@ -547,6 +547,9 @@ def _heterogeneous_disagg_configs(
     return configs
 
 
+MAX_DISCRETE_SCHEDULER_VALUES = 64
+
+
 def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRangeUnion:
     """Combine allowed ranges in physical value order, keeping large contiguous spans compact."""
     merged = []
@@ -555,7 +558,7 @@ def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRan
             merged[-1] = range(merged[-1].start, max(merged[-1].stop, interval.stop))
         else:
             merged.append(interval)
-    if len(merged) == 1:
+    if len(merged) == 1 and len(merged[0]) <= MAX_DISCRETE_SCHEDULER_VALUES:
         return (merged[0].start, merged[0][-1])
     return IntegerRangeUnion(tuple(merged))
 
@@ -585,6 +588,16 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         )
         resources = deployment.resources
         measured = resources.runtime_memory is not None
+        context = (
+            (None if role == "agg" else getattr(space, f"{role}_context_length"))
+            or max_seq_len
+            or space.context_length
+            or profile.context_length
+        )
+        if measured and context > resources.runtime_memory.max_model_len:
+            return (
+                f"{role} context_length exceeds runtime memory max_model_len={resources.runtime_memory.max_model_len}"
+            )
         token_limit = resources.max_num_tokens
         memory_name = f"{role}_gpu_memory_utilization"
         capacity_fraction = None
@@ -618,10 +631,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
                         backend_version=deployment.backend_version,
                         fpm_profile=space.fpm_profile,
                         worker_type=deployment.worker_type or ("aggregated" if role == "agg" else role),
-                        context_length=(None if role == "agg" else getattr(space, f"{role}_context_length"))
-                        or max_seq_len
-                        or space.context_length
-                        or profile.context_length,
+                        context_length=context,
                         max_num_tokens=n,
                         max_batch_size=min(batch, resources.max_batch_size),
                         memory_fraction=capacity_fraction,
@@ -648,11 +658,21 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         return (*scheduler, (memory_name, resources.runtime_memory.gpu_memory_utilization, True))
 
     groups = {}
+    mismatch = None
+    pinned = space.parallel_configs_by_mode.get(
+        mode, space.parallel_configs
+    ) or space.parallel_custom_configs_by_mode.get(mode)
     for candidate in candidates:
-        settings = tuple(item for role in roles for item in limits(role, _parallel_role(candidate, role).shape))
+        role_limits = [limits(role, _parallel_role(candidate, role).shape) for role in roles]
+        reason = next((items for items in role_limits if isinstance(items, str)), None)
+        if reason:
+            if pinned:
+                raise NoViableParallelConfig(reason)
+            mismatch = reason
+            continue
+        settings = tuple(item for items in role_limits for item in items)
         groups.setdefault(settings, []).append(candidate)
     result = []
-    mismatch = None
     for settings, topologies in groups.items():
         updates = {}
         ranges = dict(space.engine_integer_log_ranges)

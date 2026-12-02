@@ -430,7 +430,9 @@ def test_custom_v033_worker_may_package_the_stock_observer_without_using_its_raw
         captures._raw_refusal("prefill", "worker", 0, "missing")
     ]
     assert "raw_cache_config" not in worker
-    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
+    (projected,) = json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
+    for key in ("phase", "dp_rank", "tp_rank"):
+        assert projected[key] == worker[key]
     result["resources"]["runtime_memory"]["provenance"] = json.dumps(result["provenance"])
     saved = _merge_resources([result["resources"]], {}, source_references=True)
     for phase in ("prefill", "decode"):

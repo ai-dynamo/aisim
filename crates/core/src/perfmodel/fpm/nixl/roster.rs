@@ -2526,7 +2526,10 @@ pub(super) fn validate_source(
         return Err(invalid());
     }
     let width = width.or(selected_width);
-    let capacities = entry["rank_capacities"].as_array();
+    let capacities = entry
+        .get("rank_capacities")
+        .map(|v| v.as_array().ok_or_else(invalid))
+        .transpose()?;
     if capture != Capture::Full {
         let capacities = capacities.ok_or_else(invalid)?;
         if capture == Capture::References {
@@ -3794,6 +3797,11 @@ mod tests {
         let mut entry = json!({"source":"runtime_observations","launch":{"topology":{"tp":2,"dp":1}},
             "artifacts":workers});
         assert!(validate_source(&entry, Capture::Full, None, None).unwrap());
+        for value in [json!({}), json!(true), Value::Null, json!([])] {
+            let mut malformed = entry.clone();
+            malformed["rank_capacities"] = value;
+            assert!(validate_source(&malformed, Capture::Full, None, None).is_err());
+        }
         let mut legacy = entry.clone();
         legacy["launch"]["topology"]
             .as_object_mut()

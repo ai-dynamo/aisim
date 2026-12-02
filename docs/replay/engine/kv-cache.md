@@ -1636,10 +1636,11 @@ sub-block matching without an explicit full-state scratch count.
   Replay compares a recorded effective hidden-layer count, including layers
   without a KV cache. It reads checkpoint overrides when their model converter
   establishes the effective value. A sparse record can omit these dimensions.
-  vLLM hashes the model ID, KV head geometry, hidden-layer count, cache dtype,
+  vLLM hashes the model ID, KV head geometry, hidden-layer count, initialized model dtype, KV cache dtype,
   resolved attention backend and transfer mode during the NIXL handshake. See [v0.31.0](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L182-L199),
   [v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L185-L202)
   and [v0.33.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py#L186-L203).
+  A missing initialized model dtype in an older worker leaves that comparison unresolved.
   `engine.backend_version` must be `0.31.0`, `0.32.0` or `0.33.0`. On
   `0.33.0`, a prefill or decode rank refuses a `scheduler.prefill_schedule_interval` above 1, with prefix caching
   on or off, also with `attention_data` above 1. See

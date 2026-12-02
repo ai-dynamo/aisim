@@ -1154,17 +1154,28 @@ def test_detached_grouped_model_uses_only_its_digest_bound_checkpoint(tmp_path):
             "text_config": {"model_type": "qwen2", "num_attention_heads": 8, "hidden_size": 512},
         },
     )
-    known = _runtime.GroupedPdObservation("prefill", (json.dumps(saved), None, "auto"))
-    for head_size in (64, 128):
-        peer = {"runtime_settings": {"model_config": {"model_arch_config": {"head_size": head_size}}}}
-        decode = _runtime.GroupedPdObservation("decode", (json.dumps(peer), None, "auto"))
-        reason = known.requirement(decode)
-        if head_size == 64:
-            assert reason is None
-        else:
-            assert "head_size" in reason
-    checkpoint.unlink()
+    for remove_checkpoint in (False, True):
+        if remove_checkpoint:
+            checkpoint.unlink()
+        known = _runtime.GroupedPdObservation("prefill", (json.dumps(saved), None, "auto"))
+        for head_size in (64, 128):
+            peer = {"runtime_settings": {"model_config": {"model_arch_config": {"head_size": head_size}}}}
+            decode = _runtime.GroupedPdObservation("decode", (json.dumps(peer), None, "auto"))
+            reason = known.requirement(decode)
+            if head_size == 64:
+                assert reason is None
+            else:
+                assert "head_size" in reason
     _runtime.GroupedPdObservation("prefill", captured)
+
+
+def test_grouped_pair_compares_physical_precision_labels():
+    from aisim import _runtime
+
+    evidence = ("{}", None, "auto")
+    row = ("bf16", "0.33.0", None, 2)
+    assert _runtime.grouped_observation_requirement(evidence, evidence, row, ("bfloat16", *row[1:]), 2) is None
+    assert "kv_cache_dtype" in _runtime.grouped_observation_requirement(evidence, evidence, row, ("fp8", *row[1:]), 2)
 
 
 def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_roster(tmp_path, monkeypatch):

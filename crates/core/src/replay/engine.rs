@@ -181,6 +181,10 @@ impl ReplayRoleConfig {
         if !matches!(provider.as_str(), "aic" | "ais") {
             return empty();
         }
+        ensure!(
+            config.is_object(),
+            "grouped timing config must be an object"
+        );
         // Duration may be supplied by the caller, bypassing the ordinary timing descriptor reader.
         for (name, legacy) in [
             ("gemm_quant_mode", "gemm_dtype"),
@@ -1482,6 +1486,40 @@ mod disaggregated_tests {
                 config,
             };
             assert_eq!(pipeline_parallel_size(&timing).ok(), expected);
+        }
+    }
+
+    #[test]
+    fn grouped_injected_timing_requires_an_object_when_config_is_present() {
+        use serde_json::json;
+        for provider in ["ais", "aic"] {
+            for (config, valid) in [
+                (None, true),
+                (Some(json!({})), true),
+                (Some(Value::Null), false),
+                (Some(json!([])), false),
+                (Some(json!(42)), false),
+                (Some(json!("test")), false),
+            ] {
+                let mut descriptor = json!({"type":"external","provider":provider});
+                if let Some(value) = config {
+                    descriptor["config"] = value;
+                }
+                let mut role = ReplayRoleConfig::default();
+                role.rank.timing_model = serde_json::from_value(descriptor).unwrap();
+                let result = role.grouped_transfer_identity();
+                if valid {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(
+                        result
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains("timing config must be an object")
+                    );
+                }
+            }
         }
     }
 

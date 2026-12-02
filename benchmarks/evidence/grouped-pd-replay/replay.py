@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 TRACE_NAMES = ("warm", "cold", "kimi")
@@ -131,8 +132,7 @@ def run(args):
     configs["short"] = read(HERE / "inputs/short.json.gz")
     if args.suite != "short":
         prepare(inputs, checkout)
-    env = dict(
-        os.environ,
+    settings = dict(
         PYTHONPATH=str(source),
         HF_HUB_OFFLINE="1",
         AISIM_DATA_OFFLINE="1",
@@ -140,6 +140,7 @@ def run(args):
         AISIM_DATA_CACHE=str(work / "empty-cache"),
         AICONFIGURATOR_SYSTEMS_PATH=str(source / "aisim_core/systems"),
     )
+    env = {**os.environ, **settings}
     env.pop("AISIM_OP_LATENCY_LOCAL", None)
     cases = configs[args.suite]
     if args.control and args.suite != "short":
@@ -182,6 +183,7 @@ def run(args):
             ]
         ).decode("utf-8", "surrogateescape"),
         "control": args.control,
+        "replay_environment": {**settings, "AISIM_OP_LATENCY_LOCAL": None},
         "control_environment": {
             k: os.environ[k]
             for k in ("AISIM_DIAGNOSTIC_REVERT", "AISIM_DIAGNOSTIC_DROP_WINDOW_HITS")
@@ -204,7 +206,8 @@ def run(args):
             if args.control == "full-prompt":
                 for role in ("prefill", "decode"):
                     ranks[role]["rank"]["kv_transfer_timing_mode"] = "full_prompt"
-            result = json.loads(_runtime.run_replay_json(json.dumps(config)))
+            with patch.dict(os.environ, env, clear=True):
+                result = json.loads(_runtime.run_replay_json(json.dumps(config)))
             reports.append(stable(result, inputs / "checkpoint"))
         else:
             config_path = work / f"{name}.json"
@@ -442,6 +445,17 @@ def verify(args):
         sources = set(matrix["sources"])
         if len(sources) != len(matrix["sources"]) or sources != results[suite].keys():
             raise ValueError(f"prediction sources differ for {suite}")
+        for source in sources:
+            revision = manifest["revisions"].get(source, {})
+            build = manifest["native_builds"].get(source, {})
+            if (
+                re.fullmatch(r"[0-9a-f]{40}", revision.get("commit", "")) is None
+                or not revision["commit"].startswith(source)
+                or re.fullmatch(r"[0-9a-f]{40}", revision.get("tree", "")) is None
+                or build.get("source") != revision["commit"]
+                or re.fullmatch(r"[0-9a-f]{64}", build.get("native_sha256", "")) is None
+            ):
+                raise ValueError(f"invalid revision or native build for {suite} {source}")
         expected_sources = STAGE_SOURCES[suite]
         references = (
             {"different_from_base": expected_sources[0], "different_from_archived": expected_sources[1]}

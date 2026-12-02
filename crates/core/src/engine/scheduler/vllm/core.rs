@@ -232,7 +232,8 @@ struct ScheduledWork {
     prompt_tokens: usize,
     prefix_tokens: usize,
     terminal_after_schedule: bool,
-    // Used by both FPM reporting and the decode timing query for a sampled output.
+    // FPM counts cached requests with previous output as decode, including nonsampling recompute.
+    // The timing provider receives a decode query only when this request samples.
     decode_query: bool,
     /// Whether this request contributes a row to the timing provider’s prefill query.
     price_prefill: bool,

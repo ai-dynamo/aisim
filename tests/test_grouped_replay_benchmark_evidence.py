@@ -485,6 +485,27 @@ def test_per_repeat_cli_measurements(field, value, error):
         verify_cli_run(run, expected, "pd fixture")
 
 
+@pytest.mark.parametrize("fault", ["missing revision", "missing build", "invalid digest", "wrong commit"])
+def test_verify_requires_the_native_build_that_produced_every_matrix_source(tmp_path, fault):
+    copied = tmp_path / "evidence"
+    shutil.copytree(EVIDENCE, copied)
+    path = copied / "manifest.json"
+    manifest = json.loads(path.read_text())
+    source = "2b0cf36cf"
+    if fault == "missing revision":
+        del manifest["revisions"][source]
+    elif fault == "missing build":
+        del manifest["native_builds"][source]
+    elif fault == "invalid digest":
+        manifest["native_builds"][source]["native_sha256"] = "not a digest"
+    else:
+        manifest["native_builds"][source]["source"] = manifest["implementation"]
+    path.write_text(json.dumps(manifest))
+    result = verify_copy(copied)
+    assert result.returncode == 1
+    assert "invalid revision or native build for short 2b0cf36cf" in result.stderr
+
+
 def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_path, monkeypatch):
     runtime = pytest.importorskip("aisim._runtime")
     checkout = tmp_path / "checkout"
@@ -537,7 +558,9 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
         )
         return json.loads((out / "receipt.json").read_bytes())
 
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unrelated-systems"))
     clean = run("clean")
+    assert clean["replay_environment"]["AICONFIGURATOR_SYSTEMS_PATH"] == str(package.parent / "aisim_core/systems")
     assert clean["source_changes"] == "" and clean["untracked_sha256"] == {}
     untracked = package / "plugin.py"
     untracked.write_bytes(b"setting = 3\n")

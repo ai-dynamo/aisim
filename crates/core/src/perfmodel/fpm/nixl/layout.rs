@@ -378,10 +378,8 @@ pub(super) fn engines_routable(
 }
 
 // The 0.31 and 0.33 probes record a list of block-first views for each layer.
-fn block_first_probe(rank: &Value) -> bool {
-    rank.pointer("/runtime/version")
-        .and_then(Value::as_str)
-        .is_some_and(|v| matches!(v.split('+').next(), Some("0.31.0" | "0.33.0")))
+pub(super) fn block_first_probe(version: Option<&str>) -> bool {
+    version.is_some_and(|v| matches!(v.split('+').next(), Some("0.31.0" | "0.33.0")))
 }
 
 fn layer_views(saved: &Value, block_first: bool) -> &[Value] {
@@ -669,6 +667,7 @@ pub(super) fn nemotron_owners(names: &BTreeSet<String>, suffix: &str) -> Option<
 /// earlier mixer at its address. The GPU probe retains the starts of its state views.
 pub(super) fn nemotron_state_regions(
     rank: &Value,
+    block_first: bool,
     groups: &[Value],
     skip_gpu_addresses: bool,
     owners: Option<&BTreeSet<String>>,
@@ -729,7 +728,7 @@ pub(super) fn nemotron_state_regions(
         .iter()
         .take_while(|(i, _)| first_attention.is_none_or(|a| **i < a))
     {
-        let views = layer_views(&cache["layer_tensors"][name], block_first_probe(rank));
+        let views = layer_views(&cache["layer_tensors"][name], block_first);
         let Some((id, offset)) = views.first().and_then(|v| {
             let id = v["storage_id"].as_str()?;
             let allocation = cache["tensor_allocations"]
@@ -742,7 +741,7 @@ pub(super) fn nemotron_state_regions(
                             .is_some_and(|ns| ns.iter().any(|n| *n == name))
                 })?;
             let start = v["storage_offset_bytes"].as_u64()?;
-            (on_gpu(cache, allocation, v, block_first_probe(rank))
+            (on_gpu(cache, allocation, v, block_first)
                 && views.iter().all(|v| {
                     v["storage_id"] == id
                         && v["storage_offset_bytes"]
@@ -860,9 +859,8 @@ fn attention_address(
     })
 }
 
-fn gpu_region_owners(rank: &Value) -> Option<BTreeSet<String>> {
+fn gpu_region_owners(rank: &Value, block_first: bool) -> Option<BTreeSet<String>> {
     let cache = &rank["cache"];
-    let block_first = block_first_probe(rank);
     let blocks = cache["num_blocks"].as_u64().filter(|&n| n > 0)?;
     let mut groups = BTreeMap::new();
     for group in cache["groups"].as_array()? {
@@ -1061,8 +1059,8 @@ pub(super) fn packed_members_conflict(
     true
 }
 
-pub(super) fn registered_layers(rank: &Value) -> Option<BTreeSet<String>> {
-    disjoint_layers(rank).or_else(|| {
+pub(super) fn registered_layers(rank: &Value, block_first: bool) -> Option<BTreeSet<String>> {
+    disjoint_layers(rank, block_first).or_else(|| {
         if rank
             .pointer("/resolved_config/kv_transfer_config/kv_buffer_device")
             .and_then(Value::as_str)
@@ -1070,15 +1068,14 @@ pub(super) fn registered_layers(rank: &Value) -> Option<BTreeSet<String>> {
         {
             return None;
         }
-        gpu_region_owners(rank)
+        gpu_region_owners(rank, block_first)
     })
 }
 
 /// Disjoint ordinary cache pages register each layer under its own name. Older
 /// probes can establish this even when the full shaped view is unavailable.
-fn disjoint_layers(rank: &Value) -> Option<BTreeSet<String>> {
+fn disjoint_layers(rank: &Value, block_first: bool) -> Option<BTreeSet<String>> {
     let cache = &rank["cache"];
-    let block_first = block_first_probe(rank);
     let groups = cache["groups"].as_array()?;
     let mut by_name = BTreeMap::new();
     for group in groups {
@@ -1183,13 +1180,13 @@ fn disjoint_layers(rank: &Value) -> Option<BTreeSet<String>> {
 pub(super) fn from_strides(
     rank: &Value,
     heads: &mut BTreeMap<String, HeadGeometry>,
+    block_first: bool,
 ) -> Result<Option<Layouts>, AicError> {
     if rank["schema_version"] != super::roster::INDEXED_SCHEMA
         && !super::roster::has_measured_worker_pool(rank)
     {
         return Ok(None);
     }
-    let block_first = block_first_probe(rank);
     let cache = &rank["cache"];
     // A separate state allocation can have four axes with different meanings.
     let attention_layers = cache["groups"].as_array().map(|groups| {
@@ -1367,6 +1364,21 @@ pub(super) fn from_strides(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn registered_layers(rank: &Value) -> Option<BTreeSet<String>> {
+        super::registered_layers(rank, block_first_probe(rank["runtime"]["version"].as_str()))
+    }
+
+    fn from_strides(
+        rank: &Value,
+        heads: &mut BTreeMap<String, HeadGeometry>,
+    ) -> Result<Option<Layouts>, AicError> {
+        super::from_strides(
+            rank,
+            heads,
+            block_first_probe(rank["runtime"]["version"].as_str()),
+        )
+    }
 
     #[test]
     fn layer_names_require_complete_nonoverlapping_ordinary_buffers() {

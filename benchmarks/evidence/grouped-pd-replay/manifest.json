@@ -158,6 +158,10 @@
       "python": "Python 3.13.3",
       "source": "1fd677fe6fa896c662f496f5205162a4bfefd519"
     },
+    "2b0cf36cf": {
+      "native_sha256": "aa1856eb002be6278bc70c145de1b44d91745dacf706803762491693ca1f15e6",
+      "source": "2b0cf36cfdaafe51a527b6d93de5a9ad74aaab4a"
+    },
     "366606e69": {
       "native_sha256": "14d8954f277674434f3b4baa166604917658ea99164dee023375c74be7da4c25",
       "python": "Python 3.13.3",

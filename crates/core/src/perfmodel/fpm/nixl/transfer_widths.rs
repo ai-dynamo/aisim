@@ -64,7 +64,7 @@ struct Region {
 
 fn worker(cache: &Value, groups: &[Value]) -> Option<Evidence> {
     let split = &cache["nixl_transfer"];
-    if split["conv_state_layout"] != "DS" || split.get("error").is_some() {
+    if split["conv_state_layout"] != "DS" {
         return None;
     }
     let mut sources = split.get("source_files")?.clone();
@@ -122,7 +122,8 @@ fn worker(cache: &Value, groups: &[Value]) -> Option<Evidence> {
     let sizes = [state_size(conv, conv_dtype)?, state_size(ssm, ssm_dtype)?];
     let conv_shape = split.get("conv_shape");
     let state_bytes = split.get("state_bytes");
-    if conv_shape.is_some_and(|v| v != conv)
+    if split.get("error").is_some()
+        || conv_shape.is_some_and(|v| v != conv)
         || state_bytes.is_some_and(|v| v != &serde_json::json!(sizes))
     {
         return Some(Evidence::Contradictory);

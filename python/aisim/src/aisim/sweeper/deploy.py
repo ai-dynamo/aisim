@@ -542,12 +542,10 @@ def _build_afd_roles_deployment(sample, backend_version, estimators, encoder):
             if transfer is not None:
                 if transfer == "auto":
                     # The source is ordinary; use its already resolved transfer geometry.
-                    transfer = _engine_args_payload(
-                        sample,
-                        "prefill",
-                        backend_version=backend_version,
-                        forward_pass_estimator=estimators.get("prefill"),
-                    )["kv_transfer_bytes_per_token"]
+                    prefill_payload = kwargs["prefill_engine_args"]
+                    if "kv_transfer_bytes_per_token" not in prefill_payload:
+                        raise ValueError("grouped FPM cache has no scalar bytes per token for AFD decode")
+                    transfer = prefill_payload["kv_transfer_bytes_per_token"]
                 raw["kv_transfer_bytes_per_token"] = transfer
                 raw["kv_transfer_timing_mode"] = sample.get("kv_transfer_timing_mode", "destination_missing")
                 if sample.get("kv_transfer_bandwidth") is not None:

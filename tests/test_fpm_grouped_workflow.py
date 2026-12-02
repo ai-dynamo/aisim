@@ -2288,9 +2288,9 @@ def test_grouped_profile_without_a_valid_pair_skips_disagg(grouped_case):
     # Validation warns about nothing. The root configuration turns any warning outside pytest.warns into an error.
     config = SmartSearchConfig(search_space=raw, workload=Workload(isl=1152, osl=4, concurrency=1, request_count=2))
     reason = "no prefill/decode deployment pair with equal tensor parallelism and identical cache groups"
-    # One skip warning carries the reason. pytest.warns raises any other warning again, so a second one fails.
-    with pytest.warns(UserWarning, match=f"^smart-sweep: deployment_mode='disagg' skipped — {reason}$"):
+    with pytest.warns(UserWarning, match=f"^smart-sweep: deployment_mode='disagg' skipped — {reason}$") as warnings:
         branches = enumerate_branches(config, max_seq_len=2048)
+    assert len(warnings) == 1
     assert [branch.deployment_mode for branch in branches] == ["agg"]
     raw["deployment_mode"] = ["disagg"]
     only_disagg = SmartSearchConfig(search_space=raw, workload=config.workload)
@@ -2830,6 +2830,22 @@ def test_warm_grouped_pd_search_compares_transfer_peers_before_installed_build(
         rank["kv_cache"]["prefix_caching"] = role == warm_role
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
     assert EngineReplayRunnerFactory().create(0).run(spec).metrics["completed_requests"] == 2
+
+    # A contradiction inside the worker receipt is intrinsic even when another pair is eligible.
+    if field == "kv_cache_dtype":
+        memory = sender["resources"]["runtime_memory"]
+        previous = memory["provenance"]
+        memory["provenance"] = json.dumps(
+            {
+                "artifacts": [
+                    {"evidence": {"kind": "worker", "phase": "prefill", "runtime": {"version": version + "+cu131"}}}
+                ]
+            }
+        )
+        for candidates in (recommendation, standalone):
+            with pytest.raises(ValueError, match="vllm_version|runtime_framework_version"):
+                candidates(flags)
+        memory["provenance"] = previous
 
     # Matching local builds can transfer cold; enabling the modeled warm feature still requires the exact release.
     settings[field] = matching
@@ -6829,8 +6845,8 @@ _GLM_TRANSFER_BYTES = {
 }
 
 
-def _glm_pd_transfer_ms(profile, root, tmp_path, version):
-    """The mean TTFT of one 1,000-token P/D request with a transfer at 1 GB/s, less its TTFT without a bandwidth."""
+def _glm_pd_transfer_ms(profile, root, tmp_path, version, prompt=1000):
+    """The mean TTFT of one P/D request with a transfer at 1 GB/s, less its TTFT without a bandwidth."""
     (Path(profile["model"]) / "config.json").write_text(json.dumps({"architectures": [profile["architecture"]]}))
     import aisim_core
 
@@ -6852,13 +6868,13 @@ def _glm_pd_transfer_ms(profile, root, tmp_path, version):
         for worker in raw["engine"]["workers"].values():
             worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 4}
         raw["traffic"] = {
-            "source": {"type": "synthetic", "input_tokens": 1000, "output_tokens": 2},
+            "source": {"type": "synthetic", "input_tokens": prompt, "output_tokens": 2},
             "load": {"type": "concurrency", "concurrency": 1},
             "stop": {"requests": 1},
         }
         path = tmp_path / f"predict-{bandwidth}.yaml"
         path.write_text(yaml.safe_dump(raw))
-        output = tmp_path / f"prediction-{bandwidth}"
+        output = tmp_path / f"prediction-{prompt}-{bandwidth}"
         assert cli.main(["predict", "-c", str(path), "--output-dir", str(output)]) == 0
         mean_ttft[bandwidth] = json.loads((output / "prediction.json").read_text())["mean_ttft_ms"]
     return mean_ttft[1.0] - mean_ttft[None]
@@ -6927,6 +6943,10 @@ def test_grouped_pd_prediction_replays_measured_bytes_with_the_vllm_0330_probe_g
         resources["runtime_memory"].update(kv_cache_bytes=64 * 13_516_800, runtime_framework_version="0.33.0")
     # One attention block and one block of each state group move: the measured row of 1,000 tokens, 61,146,624 bytes.
     assert _glm_pd_transfer_ms(profile, root, tmp_path, "0.33.0") == pytest.approx(61_146_624 / 1e6, abs=1e-3)
+    # A 2,178-token prompt moves two attention pages but still one page of each state group.
+    assert _glm_pd_transfer_ms(profile, root, tmp_path, "0.33.0", prompt=2178) == pytest.approx(
+        (61_146_624 + 21_978_496) / 1e6, abs=1e-3
+    )
 
 
 def test_grouped_pd_sweeper_loads_the_profile_once_per_candidate(grouped_case, monkeypatch):
@@ -6976,6 +6996,20 @@ def test_grouped_pd_sweeper_loads_the_profile_once_per_candidate(grouped_case, m
     deployment = deploy.build_backend_deployment(sample, backend_version="0.31.0")
     assert deployment.prefill_engine_args["prefix_match_unit"] == 64
     assert len(loads) == 1
+    # A grouped ordinary prefill cannot supply the scalar geometry of an AFD decode worker.
+    sample["afd_roles"] = {
+        "decode": {
+            "n_a_nodes": 1,
+            "n_f_nodes": 1,
+            "gpus_per_node": 1,
+            "a_tp_size": 1,
+            "batch_size_per_a_replica": 12,
+            "is_moe": True,
+            "num_experts": 8,
+        }
+    }
+    with pytest.raises(ValueError, match="grouped FPM cache has no scalar bytes per token for AFD decode"):
+        deploy.build_backend_deployment(sample, backend_version="0.31.0")
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -7256,6 +7290,35 @@ def _materialize_grouped_suggestion(space, suggestion):
         unroll_sample(search_space=space, selection=suggestion.selection, parallel_config=suggestion.parallel_config),
         backend_version=space.requested_backend_version("vllm"),
     )
+
+
+def test_grouped_search_materializes_only_topologies_that_cover_the_context(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    for deployment in profile["deployments"]:
+        deployment["resources"]["runtime_memory"]["max_model_len"] = 256 if deployment["tp"] == 2 else 512
+    raw = {**_pd_search(profile, root), "context_length": 512}
+    workload = Workload(isl=32, osl=3, concurrency=1, request_count=2)
+    config = SmartSearchConfig(search_space=raw, workload=workload)
+    (branch,) = enumerate_branches(config, max_seq_len=512)
+    assert {(candidate.prefill.shape.tp, candidate.decode.shape.tp) for candidate in branch.parallel_configs} == {
+        (1, 1)
+    }
+    (suggestion,) = RandomBranchSampler(branch, seed=42).suggest(1)
+    deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
+    assert deployment.prefill_engine_args["max_model_len"] == deployment.decode_engine_args["max_model_len"] == 512
+    shape = {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}
+    pinned = {**raw, "parallel_configs": [{"prefill": shape, "decode": shape}]}
+    with pytest.raises(ValueError, match="context_length exceeds runtime memory max_model_len"):
+        enumerate_branches(SmartSearchConfig(search_space=pinned, workload=workload), max_seq_len=512)
+    with pytest.raises(ValueError, match="context_length exceeds runtime memory max_model_len"):
+        enumerate_branches(
+            SmartSearchConfig(search_space={**raw, "context_length": 513}, workload=workload), max_seq_len=513
+        )
 
 
 def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):

@@ -46,11 +46,10 @@ from .parallel_projection import (
     ParallelProjection,
 )
 from .replay import canonical_json
-from .search_space import BranchSpace, IntegerRangeUnion, matches_parallel_domains
+from .search_space import MAX_DISCRETE_SCHEDULER_VALUES, BranchSpace, IntegerRangeUnion, matches_parallel_domains
 
 _CONSTANT_PARAM = "_sweeper_constant"
 _METRIC = "objective"
-_MAX_DISCRETE_UNION_SIZE = 64
 _SWEEPER_VIZIER_ALGO_ENV = "AISIM_SWEEPER_VIZIER_ALGO"
 _LEGACY_SWEEPER_VIZIER_ALGO_ENV = "AISIMULATE_SWEEPER_VIZIER_ALGO"
 _LEGACY_SPICA_VIZIER_ALGO_ENV = "SPICA_VIZIER_ALGO"
@@ -166,7 +165,7 @@ def _add_integer_parameters(root, vz, branch, decoders):
         if not isinstance(bounds, IntegerRangeUnion):
             minimum, maximum = bounds
             root.add_int_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
-        elif len(bounds) <= _MAX_DISCRETE_UNION_SIZE:
+        elif len(bounds) <= MAX_DISCRETE_SCHEDULER_VALUES:
             root.add_discrete_param(knob, feasible_values=list(bounds), scale_type=scale)
         else:
             # Vizier enumerates integer ranges. A unit interval represents the feasible
@@ -870,7 +869,7 @@ def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace
             ]
             for name, values in allowed.items():
                 if name in integers and len(values) > 1:
-                    if isinstance(values, range) and len(values) > _MAX_DISCRETE_UNION_SIZE:
+                    if isinstance(values, range) and len(values) > MAX_DISCRETE_SCHEDULER_VALUES:
                         integers[name] = IntegerRangeUnion((values,))
                     else:
                         integers[name] = (values[0], values[-1])

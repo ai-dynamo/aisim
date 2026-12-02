@@ -807,13 +807,8 @@ fn grouped_prefix_window_group_above_the_state_block_completes_at_the_startup_co
     // state group of 2-token blocks, the hash block 2, no full-attention
     // group, max_model_len 40 and a budget of 3: the smallest pool that the
     // configuration accepts is 6 pages, 4 window blocks and 2 state blocks.
-    // One prompt of 32 tokens with 2 output tokens arrives at 0 ms. The layout
-    // has no prefix-cacheable full-attention group, so an aggregated rank
-    // frees the blocks of a step in flight on the computed count, one step
-    // earlier than vLLM, and the request completes without a preemption, as
-    // with one batch. With the hold of vLLM the replay of this request does
-    // not end: the request preempts itself in every life. The cap of 10 s of
-    // simulated time bounds the run.
+    // The 32-token prompt completes with two outputs and no preemption while
+    // asynchronous scheduling holds the window pages used by the in-flight pass.
     for version in ["0.31.0", "0.32.0", "0.33.0"] {
         let groups = serde_json::json!([
             {"name":"window", "kind":"attention", "num_layers":1, "block_size_tokens":8, "page_size_bytes":64, "sliding_window":16, "prefix_cacheable":true},
@@ -832,11 +827,8 @@ fn grouped_prefix_convolution_group_above_the_state_block_completes_at_the_start
     // max_model_len 40 and a budget of 3: the smallest pool that the
     // configuration accepts is 5 pages, 3 convolution blocks and 2 state
     // blocks. One prompt of 32 tokens with 2 output tokens arrives at 0 ms.
-    // The layout has no prefix-cacheable full-attention group, so an
-    // aggregated rank frees on the computed count, one step earlier than
-    // vLLM, and the request completes without a preemption. With the hold of
-    // vLLM the replay of this request does not end. The cap of 10 s of
-    // simulated time bounds the run.
+    // The in-flight pass retains its convolution pages until commit. The request
+    // completes without a preemption.
     for version in ["0.31.0", "0.32.0", "0.33.0"] {
         let groups = serde_json::json!([
             {"name":"conv", "kind":"convolution", "num_layers":1, "block_size_tokens":8, "page_size_bytes":64, "sliding_window":8, "prefix_cacheable":true},
@@ -1016,13 +1008,8 @@ fn grouped_prefix_window_block_below_the_scheduler_block_completes_at_the_startu
     // and 2 blocks per state group. The same with a convolution group of
     // 2-token blocks and a window of 2 at 20 pages, with 9 convolution
     // blocks. One prompt of 23 tokens with 1 output token arrives at 0 ms.
-    // Every state block equals the scheduler block of 8, but the window or
-    // convolution block lies below it, so the layout loses the hold: an
-    // aggregated rank frees the blocks of a step in flight on the computed
-    // count, one step earlier than vLLM, and the request completes without a
-    // preemption at 50 ms. These values are replay's own. With the hold the
-    // replay of this request does not end. The cap of 10 s of simulated time
-    // bounds the run.
+    // The in-flight pass retains the window or convolution pages even though
+    // their blocks are smaller than the scheduler block. The request finishes at 50 ms.
     for version in ["0.31.0", "0.32.0", "0.33.0"] {
         for (small, pages) in [
             (

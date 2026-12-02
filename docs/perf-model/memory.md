@@ -270,7 +270,7 @@ initialized cache allocation:
 }
 ```
 
-The optional `model_dtype` records the initialized model dtype. Accepted names are
+The nullable `model_dtype` records the initialized vLLM `ModelConfig.dtype` for the [NIXL peer comparison](../replay/engine/kv-transfer.md). Accepted names are
 `float16`, `half`, `fp16`, `bfloat16`, `bf16`, `float32`, `float`, `fp32`,
 `float64`, `double`, and `fp64`. Names are case-insensitive and may use the
 `torch.` prefix. Omit the field if the dtype is unavailable. An empty string,

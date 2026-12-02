@@ -2682,7 +2682,11 @@ fn grouped_glm_transfer_ms(config: &TestDisaggConfig, requests: &[DirectRequest]
     let handoff_ms = |bandwidth: Option<f64>| {
         let mut config = config.clone();
         config.prefill_args.kv_transfer_bandwidth = bandwidth;
-        let (_, stats) = run_trace_collect(&config, requests.to_vec(), None, 1.0);
+        let (collector, stats) = run_trace_collect(&config, requests.to_vec(), None, 1.0);
+        assert_eq!(
+            collector.finish().request_counts.completed_requests,
+            requests.len()
+        );
         requests
             .iter()
             .map(|request| stats.handoff_ms[&request.uuid.unwrap()])

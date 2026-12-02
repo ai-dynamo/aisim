@@ -329,6 +329,8 @@ integers. Each role's KV-feasibility check uses its override, then shared
 `context_length`, then the resolved model maximum. Heterogeneous P/D workers
 and AFD companions use their own role's limit.
 
+An unpinned grouped search excludes incompatible prefill and decode pairs, such as workers that select different attention backends. Other compatible pairs or an aggregated deployment can still run. A capture whose own initialized settings contradict its selected deployment fails validation.
+
 Candidate serialization and generated worker payloads preserve explicit role
 or shared limits. When both are omitted, grouped FPM prefill and decode workers use the profile’s
 `context_length` for `max_model_len`, including when prefix caching is disabled. Other

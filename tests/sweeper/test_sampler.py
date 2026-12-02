@@ -150,11 +150,11 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
         assert samples == sorted(samples)
         assert all(64 <= n <= top or n == measured for n in samples)
         assert len([n for n in samples if n in (top, measured)]) < 25
-    assert _union_scheduler_ranges([range(64, 100), range(64, 129)]) == (64, 128)
+    assert _union_scheduler_ranges([range(64, 100), range(64, 128)]) == (64, 127)
 
 
 @pytest.mark.parametrize("algorithm", [None, "bayesian"], ids=["embedded", "seeded"])
-@pytest.mark.parametrize(("top", "measured"), [(66, 65_536), (128, 256)])
+@pytest.mark.parametrize(("top", "measured"), [(66, 65_536), (128, 256), (100_000, 100_000)])
 def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(monkeypatch, algorithm, top, measured):
     from vizier import pyvizier as vz
 

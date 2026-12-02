@@ -15,6 +15,8 @@ These CPU simulations compare implementation `3a7498c97baad2367e04e540fe14d7c4d2
 
 The 288 short cases span three vLLM releases, six cache layouts, four choices of which rank caches prefixes, two pool sizes and sync/async scheduling. All complete 14 requests and process 373 tokens. Each workload starts with fresh worker state and includes its own prefix reuse. The CLI runs start with a fresh simulator and recycle requests according to the configured concurrency. Timings, request latencies and token counts are simulator outputs. There were no GPU runs or model weights in these comparisons.
 
+The 400-run comparison used implementation `3a7498c97` (288 short, 68 P/D, 44 aggregate). The released native at `cbc75aff9` reproduced those predictions across the same 400 runs. The `verify` command checks archived evidence, while the `run` commands below execute the selected native.
+
 ## Inspect or reproduce
 
 `predictions.json.gz` holds the full deterministic reports at each recorded stage. `comparisons.json.gz` keys its entries by suite and case. Each changed field holds `[before, after]`. Each case also records its input SHA-256, per-repeat output SHA-256 and ordered changes with a cause. `cli-runs.json.gz` retains the original report file checksums and three measured host counters for each CLI run. Portably comparing a report omits `wall_time_ms`, `processed_tokens_per_s` and `processed_output_tokens_per_s`. The short native envelopes disable request records. In the reports, `@checkpoint` stands for the relocated synthetic checkpoint. SHA-256 of a JSON value uses UTF-8 Python JSON, ASCII escapes, sorted keys and comma/colon separators without spaces.

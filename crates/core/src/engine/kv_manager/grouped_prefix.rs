@@ -547,10 +547,9 @@ impl GroupedPrefixRules {
 /// The blocks of one group that a hit covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GroupHitBlocks {
-    /// One entry per hit block. `None` is a null block below a sliding-window
-    /// run.
+    /// One key per full-attention block.
     Attention(Vec<Option<CacheKey>>),
-    /// Locally cached pages in the loaded window. Older positions need no stored placeholders.
+    /// The first retained block index and the cached pages in the window.
     Window {
         first: usize,
         keys: Vec<Option<CacheKey>>,
@@ -1042,22 +1041,17 @@ impl GroupedPrefixCoordinator {
                         .filter(|(end, _)| *end == candidate)
                         .unwrap_or_else(|| self.window_hit(pool, lease, spec, window, candidate));
                     debug_assert_eq!(tokens, candidate);
-                    if let Some((prefix_end, loaded)) = destination {
-                        Self::keep_destination_window(
-                            &mut hit,
-                            lease,
-                            spec,
-                            window,
-                            (tokens, run),
-                            prefix_end,
-                            loaded,
-                        );
-                        continue;
-                    }
-                    let blocks = tokens / block;
-                    (0..blocks)
-                        .map(|i| (i + run >= blocks).then_some((i + 1) * block))
-                        .collect()
+                    let (prefix_end, loaded) = destination.unwrap_or((tokens, 0));
+                    Self::keep_window_hit(
+                        &mut hit,
+                        lease,
+                        spec,
+                        window,
+                        (tokens, run),
+                        prefix_end,
+                        loaded,
+                    );
+                    continue;
                 }
                 GroupRuleKind::State | GroupRuleKind::Ring => Vec::new(),
             };
@@ -1164,7 +1158,7 @@ impl GroupedPrefixCoordinator {
             for other in others {
                 let own = if let GroupRuleKind::SlidingWindow { window } = other.kind {
                     let found = self.window_hit(pool, lease, other, window, max);
-                    Self::keep_destination_window(
+                    Self::keep_window_hit(
                         &mut hit,
                         lease,
                         other,
@@ -1252,7 +1246,7 @@ impl GroupedPrefixCoordinator {
 
     /// vLLM drops a window group's null/skipped blocks before touching its local hits.
     /// Keep only the cached suffix inside the loaded window and connector-aligned prefix.
-    fn keep_destination_window(
+    fn keep_window_hit(
         hit: &mut GroupedHit,
         lease: &BlockRequestLease,
         spec: &SpecGroup,

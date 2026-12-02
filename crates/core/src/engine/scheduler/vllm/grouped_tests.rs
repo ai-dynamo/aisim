@@ -2830,10 +2830,22 @@ fn grouped_destination_with_a_window_group_holds_only_the_window_blocks() {
         None,
     );
     let handoff_id = HandoffId::new(Uuid::from_u128(1638));
-    assert_eq!(
-        reserve_grouped(&mut core, handoff_id, pd_request(1637, 130, 3)),
-        Some(0)
-    );
+    let effects = core
+        .apply_command_effects(
+            SchedulerCommand::ReserveDestination {
+                handoff_id,
+                request: pd_request(1637, 130, 3),
+            },
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        effects.lifecycle_events.as_slice(),
+        [SchedulerLifecycleEvent::DestinationReserved {
+            transferable_prompt_tokens: 300,
+            ..
+        }]
+    ));
     assert_eq!(grouped_pool(&core).active_blocks(), 3);
     assert_eq!(grouped_pool(&core).used_bytes(), 300);
     activate(&mut core, handoff_id);
@@ -2854,10 +2866,22 @@ fn grouped_destination_with_a_window_group_in_block_mode_holds_only_the_window_b
     args.worker_type = WorkerType::Decode;
     let mut core = VllmCore::new(args);
     let handoff_id = HandoffId::new(Uuid::from_u128(1640));
-    assert_eq!(
-        reserve_grouped(&mut core, handoff_id, pd_request(1639, 130, 3)),
-        Some(0)
-    );
+    let effects = core
+        .apply_command_effects(
+            SchedulerCommand::ReserveDestination {
+                handoff_id,
+                request: pd_request(1639, 130, 3),
+            },
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        effects.lifecycle_events.as_slice(),
+        [SchedulerLifecycleEvent::DestinationReserved {
+            transferable_prompt_tokens: 300,
+            ..
+        }]
+    ));
     // Two window blocks and the running state block. The seven blocks below
     // the window are null blocks.
     assert_eq!(block_pool(&core).active_blocks(), 3);
@@ -8161,36 +8185,66 @@ fn grouped_decode_rank_stops_a_request_whose_chunk_in_flight_computed_only_outpu
 
 #[test]
 fn grouped_decode_protects_a_solo_output_only_chunk_until_an_empty_pass() {
-    let mut args = prefix_core(full_and_state_transfer_groups(), 1200, 32, 16, "0.31.0").args;
-    args.worker_type = WorkerType::Decode;
-    args.max_concurrent_batches = 2;
-    let mut core = VllmCore::new(args);
-    let x = submit_tokens(&mut core, 1, (1000..1020).collect(), 120);
-    let r = submit_tokens(&mut core, 2, (2000..2005).collect(), 60);
-    let mut now = 0.0;
-    for _ in 0..=48 {
-        async_step(&mut core, &mut now);
+    for release in [false, true] {
+        let mut args = prefix_core(full_and_state_transfer_groups(), 1200, 32, 16, "0.31.0").args;
+        args.worker_type = WorkerType::Decode;
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let x = submit_tokens(&mut core, 1, (1000..1020).collect(), 120);
+        let r = submit_tokens(&mut core, 2, (2000..2005).collect(), 60);
+        let mut now = 0.0;
+        for _ in 0..=48 {
+            async_step(&mut core, &mut now);
+        }
+        // R has restarted after the preemption above. X leaves, and a held
+        // destination occupies its six pages without participating in any pass.
+        assert_eq!(core.state.requests[&r].num_computed_tokens, 16);
+        core.apply_command(SchedulerCommand::CancelRequest { request_id: x })
+            .unwrap();
+        let held = HandoffId::new(Uuid::from_u128(7));
+        assert!(reserve_grouped(&mut core, held, pd_request(8, 81, 2)).is_some());
+        let recompute = async_step(&mut core, &mut now);
+        // vLLM reports a cached request with prior output as decode, even in a nonsampling pass.
+        let fpm = recompute.fpm.unwrap();
+        assert_eq!(
+            (
+                fpm.num_prefill_requests,
+                fpm.sum_prefill_tokens,
+                fpm.num_decode_requests
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(recompute.decode_acceptance.forwards, 0);
+        assert!(recompute.output_signals.is_empty());
+        assert_eq!(core.state.requests[&r].num_computed_tokens, 48);
+        if release {
+            core.apply_command(SchedulerCommand::CancelDestination { handoff_id: held })
+                .unwrap();
+            let sampled = async_step(&mut core, &mut now);
+            let fpm = sampled.fpm.unwrap();
+            assert_eq!(
+                (
+                    fpm.num_prefill_requests,
+                    fpm.sum_prefill_tokens,
+                    fpm.num_decode_requests
+                ),
+                (0, 0, 1)
+            );
+            assert_eq!(sampled.decode_acceptance.forwards, 1);
+            assert_eq!(sampled.output_signals.len(), 1);
+            continue;
+        }
+        // R's next allocation cannot fit alongside the transfer. This decision
+        // must wait for the sole request whose recompute is still in flight.
+        let pass = async_step(&mut core, &mut now);
+        assert_eq!(pass.mocker_metrics.vllm_preemptions_total, 1);
+        assert_eq!(core.state.requests[&r].num_computed_tokens, 48);
+        assert!(pass.output_signals.is_empty());
+        assert!(core.policy_preempt(now).is_some());
+        core.apply_command(SchedulerCommand::CancelDestination { handoff_id: held })
+            .unwrap();
+        drain_async(&mut core, &mut now, "output-only recompute");
     }
-    // R has restarted after the preemption above. X leaves, and a held
-    // destination occupies its six pages without participating in any pass.
-    assert_eq!(core.state.requests[&r].num_computed_tokens, 16);
-    core.apply_command(SchedulerCommand::CancelRequest { request_id: x })
-        .unwrap();
-    let held = HandoffId::new(Uuid::from_u128(7));
-    assert!(reserve_grouped(&mut core, held, pd_request(8, 81, 2)).is_some());
-    let recompute = async_step(&mut core, &mut now);
-    assert!(recompute.output_signals.is_empty());
-    assert_eq!(core.state.requests[&r].num_computed_tokens, 48);
-    // R's next allocation cannot fit alongside the transfer. This decision
-    // must wait for the sole request whose recompute is still in flight.
-    let pass = async_step(&mut core, &mut now);
-    assert_eq!(pass.mocker_metrics.vllm_preemptions_total, 1);
-    assert_eq!(core.state.requests[&r].num_computed_tokens, 48);
-    assert!(pass.output_signals.is_empty());
-    assert!(core.policy_preempt(now).is_some());
-    core.apply_command(SchedulerCommand::CancelDestination { handoff_id: held })
-        .unwrap();
-    drain_async(&mut core, &mut now, "output-only recompute");
 }
 
 #[test]

@@ -1221,7 +1221,7 @@ pub enum TimingModelConfig {
     External {
         #[serde(deserialize_with = "deserialize_timing_provider")]
         provider: String,
-        #[serde(default)]
+        #[serde(default = "empty_timing_config")]
         config: Value,
     },
 }
@@ -1604,6 +1604,10 @@ pub(crate) fn built_in_timing_model(config: &TimingModelConfig) -> Result<Arc<dy
             bail!("timing provider '{provider}' requires EngineFactory::with_timing_model")
         }
     }
+}
+
+fn empty_timing_config() -> Value {
+    Value::Object(Default::default())
 }
 
 pub(crate) fn modeled_duration_ms(raw_ms: f64, speedup_ratio: f64) -> Result<f64> {

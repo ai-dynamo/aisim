@@ -983,12 +983,7 @@ fn warm_destination_window_looks_up_only_the_common_hit() {
 
     let source = coordinator.find_longest_hit(pool, &request, end + 1);
     assert_eq!((source.tokens, source.junction_tokens), (end, 0));
-    let GroupHitBlocks::Attention(keys) = &source.per_group[0] else {
-        panic!("expected the source's window hit blocks");
-    };
-    assert_eq!(keys.len(), end / 4);
-    assert_eq!(keys.last(), Some(&Some(last)));
-    assert!(keys[..keys.len() - 1].iter().all(Option::is_none));
+    assert_eq!(source.per_group, destination.per_group);
 }
 
 #[test]
@@ -1649,15 +1644,13 @@ fn sliding_window_hits_need_a_contiguous_run_before_an_aligned_end() {
         let hit = coordinator.find_longest_hit(pool, &lease(96, 16), 96);
         // The end 64 has blocks 2 and 3 before it. The end 80 lacks block 4.
         assert_eq!(hit.tokens, 64);
-        match &hit.per_group[1] {
-            GroupHitBlocks::Attention(keys) => {
-                assert_eq!(keys.len(), 4);
-                assert!(keys[0].is_none() && keys[1].is_none());
-                assert_eq!(keys[2], Some(key(1, 16, 48)));
-                assert_eq!(keys[3], Some(key(1, 16, 64)));
+        assert_eq!(
+            hit.per_group[1],
+            GroupHitBlocks::Window {
+                first: 2,
+                keys: vec![Some(key(1, 16, 48)), Some(key(1, 16, 64))],
             }
-            other => panic!("{other:?}"),
-        }
+        );
         // Junction: the full-attention hit before the loop (80) minus 64.
         assert_eq!(hit.junction_tokens, 16);
 
@@ -1690,14 +1683,14 @@ fn one_token_window_hits_only_at_a_cached_block() {
         seed_many(pool, 0, 4, &[48]);
         let hit = coordinator.find_longest_hit(pool, &lease(100, 4), 100);
         assert_eq!((hit.tokens, hit.junction_tokens), (48, 0), "{version:?}");
-        match &hit.per_group[0] {
-            GroupHitBlocks::Attention(keys) => {
-                assert_eq!(keys.len(), 12, "{version:?}");
-                assert!(keys[..11].iter().all(Option::is_none), "{version:?}");
-                assert_eq!(keys[11], Some(key(0, 4, 48)), "{version:?}");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            hit.per_group[0],
+            GroupHitBlocks::Window {
+                first: 11,
+                keys: vec![Some(key(0, 4, 48))],
+            },
+            "{version:?}"
+        );
     }
 }
 

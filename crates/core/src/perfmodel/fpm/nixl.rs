@@ -691,6 +691,14 @@ impl Worker {
     }
 
     fn observed(rank: &Value, architecture: Option<&str>) -> Result<Self, AicError> {
+        Self::observed_with_version(rank, architecture, rank["runtime"]["version"].as_str())
+    }
+
+    fn observed_with_version(
+        rank: &Value,
+        architecture: Option<&str>,
+        writer_version: Option<&str>,
+    ) -> Result<Self, AicError> {
         let config = &rank["resolved_config"];
         let groups = rank.pointer("/cache/groups").and_then(Value::as_array);
         // Only an entirely identified ordinary attention stack establishes non-MLA operation.
@@ -766,10 +774,12 @@ impl Worker {
                 }
             }
         }
-        metadata.registered_layers = layout::registered_layers(rank);
+        let block_first = layout::block_first_probe(writer_version);
+        metadata.registered_layers = layout::registered_layers(rank, block_first);
         if let Some(regions) = groups.and_then(|g| {
             layout::nemotron_state_regions(
                 rank,
+                block_first,
                 g,
                 host != Some(false),
                 metadata.registered_layers.as_ref(),
@@ -783,7 +793,7 @@ impl Worker {
         }
 
         let physical = if groups.is_some() {
-            layout::from_strides(rank, &mut metadata.layer_heads)?
+            layout::from_strides(rank, &mut metadata.layer_heads, block_first)?
         } else {
             None
         };
@@ -844,6 +854,16 @@ impl Worker {
             self.permit_permute
         };
         layout.host(permute)
+    }
+
+    fn constrain_registration_layout(&mut self) -> Result<(), AicError> {
+        if let Some(derived) = self.registration_layout() {
+            self.kv_cache_layout = Some(match &self.kv_cache_layout {
+                Some(recorded) => recorded.intersect(&derived)?,
+                None => derived,
+            });
+        }
+        Ok(())
     }
 
     fn is_bare_backend_list(&self) -> bool {
@@ -1092,6 +1112,7 @@ impl Worker {
                 *old = Some(value);
             }
         }
+        self.constrain_registration_layout()?;
         self.requires_hma |= other.requires_hma;
         self.requires_gpu_buffer |= other.requires_gpu_buffer;
         self.single_head_mla |= other.single_head_mla;
@@ -1371,19 +1392,6 @@ enum Capture {
 
 type CaptureLabels<'a> = [Option<&'a str>; 3];
 
-fn merge_capture_labels<'a>(
-    mut labels: CaptureLabels<'a>,
-    other: CaptureLabels<'a>,
-) -> Option<CaptureLabels<'a>> {
-    for (label, other) in labels.iter_mut().zip(other) {
-        if label.zip(other).is_some_and(|(a, b)| a != b) {
-            return None;
-        }
-        *label = label.or(other);
-    }
-    Some(labels)
-}
-
 fn proper_capture_subsets(id: CaptureLabels<'_>) -> impl Iterator<Item = CaptureLabels<'_>> {
     (0..7)
         .map(move |mask| std::array::from_fn(|i| if mask & (1 << i) != 0 { id[i] } else { None }))
@@ -1407,22 +1415,23 @@ impl<'a> SchedulerLayouts<'a> {
         }
     }
 
-    fn refinements(&self, id: CaptureLabels<'a>) -> impl Iterator<Item = CaptureLabels<'a>> {
-        self.captures
-            .iter()
-            .filter_map(move |&other| merge_capture_labels(id, other))
-            .filter(move |merged| *merged != id)
+    fn candidates(&self, id: CaptureLabels<'a>) -> impl Iterator<Item = CaptureLabels<'a>> + '_ {
+        self.captures.iter().copied().filter(move |other| {
+            id.iter()
+                .zip(other)
+                .all(|(a, b)| !matches!((a, b), (Some(a), Some(b)) if a != b))
+        })
     }
 
     fn record(&mut self, id: CaptureLabels<'a>, layout: Layouts) -> Result<(), AicError> {
-        // Complete labels select their capture directly. A partial scheduler can describe
-        // only one capture, so every compatible record must agree on the missing labels.
-        let id = if !id.contains(&None) {
-            Some(id)
+        let target = if id.contains(&None) {
+            let mut candidates = self.candidates(id);
+            let first = candidates.next();
+            first.filter(|_| candidates.next().is_none())
         } else {
-            self.refinements(id).try_fold(id, merge_capture_labels)
+            Some(id)
         };
-        if let Some(id) = id
+        if let Some(id) = target
             && let Some(previous) = self.layouts.insert(id, layout.clone())
             && previous != layout
         {
@@ -1432,32 +1441,15 @@ impl<'a> SchedulerLayouts<'a> {
     }
 
     fn layout(&self, id: CaptureLabels<'a>) -> Option<&Layouts> {
-        if let Some(layout) = self.layouts.get(&id) {
-            return Some(layout);
+        if !id.contains(&None) || self.layouts.is_empty() {
+            return self.layouts.get(&id);
         }
-        if self.layouts.is_empty() {
-            return None;
-        }
-        if id.contains(&None) {
-            // An unidentified worker inherits a layout only when every possible capture
-            // independently supplies it. Each refinement fills at least one missing label.
-            let mut candidates = self.refinements(id);
-            if let Some(candidate) = candidates.next() {
-                let layout = self.layout(candidate)?;
-                return candidates
-                    .all(|candidate| self.layout(candidate) == Some(layout))
-                    .then_some(layout);
-            }
-        }
-        if self.captures.is_empty() || self.captures.contains(&id) {
-            return None;
-        }
-        // Combining two partial records can yield a more specific identity than either
-        // writer recorded. Its scheduler can still be bound to a subset of those labels.
-        let mut recorded =
-            proper_capture_subsets(id).filter_map(|subset| self.layouts.get(&subset));
-        let layout = recorded.next()?;
-        recorded.all(|other| other == layout).then_some(layout)
+        // Every possible observed capture must independently establish the same layout.
+        let mut candidates = self.candidates(id);
+        let layout = self.layouts.get(&candidates.next()?)?;
+        candidates
+            .all(|other| self.layouts.get(&other) == Some(layout))
+            .then_some(layout)
     }
 }
 
@@ -1660,14 +1652,14 @@ impl NixlIdentity {
             }
         }
         for row in records.filter(|r| r["kind"] != "scheduler") {
-            let mut worker = Worker::observed(row, architecture)?;
-            if source.is_some() && !previous_layouts {
-                worker.transfer_widths = transfer_widths::observed(row);
-            }
             let engine = engine(row);
             let measured = runtime_version(row).or_else(|| formal_version(row));
             let executor = engine.and_then(|id| versions.get(&id)?.as_deref());
             let installed = measured.or(executor.filter(|_| !previous_layouts));
+            let mut worker = Worker::observed_with_version(row, architecture, installed)?;
+            if source.is_some() && !previous_layouts {
+                worker.transfer_widths = transfer_widths::observed(row);
+            }
             worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
@@ -2072,12 +2064,7 @@ impl NixlIdentity {
                 })?;
                 // Older writers saved the broadcast GPU layout after recording registration.
                 // The stored registration and the transfer settings both constrain its layout.
-                if let Some(derived) = worker.registration_layout() {
-                    worker.kv_cache_layout = Some(match worker.kv_cache_layout {
-                        Some(recorded) => recorded.intersect(&derived)?,
-                        None => derived,
-                    });
-                }
+                worker.constrain_registration_layout()?;
                 if worker.backend_name_source.is_some() && worker.recorded_backend_sets.is_empty() {
                     return Err(roster::invalid());
                 }
@@ -4833,6 +4820,80 @@ mod tests {
             NixlIdentity::compact_workers(&[scheduler, worker], None).unwrap()[0]["gpu_cache_layout"],
             "LBHNC"
         );
+    }
+
+    #[test]
+    fn complementary_partial_labels_cannot_bind_a_scheduler_to_either_worker() {
+        let scheduler = json!({"kind":"scheduler", "phase":"prefill", "dp_rank":0, "cache":{"kv_cache_layout":"HND"}});
+        let first = json!({"kind":"worker", "phase":"prefill", "dp_rank":0, "tp_rank":0, "attempt_id":"one"});
+        let mut second = json!({"kind":"worker", "phase":"prefill", "dp_rank":0, "tp_rank":1, "bundle_sha256":"two"});
+        let compact = |second: Value| {
+            NixlIdentity::compact_workers(&[scheduler.clone(), first.clone(), second], None)
+                .unwrap()
+        };
+        let projected = compact(second.clone());
+        assert!(
+            projected[0]["gpu_cache_layout"].is_null()
+                && projected[1]["gpu_cache_layout"].is_null()
+        );
+        second["cache"] = json!({"kv_cache_layout":"NHD"});
+        assert_eq!(compact(second)[1]["gpu_cache_layout"], "LBNHC");
+    }
+
+    #[test]
+    fn same_executor_supplies_the_probe_version_for_rank_local_tensor_views() {
+        let mut first = json!({"schema_version":"aisimulate-runtime-observation/v1","phase":"decode","dp_rank":0,
+            "kind":"worker","configuration":"test","attempt_id":"one","bundle_sha256":"bundle","tp_rank":0});
+        let mut second = first.clone();
+        first["runtime"] = json!({"version":"0.33.0"});
+        first["cache"] = json!({"kv_cache_layout":"NHD"});
+        second["tp_rank"] = json!(1);
+        let view = json!({"shape":[100,2,16,4],"stride_bytes":[256,128,8,2],"block_axis":0,"storage_id":"s0"});
+        second["cache"] = json!({"groups":[{"kind":"attention","spec_type":"vllm.v1.kv_cache_interface.FullAttentionSpec","layer_names":["a","b"]}],
+            "storages":[{"storage_id":"s0","device":"cuda:0"}],"tensor_allocations":[{"layers":["a","b"],"layer_stride":25600}],
+            "layer_tensors":{"a":[view],"b":[view]}});
+        for rows in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            assert!(
+                NixlIdentity::compact_workers(&rows, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("kv_cache_layout")
+            );
+        }
+        for field in ["attempt_id", "dp_rank"] {
+            let mut unrelated = second.clone();
+            unrelated[field] = if field == "dp_rank" {
+                json!(1)
+            } else {
+                json!("two")
+            };
+            assert!(NixlIdentity::compact_workers(&[first.clone(),unrelated], None).unwrap()[1]["gpu_cache_layout"].is_null());
+        }
+        first["runtime"]["version"] = json!("0.32.0");
+        assert_eq!(
+            NixlIdentity::compact_workers(&[first, second], None).unwrap()[1]["gpu_cache_layout"],
+            "LBNHC"
+        );
+    }
+
+    #[test]
+    fn merging_permutation_evidence_restricts_the_registration_layout_in_either_order() {
+        let observed = |row: Value| Worker::observed(&row, None).unwrap();
+        let named = observed(
+            json!({"phase":"prefill","tp_rank":0,"dp_rank":0,"cache":{"kv_cache_layout":"LBNHC"}}),
+        );
+        let policy = observed(
+            json!({"phase":"prefill","tp_rank":0,"dp_rank":0,"resolved_config":{
+            "kv_transfer_config":{"kv_buffer_device":"cpu","enable_permute_local_kv":true}, "model_config":{"use_mla":false}}}),
+        );
+        assert_eq!(named.kv_cache_layout.as_ref().unwrap().names().len(), 2);
+        for (mut left, right) in [(named.clone(), policy.clone()), (policy, named)] {
+            left.combine(&right).unwrap();
+            assert_eq!(left.kv_cache_layout, Layouts::named("LBHNC"));
+        }
     }
 
     #[test]
