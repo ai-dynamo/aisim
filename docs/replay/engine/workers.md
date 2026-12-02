@@ -442,6 +442,10 @@ budget or KV capacity can delay it further:
   a pass end is therefore admitted one pass late.
 - An idle engine admits an arrival at the next pass. So does an engine whose
   queued pass has no other work, because vLLM runs that empty batch at once.
+- With [`engine.kv_connector`](README.md#kv-connector) on a worker with one
+  rank in all, a request that arrives during a pass with connector work also
+  joins the next pass. The driver that builds the engine states its
+  tensor-parallel size; without a stated size of 1 the rule does not apply.
 
 Requests submitted to a disaggregated prefill role follow the same rule. A
 decode role admits received KV handoffs as before.
