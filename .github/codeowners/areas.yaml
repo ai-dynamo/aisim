@@ -117,6 +117,7 @@ areas:
       - tests/test_artifactory_wheel_handoff.py
       - tests/test_ci_qualification.py
       - tests/test_pages_site.py
+      - tests/test_pages_api_retry.py
       - tests/test_release_fpe.py
       - tests/test_e2e_accuracy_overview.py
       - tests/fpm_accuracy/
@@ -125,6 +126,7 @@ areas:
       - tests/test_e2e_accuracy_ui.mjs
       - tests/test_e2e_accuracy_nightly.py
       - tests/test_agentx_accuracy.py
+      - tests/test_agentx_metrics.py
       - tests/test_agentx_inputs.py
       - tests/test_simulation_features.py
       - tests/test_agentx_curves.py
@@ -226,6 +228,8 @@ shared:
     owners: [infra, maintainers]
   - glob: tests/test_ci_workflow_contracts.py
     owners: [infra, maintainers]
+  - glob: tests/test_pages_api_retry.py
+    owners: [infra, maintainers]
   - glob: tests/test_pages_site.py
     owners: [infra, maintainers]
   - glob: tests/test_e2e_accuracy_trust.py
@@ -241,6 +245,8 @@ shared:
   - glob: tests/test_e2e_accuracy_nightly.py
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_agentx_accuracy.py
+    owners: [forward-pass-engine, replay, infra, maintainers]
+  - glob: tests/test_agentx_metrics.py
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_agentx_inputs.py
     owners: [forward-pass-engine, replay, infra, maintainers]

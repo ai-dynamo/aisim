@@ -5,7 +5,10 @@
 # One job per system: all requested frameworks run in order on the same node, each in its pinned image.
 # Required environment: SYSTEM, OUT_DIR, CODE_DIR, TOKENIZER_DIR, PAYLOADS, STORAGE_ROOT,
 #   IMAGE_VLLM / IMAGE_SGLANG / IMAGE_TRTLLM (sqsh files for the frameworks in FRAMEWORKS)
-# Optional: FRAMEWORKS (default "vllm sglang trtllm"), KEYS (default all 7), COUNT (60), REPEATS (3)
+# Optional: FRAMEWORKS (default "vllm sglang trtllm"), KEYS (default all 7), COUNT (60), REPEATS (3),
+#   HOST_COST_TOKENIZER_WORKERS (the deployment's --tokenizer-worker-num; SGLang only, one key per job).
+# GB300's batch QOS admits a whole four-GPU node only: submit it with --gpus-per-node=4 (the ledger takes the held
+# GPUs from sacct).
 # Submit with the account, partition and a --time up to the partition limit; the node must be the
 # system's own GPU node because its host CPU is what is measured.
 #SBATCH --job-name=tokenization-cost
