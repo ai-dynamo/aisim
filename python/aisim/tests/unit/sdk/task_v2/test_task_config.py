@@ -2243,17 +2243,24 @@ def test_run_single_agg_attention_dp_follows_the_gemma4_classification(
 
 
 @pytest.mark.parametrize(
-    ("model_path", "dp", "moe_ep", "expected_dp"),
-    [(_GEMMA4_DENSE, 4, 1, 1), (_GEMMA4_ROUTED, 4, 4, 4)],
+    ("model_path", "prefill", "decode", "expected"),
+    [
+        (_GEMMA4_DENSE, (4, 1), (4, 1), (1, 1)),
+        (_GEMMA4_ROUTED, (4, 4), (4, 4), (4, 4)),
+        # Each routed role keeps its own width: prefill DP2/EP2, decode DP4/EP4.
+        (_GEMMA4_ROUTED, (2, 2), (4, 4), (2, 4)),
+    ],
 )
 def test_run_single_disagg_attention_dp_follows_the_gemma4_classification(
-    monkeypatch, model_path, dp, moe_ep, expected_dp
+    monkeypatch, model_path, prefill, decode, expected
 ):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from aisim.sdk import predict
 
+    prefill_dp, prefill_moe_ep = prefill
+    decode_dp, decode_moe_ep = decode
     captured = []
 
     def fake_get_model(_model_path, model_config, _backend_name, **_kwargs):
@@ -2261,6 +2268,7 @@ def test_run_single_disagg_attention_dp_follows_the_gemma4_classification(
         return MagicMock(name="model")
 
     def _phase_row(role: str) -> dict:
+        dp, moe_ep = prefill if role == "prefill" else decode
         return {
             "model": model_path,
             "isl": 4000,
@@ -2307,16 +2315,16 @@ def test_run_single_disagg_attention_dp_follows_the_gemma4_classification(
     )
     task.run_single_disagg(
         prefill_tp=1,
-        prefill_dp=dp,
-        prefill_moe_ep=moe_ep,
+        prefill_dp=prefill_dp,
+        prefill_moe_ep=prefill_moe_ep,
         prefill_batch_size=1,
         decode_tp=1,
-        decode_dp=dp,
-        decode_moe_ep=moe_ep,
+        decode_dp=decode_dp,
+        decode_moe_ep=decode_moe_ep,
         decode_batch_size=1,
     )
 
-    assert [mc.attention_dp_size for mc in captured] == [expected_dp, expected_dp]
+    assert [mc.attention_dp_size for mc in captured] == list(expected)
 
 
 # ---------------------------------------------------------------------------

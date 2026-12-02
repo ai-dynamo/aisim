@@ -7485,9 +7485,11 @@ def test_estimate_kv_cache_naive_fallback_resolves_an_omitted_moe_pair_at_attent
 
 
 def test_replay_worker_metadata_and_the_estimator_agree_on_an_unsharded_route():
-    # Trace the Replay producer through the estimator: an unsharded routed worker
-    # emits `moe_tp_size=None, moe_ep_size=None` on purpose, and that metadata is
-    # the input `estimate_num_gpu_blocks` forwards to the Python estimator.
+    # Trace the Replay producer into the production GPU-block consumer: an
+    # unsharded routed worker emits `moe_tp_size=None, moe_ep_size=None` on
+    # purpose, and `estimate_num_gpu_blocks` forwards that metadata, including
+    # the emitted backend version, to the Python estimator.
+    from aisim.capacity import estimate_num_gpu_blocks
     from aisim.compiler import _worker_performance_model_metadata
     from aisim.config.engine import EnginePredictionConfig
 
@@ -7502,29 +7504,31 @@ def test_replay_worker_metadata_and_the_estimator_agree_on_an_unsharded_route():
     config = _worker_performance_model_metadata(engine, worker)["config"]
     assert config["moe_tp_size"] is None and config["moe_ep_size"] is None
 
-    out = memory.estimate_kv_cache(
-        config["model_path"],
-        config["system"],
-        config["backend"],
-        max_num_tokens=8192,
-        max_batch_size=256,
-        memory_fraction_kind="of_total",
-        memory_fraction_value=0.9,
+    blocks = estimate_num_gpu_blocks(
+        backend_name=config["backend"],
+        system=config["system"],
+        model_path=config["model_path"],
         tp_size=config["tp_size"],
+        block_size=16,
+        max_num_batched_tokens=8192,
+        max_num_sequences=256,
+        backend_version=config["backend_version"],
         attention_dp_size=config["attention_dp_size"],
         moe_tp_size=config["moe_tp_size"],
         moe_ep_size=config["moe_ep_size"],
-        gpu_memory_capacity_bytes_override=800 * _GIB,
-        allow_naive_fallback=False,
     )
-    assert out["source"] == "native"
+    assert blocks > 0
 
 
 def test_sweeper_metadata_and_the_estimator_agree_on_an_unsharded_route():
     # Same trace for the sweeper producer, which builds the identity from an
-    # unrolled sample.
+    # unrolled sample and emits a concrete backend version.
+    from aisim.capacity import estimate_num_gpu_blocks
     from aisim.sweeper.deploy import _performance_model_metadata
+    from aisim_core.sdk import perf_database
 
+    backend_version = perf_database.get_latest_database_version("h200_sxm", "vllm")
+    assert backend_version is not None
     sample = {
         "backend": "vllm",
         "model_name": "Qwen/Qwen3-30B-A3B",
@@ -7534,25 +7538,23 @@ def test_sweeper_metadata_and_the_estimator_agree_on_an_unsharded_route():
         "moe_tp": 1,
         "moe_ep": 1,
     }
-    config = _performance_model_metadata(sample, "agg", backend_version="0.24.0")["config"]
+    config = _performance_model_metadata(sample, "agg", backend_version=backend_version)["config"]
     assert config["moe_tp_size"] is None and config["moe_ep_size"] is None
 
-    out = memory.estimate_kv_cache(
-        config["model_path"],
-        config["system"],
-        config["backend"],
-        max_num_tokens=8192,
-        max_batch_size=256,
-        memory_fraction_kind="of_total",
-        memory_fraction_value=0.9,
+    blocks = estimate_num_gpu_blocks(
+        backend_name=config["backend"],
+        system=config["system"],
+        model_path=config["model_path"],
         tp_size=config["tp_size"],
+        block_size=16,
+        max_num_batched_tokens=8192,
+        max_num_sequences=256,
+        backend_version=config["backend_version"],
         attention_dp_size=config["attention_dp_size"],
         moe_tp_size=config["moe_tp_size"],
         moe_ep_size=config["moe_ep_size"],
-        gpu_memory_capacity_bytes_override=800 * _GIB,
-        allow_naive_fallback=False,
     )
-    assert out["source"] == "native"
+    assert blocks > 0
 
 
 def test_from_request_rejects_an_omitted_moe_pair():
@@ -7568,6 +7570,22 @@ def test_from_request_rejects_an_omitted_moe_pair():
             max_num_tokens=8192,
             max_batch_size=256,
             tp_size=4,
+        )
+
+
+def test_from_request_rejects_a_non_integer_moe_width_before_inference():
+    # `estimate_kv_cache` validates these widths at its entry point, but a
+    # direct classmethod caller must not have `2.9` truncated to `2` and infer
+    # EP2 from a value it never supplied.
+    with pytest.raises(ValueError, match="moe_tp_size must be a positive integer"):
+        memory.KVCacheEstimator.from_request(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            tp_size=4,
+            moe_tp_size=2.9,
         )
 
 
@@ -7610,10 +7628,19 @@ def test_estimate_kv_cache_keeps_one_for_a_dense_omitted_moe_ep_size():
 
 
 def test_estimate_kv_cache_naive_fallback_keeps_one_for_a_dense_omitted_moe_ep_size(monkeypatch):
-    # The fallback shards expert weights by the product, so inferring `2x2` here
-    # would under-count dense weights by a factor of two as well as reject the
-    # request natively.
+    # A dense checkpoint never reads the MoE widths, but the native build still
+    # rejects an inferred `2x2` pair, so the fallback must price the same
+    # `2x1` layout the native path resolves instead of inferring expert
+    # parallelism from `tp_size=4`.
     _fallback_without_database(monkeypatch)
+    pricing = []
+    real_from_model_path = memory.NaiveKVCacheEstimator.from_model_path
+
+    def _record_pricing(*args, **kwargs):
+        pricing.append((kwargs.get("moe_tp_size"), kwargs.get("moe_ep_size")))
+        return real_from_model_path(*args, **kwargs)
+
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "from_model_path", _record_pricing)
     kwargs = dict(
         max_num_tokens=8192,
         max_batch_size=256,
@@ -7626,6 +7653,7 @@ def test_estimate_kv_cache_naive_fallback_keeps_one_for_a_dense_omitted_moe_ep_s
     )
     inferred = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", **kwargs)
     explicit = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", moe_ep_size=1, **kwargs)
+    assert pricing == [(2, 1), (2, 1)]
     assert inferred["source"] == explicit["source"] == "naive_fallback"
     assert inferred["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
 
@@ -7753,6 +7781,45 @@ def test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database(monke
             moe_ep_size=2,
             allow_naive_fallback=True,
         )
+
+
+def test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path(monkeypatch):
+    # A transient metadata read can let the pre-database preflight in
+    # `from_request` pass, and the missing database then routes to the naive
+    # fallback. A later successful read must still reject explicit expert
+    # parallelism instead of pricing it.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    real_validate = kv_cache_module.validate_dense_gemma4_moe_ep
+    calls = {"count": 0}
+
+    def _flaky_validate(model_path, moe_ep_size):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("transient metadata read")
+        return real_validate(model_path, moe_ep_size)
+
+    monkeypatch.setattr(kv_cache_module, "validate_dense_gemma4_moe_ep", _flaky_validate)
+    _fallback_without_database(monkeypatch)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price a dense ep>1 config")),
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1, got 2"):
+        memory.estimate_kv_cache(
+            "nvidia/Gemma-4-31B-IT-NVFP4",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            moe_ep_size=2,
+            allow_naive_fallback=True,
+        )
+    assert calls["count"] == 2
 
 
 def test_estimate_kv_cache_propagates_when_fallback_disabled(monkeypatch):

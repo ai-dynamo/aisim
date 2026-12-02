@@ -1396,14 +1396,16 @@ def _resolve_moe_dimensions(
     attn_width = int(tp_size) * int(attention_dp_size) * int(cp_size)
 
     def _positive(name: str, value: int) -> int:
-        if value <= 0:
-            raise InvalidEngineConfigurationError(f"{name} must be positive, got {value}.")
-        return int(value)
+        # ``KVCacheEstimator.from_request`` callers do not pass through
+        # ``estimate_kv_cache``'s entry-point validation loop, so validate here
+        # before using the width: ``int(2.9)`` would otherwise truncate and
+        # infer a layout from a value the caller did not supply.
+        return validate_parallel_size(name, value)
 
     if not is_moe:
         return (
-            _positive("moe_tp_size", int(moe_tp_size)) if moe_tp_size is not None else 1,
-            _positive("moe_ep_size", int(moe_ep_size)) if moe_ep_size is not None else 1,
+            _positive("moe_tp_size", moe_tp_size) if moe_tp_size is not None else 1,
+            _positive("moe_ep_size", moe_ep_size) if moe_ep_size is not None else 1,
         )
 
     if moe_tp_size is None:
@@ -1416,7 +1418,7 @@ def _resolve_moe_dimensions(
             raise InvalidEngineConfigurationError(
                 "At least one of moe_tp_size or moe_ep_size must be set for MoE models."
             )
-        moe_ep = _positive("moe_ep_size", int(moe_ep_size))
+        moe_ep = _positive("moe_ep_size", moe_ep_size)
         if attn_width % moe_ep != 0:
             raise InvalidEngineConfigurationError(
                 f"Cannot infer moe_tp_size: tp_size({tp_size}) * attention_dp_size({attention_dp_size}) * "
@@ -1424,14 +1426,14 @@ def _resolve_moe_dimensions(
             )
         return attn_width // moe_ep, moe_ep
     if moe_ep_size is None:
-        moe_tp = _positive("moe_tp_size", int(moe_tp_size))
+        moe_tp = _positive("moe_tp_size", moe_tp_size)
         if attn_width % moe_tp != 0:
             raise InvalidEngineConfigurationError(
                 f"Cannot infer moe_ep_size: tp_size({tp_size}) * attention_dp_size({attention_dp_size}) * "
                 f"cp_size({cp_size}) = {attn_width} is not divisible by moe_tp_size({moe_tp})."
             )
         return moe_tp, attn_width // moe_tp
-    return _positive("moe_tp_size", int(moe_tp_size)), _positive("moe_ep_size", int(moe_ep_size))
+    return _positive("moe_tp_size", moe_tp_size), _positive("moe_ep_size", moe_ep_size)
 
 
 # --------------------------------------------------------------------------- #
@@ -4325,6 +4327,18 @@ def estimate_kv_cache(
                 f"unsupported model/backend/GPU for KV-cache estimation: "
                 f"model={model_path}, backend={backend}, gpu_sku={system}: {exc}"
             ) from exc
+        # A transient metadata read can let the pre-database preflight in
+        # ``from_request`` pass. Apply the dense rule again before pricing so a
+        # later successful read cannot return a naive capacity for a dense
+        # checkpoint with explicit expert parallelism. Metadata that stays
+        # unreadable keeps the historical fallback path, as it did before the
+        # gate existed.
+        try:
+            validate_dense_gemma4_moe_ep(model_path, moe_ep_size)
+        except InvalidEngineConfigurationError:
+            raise
+        except Exception:
+            pass
         version = _config_only_backend_version(system, backend, backend_version, systems_path)
         # Price the layout the native build would have resolved. The fallback
         # shards expert weights by moe_tp_size * moe_ep_size and never sees
