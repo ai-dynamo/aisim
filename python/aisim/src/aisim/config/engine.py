@@ -2532,6 +2532,11 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
         # SGLang decides the delay once for the attention-DP group; replay ranks decide alone.
         if worker.scheduler.prefill_delayer is not None and worker.parallelism.attention_data != 1:
             raise ValueError(f"workers.{role}.scheduler.prefill_delayer requires attention_data=1")
+        # SGLang refuses --min-free-slots-delay with pipeline parallelism, which also turns off the overlap schedule
+        # the prefill delayer requires.
+        for field in ("min_free_slots_delay", "prefill_delayer"):
+            if getattr(worker.scheduler, field) is not None and worker.parallelism.pipeline != 1:
+                raise ValueError(f"workers.{role}.scheduler.{field} is not supported with pipeline parallelism")
         if worker.scheduler.attention_dp_balance is not None and role != "aggregated":
             raise ValueError(f"workers.{role}.scheduler.attention_dp_balance is supported only for aggregated workers")
         if worker.scheduler.load_balance_method == "trtllm_adp" and (

@@ -47,6 +47,12 @@ pub(super) struct AdmitResult {
 /// `--prefill-max-requests` at each new request (`schedule_policy.py:1398-1399`),
 /// and the prefill delayer once a candidate fits (`schedule_policy.py:1158-1166`,
 /// `1445-1454`). `delayer` is the pass's delayer, if one is configured.
+///
+/// `finishing_in_batch` counts the requests that finished in the last pass and
+/// whose result the overlap loop has not processed: they hold slots (within
+/// `occupied_request_slots`) and still belong to SGLang's running batch, whose
+/// size the delays read (`len(running_batch.reqs)`, `scheduler.py:4103`;
+/// `running_batch.batch_size()`, `schedule_policy.py:1449`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn get_new_batch_prefill(
     waiting: &mut WaitingQueue,
@@ -56,6 +62,7 @@ pub(super) fn get_new_batch_prefill(
     running: &[SglangRequest],
     mut batch_is_full: bool,
     occupied_request_slots: Option<usize>,
+    finishing_in_batch: usize,
     mut delayer: Option<(&PrefillDelayer, &mut PrefillDelayerPass)>,
 ) -> AdmitResult {
     let mut total_offset: f64 = running
@@ -81,11 +88,12 @@ pub(super) fn get_new_batch_prefill(
             .max_running_requests
             .saturating_sub(running.len() + occupied)
     });
+    let running_batch_size = running.len() + finishing_in_batch;
     // `MinFreeSlotsDelayer`: with requests running and no chunk in flight, wait
     // until enough request slots are free to admit several requests together.
     if let (Some(min_free_slots), Some(slots)) = (config.min_free_slots, available_running_slots)
         && !waiting.has_continuation()
-        && min_free_slots_delays(min_free_slots, running.len(), slots)
+        && min_free_slots_delays(min_free_slots, running_batch_size, slots)
     {
         return AdmitResult::default();
     }
@@ -204,7 +212,7 @@ pub(super) fn get_new_batch_prefill(
             // The candidate fits, so the delayer decides the pass now, before a
             // host load-back is queued. A continuing chunk runs whatever it says.
             if let Some((state, pass)) = delayer.as_mut()
-                && !pass.allows_prefill(state, running.len(), delayer_waiting_len)
+                && !pass.allows_prefill(state, running_batch_size, delayer_waiting_len)
                 && first_admission
             {
                 waiting.push_front(req);
