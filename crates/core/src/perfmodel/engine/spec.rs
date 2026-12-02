@@ -1023,6 +1023,10 @@ pub(crate) mod tests {
                 tp_size: 4,
                 moe_ep_size: 4,
                 nextn: 3,
+                gdn_verify_lane: Some(crate::operators::qwen38::tests::lane_inputs(
+                    crate::perf_database::state_space::GdnVerifyLane::ReplaySsm,
+                    "bfloat16",
+                )),
             }),
         ];
 

@@ -46,6 +46,7 @@ use crate::operators::base::{PerformanceResult, SolComponents, Source};
 use crate::operators::gemm::GemmOp;
 use crate::operators::op::RuntimeContext;
 use crate::perf_database::PerfDatabase;
+use crate::perf_database::state_space::GdnVerifyLane;
 
 /// `architecture` value of Qwen3.8-Flash-Next rows in shared tables.
 pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
@@ -591,9 +592,13 @@ impl Qwen38MtpGraphOp {
 /// The kernel parts are `fixed + per_request * requests`, a measured fixed part
 /// and a measured per-request mean times the running requests (the generation
 /// batch over `nextn + 1`), see `MTP_ITERATION_US`. Batches outside a cell's
-/// measured range are extrapolated linearly. SGLang 0.5.23 at `nextn` 3 only; any
-/// other version, `nextn`, system or TP/EP size has no term (0 ms, labelled not
-/// measured in the engine's pricing notes). Under SOL the term is 0.
+/// measured range are extrapolated linearly. A cell is keyed by system, TP/EP
+/// size, the GDN verify lane the deployment resolves to and the GDN state dtype
+/// (`MTP_ITERATION_LANE`): the state commit is a different kernel per lane, and
+/// the rest of the work outside the timers moves with the lane too. SGLang 0.5.23
+/// at `nextn` 3 only; any other version, `nextn`, system, TP/EP size, verify lane
+/// or state dtype has no term (0 ms, labelled not measured in the engine's
+/// pricing notes). Under SOL the term is 0.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Qwen38MtpIterationOp {
@@ -603,6 +608,27 @@ pub struct Qwen38MtpIterationOp {
     pub tp_size: u32,
     pub moe_ep_size: u32,
     pub nextn: u32,
+    /// The inputs of the deployment's GDN verify lane, as its GDN verify ops
+    /// carry them. Tail-appended in the unreleased schema 31; an op serialized
+    /// without them reads `None` and matches no cell.
+    #[serde(default)]
+    pub gdn_verify_lane: Option<GdnVerifyLaneInputs>,
+}
+
+/// What the GDN verify lane of a deployment resolves from
+/// (`StateSpaceTable::gdn_verify_lane`), copied from its GDN verify ops.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GdnVerifyLaneInputs {
+    /// GDN state dtype (`mamba_ssm_dtype`).
+    pub mamba_ssm_dtype: String,
+    /// `linear_attention_decode_backend` (a verify op's `linear_attention_backend`).
+    pub linear_attention_decode_backend: Option<String>,
+    pub linear_attention_verify_backend: Option<String>,
+    pub linear_attention_replayssm_spec: bool,
+    pub linear_attention_prefill_backend: Option<String>,
+    pub head_k_dim: u32,
+    pub head_v_dim: u32,
 }
 
 /// The kinds of [`Qwen38MtpIterationOp::part`], kernel parts in the order of the
@@ -739,6 +765,28 @@ const MTP_ITERATION_US: [MtpIterationCell; 8] = [
     ),
 ];
 
+/// The serving configuration of each row of [`MTP_ITERATION_US`]: the GDN verify
+/// lane and the GDN state dtype its captures ran with (each job's effective
+/// server arguments: `--enable-linear-replayssm-spec`,
+/// `--linear-attn-decode-backend`, `--linear-attn-verify-backend`,
+/// `--mamba-ssm-dtype`; evidence README, source jobs). A deployment matches a row
+/// only when its GDN verify ops resolve to the same lane and carry the same
+/// dtype. The state commit is lane-specific (ReplaySSM compact commit against
+/// the masked state scatters), and the other parts are not shown to be
+/// lane-independent: on H200 TP2/EP2 the FPM wall minus device time at one
+/// request is 540 us on the FlashInfer lane (c1 capture) against 475-477 us on
+/// ReplaySSM (c8, c12, c16), so the whole row is keyed.
+const MTP_ITERATION_LANE: [((&str, u32, u32), GdnVerifyLane, &str); 8] = [
+    (("b200_sxm", 1, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
+    (("b200_sxm", 2, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
+    (("b300_sxm", 1, 1), GdnVerifyLane::ReplaySsm, "bfloat16"),
+    (("b300_sxm", 4, 4), GdnVerifyLane::ReplaySsm, "bfloat16"),
+    (("gb300", 1, 1), GdnVerifyLane::ReplaySsm, "bfloat16"),
+    (("gb300", 4, 4), GdnVerifyLane::ReplaySsm, "bfloat16"),
+    (("h200_sxm", 2, 2), GdnVerifyLane::ReplaySsm, "float32"),
+    (("h200_sxm", 4, 4), GdnVerifyLane::FlashInfer, "float32"),
+];
+
 /// Rows of [`MTP_ITERATION_US`] whose kernel parts take their per-request parts
 /// from the B300 row of the same TP/EP size; their fixed parts are their own.
 const MTP_ITERATION_PER_REQUEST_FROM_B300: [(&str, u32, u32); 2] =
@@ -774,14 +822,44 @@ impl Qwen38MtpIterationOp {
         Ok(())
     }
 
-    /// The measured cell this op reads on `db`, if any.
+    /// The measured cell this op reads on `db`, if any: same system, TP/EP
+    /// size, resolved GDN verify lane and state dtype.
     fn cell(&self, db: &PerfDatabase) -> Option<&'static MtpIterationCell> {
         if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
             return None;
         }
-        MTP_ITERATION_US.iter().find(|(system, tp, ep, ..)| {
-            *system == db.system && *tp == self.tp_size && *ep == self.moe_ep_size
-        })
+        let lane = self.verify_lane(db)?;
+        let dtype = self.gdn_verify_lane.as_ref()?.mamba_ssm_dtype.as_str();
+        let key = MTP_ITERATION_LANE
+            .iter()
+            .find(|(cell, cell_lane, cell_dtype)| {
+                *cell == (db.system.as_str(), self.tp_size, self.moe_ep_size)
+                    && *cell_lane == lane
+                    && *cell_dtype == dtype
+            })?
+            .0;
+        MTP_ITERATION_US
+            .iter()
+            .find(|(system, tp, ep, ..)| (*system, *tp, *ep) == key)
+    }
+
+    /// The GDN verify lane the deployment resolves to on `db`; `None` without
+    /// lane inputs or when they do not resolve (the GDN verify ops report an
+    /// invalid lane configuration themselves).
+    fn verify_lane(&self, db: &PerfDatabase) -> Option<GdnVerifyLane> {
+        let inputs = self.gdn_verify_lane.as_ref()?;
+        db.state_space
+            .gdn_verify_lane(
+                inputs.linear_attention_verify_backend.as_deref(),
+                inputs.linear_attention_replayssm_spec,
+                inputs.linear_attention_decode_backend.as_deref(),
+                inputs.linear_attention_prefill_backend.as_deref(),
+                &inputs.mamba_ssm_dtype,
+                inputs.head_k_dim,
+                inputs.head_v_dim,
+            )
+            .ok()
+            .flatten()
     }
 
     /// The running requests of a generation batch of `batch_size` verify tokens.
@@ -1694,19 +1772,55 @@ pub(crate) mod tests {
         assert!((draft(6) - 13.12e-3).abs() < 1e-12);
     }
 
-    pub(crate) fn iteration(
+    /// GDN verify-lane inputs as SGLang serving passes them for `lane` (a
+    /// FlashInfer decode lane, plus `--enable-linear-replayssm-spec` for
+    /// ReplaySSM) with state dtype `dtype`.
+    pub(crate) fn lane_inputs(lane: GdnVerifyLane, dtype: &str) -> GdnVerifyLaneInputs {
+        GdnVerifyLaneInputs {
+            mamba_ssm_dtype: dtype.into(),
+            linear_attention_decode_backend: Some("flashinfer".into()),
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: lane == GdnVerifyLane::ReplaySsm,
+            linear_attention_prefill_backend: Some("flashinfer".into()),
+            head_k_dim: 128,
+            head_v_dim: 128,
+        }
+    }
+
+    /// An iteration op of `system`'s serving deployment at `tp_size` /
+    /// `moe_ep_size`: the lane and dtype of its table row, else FlashInfer BF16.
+    pub(crate) fn iteration_on(
+        system: &str,
         part: &str,
         tp_size: u32,
         moe_ep_size: u32,
         nextn: u32,
     ) -> Qwen38MtpIterationOp {
+        let (lane, dtype) = MTP_ITERATION_LANE
+            .iter()
+            .find(|(cell, ..)| *cell == (system, tp_size, moe_ep_size))
+            .map_or(
+                (GdnVerifyLane::FlashInfer, "bfloat16"),
+                |&(_, lane, dtype)| (lane, dtype),
+            );
         Qwen38MtpIterationOp {
             name: format!("iteration_{part}"),
             part: part.into(),
             tp_size,
             moe_ep_size,
             nextn,
+            gdn_verify_lane: Some(lane_inputs(lane, dtype)),
         }
+    }
+
+    /// An iteration op of the B200 serving deployment (FlashInfer, BF16 state).
+    pub(crate) fn iteration(
+        part: &str,
+        tp_size: u32,
+        moe_ep_size: u32,
+        nextn: u32,
+    ) -> Qwen38MtpIterationOp {
+        iteration_on("b200_sxm", part, tp_size, moe_ep_size, nextn)
     }
 
     /// us of one part at `requests` running requests: the generation batch the
@@ -1750,7 +1864,9 @@ pub(crate) mod tests {
         let total = |tp, ep, requests| {
             MTP_ITERATION_PARTS
                 .iter()
-                .map(|part| iteration_us(&iteration(part, tp, ep, 3), &h200, requests))
+                .map(|part| {
+                    iteration_us(&iteration_on("h200_sxm", part, tp, ep, 3), &h200, requests)
+                })
                 .sum::<f64>()
         };
         // H200 TP2/EP2 at 8 requests: kernels 350.9 + 49.42 x 8, idle 126.8.
@@ -1771,7 +1887,8 @@ pub(crate) mod tests {
         // GB300's kernel parts borrow B300's per-request parts and say so; the
         // TP4/EP4 host idle comes from the FPM and says so.
         let (_gb300, gb300) = system_db("gb300", "0.5.23");
-        let label = |part: &str, tp: u32| iteration(part, tp, tp, 3).pricing_label(&gb300);
+        let label =
+            |part: &str, tp: u32| iteration_on("gb300", part, tp, tp, 3).pricing_label(&gb300);
         for tp in [1, 4] {
             for part in &MTP_ITERATION_PARTS[..3] {
                 assert_eq!(
@@ -1784,7 +1901,9 @@ pub(crate) mod tests {
         assert_eq!(label("host_idle", 1), None);
         // A cell measured at one batch says so.
         assert_eq!(
-            iteration("other", 4, 4, 3).range_label(&gb300).as_deref(),
+            iteration_on("gb300", "other", 4, 4, 3)
+                .range_label(&gb300)
+                .as_deref(),
             Some("measured at 1 request; extrapolated elsewhere")
         );
         assert_eq!(
@@ -1799,7 +1918,7 @@ pub(crate) mod tests {
         {
             for part in &MTP_ITERATION_PARTS[..3] {
                 let slope = |db: &PerfDatabase| {
-                    let op = iteration(part, tp, ep, 3);
+                    let op = iteration_on(&db.system, part, tp, ep, 3);
                     op.measured_us(db, 2.0).unwrap() - op.measured_us(db, 1.0).unwrap()
                 };
                 assert!(
@@ -1809,7 +1928,62 @@ pub(crate) mod tests {
             }
         }
         for part in MTP_ITERATION_PARTS {
-            assert_eq!(iteration(part, 1, 1, 3).pricing_label(&b300), None);
+            assert_eq!(
+                iteration_on("b300_sxm", part, 1, 1, 3).pricing_label(&b300),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn mtp_iteration_cells_are_keyed_by_the_gdn_verify_lane_and_state_dtype() {
+        let (_b300, b300) = system_db("b300_sxm", "0.5.23");
+        let (_h200, h200) = system_db("h200_sxm", "0.5.23");
+        let with = |system: &str, inputs: Option<GdnVerifyLaneInputs>, part: &str| {
+            let mut op = iteration_on(system, part, 1, 1, 3);
+            op.gdn_verify_lane = inputs;
+            op
+        };
+        // B300 TP1 serves on ReplaySSM with a BF16 state: that deployment reads its row.
+        let replayssm = lane_inputs(GdnVerifyLane::ReplaySsm, "bfloat16");
+        let served = with("b300_sxm", Some(replayssm.clone()), "state_commit");
+        assert!((iteration_us(&served, &b300, 8) - (18.2 + 49.01 * 8.0)).abs() < 1e-9);
+        // Another lane, another state dtype or no lane inputs: no row, labelled.
+        let flashinfer = lane_inputs(GdnVerifyLane::FlashInfer, "bfloat16");
+        let fp32 = GdnVerifyLaneInputs {
+            mamba_ssm_dtype: "float32".into(),
+            ..replayssm.clone()
+        };
+        for inputs in [Some(flashinfer), Some(fp32), None] {
+            for part in MTP_ITERATION_PARTS {
+                let op = with("b300_sxm", inputs.clone(), part);
+                assert_eq!(op.query(&b300, 32).unwrap().latency_ms, 0.0, "{inputs:?}");
+                assert_eq!(op.pricing_label(&b300), Some(MTP_ITERATION_NOT_MEASURED));
+                assert_eq!(op.range_label(&b300), None);
+            }
+        }
+        // The lane is resolved as the GDN verify ops resolve it: H200 TP4/EP4 with a
+        // FlashInfer decode lane and no ReplaySSM verifies on FlashInfer (its row);
+        // with ReplaySSM it is a lane H200 TP4/EP4 was not measured on.
+        let tp4 = |replayssm: bool| {
+            let mut op = iteration_on("h200_sxm", "state_commit", 4, 4, 3);
+            op.gdn_verify_lane = Some(GdnVerifyLaneInputs {
+                linear_attention_replayssm_spec: replayssm,
+                ..lane_inputs(GdnVerifyLane::FlashInfer, "float32")
+            });
+            op
+        };
+        assert!((iteration_us(&tp4(false), &h200, 8) - (15.1 + 18.73 * 8.0)).abs() < 1e-9);
+        assert_eq!(iteration_us(&tp4(true), &h200, 8), 0.0);
+        // Every row's lane and dtype resolve from its serving flags on its system.
+        for ((system, tp, ep), lane, _) in MTP_ITERATION_LANE {
+            let (_root, db) = system_db(system, "0.5.23");
+            let op = iteration_on(system, "host_idle", tp, ep, 3);
+            assert_eq!(op.verify_lane(&db), Some(lane), "{system} TP{tp}/EP{ep}");
+            assert!(
+                op.measured_requests(&db).is_some(),
+                "{system} TP{tp}/EP{ep}"
+            );
         }
     }
 
