@@ -248,12 +248,30 @@ H200 shows 36 per verify forward and no separate `in_proj_ba` kernel.
 AISim mirrors this switch with one `TokenSwitch` operation named
 `<phase>_gdn_in_proj_gemm`: up to 1024 tokens it prices one BF16 GEMM with
 N = N(`in_proj_qkvz`) + N(`in_proj_ba`) and K = hidden size; above, it sums the
-two separate GEMMs. The token count is the forward's total, so a mixed step
-switches on its prefill and decode tokens together. The merged width is
-interpolated in N from the BF16 GEMM table until the collector measures that
-exact shape. Both branches hold the same weights, so resident memory does not
-change. The [prefill host floor](#prefill-host-floor) is unchanged: its launch
-counts were measured on serving, which already fuses at up to 1024 tokens.
+two separate GEMMs. Both branches hold the same weights (the engine rejects a
+switch whose branches differ), so resident memory does not change. The
+[prefill host floor](#prefill-host-floor) is unchanged: its launch counts were
+measured on serving, which already fuses at up to 1024 tokens.
+
+The switch reads the token count the step is priced at, which can differ
+from the forward's:
+
+- A mixed step switches on its prefill and decode tokens together, the
+  forward's total.
+- A prefill-only step of `n` requests from forward-pass metrics is priced at
+  `n x floor(tokens / n)` tokens (the per-request mean, as for every model), so
+  up to `n - 1` tokens above 1024 still take the fused GEMM. Three requests
+  with 1025 tokens are priced at 1023, where SGLang runs two GEMMs.
+
+The merged widths (4120, 8240 and 16480 at K = 2560 for TP 4, 2 and 1) are
+interpolated in N between base-grid widths of the BF16 GEMM table, because
+the collector has not measured them. That prices the merged GEMM about 0.6 %
+above `in_proj_qkvz` alone, and near 1024 tokens at 0.75-0.91 of the two
+separate GEMMs, where SGLang's switch implies about 1. Every prediction
+therefore steps up at 1025 tokens: on B200 TP2 this operation is 1.12 ms per
+forward at 1024 tokens, where the two GEMMs would be 1.29 ms, and 1.37 ms at
+1025 tokens. The exact merged widths are being added to the collector's
+`Qwen4ExpForConditionalGeneration` GEMM row.
 
 ## GDN verification
 
