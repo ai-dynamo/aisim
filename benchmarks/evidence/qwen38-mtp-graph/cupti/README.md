@@ -22,6 +22,9 @@ TP1 plus the B300 TP>1 step, labelled unmeasured). These files capture the same 
   model's own `other` ops (12 us per draft extend, 24 us per draft decode graph); draft QSA attention per decode =
   qsa_attn / 2 (two draft decodes per graph at nextn 3). As for B300 TP4/EP4, batch-1 passes are used where there are at
   least 20.
+- The two tracers name and show the graphs' copies differently: nsys reports the graph's device-to-device copies
+  (`[CUDA memcpy Device-to-Device]`, 45.6 us per verify at GB300 TP1) that CUPTI does not show, and CUPTI reports
+  `memcpy32_post` kernels that nsys does not. These move time between the framework kernels (`other`) and idle.
 
 ## Jobs
 
@@ -71,11 +74,16 @@ comparable across them.
 | Draft QSA attention, us per decode | 13.12 | 116 | 16.47 | 0.80 |
 
 The draft decode term differs from the derived value by 1.78x, so it was reported (rule 4) before the cells were
-replaced. Its framework time is 131.4 us per pass, of which the FlashInfer RMSNorm kernel is 92.9 us
-(`famdiff_draft_vs_b300tp4_nsys.txt`; 151.1 us on B300 TP4/EP4 under nsys): at TP4 that kernel is launched early
-(programmatic dependent launch) and waits on the other ranks, so the term carries rank skew. The measured B300 TP4/EP4
-cell (101.5 us) carries the same wait, and FPM's rank-0 timer includes it too. The cells were replaced with that
-explanation. The GB300 TP4/EP4 verify term stays the derived GB300 TP1 value.
+replaced. The excess is framework-kernel time; its mechanism is not isolated. GB300 TP4/EP4's framework kernels take
+132.7 us per pass against 101.0 us on B300 TP4/EP4 under nsys, although its FlashInfer RMSNorm kernel is shorter (92.9
+against 151.1 us; `famdiff_draft_vs_b300tp4_nsys.txt`). 92.9 us is a kernel duration, not a measured wait on other
+ranks. The GB300 TP1 calibration cannot test waits that occur only at TP>1, and its draft decode agreement (1.064)
+comes from offsetting errors: under CUPTI the framework kernels are 15.3 us higher and the idle 10.6 us lower.
+
+Seed-7 effect on the bundle's scored pairs (not an attempt): the measured cells move the draft extend MAPE from 7.26 to
+4.26 % and the draft phase from 5.52 to 5.86 % (bias +5.65 %); replacing the draft QSA cell alone gives 7.11 %. The
+derived cells scored better on the draft phase; the measured cells are kept for the draft extend. The GB300 TP4/EP4
+verify term stays the derived GB300 TP1 value.
 
 ## Files
 

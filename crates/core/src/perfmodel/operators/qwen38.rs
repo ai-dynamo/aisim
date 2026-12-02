@@ -305,7 +305,7 @@ impl Qwen38QsaOp {
         }
         if let Some(attention_ms) = self.draft_attention_ms(db, batch) {
             // The MTP draft decode's QSA: the projection GEMMs from the GEMM table
-            // plus an nsys-measured per-SKU op constant for the rest of the call.
+            // plus a measured per-SKU op constant for the rest of the call.
             let (qkv, out, _) = self.projection_values();
             let gemm = |label: &str, n: f64, k: f64| {
                 GemmOp::new(
@@ -366,7 +366,8 @@ impl Qwen38QsaOp {
     }
 }
 
-/// nsys-measured per-SKU op constant, not a table row: the MTP draft decode's QSA
+/// Measured per-SKU op constant (nsys; the GB300 TP4/EP4 cell CUPTI), not a table
+/// row: the MTP draft decode's QSA
 /// call apart from its projection GEMMs, in us per decode and layer, as
 /// `base + per_row * rows` (rows = requests in the draft decode). Measured as the
 /// exclusive kernel time of the non-GEMM QSA kernels in the draft CUDA graph
@@ -406,7 +407,8 @@ const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 0] = [];
 /// draft decodes, logits row gathers and softcap, copies), one replay of the draft
 /// decode graph, which runs all `nextn - 1` draft decodes (their selection lookup
 /// on the side stream, top-1 sampling, copies), or one replay of the target-verify
-/// graph (graph `verify`). An nsys-measured per-SKU op constant: for SGLang 0.5.23
+/// graph (graph `verify`). A measured per-SKU op constant (nsys; the GB300 TP4/EP4
+/// MTP cells CUPTI): for SGLang 0.5.23
 /// at `nextn` 3 it prices the graph's framework time and its idle gaps; otherwise
 /// it falls back to `fallback_kernels` at the system's memory-op constant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -446,10 +448,16 @@ pub struct Qwen38MtpGraphOp {
 /// capture 2484192) the method reproduces the draft extend term at 1.011x, the
 /// draft decode term at 1.064x and the draft QSA cell at 1.010x; it misses the
 /// verify term (0.719x, the two tracers split kernel and idle time differently), so
-/// the GB300 TP4 verify cell stays derived. The draft decode term is high because at
-/// TP4 the FlashInfer RMSNorm kernel is launched early (PDL) and waits on the other
-/// ranks (rank skew, 92.9 us per pass): the same wait B300 TP4/EP4's measured cell
-/// carries, and FPM's rank-0 timer includes it too.
+/// the GB300 TP4 verify cell stays derived. The draft decode agreement comes from
+/// offsetting errors (framework kernels +15.3 us, idle -10.6 us under CUPTI), and a
+/// TP1 calibration cannot test waits that only occur at TP>1. The GB300 TP4 draft
+/// decode term (123.3 us, against 69.3 derived) is framework-kernel time whose
+/// mechanism is not isolated: its framework kernels take 132.7 us per pass against
+/// 101.0 on B300 TP4/EP4 (nsys), although its FlashInfer RMSNorm kernel is shorter
+/// (92.9 against 151.1 us). On the seed-7 pairs the measured cells move the draft
+/// extend MAPE from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias
+/// +5.65 %): the derived cells scored better on the draft phase, and the measured
+/// cells are kept for the draft extend.
 /// `(system, tp_size, draft_extend_us, draft_decode_us)`.
 type MtpGraphCell = (&'static str, u32, f64, f64);
 
@@ -475,7 +483,7 @@ const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 0] = [];
 /// `other`) plus the idle time inside the graph window, minus the model's own ops of
 /// that family in the verify forward (embedding, norms, about 150 us), as the
 /// pass-weighted median over the seed-42 AgentX nsys passes of SGLang v0.5.23
-/// serving; an nsys-measured per-SKU op constant, same method as [`MTP_GRAPH_US`]
+/// serving; a measured per-SKU op constant (nsys), same method as [`MTP_GRAPH_US`]
 /// (MoE-block kernels belong to the MoE op and are left out). Nearly flat in batch
 /// within each cell: B200 TP1 277-291 us at rows 3-6 but 407-430 at rows 7-9 (those
 /// passes all come from a quiesced capture; open), B200 TP2/EP1 283-297 (rows 2-4),
@@ -1214,7 +1222,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unmeasured_mtp_cells_follow_their_derivation() {
+    fn gb300_tp4_mtp_cells_are_measured_and_its_verify_cell_derived() {
         // GB300 TP4/EP4's draft cells are measured (nsys-free CUPTI capture), so no
         // draft graph or draft QSA cell is derived any more.
         assert!(MTP_GRAPH_UNMEASURED.is_empty());
@@ -1244,15 +1252,44 @@ pub(crate) mod tests {
     }
 
     fn b200_db(version: &str) -> (tempfile::TempDir, PerfDatabase) {
+        system_db("b200_sxm", version)
+    }
+
+    fn system_db(system: &str, version: &str) -> (tempfile::TempDir, PerfDatabase) {
         let root = tempfile::tempdir().unwrap();
-        std::fs::copy(
-            crate::test_systems::path("b200_sxm.yaml"),
-            root.path().join("b200_sxm.yaml"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.path().join("data/b200_sxm/sglang").join(version)).unwrap();
-        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", version).unwrap();
+        let spec = format!("{system}.yaml");
+        std::fs::copy(crate::test_systems::path(&spec), root.path().join(&spec)).unwrap();
+        let data = root.path().join("data").join(system).join("sglang");
+        std::fs::create_dir_all(data.join(version)).unwrap();
+        let db = PerfDatabase::load(root.path(), system, "sglang", version).unwrap();
         (root, db)
+    }
+
+    /// The GB300 TP4/EP4 lookup reads the CUPTI-measured draft graph terms (80.4 and
+    /// 123.3 us per replay, the table cell), the derived verify term (the GB300 TP1
+    /// value, 267.1 us), and, at another depth, the kernel-count fallback.
+    #[test]
+    fn gb300_tp4_mtp_graph_lookup_reads_its_measured_cells() {
+        let (_root, db) = system_db("gb300", "0.5.23");
+        let us = |op: Qwen38MtpGraphOp| op.query(&db).unwrap().latency_ms * 1000.0;
+        assert!((us(mtp_graph("draft_extend", 4, 3)) - 80.4).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_decode", 4, 3)) - 123.3).abs() < 1e-9);
+        assert!((us(mtp_graph("verify", 4, 3)) - 267.1).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_extend", 1, 3)) - 63.8).abs() < 1e-9);
+        let kernel_us = query_mem_op(&db, 0.0).latency_ms * 1000.0;
+        assert!((us(mtp_graph("draft_extend", 4, 2)) - 26.0 * kernel_us).abs() < 1e-9);
+        let draft = |batch| {
+            Qwen38QsaOp {
+                role: "mtp_draft".into(),
+                tp_size: 4,
+                ..qsa(false)
+            }
+            .draft_attention_ms(&db, batch)
+            .unwrap()
+        };
+        // One measured row (rows 1-1, no per-row slope): every batch reads 13.12 us.
+        assert!((draft(1) - 13.12e-3).abs() < 1e-12);
+        assert!((draft(6) - 13.12e-3).abs() < 1e-12);
     }
 
     fn host(tp_size: u32) -> Qwen38PrefillHostOp {

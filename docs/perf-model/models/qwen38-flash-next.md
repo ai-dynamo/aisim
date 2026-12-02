@@ -86,8 +86,9 @@ the shared token embedding and its all-reduce and two pre-fusion norms. The
 MTP layer's weights and its KV cache are counted; the embedding and LM head
 are shared with the target and counted once.
 
-On SGLang 0.5.23 two parts of the draft rounds are nsys-measured per-SKU op
-constants, not table rows (seed-42 AgentX nsys of SGLang serving):
+On SGLang 0.5.23 two parts of the draft rounds are measured per-SKU op
+constants, not table rows (seed-42 AgentX serving, measured per SKU with nsys;
+the GB300 TP4 MTP cells with CUPTI):
 
 - **Framework kernels and idle gaps**, per replay of the draft-extend graph
   and of the draft-decode graph: the exclusive time of the kernels no module
@@ -131,11 +132,15 @@ torch-profiler window traced the graphs through CUPTI instead, with the same
 derivation on its batch-1 passes. On GB300 TP1 the method reproduces the nsys
 draft extend term at 1.011x, the draft decode term at 1.064x and the draft QSA
 cell at 1.010x, but not the verify term (0.719x: the tracers split kernel and
-idle time differently), so the GB300 TP4 verify cell stays derived. Its draft
-decode term is high because at TP4 the FlashInfer RMSNorm kernel is launched
-early (programmatic dependent launch) and waits on the other ranks (92.9 us
-per pass): the same rank-skew wait the measured B300 TP4 cell carries, and
-the FPM rank-0 timer includes it too. The capture is in
+idle time differently), so the GB300 TP4 verify cell stays derived. The
+draft decode agreement on GB300 TP1 comes from offsetting errors (framework
+kernels +15.3 us, idle -10.6 us under CUPTI), and a TP1 calibration cannot
+test waits that occur only at TP>1. The GB300 TP4 draft decode term (123.3 us
+against 69.3 us derived) is framework-kernel time whose mechanism is not
+isolated. On the seed-7 pairs the measured cells move the draft extend MAPE
+from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias +5.65 %):
+the derived cells scored better on the draft phase, and the measured cells
+are kept for the draft extend. The capture is in
 [`benchmarks/evidence/qwen38-mtp-graph/cupti/`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/README.md).
 
 Every GPU and TP not in the table is unmeasured and counts its framework
@@ -410,3 +415,16 @@ are resident.
 - QSA verification is priced as `nextn + 1` decode tokens per request; its
   shared-KV verify kernel has no width channel.
 - Accuracy has not been measured.
+- Known MTP verify offsets the graph terms do not absorb
+  ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
+  - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us
+    per verify at TP2, -871 at TP4) and B300 (-243 at TP1, -194 at TP4), and
+    above it on B200 and GB300 (+138 at B200 TP1, +218 at B200 TP2, +261 at
+    GB300 TP1);
+  - on B200 TP1 from 28 verify tokens (batch 7 at `nextn` 3) SGLang runs each
+    mHC mix as 6 kernels instead of 3 (777 instead of 486 mHC kernels per
+    verify), a path the mHC rows do not cover;
+  - nsys and CUPTI split the verify graph's time between kernels and idle
+    differently (about 95 us per verify on B200 TP1 and GB300 TP1, with
+    windows within 0.9-1.2 %), so a graph term from one tracer is not
+    comparable with the other's.
