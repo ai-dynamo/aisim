@@ -101,6 +101,15 @@ matches the busiest-rank convention. The source, the method, the fit, serving's
 busiest-rank counts and an H200 smoke run are in
 [`benchmarks/evidence/qwen38-moe-zipf-routing/`](../../../benchmarks/evidence/qwen38-moe-zipf-routing/README.md).
 
+The fit covers 4 to 56 tokens of serving's recorder (the 1- and 2-token points
+sit below it). The `zipf_verify` sweep
+runs to 256 tokens (the 64-request verify graphs): its rows from 60 tokens up
+extend the same draw beyond that evidence, with no serving check yet. In the
+fitted range Zipf's largest per-expert load is about twice serving's. The
+kernels follow the distinct count at 1 to 64 tokens, so that does not move
+those rows; at 72 to 256 tokens, where a kernel's time may start to follow the
+largest load, it is not checked.
+
 The draw is Qwen3.8-Flash-Next's verify fit, not a property of other models. A
 model row opts into it through `model_sweeps`
 ([`cases/README.md`](../../../python/aisim/collector/cases/README.md)).
