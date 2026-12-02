@@ -339,3 +339,21 @@ def test_plain_mxfp8_task_is_refused_on_hopper_vllm(tmp_path):
     )
     with pytest.raises(InvalidEngineConfigurationError, match="only on SM100-family GPUs"):
         task.run_single_agg(tp=8, moe_tp=8, batch_size=8)
+
+
+@pytest.mark.parametrize("role", ["a", "f"])
+def test_plain_mxfp8_afd_pool_is_refused_on_hopper_sglang(tmp_path, role):
+    """The AFD builder makes its reference model without a database; the pool's GPU check must still apply."""
+    import json
+
+    from aisim_core.sdk.engine import compile_engine
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    document = _load_pre_downloaded_hf_config("Qwen/Qwen3-30B-A3B")
+    document["quantization_config"] = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    pool = dict(afd_pool_role=role, tp_size=2, moe_ep_size=2)
+    with pytest.raises(InvalidEngineConfigurationError, match="only on SM100-family GPUs; on SM90, sglang"):
+        compile_engine(str(tmp_path), "h100_sxm", "sglang", None, **pool)
+    assert compile_engine(str(tmp_path), "b200_sxm", "sglang", None, **pool)

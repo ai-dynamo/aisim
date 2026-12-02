@@ -250,6 +250,14 @@ def resolve_checkpoint_quantization(
                 kind="unsupported_predictor_representation",
                 details=detail,
             )
+        if hardware in {"h100", "h200"}:
+            # The SDK refuses fp8_block timing for plain MXFP8 outside the SM100
+            # family on every backend (_reject_unmodeled_mxfp8); exclude the row here too.
+            raise QuantizationMappingError(
+                f"{backend} has no verified MXFP8 kernel mapping on Hopper",
+                kind="unsupported_predictor_representation",
+                details=detail,
+            )
         gemm_algo = moe_algo = "mxfp8"
     elif algorithm in {"nvfp4", "w4a16_nvfp4"} and not groups:
         gemm_algo = moe_algo = algorithm

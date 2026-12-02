@@ -43,3 +43,12 @@ def test_vllm_hopper_mxfp8_is_not_priced_on_fp8_tensor_cores(hardware):
 
     assert error.value.kind == "unsupported_predictor_representation"
     assert error.value.details["algorithm"] == "mxfp8"
+
+
+@pytest.mark.parametrize("backend", ["sglang", "trtllm"])
+@pytest.mark.parametrize("hardware", ["h100", "h200"])
+def test_other_backends_exclude_hopper_mxfp8_like_the_sdk(backend, hardware):
+    with pytest.raises(QuantizationMappingError, match=f"{backend} has no verified MXFP8 kernel mapping") as error:
+        resolve_checkpoint_quantization(mxfp8_checkpoint(), backend=backend, hardware=hardware)
+
+    assert error.value.kind == "unsupported_predictor_representation"
