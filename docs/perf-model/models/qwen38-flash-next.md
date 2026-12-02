@@ -64,7 +64,8 @@ checkpoint config with those fields set.
 With `nextn > 0` the generation graph adds the MTP head explicitly instead of
 Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
 
-- the target layers at the engine's verify width `batch * (nextn + 1)`;
+- the target layers at the engine's verify width `batch * (nextn + 1)`, their
+  MoE with the [verify routing](#moe-routing-of-the-verify-forward);
 - one draft extend of the MTP layer (input fusion, hyper-connections, a QSA
   layer that runs the indexer, the MoE block) at the verify width, with LM-head
   logits for one token per request;
@@ -94,6 +95,62 @@ indexer. On top, it adds the selection lookup that replaces the indexer: 10
 launch-bound kernels on the side stream at the constant latency, minus the
 q/k/v projection they overlap. The result is reported with source
 `estimated`.
+
+### MoE routing of the verify forward
+
+With `nextn > 0` every decode forward is a target verify, and the routed-expert
+MoE of the 48 decoder layers (`generation_gdn_moe` and `generation_full_moe`,
+inside the `generation_*_moe_overlap` operations) reads the `moe_perf` rows of
+distribution `zipf_1.04`. Every other MoE keeps the collector's default
+`power_law_1.2`: the prefill (`context_*_moe`), decode without MTP, and the MTP
+layer's own MoE (`draft_mtp_prefill_moe`, `draft_mtp_extend_moe`,
+`draft_mtp_decode_moe`). A non-default `workload_distribution` on the model
+configuration is kept.
+
+At 1 to 64 tokens the Triton and FlashInfer TRT-LLM MoE kernels are bound by
+expert-weight reads, so their time follows the distinct experts each EP rank
+holds. Serving's counts follow Zipf routing with `s = 1.04` at every verify
+batch (RMS error 1.9 experts); no power-law exponent of the collector reaches
+them. At H200 TP2/EP2, batch 8 (32 tokens), the published `zipf_1.04` row is
+148.5 us per layer, the `power_law_1.2` row 176.5 us and serving's full MoE
+span 147.4 us (mean). Serving's expert recorder did not record the MTP layer's
+draft passes, so that layer keeps the power law. The fit, the swap test and the
+H200 measurements are in
+[`benchmarks/evidence/qwen38-moe-zipf-routing/`](../../../benchmarks/evidence/qwen38-moe-zipf-routing/README.md);
+[MoE workload sampling](../collector/moe-sampling.md#zipf-routing) describes the
+draw.
+
+The rows came in `ai-dynamo/aisim-data` commits
+`110914c60a61b39810100c115666dc84cda4675b` (H200) and
+`257447fcdd891ec901f069109ce105c7af989eb8` (Blackwell), on SGLang v0.5.23 at
+the token counts 1, 2 and 4 to 64 in steps of 4:
+
+| System | Routed experts | `moe_tp` / `moe_ep` | Serving cells | MoE runner |
+| --- | --- | --- | --- | --- |
+| `h200_sxm` | FP8 block | 1 / 2, 1 / 4 | TP2/EP2, TP4/EP4 | Triton |
+| `b200_sxm` | NVFP4 | 1 / 1, 2 / 1 | TP1, TP2 | FlashInfer TRT-LLM |
+| `b300_sxm`, `gb300` | NVFP4 | 1 / 1, 1 / 4 | TP1, TP4/EP4 | FlashInfer TRT-LLM |
+
+Above 64 tokens (batch 17 and more at `nextn` 3) the table holds the 64-token
+utilization and scales with the roofline, as for every MoE curve.
+
+**Busiest rank.** Like a power-law row, each `zipf_1.04` row times EP rank 0
+after the collector swaps the busiest rank onto it (for Zipf the rank with the
+most distinct experts, for the power law the most tokens), so a row is the time
+of the rank that bounds the layer. At 32 tokens that rank holds 75.1 distinct
+experts at EP2 (serving's busiest rank: 75.0) and 40.8 at EP4 (40.6). AISim
+prices the row as is, with no imbalance factor on top. With attention DP 1 the
+per-iteration query has one rank.
+
+**Missing rows.** `zipf_1.04` is read only from its own rows at the exact
+precision, shape and `moe_tp`/`moe_ep` layout: no `uniform` fallback, no other
+distribution or shape, no estimate. Under `SILICON` and `HYBRID` a missing
+slice is an error that names the distribution and the layout, and the
+forward-pass model reports a decode or aggregated worker not ready at
+construction. That applies to every layout outside the table above, for
+example B200 TP4 or the FP8 checkpoint on Blackwell. `SOL` is unchanged: the
+distribution does not enter the MoE roofline. `EMPIRICAL` estimates from the
+utilization of the `zipf_1.04` rows.
 
 ## Prefill host floor
 
