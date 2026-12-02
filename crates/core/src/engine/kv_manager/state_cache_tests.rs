@@ -1404,6 +1404,33 @@ fn checkpoint_admission_matches_stepped_chunks_at_prefill_and_resume_boundaries(
 }
 
 #[test]
+fn resumed_block_aligned_prompt_does_not_retain_its_prompt_end() {
+    let mut manager = manager(7, 64, 2, true);
+    manager.configure_prefix_match_unit(Some(64));
+    let owner = Uuid::from_u128(940);
+    let (mut sequence, mut lease) = request(owner, 64, 64, true, 130);
+    while sequence.len() < 193 {
+        let (_, opened_partial) = sequence.generate_token();
+        if opened_partial {
+            lease.append_partial();
+        }
+    }
+    let cost = manager.get_lease_prefill_cost(&sequence, &lease);
+    assert_eq!(cost.cached_tokens, 0);
+    // No stop lies inside this resumed prefill: four token blocks and one
+    // two-block working state suffice, without a retained rotation source.
+    assert_eq!(
+        manager.admission_requirement(&lease, &sequence, &cost, 0, 256.into()),
+        AllocationRequirement::Blocks(6),
+    );
+    allocated(manager.allocate_lease(owner, &mut lease, 193, 0));
+    assert_eq!(manager.num_active_blocks(), 6);
+    manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 193);
+    manager.finish_lease(owner, lease);
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
 fn resumed_admission_reserves_the_first_prefill_checkpoint() {
     for capacity in [8, 9, 10] {
         let mut manager = manager(capacity, 64, 2, true);

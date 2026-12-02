@@ -1063,7 +1063,7 @@ impl VllmCore {
         // Without prefix caching a block identity is random and names no prefix.
         let prefix_hash_memo = args
             .prefix_match_unit
-            .filter(|_| args.enable_prefix_caching)
+            .filter(|&unit| args.enable_prefix_caching && unit != args.block_size)
             .and_then(|unit| PrefixHashMemo::new(unit, args.block_size));
         let eagle_block_drop = args.aic_nextn.is_some() && !args.disable_eagle_block_drop;
         let speculative_sampler = args.aic_nextn.map(|nextn| {
@@ -1869,7 +1869,13 @@ impl VllmCore {
         // unchanged here. The waiting-admission policy owns terminal rejection
         // because that path can emit the lifecycle signal.
         let output_capacity_hint = self.output_capacity_hint(prompt_len, max_output_tokens);
-        let prefix_tokens = self.args.prefix_match_unit.map(|_| request.tokens.clone());
+        let reuse_block_hashes = self.args.enable_prefix_caching
+            && self.args.prefix_match_unit == Some(self.args.block_size);
+        let prefix_tokens = self
+            .args
+            .prefix_match_unit
+            .filter(|_| !reuse_block_hashes)
+            .map(|_| request.tokens.clone());
         let mut sequence = RequestKvState::native(
             uuid,
             request.tokens,
@@ -1882,7 +1888,11 @@ impl VllmCore {
             planned_output_ids,
         );
         sequence.lease.session_id = request.session_id;
-        if let (Some(unit), Some(tokens)) = (self.args.prefix_match_unit, prefix_tokens) {
+        if reuse_block_hashes {
+            sequence
+                .lease
+                .configure_block_prefix_hashes(prompt_len, self.args.block_size);
+        } else if let (Some(unit), Some(tokens)) = (self.args.prefix_match_unit, prefix_tokens) {
             match &mut self.prefix_hash_memo {
                 Some(memo) => sequence
                     .lease
@@ -2716,7 +2726,12 @@ impl VllmCore {
     /// the stores of a shared pool hold the blocks. Only a rank with a host
     /// pool waits: its queue serves the handoffs and restores that own G1
     /// blocks first, so the waiting request cannot keep them from finishing.
-    fn resumed_emission_lacks_blocks(&self, uuid: Uuid, cost: &PrefillCost) -> bool {
+    fn resumed_emission_lacks_blocks(
+        &self,
+        uuid: Uuid,
+        cost: &PrefillCost,
+        budget: PrefillBudget,
+    ) -> bool {
         if self.native_host_offload.is_none()
             || self.speculative_sampler.is_none()
             || self.native_mtp_depth.is_some()
@@ -2731,15 +2746,9 @@ impl VllmCore {
         let remaining =
             policy::remaining_generation_tokens(&request.sequence, self.args.max_model_len);
         let (AllocationRequirement::Blocks(resumed), AllocationRequirement::Blocks(emitted)) = (
-            request.sequence.admission_requirement(
-                &self.kv_manager,
-                cost,
-                0,
-                self.args
-                    .max_num_batched_tokens
-                    .unwrap_or(usize::MAX)
-                    .into(),
-            ),
+            request
+                .sequence
+                .admission_requirement(&self.kv_manager, cost, 0, budget),
             self.kv_manager.decode_requirement(
                 &request.sequence.lease,
                 request.sequence.len(),
@@ -3512,7 +3521,14 @@ impl VllmCore {
             let decision = match decision {
                 AdmissionDecision::Admit { prefill_cost }
                     if host_hit.is_none()
-                        && self.resumed_emission_lacks_blocks(uuid, &prefill_cost) =>
+                        && self.resumed_emission_lacks_blocks(
+                            uuid,
+                            &prefill_cost,
+                            PrefillBudget {
+                                total: self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                                remaining: token_budget,
+                            },
+                        ) =>
                 {
                     AdmissionDecision::Wait
                 }
@@ -5602,6 +5618,66 @@ mod state_cache_tests {
 
     fn step(core: &mut VllmCore) -> EnginePassResult {
         core.try_execute_hidden_pass(0.0).unwrap()
+    }
+
+    #[test]
+    fn resumed_emission_uses_the_admitted_prefill_budget() {
+        let mut config = args(10, true, Some(1));
+        config.block_size = 64;
+        config.prefix_match_unit = Some(64);
+        config.max_num_batched_tokens = Some(128);
+        config.state_cache.as_mut().unwrap().bytes_per_request = 1500;
+        config.state_cache.as_mut().unwrap().prefill_checkpoint = true;
+        config.native_host_offload =
+            Some(crate::engine::NativeHostOffloadConfig::new(64).with_bandwidths(0.0, 0.0));
+        let mut core = VllmCore::new(config);
+        assert!(
+            core.native_mtp_depth.is_none(),
+            "exercise legacy speculation"
+        );
+        let first = submit(&mut core, 94_000, 64, 1);
+        let resumed = core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(94_001)),
+            tokens: (1000..1193).collect(),
+            max_output_tokens: 1,
+            ..Default::default()
+        });
+        core.state.forget_queued_length(resumed);
+        core.state.requests.get_mut(&resumed).unwrap().status = RequestStatus::Preempted;
+        core.state.record_queued_length(resumed);
+        // The peer uses three blocks and 64 tokens of budget. The resume's
+        // 64 + 128 + 1 plan has an eight-block peak and initially reserves six
+        // blocks. The full-budget plan reserves eight and peaks at ten.
+        // With seven blocks free, only the actual admission footprint fits.
+        let mut completed = std::collections::HashSet::new();
+        for index in 0..8 {
+            let pass = step(&mut core);
+            if index == 0 {
+                assert!(
+                    pass.admissions
+                        .iter()
+                        .any(|admission| admission.uuid == resumed)
+                );
+                assert_eq!(core.state.requests[&resumed].num_computed_tokens, 64);
+            }
+            core.complete_engine_boundary(pass.end_ms);
+            for signal in pass.output_signals {
+                assert!(!signal.rejected);
+                if signal.completed {
+                    assert!(completed.insert(signal.uuid));
+                }
+            }
+            if core.is_drained() {
+                break;
+            }
+            if let Some(deadline) = core.next_internal_deadline_ms() {
+                core.process_internal_work(deadline);
+            }
+        }
+        assert_eq!(completed, [first, resumed].into_iter().collect());
+        assert!(core.is_drained());
+        assert_eq!(core.kv_manager.num_active_blocks(), 0);
+        assert_eq!(core.state.preemptions_total, 0);
     }
 
     #[test]

@@ -377,6 +377,17 @@ impl PrefixHashMemo {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum PrefixHashes {
+    BlockIdentities {
+        block_size: usize,
+    },
+    Units {
+        unit: usize,
+        hashes: Vec<SequenceHash>,
+    },
+}
+
 /// Move-only native-G1 ownership token attached to one scheduler request.
 #[derive(Debug)]
 #[must_use = "a native block lease must be finished, aborted, retracted, or moved into a hold"]
@@ -386,7 +397,7 @@ pub(crate) struct BlockRequestLease {
     allocated_tokens: usize,
     /// Anonymous request-owned slots, retained across draft rejection.
     opaque_copies: Vec<BlockCopyId>,
-    prefix_hashes: Option<(usize, Vec<SequenceHash>)>,
+    prefix_hashes: Option<PrefixHashes>,
     /// The prompt length behind `prefix_hashes`.
     prompt_tokens: usize,
     /// Present only while newly acquired capacity awaits a scheduler-installed
@@ -459,7 +470,17 @@ impl BlockRequestLease {
     pub(crate) fn configure_prefix_hashes(&mut self, tokens: &[u32], unit: usize) {
         let mut hashes = Vec::with_capacity(tokens.len() / unit);
         extend_prefix_hashes(&mut hashes, tokens, unit);
-        self.set_prefix_hashes(tokens.len(), unit, hashes);
+        self.set_prefix_hashes(tokens.len(), PrefixHashes::Units { unit, hashes });
+    }
+
+    /// Reuse the prompt's existing full-block identities without another hash
+    /// pass or vector. Generated blocks must stay outside the lookup domain.
+    pub(crate) fn configure_block_prefix_hashes(
+        &mut self,
+        prompt_tokens: usize,
+        block_size: usize,
+    ) {
+        self.set_prefix_hashes(prompt_tokens, PrefixHashes::BlockIdentities { block_size });
     }
 
     /// [`Self::configure_prefix_hashes`] at the unit of `memo`, for a lease
@@ -495,12 +516,12 @@ impl BlockRequestLease {
                 memo.record(key, &hashes[start..start + PREFIX_MEMO_SPAN_UNITS]);
             }
         }
-        self.set_prefix_hashes(tokens.len(), unit, hashes);
+        self.set_prefix_hashes(tokens.len(), PrefixHashes::Units { unit, hashes });
     }
 
-    fn set_prefix_hashes(&mut self, prompt_tokens: usize, unit: usize, hashes: Vec<SequenceHash>) {
+    fn set_prefix_hashes(&mut self, prompt_tokens: usize, hashes: PrefixHashes) {
         self.prompt_tokens = prompt_tokens;
-        self.prefix_hashes = Some((unit, hashes));
+        self.prefix_hashes = Some(hashes);
         // The hashes are an input of the grouped search.
         if let Some(stored) = &mut self.grouped_hit {
             stored.drop_stamp();
@@ -522,15 +543,19 @@ impl BlockRequestLease {
     /// of the prefix hash unit. `None` otherwise, and without configured
     /// prefix hashes.
     pub(crate) fn prefix_hash_at(&self, tokens: usize) -> Option<SequenceHash> {
-        let (unit, hashes) = self.prefix_hashes.as_ref()?;
-        if !tokens.is_multiple_of(*unit) {
+        let hashes = self.prefix_hashes.as_ref()?;
+        let unit = match hashes {
+            PrefixHashes::BlockIdentities { block_size } => *block_size,
+            PrefixHashes::Units { unit, .. } => *unit,
+        };
+        if tokens > self.prompt_tokens || !tokens.is_multiple_of(unit) {
             return None;
         }
-        tokens
-            .checked_div(*unit)?
-            .checked_sub(1)
-            .and_then(|i| hashes.get(i))
-            .copied()
+        let index = tokens.checked_div(unit)?.checked_sub(1)?;
+        match hashes {
+            PrefixHashes::BlockIdentities { .. } => self.entries.get(index)?.identity.sequence_hash,
+            PrefixHashes::Units { hashes, .. } => hashes.get(index).copied(),
+        }
     }
 
     pub(crate) fn owner(&self) -> Uuid {
@@ -1147,9 +1172,14 @@ impl VllmKvManager {
                 self.prefix_match_unit.unwrap_or(block),
                 state.speculative_drop(),
             );
-            [last_full, resend_full, tail]
-                .into_iter()
-                .any(|stop| 0 < stop && stop < known_tokens)
+            [
+                Some(last_full),
+                Some(resend_full),
+                (tail < prompt_tokens).then_some(tail),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|stop| 0 < stop && stop < known_tokens)
         });
         let copies =
             if prefill_start > 0 || split_rotates || (retains_state && checkpoint_end.is_none()) {
@@ -4171,6 +4201,48 @@ mod tests {
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
         assert_eq!(manager.num_inactive_blocks(), 1);
+    }
+
+    #[test]
+    fn block_prefix_hashes_reuse_identities_only_inside_the_original_prompt() {
+        for prompt in [0, 1, 15, 16, 17, 32, 33, 8195] {
+            let tokens: Vec<u32> = (0..prompt as u32).collect();
+            let (_, identities) = RequestSequence::new(
+                Uuid::nil(),
+                tokens.clone(),
+                0,
+                0,
+                16,
+                true,
+                false,
+                false,
+                None,
+            );
+            let mut lease = BlockRequestLease::new(Uuid::nil(), identities);
+            let mut reference = BlockRequestLease::new(Uuid::nil(), Vec::new());
+            reference.configure_prefix_hashes(&tokens, 16);
+            lease.configure_block_prefix_hashes(prompt, 16);
+            assert!(matches!(
+                lease.prefix_hashes,
+                Some(PrefixHashes::BlockIdentities { .. })
+            ));
+            for end in 0..=prompt + 32 {
+                assert_eq!(
+                    lease.prefix_hash_at(end),
+                    reference.prefix_hash_at(end),
+                    "prompt={prompt} end={end}"
+                );
+            }
+            // Generated tokens can complete the prompt's partial page and
+            // add pages. Those identities must never extend prefix lookup.
+            if !prompt.is_multiple_of(16) {
+                lease.entries.last_mut().unwrap().identity.sequence_hash = Some(123);
+            }
+            lease.append_partial();
+            lease.entries.last_mut().unwrap().identity.sequence_hash = Some(456);
+            assert_eq!(lease.prefix_hash_at((prompt / 16 + 1) * 16), None);
+            assert_eq!(lease.prefix_hash_at((prompt / 16 + 2) * 16), None);
+        }
     }
 
     #[test]
