@@ -1017,16 +1017,24 @@ def test_verify_moe_without_zipf_rows_is_not_ready(checkpoint, database_mode, sy
 
 @pytest.mark.parametrize("database_mode", ["HYBRID", "SILICON"])
 def test_verify_moe_above_the_zipf_rows_raises(checkpoint, database_mode):
-    """H200 TP2/EP2 holds zipf_1.04 rows up to 64 tokens. A verify of 64 tokens prices
-    from them; 68 tokens (batch 17 at nextn 3) raises at query time, naming the
-    distribution, the layout and both token counts, instead of holding the 64-token
-    utilization."""
-    estimator = RustForwardPassPerfModel.best_available(
-        _forward_pass_config(checkpoint(), "h200_sxm", 2, 2, 3, database_mode)
-    )
+    """A zipf_1.04 layout prices up to its largest collected token count and raises above it,
+    naming the distribution, the layout and both token counts, instead of holding the last
+    utilization. The per-iteration counts are packed verify tokens (requests x (nextn + 1)).
+    H200 TP2/EP2 holds rows up to 512 tokens (128 requests at nextn 3); H200 TP4/EP4 still
+    ends at 64 tokens (16 requests)."""
+    path = checkpoint()
+    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, "h200_sxm", 2, 2, 3, database_mode))
+    try:
+        for tokens in (64, 68, 512):
+            assert estimator.estimate_forward_pass_time_ms([_decode_step(tokens)]) > 0
+        with pytest.raises(Exception, match=r"zipf_1\.04 end at 512 tokens .*moe_ep_size: 2.*num_tokens=516 is above"):
+            estimator.estimate_forward_pass_time_ms([_decode_step(516)])
+    finally:
+        estimator.close()
+    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, "h200_sxm", 4, 4, 3, database_mode))
     try:
         assert estimator.estimate_forward_pass_time_ms([_decode_step(64)]) > 0
-        with pytest.raises(Exception, match=r"zipf_1\.04 end at 64 tokens .*moe_ep_size: 2.*num_tokens=68 is above"):
+        with pytest.raises(Exception, match=r"zipf_1\.04 end at 64 tokens .*moe_ep_size: 4.*num_tokens=68 is above"):
             estimator.estimate_forward_pass_time_ms([_decode_step(68)])
     finally:
         estimator.close()
