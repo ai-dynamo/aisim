@@ -42,10 +42,12 @@ pub(super) struct SglangRequest {
     /// Finished in a batch whose result the host loop has not observed yet. The
     /// request keeps its `running` slot until the next iteration starts.
     pub(super) pending_terminal: bool,
-    /// Order of the request's first entry into the waiting queue, stamped by the queue. SGLang
-    /// sets `time_stats.wait_queue_entry_time` only once, so a retracted request keeps it
-    /// (`scheduler.py:3493-3494`, `req_time_stats.py:776-778`); shortest-prefill-first breaks
-    /// ties on it.
+    /// Order of the request's entry into the waiting queue, stamped by the queue when unset.
+    /// SGLang sets `time_stats.wait_queue_entry_time` each time `_add_request_to_queue` queues a
+    /// request, a retracted one included (`scheduler.py:3493-3494`, `:4539-4540`;
+    /// `req_time_stats.py:776-800`), but not when admission puts back a request it did not take.
+    /// Retraction clears it, so the request is stamped again; shortest-prefill-first breaks ties
+    /// on it.
     pub(super) wait_queue_entry: Option<u64>,
 }
 
@@ -256,6 +258,8 @@ impl SglangRequest {
         self.materialized_tokens = 0;
         self.allocated_tokens = 0;
         self.retracted = true;
+        // Re-queued behind the requests already waiting (see `wait_queue_entry`).
+        self.wait_queue_entry = None;
     }
 }
 
