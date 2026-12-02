@@ -5749,17 +5749,23 @@ def test_fp8_expert_width_must_divide_evenly_before_scale_tiles_are_split(tmp_pa
         get_model(path, config, "vllm", "0.33.0")
 
 
-def test_fp8_expert_tiles_follow_implicit_vllm_tp_and_the_qwen_vl_expert_module(tmp_path):
+def test_fp8_expert_tiles_follow_the_expert_tp_and_the_qwen_vl_expert_module(tmp_path):
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
 
     fp8 = _load_pre_downloaded_hf_config("Qwen/Qwen3-30B-A3B-FP8")
     model = _write_config(tmp_path, {"text_config": fp8})
     opts = _missing_system_cache_options(tmp_path, tp_size=8, capacity=192 * _GIB)
-    opts.update(moe_tp_size=None, moe_ep_size=None)
+    opts.update(moe_tp_size=8, moe_ep_size=1)
     for estimate in (memory.estimate_num_gpu_blocks, memory.estimate_kv_cache):
         with pytest.raises(ValueError, match="weight_block_size=128"):
             estimate(model, "missing", "vllm", "0.28.0", **opts)
         assert estimate(model, "missing", "vllm", "0.29.0rc1", **opts)
+    # The config names no architecture, so the parser cannot classify it; its
+    # nested declaration still routes 128 experts, so an omitted pair at TP=8 is
+    # as ambiguous as for a supported routed checkpoint.
+    omitted = {key: value for key, value in opts.items() if key not in ("moe_tp_size", "moe_ep_size")}
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size"):
+        memory.estimate_num_gpu_blocks(model, "missing", "vllm", "0.29.0rc1", **omitted)
     raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-VL-30B-A3B-Instruct")["text_config"]
     quant = fp8["quantization_config"]
     raw["quantization_config"] = quant
@@ -5887,7 +5893,7 @@ def test_sglang_expert_tiles_use_checkpoint_scope_and_module_exclusions(tmp_path
     _write_config(tmp_path, {"text_config": raw, "compression_config": quant})
     assert memory.estimate_num_gpu_blocks(model, "missing", "sglang", "0.5.20", **aligned) == expected
     omitted = {key: value for key, value in opts.items() if key not in ("moe_tp_size", "moe_ep_size")}
-    with pytest.raises(ValueError, match="weight_block_size=128"):
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size"):
         memory.estimate_num_gpu_blocks(model, "missing", "sglang", "0.5.20", **omitted)
     quant.update(modules_to_not_convert=["mlp.experts"], weight_block_size=[128])
     _write_config(tmp_path, {"text_config": raw, "compression_config": quant})
@@ -7431,6 +7437,51 @@ def test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair(monkeypatch):
     ):
         memory.estimate_kv_cache(
             "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=4,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_architecture(monkeypatch):
+    # The parser refuses an architecture outside AIC's registry, so
+    # `check_is_moe` cannot classify it from the parsed config. Its raw
+    # declaration still routes experts and the naive fallback prices them, so
+    # an omitted pair at tp_size=4 is as ambiguous as for a supported routed
+    # checkpoint and must not silently price 1x1.
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _unknown_architecture(*args, **kwargs):
+        raise ValueError("Unknown architecture or model family: MysteryMoEForCausalLM")
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("an omitted MoE pair must be rejected before the database lookup")
+
+    monkeypatch.setattr(kv_cache_module, "check_is_moe", _unknown_architecture)
+    monkeypatch.setattr(kv_cache_module, "validate_dense_gemma4_moe_ep", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        kv_cache_module,
+        "_load_model_config_from_model_path",
+        lambda *args, **kwargs: {"architectures": ["MysteryMoEForCausalLM"], "num_experts": 8},
+    )
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an omitted MoE pair")),
+    )
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            "example/Mystery-MoE",
             "h200_sxm",
             "vllm",
             max_num_tokens=8192,

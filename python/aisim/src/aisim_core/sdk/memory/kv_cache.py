@@ -1341,21 +1341,60 @@ def _apply_tolerance(estimate: dict[str, Any], tolerance_fraction: float | None)
     return estimate
 
 
-def _model_is_moe(model_path: str) -> bool:
-    """Classify a checkpoint as routed MoE, leaving absent metadata unresolved.
+def _raw_config_declares_routed_experts(model_path: str) -> bool:
+    """Whether the checkpoint's own config declares routed experts.
 
-    ``check_is_moe`` reads the cached checkpoint metadata. A checkpoint whose
-    metadata cannot be fetched or parsed at all is not this helper's concern:
-    the model build reports it with its own error, exactly as it did before the
-    MoE width gate existed. A corrupt Gemma 4 expert declaration is a typed
-    configuration error and stays terminal.
+    Only used when the config parser refuses the architecture. The checkpoint is
+    then outside AIC's model registry, but the raw declaration still says
+    whether it routes experts, and that is what the naive fallback prices
+    (``NaiveKVCacheEstimator`` reads the same keys). Unreadable metadata returns
+    ``False``, preserving the historical fallback path.
+
+    The key set and positive-integer rule mirror the fallback's geometry read so
+    the width gate classifies a checkpoint exactly as the pricing code would.
     """
     try:
-        return check_is_moe(model_path)
+        raw_config = _load_model_config_from_model_path(model_path)
+    except Exception:
+        return False
+    if not isinstance(raw_config, dict):
+        return False
+    nested = decoder_config_key(raw_config)
+    decoder = raw_config.get(nested) if nested is not None else None
+    if not isinstance(decoder, dict):
+        decoder = raw_config
+    return (
+        NaiveKVCacheEstimator._raw_dimension(decoder, "n_routed_experts", "num_local_experts", "num_experts")
+        is not None
+    )
+
+
+def _classify_checkpoint_moe(model_path: str) -> tuple[bool, bool]:
+    """Return ``(is_routed_moe, architecture_supported)`` for a checkpoint.
+
+    ``check_is_moe`` reads the cached checkpoint metadata. A checkpoint whose
+    metadata cannot be fetched at all is not this helper's concern: the model
+    build reports it with its own error, exactly as it did before the MoE width
+    gate existed, so it is classified dense and unsupported. A config the parser
+    refuses is different: the architecture is outside the registry, but the raw
+    declaration still decides whether the checkpoint routes experts, so an
+    unsupported routed checkpoint keeps the omitted-width rule the naive fallback
+    would otherwise bypass. ``architecture_supported`` lets the caller skip the
+    pre-database width invariant when no native build can apply it; the fallback
+    still resolves explicit widths itself. A corrupt Gemma 4 expert declaration
+    is a typed configuration error and stays terminal.
+    """
+    try:
+        return check_is_moe(model_path), True
     except InvalidEngineConfigurationError:
         raise
     except Exception:
-        return False
+        return _raw_config_declares_routed_experts(model_path), False
+
+
+def _model_is_moe(model_path: str) -> bool:
+    """Whether a checkpoint routes experts, including outside the model registry."""
+    return _classify_checkpoint_moe(model_path)[0]
 
 
 def _resolve_moe_dimensions(
@@ -1564,7 +1603,7 @@ class KVCacheEstimator:
         # Resolve the MoE widths after the dense diagnostic above: a dense
         # checkpoint with explicit expert parallelism must hear that rule, not a
         # width-inference error about dims it never reads.
-        is_moe = _model_is_moe(model_path)
+        is_moe, architecture_supported = _classify_checkpoint_moe(model_path)
         resolved_moe_tp, resolved_moe_ep = _resolve_moe_dimensions(
             is_moe=is_moe,
             tp_size=tp_size,
@@ -1600,10 +1639,12 @@ class KVCacheEstimator:
         # Enforce the MoE width invariant the model build applies, but before the
         # perf-DB lookup. A routed layout the engine would reject must not reach
         # the caller's naive fallback just because the database is unavailable:
-        # the fallback would price a topology the native path refuses. Dense
-        # checkpoints never read these dimensions, and unavailable metadata is
-        # left for the build below to report with its own error, as before.
-        if is_moe:
+        # the fallback would price a topology the native path refuses. An
+        # architecture the parser refuses has no native build to mirror; the
+        # fallback resolves explicit widths on its own, after its own checks.
+        # Dense checkpoints never read these dimensions, and unavailable metadata
+        # is left for the build below to report with its own error, as before.
+        if is_moe and architecture_supported:
             try:
                 model_config.resolve_moe_parallelism()
             except (ValueError, TypeError, KeyError) as exc:
