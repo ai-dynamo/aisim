@@ -7,12 +7,13 @@
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
-// The prefill admission controls' call sites follow SGLang v0.5.23; see THIRD_PARTY_NOTICES.md.
+// The prefill admission controls' call sites and shortest-prefill-first are modified behavioral
+// adaptations of SGLang v0.5.23; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
 
 use super::super::AdmissionEvent;
 use super::admission::{PrefillDelayer, PrefillDelayerPass, min_free_slots_delays};
-use super::config::{SglangConfig, ceil_to_block};
+use super::config::{SchedulePolicy, SglangConfig, ceil_to_block};
 use super::request::{SglangRequest, WaitingQueue};
 use crate::engine::CacheTierAttribution;
 use crate::engine::kv_manager::SglangKvManager;
@@ -55,6 +56,8 @@ pub(super) struct AdmitResult {
 /// `occupied_request_slots`) and still belong to SGLang's running batch, whose
 /// size the delays read (`len(running_batch.reqs)`, `scheduler.py:4103`;
 /// `running_batch.batch_size()`, `schedule_policy.py:1449`).
+/// `continuation_chunk_cap` is shortest-prefill-first's cap on a continuing chunk
+/// (`apply_schedule_policy`); `None` leaves the chunk the whole budget.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn get_new_batch_prefill(
     waiting: &mut WaitingQueue,
@@ -66,6 +69,7 @@ pub(super) fn get_new_batch_prefill(
     occupied_request_slots: Option<usize>,
     finishing_in_batch: usize,
     mut delayer: Option<(&PrefillDelayer, &mut PrefillDelayerPass)>,
+    continuation_chunk_cap: Option<usize>,
 ) -> AdmitResult {
     let mut total_offset: f64 = running
         .iter()
@@ -84,6 +88,9 @@ pub(super) fn get_new_batch_prefill(
     let mut can_run = Vec::new();
     let mut admissions = Vec::new();
     let mut prefill_fpm = Vec::new();
+    // A continuation in this batch that stays unfinished after it (SGLang's `chunked_req` after
+    // `add_chunked_req`).
+    let mut unfinished_chunk = false;
 
     let available_running_slots = occupied_request_slots.map(|occupied| {
         config
@@ -187,16 +194,25 @@ pub(super) fn get_new_batch_prefill(
             let chunk_tokens = if !first_admission {
                 // Unlike a new chunk, a continuation uses the remaining budget
                 // without page-flooring and may proceed even with no headroom.
-                let limit = rem_chunk_tokens.min(remaining_total) as usize;
-                let limit = if limit > 0 {
-                    limit
-                } else {
-                    rem_chunk_tokens as usize
-                };
+                // Shortest-prefill-first caps that budget (`add_chunked_req`,
+                // `schedule_policy.py:1169-1171`).
+                let budget = continuation_chunk_cap
+                    .map_or(rem_chunk_tokens, |cap| rem_chunk_tokens.min(cap as f64));
+                let limit = budget.min(remaining_total) as usize;
+                let limit = if limit > 0 { limit } else { budget as usize };
                 extend_input.min(limit)
             } else if ceil_to_block(extend_input, config.block_size) as f64 <= rem_chunk_tokens {
                 extend_input
             } else {
+                // Under shortest-prefill-first SGLang tracks one unfinished chunk only, so a
+                // request that would start a second one ends the pass's admissions
+                // (`schedule_policy.py:1646-1652`).
+                if unfinished_chunk
+                    && config.schedule_policy == SchedulePolicy::ShortestPrefillFirst
+                {
+                    waiting.push_front(req);
+                    break 'requests;
+                }
                 let chunk = (rem_chunk_tokens as usize / config.block_size) * config.block_size;
                 if chunk == 0 {
                     waiting.push_front(req);
@@ -263,6 +279,9 @@ pub(super) fn get_new_batch_prefill(
             }
             break (start, chunk_tokens, output_reserve);
         };
+        if !first_admission && chunk_tokens < req.current_sequence_len().saturating_sub(start) {
+            unfinished_chunk = true;
+        }
         let charged_input_tokens = ceil_to_block(chunk_tokens, config.block_size) as f64;
 
         let chunk_end = start + chunk_tokens;
