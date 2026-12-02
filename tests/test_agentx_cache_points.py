@@ -389,7 +389,7 @@ def test_cache_point_nested_play_uses_agentx_spawn_and_join_timing(tmp_path, cli
     raw = config(cache.load_point(root, "900001"), corpus_path=root / cache.CORPUS_FILE, model="Qwen/Qwen3-0.6B")
     # Isolate the traffic consumer from performance data and model downloads.
     raw["engine"]["workers"]["aggregated"]["timing"] = {"type": "fixed", "prefill_ms": 100, "decode_ms": 100}
-    for field in ("estimation_mode", "estimator_config", "kvcache_quant_mode", "systems_paths"):
+    for field in ("estimation_mode", "estimator_config", "kvcache_quant_mode", "systems_paths", "cuda_graph_backend_prefill"):
         raw["engine"].pop(field)  # Performance-model controls do not apply to fixed timing.
     if client is not None:
         raw["traffic"]["source"]["client"] = client
