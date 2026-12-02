@@ -23,7 +23,8 @@ covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
 - **Workload:** AgentX at concurrency 12, seed 42. Seed 42 is the calibration seed, not the held-out seed 7.
 - **Window:** 300 s, starting 60 s into the profiling phase.
 - **Serving setup:** SGLang 0.5.23 with MTP (NEXTN, 3 steps, 4 draft tokens), FP8 block experts, top-10 routing.
-- **Samples:** 13,592 target-verify forwards × 48 layers. A sample is one (forward, layer) pair. A forward's token
+- **Samples:** 13,354 target-verify forwards × 48 layers, the 4 to 56-token buckets of `fit/serving_stats.json`. The
+  recorder's other 238 passes match the count of eager draft-prefill records and are left out. A sample is one (forward, layer) pair. A forward's token
   count is a layer's pair total divided by 10; padded rows carry top-k id −1 and are not counted.
 - **Coverage:** batch 1 to 14, which is 4 to 56 tokens. There are no forwards of batch 15 or 16.
 - **Not covered:** the MTP layer. Its graph draft and draft_extend passes are not recorded, so the MTP layer keeps
@@ -39,8 +40,9 @@ nsys job 6671089 showed the cause:
   serving.
 - **What the kernel time follows:** fused_moe time is 26.7 µs + 1.26 µs × distinct local experts (R² 0.99). The
   kernels at 4 to 64 tokens are bound by weight reads, so the distinct count sets the cost.
-- **The swap test:** serving's own top-k ids replayed through the collector kernel give 116.2 µs, against 115.5 µs
-  in serving. Synthetic `power_law_1.2` gives 150.0 µs.
+- **The swap test** (same allocation, job 6710387; nsys kernel time of the two fused_moe GEMM launches at 32 tokens,
+  20 draws each): serving's own top-k ids replayed through the collector kernel give 116.2 µs, against 115.5 µs in
+  serving. Synthetic `power_law_1.2` gives 150.0 µs. `swap/perdraw_fused_moe.json` holds the per-draw times.
 
 ## Method
 
@@ -152,6 +154,12 @@ Per layer, in µs. The row column is the collector's own timing; the TopK and fu
 | 40 | 173.7 | 7.2 | 168.1 | 87.2 |
 | 64 | 209.0 | 7.3 | 202.6 | 111.2 |
 
+The rows above 32 tokens are not clean. Each point's generator is seeded by its token count, so the smoke and this
+run time the same draws. From 1 to 32 tokens their rows agree within −1.4 to +1.9 %; from 36 to 64 tokens this run is
+5.6 to 6.7 % higher at every point (173.7 against 164.0 µs at 40 tokens, 209.0 against 197.4 at 64). The jump starts
+right after the script's `torch.profiler` pass at 32 tokens, and the two jobs ran on different nodes. Use the smoke's
+rows above 32 tokens.
+
 Compare the fused_moe call only with care:
 
 - **Basis of the fit's line:** the 26.7 + 1.26 µs × distinct line comes from nsys kernel time, not from this
@@ -162,15 +170,17 @@ Compare the fused_moe call only with care:
 
 ## Same basis as serving's routing
 
-The swap test ran on the same collector path: the collector's row, timed over 20 routing draws taken from serving
-(job 6710387). At 32 tokens it gave 140.0 µs, and `power_law_1.2` gave 175.6 µs.
+The swap test's row timing ran in the same allocation (job 6710387) on the collector path: the collector's whole
+row (TopK and FusedMoE, as persisted, CUDA-graph timed) over 20 routing draws rebuilt from serving's per-expert
+counts, 4 points × 5 draws, run twice. At 32 tokens it gave 140.0 µs (140.3 and 139.6), and `power_law_1.2` gave
+175.6 µs (8 points). `swap/` holds the rows.
 
 - **Zipf row:** 142.9 µs in the split run, +2.9 µs (+2 %) above the swap-test row.
 - **Expected difference:** the rows put the busiest rank on rank 0. That rank held 74.8 distinct experts in these
   draws, against 71.8 on serving's rank 0. Three experts at 1.26 µs each is about 4 µs, which matches the +2.9 µs
   within run-to-run noise.
 - **Conclusion:** Zipf routing reproduces serving's routing in the collector's own measurement. The smoke's 141.1 µs
-  and the split's 142.9 µs, from two runs, differ by run-to-run noise.
+  and the split's 142.9 µs, from two runs, agree within 1.3 %.
 
 ## MoE collector vs serving parity (graph vs eager)
 
@@ -179,16 +189,22 @@ This is a known gap, and it does not come from the routing:
 - **Size:** collector MoE rows sit about 8 to 10 % above serving's routed path, at 140 to 143 µs against about
   130 µs per layer at 32 tokens.
 - **Scope:** it holds for every H200 MoE row. Serving's own routing gives 140.0 µs in the collector, and
-  `power_law_1.2` rows show the same offset, so it is not zipf-specific.
+  `power_law_1.2` rows show the same offset: the collector row sits 23.8 µs above the fused_moe GEMM kernels with
+  serving's draws (140.0 against 116.2 µs) and 25.6 µs with `power_law_1.2` (175.6 against 150.0 µs). It is not
+  zipf-specific.
 
 Candidate causes:
 
 - **Graph vs eager timing:** the collector times with CUDA events, while serving replays CUDA graphs. However, every
   timing of the split run above was itself a CUDA-graph replay (`benchmark_with_power` captures by default), which
   weakens this explanation for the rows.
-- **Triton config:** the collector ran on the default config; serving's config is being confirmed.
+- **Triton config:** ruled out. Serving and the collector run the same default config (BLOCK_M 64, BLOCK_N 128,
+  BLOCK_K 128, GROUP_M 32, 4 warps, 3 stages) and the same fused_moe grids.
+- **TopK path:** the collector's row carries about 9.5 µs of torch elementwise kernels from its TopK path (fill,
+  index, copy) that serving's MoE block does not show, and its router and activation kernels take longer under nsys
+  (6.6 and 7.8 µs, against 3.5 and 1.7 µs in serving). Not checked against the serving trace kernel by kernel.
 
-The cause is not established yet.
+The TopK path is the leading candidate; the cause is not established yet.
 
 ## Files
 
@@ -205,3 +221,5 @@ The cause is not established yet.
 | `smoke/moe_perf.triton_config.jsonl` | Per-row Triton config source |
 | `split/moe_zipf_split.py` | The TopK and fused_moe split harness (wraps the collector; not collector code) |
 | `split/split.json` | Every split timing, distinct experts per draw, and the 32-token kernel profile |
+| `swap/moe_perf_run_ctl*.txt`, `swap/moe_perf_swap_swap*.txt` | Swap-test rows (job 6710387): the collector's `power_law_1.2` draw (`ctl`) and serving's rebuilt draws (`swap`) at 28, 32 (two runs) and 36 tokens; the `swap` rows keep the case label `power_law_1.2` although they ran serving's draws |
+| `swap/perdraw_fused_moe.json` | Per-draw fused_moe GEMM kernel time under nsys at 32 tokens, both draw sets |

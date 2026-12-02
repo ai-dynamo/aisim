@@ -140,6 +140,7 @@ def test_moe_model_sweep_rows_keep_the_shared_grid(monkeypatch):
     [
         [{"name": "power_law", "power_law_alpha": 1.2}],
         [{"name": "zipf", "power_law_alpha": 1.04}, {"name": "balanced", "power_law_alpha": 0.0}],
+        [{"name": "balanced"}],
     ],
 )
 def test_moe_model_sweep_rejects_a_distribution_the_shared_grid_times(monkeypatch, distributions):
