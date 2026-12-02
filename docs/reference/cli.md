@@ -227,9 +227,9 @@ before moving the cache. `AISIM_DATA_CATEGORIES` defaults to `op-latency`; name 
 
 `AISIM_DATASET` (with `AISIM_DATA_CACHE` and `AISIM_DATA_OFFLINE`) pins model construction through
 `RustForwardPassPerfModel.best_available`: the data a configuration needs is taken from the cached revision,
-a missing or corrupt file is a precise error, and there is no fallback to other data. A run that builds its
-operation tables from `systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH` (an explicit `backend_version` in
-`aisim predict`, `recommend` or `replay`) does not read the pin; prepare a root for it as described below. Other pin variables: `AISIM_DATA_CATEGORIES` (default `op-latency`),
+a missing or corrupt file is a precise error, and there is no fallback to other data. `AISIM_DATASET` and
+`AISIM_DATA_LOCAL` apply even when a configuration names its own `systems_paths`; only a source saved by
+`aisim init` yields to named roots (see below). Other pin variables: `AISIM_DATA_CATEGORIES` (default `op-latency`),
 `AISIM_DATA_CONFIGURATION` (choose among several matches; with several categories it constrains only the category that lists the ID; for operation tables it resolves only that operation family's conflict and retains complementary families), `AISIM_DATA_MAX_BYTES` (auto-download
 threshold, default 256 MiB) and `AISIM_DATA_LOCAL` (a dataset-layout directory used instead of Hugging Face).
 The threshold covers discovery indexes and support files, selected artifacts, and dependency downloads together;
