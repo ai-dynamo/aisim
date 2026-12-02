@@ -177,8 +177,9 @@ impl Qwen38ModuleTable {
     /// and the collector cannot invoke natively) the target decode rows of
     /// the same geometry, read at a context of at most `indexer_budget`
     /// (`query_qsa`). Those rows still run the indexer's projections and its
-    /// trivial top-k on the side stream; the operator adds the exposed part of
-    /// the draft's selection lookup (`Qwen38QsaOp::draft_lookup_exposed_ms`).
+    /// trivial top-k on the side stream. Where a measured draft cell exists
+    /// the operator prices the draft attention from it instead
+    /// (`Qwen38QsaOp::draft_attention_ms`).
     fn qsa_rows(&self, op: &Qwen38QsaOp) -> Result<Option<&BatchCurves>, AicError> {
         let grids = self.grids()?;
         let key = QsaKey::of(op);

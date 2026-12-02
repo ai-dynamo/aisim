@@ -117,6 +117,13 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 | `h200_sxm` | 2 | 92.7 | 128.0 | 47.23 + 1.035 r, 7-14 |
 | `h200_sxm` | 4 | 99.8 | 138.3 | 45.66 + 1.194 r, 7-10 |
 
+A cell is looked up by system and TP size only; the captures behind it ran
+SGLang v0.5.23 at `nextn` 3 with each cell's serving EP size, KV dtype and
+checkpoint, which the lookup does not check. Another `nextn` reuses the
+draft QSA cells (measured with two draft decodes per graph); the graph terms
+apply at `nextn` 3 only. The derivation and per-batch medians are in
+[`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
+
 Cells not in the table are unmeasured, and each is labelled in the code:
 
 - GB300 TP4 (the nsys capture hangs on GB300) takes the GB300 TP1 graph terms
@@ -130,10 +137,16 @@ Both are reported with source `estimated`.
 
 The **target-verify CUDA graph** has the same kind of term, once per verify
 forward (`generation_verify_graph`): the exclusive time of the framework
-kernels no module op covers plus the idle time inside the graph window, minus
-the model's own small ops of that kind (embedding, norms; about 150 us), from
-the same captures. It is nearly flat in batch within each measured range. On
-SGLang 0.5.23 at `nextn` 3 only; elsewhere the verify forward has no such term.
+kernels outside the module families (GEMM, MoE, GDN, mHC, QSA and PLE,
+communication) plus the idle time inside the graph window, minus the model's
+own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
+from the same captures. It is nearly flat in batch within each measured range.
+On SGLang 0.5.23 at `nextn` 3 only; elsewhere the verify forward has no such
+term. The GDN gated RMSNorm is a GDN kernel, so the term leaves it out. Part
+of the idle lies between kernels of one MoE, mHC or QSA block, which the
+module rows may already time: at most 55-135 us per verify on Blackwell and
+510-540 us on H200. The derivation, the per-batch medians and that bound are in
+[`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
 
 | System | TP | Verify graph (us per replay) | Batch range |
 | --- | --- | --- | --- |
@@ -249,8 +262,12 @@ four systems, at 1-64 requests (SGLang's speculative CUDA-graph batch sizes),
 widths 3 and 4 (`nextn` 2 and 3) and 16, 8 and 4 key heads (TP1, TP2, TP4). Other
 batches and widths are interpolated or held at the nearest measured utilization.
 A shape or lane without verify rows keeps the decode pricing, reported as
-`estimated`. The ReplaySSM state commit after the verify forward and the gated
-RMSNorm are not priced.
+`estimated`. The gated RMSNorm (`_layer_norm_fwd_1pass_kernel`, 61-87 us per
+verify across the captured cells) runs inside the verify graph and is not
+priced. The state commit after the verify (the mamba-state scatter, or with
+ReplaySSM spec-verify the compact commit) runs after the verify graph, outside
+the step the FPM timer measures, so it belongs to the iteration, not the
+verify step.
 
 ## Prefill host floor
 

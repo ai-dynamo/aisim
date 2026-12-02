@@ -348,7 +348,9 @@ impl Qwen38QsaOp {
     /// layer, in ms: the sparse attention over the selection its draft extend
     /// captured, the K/V preparation and write, the Q/K norm with RoPE, the
     /// output gate and the draft graph's QSA metadata. `None` outside SGLang
-    /// 0.5.23, for the target role, or without a measured cell.
+    /// 0.5.23, for the target role, or without a measured cell. The cells were
+    /// measured at `nextn` 3 (two draft decodes per graph, which share the
+    /// graph's QSA metadata); another `nextn` reuses them, unmeasured.
     fn draft_attention_ms(&self, db: &PerfDatabase, batch: u32) -> Option<f64> {
         if self.role != "mtp_draft" || db.backend != "sglang" || db.version != "0.5.23" {
             return None;
@@ -398,7 +400,7 @@ const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 7] = [
 /// and TP4/EP4 share no rows to show a difference.
 const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 1] = [(
     ("gb300", 4, 2, 2, 16.47, 0.0),
-    "unmeasured: GB300 TP1 + B300 TP>1 delta (none measurable)",
+    "unmeasured: the GB300 TP1 cell (no measurable B300 TP>1 delta)",
 )];
 
 /// The framework kernels and idle time of one replay of an MTP CUDA graph that no
@@ -430,8 +432,9 @@ pub struct Qwen38MtpGraphOp {
 /// MoE block (between its first and last MoE kernel: the TopK-path elementwise
 /// kernels and sort on H200, the trtllm-gen activation on Blackwell) belong to the
 /// MoE op, whose collector row times them, and are not counted here. TP>1 cells
-/// use batch-1 passes (B300 TP4/EP4, rank skew under nsys inflates the rest);
-/// H200 TP2/EP2 and TP4/EP4 have none and use all passes. Passes whose window
+/// use batch-1 passes where they exist (B300 TP4/EP4, rank skew under nsys
+/// inflates the rest); B200 TP2/EP1 (rows 2-4), H200 TP2/EP2 and TP4/EP4 have
+/// none and use all passes. Passes whose window
 /// exceeds 1.5x the median of their batch are left out. Jobs as for
 /// [`DRAFT_QSA_ATTENTION_US`]. Only the measured system and TP read a cell; a
 /// cell in [`MTP_GRAPH_UNMEASURED`] is derived and labelled, and any other TP
