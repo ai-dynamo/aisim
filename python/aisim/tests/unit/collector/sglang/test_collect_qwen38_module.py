@@ -96,6 +96,8 @@ def _import_module(monkeypatch, sm: int = 100):
 @pytest.fixture(autouse=True)
 def _full_plan(monkeypatch):
     monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
+    # A collection never runs under probe.trace_case (collect.py refuses it).
+    monkeypatch.delenv("AIS_TRACE_CHILD_DIR", raising=False)
 
 
 def test_getter_queues_the_op_plan_rows(monkeypatch):
@@ -311,7 +313,7 @@ def test_sub_kernel_times_refuse_a_trace_whose_names_do_not_identify_one_kernel_
     no_topk = [event for event in _call_kernels(50.0, 13.0) if event["name"] != TOPK_KERNEL]
     with pytest.raises(RuntimeError, match="recorded 0 top-k kernels over 1 calls"):
         mod._qsa_sub_kernel_times(no_topk, 1, 0)
-    # Under Nsight Systems the profiler sees no kernel at all.
+    # A profile without any kernel activity (CUPTI recorded nothing in this process).
     with pytest.raises(RuntimeError, match="recorded no CUDA kernel"):
         mod._qsa_sub_kernel_times([{"cat": "cuda_runtime", "name": "cudaGraphLaunch", "dur": 5.0}], 1, 0)
 
@@ -420,6 +422,36 @@ def test_sub_times_belong_to_qsa_verify_rows_only(monkeypatch):
         "indexer_latency": "",
         "topk_latency": "",
     }
+
+
+@pytest.mark.parametrize("under", ["trace_case", "active_profiler"])
+def test_under_another_profiler_the_sub_times_are_skipped_not_nested(monkeypatch, capsys, under):
+    """probe.trace_case runs the measurement child inside a torch profiler
+    (probes/_traced_child.py); a nested profile() would raise "Profiler is already enabled".
+    The sub-time profile is skipped with one log line, and only then may a verify row (which
+    trace_case discards) carry no sub-times."""
+    mod = _import_module(monkeypatch)
+    state, kernel_func = _fake_gpu(monkeypatch, mod, lambda: _call_kernels(50.9, 13.9))
+    assert mod._sub_time_profile_blocked() is None
+    if under == "trace_case":
+        monkeypatch.setenv("AIS_TRACE_CHILD_DIR", "/tmp/trace")
+        reason = "AIS_TRACE_CHILD_DIR is set (probe.trace_case)"
+    else:
+        monkeypatch.setattr(mod.torch, "autograd", types.SimpleNamespace(_profiler_enabled=lambda: True), raising=False)
+        reason = "a torch profiler is already active"
+    assert mod._sub_time_profile_blocked() == reason
+
+    assert mod._profile_qsa_sub_times(kernel_func, use_graph=True) is None
+    assert (state["captures"], state["runs"]) == (0, 0)
+    assert capsys.readouterr().out.count("QSA verify sub-times not profiled") == 1
+    assert mod._latency_columns("qsa", "verify", 0.1582, None) == {
+        "latency": "0.1582",
+        "indexer_latency": "",
+        "topk_latency": "",
+    }
+    # Measured sub-times are still checked against the call.
+    with pytest.raises(RuntimeError, match="do not fit the call"):
+        mod._latency_columns("qsa", "verify", 0.0600, (0.0509, 0.0139))
 
 
 def _runner(monkeypatch, *, device_chunk=8192):
