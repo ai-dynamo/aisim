@@ -75,3 +75,7 @@ SGLang uses `EngineConfig::prefill_decode_interval` to block prefill for N
 scheduler rounds after a group-wide EXTEND. Its default is zero and its semantics
 are separate from vLLM's cadence; see the
 [SGLang configuration and scope](../../docs/replay/engine/workers.md#sglang-prefilldecode-interval).
+`SglangConfig::scheduler_recv_interval` models SGLang's
+`--scheduler-recv-interval`: above its default of one, arrivals wait in the
+scheduler's socket until the weighted iteration count reaches the interval; see
+[SGLang receive interval](../../docs/replay/engine/workers.md#sglang-receive-interval).

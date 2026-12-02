@@ -540,6 +540,44 @@ def test_prediction_rejects_invalid_sglang_scheduler_selection_cost(value) -> No
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def test_prediction_sglang_scheduler_recv_interval_defaults_to_sglangs_one_and_round_trips() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.scheduler_recv_interval == 1
+
+    engine["workers"]["aggregated"] = {"scheduler": {"scheduler_recv_interval": 10}}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.scheduler_recv_interval == 10
+    dumped = config.model_dump(mode="json")
+    assert dumped["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] == 10
+    reloaded = CorePredictionConfig.model_validate(dumped)
+    assert reloaded.engine.workers.aggregated.scheduler.scheduler_recv_interval == 10
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "10"])
+def test_prediction_rejects_invalid_sglang_scheduler_recv_interval(value) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {"scheduler_recv_interval": value}}
+    with pytest.raises(ValidationError, match="scheduler_recv_interval"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_accepts_sglang_scheduler_recv_interval_on_prefill_but_not_decode() -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {"scheduler": {"scheduler_recv_interval": 10}}, "decode": {}}
+    CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["decode"] = {"scheduler": {"scheduler_recv_interval": 10}}
+    with pytest.raises(
+        ValidationError,
+        match="workers.decode.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker",
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_serial_selection_cost_with_sglang_host_loop() -> None:
     engine = _engine()
     engine["backend"] = "sglang"
@@ -578,6 +616,8 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("vllm", "prefill_decode_interval", 1, "sglang"),
         ("trtllm", "prefill_decode_interval", 1, "sglang"),
         ("vllm", "scheduler_select_time_ms", 1.5, "sglang"),
+        ("vllm", "scheduler_recv_interval", 10, "sglang"),
+        ("trtllm", "scheduler_recv_interval", 10, "sglang"),
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
@@ -2003,6 +2043,26 @@ def test_afd_prediction_rejects_scheduler_selection_cost():
     CorePredictionConfig.model_validate(raw)
     raw["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_select_time_ms"] = 1.5
     with pytest.raises(ValidationError, match="scheduler_select_time_ms is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+def test_afd_prediction_rejects_scheduler_recv_interval():
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {"scheduler_recv_interval": 1},
+                },
+            },
+        },
+    }
+    CorePredictionConfig.model_validate(raw)
+    raw["engine"]["workers"]["aggregated"]["scheduler"]["scheduler_recv_interval"] = 10
+    with pytest.raises(ValidationError, match="scheduler_recv_interval is unsupported for AFD"):
         CorePredictionConfig.model_validate(raw)
 
 

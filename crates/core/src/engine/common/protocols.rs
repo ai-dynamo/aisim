@@ -179,6 +179,8 @@ pub(crate) struct SglangArgs {
     pub clip_max_new_tokens: Option<usize>,
     pub schedule_conservativeness: Option<f64>,
     pub scheduler_select_time_ms: f64,
+    /// SGLang `--scheduler-recv-interval`; unset reads the socket every iteration.
+    pub scheduler_recv_interval: Option<usize>,
     pub vlm_cache_bytes: Option<u64>,
     pub host_loop: bool,
     pub disaggregation_decode_enable_radix_cache: bool,

@@ -24,6 +24,10 @@
 //! https://github.com/sgl-project/sglang/blob/20621aa14bda7726a8a968f326198eac61717fef/python/sglang/srt/managers/scheduler.py
 //! (`_should_defer_prefill`, `_arm_prefill_decode_interval`, `get_next_batch_to_run`).
 //! This countdown and group feedback integration are independently implemented.
+//!
+//! The optional receive skipper (`--scheduler-recv-interval`) follows SGLang v0.5.23
+//! (`297e54fd105e974cdf401e5b4d20253a22c16f90`); see `recv_skipper.rs` and
+//! THIRD_PARTY_NOTICES.md.
 
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
@@ -60,6 +64,7 @@ use super::frontend::FrontendRuntime;
 use super::host_loop::{ForwardOutputs, HostLoop};
 use super::policy::apply_schedule_policy;
 use super::prefill::{PrefillFpmItem, get_new_batch_prefill};
+use super::recv_skipper::{LoopBatch, RecvSkipper};
 use super::request::{SglangRequest, WaitingQueue};
 use super::vision::VisionCache;
 use crate::engine::scheduler::{
@@ -101,6 +106,12 @@ pub(crate) struct SglangCore {
     host: Option<HostLoop>,
     /// Worker pools a request crosses before it reaches the scheduler inbox.
     frontend: Option<FrontendRuntime>,
+    /// `--scheduler-recv-interval` above one: iterations read the socket only
+    /// when the skipper's weighted count reaches the interval.
+    recv_skipper: Option<RecvSkipper>,
+    /// Requests in the scheduler socket that no iteration has read yet. The
+    /// host loop keeps them in its inbox instead.
+    unreceived: VecDeque<SglangRequest>,
     /// Prefill-rank requests whose extend finished under the host loop but whose
     /// result the scheduler has not observed yet (`disagg_prefill_inflight_queue`):
     /// they leave the batch at once and are handed off when the next iteration
@@ -268,6 +279,7 @@ impl SglangCore {
         let config = SglangConfig::from_args(&args);
         let enable_prefix_caching = config.enable_prefix_caching;
         let host = config.host_loop.then(HostLoop::new);
+        let recv_skipper = RecvSkipper::maybe_create(config.scheduler_recv_interval);
         let frontend = config.frontend.clone().map(FrontendRuntime::new);
         let vision_cache = VisionCache::new(config.vlm_cache_bytes);
         let total_tokens = args.num_gpu_blocks * args.block_size;
@@ -335,6 +347,8 @@ impl SglangCore {
             lifecycle_events: Vec::new(),
             host,
             frontend,
+            recv_skipper,
+            unreceived: VecDeque::new(),
             inflight_source: Vec::new(),
             last_forward_ms: None,
             pipeline_stage_free_ms: Vec::new(),
@@ -685,8 +699,8 @@ impl SglangCore {
         self.active_request_ids.contains(&uuid)
     }
 
-    /// Requests `active_request_ids` indexes: queued, running, inflight, delivered
-    /// to the host loop, or still inside the frontend pools.
+    /// Requests `active_request_ids` indexes: queued, running, inflight, not yet
+    /// received, delivered to the host loop, or still inside the frontend pools.
     #[cfg(test)]
     fn indexed_request_ids(&self) -> FxHashSet<Uuid> {
         self.waiting
@@ -694,6 +708,7 @@ impl SglangCore {
             .chain(&self.prebuilt_ready)
             .chain(&self.running)
             .chain(&self.inflight_source)
+            .chain(&self.unreceived)
             .map(|request| request.uuid)
             .chain(self.host.iter().flat_map(HostLoop::request_ids))
             .chain(self.frontend.iter().flat_map(FrontendRuntime::request_ids))
@@ -719,6 +734,8 @@ impl SglangCore {
             }
             // The scheduler thread receives it at the top of its next iteration.
             (None, Some(host)) => host.submit(request),
+            // It waits in the socket for an iteration that reads it.
+            (None, None) if self.recv_skipper.is_some() => self.unreceived.push_back(request),
             (None, None) => self.waiting.push_back(request),
         }
         Ok(uuid)
@@ -921,6 +938,13 @@ impl SglangCore {
             .position(|request| request.uuid == request_id)
         {
             Some(self.inflight_source.remove(index))
+        } else if let Some(index) = self
+            .unreceived
+            .iter()
+            .position(|request| request.uuid == request_id)
+        {
+            // Never received: it owns no KV and leaves no output.
+            self.unreceived.remove(index)
         } else if let Some(request) = self
             .host
             .as_mut()
@@ -990,11 +1014,27 @@ impl SglangCore {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        self.queues_are_empty()
+            && self.unreceived.is_empty()
+            && self.host.as_ref().is_none_or(HostLoop::is_idle)
+    }
+
+    /// Whether the scheduler's queues and batches are empty, ignoring requests
+    /// still in the socket: SGLang's `is_fully_idle` does not see them either.
+    fn queues_are_empty(&self) -> bool {
         self.waiting.is_empty()
             && self.prebuilt_ready.is_empty()
             && self.running.is_empty()
             && self.inflight_source.is_empty()
-            && self.host.as_ref().is_none_or(HostLoop::is_idle)
+            && self
+                .host
+                .as_ref()
+                .is_none_or(HostLoop::observed_every_forward)
+    }
+
+    /// Whether a request waits in the socket for an iteration that reads it.
+    fn has_unreceived(&self) -> bool {
+        !self.unreceived.is_empty() || self.host.as_ref().is_some_and(HostLoop::has_inbox)
     }
 
     /// Whether the scheduler owns nothing to run, observe, or hand off. Requests
@@ -1028,6 +1068,7 @@ impl SglangCore {
                 && self.source_holds.held_len() >= self.config.max_running_requests
                 && self.running.is_empty()
                 && self.inflight_source.is_empty()
+                && self.unreceived.is_empty()
                 && self.host.as_ref().is_none_or(HostLoop::is_idle)
                 && self
                     .waiting
@@ -1040,6 +1081,10 @@ impl SglangCore {
         // idle rank must retain its ratio while a peer is still busy.
         if wave_step == 0 {
             self.new_token_ratio = self.config.init_new_token_ratio;
+            // The whole group drained: its loops spun without a batch since.
+            if let Some(skipper) = &mut self.recv_skipper {
+                skipper.spin_idle();
+            }
         }
         self.group_pass_prepared = true;
         self.prefill_in_pass = false;
@@ -1062,8 +1107,20 @@ impl SglangCore {
     /// Apply the synchronized EXTEND signal once per scheduler round, including
     /// rounds without a GPU forward. Idle siblings must receive the same signal.
     pub(crate) fn finish_group_pass(&mut self, any_rank_prefilled: bool, any_rank_ran_model: bool) {
+        if let Some(skipper) = &mut self.recv_skipper {
+            // Every rank weighs the group's synchronized forward mode.
+            skipper.finish_iteration(if any_rank_prefilled {
+                LoopBatch::Extend
+            } else if !any_rank_ran_model {
+                LoopBatch::None
+            } else if self.config.speculative_max_tokens.is_some() {
+                LoopBatch::TargetVerify
+            } else {
+                LoopBatch::Decode
+            });
+        }
         if !any_rank_ran_model
-            && self.is_empty()
+            && self.queues_are_empty()
             && self.source_holds.is_empty()
             && self.pending_destinations.is_empty()
             && self.destination_holds.is_empty()
@@ -1431,15 +1488,24 @@ impl SglangCore {
             .map(|request| request.uuid)
             .collect::<Vec<_>>();
         self.deliver_frontend(now_ms);
-        if let Some(host) = &mut self.host {
-            for request in host.take_received() {
-                self.lifecycle_events
-                    .push(SchedulerLifecycleEvent::TtftMilestone {
-                        request_id: request.uuid,
-                        stage: TtftMilestone::Received,
-                        at_ms: now_ms,
-                    });
-                self.waiting.push_back(request);
+        // `SchedulerRecvSkipper.handle`: an iteration that skips the receive
+        // leaves every arrival in the socket, invisible to this pass.
+        let receives = self.recv_skipper.as_ref().is_none_or(RecvSkipper::receives);
+        if receives {
+            if let Some(host) = &mut self.host {
+                for request in host.take_received() {
+                    self.lifecycle_events
+                        .push(SchedulerLifecycleEvent::TtftMilestone {
+                            request_id: request.uuid,
+                            stage: TtftMilestone::Received,
+                            at_ms: now_ms,
+                        });
+                    self.waiting.push_back(request);
+                }
+            } else {
+                while let Some(request) = self.unreceived.pop_front() {
+                    self.waiting.push_back(request);
+                }
             }
         }
         // Overlength requests leave the queue now and report rejection after this pass's tokens.
@@ -1953,6 +2019,9 @@ impl SglangCore {
             self.finish_group_pass(self.prefill_in_pass, self.model_work_in_pass);
             if self.is_drained() {
                 self.new_token_ratio = self.config.init_new_token_ratio;
+                if let Some(skipper) = &mut self.recv_skipper {
+                    skipper.spin_idle();
+                }
             }
         }
         let mut decode_shape = decode.decode.take();
@@ -1990,6 +2059,7 @@ impl SglangCore {
             && self.lifecycle_events.is_empty()
             && self.new_token_ratio == new_token_ratio_before
             && self.capacity_generation == capacity_generation_before
+            && self.unreceived.is_empty()
             && self.host.as_ref().is_none_or(HostLoop::is_idle)
             && launch
                 .as_ref()
@@ -2009,6 +2079,13 @@ impl SglangCore {
                     remaining: remaining_after_round,
                 }
             } else if self.new_token_ratio != new_token_ratio_before {
+                crate::engine::generalized::SameTimestampRetry::Retry
+            } else if self.recv_skipper.is_some()
+                && !self.model_work_in_pass
+                && self.has_unreceived()
+            {
+                // Without a batch the loop re-polls at once, so the next pass
+                // reads the socket unless a peer rank keeps the group busy.
                 crate::engine::generalized::SameTimestampRetry::Retry
             } else {
                 crate::engine::generalized::SameTimestampRetry::Exhausted

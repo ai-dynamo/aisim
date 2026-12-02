@@ -160,6 +160,14 @@ class SchedulerPredictionConfig(StrictModel):
     scheduler_select_time_ms: NonNegativeFloat = Field(
         default=0.0, description="SGLang only: measured serial batch-selection cost per pass with model work."
     )
+    scheduler_recv_interval: PositiveInt = Field(
+        default=1,
+        description=(
+            "SGLang only (--scheduler-recv-interval, SGLang default 1): read arrivals once the weighted count of "
+            "scheduler iterations since the last read reaches N. Decode and verify iterations count 1, a prefill "
+            "1000, and an idle scheduler reads at once. Not modeled on a disaggregated decode worker."
+        ),
+    )
     prefill_schedule_interval: PositiveInt = Field(
         default=1, description="vLLM only: admit prefill once every N attention-DP group passes."
     )
@@ -1923,6 +1931,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_schedule_interval", "vllm", 1),
             ("prefill_decode_interval", "sglang", 0),
             ("scheduler_select_time_ms", "sglang", 0.0),
+            ("scheduler_recv_interval", "sglang", 1),
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
             ("load_balance_method", "sglang", "round_robin"),
@@ -1935,6 +1944,10 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.scheduler_recv_interval != 1 and role == "decode":
+            raise ValueError(
+                f"workers.{role}.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker"
+            )
         if worker.scheduler.load_balance_method != "round_robin" and (
             role != "decode" or engine.mode != "disaggregated"
         ):
