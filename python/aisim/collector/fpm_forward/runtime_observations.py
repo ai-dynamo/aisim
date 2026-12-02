@@ -97,10 +97,12 @@ _HYBRID_RAW_WRITER_IMPORTS = {
     "instrumentation.vllm_033": "059f68d424a47f87b22d91bfbbd7d20119acb49f5040d9ef047781a785074fc9",
     "instrumentation.hooks": "2323ea740d3c3c214bef01d52ed63908d16230f7d6d0876c9d59944d0e9f5d27",
 }
-# Both the archived observer and its successor write the complete v0.33 allocation plan.
+# These observer revisions write the complete v0.33 allocation plan. The K3.1 adapter
+# selects its own layout only on its pinned development version.
 _HYBRID_RAW_OBSERVERS = {
     "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
     "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
+    "2c2c0605c441d5b8d0a44666aebc8ec00bd1063bf0e47c7e1dff58782c2e0a0f",
 }
 
 

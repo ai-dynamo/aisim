@@ -7294,11 +7294,17 @@ def _stock_probe_record(observer, kind):
         if observer == "minimax" and module == "fpm_memory_observer":
             # The MiniMax M2.7 GB300 capture used c4eb77f47, with the same cache_groups as the GLM archive.
             digest = "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
+        if observer == "grouped_pd":
+            # The v0.33 writer and normalizer shipped together in 2bf1e6af1.
+            digest = {
+                "instrumentation.observer": "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
+                "fpm_memory_observer": "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b",
+            }.get(module, digest)
         binding["files"][relative] = binding["imports"][module]["sha256"] = digest
     return record
 
 
-@pytest.mark.parametrize("observer", ["archived", "packaged"])
+@pytest.mark.parametrize("observer", ["archived", "grouped_pd", "packaged"])
 def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
     from aisim import _runtime
 
@@ -7532,7 +7538,7 @@ def test_bare_stock_records_match_scheduler_plans_within_each_capture():
     assert json.loads(_runtime.nixl_worker_observations(json.dumps(first + second))) == projected * 2
 
 
-@pytest.mark.parametrize("observer", ["archived", "minimax", "packaged"])
+@pytest.mark.parametrize("observer", ["archived", "minimax", "grouped_pd", "packaged"])
 @pytest.mark.parametrize("kind", ["worker", "scheduler"])
 def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observer, kind):
     from aisim import _runtime
