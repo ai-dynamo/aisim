@@ -350,17 +350,18 @@ Use `aisim predict` and `aisim recommend` in place of the legacy
 [AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
 AIC command and input to its AISim counterpart.
 
-These AIC workflows have no `aisim` command:
+These AIC workflows have no unified `aisim` command. They remain available
+through the legacy `aiconfigurator` command in AISim 0.13.0:
 
 | AIC workflow | In AISim |
 |---|---|
 | Deployment files (`generate`, `--save-dir`) | Use the generator API. Follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md). |
-| Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | Not supported. `aisim predict` is the only prediction path. |
-| Support queries (`support`) | Not supported. |
+| Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | No unified equivalent. `aisim predict` simulates serving traffic. |
+| Support queries (`support`) | No unified support-query command. |
 | Named experiment files (`exp`) | No equivalent. Run each experiment as its own `aisim predict` or `aisim recommend`. |
 
-The unsupported workflows get no replacement. They go away with the
-`aiconfigurator` command.
+Static estimates, the fixed cached-token assumption, and support queries get
+no unified replacement. They go away with the `aiconfigurator` command.
 
 ## AIConfigurator repository transition
 
@@ -372,9 +373,10 @@ requests in this repository.
 
 The `aiconfigurator` compatibility command remains available from the
 `aisim` wheel through 0.13.0. It is targeted for removal in AISim 0.14.0,
-after every remaining AIC workflow has a verified replacement in the unified
-`aisim` CLI. Until then, use the compatibility command for the workflows
-identified in the migration guide.
+after the workflows retained in AISim have verified replacements in the unified
+`aisim` CLI or generator API. Unsupported workflows will be removed without
+replacements. Until then, the compatibility command remains available for the
+workflows identified in the migration guide.
 
 ## Experimental status and validation boundary
 
