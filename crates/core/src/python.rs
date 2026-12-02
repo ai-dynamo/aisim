@@ -20,7 +20,7 @@ use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
 use crate::perfmodel::engine::runtime::{
     FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
-    RankPricing,
+    RankDiagnostics, RankOperation, RankPricing,
 };
 use crate::perfmodel::engine::{Engine as PerfEngine, RuntimeConfig};
 use crate::replay::{
@@ -675,6 +675,19 @@ struct IterationPricing {
 /// whether it is prefill: one part for a pure rank, up to two for a mixed one.
 /// A memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
 type RankEvidence = Vec<(Arc<ValidatedTimingPhase>, bool)>;
+
+/// A detailed estimate's operation, as rank evidence reads a rank's.
+fn rank_operation(
+    operation: &crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics,
+) -> RankOperation<'_> {
+    (
+        &operation.name,
+        operation.latency_ms,
+        operation.energy_wms,
+        &operation.source,
+        &operation.details,
+    )
+}
 
 /// The prefill and decode parts of a mixed operation-graph rank with the
 /// operation names `names` (see [`AicTimingModel::rank_operation_evidence`]),
@@ -1644,17 +1657,18 @@ impl AicTimingModel {
                 !rank.operations.is_empty(),
                 "canonical model reported no operations for rank {index}'s work"
             );
+            let operations = rank.operations.iter().map(rank_operation);
             let prefill_fractions = Self::prefill_fractions(
                 kind,
                 query,
-                &rank.operations,
+                operations.clone(),
                 pricing.mix_step_passes.as_ref(),
             );
             for prefill in [true, false] {
                 let fractions = prefill_fractions
                     .iter()
                     .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-                if let Some(phase) = self.operation_part_evidence(&rank.operations, fractions)? {
+                if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                     evidence.push((Self::corrected_phase(Arc::new(phase), correction)?, prefill));
                 }
             }
@@ -1715,19 +1729,22 @@ impl AicTimingModel {
         query: &RankQuery,
         rank: &RankPricing,
     ) -> Result<Vec<(Arc<ValidatedTimingPhase>, bool)>> {
-        let operations = rank.diagnostics.as_deref().unwrap_or_default();
-        ensure!(
-            !operations.is_empty(),
-            "canonical model reported no operations for rank {index}'s work"
+        let operations = rank.diagnostics.as_ref().map(RankDiagnostics::iter);
+        let Some(operations) = operations.filter(|operations| operations.len() > 0) else {
+            bail!("canonical model reported no operations for rank {index}'s work");
+        };
+        let prefill_fractions = Self::prefill_fractions(
+            kind,
+            query,
+            operations.clone(),
+            pricing.mix_step_passes.as_ref(),
         );
-        let prefill_fractions =
-            Self::prefill_fractions(kind, query, operations, pricing.mix_step_passes.as_ref());
         let mut parts = Vec::with_capacity(2);
         for prefill in [true, false] {
             let fractions = prefill_fractions
                 .iter()
                 .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-            if let Some(phase) = self.operation_part_evidence(operations, fractions)? {
+            if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                 parts.push((Arc::new(phase), prefill));
             }
         }
@@ -1823,10 +1840,10 @@ impl AicTimingModel {
 
     /// The prefill fraction of each of a working rank's `operations`; see
     /// [`Self::rank_operation_evidence`].
-    fn prefill_fractions(
+    fn prefill_fractions<'a>(
         kind: IterationKind,
         query: &RankQuery,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl ExactSizeIterator<Item = RankOperation<'a>>,
         passes: Option<&std::collections::HashMap<String, MixedPass>>,
     ) -> Vec<f64> {
         let token_share = match kind {
@@ -1839,14 +1856,14 @@ impl AicTimingModel {
                 ctx_tokens / (ctx_tokens + f64::from(query[3]))
             }
         };
+        let count = operations.len();
         let by_pass = (kind == IterationKind::Mixed)
             .then_some(passes)
             .flatten()
             .and_then(|passes| {
                 operations
-                    .iter()
-                    .map(|operation| {
-                        passes.get(&operation.name).map(|pass| match pass {
+                    .map(|(name, ..)| {
+                        passes.get(name).map(|pass| match pass {
                             MixedPass::ContextAttention => 1.0,
                             MixedPass::DecodeAttention => 0.0,
                             MixedPass::SharedNonAttention => token_share,
@@ -1854,33 +1871,32 @@ impl AicTimingModel {
                     })
                     .collect::<Option<Vec<_>>>()
             });
-        by_pass.unwrap_or_else(|| vec![token_share; operations.len()])
+        by_pass.unwrap_or_else(|| vec![token_share; count])
     }
 
     /// Phase evidence of a part of name-folded `operations`: each operation's
     /// latency, energy and SOL times its fraction, and an operation with none
     /// left out. `None` when no operation has a part. Details are kept only
     /// while diagnostics are captured, as for phase evidence.
-    fn operation_part_evidence(
+    fn operation_part_evidence<'a>(
         &self,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl Iterator<Item = RankOperation<'a>> + Clone,
         fractions: impl Iterator<Item = f64> + Clone,
     ) -> Result<Option<ValidatedTimingPhase>> {
         let entries = operations
-            .iter()
             .zip(fractions)
             .filter(|(_, fraction)| *fraction > 0.0);
         // A memo entry keeps this list: size it once, to what it holds.
         let mut operations = Vec::with_capacity(entries.clone().count());
-        for (entry, fraction) in entries {
+        for ((name, latency_ms, energy_wms, source, details), fraction) in entries {
             let mut operation = TimingOperationEvidence::new(
-                entry.name.clone(),
-                entry.latency_ms * fraction,
-                Some(entry.energy_wms * fraction),
-                TimingEvidenceSource::from_native(&entry.source),
+                name.to_owned(),
+                latency_ms * fraction,
+                Some(energy_wms * fraction),
+                TimingEvidenceSource::from_native(source),
             )?;
             if self.diagnostic_model.is_some() {
-                let mut details = entry.details.clone();
+                let mut details = details.clone();
                 if let Some(sol) = &mut details.sol {
                     sol.latency_ms *= fraction;
                     sol.math_ms *= fraction;
@@ -11200,7 +11216,8 @@ mod tests {
             ),
         ]);
         let fractions = |kind, passes: Option<&_>| {
-            AicTimingModel::prefill_fractions(kind, &query, &operations, passes)
+            let operations = operations.iter().map(rank_operation);
+            AicTimingModel::prefill_fractions(kind, &query, operations, passes)
         };
         assert_eq!(
             fractions(IterationKind::Mixed, Some(&passes)),
