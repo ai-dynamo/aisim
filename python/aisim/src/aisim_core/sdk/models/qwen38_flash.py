@@ -24,7 +24,10 @@ target-verify forward with its own routing, ``VERIFY_MOE_DISTRIBUTION``):
   speculative round runs one draft extend over the verified width and
   ``nextn - 1`` single-token draft decodes (``speculative/eagle_worker_v2.py``
   ``draft`` and ``_draft_extend_for_decode``); the decodes reuse the target
-  top-k and skip the indexer (``qwen4_exp.py`` ``_compute_qsa_topk_indices``).
+  top-k and skip the indexer (``qwen4_exp.py`` ``_compute_qsa_topk_indices``);
+* with MTP, the target's GDN layers run the TARGET_VERIFY kernels over the
+  ``nextn + 1`` verified tokens (``layers/attention/linear/gdn_backend.py``
+  ``forward_extend``) and read the ``gdn_perf`` verify rows instead of decode rows.
 """
 
 from __future__ import annotations
@@ -356,18 +359,52 @@ class Qwen38FlashModel(Qwen35Model):
                 )
         return result
 
+    def _gdn_verify(self, op):
+        """The MTP target-verify form of a decode GDN kernel.
+
+        With MTP, the target forward of a decode step is SGLang's TARGET_VERIFY
+        over ``nextn + 1`` tokens per request. Its GDN layers run the projection
+        split, a multi-token conv update and the verify recurrence of the lane
+        that ``--enable-linear-replayssm-spec``, ``--linear-attn-verify-backend``
+        or, unset, the decode lane selects. The op keeps its decode lane, which an
+        unset verify lane follows and the decode-row fallback reads (Rust
+        ``GdnOp::query``).
+        """
+        spec = json.loads(op._spec_json())["Gdn"]
+        return ops.GDNKernel(
+            spec["name"],
+            spec["scale_factor"],
+            spec["kernel_source"],
+            "verify",
+            spec["d_model"],
+            spec["num_k_heads"],
+            spec["head_k_dim"],
+            spec["num_v_heads"],
+            spec["head_v_dim"],
+            spec["d_conv"],
+            mamba_ssm_dtype=spec["mamba_ssm_dtype"],
+            linear_attention_backend=spec["linear_attention_backend"],
+            draft_tokens=int(self._nextn) + 1,
+            linear_attention_verify_backend=self.config.linear_attention_verify_backend,
+            linear_attention_replayssm_spec=bool(self.config.linear_attention_replayssm_spec),
+        )
+
     def _qwen38_ops(self, phase: str, base_ops: list) -> list:
         """Rewrite Qwen3.5's phase graph into the Qwen3.8 layer stack."""
         cfg: common.Qwen38FlashConfig = self.extra_params
         context = phase == "context"
         counts = self._count_layer_types()
         replaced = {f"{phase}{suffix}" for suffix in _REPLACED_SUFFIXES}
+        verified = {"generation_gdn_conv1d", "generation_gdn_recurrence"} if self._nextn else set()
         result = []
         for op in base_ops:
             name = op._name
             if name in replaced or name.endswith("_ffn_norm"):
                 if name == f"{phase}_attention":
                     result.append(self._qsa(f"{phase}_qsa", counts["full"], context))
+                continue
+            if name in verified:
+                result.append(self._gdn_verify(op))
                 continue
             result.append(op)
             if name == f"{phase}_embedding_ar":

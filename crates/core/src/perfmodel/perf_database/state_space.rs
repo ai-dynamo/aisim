@@ -6,7 +6,7 @@
 //!
 //! Used by hybrid models such as Nemotron-H, Qwen3.5 and Kimi-K3. The files
 //! share a similar shape: a `phase` discriminator (`context` /
-//! `generation`, plus `verify` for KDA), a model-name key, and several
+//! `generation`, plus `verify` for GDN and KDA), a model-name key, and several
 //! layer-specific dimension columns.
 //!
 //! Resolution mirrors Python v2 (`operations/mamba.py` + the perf_interp
@@ -183,6 +183,51 @@ impl GdnLane {
         }
     }
 }
+
+/// The SGLang lane that runs the recurrence of a GDN layer's MTP
+/// target-verify forward (see [`StateSpaceTable::gdn_verify_kernels`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdnVerifyLane {
+    /// `TritonGDNKernel.target_verify`.
+    Triton,
+    /// `FlashInferGDNKernel.target_verify` (`gated_delta_rule_mtp`).
+    FlashInfer,
+    /// `--enable-linear-replayssm-spec`: `gdn_replayssm_spec_decode`.
+    ReplaySsm,
+}
+
+impl GdnVerifyLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Triton => "triton",
+            Self::FlashInfer => "flashinfer",
+            Self::ReplaySsm => "replayssm",
+        }
+    }
+}
+
+/// The `gdn_perf.parquet` verify-phase rows one GDN verify operation sums, as
+/// the SGLang v0.5.23 collector times them per layer
+/// (`collect_gdn.run_gdn_verify_benchmark`): the kernel the operation stands
+/// for and the split serving runs next to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnVerifyKernels {
+    pub lane: GdnVerifyLane,
+    pub kernel: &'static str,
+    pub split: Option<&'static str>,
+}
+
+impl GdnVerifyKernels {
+    pub fn labels(self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.kernel).chain(self.split)
+    }
+}
+
+/// SGLang's `MAX_FUSED_QKV_SPLIT_DIM` (srt/layers/attention/linear/
+/// gdn_backend.py at v0.5.23, read by the verify collector): the FlashInfer
+/// verify lane copies q/k/v out of the convolution output with
+/// `fused_qkv_split_gdn_prefill` only up to this packed width.
+const MAX_FUSED_QKV_SPLIT_DIM: u32 = 8192;
 
 /// Validate an optional explicit lane selector of an engine-wide setting:
 /// one of [`LINEAR_ATTENTION_BACKENDS`], and only on SGLang.
@@ -654,6 +699,143 @@ impl StateSpaceTable {
         Ok(())
     }
 
+    /// The SGLang lane that runs a GDN layer's MTP target-verify recurrence;
+    /// `None` on every other backend, which has no verify rows. Mirrors
+    /// SGLang v0.5.23 as the verify collector documents it
+    /// (`op_plans._sglang_gdn_dispatch`):
+    ///
+    /// - `--enable-linear-replayssm-spec` (`replayssm_spec`) runs
+    ///   `gdn_replayssm_spec_decode` whatever the verify selector says
+    ///   (`_replayssm_target_verify`, gdn_backend.py:1104-1137);
+    /// - otherwise the explicit `--linear-attn-verify-backend`
+    ///   (`verify_requested`), or, unset, the resolved decode lane of
+    ///   `decode_requested` (layers/attention/linear/utils.py:96-99);
+    /// - FlashInfer's target-verify kernel exists on SM major 9 and 10 only
+    ///   (kernels/gdn_flashinfer.py:211); elsewhere SGLang's dispatcher runs
+    ///   Triton (gdn_backend.py:347-362).
+    ///
+    /// The explicit verify selector obeys [`Self::validate_gdn_verify_lane`]
+    /// and the decode selector [`Self::gdn_lane`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_verify_lane(
+        &self,
+        verify_requested: Option<&str>,
+        replayssm_spec: bool,
+        decode_requested: Option<&str>,
+        mamba_ssm_dtype: &str,
+        head_k_dim: u32,
+        head_v_dim: u32,
+    ) -> Result<Option<GdnVerifyLane>, AicError> {
+        self.validate_gdn_verify_lane(verify_requested, mamba_ssm_dtype)?;
+        validate_linear_attention_replayssm_spec(replayssm_spec, self.sglang_gdn_lanes.is_some())?;
+        let decode = self.gdn_lane(
+            "generation",
+            decode_requested,
+            mamba_ssm_dtype,
+            head_k_dim,
+            head_v_dim,
+        )?;
+        let Some(facts) = self.sglang_gdn_lanes else {
+            return Ok(None);
+        };
+        if replayssm_spec {
+            return Ok(Some(GdnVerifyLane::ReplaySsm));
+        }
+        let requested = verify_requested
+            .map(|value| GdnLane::parse("linear_attention_verify_backend", value))
+            .transpose()?;
+        Ok(match requested.or(decode) {
+            Some(GdnLane::FlashInfer)
+                if facts.sm_major.is_none_or(|major| matches!(major, 9 | 10)) =>
+            {
+                Some(GdnVerifyLane::FlashInfer)
+            }
+            _ => Some(GdnVerifyLane::Triton),
+        })
+    }
+
+    /// The verify-phase rows a GDN verify operation with logical kernel
+    /// `kernel_source` sums on its resolved lane ([`Self::gdn_verify_lane`]);
+    /// `None` on other backends and for kernels that are not a GDN verify
+    /// operation's. SGLang v0.5.23's TARGET_VERIFY forward
+    /// (`collect_gdn.run_gdn_verify_benchmark`) runs, per layer:
+    ///
+    /// - for the convolution operation (`causal_conv1d_update`): the
+    ///   projection split instead of the fused decode convolution
+    ///   (`fused_qkvzba_split_reshape_cat_contiguous` at head ratios
+    ///   `num_v_heads / num_k_heads` 1-4, `fix_query_key_value_ordering`
+    ///   otherwise) and `causal_conv1d_update` over the draft tokens, on every
+    ///   lane;
+    /// - for the recurrence operation (`fused_sigmoid_gating_delta_rule_update`):
+    ///   the lane's recurrence (`fused_sigmoid_gating_delta_rule_update`,
+    ///   `flashinfer_gated_delta_rule_mtp` or `gdn_replayssm_spec_decode`) and,
+    ///   on the FlashInfer lane up to a packed q/k/v width of
+    ///   [`MAX_FUSED_QKV_SPLIT_DIM`], the q/k/v copy
+    ///   `fused_qkv_split_gdn_prefill`.
+    ///
+    /// Not covered by any row: the gated RMSNorm after the recurrence and the
+    /// ReplaySSM state commit, which runs once per step over every layer after
+    /// the verify forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_verify_kernels(
+        &self,
+        kernel_source: &str,
+        verify_requested: Option<&str>,
+        replayssm_spec: bool,
+        decode_requested: Option<&str>,
+        mamba_ssm_dtype: &str,
+        num_k_heads: u32,
+        head_k_dim: u32,
+        num_v_heads: u32,
+        head_v_dim: u32,
+    ) -> Result<Option<GdnVerifyKernels>, AicError> {
+        let Some(lane) = self.gdn_verify_lane(
+            verify_requested,
+            replayssm_spec,
+            decode_requested,
+            mamba_ssm_dtype,
+            head_k_dim,
+            head_v_dim,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(match kernel_source {
+            "causal_conv1d_update" => {
+                let ratio = num_v_heads.checked_div(num_k_heads).unwrap_or(0);
+                Some(GdnVerifyKernels {
+                    lane,
+                    kernel: "causal_conv1d_update",
+                    split: Some(if (1..=4).contains(&ratio) {
+                        "fused_qkvzba_split_reshape_cat_contiguous"
+                    } else {
+                        "fix_query_key_value_ordering"
+                    }),
+                })
+            }
+            "fused_sigmoid_gating_delta_rule_update" => Some(match lane {
+                GdnVerifyLane::Triton => GdnVerifyKernels {
+                    lane,
+                    kernel: "fused_sigmoid_gating_delta_rule_update",
+                    split: None,
+                },
+                GdnVerifyLane::FlashInfer => GdnVerifyKernels {
+                    lane,
+                    kernel: "flashinfer_gated_delta_rule_mtp",
+                    split: (2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
+                        <= MAX_FUSED_QKV_SPLIT_DIM)
+                        .then_some("fused_qkv_split_gdn_prefill"),
+                },
+                GdnVerifyLane::ReplaySsm => GdnVerifyKernels {
+                    lane,
+                    kernel: "gdn_replayssm_spec_decode",
+                    split: None,
+                },
+            }),
+            _ => None,
+        })
+    }
+
     /// GDN latency for a layer instance. Same engine resolution as Mamba2
     /// (generation queries resolve on a 1-axis `(batch,)` Grid RAW over the
     /// generation curve, per Python v2). `linear_attention_backend` is the
@@ -778,6 +960,56 @@ impl StateSpaceTable {
             None => return Ok(None),
         };
         engine_query(node, phase, batch_size, seq_len, sol).map(Some)
+    }
+
+    /// GDN target-verify latency of one operation: the sum of its
+    /// [`GdnVerifyKernels`] rows, each a 2-axis `(requests, draft_tokens)`
+    /// Grid RAW query over the `verify` rows of exactly that label at the op's
+    /// state dtype (`causal_conv1d_update` rows are dtype-independent, as in
+    /// the other phases). `sol(label, requests, draft_tokens)` anchors each
+    /// label's util-hold beyond the collected range. `Ok(None)` when any of the
+    /// labels has no row for the exact shape: the operation then falls back to
+    /// its generation pricing (see `GdnOp::query`). Only the SGLang collector
+    /// writes verify rows, so there is no alias or donor resolution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_gdn_verify(
+        &self,
+        kernels: GdnVerifyKernels,
+        requests: u32,
+        draft_tokens: u32,
+        d_model: u32,
+        d_conv: u32,
+        num_k_heads: u32,
+        head_k_dim: u32,
+        num_v_heads: u32,
+        head_v_dim: u32,
+        mamba_ssm_dtype: &str,
+        sol: &dyn Fn(&str, f64, f64) -> f64,
+    ) -> Result<Option<LeafValue>, AicError> {
+        let grids = self.load_gdn()?;
+        let mut total = LeafValue::latency_only(0.0);
+        for label in kernels.labels() {
+            let key = GdnKey {
+                kernel_source: label.to_string(),
+                mamba_ssm_dtype: gdn_state_dtype_key(label, mamba_ssm_dtype)?,
+                phase: "verify".to_string(),
+                d_model,
+                d_conv,
+                num_k_heads,
+                head_k_dim,
+                num_v_heads,
+                head_v_dim,
+            };
+            let Some(node) = grids.by_keys.get(&key) else {
+                return Ok(None);
+            };
+            let value = engine_query(node, "verify", requests, draft_tokens, &|b, s| {
+                sol(label, b, s)
+            })?;
+            total.latency += value.latency;
+            total.energy += value.energy;
+        }
+        Ok(Some(total))
     }
 
     /// KDA (Kimi Delta Attention) latency for a layer instance. Same engine
@@ -999,7 +1231,7 @@ fn loaded<T>(table: Result<&T, AicError>) -> Result<Option<&T>, AicError> {
 /// One perf_interp engine query per phase, mirroring Python v2's
 /// `_query_mamba2_table` / `_query_gdn_table`:
 ///
-/// - context (and KDA's verify, which shares the 2-axis layout with
+/// - context (and the GDN and KDA verify, which share the 2-axis layout with
 ///   `seq_len = draft_tokens`): `axes=("batch", "seq_len")`, Grid RAW,
 ///   coords `(b, s)` — the same axis order as the Python record.
 /// - generation: `axes=("batch",)`, Grid RAW over the per-batch curve. The
@@ -1230,7 +1462,9 @@ fn load_gdn_parquet(sources: &[PerfSource]) -> Result<GdnGrids, AicError> {
             };
             // First-wins parity with Python `load_gdn_data`, extended across
             // shared-layer sources (earlier source wins): context leaves at
-            // `[batch][seq]`, generation leaves at `[batch]`.
+            // `[batch][seq]`, generation leaves at `[batch]`, and the SGLang
+            // target-verify rows at `[requests][draft_tokens]` (`seq_len`
+            // carries the verify width).
             source_rank.entry(key.clone()).or_insert(rank);
             let node = by_keys.entry(key).or_insert_with(Node::branch);
             let batch = row.u32(batch_size_col)?;
@@ -3700,5 +3934,401 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let absent = StateSpaceTable::new(tmp.path().to_path_buf(), "sglang", "0.5.14");
         assert!(!absent.kda_has_kernel("chunk_kda", "context").unwrap());
+    }
+
+    /// An SGLang 0.5.23 table on `sm_version` holding verify rows of the
+    /// Qwen3.8-Flash-Next TP-`tp` shard (d_model 2560, 16 key and 48 value
+    /// heads of 128 over `tp`, d_conv 4). Each row is
+    /// `(label, state dtype, requests, draft_tokens, latency)`, inserted in
+    /// order (first wins, as in `load_gdn_parquet`).
+    fn sglang_verify_table(
+        sm_version: u32,
+        tp: u32,
+        rows: &[(&str, &str, u32, u32, f64)],
+    ) -> StateSpaceTable {
+        let table = StateSpaceTable::with_sources(
+            PathBuf::from("test-data"),
+            "sglang",
+            "0.5.23",
+            Some(sm_version),
+            Some(180 << 30),
+            &SourceResolver::fixed(PerfDbSources::default()),
+        )
+        .expect("fixed-map resolution is infallible");
+        let mut by_keys: BTreeMap<GdnKey, Node> = BTreeMap::new();
+        let mut source_rank = BTreeMap::new();
+        for &(label, dtype, requests, draft_tokens, latency) in rows {
+            let key = GdnKey {
+                kernel_source: label.to_string(),
+                mamba_ssm_dtype: gdn_state_dtype_key(label, dtype).unwrap(),
+                phase: "verify".to_string(),
+                d_model: 2560,
+                d_conv: 4,
+                num_k_heads: 16 / tp,
+                head_k_dim: 128,
+                num_v_heads: 48 / tp,
+                head_v_dim: 128,
+            };
+            source_rank.insert(key.clone(), 0);
+            let node = by_keys.entry(key).or_insert_with(Node::branch);
+            insert_first_wins(
+                node,
+                &[requests, draft_tokens],
+                LeafValue::latency_only(latency),
+            );
+        }
+        let grids = GdnGrids {
+            by_keys: prepare_nodes(by_keys),
+            source_rank,
+        };
+        assert!(table.gdn.set(Ok(grids)).is_ok());
+        table
+    }
+
+    /// The verify selectors of one serving configuration:
+    /// `(decode lane, verify lane, ReplaySSM)`.
+    type VerifyFlags<'a> = (Option<&'a str>, Option<&'a str>, bool);
+
+    fn verify_kernels(
+        table: &StateSpaceTable,
+        kernel: &str,
+        dtype: &str,
+        (decode, verify, replayssm): VerifyFlags<'_>,
+        tp: u32,
+    ) -> Result<Option<GdnVerifyKernels>, AicError> {
+        table.gdn_verify_kernels(
+            kernel,
+            verify,
+            replayssm,
+            decode,
+            dtype,
+            16 / tp,
+            128,
+            48 / tp,
+            128,
+        )
+    }
+
+    fn query_verify(
+        table: &StateSpaceTable,
+        kernel: &str,
+        dtype: &str,
+        flags: VerifyFlags<'_>,
+        tp: u32,
+        requests: u32,
+        draft_tokens: u32,
+    ) -> Option<f64> {
+        let kernels = verify_kernels(table, kernel, dtype, flags, tp)
+            .unwrap()
+            .unwrap();
+        table
+            .query_gdn_verify(
+                kernels,
+                requests,
+                draft_tokens,
+                2560,
+                4,
+                16 / tp,
+                128,
+                48 / tp,
+                128,
+                dtype,
+                &|_, _, _| 1.0,
+            )
+            .unwrap()
+            .map(|v| v.latency)
+    }
+
+    #[test]
+    fn gdn_verify_lanes_resolve_the_qwen38_serving_configs() {
+        // SGLang v0.5.23 verify dispatch (collector `op_plans._sglang_gdn_dispatch`)
+        // for the Qwen3.8-Flash-Next serving flags of each deployment:
+        // `(system SM, state dtype, flags, TP, lane, recurrence labels)`.
+        const RECURRENCE: &str = "fused_sigmoid_gating_delta_rule_update";
+        let mtp = "flashinfer_gated_delta_rule_mtp";
+        let qkv_split = "fused_qkv_split_gdn_prefill";
+        let replay = "gdn_replayssm_spec_decode";
+        type Case<'a> = (
+            u32,
+            &'a str,
+            VerifyFlags<'a>,
+            u32,
+            GdnVerifyLane,
+            &'a [&'a str],
+        );
+        let cases: [Case<'_>; 8] = [
+            // B200: --linear-attn-decode-backend flashinfer, verify unset. The
+            // packed q/k/v width 2*2048 + 6144 = 10240 at TP1 exceeds 8192, so
+            // only TP2 (5120) copies q/k/v.
+            (
+                100,
+                "bfloat16",
+                (Some("flashinfer"), None, false),
+                1,
+                GdnVerifyLane::FlashInfer,
+                &[mtp],
+            ),
+            (
+                100,
+                "bfloat16",
+                (Some("flashinfer"), None, false),
+                2,
+                GdnVerifyLane::FlashInfer,
+                &[mtp, qkv_split],
+            ),
+            // B300 / GB300: ReplaySSM with --linear-attn-verify-backend triton.
+            (
+                103,
+                "bfloat16",
+                (None, Some("triton"), true),
+                1,
+                GdnVerifyLane::ReplaySsm,
+                &[replay],
+            ),
+            (
+                103,
+                "bfloat16",
+                (None, Some("triton"), true),
+                4,
+                GdnVerifyLane::ReplaySsm,
+                &[replay],
+            ),
+            // H200 TP2: ReplaySSM with a float32 state.
+            (
+                90,
+                "float32",
+                (None, None, true),
+                2,
+                GdnVerifyLane::ReplaySsm,
+                &[replay],
+            ),
+            // H200 TP4: no ReplaySSM; verify follows the FlashInfer decode lane,
+            // which SM90 serves with a float32 state (width 2560 <= 8192).
+            (
+                90,
+                "float32",
+                (Some("flashinfer"), None, false),
+                4,
+                GdnVerifyLane::FlashInfer,
+                &[mtp, qkv_split],
+            ),
+            // Unset everywhere: SM100 bf16 decodes, so verifies, on FlashInfer;
+            // an fp32 state stays on Triton.
+            (
+                100,
+                "bfloat16",
+                (None, None, false),
+                1,
+                GdnVerifyLane::FlashInfer,
+                &[mtp],
+            ),
+            (
+                100,
+                "float32",
+                (None, None, false),
+                1,
+                GdnVerifyLane::Triton,
+                &[RECURRENCE],
+            ),
+        ];
+        for (sm, dtype, flags, tp, lane, labels) in cases {
+            let table = sglang_verify_table(sm, tp, &[]);
+            let what = format!("SM{sm} {dtype} {flags:?} TP{tp}");
+            let recurrence = verify_kernels(&table, RECURRENCE, dtype, flags, tp)
+                .unwrap()
+                .unwrap();
+            assert_eq!(recurrence.lane, lane, "{what}");
+            assert_eq!(recurrence.labels().collect::<Vec<_>>(), labels, "{what}");
+            // The convolution op sums the fused projection split (head ratio 3)
+            // and the conv update on every lane.
+            let conv = verify_kernels(&table, "causal_conv1d_update", dtype, flags, tp)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                conv.labels().collect::<Vec<_>>(),
+                [
+                    "causal_conv1d_update",
+                    "fused_qkvzba_split_reshape_cat_contiguous"
+                ],
+                "{what}"
+            );
+            // Other kernels are not verify ops.
+            assert_eq!(
+                verify_kernels(&table, "chunk_gated_delta_rule", dtype, flags, tp).unwrap(),
+                None,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn gdn_verify_lane_edges_follow_sglang() {
+        let table = sglang_verify_table(100, 1, &[]);
+        // An explicit verify lane wins over the decode lane, ReplaySSM over both.
+        let lane = |sm: u32, dtype: &str, flags: VerifyFlags<'_>| {
+            table_on(sm)
+                .gdn_verify_lane(flags.1, flags.2, flags.0, dtype, 128, 128)
+                .map(|lane| lane.map(GdnVerifyLane::as_str))
+        };
+        fn table_on(sm: u32) -> StateSpaceTable {
+            sglang_verify_table(sm, 1, &[])
+        }
+        assert_eq!(
+            lane(100, "bfloat16", (Some("flashinfer"), Some("triton"), false)).unwrap(),
+            Some("triton")
+        );
+        assert_eq!(
+            lane(100, "bfloat16", (Some("triton"), Some("flashinfer"), true)).unwrap(),
+            Some("replayssm")
+        );
+        // FlashInfer has no target-verify kernel outside SM9/SM10: Triton runs.
+        assert_eq!(
+            lane(120, "bfloat16", (None, Some("flashinfer"), false)).unwrap(),
+            Some("triton")
+        );
+        // SGLang refuses a FlashInfer verify without a bfloat16 state on SM100+.
+        assert!(matches!(
+            lane(100, "float32", (None, Some("flashinfer"), false)),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        // Head ratio 6 runs the unfused split.
+        let conv = table
+            .gdn_verify_kernels(
+                "causal_conv1d_update",
+                None,
+                false,
+                None,
+                "bfloat16",
+                8,
+                128,
+                48,
+                128,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.split, Some("fix_query_key_value_ordering"));
+        // Other backends have no verify rows and no verify selectors.
+        let vllm = StateSpaceTable::new(PathBuf::from("test-data"), "vllm", "0.24.0");
+        assert_eq!(
+            vllm.gdn_verify_lane(None, false, None, "bfloat16", 128, 128)
+                .unwrap(),
+            None
+        );
+        for (verify, replayssm) in [(Some("triton"), false), (None, true)] {
+            assert!(matches!(
+                vllm.gdn_verify_lane(verify, replayssm, None, "bfloat16", 128, 128),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn gdn_verify_sums_the_lane_rows_on_the_requests_by_width_grid() {
+        const RECURRENCE: &str = "fused_sigmoid_gating_delta_rule_update";
+        let flashinfer = (None, None, false); // SM100 bf16 default lane
+        let rows = [
+            ("flashinfer_gated_delta_rule_mtp", "bfloat16", 8, 3, 7.0),
+            ("flashinfer_gated_delta_rule_mtp", "bfloat16", 8, 4, 8.0),
+            ("fused_qkv_split_gdn_prefill", "bfloat16", 8, 3, 1.0),
+            ("fused_qkv_split_gdn_prefill", "bfloat16", 8, 4, 1.5),
+            // Another lane's rows at the same shape are never read.
+            ("gdn_replayssm_spec_decode", "bfloat16", 8, 4, 90.0),
+            (
+                "fused_sigmoid_gating_delta_rule_update",
+                "bfloat16",
+                8,
+                4,
+                99.0,
+            ),
+            (
+                "fused_qkvzba_split_reshape_cat_contiguous",
+                "bfloat16",
+                8,
+                4,
+                3.0,
+            ),
+            (
+                "fused_qkvzba_split_reshape_cat_contiguous",
+                "float32",
+                8,
+                4,
+                30.0,
+            ),
+            // The conv update does not touch the state: its rows share one
+            // dtype-independent key and the first one wins.
+            ("causal_conv1d_update", "float32", 8, 4, 4.0),
+            ("causal_conv1d_update", "bfloat16", 8, 4, 4.5),
+        ];
+        let table = sglang_verify_table(100, 2, &rows);
+        // The width is a grid axis: width 3 and width 4 read their own rows.
+        assert_eq!(
+            query_verify(&table, RECURRENCE, "bfloat16", flashinfer, 2, 8, 4),
+            Some(8.0 + 1.5)
+        );
+        assert_eq!(
+            query_verify(&table, RECURRENCE, "bfloat16", flashinfer, 2, 8, 3),
+            Some(7.0 + 1.0)
+        );
+        assert_eq!(
+            query_verify(
+                &table,
+                "causal_conv1d_update",
+                "bfloat16",
+                flashinfer,
+                2,
+                8,
+                4
+            ),
+            Some(3.0 + 4.0)
+        );
+        // A width a label's grid does not hold is held at the nearest measured
+        // utilization over that label's SOL (a constant 1.0 here), like every
+        // other grid axis.
+        assert_eq!(
+            query_verify(
+                &table,
+                "causal_conv1d_update",
+                "bfloat16",
+                flashinfer,
+                2,
+                8,
+                3
+            ),
+            Some(3.0 + 4.0)
+        );
+        // A label of the sum without rows for the shape misses the whole op
+        // instead of pricing a partial layer.
+        let without_split: Vec<_> = rows
+            .iter()
+            .filter(|row| row.0 != "fused_qkvzba_split_reshape_cat_contiguous")
+            .copied()
+            .collect();
+        let no_split = sglang_verify_table(100, 2, &without_split);
+        assert_eq!(
+            query_verify(
+                &no_split,
+                "causal_conv1d_update",
+                "bfloat16",
+                flashinfer,
+                2,
+                8,
+                4
+            ),
+            None
+        );
+        assert_eq!(
+            query_verify(&no_split, RECURRENCE, "bfloat16", flashinfer, 2, 8, 4),
+            Some(8.0 + 1.5)
+        );
+        // ReplaySSM reads its own label at the op's state dtype only.
+        let replay = (None, None, true);
+        assert_eq!(
+            query_verify(&table, RECURRENCE, "bfloat16", replay, 2, 8, 4),
+            Some(90.0)
+        );
+        assert_eq!(
+            query_verify(&table, RECURRENCE, "float32", replay, 2, 8, 4),
+            None
+        );
     }
 }

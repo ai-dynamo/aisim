@@ -65,7 +65,10 @@ With `nextn > 0` the generation graph adds the MTP head explicitly instead of
 Qwen3.5's uniform `(nextn + L) / L` scaling. Each speculative round prices:
 
 - the target layers at the engine's verify width `batch * (nextn + 1)`, their
-  MoE with the [verify routing](#moe-routing-of-the-verify-forward);
+  MoE with the [verify routing](#moe-routing-of-the-verify-forward). The
+  GDN layers price SGLang's target-verify kernels from the `gdn_perf.parquet`
+  verify rows at `batch` requests of `nextn + 1` tokens (see
+  [GDN verification](#gdn-verification));
 - one draft extend of the MTP layer (input fusion, hyper-connections, a QSA
   layer that runs the indexer, the MoE block) at the verify width, with LM-head
   logits for one token per request;
@@ -156,6 +159,33 @@ example B200 TP4 or the FP8 checkpoint on Blackwell. `SOL` is unchanged: the
 distribution does not enter the MoE roofline. `EMPIRICAL` estimates from the
 utilization of the `zipf_1.04` rows.
 
+## GDN verification
+
+SGLang verifies the drafts with one TARGET_VERIFY forward over `nextn + 1`
+tokens per request. Its GDN layers do not run the decode kernels: each layer
+splits the projections (`fused_qkvzba_split_reshape_cat_contiguous`), updates
+the convolution over the draft tokens (`causal_conv1d_update`) and runs the
+recurrence of the verify lane. The GDN convolution and recurrence operations of
+the MTP decode graph are therefore verify operations that sum those rows, as
+the [linear-attention kernel lanes](../configuration.md#linear-attention-kernel-lanes)
+describe. The serving configurations resolve as follows:
+
+| System | TP | State | Serving flags | Verify recurrence |
+| --- | --- | --- | --- | --- |
+| `b200_sxm` | 1, 2 | BF16 | `--linear-attn-decode-backend flashinfer` | `flashinfer_gated_delta_rule_mtp` (TP2 adds `fused_qkv_split_gdn_prefill`) |
+| `b300_sxm`, `gb300` | 1, 4 | BF16 | `--enable-linear-replayssm-spec --linear-attn-verify-backend triton` | `gdn_replayssm_spec_decode` |
+| `h200_sxm` | 2 | FP32 | `--enable-linear-replayssm-spec` | `gdn_replayssm_spec_decode` |
+| `h200_sxm` | 4 | FP32 | `--linear-attn-decode-backend flashinfer` | `flashinfer_gated_delta_rule_mtp` and `fused_qkv_split_gdn_prefill` |
+
+Set `linear_attention_decode_backend`, `linear_attention_verify_backend` and
+`linear_attention_replayssm_spec` to match. Rows exist for SGLang 0.5.23 on these
+four systems, at 1-64 requests (SGLang's speculative CUDA-graph batch sizes),
+widths 3 and 4 (`nextn` 2 and 3) and 16, 8 and 4 key heads (TP1, TP2, TP4). Other
+batches and widths are interpolated or held at the nearest measured utilization.
+A shape or lane without verify rows keeps the decode pricing, reported as
+`estimated`. The ReplaySSM state commit after the verify forward and the gated
+RMSNorm are not priced.
+
 ## Prefill host floor
 
 SGLang runs an MTP prefill (target extend and draft prefill) as a breakable
@@ -224,8 +254,7 @@ are resident.
   `linear_attention_decode_backend`.
 - `--linear-attn-verify-backend` and `--enable-linear-replayssm-spec` map to
   `linear_attention_verify_backend` and `linear_attention_replayssm_spec`,
-  which are carried and rendered but not yet priced: GDN verification uses the
-  decode lane and the recurrent verify.
-- QSA and GDN verification are priced as `nextn + 1` decode tokens per request;
-  their shared-KV verify kernels have no width channel.
+  which select the [GDN verification](#gdn-verification) lane.
+- QSA verification is priced as `nextn + 1` decode tokens per request; its
+  shared-KV verify kernel has no width channel.
 - Accuracy has not been measured.

@@ -119,10 +119,14 @@ pub struct GdnOp {
     pub name: String,
     pub scale_factor: f64,
     /// GDN kernel name. Context uses `causal_conv1d_fn` and
-    /// `chunk_gated_delta_rule`; generation uses `causal_conv1d_update`
-    /// and `fused_sigmoid_gating_delta_rule_update`.
+    /// `chunk_gated_delta_rule`; generation and verify use
+    /// `causal_conv1d_update` and `fused_sigmoid_gating_delta_rule_update`.
     pub kernel_source: String,
-    pub phase: String, // "context" | "generation" (matches Python; SOL branch keys on phase == "context")
+    /// "context" | "generation" | "verify". A verify op is an SGLang MTP
+    /// target-verify layer: the engine hands it the generation batch scaled
+    /// by `draft_tokens`, and it reads the verify rows of its lane (see
+    /// [`GdnOp::query`]).
+    pub phase: String,
     pub d_model: u32,
     pub d_conv: u32,
     pub num_k_heads: u32,
@@ -139,10 +143,22 @@ pub struct GdnOp {
     pub mamba_ssm_dtype: String,
     /// Explicit SGLang kernel lane of this op's phase (`"triton"` or
     /// `"flashinfer"`): the engine-wide `linear_attention_prefill_backend`
-    /// on context ops, `linear_attention_decode_backend` on generation ops.
-    /// `None` resolves SGLang's own default (`StateSpaceTable::gdn_lane`).
+    /// on context ops, `linear_attention_decode_backend` on generation and
+    /// verify ops (an unset verify lane follows the decode lane). `None`
+    /// resolves SGLang's own default (`StateSpaceTable::gdn_lane`).
     #[serde(default)]
     pub linear_attention_backend: Option<String>,
+    /// Verify width of a verify op (`nextn + 1` tokens per request); 0 on
+    /// context and generation ops.
+    #[serde(default)]
+    pub draft_tokens: u32,
+    /// The engine-wide `linear_attention_verify_backend` on a verify op;
+    /// `None` follows the decode lane (`StateSpaceTable::gdn_verify_lane`).
+    #[serde(default)]
+    pub linear_attention_verify_backend: Option<String>,
+    /// The engine-wide `linear_attention_replayssm_spec` on a verify op.
+    #[serde(default)]
+    pub linear_attention_replayssm_spec: bool,
 }
 
 fn default_mamba_ssm_dtype() -> String {
@@ -159,9 +175,52 @@ impl GdnOp {
         }
     }
 
+    /// The phase whose SGLang lane selector `linear_attention_backend` holds:
+    /// a verify op carries the decode lane and falls back to decode rows.
+    pub fn lane_phase(&self) -> &str {
+        if self.phase == "verify" {
+            "generation"
+        } else {
+            &self.phase
+        }
+    }
+
+    /// The verify rows this verify op sums on its resolved SGLang lane
+    /// (`StateSpaceTable::gdn_verify_kernels`); `None` on other backends.
+    pub fn verify_kernels(
+        &self,
+        db: &PerfDatabase,
+    ) -> Result<Option<crate::perf_database::state_space::GdnVerifyKernels>, AicError> {
+        db.state_space.gdn_verify_kernels(
+            &self.kernel_source,
+            self.linear_attention_verify_backend.as_deref(),
+            self.linear_attention_replayssm_spec,
+            self.linear_attention_backend.as_deref(),
+            &self.mamba_ssm_dtype,
+            self.num_k_heads,
+            self.head_k_dim,
+            self.num_v_heads,
+            self.head_v_dim,
+        )
+    }
+
     pub fn query(
         &self,
         db: &PerfDatabase,
+        batch_size: u32,
+        seq_len: u32,
+    ) -> Result<PerformanceResult, AicError> {
+        if self.phase == "verify" {
+            return self.query_verify(db, batch_size, seq_len);
+        }
+        self.query_phase(db, &self.phase, batch_size, seq_len)
+    }
+
+    /// The context or generation pricing of this op's kernel at `phase`.
+    fn query_phase(
+        &self,
+        db: &PerfDatabase,
+        phase: &str,
         batch_size: u32,
         seq_len: u32,
     ) -> Result<PerformanceResult, AicError> {
@@ -173,7 +232,7 @@ impl GdnOp {
             db.database_mode,
             DatabaseMode::Sol | DatabaseMode::SolFull | DatabaseMode::Empirical
         ) {
-            let latency = self.sol_latency_ms(db, batch_size as f64, seq_len as f64);
+            let latency = self.sol_latency_ms_at(db, phase, batch_size as f64, seq_len as f64);
             return Ok(PerformanceResult::new(latency, Source::Sol)
                 .clamp_non_negative()
                 .scaled(self.scale_factor));
@@ -185,7 +244,7 @@ impl GdnOp {
         // beyond-range util-hold (mirrors Python's engine record sol_fn).
         match db.state_space.query_gdn(
             &self.kernel_source,
-            &self.phase,
+            phase,
             batch_size,
             seq_len,
             self.d_model,
@@ -196,7 +255,7 @@ impl GdnOp {
             self.head_v_dim,
             &self.mamba_ssm_dtype,
             self.linear_attention_backend.as_deref(),
-            &|b, s| self.sol_latency_ms(db, b, s),
+            &|b, s| self.sol_latency_ms_at(db, phase, b, s),
         ) {
             Ok(Some(value)) => {
                 Ok(
@@ -206,7 +265,7 @@ impl GdnOp {
                 )
             }
             Ok(None) | Err(AicError::PerfDatabase(_)) => {
-                let latency = self.sol_latency_ms(db, batch_size as f64, seq_len as f64);
+                let latency = self.sol_latency_ms_at(db, phase, batch_size as f64, seq_len as f64);
                 Ok(PerformanceResult::new(latency, Source::Sol)
                     .clamp_non_negative()
                     .scaled(self.scale_factor))
@@ -215,11 +274,159 @@ impl GdnOp {
         }
     }
 
+    /// An MTP target-verify layer. The engine prices the generation phase at
+    /// `requests * draft_tokens` (`batch * (nextn + 1)`); the verify rows are
+    /// keyed by `(requests, draft_tokens)`, so the batch is divided back down
+    /// (ties to even, as `KdaOp::effective_coords` does). `seq_len`, the KV
+    /// position, does not enter the verify rows.
+    ///
+    /// SILICON and HYBRID sum the verify rows of the resolved lane
+    /// ([`Self::verify_kernels`]). When any of them is missing for this shape,
+    /// or on a backend without verify rows, the op is priced as before verify
+    /// rows existed: the generation rows of its kernel at the scaled batch on
+    /// the decode lane, reported `estimated` because decode rows stand in for
+    /// the verify kernels (a decode-row miss stays `sol`). No verify value is
+    /// synthesized. SOL and EMPIRICAL price the verify byte model of the
+    /// resolved kernels, or the generation one where no lane resolves.
+    fn query_verify(
+        &self,
+        db: &PerfDatabase,
+        batch_size: u32,
+        seq_len: u32,
+    ) -> Result<PerformanceResult, AicError> {
+        if self.draft_tokens == 0 {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "GDN verify operation {:?} needs draft_tokens > 0",
+                self.name
+            )));
+        }
+        let width = self.draft_tokens;
+        let requests = (batch_size as f64 / width as f64)
+            .round_ties_even()
+            .max(1.0) as u32;
+        let sol = |label: &str, b: f64, s: f64| self.verify_sol_latency_ms(db, label, b, s);
+        let sol_mode = matches!(
+            db.database_mode,
+            DatabaseMode::Sol | DatabaseMode::SolFull | DatabaseMode::Empirical
+        );
+        match self.verify_kernels(db)? {
+            Some(kernels) if sol_mode => {
+                let latency = kernels
+                    .labels()
+                    .map(|label| sol(label, requests as f64, width as f64))
+                    .sum();
+                return Ok(PerformanceResult::new(latency, Source::Sol)
+                    .clamp_non_negative()
+                    .scaled(self.scale_factor));
+            }
+            Some(kernels) => match db.state_space.query_gdn_verify(
+                kernels,
+                requests,
+                width,
+                self.d_model,
+                self.d_conv,
+                self.num_k_heads,
+                self.head_k_dim,
+                self.num_v_heads,
+                self.head_v_dim,
+                &self.mamba_ssm_dtype,
+                &sol,
+            ) {
+                Ok(Some(value)) => {
+                    return Ok(PerformanceResult::with_energy(
+                        value.latency,
+                        value.energy,
+                        Source::Silicon,
+                    )
+                    .clamp_non_negative()
+                    .scaled(self.scale_factor));
+                }
+                Ok(None) | Err(AicError::PerfDatabase(_)) => {}
+                Err(other) => return Err(other),
+            },
+            None => {}
+        }
+        let mut fallback = self.query_phase(db, "generation", batch_size, seq_len)?;
+        if fallback.source == Source::Silicon {
+            fallback.source = Source::Estimated;
+        }
+        Ok(fallback)
+    }
+
+    /// Memory-bound byte model of one verify row's kernel `label` at
+    /// `requests` requests of `draft_tokens` tokens (`x = requests *
+    /// draft_tokens`), over GPU memory bandwidth. Activations are BF16 (2 B);
+    /// the recurrent state `S = num_v_heads * head_k_dim * head_v_dim`
+    /// elements of the op's state dtype. `K = num_k_heads * head_k_dim`,
+    /// `V = num_v_heads * head_v_dim`, `C = 2K + V` the packed q/k/v width.
+    ///
+    /// - `causal_conv1d_update`: the decode convolution's bytes over `x`
+    ///   tokens (`x C (d_conv + 1) 2` read, `x C 2` written).
+    /// - the projection splits: each token's `[q|k|v|z]` and `[b|a]`
+    ///   (`C + V + 2 num_v_heads` elements) read and written once.
+    /// - `fused_qkv_split_gdn_prefill`: `x C` elements read and written.
+    /// - the Triton and FlashInfer recurrences: q/k/v of `x` tokens and each
+    ///   request's committed state read; the output of `x` tokens and one
+    ///   intermediate state per token written (the per-draft state buffer).
+    /// - `gdn_replayssm_spec_decode`: q/k/v and the committed state read as
+    ///   above; the output and each token's ring entries written (`d` and raw
+    ///   `v`, `V` each; `k` and raw `k`, `K` each, in BF16; the gate `g`,
+    ///   `num_v_heads` float32) instead of per-token states.
+    fn verify_sol_latency_ms(
+        &self,
+        db: &PerfDatabase,
+        label: &str,
+        requests: f64,
+        draft_tokens: f64,
+    ) -> f64 {
+        let mem_bw = db.system_spec.gpu.mem_bw.max(1.0);
+        self.verify_sol_bytes(label, requests, draft_tokens) / mem_bw * 1000.0
+    }
+
+    fn verify_sol_bytes(&self, label: &str, requests: f64, draft_tokens: f64) -> f64 {
+        let x = requests * draft_tokens.max(1.0);
+        let nv = self.num_v_heads as f64;
+        let k = self.num_k_heads as f64 * self.head_k_dim as f64;
+        let v = nv * self.head_v_dim as f64;
+        let c = 2.0 * k + v;
+        let state =
+            nv * self.head_k_dim as f64 * self.head_v_dim as f64 * self.state_element_bytes();
+        let d_conv = self.d_conv as f64;
+        let (read, write) = match label {
+            "causal_conv1d_update" => (x * c * (d_conv + 1.0) * 2.0, x * c * 2.0),
+            "fused_qkvzba_split_reshape_cat_contiguous" | "fix_query_key_value_ordering" => {
+                let elements = x * (c + v + 2.0 * nv);
+                (elements * 2.0, elements * 2.0)
+            }
+            "fused_qkv_split_gdn_prefill" => (x * c * 2.0, x * c * 2.0),
+            "fused_sigmoid_gating_delta_rule_update" | "flashinfer_gated_delta_rule_mtp" => {
+                (x * c * 2.0 + requests * state, x * v * 2.0 + x * state)
+            }
+            "gdn_replayssm_spec_decode" => (
+                x * c * 2.0 + requests * state,
+                x * v * 2.0 + x * (2.0 * v + 2.0 * k) * 2.0 + x * nv * 4.0,
+            ),
+            _ => (x * self.d_model as f64 * 2.0, x * self.d_model as f64 * 2.0),
+        };
+        read + write
+    }
+
+    #[cfg(test)]
+    fn sol_latency_ms(&self, db: &PerfDatabase, batch_size: f64, seq_len: f64) -> f64 {
+        self.sol_latency_ms_at(db, &self.phase, batch_size, seq_len)
+    }
+
     /// Mirrors Python `GDNKernel.get_sol()`. Per-kernel byte-count formula
     /// divided by GPU memory bandwidth. `f64` coordinates because the
     /// perf_interp engine evaluates SOL at blended/snapped anchor points.
-    fn sol_latency_ms(&self, db: &PerfDatabase, batch_size: f64, seq_len: f64) -> f64 {
-        let x = if self.phase == "context" && seq_len > 0.0 {
+    fn sol_latency_ms_at(
+        &self,
+        db: &PerfDatabase,
+        phase: &str,
+        batch_size: f64,
+        seq_len: f64,
+    ) -> f64 {
+        let x = if phase == "context" && seq_len > 0.0 {
             batch_size * seq_len
         } else {
             batch_size
@@ -617,6 +824,9 @@ mod tests {
             head_v_dim: 128,
             mamba_ssm_dtype: "bfloat16".into(),
             linear_attention_backend: None,
+            draft_tokens: 0,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
         };
 
         let sol_us = op.sol_latency_ms(&db, 128.0, 0.0) * 1000.0;
@@ -644,6 +854,9 @@ mod tests {
             head_v_dim: 1,
             mamba_ssm_dtype: dtype.into(),
             linear_attention_backend: None,
+            draft_tokens: 0,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
         };
 
         // Context at (b=1,s=64): activation + chunk terms are 260 bytes;
@@ -1070,6 +1283,9 @@ mod tests {
             head_v_dim: 64,
             mamba_ssm_dtype: "float32".into(),
             linear_attention_backend: None,
+            draft_tokens: 0,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
         };
         let context = op("causal_conv1d_fn", "context");
         let decode = op("fused_sigmoid_gating_delta_rule_update", "generation");
@@ -1388,6 +1604,313 @@ mod tests {
                 (rec_sol.latency_ms - rec_want).abs() <= 1e-12 * rec_want,
                 "{mode:?}"
             );
+        }
+    }
+
+    /// A GDN op of the Qwen3.8-Flash-Next TP-`tp` shard (d_model 2560, 16 key
+    /// and 48 value heads of 128 over `tp`, d_conv 4) with a BF16 state.
+    fn qwen38_gdn(kernel_source: &str, phase: &str, tp: u32) -> GdnOp {
+        GdnOp {
+            name: format!("{phase}_gdn"),
+            scale_factor: 2.0,
+            kernel_source: kernel_source.into(),
+            phase: phase.into(),
+            d_model: 2560,
+            d_conv: 4,
+            num_k_heads: 16 / tp,
+            head_k_dim: 128,
+            num_v_heads: 48 / tp,
+            head_v_dim: 128,
+            mamba_ssm_dtype: "bfloat16".into(),
+            linear_attention_backend: None,
+            draft_tokens: if phase == "verify" { 4 } else { 0 },
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+        }
+    }
+
+    /// SGLang MTP target-verify GDN ops (`nextn` 3, width 4) on an SM100
+    /// fixture whose BF16 state defaults the decode, and so the verify, lane to
+    /// FlashInfer. The engine hands them the generation batch `8 * 4 = 32`.
+    ///
+    /// Fixture (TP2 shard, scale_factor 2): verify rows at 8 requests x 4
+    /// tokens, `flashinfer_gated_delta_rule_mtp` 8 us and
+    /// `fused_qkv_split_gdn_prefill` 1.5 us (packed width 2*1024 + 3072 = 5120
+    /// <= 8192), `fused_qkvzba_split_reshape_cat_contiguous` 3 us and
+    /// `causal_conv1d_update` 4 us; decode rows at batch 32 for the FlashInfer
+    /// recurrence (20 us) and SGLang's fused decode convolution (10 us).
+    ///
+    /// SOL: x = 32 tokens, C = 2K + V = 5120, V = 3072, 24 value heads, BF16
+    /// state 24 * 128 * 128 * 2 = 786_432 B per request:
+    /// - recurrence: mtp read 32*5120*2 + 8*786_432 = 6_619_136, write
+    ///   32*3072*2 + 32*786_432 = 25_362_432; q/k/v split 2 * 32*5120*2 =
+    ///   655_360; total 32_636_928 B;
+    /// - ReplaySSM: read 6_619_136, write 32*3072*2 + 32*(6144 + 2048)*2 +
+    ///   32*24*4 = 723_968; total 7_343_104 B;
+    /// - convolution: conv 32*5120*5*2 + 32*5120*2 = 1_966_080, split
+    ///   4 * 32*(5120 + 3072 + 48) = 1_054_720; total 3_020_800 B;
+    ///
+    /// each over the fixture's 7.7e12 B/s, times scale_factor 2.
+    #[test]
+    fn gdn_verify_ops_sum_lane_rows_and_fall_back_to_decode_rows() {
+        use crate::common::enums::TransferPolicy;
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+        let root = tempfile::tempdir().expect("tmpdir");
+        write_energy_systems_root(root.path());
+        let data = root.path().join("data/sglang/0.5.23");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        write_parquet(
+            &data.join("gdn_perf.parquet"),
+            &[
+                Col::Str(
+                    "kernel_source",
+                    vec![
+                        "flashinfer_gated_delta_rule_mtp",
+                        "fused_qkv_split_gdn_prefill",
+                        "fused_qkvzba_split_reshape_cat_contiguous",
+                        "causal_conv1d_update",
+                        "flashinfer_gated_delta_rule_decode",
+                        "fused_qkvzba_causal_conv1d_update_contiguous",
+                    ],
+                ),
+                Col::Str(
+                    "phase",
+                    vec![
+                        "verify",
+                        "verify",
+                        "verify",
+                        "verify",
+                        "generation",
+                        "generation",
+                    ],
+                ),
+                Col::I64("batch_size", vec![8, 8, 8, 8, 32, 32]),
+                Col::I64("seq_len", vec![4, 4, 4, 4, 1, 1]),
+                Col::I64("d_model", vec![2560; 6]),
+                Col::I64("d_conv", vec![4; 6]),
+                Col::I64("num_k_heads", vec![8; 6]),
+                Col::I64("head_k_dim", vec![128; 6]),
+                Col::I64("num_v_heads", vec![24; 6]),
+                Col::I64("head_v_dim", vec![128; 6]),
+                Col::F64("latency", vec![0.008, 0.0015, 0.003, 0.004, 0.02, 0.01]),
+                Col::Str("mamba_ssm_dtype", vec!["bfloat16"; 6]),
+            ],
+        );
+        let recurrence = qwen38_gdn("fused_sigmoid_gating_delta_rule_update", "verify", 2);
+        let conv = qwen38_gdn("causal_conv1d_update", "verify", 2);
+        let replay = |op: &GdnOp| GdnOp {
+            linear_attention_replayssm_spec: true,
+            ..op.clone()
+        };
+        let fp32 = |op: &GdnOp| GdnOp {
+            mamba_ssm_dtype: "float32".into(),
+            ..op.clone()
+        };
+        let decode = |op: &GdnOp| GdnOp {
+            phase: "generation".into(),
+            draft_tokens: 0,
+            ..op.clone()
+        };
+        let sol_ms = |bytes: f64| bytes / 7.7e12 * 1000.0 * 2.0;
+        let close = |got: f64, want: f64| (got - want).abs() <= 1e-12 * want.abs().max(1e-12);
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+            DatabaseMode::Sol,
+            DatabaseMode::SolFull,
+        ] {
+            let db = PerfDatabase::load(root.path(), "testsys", "sglang", "0.5.23")
+                .expect("load")
+                .with_mode(mode, TransferPolicy::ALL);
+            // 8 requests x 4 tokens; the KV position does not enter verify.
+            let query = |op: &GdnOp| op.query(&db, 32, 4097).unwrap();
+            let (rec, cv) = (query(&recurrence), query(&conv));
+            if matches!(mode, DatabaseMode::Silicon | DatabaseMode::Hybrid) {
+                assert_eq!(rec.source, Source::Silicon, "{mode:?}");
+                assert!(close(rec.latency_ms, 2.0 * (0.008 + 0.0015)), "{mode:?}");
+                assert_eq!(cv.source, Source::Silicon, "{mode:?}");
+                assert!(close(cv.latency_ms, 2.0 * (0.004 + 0.003)), "{mode:?}");
+                // No ReplaySSM rows for the recurrence and no float32 split
+                // rows for the convolution: each op prices exactly its decode
+                // pricing at the scaled batch (FlashInfer decode 20 us, the
+                // dtype-independent fused decode convolution 10 us), reported
+                // estimated.
+                for op in [replay(&recurrence), fp32(&conv)] {
+                    let fallback = query(&op);
+                    let generation = query(&decode(&op));
+                    assert_eq!(generation.source, Source::Silicon, "{mode:?}");
+                    assert_eq!(fallback.source, Source::Estimated, "{mode:?}");
+                    assert_eq!(fallback.latency_ms, generation.latency_ms, "{mode:?}");
+                }
+                assert_eq!(query(&decode(&recurrence)).latency_ms, 2.0 * 0.02);
+                assert_eq!(query(&decode(&fp32(&conv))).latency_ms, 2.0 * 0.01);
+            } else {
+                assert_eq!((rec.source, cv.source), (Source::Sol, Source::Sol));
+                assert!(close(rec.latency_ms, sol_ms(32_636_928.0)), "{mode:?}");
+                assert!(close(cv.latency_ms, sol_ms(3_020_800.0)), "{mode:?}");
+                let replay_sol = query(&replay(&recurrence));
+                assert_eq!(replay_sol.source, Source::Sol);
+                assert!(
+                    close(replay_sol.latency_ms, sol_ms(7_343_104.0)),
+                    "{mode:?}"
+                );
+            }
+            // A decode op prices the same whatever verify fields it carries.
+            for op in [&recurrence, &conv] {
+                let plain = decode(op);
+                let flagged = GdnOp {
+                    draft_tokens: 4,
+                    linear_attention_verify_backend: Some("triton".into()),
+                    linear_attention_replayssm_spec: true,
+                    ..plain.clone()
+                };
+                assert_eq!(query(&plain), query(&flagged), "{mode:?}");
+            }
+            // A verify op without a width is a configuration error.
+            let widthless = GdnOp {
+                draft_tokens: 0,
+                ..recurrence.clone()
+            };
+            assert!(matches!(
+                widthless.query(&db, 32, 4097),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
+    }
+
+    /// The pinned SGLang 0.5.23 verify rows (ai-dynamo/aisim-data
+    /// a395fc63d0aeec25a6608bbb5ade98af1b0d1dc9, `gdn_perf.parquet`) price the
+    /// Qwen3.8-Flash-Next serving lanes at 8 requests x 4 tokens. Expected
+    /// values are the rows themselves (ms), read from the parquet: the
+    /// recurrence op sums its lane's recurrence and, on FlashInfer up to a
+    /// packed width of 8192 (TP >= 2), `fused_qkv_split_gdn_prefill`; the
+    /// convolution op sums `fused_qkvzba_split_reshape_cat_contiguous` and the
+    /// first `causal_conv1d_update` row of that cell (the float32 case's, which
+    /// the dtype-independent conv key keeps).
+    #[test]
+    fn gdn_verify_reads_the_pinned_qwen38_rows_of_each_serving_config() {
+        // (system, TP, state, decode lane, verify lane, ReplaySSM,
+        //  recurrence rows, convolution rows)
+        type Case = (
+            &'static str,
+            u32,
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            &'static [f64],
+            &'static [f64],
+        );
+        let cases: [Case; 8] = [
+            (
+                "b200_sxm",
+                1,
+                "bfloat16",
+                Some("flashinfer"),
+                None,
+                false,
+                &[0.014075520038604735],
+                &[0.005192000269889831, 0.0031555199623107912],
+            ),
+            (
+                "b200_sxm",
+                2,
+                "bfloat16",
+                Some("flashinfer"),
+                None,
+                false,
+                &[0.008446400165557862, 0.0014764800667762755],
+                &[0.003727680146694183, 0.0033046400547027586],
+            ),
+            (
+                "b300_sxm",
+                1,
+                "bfloat16",
+                None,
+                Some("triton"),
+                true,
+                &[0.007605119943618774],
+                &[0.00495519995689392, 0.0031088000535964963],
+            ),
+            (
+                "b300_sxm",
+                4,
+                "bfloat16",
+                None,
+                Some("triton"),
+                true,
+                &[0.005752320289611816],
+                &[0.002912319898605347, 0.002916159927845001],
+            ),
+            (
+                "gb300",
+                1,
+                "bfloat16",
+                None,
+                Some("triton"),
+                true,
+                &[0.007450559735298156],
+                &[0.004780479967594146, 0.0034720000624656674],
+            ),
+            (
+                "gb300",
+                4,
+                "bfloat16",
+                None,
+                Some("triton"),
+                true,
+                &[0.005620480179786682],
+                &[0.0030121600627899168, 0.002980799973011017],
+            ),
+            (
+                "h200_sxm",
+                2,
+                "float32",
+                None,
+                None,
+                true,
+                &[0.010757440328598022],
+                &[0.00413919985294342, 0.002919999957084656],
+            ),
+            (
+                "h200_sxm",
+                4,
+                "float32",
+                Some("flashinfer"),
+                None,
+                false,
+                &[0.010542080402374268, 0.0011657600104808808],
+                &[0.002798720002174377, 0.003032639920711517],
+            ),
+        ];
+        let systems_root = crate::test_systems::path("");
+        for (system, tp, dtype, decode, verify, replayssm, recurrence, conv) in cases {
+            let db = PerfDatabase::load(&systems_root, system, "sglang", "0.5.23")
+                .expect("pinned SGLang 0.5.23 data must load");
+            for (kernel, rows) in [
+                ("fused_sigmoid_gating_delta_rule_update", recurrence),
+                ("causal_conv1d_update", conv),
+            ] {
+                let op = GdnOp {
+                    scale_factor: 1.0,
+                    mamba_ssm_dtype: dtype.into(),
+                    linear_attention_backend: decode.map(str::to_owned),
+                    linear_attention_verify_backend: verify.map(str::to_owned),
+                    linear_attention_replayssm_spec: replayssm,
+                    ..qwen38_gdn(kernel, "verify", tp)
+                };
+                let got = op.query(&db, 32, 4097).unwrap();
+                let want: f64 = rows.iter().sum();
+                assert_eq!(got.source, Source::Silicon, "{system} TP{tp} {kernel}");
+                assert!(
+                    (got.latency_ms - want).abs() <= 1e-12 * want,
+                    "{system} TP{tp} {kernel}: {} vs {want}",
+                    got.latency_ms
+                );
+            }
         }
     }
 }

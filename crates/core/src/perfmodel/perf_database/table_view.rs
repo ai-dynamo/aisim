@@ -859,7 +859,8 @@ fn view_gdn_like(
 
 /// `operations/mamba.py::load_gdn_data` — model key
 /// `(d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv)`;
-/// only "context" is 2-D; decode kernel names alias-normalized.
+/// "context" and the SGLang target-verify rows (`seq_len` carries the
+/// draft-token count) are 2-D; decode kernel names alias-normalized.
 pub fn view_gdn(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
     view_gdn_like(
         sources,
@@ -871,7 +872,7 @@ pub fn view_gdn(sources: &[PerfSource]) -> Result<Option<ViewNode>, AicError> {
             "head_v_dim",
             "d_conv",
         ],
-        &["context"],
+        &["context", "verify"],
         true,
     )
 }

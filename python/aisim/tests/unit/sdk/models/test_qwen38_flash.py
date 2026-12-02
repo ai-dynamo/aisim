@@ -172,12 +172,12 @@ def test_gdn_lanes_survive_the_qwen38_graph_rewrite(checkpoint):
     """The QSA/HC/PLE rewrite keeps Qwen3.5's GDN ops and their SGLang lanes."""
 
     def gdn_lanes(model):
-        lanes = {"context": [], "generation": []}
+        lanes = {}
 
         def walk(spec):
             if isinstance(spec, dict):
                 if isinstance(spec.get("Gdn"), dict):
-                    lanes[spec["Gdn"]["phase"]].append(spec["Gdn"]["linear_attention_backend"])
+                    lanes.setdefault(spec["Gdn"]["phase"], []).append(spec["Gdn"]["linear_attention_backend"])
                 for child in spec.values():
                     walk(child)
             elif isinstance(spec, list):
@@ -197,8 +197,123 @@ def test_gdn_lanes_survive_the_qwen38_graph_rewrite(checkpoint):
             linear_attention_decode_backend="triton",
         )
     )
-    assert lanes == {"context": ["flashinfer", "flashinfer"], "generation": ["triton", "triton"]}
+    # With MTP the decode GDN kernels are target-verify ops that keep the decode lane.
+    assert lanes == {"context": ["flashinfer", "flashinfer"], "verify": ["triton", "triton"]}
     assert gdn_lanes(build(path, tp=2)) == {"context": [None, None], "generation": [None, None]}
+
+
+def _gdn_specs(ops):
+    return {spec["Gdn"]["name"]: spec["Gdn"] for spec in _specs(ops) if "Gdn" in spec}
+
+
+def test_mtp_target_verify_gdn_ops_carry_the_width_and_verify_lane(checkpoint):
+    """With MTP the target's decode GDN kernels become SGLang target-verify ops at
+    nextn + 1 tokens per request with the verify selectors; prefill, the draft and a
+    graph without MTP keep their ops."""
+    import pickle
+
+    path = checkpoint()
+    plain = build(path, tp=2)
+    mtp = build(
+        path,
+        tp=2,
+        nextn=3,
+        linear_attention_decode_backend="flashinfer",
+        linear_attention_verify_backend="triton",
+        linear_attention_replayssm_spec=True,
+    )
+    decode = _gdn_specs(plain.generation_ops)
+    verify = _gdn_specs(mtp.generation_ops)
+    assert set(decode) == set(verify) == {"generation_gdn_conv1d", "generation_gdn_recurrence"}
+    for name, op in verify.items():
+        assert op == dict(
+            decode[name],
+            phase="verify",
+            linear_attention_backend="flashinfer",
+            draft_tokens=4,
+            linear_attention_verify_backend="triton",
+            linear_attention_replayssm_spec=True,
+        )
+    assert {(op["phase"], op["draft_tokens"]) for op in decode.values()} == {("generation", 0)}
+    # Prefill GDN ops are the same with and without MTP; the draft runs no GDN layer.
+    assert _gdn_specs(mtp.context_ops) == _gdn_specs(plain.context_ops)
+    assert not any(name.startswith("draft_") for name in _gdn_specs([*mtp.context_ops, *mtp.generation_ops]))
+    (recurrence,) = [op for op in mtp.generation_ops if op._name == "generation_gdn_recurrence"]
+    assert (recurrence._phase, recurrence._draft_tokens) == ("verify", 4)
+    assert pickle.loads(pickle.dumps(recurrence))._spec_json() == recurrence._spec_json()
+
+
+# The pinned SGLang 0.5.23 rows of the Qwen3.8-Flash-Next TP2 shard on h200_sxm
+# (ai-dynamo/aisim-data a395fc63d0aeec25a6608bbb5ade98af1b0d1dc9,
+# linear_attention/sglang/0.5.23/gdn_perf.parquet), float32 state, in ms: the verify
+# rows at 8 requests x 4 tokens and the decode rows at batch 32.
+_H200_TP2_VERIFY_REPLAYSSM = 0.010757440328598022
+_H200_TP2_VERIFY_SPLIT = 0.002919999957084656
+_H200_TP2_VERIFY_CONV = 0.00413919985294342
+_H200_TP2_DECODE_TRITON = 0.027743680477142336
+_H200_TP2_DECODE_FUSED_CONV = 0.0028332799673080446
+
+
+@pytest.mark.parametrize("nextn", [0, 3])
+def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, nextn):
+    """H200 TP2 serves Qwen3.8 MTP with ReplaySSM verify and a float32 state. A decode
+    step of 8 requests verifies 32 tokens: each of the 36 GDN layers costs its verify
+    rows (the ReplaySSM recurrence; the projection split and the conv update) instead
+    of the single-token decode rows at batch 32, which a step without MTP keeps."""
+    config = ForwardPassPerfModelConfig(
+        model=checkpoint(),
+        system="h200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        nextn=nextn,
+        database_mode="HYBRID",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+        linear_attention_replayssm_spec=bool(nextn),
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        step = {
+            "version": 1,
+            "scheduled_requests": {
+                "num_prefill_requests": 0,
+                "sum_prefill_tokens": 0,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 32,
+                "sum_decode_kv_tokens": 32 * 4096,
+                "var_decode_kv_tokens": 0.0,
+            },
+        }
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = {o["name"]: o for o in detail["ranks"][detail["max_rank"]]["operations"]}
+    finally:
+        estimator.close()
+    recurrence, conv = operations["generation_gdn_recurrence"], operations["generation_gdn_conv1d"]
+    if nextn:
+        expected = (_H200_TP2_VERIFY_REPLAYSSM, _H200_TP2_VERIFY_CONV + _H200_TP2_VERIFY_SPLIT)
+    else:
+        expected = (_H200_TP2_DECODE_TRITON, _H200_TP2_DECODE_FUSED_CONV)
+    assert recurrence["latency_ms"] == pytest.approx(36 * expected[0], rel=1e-12)
+    assert conv["latency_ms"] == pytest.approx(36 * expected[1], rel=1e-12)
+    assert {recurrence["source"], conv["source"]} == {"silicon"}
+
+
+def test_raw_gdn_view_keeps_the_verify_width_axis():
+    """The raw data plane nests verify rows by requests, then width, like context
+    rows by batch, then sequence length (it keeps only float32-state rows)."""
+    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk.operations.mamba import GDNKernel
+
+    db = get_database("h200_sxm", "sglang", "0.5.23")
+    GDNKernel.load_data(db)
+    rows = db._gdn_data["gdn_replayssm_spec_decode"]["verify"][(2560, 8, 128, 24, 128, 4)]
+    assert rows[8][4]["latency"] == pytest.approx(_H200_TP2_VERIFY_REPLAYSSM, rel=1e-12)
+    assert rows[8][3]["latency"] != rows[8][4]["latency"]
 
 
 def test_hyper_connection_sites_follow_norm_fusion(checkpoint):
