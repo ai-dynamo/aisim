@@ -11,8 +11,9 @@ Method (README.md): buckets are batch sizes (running requests) with at least ``N
 type the per-request part is the median over the buckets above the smallest one of the slope from the smallest
 bucket's mean, and the fixed part is the smallest bucket's mean minus its batch times that; a negative slope is noise
 around a flat type, priced at the median bucket mean. A cell with one bucket takes the per-request parts of
-``BORROW``. The idle is the median of the bucket medians over the buckets whose traced span - windows lies within
-``CLOSE_PCT`` of the FPM median at the same batch; when none does, it is the FPM median minus the traced kernels.
+``BORROW``. The idle is the median of the bucket medians, leaving out the buckets whose traced span - windows lies more
+than ``CLOSE_PCT`` from the FPM median at the same batch; a bucket without an FPM batch of ``FPM_MIN_STEPS`` steps is
+kept unchecked. When every bucket is left out, the idle is the FPM median minus the traced kernels.
 """
 
 import csv
@@ -71,6 +72,7 @@ def derive(buckets, fpm):
             else:
                 parts[t] = (mean(b0, t) - b0 * p, p)
         own = fpm[cell][rows[b0]["fpm_capture"]]
+        # Leave out the buckets that fail the closure; keep the closing ones and those the FPM cannot check (None).
         ok = [b for b in used if closes(float(rows[b]["span_minus_windows_median_us"]), own.get(b)) is not False]
         if ok:
             idle = statistics.median(float(rows[b]["idle_in_span_median_us"]) for b in ok)
