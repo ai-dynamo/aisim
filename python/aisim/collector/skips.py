@@ -467,8 +467,8 @@ SKIPS: list[dict] = [
     # The Qwen3.8-Flash-Next QSA verify mode (collect_qwen38_module, phase verify) is not
     # validated on a GPU: its two re-smokes did not pass their pass rules, written before
     # each run, which leaves the rows' absolute level unresolved, and the consumer skips
-    # verify rows (perf_database/qwen38.rs). A full collection would spend about 3.5 to 4
-    # GPU-h per SM on them. Source: benchmarks/evidence/qwen38-qsa-verify-smoke/README.md.
+    # verify rows (perf_database/qwen38.rs). A full collection would spend about 1 GPU-h
+    # per SM on them. Source: benchmarks/evidence/qwen38-qsa-verify-smoke/README.md.
     # Removing this entry takes a new approval, after a smoke passes.
     {"backend": "sglang", "op": "qwen38_module", "phase": "verify"},
     # TRT-LLM's and vLLM's GDN run functions take no SSM state dtype and run the

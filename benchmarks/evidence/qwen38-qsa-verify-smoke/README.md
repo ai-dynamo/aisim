@@ -2,7 +2,13 @@
 
 This is the GPU smoke of the collector's QSA verify mode
 (`collector/sglang/collect_qwen38_module.py`, `--phase verify`): the MTP target-verify QSA call with the
-`indexer_latency` and `topk_latency` sub-times. The verify cases stay opt-in (`collector/sglang/registry.py`).
+`indexer_latency` and `topk_latency` sub-times. The `collector/skips.py` entry for `qwen38_module` phase `verify`
+leaves the verify cases out of every collection. A future smoke re-enables them by removing that entry, under a new
+approval; the collector's CLI selects from the plan, so it cannot time them while the entry stands.
+
+**Option B** is the design these runs test: each verify row carries the call's indexer and top-k kernel times, and a
+consumer prices the call as rest + indexer + top-k, each part at the context it follows. Its **committed rule** is
+the pass rules below, written before each run, with the instruction to stop option B if B300 TP1 failed them.
 
 Option B stopped under its committed rule: the B300 TP1 re-smoke failed rules 2 and 3 at batch 9; every check
 against tracer-free FPM steps with known contexts passed on both SKUs; the absolute level against the nsys per-layer
@@ -13,12 +19,25 @@ references is unresolved.
 - **B300 TP1:** decides option B. The fresh-process check, the columns, the slope and both batch-10 FPM bins pass;
   the batch-9 component and whole-call checks against serving's nsys reference fail, so option B stops.
 
+## Measurement
+
+Each point is one module build's verify call, as `_run_qsa_verify_point` times it:
+
+- **Whole call (`latency`):** `benchmark_with_power` with 8 eager calls, one CUDA-graph capture, 8 graph replays
+  (all discarded), then 10 timed replays between one pair of CUDA events; `latency` is their mean. Power was not
+  measured, so the timed count stayed at 10.
+- **Sub-times:** a second capture of the same call, 3 replays discarded, then 10 replays under the torch profiler;
+  each sub-time is its kernel's mean duration over the 10.
+- **Not recorded:** the per-replay samples and their spread, for either; the rows and logs hold the means only. The
+  logs record each point's phase times (history fill, inputs, bench, sub-times), used below.
+
 ## H200 TP2
 
 ### Run
 
-- **Job:** Slurm job 6745023 on 2026-12-02, one H200 (driver 615.71.10), 332 s allocated, 0.092 GPU-h. The job also
-  ran unrelated MoE and mHC nsys checks; the verify steps are below.
+- **Job:** Slurm job 6745023 on 2026-12-02, one H200 (driver 615.71.10). Its 0.092 GPU-h (332 s) covered the whole
+  job, which also ran unrelated MoE and mHC nsys checks. The verify steps took 62 s (main run), 32 s (rule-0 rerun)
+  and 34 s (the same command under nsys, below), about 0.036 GPU-h.
 - **Image:** `lmsysorg/sglang:v0.5.23`, amd64 manifest `sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5`.
 - **Software:** SGLang 0.5.23, torch 2.14.1+cu130, FlashInfer 0.7.2.
 - **Collector:** `dcb7af4e1adef2ff378387a3215308f72b4eb48b`.
@@ -35,6 +54,9 @@ references is unresolved.
   A second process ran `--points 10,249996,250000` alone (rule 0).
 - **Points:** `(batch, x - 4, x)` at the seed-42 FPM medians of each batch's per-request mean and max context
   (batch 8: mean 120,682, max 194,634; batch 10: mean 86,267, max 155,433), plus 160,000 and 250,000 for the slope.
+- **Raw output (sha256):** main run `qwen38_module_perf.txt`
+  `838758a6d08d6c20a7532f099d73b299cc354f97ac1f11f6bdac932125a262ca`; rerun
+  `d32cfa0ecf4eb7bccd1d0be532f9cc45f07280b2692c50d6c2bf29245f0048c3`.
 
 ### Rows
 
@@ -58,7 +80,7 @@ The rule-0 rerun of `(10, 250,000)` in a fresh process read 0.4924 ms (0.3194 in
 The rules were written before the run. Serving references are per QSA layer of serving's target-verify graph, median
 over the seed-42 nsys passes of the batch (58 passes at batch 8, 6 at batch 10). The serving slope is an OLS fit of FPM
 `target_verify` on mean and max context over the batch-10 decode-only steps with max context in [144,000, 262,144]
-(n 940), divided by the 12 QSA layers.
+(n 940), divided by the 12 QSA layers. [References](#references) gives their sources.
 
 - **Rule 0:** the last point rerun in a fresh process within ±2 % of the main run (a process that already ran the
   profiler).
@@ -101,8 +123,8 @@ CUDA kernel". The nsys trace of the whole call is still written.
 ### Run
 
 - **Job:** Slurm job 1781175 on 2026-12-02, one B300 (NVIDIA B300 SXM6 AC, driver 580.126.09), 110 s, 0.03 GPU-h.
-  A first try, job 1780852, wrote no rows: its job script did not create the output directory. The collector was not
-  changed between the two.
+  A first try, job 1780852 (2 min 1 s on one GPU, about 0.03 GPU-h), wrote no rows: its job script did not create
+  the output directory. The collector was not changed between the two.
 - **Image:** `lmsysorg/sglang:v0.5.23`, amd64 manifest `sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5`.
 - **Software:** SGLang 0.5.23, torch 2.14.1+cu130, FlashInfer 0.7.2.
 - **Collector:** `dcb7af4e1adef2ff378387a3215308f72b4eb48b`.
@@ -122,6 +144,9 @@ CUDA kernel". The nsys trace of the whole call is still written.
 - **Points:** `(batch, x - 4, x)` at the seed-42 FPM medians of each batch's per-request mean and max context
   (batch 9: mean 84,834, max 155,137; batch 10: mean 80,158, max 154,228), plus 160,000 and 250,000 for the slope.
   Batch 9 (36 query rows) is below the indexer's CTA switch on 148 SMs and batch 10 (40 rows) above it.
+- **Raw output (sha256):** main run `qwen38_module_perf.txt`
+  `9da74e4b71a52d1c8283fe39fdc29cbb5f8337b6b57227012685c74624391b2a`; rerun
+  `680c5b634901103915802c6c534fe5b38363009954bcafae8576afe8b2644c68`.
 
 ### Rows
 
@@ -178,11 +203,30 @@ steps with known contexts passes (the slope on both SKUs, the batch-10 bins on B
 against the nsys per-layer references, whose pass contexts are not known, reads the collector's indexer and top-k
 13 to 31 % low (B300 batch 9, H200 batch 10), except H200 batch 8.
 
-## GPU time per verify point
+## References
 
-The H200 six-point run took 62 s in one process, about 5 s of it the first point's setup (its bench window was
-5.06 s; the later points' were 0.04 to 0.31 s). That is about 10 s per verify point. On B300 the six points' own
-time (history fill, inputs, whole-call bench and sub-time profile) was 11.9 s, and the job took 110 s for both
-processes. At 10 s a point, the full opt-in plan (1,344 verify cases on SM90, SM100 and SM103) would take about 3.5
-to 4 GPU-h per SM; the approved sweep is 896 rows (8 serving configurations x 112 points), about 5 GPU-h with GB300's
-4-GPU node held.
+- **nsys per-layer references:** serving's AgentX seed-42 runs at concurrency 12 under nsys, H200 TP2 jobs 6671089
+  and 6676519, B300 TP1 jobs 1744000 and 1746959; per QSA layer of the target-verify graph, median over the passes of
+  the batch.
+- **FPM steps** (slopes and batch-10 bins): the seed-42 FPM step shards of the same cells, H200 TP2 point 447790 at
+  aisim-data revision `d3cb6256c506d660621df2f6eaebf90164c9d2a8` and B300 TP1 point 447134 at
+  `2315f83569123b038bdefae5450ddc977c74d822`.
+
+## GPU time
+
+From the collector logs, per point (history fill, inputs, whole-call bench and sub-time profile), in seconds:
+
+| Cell | First point | Later points | Six points | Rerun (one point, fresh process) | Process overhead |
+|---|---:|---:|---:|---:|---:|
+| H200 TP2 | 11.3 | 1.6 to 5.0 (mean 2.9) | 25.8 | 10.2 | about 36 s (62 s step) |
+| B300 TP1 | 3.0 | 0.7 to 3.3 (mean 1.8) | 11.9 | 4.9 | not separated (110 s job, two processes) |
+
+The first point of a process carries one-time work: on H200 its bench window was 5.06 s against 0.04 to 0.31 s
+later. The history fill (one-layer prefill of batch x context tokens) dominates the later points and grows with the
+batch and the context. The process overhead is the step's wall time minus its points' time: start-up and the
+module build.
+
+At these per-point times the full verify plan of one SM (1,344 points in 12 module builds: TP 1, 2, 4 x 2 KV x 2
+indexer dtypes) would take about 1.2 GPU-h on H200 (1,344 x 2.9 s plus 12 x about 45 s of build and first-point
+overhead) and about 0.8 GPU-h on B300 (1,344 x 1.8 s plus the same overhead). Its points span batch 1 to 16 and
+context 16k to 256k, against the smoke's batch 8 to 10 and 80k to 250k, so this is an estimate.
