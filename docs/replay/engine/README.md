@@ -407,7 +407,9 @@ example
 The three notes are `eager prefill not measured for this deployment`
 (`disabled`), `full prefill graph not measured; priced as breakable` (`full`)
 and `prefill graph backend unknown; priced as breakable` (unset). A floor that
-reads a row measured for the value, or no floor at all, has no note.
+reads a row measured for the value, or no floor at all, has no note. Only a
+role that runs prefill (aggregated or prefill) reads the floor, so a
+disaggregated decode role never carries these notes.
 
 ## Backend versions
 
