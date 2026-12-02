@@ -26,11 +26,27 @@ ROW = rf"{CELL}\s*\[\s*{PAIR},\s*{PAIR},\s*{PAIR},?\s*\],{NUMBER},{RANGE}"
 
 
 @pytest.fixture(scope="module")
-def evidence():
+def script():
     spec = importlib.util.spec_from_file_location("qwen38_mtp_iteration", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.rounded(module.derive(*module.load()))
+    return module
+
+
+@pytest.fixture(scope="module")
+def evidence(script):
+    return script.rounded(script.derive(*script.load()))
+
+
+def test_readme_residual_table_is_the_script_output(script, evidence):
+    """The README's model-against-FPM table is what the script prints for the table the code holds."""
+    readme = (SCRIPT.parent / "README.md").read_text(encoding="utf-8")
+    fpm = script.load()[1]
+    for cell, (inside, outside) in script.residuals(evidence, fpm).items():
+        row = (
+            f"| {cell[0]} TP{cell[1]}/EP{cell[2]} | {script.span(inside)} | {script.span(outside, with_batches=True)} |"
+        )
+        assert row in readme.splitlines(), row
 
 
 def test_mtp_iteration_table_is_the_script_output(evidence):

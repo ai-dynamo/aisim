@@ -41,7 +41,48 @@ point and seed, except GB300 TP4/EP4: its seed-42 capture ran with a recipe envi
 flag-free recapture, seed 7. That is the step scorer's held-out seed, so the GB300 TP4/EP4 host idle (taken from that
 FPM, below) is fitted on the held-out seed and that cell's seed-7 iteration score is not held out; the seed-42 capture
 would give 126.6 us instead of 124.6.
-The raw trace exports and the per-iteration extracts are kept with the campaign evidence, not here.
+The raw traces (nsys reports and their CSV exports, CUPTI chrome traces) and the per-iteration extracts are kept with
+the campaign evidence outside the repository. `traces.sha256` holds the SHA-256 of every file the derivation read, as
+`<job>/<file>`: per nsys job its three exports (`report_cuda_gpu_trace`, `report_cuda_api_trace`,
+`report_nvtx_pushpop_trace`), per CUPTI job its chrome traces (every rank of GB300 TP4/EP4, which reads rank 0; the 18
+windows of 1789062).
+
+### Source jobs
+
+Every job ran SGLang v0.5.23 (commit `297e54fd105e974cdf401e5b4d20253a22c16f90`) from the container image named,
+whose SHA-256 follows; the x86 image `sglang-0523-f7876bef.sqsh` was imported per cluster, so it has two digests
+(B200 and H200 `62f0fd38e55be75b7329f1166b520ed5d150c3ebeb5a96d8cda0559fbaefd43a`, B300
+`4cd44a66d8dfe1d1615f45831078becb936d780c220e91139d294c6aaa9bb128`); GB300 ran
+`sglang-0523-arm64-7f132b89.sqsh` (`cc01864b751bfd29873ebbfa8c9a95c09f73ad30883727e613a2a8e5246fa4a1`). Warm-up:
+each job started the server, ran the AgentX tier at seed 42 (1200 s; the client's own warm-up phase of 25-205 s
+precedes its profiling phase) and opened the capture window 300 s into the profiling phase (1789062: 30 s, then 18
+windows 50 s apart). "Quiesced" windows froze AgentX, drained the server and started on an idle GPU (the window then
+opens with a prefill burst); "steady state" windows started under load. GPU time is the Slurm allocation: GPUs
+allocated times the elapsed wall (`sacct`). KV dtype, SSM state dtype and the GDN lane flags are the effective server
+arguments of each job (`auto` resolves to BF16 on these checkpoints); the verify lane follows from them as SGLang
+resolves it.
+
+| Job | Cell (point, concurrency) | Use | Tracer | GPUs | Elapsed | GPU-s | Window | Image | KV dtype | SSM dtype | GDN decode / verify / ReplaySSM spec: verify lane |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3100201 | B200 TP1/EP1 (447675 c8) | table | nsys | B200 x 1 | 31:02 | 1862 | 80 steps from 300 s, steady state | x86 `62f0fd38` | auto (bfloat16) | bfloat16 | flashinfer / unset / off: FlashInfer |
+| 3102470 | B200 TP1/EP1 (447675 c8) | table | nsys | B200 x 1 | 30:53 | 1853 | 120 steps from 300 s, quiesced | x86 `62f0fd38` | auto (bfloat16) | bfloat16 | flashinfer / unset / off: FlashInfer |
+| 3119225 | B200 TP2/EP1 (447676 c8) | table | nsys | B200 x 2 | 16:28 | 1976 | 120 steps from 300 s, quiesced | x86 `62f0fd38` | auto (bfloat16) | bfloat16 | flashinfer / unset / off: FlashInfer |
+| 1744000 | B300 TP1/EP1 (447134 c12) | table | nsys | B300 x 1 | 15:20 | 920 | 80 steps from 300 s, steady state | x86 `4cd44a66` | fp8_e4m3 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 1746959 | B300 TP1/EP1 (447134 c12) | table | nsys | B300 x 1 | 46:25 | 2785 | 120 steps from 300 s, quiesced | x86 `4cd44a66` | fp8_e4m3 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 1744001 | B300 TP4/EP4 (447141 c2) | table | nsys | B300 x 4 | 14:34 | 3496 | 80 steps from 300 s, steady state | x86 `4cd44a66` | bfloat16 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 1744469 | B300 TP4/EP4 (447141 c2) | table | nsys | B300 x 4 | 12:34 | 3016 | 400 steps from 300 s, steady state | x86 `4cd44a66` | bfloat16 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 2513385 | GB300 TP1/EP1 (447622 c8) | table | CUPTI | GB300 x 4 (1 used) | 11:27 | 2748 | 120 steps from 300 s, steady state | arm64 `cc01864b` | bfloat16 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 2514194 | GB300 TP4/EP4 (447623 c3) | table | CUPTI | GB300 x 4 | 11:24 | 2736 | 120 steps from 300 s, steady state | arm64 `cc01864b` | bfloat16 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 6671089 | H200 TP2/EP2 (447790 c12) | table | nsys | H200 x 2 | 18:03 | 2166 | 80 steps from 300 s, steady state | x86 `62f0fd38` | auto (bfloat16) | float32 | flashinfer / unset / on: ReplaySSM |
+| 6676519 | H200 TP2/EP2 (447790 c12) | table | nsys | H200 x 2 | 14:50 | 1780 | 120 steps from 300 s, quiesced | x86 `62f0fd38` | auto (bfloat16) | float32 | flashinfer / unset / on: ReplaySSM |
+| 6727601 | H200 TP4/EP4 (447796 c8) | table | nsys | H200 x 4 | 15:48 | 3792 | 120 steps from 300 s, quiesced | x86 `62f0fd38` | auto (bfloat16) | float32 | flashinfer / unset / off: FlashInfer |
+| 3122874 | B200 TP1/EP1 (447675 c8) | tracer check | CUPTI | B200 x 1 | 12:04 | 724 | 120 steps from 300 s, steady state | x86 `62f0fd38` | auto (bfloat16) | bfloat16 | flashinfer / unset / off: FlashInfer |
+| 2484192 | GB300 TP1/EP1 (447622 c8) | tracer check | nsys | GB300 x 4 (1 used) | 24:55 | 5980 | 120 steps from 300 s, quiesced | arm64 `cc01864b` | bfloat16 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 1789062 | B300 TP1/EP1 (447136 c24) | not used (rule 3) | CUPTI | B300 x 1 | 27:30 | 1650 | 18 x 80 steps from 30 s, steady state | x86 `4cd44a66` | fp8_e4m3 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+
+Total 37,484 GPU-s (10.4 GPU-h), of which the table's twelve jobs 29,130 GPU-s. The nsys jobs traced CUDA graphs node by
+node (`--cuda-graph-trace=node`) with the scheduler's step ranges as NVTX (an import hook); the CUPTI jobs used SGLang's
+torch-profiler window (`/start_profile`, CPU and GPU activities, no stacks or shapes).
 
 ## Method
 
@@ -84,19 +125,19 @@ close except B300 TP4/EP4 at 2 requests (+22.9 %, the capture's 2-request passes
 requests (+10.3 %, 6 iterations), H200 TP4/EP4 at 7-8 requests (+8 %, the quiesced capture's first iterations) and
 GB300 TP4/EP4. Their kernels still count; their idle does not.
 
-The model (sum of the four terms) against the FPM median at every batch with 50 or more steps (`recompute.py` prints
-each; `*` marks extrapolated batches):
+The model (sum of the four terms) against the FPM median at every batch with 50 or more steps, as `recompute.py`
+prints it (it also prints every batch; the unit test keeps this table equal to its output):
 
 | Cell | Inside the measured requests | Extrapolated |
 | --- | --- | --- |
-| B200 TP1 | -2.5..+3.2 % | -1.1..-0.1 % (1-2) |
-| B200 TP2/EP1 | +0.4..+2.1 % | +0.3..+4.3 % (1, 5-8) |
-| B300 TP1 | -2.3..+1.3 % | -6.0..+3.7 % (1-8, 13-24) |
-| B300 TP4/EP4 | +0.9..+2.8 % | +2.9 % (3) |
-| GB300 TP1 | +4.8..+5.0 % | +0.5..+9.7 % (1, 3-6) |
-| GB300 TP4/EP4 | -0.8..-0.4 % (idle from the FPM) | - |
-| H200 TP2/EP2 | -1.2..+10.9 % | -2.5..+18.8 % (1-6, 15-20) |
-| H200 TP4/EP4 | -0.3..+2.9 % | -5.8..+9.1 % (1-6) |
+| b200_sxm TP1/EP1 | -2.5..+3.2 % | -1.1..-0.1 % (1-2) |
+| b200_sxm TP2/EP1 | +0.5..+2.1 % | +0.3..+4.3 % (1, 5-8) |
+| b300_sxm TP1/EP1 | -2.3..+1.3 % | -6.0..+3.7 % (1-8, 13-24) |
+| b300_sxm TP4/EP4 | +0.9..+2.8 % | +2.9 % (3) |
+| gb300 TP1/EP1 | +4.8..+5.0 % | +0.5..+9.7 % (1, 3-6) |
+| gb300 TP4/EP4 | -0.8..-0.4 % | - |
+| h200_sxm TP2/EP2 | -1.2..+10.9 % | -2.5..+18.8 % (1-6, 15-20) |
+| h200_sxm TP4/EP4 | -0.3..+2.9 % | -5.7..+9.1 % (1-6) |
 
 H200 TP2/EP2 is the outlier. Its FPM rises by about 41 us per request at 1-6 requests and steps up by about 100 us
 between 6 and 7, so in the c8, c12 and c16 captures the 7-14 request line prices +10.4..+18.8 % of wall minus device

@@ -17,6 +17,7 @@ kept unchecked. When every bucket is left out, the idle is the FPM median minus 
 """
 
 import csv
+import decimal
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -124,6 +125,51 @@ def main():
                 star = "" if lo <= b <= hi else "*"
                 cells.append(f"{b}{star}:{(model_us(c, b) - median) / median * 100:+.1f}")
             print(f"  {cell[0]} TP{cell[1]}/EP{cell[2]} {capture}: " + " ".join(cells))
+    print("\nPer cell, model - FPM median (%) over every FPM batch, inside and outside the measured batch range:")
+    print("| Cell | Inside the measured requests | Extrapolated |")
+    print("| --- | --- | --- |")
+    for cell, (inside, outside) in sorted(residuals(table, fpm).items()):
+        print(f"| {cell[0]} TP{cell[1]}/EP{cell[2]} | {span(inside)} | {span(outside, with_batches=True)} |")
+
+
+def residuals(table, fpm):
+    """Per cell: (inside, outside) lists of (batch, model - FPM median in %) over every FPM capture of the cell."""
+    out = {}
+    for cell, c in table.items():
+        lo, hi = c["range"]
+        inside, outside = [], []
+        for rows in fpm[cell].values():
+            for b, row in rows.items():
+                median = float(row["wall_minus_device_median_us"])
+                (inside if lo <= b <= hi else outside).append((b, (model_us(c, b) - median) / median * 100))
+        out[cell] = (inside, outside)
+    return out
+
+
+def span(points, with_batches=False):
+    """``lo..hi %`` of the residuals (one decimal, rounded half away from zero), with the batches when asked."""
+    if not points:
+        return "-"
+    values = [round_half_away(v) for _, v in points]
+    text = f"{min(values):+.1f} %" if min(values) == max(values) else f"{min(values):+.1f}..{max(values):+.1f} %"
+    if with_batches:
+        text += f" ({batches(sorted({b for b, _ in points}))})"
+    return text
+
+
+def round_half_away(value):
+    return float(decimal.Decimal(repr(value)).quantize(decimal.Decimal("0.1"), rounding=decimal.ROUND_HALF_UP))
+
+
+def batches(values):
+    """Contiguous runs of batch sizes, as ``1-8, 13-24``."""
+    runs = []
+    for b in values:
+        if runs and b == runs[-1][1] + 1:
+            runs[-1][1] = b
+        else:
+            runs.append([b, b])
+    return ", ".join(f"{a}" if a == z else f"{a}-{z}" for a, z in runs)
 
 
 if __name__ == "__main__":
