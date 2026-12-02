@@ -1796,6 +1796,18 @@ pub(super) fn packed_members_conflict(
             ) else {
                 return false;
             };
+            // Layer-first registrations have empty packed maps, but their known
+            // region names must still agree before those maps can compare equal.
+            if source == LAYER_FIRST
+                && dest == LAYER_FIRST
+                && let (Some(remote), Some(local)) = (
+                    p_pages.and_then(|pages| pages.region_names.as_ref()),
+                    d_pages.and_then(|pages| pages.region_names.as_ref()),
+                )
+                && remote != local
+            {
+                continue;
+            }
             if source == LAYER_FIRST
                 && dest == LAYER_FIRST
                 && let (Some(remote), Some(local)) = (p_pages, d_pages)
@@ -2166,23 +2178,35 @@ mod tests {
 
     #[test]
     fn layer_first_mla_compares_matching_registered_regions_by_name() {
-        let worker = |a, b| Worker {
+        let worker = |name: &str, a, b| Worker {
             host_buffer: Some(false),
             use_mla: Some(true),
             gpu_cache_layout: Layouts::named("LBNHC"),
             gpu_mla_pages: Some(MlaPages {
                 block_tokens: Some(16),
-                region_widths: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+                region_names: Some(BTreeSet::from(["a".into(), name.into()])),
+                region_widths: BTreeMap::from([("a".into(), a), (name.into(), b)]),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let sender = worker(64, 32);
+        let sender = worker("b", 64, 32);
         for push in [false, true] {
             assert!(!packed_members_conflict(&sender, &sender, (ALL, ALL), push));
             assert!(packed_members_conflict(
                 &sender,
-                &worker(32, 64),
+                &worker("b", 32, 64),
+                (ALL, ALL),
+                push
+            ));
+            let mut renamed = worker("c", 64, 32);
+            // Complete region names conflict even without physical block sizes.
+            renamed.gpu_mla_pages.as_mut().unwrap().block_tokens = None;
+            assert!(packed_members_conflict(&sender, &renamed, (ALL, ALL), push));
+            renamed.gpu_mla_pages.as_mut().unwrap().region_names = None;
+            assert!(!packed_members_conflict(
+                &sender,
+                &renamed,
                 (ALL, ALL),
                 push
             ));

@@ -502,10 +502,90 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert role("prefill", 64, layout=None).requirement(role("decode", 64)) is None
     ambiguous = role("prefill", 64, layout=None, names=("a", "c"))
     assert "packed MLA member pages" in ambiguous.requirement(role("decode", 64))
-    assert ambiguous.requirement(role("decode", 64, layout=None)) is None
+    # Complete region names also rule out the layer-first interpretation when
+    # neither worker records its physical layout.
+    assert "packed MLA member pages" in ambiguous.requirement(role("decode", 64, layout=None))
     for older in ("0.31.0", "0.32.0"):
         assert role("prefill", 64, older).requirement(role("decode", 128, older)) is None
     assert role("prefill", 64, pp=2).requirement(role("decode", 128, pp=2)) is None
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("connector", ["NixlConnector", "NixlPushConnector"])
+def test_layer_first_mla_handoff_compares_known_registered_region_names(compact, connector):
+    from aisim import _runtime
+
+    def role(phase, second_name, *, historical=False):
+        widths = {"a": 64, second_name: 32}
+        spec = {
+            "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
+            "num_kv_heads": 1,
+            "tokens_per_state": 1,
+        }
+        cache = {
+            "kv_cache_layout": "LBNHC",
+            "num_blocks": 4,
+            "model_runner": {"kernel_block_sizes": [16]},
+            "groups": [
+                {
+                    **spec,
+                    "kind": "attention",
+                    "block_size_tokens": 16,
+                    "layer_names": list(widths),
+                    "layer_specs": {name: {**spec, "page_size_bytes": width} for name, width in widths.items()},
+                }
+            ],
+            "storages": [
+                {"storage_id": name, "size_bytes": 4 * width, "device": "cuda:0"} for name, width in widths.items()
+            ],
+            "layer_tensors": {
+                name: [
+                    {
+                        "storage_id": name,
+                        "storage_offset_bytes": 0,
+                        "shape": [4, 16, width // 16],
+                        "stride_bytes": [width, width // 16, 1],
+                        "element_size_bytes": 1,
+                        "block_axis": 0,
+                        "kernel_block_size_tokens": 16,
+                        "kernel_block_stride": 0,
+                    }
+                ]
+                for name, width in widths.items()
+            },
+        }
+        if historical:
+            # Older captures omit tensor views and cannot establish region names.
+            del cache["layer_tensors"]
+        rank = {
+            "kind": "worker",
+            "phase": phase,
+            "runtime": {"version": "0.33.0"},
+            "resolved_config": {
+                "model_config": {"use_mla": True},
+                "parallel_config": {"pipeline_parallel_size": 1},
+                "kv_transfer_config": {"kv_connector": connector, "kv_buffer_device": "cuda"},
+            },
+            "cache": cache,
+        }
+        evidence = {"artifacts": [{"evidence": rank}]}
+        if compact:
+            workers = json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))
+            assert workers[0]["packed_mla_members"] == {}
+            if historical:
+                assert "gpu_mla_pages" not in workers[0]
+            else:
+                assert workers[0]["gpu_mla_pages"]["region_names"] == sorted(widths)
+                assert workers[0]["gpu_mla_pages"]["region_widths"] == widths
+            evidence = {"worker_observations": workers}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
+
+    sender = role("prefill", "b")
+    assert sender.requirement(role("decode", "b")) is None
+    assert "packed MLA member pages" in sender.requirement(role("decode", "c"))
+    assert "packed MLA member pages" in role("prefill", "c").requirement(role("decode", "b"))
+    assert sender.requirement(role("decode", "c", historical=True)) is None
+    assert role("prefill", "c", historical=True).requirement(role("decode", "b")) is None
 
 
 def _packed_mla_archive(phase, placements, *, dp_ranks=None, complete=True, markers=(), compact=False):
