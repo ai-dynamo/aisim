@@ -19,8 +19,8 @@ The `distribution` column of `moe_perf` takes these values:
 | `zipf_<s>` | Five draws of [Zipf routing](#zipf-routing) | A model row's `model_sweeps` (`1.04` for Qwen3.8-Flash-Next) |
 
 The SGLang MoE collector raises on any other routing name, before it builds the
-layer. The vLLM and TRT-LLM MoE collectors raise on `zipf`; no model row they
-plan declares it.
+layer. Only SGLang draws `zipf`: `collector/skips.py` leaves `zipf` cases out of
+the TRT-LLM and vLLM MoE plans.
 
 ## Parameters and quota generation
 
@@ -85,7 +85,7 @@ The busiest contiguous rank is swapped with rank zero, as for power-law quotas,
 so that single-rank measurements exercise the bottleneck. The busiest rank holds
 the most distinct experts; ties go to the most token slots, then to the lowest
 rank. At 32 tokens, 512 experts, top-10 and `s = 1.04`, rank zero then holds
-75.0 distinct experts at EP2, against 71.0 on a typical rank. At EP4 it holds
+75.1 distinct experts at EP2, against 71.0 on a typical rank. At EP4 it holds
 40.8, against 35.5.
 
 All draws of one token point come from one CPU `torch.Generator`, seeded with
@@ -96,11 +96,10 @@ a case field: it is a constant of the collector source, which `collector_hash`
 in `collection_meta.yaml` covers.
 
 `s = 1.04` was fitted to SGLang 0.5.23 serving's expert-distribution recorder
-for Qwen3.8-Flash-Next. The data came from the MTP target-verify forwards on
-H200 TP2/EP2 at batch 1 to 14 (4 to 56 tokens), in an AgentX calibration run.
-At EP2, the typical-rank count is within 1.9 experts RMS of serving's rank zero
-at every batch. At EP4 it is within 1.4 experts at 4 to 40 tokens, without a
-refit. No `power_law` exponent reaches serving's count at 32 tokens.
+for the Qwen3.8-Flash-Next MTP target-verify forward. Serving's busiest rank
+matches the busiest-rank convention. The source, the method, the fit, serving's
+busiest-rank counts and an H200 smoke run are in
+[`benchmarks/evidence/qwen38-moe-zipf-routing/`](../../../benchmarks/evidence/qwen38-moe-zipf-routing/README.md).
 
 The draw is Qwen3.8-Flash-Next's verify fit, not a property of other models. A
 model row opts into it through `model_sweeps`

@@ -499,6 +499,9 @@ def _router_logits(
     deterministic router input timed after 3 warm-ups over 6 runs; a random
     routing averages 5 draws in one run after one warm-up. The zipf draws of a
     point come from that point's fixed generator (helper.zipf_routing_generator).
+    run_moe_torch has rejected any other routing before the layer build
+    (_persisted_distribution), so a routing that is not balanced or power_law
+    is zipf here.
     """
     if distributed == "balanced":
         return [balanced_logits(num_tokens, num_experts, topk).to(device=device, dtype=torch.float32)]
@@ -509,17 +512,13 @@ def _router_logits(
             )
             for _ in range(5)
         ]
-    if distributed == "zipf":
-        generator = zipf_routing_generator(num_tokens)
-        return [
-            zipf_logits(num_tokens, num_experts, topk, moe_ep_size, power_law_alpha, generator).to(
-                device=device, dtype=torch.float32
-            )
-            for _ in range(5)
-        ]
-    raise ValueError(
-        f"Unsupported SGLang MoE routing distribution {distributed!r}: expected balanced, power_law or zipf"
-    )
+    generator = zipf_routing_generator(num_tokens)
+    return [
+        zipf_logits(num_tokens, num_experts, topk, moe_ep_size, power_law_alpha, generator).to(
+            device=device, dtype=torch.float32
+        )
+        for _ in range(5)
+    ]
 
 
 def _benchmark_moe_layer(

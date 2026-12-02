@@ -1,0 +1,140 @@
+# Qwen3.8-Flash-Next verify MoE: Zipf routing fit and H200 smoke (2026-12-01)
+
+This is the evidence behind the `zipf_1.04` MoE rows: the collector's `zipf_verify` sweep and `helper.zipf_topk_ids`
+([MoE workload sampling](../../../docs/perf-model/collector/moe-sampling.md#zipf-routing) describes the draw). It
+covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
+
+- **Fit:** Zipf routing with `s = 1.04` reproduces serving's distinct experts per EP rank at every batch, with an RMS
+  error of 1.9 experts. No `power_law` exponent of the collector reaches serving.
+- **Busiest rank:** serving's busiest EP2 rank holds 75.0 distinct experts at 32 tokens; the generator's busiest
+  rank holds 75.1. At EP4 the figures are 40.6 and 40.8. The busiest-rank convention of the rows therefore matches
+  serving's per-forward bottleneck rank.
+- **H200 smoke:** the `zipf_1.04` row is 141.1 µs per layer at 32 tokens, against `power_law_1.2` at 172.8 µs and
+  serving's routed path at about 130 µs.
+
+## Source
+
+- **Recording:** SGLang's expert-distribution recorder (`per_pass`, `global_physical_count` over 48 layers × 512
+  experts). It ran in the serving window of the H200 TP2/EP2 diagnostic, Slurm job 6710387.
+- **Workload:** AgentX at concurrency 12, seed 42. Seed 42 is the calibration seed, not the held-out seed 7.
+- **Window:** 300 s, starting 60 s into the profiling phase.
+- **Serving setup:** SGLang 0.5.23 with MTP (NEXTN, 3 steps, 4 draft tokens), FP8 block experts, top-10 routing.
+- **Samples:** 13,592 target-verify forwards × 48 layers. A sample is one (forward, layer) pair. A forward's token
+  count is a layer's pair total divided by 10; padded rows carry top-k id −1 and are not counted.
+- **Coverage:** batch 1 to 14, which is 4 to 56 tokens. There are no forwards of batch 15 or 16.
+- **Not covered:** the MTP layer. Its graph draft and draft_extend passes are not recorded, so the MTP layer keeps
+  `power_law_1.2`.
+- **Rank layout:** at EP2, rank 0 holds experts 0..255. The EP4 figures re-partition the same routing into 128-expert
+  quarters, which is the collector's expert-to-rank map; the served run was EP2.
+
+### Why the routing matters
+
+nsys job 6671089 showed the cause:
+
+- **The overestimate:** at batch 8 (32 tokens) the MoE was predicted at 182 µs per layer, against about 130 µs in
+  serving.
+- **What the kernel time follows:** fused_moe time is 26.7 µs + 1.26 µs × distinct local experts (R² 0.99). The
+  kernels at 4 to 64 tokens are bound by weight reads, so the distinct count sets the cost.
+- **The swap test:** serving's own top-k ids replayed through the collector kernel give 116.2 µs, against 115.5 µs
+  in serving. Synthetic `power_law_1.2` gives 150.0 µs.
+
+## Method
+
+`fit/` holds the fit and its inputs:
+
+- **Data preparation:** `fit/load_dump.py` turns the recorder dump into per-record counts, and `fit/serving_stats.py`
+  computes the per-token-count statistics in `serving_stats.json`. The dump and `counts.npy` (680 MB) are not copied.
+- **Models:** `fit/models.py` simulates three routings:
+  - `sim_a`: the collector's power-law generator, unchanged;
+  - `zipf_logw` and `sim_pl` with `rho = 0`: Plackett-Luce over a `rank**-s` popularity with a random expert order;
+  - the request-structured routing.
+- **Fit:** `fit/run_fit.py` scans and then refines each model on the squared error of the rank-0 distinct experts
+  at EP2, over all token counts. It writes `fit_results.json`.
+- **Not copied:** the request-structured refit (`run_fit_req.py`, `fit_req.json`) and the per-exponent scans
+  (`fit_scans.json`).
+- **Reproduce:** run `models.py` and `run_fit.py` with torch and this repository's `python/aisim` on `PYTHONPATH`.
+  The power-law model imports `collector.helper`.
+
+`fit/RESULT.md` is the analysis note as written at the time.
+
+## Fit
+
+Distinct local experts on EP2 rank 0 (experts 0..255):
+
+| Batch | Tokens | Serving | `power_law`, best exponent 1.56 | Zipf, s = 1.04, independent tokens |
+|---:|---:|---:|---:|---:|
+| 1 | 4 | 14.5 | 21.7 | 15.6 |
+| 2 | 8 | 27.0 | 37.6 | 26.6 |
+| 4 | 16 | 45.2 | 59.0 | 44.0 |
+| 8 | 32 | 71.8 | 87.7 | 70.6 |
+| 10 | 40 | 80.1 | 98.8 | 81.5 |
+| 14 | 56 | 98.3 | 155.6 | 99.8 |
+| RMS error, batch 1-14 | | | 26.1 | 1.9 |
+
+- **No power-law exponent reaches serving.** Over all exponents, the power-law generator's smallest count at
+  32 tokens is 87.3, against 71.8 in serving.
+- **EP4 transfers without a refit.** On rank 0 (experts 0..127) the fitted Zipf gives 7.8, 13.3, 35.0 and 40.5 at
+  4, 8, 32 and 40 tokens. Serving gives 7.3, 13.6, 36.4 and 40.6.
+- **Max load per expert does not fit.** Zipf gives about twice serving's peak, and the request-structured model is
+  within 16 %. At 4 to 64 tokens the Triton and FlashInfer TRT-LLM MoE kernels follow the distinct count, so this
+  does not move the rows. A kernel whose cost follows max load would need the request-structured generator instead.
+
+## Busiest rank
+
+`busiest-rank/` holds serving's per-forward statistics for the rank with the most distinct experts (ties go to the
+rank with more pairs). It has the same source and samples as the fit. `busiest_rank_stats.py` reads the
+`counts.npy` that `fit/load_dump.py` builds. `busiest_rank.md` is the full table, `busiest_rank.json` has every
+statistic, and `RESULTS.md` is the note as written.
+
+Distinct experts at 32 tokens (113 forwards, 5,424 samples):
+
+| Partition | Serving rank 0 | Serving mean over ranks | Serving busiest rank (mean / median) | Generator busiest rank (rank 0 of a row) | Generator typical rank |
+|---|---:|---:|---:|---:|---:|
+| EP2 | 71.8 | 70.9 | 75.0 / 75 | 75.1 | 71.0 |
+| EP4 | 36.4 | 35.5 | 40.6 / 40 | 40.8 | 35.5 |
+
+The generator columns come from `helper.zipf_topk_ids` at 32 tokens, 512 experts, top-10 and `s = 1.04`. They are
+averaged over 2,000 draws on the CPU (`test_helper_moe_distribution.py` checks them over 600 draws). The rows put the
+busiest rank on rank 0, as the `power_law` rows do, so a row times the rank that bounds the layer in serving.
+
+## H200 smoke
+
+- **Run:** Slurm job 6724742 on 2026-12-01, one H200 (driver 615.71.10), collector commit `fef9c9b49`.
+- **Image:** `lmsysorg/sglang:v0.5.23`, digest `sha256:f832b5c3…`. `smoke/collection_meta.yaml` holds the full
+  digest, `collector_hash` and `case_plan_hash`. The squashfs was checked at sha256 `62f0fd38…`.
+- **Software:** SGLang 0.5.23, torch 2.14.1+cu130, Triton 3.8.0, FlashInfer 0.7.2.
+- **Cases:** two cases with a case filter. Both are fp8_block with moe_tp 1 and moe_ep 2 on the Triton runner: the
+  `zipf_1.04` sweep (18 points) and the `power_law_1.2` grid case (29 points), 47 rows in all.
+- **Triton config:** every row ran on SGLang's default config with no tuned JSON hit
+  (`smoke/moe_perf.triton_config.jsonl`, `triton_config_source: default`).
+- **Rows:** `smoke/moe_rows.csv`. Each row times one TopK and FusedMoE forward per draw, averaged over 5 draws.
+
+| Tokens | 1 | 2 | 4 | 8 | 16 | 32 | 48 | 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `zipf_1.04` (µs) | 40.2 | 46.9 | 56.6 | 74.1 | 103.3 | 141.1 | 171.2 | 197.4 |
+| `power_law_1.2` (µs) | 34.4 | 42.6 | 59.8 | 94.0 | 132.3 | 172.8 | 205.4 | 264.4 |
+
+At 32 tokens:
+
+- **Zipf row:** 141.1 µs per layer.
+- **Serving:** about 130 µs on the routed path, so the row is 8.5 % above serving. About 5 µs of that comes from the
+  busiest-rank convention: 4 more distinct experts than rank 0 at 1.26 µs each.
+- **Power-law row:** 172.8 µs. The pinned H200 table's `power_law_1.2` row is 176.5 µs.
+- **fused_moe alone:** about 118 µs as estimated with the run, close to the swap test's 116.2 µs.
+
+> **Placeholder: the measured split of the 32-token zipf row into TopK alone and fused_moe alone.** It is being
+> measured and is not recorded yet; the 118 µs above is an estimate until it lands.
+
+## Files
+
+| Path | Content |
+|---|---|
+| `fit/RESULT.md` | The fit note |
+| `fit/load_dump.py`, `fit/serving_stats.py` | Recorder dump to counts, then per-token-count serving statistics |
+| `fit/serving_stats.json` | Serving statistics per token count |
+| `fit/models.py`, `fit/run_fit.py` | Routing models and the fit |
+| `fit/fit_results.json` | Fitted parameters and the per-token statistics of each model |
+| `busiest-rank/` | Busiest-rank statistics of the served window: script, table, JSON and note |
+| `smoke/moe_rows.csv` | The 47 H200 smoke rows |
+| `smoke/collection_meta.yaml` | The smoke run's record |
+| `smoke/moe_perf.triton_config.jsonl` | Per-row Triton config source |

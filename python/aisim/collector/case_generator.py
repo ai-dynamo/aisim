@@ -1667,6 +1667,21 @@ def moe_model_layer(
     raise KeyError(f"no MoE model row {model_name!r} with shape {(hidden_size, inter_size, topk, num_experts)}")
 
 
+def _moe_layout_shards(model_config: dict[str, object], tp: int, ep: int) -> bool:
+    """Whether a MoE row shards over ``tp`` and ``ep``: EP divides the experts, TP the intermediate width.
+
+    A row's ``max_tp_exclusive`` caps TP below that value.
+    """
+    max_tp_exclusive = model_config.get("max_tp_exclusive")
+    return (
+        tp > 0
+        and ep > 0
+        and int(model_config["num_experts"]) % ep == 0
+        and int(model_config["inter_size"]) % tp == 0
+        and (max_tp_exclusive is None or tp < int(max_tp_exclusive))
+    )
+
+
 def get_common_moe_test_cases(
     *,
     required_expert_parallel_size: int | None = None,
@@ -1704,23 +1719,10 @@ def get_common_moe_test_cases(
         ep_list,
         token_distributions,
     ):
-        inter_s = int(model_config["inter_size"])
         num_experts = int(model_config["num_experts"])
-
         if required_expert_parallel_size is not None and num_experts % required_expert_parallel_size != 0:
             continue
-        max_tp_exclusive = model_config.get("max_tp_exclusive")
-        if max_tp_exclusive is not None and tp >= int(max_tp_exclusive):
-            continue
-
-        if tp * ep != num_gpu:
-            continue
-        if ep > num_experts:
-            continue
-        if num_experts % ep != 0:
-            continue
-        # we need to ensure inter_s can be divided by tp.
-        if inter_s % tp != 0:
+        if tp * ep != num_gpu or not _moe_layout_shards(model_config, tp, ep):
             continue
 
         test_cases.append(
@@ -1747,11 +1749,15 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
     the subset of its ``quantization_modes`` to time them in. Every layout runs
     every distribution and token count of the sweep. A declaration that does
     not resolve (an unknown sweep, a mode the row does not declare, a layout
-    that cannot shard the row) raises.
+    that cannot shard the row) raises, and so does a sweep distribution the
+    shared grid already has: its rows would repeat the grid's rows at the same
+    layout and quant, under the same consumer key.
     """
-    sweeps = _required_base_common_case_values("moe").get("model_sweeps") or {}
+    moe_values = _required_base_common_case_values("moe")
+    sweeps = moe_values.get("model_sweeps") or {}
     if not isinstance(sweeps, dict):
         raise TypeError("common_case_values.moe.model_sweeps must be a mapping")
+    shared_distributions = set(_moe_token_expert_distributions(moe_values))
     test_cases: list[MoeCommonTestCase] = []
     for model_config in _model_case_values("moe"):
         raw_entries = model_config.get("model_sweeps")
@@ -1762,9 +1768,6 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
         if not isinstance(raw_entries, list):
             raise TypeError(f"{field} must be a list")
         row_modes = _declared_moe_modes(model_config)
-        inter_size = int(model_config["inter_size"])
-        num_experts = int(model_config["num_experts"])
-        max_tp_exclusive = model_config.get("max_tp_exclusive")
         for index, entry in enumerate(raw_entries):
             if not isinstance(entry, dict):
                 raise TypeError(f"{field}[{index}] must be a mapping")
@@ -1778,6 +1781,12 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
                 sweep.get("token_counts"), field_name=f"moe.model_sweeps.{sweep_name}.token_counts"
             )
             distributions = _moe_token_expert_distributions(sweep)
+            repeated = sorted(f"{dist}_{alpha}" for dist, alpha in set(distributions) & shared_distributions)
+            if repeated:
+                raise ValueError(
+                    f"moe.model_sweeps.{sweep_name} repeats the shared grid's distributions {repeated}; "
+                    "the grid already times them"
+                )
             modes = row_modes
             if entry.get("quantization_modes") is not None:
                 modes = tuple(
@@ -1796,16 +1805,11 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
                 if len(pair) != 2:
                     raise ValueError(f"{field}[{index}].parallel_sizes entry {pair} is not a [tp, ep] pair")
                 tp, ep = pair
-                if (
-                    tp <= 0
-                    or ep <= 0
-                    or inter_size % tp
-                    or num_experts % ep
-                    or (max_tp_exclusive is not None and tp >= int(max_tp_exclusive))
-                ):
+                if not _moe_layout_shards(model_config, tp, ep):
                     raise ValueError(
-                        f"{field}[{index}].parallel_sizes entry {[tp, ep]} cannot shard inter_size {inter_size} "
-                        f"and {num_experts} experts"
+                        f"{field}[{index}].parallel_sizes entry {pair} cannot shard the row: EP must divide its "
+                        f"{model_config['num_experts']} experts and TP its inter_size {model_config['inter_size']}, "
+                        "below max_tp_exclusive when set"
                     )
                 for token_distribution, power_law_alpha in distributions:
                     test_cases.append(
