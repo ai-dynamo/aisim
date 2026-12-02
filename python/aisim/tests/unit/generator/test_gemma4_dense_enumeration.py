@@ -36,7 +36,7 @@ def _stub_enumeration(monkeypatch, *, weight_gib: int, calls: list[dict]):
         "_get_system_config",
         lambda _system: {"gpus_per_node": 8, "vram_per_gpu": 180 * _GIB},
     )
-    monkeypatch.setattr(enumerate_module, "_estimate_model_weight_bytes", lambda _path: weight_gib * _GIB)
+    monkeypatch.setattr(enumerate_module, "_estimate_model_weight_bytes", lambda *_args, **_kwargs: weight_gib * _GIB)
     monkeypatch.setattr(enumerate_module, "check_model_hardware_support", lambda *args, **kwargs: True)
     monkeypatch.setattr(enumerate_module, "_build_agg_dgd_for_candidate", lambda **kwargs: {"stub": True})
 

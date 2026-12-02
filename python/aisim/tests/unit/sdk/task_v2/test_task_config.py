@@ -2227,7 +2227,7 @@ def test_run_single_agg_attention_dp_follows_the_gemma4_classification(
 
     captured = {}
 
-    def fake_get_model(_model_path, model_config, _backend_name):
+    def fake_get_model(_model_path, model_config, _backend_name, **_kwargs):
         captured["model_config"] = model_config
         return MagicMock(name="model")
 
@@ -2256,7 +2256,7 @@ def test_run_single_disagg_attention_dp_follows_the_gemma4_classification(
 
     captured = []
 
-    def fake_get_model(_model_path, model_config, _backend_name):
+    def fake_get_model(_model_path, model_config, _backend_name, **_kwargs):
         captured.append(model_config)
         return MagicMock(name="model")
 

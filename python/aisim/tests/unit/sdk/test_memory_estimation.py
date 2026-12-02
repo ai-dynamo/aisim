@@ -1600,7 +1600,9 @@ def test_gemma4_cache_rates_follow_each_attention_group(tmp_path, wrapped, mode,
 
     raw = _load_pre_downloaded_hf_config("nvidia/Gemma-4-26B-A4B-NVFP4")
     checkpoint = _write_config(tmp_path, raw if wrapped else raw["text_config"])
-    estimator = NaiveKVCacheEstimator.from_model_path(checkpoint, tp_size=8, pp_size=1, allow_hf_config_download=False)
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        checkpoint, tp_size=8, pp_size=1, moe_tp_size=8, allow_hf_config_download=False
+    )
     rate = (25 * 512 + 5 * 1024) * width
     assert estimate_kv_bytes_per_token(checkpoint, tp_size=8, pp_size=1, kvcache_quant_mode=mode) == rate
     estimator.set_kvcache_quant_mode(mode)
@@ -1614,6 +1616,7 @@ def test_gemma4_cache_rates_follow_each_attention_group(tmp_path, wrapped, mode,
         memory_fraction_kind="of_total",
         memory_fraction_value=0.9,
         tp_size=8,
+        moe_tp_size=8,
         allow_naive_fallback=True,
         naive_kv_reservation=1.0,
         kvcache_quant_mode=mode,
@@ -6300,7 +6303,7 @@ def test_wrapping_preserves_expert_defaults_and_replicated_sglang_prefill_cp(tmp
         scheduler_block_size=16,
     )
     for model, backend, topology in [
-        ("openai/gpt-oss-20b", "vllm", {"tp_size": 2}),
+        ("openai/gpt-oss-20b", "vllm", {"tp_size": 2, "moe_tp_size": 2}),
         ("Qwen/Qwen3-0.6B", "sglang", {"cp_size": 2}),
     ]:
         raw = _load_pre_downloaded_hf_config(model)
@@ -6314,9 +6317,14 @@ def test_wrapping_preserves_expert_defaults_and_replicated_sglang_prefill_cp(tmp
             if backend == "sglang":
                 assert native_config == function(model, "missing", backend, **opts, cp_size=1)
             else:
-                assert native_config != function(model, "missing", backend, **opts, **topology, moe_ep_size=2)
-                assert function(wrapped, "missing", backend, **opts, **topology, moe_ep_size=2) == function(
-                    model, "missing", backend, **opts, **topology, moe_ep_size=2
+                # An explicit expert-parallel width infers the tensor width, so
+                # it exercises the same total expert shard as the default
+                # tensor-parallel layout. Both layouts must still agree with the
+                # unwrapped checkpoint.
+                ep_opts = {**topology, "moe_ep_size": 2}
+                ep_opts.pop("moe_tp_size")
+                assert function(wrapped, "missing", backend, **opts, **ep_opts) == function(
+                    model, "missing", backend, **opts, **ep_opts
                 )
 
 

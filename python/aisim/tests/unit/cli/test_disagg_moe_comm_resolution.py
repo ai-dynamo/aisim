@@ -216,7 +216,7 @@ def _run_static(api, model_path, *, tp, moe_tp, moe_ep):
         engine_step_backend="rust",
         load_database=lambda _system: object(),
         get_backend=lambda _backend, *_, **_kw: object(),
-        get_model=lambda *_args: object(),
+        get_model=lambda *_args, **_kwargs: object(),
     )
 
 
@@ -339,5 +339,5 @@ def test_dense_gemma4_disagg_estimate_skips_moe_comm_resolution(monkeypatch):
         comm_quant_mode=None,
         load_database=lambda _system: object(),
         get_backend=lambda _backend: object(),
-        get_model=lambda *_args: object(),
+        get_model=lambda *_args, **_kwargs: object(),
     )

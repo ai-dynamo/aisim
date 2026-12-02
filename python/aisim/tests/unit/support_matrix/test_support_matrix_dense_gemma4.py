@@ -22,9 +22,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from tools.support_matrix.support_matrix import SupportMatrix
 
 from aisim_core.sdk.models import check_is_moe
+from tools.support_matrix.support_matrix import SupportMatrix
 
 pytestmark = pytest.mark.unit
 
