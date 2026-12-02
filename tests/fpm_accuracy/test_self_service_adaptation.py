@@ -204,6 +204,14 @@ def test_record_predictions_pairs_the_frozen_seed_with_each_pre_update_estimate(
             "frozen_prediction_ms": 10.0,
             "adaptive_prediction_ms": 10.0 + index,
         }
+    # The receipt carries both errors in every admission mode, not only with planner-tick.
+    assert receipt["scores"]["adaptive"]["_all"] == {
+        "n": 2.0,
+        "mape_pct": 0.0,
+        "median_ape_pct": 0.0,
+        "p95_ape_pct": 0.0,
+    }
+    assert receipt["scores"]["frozen"]["pure_decode"]["mape_pct"] == pytest.approx(100 / 22)
     assert restored.rows == online.rows
     assert not (case.output / "predictions.jsonl.partial").exists()
 
@@ -293,3 +301,182 @@ def test_record_predictions_finishes_only_after_restore_succeeds(adaptation):
     assert (case.output / "predictions.jsonl.partial").is_file()
     assert not (case.output / "predictions.jsonl").exists()
     assert not (case.output / "adaptation.json").exists()
+
+
+def write_timed_feedback(case, times_ms):
+    rows = [
+        {
+            "version": 1,
+            "worker_id": "test-worker",
+            "dp_rank": 0,
+            "counter_id": index,
+            "observed_at_unix_ms": observed,
+            "wall_time": 0.01,
+            "scheduled_requests": {"sum_prefill_tokens": 0, "num_decode_requests": 1, "sum_decode_kv_tokens": 128},
+        }
+        for index, observed in enumerate(times_ms)
+    ]
+    case.source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return rows
+
+
+def test_planner_tick_reads_the_latest_pass_at_each_tick_and_nothing_once_idle():
+    planner = adapt_gbdt.PlannerTick(5.0)
+    # Ticks fall at 5000, 10000, ... ms after the first pass. Only the tick at
+    # 5000 finds a pass under a second old (the one that completed at 4970).
+    completed = [0, 4970, 5100, 5110, 12000, 15400, 30100]
+    assert [planner.advance(at) for at in completed] == [False, False, True, False, False, False, False]
+    assert planner.idle_ticks == 5
+    with pytest.raises(ValueError, match="goes backward"):
+        planner.advance(30099)
+
+    after_idle = adapt_gbdt.PlannerTick(5.0)
+    # The tick at 5000 is idle; the one at 10000 reads the pass from 9500.
+    assert [after_idle.advance(at) for at in (0, 9500, 10200)] == [False, False, True]
+    assert after_idle.idle_ticks == 1
+
+    burst = adapt_gbdt.PlannerTick(5.0)
+    # Records published in the same millisecond are in order. The tick at 5000 reads the last of them.
+    assert [burst.advance(at) for at in (0, 4990, 5000, 5000, 5010)] == [False, False, False, False, True]
+    gap = adapt_gbdt.PlannerTick(5.0)
+    # One pass is read once: the tick at 5000 takes the pass from 4990, the ticks at 10000 and 15000 are idle.
+    assert [gap.advance(at) for at in (0, 4990, 16000)] == [False, False, True]
+    assert gap.idle_ticks == 2
+    # A fresh planner each time: without the check, a non-finite time after a pass would never return.
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="not a finite number"):
+            adapt_gbdt.PlannerTick(5.0).advance(bad)
+
+
+def test_planner_tick_pins_the_heartbeat_boundary_a_tick_on_a_pass_and_the_fixed_grid():
+    start = 1_795_630_001_234
+    boundary = adapt_gbdt.PlannerTick(5.0)
+    # The tick at +5000 reads a pass 999 ms old. The one at +10000 finds a pass exactly 1000 ms old: idle.
+    assert [boundary.advance(start + at) for at in (0, 4001, 5500, 9000, 10500)] == [False, False, True, False, False]
+    assert boundary.idle_ticks == 1
+    on_tick = adapt_gbdt.PlannerTick(5.0)
+    # A tick on a pass's own millisecond reads that pass, not the one before it.
+    assert [on_tick.advance(start + at) for at in (0, 4500, 5000, 5100)] == [False, False, False, True]
+    grid = adapt_gbdt.PlannerTick(5.0)
+    # The grid does not restart at an admission: the tick at +10000 reads the pass from +9995.
+    times = (0, 4990, 5010, 9980, 9995, 10010)
+    assert [grid.advance(start + at) for at in times] == [False, False, True, False, False, True]
+
+
+def test_planner_tick_scores_every_pass_and_admits_only_what_a_tick_read(adaptation):
+    case = adaptation
+    write_timed_feedback(case, [0, 4970, 5100, 5110, 12000])
+    case.invoke("--admission", "planner-tick", "--record-predictions")
+
+    online, frozen, restored = case.models
+    assert [event[1][0][0]["counter_id"] for event in online.events if event[0] == "tune"] == [1]
+    # The label read at the first tick enters after its own prediction and
+    # before the next pass is predicted.
+    assert [event[0] for event in online.events[:4]] == ["predict", "predict", "tune", "predict"]
+    assert not frozen.rows
+    assert restored.rows == online.rows
+
+    scores = [json.loads(line) for line in (case.output / "predictions.jsonl").read_text().splitlines()]
+    assert [score["admitted"] for score in scores] == [False, True, False, False, False]
+    assert [score["adaptive_prediction_ms"] for score in scores] == [10.0, 10.0, 11.0, 11.0, 11.0]
+    assert [score["frozen_prediction_ms"] for score in scores] == [10.0] * 5
+    assert [score["observed_at_unix_ms"] for score in scores] == [0, 4970, 5100, 5110, 12000]
+
+    receipt = json.loads((case.output / "adaptation.json").read_text())
+    assert receipt["scored_observations"] == 5
+    assert receipt["admitted_observations"] == 1
+    assert receipt["last_admitted_observation_index"] == 1
+    assert receipt["admission"] == {
+        "rule": "planner-tick",
+        "tick_seconds": 5.0,
+        "heartbeat_seconds": 1.0,
+        "admitted_by_store": {"pure_decode": 1},
+        "idle_ticks": 1,
+    }
+    assert receipt["scores"]["frozen"]["_all"] == {"n": 5.0, "mape_pct": 0.0, "median_ape_pct": 0.0, "p95_ape_pct": 0.0}
+    assert receipt["scores"]["adaptive"]["pure_decode"]["mape_pct"] == pytest.approx(6.0)
+
+
+def test_planner_tick_reads_the_last_of_several_records_published_together(adaptation):
+    case = adaptation
+    write_timed_feedback(case, [0, 4990, 5000, 5000, 5010])
+    case.invoke("--admission", "planner-tick")
+    online = case.models[0]
+    assert [event[1][0][0]["counter_id"] for event in online.events if event[0] == "tune"] == [3]
+
+
+@pytest.mark.parametrize("problem", ["no_time", "two_workers", "two_ranks", "backward"])
+def test_planner_tick_rejects_feedback_it_cannot_replay(adaptation, problem):
+    case = adaptation
+    rows = write_timed_feedback(case, [0, 4970, 5100])
+    if problem == "no_time":
+        del rows[1]["observed_at_unix_ms"]
+    elif problem == "two_workers":
+        rows[1]["worker_id"] = "other-worker"
+    elif problem == "two_ranks":
+        rows[1]["dp_rank"] = 1
+    else:
+        rows[2]["observed_at_unix_ms"] = 4000
+    case.source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    with pytest.raises(ValueError, match="observed_at_unix_ms|one worker and rank|goes backward"):
+        case.invoke("--admission", "planner-tick")
+    assert not case.models[0].rows
+    assert not (case.output / "adaptation.json").exists()
+
+
+def test_planner_tick_uses_the_given_tick_and_reports_stores_without_recording(adaptation):
+    case = adaptation
+    write_timed_feedback(case, [0, 1990, 2010, 2020])
+    case.invoke("--admission", "planner-tick", "--tick-seconds", "2")
+    online, restored = case.models
+    assert [event[1][0][0]["counter_id"] for event in online.events if event[0] == "tune"] == [1]
+    assert restored.rows == online.rows
+    receipt = json.loads((case.output / "adaptation.json").read_text())
+    assert receipt["admitted_observations"] == 1
+    assert receipt["admission"] == {
+        "rule": "planner-tick",
+        "tick_seconds": 2.0,
+        "heartbeat_seconds": 1.0,
+        "admitted_by_store": {"pure_decode": 1},
+        "idle_ticks": 0,
+    }
+    assert "scores" not in receipt
+    assert not (case.output / "predictions.jsonl").exists()
+
+
+def test_tick_seconds_needs_the_planner_rule_and_at_least_a_heartbeat(adaptation):
+    case = adaptation
+    with pytest.raises(SystemExit):
+        case.invoke("--tick-seconds", "5")
+    with pytest.raises(ValueError, match="at least 1"):
+        case.invoke("--admission", "planner-tick", "--tick-seconds", "0.5")
+    assert not case.models
+    assert not case.output.exists()
+
+
+def test_recorded_scores_use_the_evaluators_statistics():
+    fpm_learned = import_module("aisim_core.sdk.fpm_learned")
+    artifact = {
+        "schema": fpm_learned.SCHEMA_NAME,
+        "schema_version": fpm_learned.SCHEMA_VERSION,
+        "worker_type": "aggregated",
+        "target": "log_ms",
+        "features": ["num_decode_requests"],
+        "stores": {"pure_decode": {"baseline": 1.0, "trees": []}},
+    }
+    decode = {"num_decode_requests": 1, "sum_decode_kv_tokens": 32}
+    prefill = {"num_prefill_requests": 1, "sum_prefill_tokens": 32}
+    groups, predictions, errors = [], {}, adapt_gbdt.Errors()
+    for counter in range(41):
+        wall = 0.002 + 0.0001 * counter
+        row = {"version": 1, "worker_id": "w", "dp_rank": 0, "counter_id": counter, "wall_time": wall}
+        groups.append([row | {"scheduled_requests": prefill if counter % 7 == 0 else decode}])
+        predictions[counter] = 1.5 + 0.13 * ((counter * 5) % 11)
+        errors.add(fpm_learned.classify_workload(groups[-1], "aggregated"), predictions[counter], wall)
+
+    expected = fpm_learned.evaluate(artifact, groups, predict=lambda ranks: predictions[ranks[0]["counter_id"]])
+    summary = errors.summary()
+    assert set(summary) == set(expected) == {"_all", "pure_decode", "pure_prefill"}
+    for kind, statistics in expected.items():
+        assert summary[kind] == pytest.approx(statistics)
