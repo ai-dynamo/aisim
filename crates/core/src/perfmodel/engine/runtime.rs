@@ -1503,23 +1503,22 @@ impl Engine {
     /// with derived parts (see `Qwen38MtpIterationOp::pricing_label`), and,
     /// once per priced cell on its first term, the requests the cell was
     /// measured at, outside which it is extrapolated
-    /// (`Qwen38MtpIterationOp::range_label`). Only a `worker_type` that runs
-    /// prefill (aggregated or prefill) reads the context ops, and only one that
-    /// decodes (aggregated or decode) reads the generation ops, so each
-    /// disaggregated role notes only the prices it reads. Empty when every price
-    /// the role reads matches the deployment.
+    /// (`Qwen38MtpIterationOp::range_label`). Empty when every price matches
+    /// the deployment. A `worker_type` notes the ops it runs: a prefill worker
+    /// prices no generation op and a decode worker no context op.
     pub fn pricing_notes(&self, worker_type: ForwardPassWorkerType) -> Vec<String> {
-        let prefills = worker_type != ForwardPassWorkerType::Decode;
-        let decodes = worker_type != ForwardPassWorkerType::Prefill;
         // One range note per priced cell: (tp, ep, nextn) of the terms noted.
         let mut ranged = Vec::new();
         let mut notes = Vec::new();
-        for op in self
+        let context = self
             .context_ops
             .iter()
-            .filter(|_| prefills)
-            .chain(self.generation_ops.iter().filter(|_| decodes))
-        {
+            .filter(|_| worker_type != ForwardPassWorkerType::Decode);
+        let generation = self
+            .generation_ops
+            .iter()
+            .filter(|_| worker_type != ForwardPassWorkerType::Prefill);
+        for op in context.chain(generation) {
             match op {
                 Op::Qwen38PrefillHost(floor) => notes.extend(
                     floor
@@ -5154,6 +5153,51 @@ pub(crate) mod tests {
                 .pricing_notes(ForwardPassWorkerType::Aggregated)
                 .is_empty()
         );
+    }
+
+    /// A decode worker prices and notes the iteration terms as an aggregated
+    /// one does. A prefill worker runs no generation op: its prefill steps price
+    /// no iteration term and it notes none.
+    #[test]
+    fn mtp_iteration_terms_follow_the_worker_type() {
+        let (_root, engine) = mtp_iteration_engine(true, 1);
+        let range = "iteration_sampling: measured at 3-9 requests; extrapolated elsewhere";
+        assert_eq!(
+            engine.pricing_notes(ForwardPassWorkerType::Decode),
+            vec![range]
+        );
+        assert!(
+            engine
+                .pricing_notes(ForwardPassWorkerType::Prefill)
+                .is_empty()
+        );
+        let iteration_ops = |scheduled: crate::ScheduledRequestMetrics| {
+            let metrics = ForwardPassMetrics {
+                scheduled_requests: scheduled,
+                ..Default::default()
+            };
+            let estimate = engine
+                .forward_pass_estimate(&[metrics], true, None)
+                .unwrap();
+            estimate.ranks[estimate.max_rank.unwrap()]
+                .operations
+                .iter()
+                .filter(|o| o.name.starts_with("iteration_"))
+                .map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let decode = iteration_ops(crate::ScheduledRequestMetrics {
+            num_decode_requests: 8 * 4,
+            sum_decode_kv_tokens: 8 * 4 * 4096,
+            ..Default::default()
+        });
+        assert_eq!(decode.len(), 4);
+        let prefill = iteration_ops(crate::ScheduledRequestMetrics {
+            num_prefill_requests: 1,
+            sum_prefill_tokens: 512,
+            ..Default::default()
+        });
+        assert!(prefill.is_empty(), "{prefill:?}");
     }
 
     /// The agg estimator's composed step runs the iteration terms once with its
