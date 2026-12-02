@@ -851,7 +851,7 @@ impl Worker {
         };
         worker.kv_cache_layout = worker.registration_layout();
         if worker.is_bare_backend_list() {
-            // Fresh raw evidence identifies this as one worker, even without its coordinates.
+            // Earlier projections used this field for declarations and unphased summaries alike.
             worker.unphased_backend_sets.insert(worker.backends.clone());
         }
         Ok(worker)
@@ -1338,7 +1338,6 @@ impl Worker {
         };
         // An unidentified historical peer could use a layer-outer layout and hash its first backend.
         if !self.unphased_backend_sets.is_empty()
-            && self.backend_name_source != Some(BackendNameSource::Declared)
             && layout::possible_gpu(self) & layout::LAYER_FIRST != 0
         {
             if let Some(first) = &self.first_backend_names {
@@ -1756,6 +1755,13 @@ impl NixlIdentity {
                     } else {
                         None
                     };
+                    if !previous_layouts
+                        && worker.backend_name_source == Some(BackendNameSource::Declared)
+                    {
+                        // This raw row declares the names for one worker, even without coordinates.
+                        // Leave unphased alternatives for archives that lost worker boundaries.
+                        worker.unphased_backend_sets.clear();
+                    }
                     let release = source_version.or_else(|| {
                         row["backend_version"]
                             .as_str()

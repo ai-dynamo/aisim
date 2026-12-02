@@ -4807,10 +4807,10 @@ def test_grouped_push_preserves_recorded_backend_names_and_legacy_uncertainty(fo
 def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(version):
     from aisim import _runtime
 
-    def observed(phase, data):
-        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"))
+    def observed(phase, data, tp_size=None):
+        return _runtime.GroupedPdObservation(phase, (json.dumps(data), None, "auto"), tp_size=tp_size)
 
-    def requirement(names, peer):
+    def requirement(names, peer, tp_size=None):
         worker = {
             "kind": "worker",
             "phase": "prefill",
@@ -4819,7 +4819,8 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
             "cache": {"kv_cache_layout": "BLHNC"},
             "attention_backend": names,
         }
-        return observed("prefill", {"artifacts": [{"evidence": worker}]}).requirement(observed("decode", peer))
+        sender = observed("prefill", {"artifacts": [{"evidence": worker}]}, tp_size)
+        return sender.requirement(observed("decode", peer, tp_size))
 
     raw = {"artifacts": [], "worker_attention_backends": [["A", "B"], ["A", "C"]]}
     compact = json.loads(_runtime.nixl_worker_observations(json.dumps(raw)))
@@ -4866,6 +4867,12 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
     for peer in (captured, {"worker_observations": saved}):
         assert requirement(["A", "B", "C"], peer) is None
         assert "attention_backend" in requirement(["A", "B"], peer)
+        assert "attention_backend" in requirement(["A"], peer, tp_size=1)
+    legacy = {"artifacts": [], "worker_attention_backends": [["A", "B", "C"]]}
+    old_rows = json.loads(_runtime.nixl_worker_observations(json.dumps(legacy)))
+    assert old_rows == json.loads(_runtime.nixl_worker_observations(json.dumps(captured), previous_layouts=True))
+    for peer in (legacy, {"worker_observations": old_rows}):
+        assert requirement(["A"], peer, tp_size=1) is None
     compact[0]["unphased_backend_sets"].append(["unobserved"])
     with pytest.raises(ValueError):
         observed("decode", {"worker_observations": compact})

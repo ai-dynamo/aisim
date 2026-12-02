@@ -3837,7 +3837,7 @@ mod tests {
         let refusals: [Refusal; 18] = [
             (
                 |wire| wire["kv_cache_groups"][1]["prefill_checkpoint_blocks"] = 1.into(),
-                "prefill checkpoint block on a state group with prefix_cacheable=false",
+                "grouped FPM cache P/D cannot transfer a prefill checkpoint block on a state group with prefix_cacheable=false",
             ),
             (
                 |wire| {
