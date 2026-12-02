@@ -3932,7 +3932,28 @@ def test_import_refuses_a_kernel_block_of_a_layer_that_stores_one_state_per_toke
 
 
 def test_split_sparse_mla_kernel_pages_must_use_the_state_axis_stride(tmp_path):
+    from aisim import _runtime
+
     path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    result = validate_observations(path, launches)["tp2"]
+    archive = json.loads(result["resources"]["runtime_memory"]["provenance"])
+    # Older raw archives contain the stock layer class and view, but omit the writer binding.
+    for artifact in archive["artifacts"]:
+        artifact["evidence"].pop("instrumentation_binding", None)
+    original = json.dumps(archive)
+    assert _runtime.GroupedPdObservation("prefill", (original, None, "auto"))
+    compact = {"worker_observations": json.loads(_runtime.nixl_worker_observations(original))}
+    assert _runtime.GroupedPdObservation("prefill", (json.dumps(compact), None, "auto"))
+    for artifact in archive["artifacts"]:
+        record = artifact["evidence"]
+        if record["kind"] == "worker":
+            (view,) = record["cache"]["layer_tensors"]["indexer.0"]
+            view.update(shape=[226, 8, 8], stride_bytes=[128, 15, 1])
+    invalid = json.dumps(archive)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("prefill", (invalid, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(invalid)
     _edit_view(path, "indexer.0", shape=[226, 8, 8], stride_bytes=[128, 15, 1])
     assert _import_diagnostics(path, launches) == [
         "tp2: layer view stride contradicts its sparse MLA kernel states: indexer.0"

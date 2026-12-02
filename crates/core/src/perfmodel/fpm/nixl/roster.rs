@@ -436,10 +436,23 @@ fn checked_tensor_span(dimensions: &mut [(u64, u64)], item: u64) -> Option<u128>
 }
 
 /// Byte interval occupied by a v0.33 layer view in one physical pool block.
-fn layer_view_interval(view: &Value, ratio: u64, storage_size: u64) -> Option<(u128, u128)> {
+fn layer_view_interval(
+    view: &Value,
+    ratio: u64,
+    storage_size: u64,
+    split_sparse_mla: bool,
+) -> Option<(u128, u128)> {
     let item = super::positive(&view["element_size_bytes"])?;
     let start = u128::from(view["storage_offset_bytes"].as_u64()?);
     let mut dimensions = tensor_dimensions(view)?;
+    // The stock sparse binder splits the state axis into pages. The recorded
+    // class and physical dimensions establish this stride even on an older capture.
+    if split_sparse_mla
+        && let &[(_, page_stride), (states, state_stride), _] = dimensions.as_slice()
+        && states.checked_mul(state_stride) != Some(page_stride)
+    {
+        return None;
+    }
     // The block axis is zero for the v0.33 layer-list format. Its in-page
     // extent covers only the kernel blocks of one pool block.
     let blocks = dimensions.first()?.0;
@@ -906,16 +919,7 @@ fn check_tensor_blocks(
                 let states = super::positive(states).ok_or_else(capacity_conflict)?;
                 let kernel = super::positive(&view["kernel_block_size_tokens"])
                     .ok_or_else(capacity_conflict)?;
-                if !kernel_states_match(&spec["tokens_per_state"], kernel, states)
-                    || (heads == 1
-                        && view["kernel_block_stride"]
-                            .as_u64()
-                            .is_some_and(|stride| stride > 0)
-                        && view["stride_bytes"][1]
-                            .as_u64()
-                            .and_then(|stride| stride.checked_mul(states))
-                            != view["stride_bytes"][0].as_u64())
-                {
+                if !kernel_states_match(&spec["tokens_per_state"], kernel, states) {
                     return Err(capacity_conflict());
                 }
             }
@@ -1008,8 +1012,16 @@ fn check_tensor_blocks(
                     if spacing != 0 {
                         step = spacing;
                     }
-                    let interval = layer_view_interval(view, ratio, storages[storage])
-                        .ok_or_else(capacity_conflict)?;
+                    let split_sparse_mla = spacing != 0
+                        && indexer == Some(1)
+                        && views.len() == 1
+                        && record["runtime"]["version"]
+                            .as_str()
+                            .map(super::FpmRuntimeMemoryConfig::modeled_release)
+                            == Some("0.33.0");
+                    let interval =
+                        layer_view_interval(view, ratio, storages[storage], split_sparse_mla)
+                            .ok_or_else(capacity_conflict)?;
                     if interval.1 > u128::from(start) + u128::from(page) {
                         return Err(capacity_conflict());
                     }
