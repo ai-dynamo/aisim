@@ -147,6 +147,9 @@ of the idle lies between kernels of one MoE, mHC or QSA block, which the
 module rows may already time: at most 55-135 us per verify on Blackwell and
 510-540 us on H200. The derivation, the per-batch medians and that bound are in
 [`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
+The agg estimator's composed mixed steps price the verify graph term and the
+two draft graph terms once per step that has decode requests, with the decode
+work; a prefill-only composed step prices none of them.
 
 | System | TP | Verify graph (us per replay) | Batch range |
 | --- | --- | --- | --- |

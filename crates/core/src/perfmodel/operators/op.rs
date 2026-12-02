@@ -712,6 +712,12 @@ impl Op {
         matches!(self, Op::Qwen38PrefillHost(_))
     }
 
+    /// A Qwen3.8 MTP draft or target-verify graph term: framework kernels and
+    /// idle time of one graph replay per verify forward.
+    pub fn is_mtp_graph(&self) -> bool {
+        matches!(self, Op::Qwen38MtpGraph(_))
+    }
+
     /// True if this op's name matches Python's mix-step filter for the
     /// context-attention bucket. Python uses literal string equality on
     /// `"context_attention"` — that's the LLAMA / MOE attention op name.
