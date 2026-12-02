@@ -110,7 +110,7 @@ from pathlib import Path
 
 import pytest
 from collector.fpm_forward.database import aggregate_cell
-from collector.fpm_forward.native_artifact import validate_native_collection
+from collector.fpm_forward.native_artifact import SglangPointsSource, validate_native_collection
 from collector.fpm_forward.types import ParallelTopology
 
 from .test_fpm_runner import _cell
@@ -4764,7 +4764,9 @@ def test_end_to_end_the_host_refuses_the_points_of_an_inherited_file_for_a_plan_
     # writer of the rows, so that the one row is not published as the cell.
     refusal = _HOST_WANTS_THE_POINTS_OF_THE_PLAN.format(_THE_GENERATED_GRID, "manifest", points_file)
     with pytest.raises(ValueError) as refused:
-        validate_native_collection(cell, launch.root / "raw", expected_points=("generated", None), **keywords)
+        validate_native_collection(
+            cell, launch.root / "raw", expected_points=SglangPointsSource("generated"), **keywords
+        )
     assert str(refused.value) == refusal + str(launch.rank_path)
     with pytest.raises(ValueError) as refused:
         aggregate_cell(_plan_without_a_points_file(cell), cell, launch.root, expected_attempt_id="attempt")
@@ -4774,14 +4776,22 @@ def test_end_to_end_the_host_refuses_the_points_of_an_inherited_file_for_a_plan_
     assert (
         len(
             validate_native_collection(
-                cell, launch.root / "raw", expected_points=("manifest", digest), **keywords
+                cell,
+                launch.root / "raw",
+                expected_points=SglangPointsSource("manifest", digest, ONE_POINT_MANIFEST),
+                **keywords,
             ).points
         )
         == 1
     )
     other = "0" * 64
     with pytest.raises(ValueError) as refused:
-        validate_native_collection(cell, launch.root / "raw", expected_points=("manifest", other), **keywords)
+        validate_native_collection(
+            cell,
+            launch.root / "raw",
+            expected_points=SglangPointsSource("manifest", other, ONE_POINT_MANIFEST),
+            **keywords,
+        )
     assert str(refused.value) == (
         _HOST_WANTS_THE_POINTS_OF_THE_PLAN.format(_THE_POINTS_FILE.format(other), "manifest", points_file)
         + str(launch.rank_path)

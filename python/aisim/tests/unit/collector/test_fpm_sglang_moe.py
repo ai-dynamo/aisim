@@ -45,7 +45,13 @@ import pytest
 from collector.fpm_forward import cli, native_artifact, planner, runner
 from collector.fpm_forward.database import aggregate_cell
 from collector.fpm_forward.entry import resolve_inputs
-from collector.fpm_forward.native_artifact import plan_is_moe, plan_points_source, validate_native_collection
+from collector.fpm_forward.native_artifact import (
+    SglangPointsSource,
+    _InvalidGlmMeasurement,
+    plan_is_moe,
+    plan_points_source,
+    validate_native_collection,
+)
 from collector.fpm_forward.runtime import sglbench_artifact as artifact
 from collector.fpm_forward.runtime import sglbench_content as content
 from collector.fpm_forward.runtime_memory import saved_plan_identity
@@ -820,6 +826,39 @@ def _recorded_points(payloads: list[dict], source: object, points_file: object) 
     return payloads
 
 
+def _manifest_files(plan, cell, coordinates=None) -> list[dict]:
+    """Synthetic rank files at the manifest coordinates, with fresh sequential benchmark IDs."""
+    phase = cell.workload_kind
+    if coordinates is None:
+        coordinates = json.loads(plan.options.benchmark_points_json)[phase]
+    points = [
+        {
+            "point_type": phase,
+            "benchmark_id": index,
+            "batch_size": point["batch_size"],
+            "total_prefill_tokens": point.get("total_prefill_tokens", 0),
+            "total_kv_read_tokens": point["total_kv_read_tokens"],
+            "sample_reasons": [
+                "explicit",
+                *(
+                    ["kvwarm_real_kv"]
+                    if phase == "decode"
+                    else ["prefill_real_seed"]
+                    if point["total_kv_read_tokens"]
+                    else []
+                ),
+            ],
+        }
+        for index, point in enumerate(coordinates, start=1)
+    ]
+    producer = _fake_producer(cell) if plan_is_moe(plan) else _fake_dense_producer(cell)
+    extra = {"kvwarm_dataset": FAKE_DATASET} if phase == "decode" and plan_is_moe(plan) else {}
+    payloads = _rank_artifacts(phase, points, dp=cell.topology.dp, producer=producer, **extra)
+    return _recorded_points(
+        payloads, "manifest", {"name": "benchmark-points.json", "sha256": plan.options.benchmark_points_sha256}
+    )
+
+
 def test_a_plan_says_where_its_points_come_from_and_a_stand_in_without_options_says_nothing(tmp_path):
     points = tmp_path / "points.json"
     points.write_text(json.dumps(ONE_POINT_FILE))
@@ -827,19 +866,21 @@ def test_a_plan_says_where_its_points_come_from_and_a_stand_in_without_options_s
     without = _plan_of("dense")
     frozen, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
 
-    assert plan_points_source(without) == ("generated", None)
+    assert plan_points_source(without) == SglangPointsSource("generated")
     # The digest is the one of the bytes the runner stages for a cell, which the launcher hashes in the pod.
     digest = frozen.options.benchmark_points_sha256
     assert digest == hashlib.sha256(frozen.options.benchmark_points_json.encode("utf-8")).hexdigest()
-    assert plan_points_source(frozen) == ("manifest", digest)
+    assert plan_points_source(frozen) == SglangPointsSource("manifest", digest, ONE_POINT_FILE)
     # A saved plan keeps the points and not their digest, and the text of its points is not the canonical
     # one. The digest is still the one of the staged file. The same plan read back for vLLM says nothing:
     # the rank files of a vLLM cell are not held against the source of their points.
     saved = saved_plan_identity(json.loads(json.dumps(frozen.to_dict())))
     assert saved.backend == "sglang" and not hasattr(saved.options, "benchmark_points_sha256")
     assert saved.options.benchmark_points_json != frozen.options.benchmark_points_json
-    assert plan_points_source(saved) == ("manifest", digest)
-    assert plan_points_source(saved_plan_identity(json.loads(json.dumps(without.to_dict())))) == ("generated", None)
+    assert plan_points_source(saved) == SglangPointsSource("manifest", digest, ONE_POINT_FILE)
+    assert plan_points_source(saved_plan_identity(json.loads(json.dumps(without.to_dict())))) == SglangPointsSource(
+        "generated"
+    )
     assert plan_points_source(dataclasses.replace(saved, backend="vllm")) is None
     assert plan_points_source(SimpleNamespace(sha256="plan-sha", backend="sglang")) is None
     stand_in = SimpleNamespace(backend="sglang", options=SimpleNamespace(warmup_iterations=3))
@@ -897,23 +938,29 @@ _NOT_THE_POINTS_FILE_OF_THE_PLAN = {
 
 
 @pytest.mark.parametrize("name", [None, *_NOT_THE_POINTS_FILE_OF_THE_PLAN])
-def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_path, name):
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_path, name, phase):
     points = tmp_path / "points.json"
     points.write_text(json.dumps(ONE_POINT_FILE))
     plan, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
     digest = plan.options.benchmark_points_sha256
-    cell = _two_gpu_cell(plan, "decode", plan.cells[0].kv_cache_dtype)
+    cell = _two_gpu_cell(plan, phase, plan.cells[0].kv_cache_dtype)
     # The name is the one of the staged file in the pod; it is not compared.
     own_file = {"name": "benchmark-points.json", "sha256": digest}
     source, points_file = ("manifest", own_file) if name is None else _NOT_THE_POINTS_FILE_OF_THE_PLAN[name]
     if name == "the-generated-grid":
         points_file = None
 
-    written = _collected(tmp_path, plan, cell, _recorded_points(_files_of(plan, cell), source, points_file))
+    written = _collected(tmp_path, plan, cell, _recorded_points(_manifest_files(plan, cell), source, points_file))
 
     if name is None:
-        assert len(_validate(plan, cell, tmp_path).points) == len(_points("decode"))
-        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")) == len(_points("decode"))
+        (measurement,) = _validate(plan, cell, tmp_path).points
+        assert measurement.point["batch_size"] == 1
+        assert measurement.point["total_prefill_tokens"] == (16 if phase == "prefill" else 0)
+        assert measurement.point["total_kv_read_tokens"] == (16 if phase == "decode" else 0)
+        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")) == 1
+        saved = saved_plan_identity(json.loads(json.dumps(plan.to_dict())))
+        assert len(_validate(saved, cell, tmp_path).points) == 1
         return
     message = _NOT_THE_POINTS_OF_THE_PLAN.format(_THE_POINTS_FILE.format(digest), source, points_file)
     with pytest.raises(ValueError) as refused:
@@ -922,6 +969,76 @@ def test_the_files_of_a_plan_with_a_points_file_must_record_that_very_file(tmp_p
     with pytest.raises(ValueError) as refused:
         aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
     assert str(refused.value) == message + written["rank_files"][0]
+
+
+@pytest.mark.parametrize(
+    ("phase", "changed_field"),
+    [
+        ("prefill", None),
+        ("decode", None),
+        ("prefill", "batch_size"),
+        ("decode", "batch_size"),
+        ("prefill", "total_prefill_tokens"),
+        ("prefill", "total_kv_read_tokens"),
+        ("decode", "total_kv_read_tokens"),
+    ],
+)
+def test_correct_manifest_digest_does_not_admit_other_measured_coordinates(tmp_path, phase, changed_field):
+    points = tmp_path / "points.json"
+    points.write_text(json.dumps(ONE_POINT_FILE))
+    plan, _overrides = _resolved("--model-path", DENSE_MODEL, "--fpm-benchmark-points-file", str(points), presets=())
+    cell = _two_gpu_cell(plan, phase, plan.cells[0].kv_cache_dtype)
+    if changed_field is None:
+        payloads = _files_of(plan, cell)  # The original unrelated three-point decode fixture (four for prefill).
+    else:
+        value = 2 if changed_field == "batch_size" else 32
+        payloads = _manifest_files(plan, cell, [{**ONE_POINT_FILE[phase][0], changed_field: value}])
+    _recorded_points(
+        payloads, "manifest", {"name": "benchmark-points.json", "sha256": plan.options.benchmark_points_sha256}
+    )
+    _collected(tmp_path, plan, cell, payloads)
+
+    # Every other rule admits these complete, internally consistent rank files.
+    assert len(_validate(plan, cell, tmp_path, expected_points=None).points) == (
+        len(_points(phase)) if changed_field is None else 1
+    )
+    message = f"coordinates differ from the frozen manifest's {phase} phase"
+    with pytest.raises(_InvalidGlmMeasurement, match=message):
+        _validate(plan, cell, tmp_path)
+    with pytest.raises(_InvalidGlmMeasurement, match=message):
+        aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")
+    with pytest.raises(_InvalidGlmMeasurement, match=message):
+        runner._runtime_collection_summary(
+            cell,
+            tmp_path / "raw",
+            expected_plan_sha256=plan.sha256,
+            expected_attempt_id="attempt",
+            backend="sglang",
+            is_moe=False,
+            points_source=plan_points_source(plan),
+        )
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("case", ["reordered", "missing"])
+def test_manifest_coordinate_comparison_preserves_counts_and_ignores_order(tmp_path, phase, case):
+    manifest = json.loads(json.dumps(ONE_POINT_FILE))
+    manifest[phase].append({**manifest[phase][0], "total_kv_read_tokens": 32})
+    points = tmp_path / "points.json"
+    points.write_text(json.dumps(manifest))
+    plan, _overrides = _resolved("--fpm-benchmark-points-file", str(points), presets=())
+    cell = _cell(plan, phase, "dep")
+    coordinates = {
+        "reordered": list(reversed(manifest[phase])),
+        "missing": manifest[phase][:1],
+    }[case]
+    _collected(tmp_path, plan, cell, _manifest_files(plan, cell, coordinates))
+    if case == "reordered":
+        assert len(_validate(plan, cell, tmp_path).points) == 2
+        assert len(aggregate_cell(plan, cell, tmp_path, expected_attempt_id="attempt")) == 2
+    else:
+        with pytest.raises(_InvalidGlmMeasurement, match="coordinates differ from the frozen manifest"):
+            _validate(plan, cell, tmp_path)
 
 
 # name: (the change to the producer block of a bfloat16 cell, what the refusal says it found, what it says of
@@ -1131,7 +1248,14 @@ def _fake_cluster(plan, changed=None):
             return ["pod-0"]
 
         def stage(self, _pods, files):
-            pass
+            self.points_file = next((path for path in files if path.name == runner.POINTS_FILENAME), None)
+
+        def _exec_checked(self, _pod, command, **_keywords):
+            # The remote command checks the staged file and writes an attempt-bound receipt. Simulate that
+            # handoff locally; all paths and bytes here are synthetic pytest data.
+            receipt = json.loads(command[3])
+            assert hashlib.sha256(self.points_file.read_bytes()).hexdigest() == receipt["sha256"]
+            (self.pod / runner.POINTS_RECEIPT_FILENAME).write_text(json.dumps(receipt))
 
         def prepare_attempt(self, _pods, **keywords):
             # What the provenance program writes in a pod whose installed release is the one the plan names.
@@ -1148,7 +1272,11 @@ def _fake_cluster(plan, changed=None):
             (self.pod / "collector-provenance.json").write_text(json.dumps(provenance))
 
         def execute(self, _pods):
-            payloads = _launcher_files(self.cell)
+            payloads = (
+                _manifest_files(plan, self.cell)
+                if plan.options.benchmark_points_json is not None
+                else _launcher_files(self.cell)
+            )
             for payload in payloads:
                 changed.get(self.cell.cell_id, lambda _producer: None)(payload["producer"])
             artifact.write_artifacts(str(self.pod / "benchmark.json"), payloads)
@@ -1157,6 +1285,85 @@ def _fake_cluster(plan, changed=None):
             pass
 
     return FakeCluster
+
+
+@pytest.mark.parametrize("mismatch", ["source", "coordinates"])
+def test_resume_fails_and_retries_an_unpublished_passed_cell_with_points_from_another_plan(
+    tmp_path, monkeypatch, mismatch
+):
+    points = tmp_path / "points.json"
+    points.write_text(json.dumps(ONE_POINT_FILE))
+    plan, overrides = _resolved("--fpm-benchmark-points-file", str(points))
+    monkeypatch.setattr(runner, "KubernetesCellRunner", _fake_cluster(plan))
+    campaign = {
+        "generator_overrides": overrides,
+        "checkpoint_dir": str(tmp_path / "checkpoints"),
+        "artifact_root": str(tmp_path / "artifacts"),
+        "publish_database": False,
+    }
+    assert runner.run_collection(plan, resume=False, retry_failed=False, **campaign) == []
+    checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    cell = _cell(plan, "decode", "tep")
+    old_attempt = checkpoint["cells"][cell.cell_id]["attempt_id"]
+    cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
+    payloads = _manifest_files(plan, cell, [{"batch_size": 1, "total_kv_read_tokens": 32}])
+    if mismatch == "source":
+        _recorded_points(payloads, "generated", None)
+    artifact.write_artifacts(str(cell_dir / "raw" / "pod-0" / "benchmark.json"), payloads)
+
+    # A plain resume must demote the old passed record, even when publication is disabled. It must not
+    # silently relaunch a failed cell without the retry option.
+    render = runner._render_cell
+    monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("resume without retry launched work"))
+    assert runner.run_collection(plan, resume=True, retry_failed=False, **campaign) == [
+        {
+            "module": "fpm_forward",
+            "error_type": "IncompleteCampaign",
+            "error_message": "validation collection has incomplete cells",
+            "classification": "campaign_incomplete",
+        }
+    ]
+    failed = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
+    assert failed["status"] == "failed" and failed["attempt_id"] == old_attempt
+    assert failed["error_type"] == "_InvalidGlmMeasurement"
+    assert ("did not measure the points" if mismatch == "source" else "coordinates differ") in failed["error"]
+
+    # The existing retry path replaces the invalid files with one measurement at the requested coordinate.
+    monkeypatch.setattr(runner, "_render_cell", render)
+    assert runner.run_collection(plan, resume=True, retry_failed=True, **campaign) == []
+    repaired = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
+    assert repaired["status"] == "passed" and repaired["attempt_id"] != old_attempt
+    assert repaired["measured_point_count"] == 1
+    assert len(aggregate_cell(plan, cell, cell_dir, expected_attempt_id=repaired["attempt_id"])) == 1
+
+
+def test_resume_keeps_a_validated_terminal_publication_when_retained_points_no_longer_match(
+    tmp_path, monkeypatch, caplog
+):
+    plan, overrides = _resolved()
+    monkeypatch.setattr(runner, "KubernetesCellRunner", _fake_cluster(plan))
+    campaign = {
+        "generator_overrides": overrides,
+        "checkpoint_dir": str(tmp_path / "checkpoints"),
+        "artifact_root": str(tmp_path / "artifacts"),
+        "database_root": str(tmp_path / "systems"),
+    }
+    assert runner.run_collection(plan, resume=False, retry_failed=False, **campaign) == []
+    checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    cell = _cell(plan, "decode", "tep")
+    cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
+    payloads = _recorded_points(_launcher_files(cell), "manifest", {"name": "other.json", "sha256": "1" * 64})
+    artifact.write_artifacts(str(cell_dir / "raw" / "pod-0" / "benchmark.json"), payloads)
+    monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("terminal resume launched work"))
+
+    assert runner.run_collection(plan, resume=True, retry_failed=True, **campaign) == []
+
+    resumed = json.loads(checkpoint_path.read_text())
+    assert resumed["cells"][cell.cell_id] == checkpoint["cells"][cell.cell_id]
+    assert resumed["database"] == checkpoint["database"]
+    assert any("Skipping metadata refresh" in message and cell.cell_id in message for message in caplog.messages)
 
 
 def test_a_campaign_of_the_default_preset_renders_the_sizes_of_each_layout_and_publishes_dep_and_pure_tp_rows(

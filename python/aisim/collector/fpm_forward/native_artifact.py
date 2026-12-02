@@ -56,7 +56,7 @@ PRODUCER_RECEIPT_FILENAME = "producer-receipt.json"
 
 
 class _InvalidGlmMeasurement(ValueError):
-    """The retained GLM measurement contradicts its raw evidence."""
+    """A retained measurement contradicts its raw evidence or frozen plan."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2206,11 +2206,20 @@ def plan_is_moe(plan: object) -> bool | None:
     return is_moe if isinstance(is_moe, bool) else None
 
 
-def plan_points_source(plan: object) -> tuple[str, str | None] | None:
+@dataclass(frozen=True)
+class SglangPointsSource:
+    """The source identity and frozen coordinates an SGLang plan requires."""
+
+    source: str
+    sha256: str | None = None
+    manifest: dict[str, Any] | None = None
+
+
+def plan_points_source(plan: object) -> SglangPointsSource | None:
     """Where the points of an SGLang cell of ``plan`` come from, for ``expected_points`` of the validator.
 
-    ``("manifest", sha256)`` for a plan with a frozen points file, where the digest is that of the file the
-    runner stages (runner.py ``_stage_points_file``), and ``("generated", None)`` for a plan without one. This
+    Includes the manifest and the digest of the file the runner stages (runner.py ``_stage_points_file``)
+    for a plan with a frozen points file, and names ``generated`` for a plan without one. This
     holds for every cell of an SGLang plan and for a smoke of it: a plan with a points file runs no smoke
     (runner.py ``_cell_points``), and the list a plan generates for itself belongs to a vLLM architecture.
 
@@ -2226,17 +2235,18 @@ def plan_points_source(plan: object) -> tuple[str, str | None] | None:
         return None
     points_json = options.benchmark_points_json
     if points_json is None:
-        return ("generated", None)
+        return SglangPointsSource("generated")
+    manifest = json.loads(points_json)
     digest = getattr(options, "benchmark_points_sha256", None)
     if not isinstance(digest, str) or not digest:
-        canonical = json.dumps(
-            json.loads(points_json), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        )
+        canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return ("manifest", digest)
+    return SglangPointsSource("manifest", digest, manifest)
 
 
-def _validate_sglang_points_source(expected: tuple[str, str | None], payload: dict, path: Path) -> None:
+def _validate_sglang_points_source(
+    expected: SglangPointsSource, payload: dict, path: Path, *, phase: str, points: list[dict[str, Any]]
+) -> None:
     """Refuse an SGLang rank artifact whose pod did not measure the points its plan names.
 
     The points of a cell are those of its plan: the launcher's generated grid, or the points file the plan
@@ -2251,9 +2261,13 @@ def _validate_sglang_points_source(expected: tuple[str, str | None], payload: di
     the name and the SHA256 of the file it read. Both are held against ``expected``, which is
     ``plan_points_source`` of the plan. The name of the file is not compared: it is a place in the pod.
 
+    A matching digest alone does not prove which points were measured. For a manifest, also compare the
+    validated coordinates of this rank with the active phase of the frozen plan. Count coordinates rather
+    than comparing execution order: KV warm-up can reorder the work, but cannot drop or duplicate it.
+
     Run in the unit tests only, on the files the launcher writes there with a FAKE in the place of SGLang.
     """
-    source, digest = expected
+    source, digest = expected.source, expected.sha256
     config = payload.get("config")
     producer = payload.get("producer")
     found_source = config.get("points_source") if isinstance(config, dict) else None
@@ -2268,10 +2282,28 @@ def _validate_sglang_points_source(expected: tuple[str, str | None], payload: di
         )
         matches = found_source == "manifest" and found_digest == digest
     if not matches:
-        raise ValueError(
+        raise _InvalidGlmMeasurement(
             f"native SGLang rank artifact did not measure the points of its plan: the plan names {wanted}, "
             f"found config.points_source {found_source!r} and producer.points_file {found_file!r}: {path}"
         )
+    if source == "manifest":
+        if expected.manifest is None:
+            raise ValueError("SGLang manifest validation requires the frozen points, not only their digest")
+
+        def coordinates(entries):
+            return Counter(
+                (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
+                for point in entries
+            )
+
+        wanted_points = coordinates(expected.manifest[phase])
+        found_points = coordinates(points)
+        if found_points != wanted_points:
+            raise _InvalidGlmMeasurement(
+                f"native SGLang rank artifact coordinates differ from the frozen manifest's {phase} phase "
+                f"(batch_size, total_prefill_tokens, total_kv_read_tokens): "
+                f"missing {dict(wanted_points - found_points)}, unexpected {dict(found_points - wanted_points)}: {path}"
+            )
 
 
 # The dtypes of the engine's KV pool that each KV-cache label of an SGLang cell stands for, as the pod records
@@ -2593,7 +2625,7 @@ def validate_native_collection(
     expected_attempt_id: str | None = None,
     expected_backend: str = "vllm",
     expected_moe: bool | None = None,
-    expected_points: tuple[str, str | None] | None = None,
+    expected_points: SglangPointsSource | None = None,
     deployment: FpmDeploymentProfile | None = None,
 ) -> NativeCollection:
     """Validate a complete native rank set and return synchronized measurements.
@@ -2710,8 +2742,6 @@ def validate_native_collection(
             # The rows of the cell carry its KV-cache label, and SGLang chooses the dtype of an ``auto`` pool
             # itself. The pod records the dtype every scheduler process stored.
             _validate_sglang_kv_cache_dtype(cell, producer, path)
-            if expected_points is not None:
-                _validate_sglang_points_source(expected_points, payload, path)
         if input_provenance is None:
             input_provenance = evidence
         elif _without_sidecar_names(evidence) != _without_sidecar_names(input_provenance):
@@ -2835,6 +2865,8 @@ def validate_native_collection(
         if seen_ids != set(range(1, expected + 1)):
             raise ValueError(f"native benchmark IDs are not contiguous: {path}")
         points.sort(key=lambda item: int(item["benchmark_id"]))
+        if expected_backend == "sglang" and expected_points is not None:
+            _validate_sglang_points_source(expected_points, payload, path, phase=cell.workload_kind, points=points)
         if canonical_points is None:
             canonical_points = points
         elif points != canonical_points:

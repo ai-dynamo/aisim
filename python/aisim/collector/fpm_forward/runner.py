@@ -61,6 +61,7 @@ from .measurement_evidence import extract_measurement_evidence
 from .native_artifact import (
     COLLECTOR_PROVENANCE_FILENAME,
     PRODUCER_RECEIPT_FILENAME,
+    SglangPointsSource,
     _InvalidGlmMeasurement,
     plan_is_moe,
     plan_points_source,
@@ -1946,7 +1947,7 @@ def _runtime_collection_summary(
     expected_attempt_id: str | None = None,
     backend: str = "vllm",
     is_moe: bool | None = None,
-    points_source: tuple[str, str | None] | None = None,
+    points_source: SglangPointsSource | None = None,
     plan: FPMCollectionPlan | None = None,
 ) -> dict[str, Any]:
     """Return auditable unique-axis counts from a validated native grid.
