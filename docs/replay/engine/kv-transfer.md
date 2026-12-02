@@ -303,6 +303,14 @@ unlimited, so only the prefill ranks' sending links are shared.
    Both first-output cases sample in that same pass. All executed prompt
    positions count toward `committed_prefill_tokens`.
 
+When a warm grouped decode worker can resume from a shorter Mamba state
+prefix, the selected destination estimator must support prefill and decode.
+Direct interpolation requires genuine measurements for both phases for that
+worker in its selected systems root. A calibrated decode-role estimator can
+time a cold handoff. Replay and recommendation check the worker before
+simulation. See [timing model configuration](../../perf-model/configuration.md)
+for the effective prefix alignment and phase requirements.
+
 TTFT includes prefill queueing and compute, the destination reservation wait,
 transfer time, decode queueing and all decode-worker passes through the first sample.
 Transfer events share one virtual clock with compute and arrivals.

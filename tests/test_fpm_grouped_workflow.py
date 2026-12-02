@@ -2583,6 +2583,146 @@ def test_grouped_pd_prediction_with_prefix_caching_on_both_ranks(grouped_case, t
     assert delays == [pytest.approx(1216e-6, abs=1e-9), pytest.approx(192e-6, abs=1e-9)]
 
 
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("incompatible", ["missing_prefill", "fake_prefill"])
+def test_grouped_decode_qualifies_suffix_prefill_before_replay(grouped_case, tmp_path, prefix_caching, incompatible):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    profile, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(_with_state_group(profile)))
+    _write_timings(root, profile, version="0.31.0")
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = 1024
+    raw["traffic"] = _prefix_caching_prediction(profile, root, "0.31.0")["traffic"]
+    for worker in raw["engine"]["workers"].values():
+        worker["kv_cache"]["prefix_caching"] = prefix_caching
+    # The source retains genuine prefill data. The destination has its own
+    # complete, checksummed dataset, with absent or unqualified prefill rows.
+    decode_root = tmp_path / "decode-systems"
+    decode_root.mkdir()
+    (decode_root / "h200_sxm.yaml").write_bytes((root / "h200_sxm.yaml").read_bytes())
+    _write_timings(decode_root, profile, version="0.31.0")
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(decode_root)]
+    path = decode_root / "data/h200_sxm/vllm/0.31.0/fpm_forward_perf.parquet"
+    rows = pq.read_table(path).to_pylist()
+    if incompatible == "missing_prefill":
+        rows = [row for row in rows if row["workload_kind"] == "decode"]
+    else:
+        for row in rows:
+            if row["workload_kind"] == "prefill":
+                row["kv_seed_regime"] = "fake_fallback"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    metadata_path = path.with_suffix(".metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    metadata.update(row_count=len(rows), parquet_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    metadata_path.write_text(json.dumps(metadata))
+
+    # Ordinary decode qualification succeeds. The warm destination can also
+    # receive a partial prefix and needs genuine prefill measurements.
+    model = RustForwardPassPerfModel.best_available(_grouped_decode_timing_request(profile, decode_root))
+    try:
+        assert (
+            model.estimate_forward_pass_time_ms(
+                {"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 512}}
+            )
+            > 0
+        )
+    finally:
+        model.close()
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    if prefix_caching:
+        with pytest.raises(
+            ValueError, match="requires prefill and decode timing on the destination.*no genuine measurements"
+        ):
+            runner.run(spec)
+    else:
+        assert runner.run(spec).metrics["completed_requests"] == 2
+
+
+def _grouped_decode_timing_request(profile, root):
+    return {
+        "model": profile["model"],
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": "0.31.0",
+        "worker_type": "decode",
+        "kv_block_size": 64,
+        "tp": 2,
+        "attention_dp": 1,
+        "moe_tp_size": 2,
+        "moe_ep_size": 1,
+        "gemm_quant_mode": "fp8",
+        "moe_quant_mode": "fp8",
+        "fmha_quant_mode": "bfloat16",
+        "comm_quant_mode": "half",
+        "kvcache_quant_mode": "fp8",
+        "fpm_profile": profile,
+        "systems_paths": [str(root)],
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+        "estimator_config": {"fpm_interpolation": {"method": "direct"}},
+    }
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_grouped_decode_rejects_calibrated_decode_regression_before_replay(grouped_case, tmp_path, prefix_caching):
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    profile, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(_with_state_group(profile)))
+    _write_timings(root, profile, version="0.31.0")
+    request = _grouped_decode_timing_request(profile, root)
+    request.update(estimation_mode="fpm_regression", estimator_config={})
+    model = RustForwardPassPerfModel.best_available(request)
+    try:
+        model.tune_with_fpms(
+            [
+                [
+                    {
+                        "version": 1,
+                        "wall_time": (2 + batch / 10 + kv / 1000) / 1000,
+                        "scheduled_requests": {"num_decode_requests": batch, "sum_decode_kv_tokens": kv},
+                    }
+                ]
+                for batch in range(1, 5)
+                for kv in range(64, 1025, 64)
+            ]
+        )
+        assert model.readiness_report()["ready"]
+        assert (
+            model.estimate_forward_pass_time_ms(
+                {"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 512}}
+            )
+            > 0
+        )
+        saved = model.save_state_snapshot(tmp_path / "decode-snapshot")
+    finally:
+        model.close()
+    raw = _pd_prediction(profile, root)
+    raw["engine"]["context_length"] = 1024
+    raw["traffic"] = _prefix_caching_prediction(profile, root, "0.31.0")["traffic"]
+    for worker in raw["engine"]["workers"].values():
+        worker["kv_cache"]["prefix_caching"] = prefix_caching
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "estimation_mode": "fpm_regression",
+        "fallback_policy": "deny",
+        "estimator_config": saved["estimator_config"],
+    }
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    if prefix_caching:
+        with pytest.raises(ValueError, match="fitted decode-role estimators accept only decode work"):
+            runner.run(spec)
+    else:
+        assert runner.run(spec).metrics["completed_requests"] == 2
+
+
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
 def test_grouped_pd_prediction_with_prefix_caching_on_the_prefill_rank_only(grouped_case, tmp_path, version):
     # A search with prefix evidence defaults to prefix caching on prefill workers and off on decode workers.
