@@ -3,9 +3,12 @@
 
 """Migration-warning contracts for legacy AIC CLI and Sweeper surfaces."""
 
+import re
 import warnings
+from importlib import metadata
 
 import pytest
+from packaging.version import Version
 
 from aisim.legacy_cli import deprecation
 from aisim.legacy_cli import entrypoint as root_main
@@ -53,7 +56,8 @@ def test_each_legacy_cli_mode_warns_without_renaming_the_command(monkeypatch, mo
     assert f"`aiconfigurator cli {mode} ...`" in str(warning.message)
     assert "`aisim cli" not in str(warning.message)
     assert "AISim 0.13.0" in str(warning.message)
-    assert "removal is targeted for AISim 0.14.0" in str(warning.message)
+    assert "removed in a later AISim release" in str(warning.message)
+    assert "migration guide names that release before it ships" in str(warning.message)
     assert "deprecated compatibility command" in str(warning.message)
     assert "aisim==0.12.0" not in str(warning.message)
     assert "preserves the established command name" in str(warning.message)
@@ -61,6 +65,22 @@ def test_each_legacy_cli_mode_warns_without_renaming_the_command(monkeypatch, mo
         warning.message
     )
     assert warning.filename == __file__
+
+
+def test_a_removal_release_named_in_the_warning_has_not_shipped(monkeypatch) -> None:
+    """The warning once promised removal in AISim 0.14.0 while 0.15.0 still shipped the command."""
+    _stub_cli(monkeypatch)
+
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        root_main.main(["cli", "default"])
+
+    message = str(captured[0].message)
+    removal = [sentence for sentence in re.split(r"(?<=\.) ", message) if "remov" in sentence]
+    assert removal, message
+    named = [Version(found) for sentence in removal for found in re.findall(r"\d+\.\d+\.\d+", sentence)]
+    installed = Version(metadata.version("aisim"))
+    assert all(release > installed for release in named), (named, installed)
 
 
 def test_cli_warning_fires_once_per_mode(monkeypatch) -> None:
