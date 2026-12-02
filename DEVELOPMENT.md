@@ -202,8 +202,6 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
   `python/aisim/docs/`
 - **Issues**: Open an issue on
   [GitHub](https://github.com/ai-dynamo/aisim/issues)
-- **Examples**: Explore `python/aisim/tools/simple_sdk_demo/` for SDK usage
-  examples
 
 ## License
 
