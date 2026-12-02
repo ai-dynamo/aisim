@@ -2122,7 +2122,7 @@ def test_structured_provenance_rejects_duplicates_before_dispatch(bad):
         _runtime.GroupedPdObservation("prefill", (bad, None, "auto"))
     with pytest.raises(ValueError, match="duplicate"):
         _runtime.nixl_worker_observations("[" + bad + "]")
-    for text in ("[true]", "[1] trailing", '[{"runtime":', '{"schema_version":'):
+    for text in ("[true]", "[1] trailing", "[1,] operator", '["name"] trailing', '[{"runtime":', '{"schema_version":'):
         with pytest.raises(ValueError):
             _parse_runtime_provenance(text)
         with pytest.raises(ValueError):
@@ -2137,7 +2137,15 @@ def test_checkpoint_preserves_and_replaces_a_bracketed_operator_note(tmp_path, c
     memory["provenance"] = "[archived] operator note"
     _write(checkpoint, saved)
     draft["workload"]["request_count"] += 1
-    for note in ("[archived] operator note", "[v0.33.0] operator note", "[2026-12-01] operator note", "new note"):
+    for note in (
+        "[archived] operator note",
+        "[v0.33.0] operator note",
+        "[2026-12-01] operator note",
+        "[on-call: GPU 0] manual capture",
+        "[v0.33.0+cuda] manual capture",
+        "[#421] operator note",
+        "new note",
+    ):
         memory["provenance"] = note
         state, _ = save_checkpoint(
             checkpoint,

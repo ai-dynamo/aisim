@@ -92,10 +92,10 @@ fn bracketed_note(text: &str) -> bool {
     let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) else {
         return false;
     };
-    label.starts_with(char::is_alphanumeric)
-        && label
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/'))
+    // An operator's label may include timestamps, build metadata, or issue numbers.
+    // JSON object, string and list syntax still identifies a malformed structured record.
+    label.chars().any(char::is_alphanumeric)
+        && !label.contains(['[', '{', '}', '"', ',', '\r', '\n'])
         && serde_json::from_str::<Value>(label).is_err()
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
@@ -3733,6 +3733,27 @@ mod tests {
     fn artifacts(names: &[Value], phase: &str) -> Value {
         json!({"artifacts": names.iter().enumerate().map(|(i,n)|
             json!({"evidence":{"kind":"worker","phase":phase,"tp_rank":i,"attention_backend":n}})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn runtime_provenance_distinguishes_operator_labels_from_json_structure() {
+        for note in [
+            "[on-call: GPU 0] manual capture",
+            "[v0.33.0+cuda] manual capture",
+            "[#421] operator note",
+            "[2026-12-01] manual capture",
+        ] {
+            assert!(parse_provenance(Some(note)).unwrap().is_none(), "{note}");
+        }
+        for corrupt in [
+            "[1]",
+            "[true] trailing",
+            "[1,] operator",
+            r#"[{"runtime":"#,
+            r#"["name"] trailing"#,
+        ] {
+            assert!(parse_provenance(Some(corrupt)).is_err(), "{corrupt}");
+        }
     }
 
     #[test]

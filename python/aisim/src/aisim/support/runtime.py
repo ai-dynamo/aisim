@@ -347,9 +347,10 @@ def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
         start = re.sub(r"^[\s\ufeff]+", "", provenance)
         if not start.startswith(("{", "[")):
             return None
-        # A bracketed operator label may carry a release or date. A JSON value in brackets is an array.
-        label = re.match(r"^\[([^\W_][\w ./-]*)\](?:\s|$)", start)
-        if label:
+        # Operator labels allow punctuation, including timestamps, issue numbers and build metadata.
+        # Keep JSON strings, containers and separators on the structured-record error path.
+        label = re.match(r'^\[([^\[\]{}",\r\n]+)\](?:\s|$)', start)
+        if label and any(char.isalnum() for char in label[1]):
             try:
                 json.loads(label[1])
             except json.JSONDecodeError:
