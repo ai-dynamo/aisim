@@ -27,7 +27,10 @@ target-verify forward with its own routing, ``VERIFY_MOE_DISTRIBUTION``):
   top-k and skip the indexer (``qwen4_exp.py`` ``_compute_qsa_topk_indices``);
 * with MTP, the target's GDN layers run the TARGET_VERIFY kernels over the
   ``nextn + 1`` verified tokens (``layers/attention/linear/gdn_backend.py``
-  ``forward_extend``) and read the ``gdn_perf`` verify rows instead of decode rows.
+  ``forward_extend``) and read the ``gdn_perf`` verify rows instead of decode rows;
+* the BF16 GDN input projections run as one fused GEMM up to 1024 tokens and as
+  two GEMMs above (``srt/models/qwen3_5.py`` ``Qwen3_5GatedDeltaNet``, which
+  ``qwen4_exp.py`` reuses).
 """
 
 from __future__ import annotations
@@ -100,6 +103,11 @@ _REPLACED_SUFFIXES = (
     "_proj_gemm",
     "_ffn_norm",
 )
+
+
+# SGLang fuses the GDN input projections into one GEMM up to this many rows
+# (see ``Qwen38FlashModel._fused_gdn_in_proj``).
+_GDN_IN_PROJ_FUSED_MAX_TOKENS = 1024
 
 
 def _native(kind: str, **values):
@@ -417,6 +425,45 @@ class Qwen38FlashModel(Qwen35Model):
             linear_attention_prefill_backend=self.config.linear_attention_prefill_backend,
         )
 
+    def _fuses_gdn_in_proj(self) -> bool:
+        """SGLang concatenates ``in_proj_qkvz`` and ``in_proj_ba`` when both are
+        unquantized BF16 without bias (``Qwen3_5GatedDeltaNet.finalize_fused_in_proj``)."""
+        bf16 = common.GEMMQuantMode.bfloat16
+        return (
+            self._backend_name == common.BackendName.sglang.value
+            and self._projection_gemm_quant_mode == bf16
+            and self._gdn_ba_gemm_quant_mode == bf16
+        )
+
+    def _fused_gdn_in_proj(self, name: str, qkvz, ba):
+        """The GDN input projections as SGLang v0.5.23 runs them on CUDA.
+
+        ``Qwen3_5GatedDeltaNet._forward_input_proj`` runs one ``bf16_gemm_dispatch``
+        over the fused weight when ``hidden_states.shape[0] <= 1024``, and the two
+        projections separately above that (SGLang's comment: the merged GEMM is about
+        10 % slower than two separate GEMMs above ~1k rows). The op keeps the
+        ``in_proj`` name; the merged-N GEMM is interpolated in N from the BF16 GEMM
+        table until the collector measures the exact (m, N_qkvz + N_ba, K) shape.
+        Both branches hold the same weights.
+        """
+        qkvz_spec = json.loads(qkvz._spec_json())
+        ba_spec = json.loads(ba._spec_json())
+        # Same layer count and K (hidden size); the weights concatenate along N.
+        q, b = qkvz_spec["Gemm"], ba_spec["Gemm"]
+        fused = ops.GEMM(f"{name}_fused", q["scale_factor"], q["n"] + b["n"], q["k"], common.GEMMQuantMode.bfloat16)
+        return core.op_from_spec_json(
+            json.dumps(
+                {
+                    "TokenSwitch": {
+                        "name": name,
+                        "max_tokens": _GDN_IN_PROJ_FUSED_MAX_TOKENS,
+                        "at_most": json.loads(fused._spec_json()),
+                        "above": [qkvz_spec, ba_spec],
+                    }
+                }
+            )
+        )
+
     def _qwen38_ops(self, phase: str, base_ops: list) -> list:
         """Rewrite Qwen3.5's phase graph into the Qwen3.8 layer stack."""
         cfg: common.Qwen38FlashConfig = self.extra_params
@@ -424,6 +471,11 @@ class Qwen38FlashModel(Qwen35Model):
         counts = self._count_layer_types()
         replaced = {f"{phase}{suffix}" for suffix in _REPLACED_SUFFIXES}
         verified = {"generation_gdn_conv1d", "generation_gdn_recurrence"} if self._nextn else set()
+        in_proj, in_proj_ba = f"{phase}_gdn_in_proj_gemm", f"{phase}_gdn_in_proj_ba_gemm"
+        fuse_in_proj = self._fuses_gdn_in_proj()
+        if fuse_in_proj:
+            by_name = {op._name: op for op in base_ops}
+            fused_in_proj = self._fused_gdn_in_proj(in_proj, by_name[in_proj], by_name[in_proj_ba])
         result = []
         for op in base_ops:
             name = op._name
@@ -433,6 +485,10 @@ class Qwen38FlashModel(Qwen35Model):
                 continue
             if name in verified:
                 result.append(self._gdn_verify(op))
+                continue
+            if fuse_in_proj and name in (in_proj, in_proj_ba):
+                if name == in_proj:
+                    result.append(fused_in_proj)
                 continue
             result.append(op)
             if name == f"{phase}_embedding_ar":
