@@ -89,10 +89,14 @@ included, before the scheduler loads.
   its prompt segments, cache salts, scheduled token counts and dispatches.
   The collector matches chunks to these lengths and counts. In a prefill
   campaign, the collector rejects the cell if any forward of a discarded
-  one-token prefill contains a decode request. It reports
-  `GLM discarded one-token prefill contains decode requests` and the artifact
-  path. In a decode campaign, discarded attempts can include mixed
-  prefill/decode steps. A missing graph receipt leaves
+  one-token prefill contains a decode request. The reader compares the number
+  of recorded forwards with the number of prefill chunk steps. An extra
+  decode-only forward with no matching step fails this check with
+  `GLM prefill chunk steps must match the recorded prefill forwards`.
+  The later check for decode requests in a mixed prefill/decode forward
+  reports `GLM discarded one-token prefill contains decode requests`.
+  Both messages include the artifact path. In a decode campaign, discarded
+  attempts can include mixed prefill/decode steps. A missing graph receipt leaves
   its runtime mode and padding unknown. Each cold prefill slot uses its own
   token rotation and cache salt for each attempt. Each decode slot reuses its
   fixed token rotation across attempts, including slots with no seed. Every

@@ -1505,6 +1505,28 @@ def test_fpm_task_keeps_its_explicit_fmha_identity_on_trtllm():
     assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_non_kimi_fpm_task_retains_inferred_fmha_data_fallback(monkeypatch, explicit):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    monkeypatch.setattr("aisim.sdk.perf_database._SYSTEMS_PATHS", [str(PACKAGED_SYSTEMS_DIR)])
+    monkeypatch.setattr(Task, "_try_load_role_database", lambda *_: None)
+    monkeypatch.setattr(Task, "_context_fmha_supported_modes", lambda *_: ["bfloat16"])
+    task = Task(
+        model_path="deepseek-ai/DeepSeek-V3",
+        system_name="h200_sxm",
+        backend_name="sglang",
+        backend_version="0.5.14",
+        forward_model="fpm",
+        fmha_quant_mode=common.FMHAQuantMode.fp8 if explicit else None,
+    )
+    # Synthetic bf16-only context coverage: inferred FP8 must select that cell;
+    # the caller's explicit FP8 identity must remain unchanged.
+    expected = common.FMHAQuantMode.fp8 if explicit else common.FMHAQuantMode.bfloat16
+    assert task.fmha_quant_mode == expected
+    assert task.build_model_config(role="agg").fmha_quant_mode == expected
+
+
 def test_database_mode_is_forwarded_to_view_loader(monkeypatch):
     """Task delegates mode selection to the configured database-view boundary."""
     calls = []

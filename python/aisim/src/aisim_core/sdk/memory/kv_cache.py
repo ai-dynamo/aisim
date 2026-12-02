@@ -1422,9 +1422,9 @@ class KVCacheEstimator:
         decode multiplier); ``isl``/``osl``/``max_seq_len`` only
         feed the discarded ``kvcache`` key, so they are set to a neutral ``1``. Note
         ``max_batch_size`` does NOT affect non-KV memory (activations use
-        ``num_tokens``, KV is recomputed per token), but it is accepted to mirror the
-        request shape. SGLang retains peak activations in the breakdown for
-        diagnostics but excludes them from the static weights/KV pool: its
+        ``num_tokens``), but capacity sizing reserves fixed per-request state
+        for that many scheduler slots when the model has it. SGLang retains peak
+        activations in the breakdown for diagnostics but excludes them from the static weights/KV pool: its
         ``mem_fraction_static`` already reserves transient execution headroom.
 
         Raises when AIC cannot build the model/backend or the system spec is missing --
@@ -1551,6 +1551,12 @@ class KVCacheEstimator:
         rank_bytes_per_sequence = getattr(
             model, "get_kvcache_rank_bytes_per_sequence", model.get_kvcache_bytes_per_sequence
         )
+        rank_bytes_per_token = getattr(model, "get_kvcache_rank_bytes_per_token", None)
+        kv_size_per_token_bytes = (
+            rank_bytes_per_token()
+            if rank_bytes_per_token is not None
+            else rank_bytes_per_sequence(1) - rank_bytes_per_sequence(0)
+        )
 
         def tokens_from_kv_bytes(kv_budget_bytes: float) -> int:
             # Resolved lazily: some callers never invert (stubs without the
@@ -1571,7 +1577,7 @@ class KVCacheEstimator:
                 "pre_model_load_overhead_bytes": (
                     runtime_overhead_bytes + comm_overhead_bytes if backend == "sglang" else 0.0
                 ),
-                "kv_size_per_token_bytes": float(rank_bytes_per_sequence(1) - rank_bytes_per_sequence(0)),
+                "kv_size_per_token_bytes": float(kv_size_per_token_bytes),
                 "kvcache_quant_mode": (
                     model_config.kvcache_quant_mode.name if model_config.kvcache_quant_mode is not None else None
                 ),
@@ -1859,12 +1865,29 @@ class NaiveKVCacheEstimator:
         backend_version: str | None = None,
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
+        checkpoint_dir: Path | None = None,
+        include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
         """Build directly from an already-loaded HF ``config.json`` dictionary.
 
-        Callers that already loaded a config can reuse it without issuing a second HF request.
+        Callers can include ``hf_quant_config`` and a local ``checkpoint_dir``
+        to retain sidecar/path-based evidence without loading vision metadata.
+        ``include_vision=False`` is for token-only geometry; whole-rank memory
+        sizing keeps the full processor validation enabled.
         """
-        backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
+        # Match from_model_path: registered, release-independent geometry does
+        # not need a timing catalog merely because a deployment names a GPU.
+        key = decoder_config_key(hf_config)
+        decoder = hf_config.get(key, hf_config)
+        names = hf_config.get("architectures")
+        architecture = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else None
+        gemma4 = isinstance(decoder, dict) and (
+            architecture == "Gemma4ForConditionalGeneration" or decoder.get("model_type") == "gemma4_text"
+        )
+        fallback = isinstance(decoder, dict) and architecture not in ARCHITECTURE_TO_MODEL_FAMILY
+        gemma_release = backend in ("sglang", "vllm") and gemma4 and gemma4_cache_requires_release(decoder, backend)
+        if gemma_release or (fallback and (key is not None or backend == "vllm")):
+            backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         estimator = cls._from_resolved_hf_config(
             hf_config,
             tp_size=tp_size,
@@ -1874,6 +1897,8 @@ class NaiveKVCacheEstimator:
             backend=backend,
             backend_version=backend_version,
             dtype_target=(system, systems_paths),
+            checkpoint_dir=checkpoint_dir,
+            include_vision=include_vision,
         )
         if backend == "vllm" and estimator.architecture not in _VLLM_DENSE_DECODERS:
             check_gemma4_adapter_runtime(
@@ -1895,7 +1920,27 @@ class NaiveKVCacheEstimator:
         resolve_bare: bool = True,
         checkpoint_dir: Path | None = None,
         dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
+        include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
+        architectures = hf_config.get("architectures") or ()
+        if isinstance(architectures, str):
+            architectures = (architectures,)
+        if hf_config.get("model_type") in ("kimi_k3", "kimi_k31") or (
+            isinstance(architectures, (list, tuple))
+            and any(
+                isinstance(architecture, str)
+                and (
+                    architecture == "KimiLinearForCausalLM"
+                    or ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "KIMIK3"
+                )
+                for architecture in architectures
+            )
+        ):
+            raise ValueError(
+                "naive KV-cache estimation does not support Kimi K3/K3.1 token and recurrent-state pools; "
+                "use the native model with runtime state reservations and an explicit cache layout "
+                "or qualified FPM resource geometry"
+            )
         if (
             backend == "vllm"
             and hf_config.get("quantization_config") is None
@@ -1916,7 +1961,7 @@ class NaiveKVCacheEstimator:
             architecture = "DeepseekV4ForCausalLM"
             hf_config = {**hf_config, "architectures": [architecture]}
         try:
-            parsed = _parse_hf_config_json(hf_config)  # supported arch -> normalized parse, or its refusal
+            parsed = _parse_hf_config_json(hf_config, include_vision=include_vision)
         except Exception as error:
             if architecture in ARCHITECTURE_TO_MODEL_FAMILY:
                 raise ValueError(
@@ -2158,10 +2203,14 @@ class NaiveKVCacheEstimator:
                     "DeepSeek V4 compress_ratios must cover the decoder and optional MTP layers "
                     "with supported integer ratios and uncompressed MTP layers"
                 )
+        # Geometry unwraps registered text decoders; precision must read that
+        # same decoder, inheriting the wrapper's declaration only if absent.
+        effective = hf_config.get(MULTIMODAL_TEXT_CONFIG_KEY.get(architecture), hf_config)
+        precision = inherit_decoder_precision(hf_config, effective)[0] if effective is not hf_config else hf_config
         estimator = cls(
             cls._geometry(hf_config, parsed, backend, backend_version, tp_size),
             dtype_bytes=cls._dtype_bytes(
-                hf_config,
+                precision,
                 generic=parsed is None
                 and not (isinstance(model_type, str) and model_type in _SELECTED_DECODER_ARCHITECTURES),
             ),
@@ -2174,7 +2223,6 @@ class NaiveKVCacheEstimator:
         if architecture == "Llama4ForConditionalGeneration":
             estimator._wrapper_config = hf_config
             estimator._checkpoint_dir = checkpoint_dir
-        effective = hf_config.get(MULTIMODAL_TEXT_CONFIG_KEY.get(architecture), hf_config)
         if effective.get("model_type") == "deepseek_v41_text" or (
             effective.get("compress_ratios") is not None and "deepseek_v4" not in estimator.geometry
         ):
@@ -3907,6 +3955,8 @@ def estimate_kv_cache(
     if request_occupancy_tokens is not None and fpm_profile is None:
         raise ValueError("request_occupancy_tokens requires an FPM profile")
     if fpm_profile is not None:
+        if moe_kernel_source is not None:
+            raise ValueError("FPM profiles do not support moe_kernel_source")
         if colocated_encoder or reserved_bytes or encoder_parallel is not None:
             # The profile records the rank's memory as measured; it cannot be reshaped by
             # a reservation or an encoder layout the recording did not carry.
@@ -4004,6 +4054,8 @@ def estimate_kv_cache(
             )
             estimate["kvcache_quant_mode"] = deployment.kv_cache_dtype
             return estimate
+        if dcp_size != 1:
+            raise ValueError("FPM linear profile capacity is recorded at DCP1; dcp_size must be 1 on this path")
         estimate = KVCacheEstimator._estimate_from_breakdown(
             {
                 "weights_bytes": resources.weights_bytes,
