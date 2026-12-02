@@ -1116,6 +1116,23 @@ impl SglangCore {
         }
     }
 
+    /// `overlap_first_token`: SGLang's `process_batch_result` skips a request
+    /// that `retract_decode` marked before it processed the previous batch's
+    /// result (v0.5.23 `batch_result_processor.py:345`, `1023`), so the tokens that
+    /// batch sampled for it are neither streamed nor kept. The rank held them;
+    /// the request, waiting for readmission, generates them again.
+    pub(crate) fn discard_retracted_output_tokens(&mut self, request_id: Uuid, count: usize) {
+        let index = self
+            .waiting
+            .iter()
+            .position(|request| request.uuid == request_id)
+            .expect("a retracted request waits for readmission");
+        let mut request = self.waiting.remove(index).expect("indexed request");
+        request.discard_output_tokens(count, self.config.block_size);
+        request.debug_assert_invariants(self.config.block_size);
+        self.waiting.insert(index, request);
+    }
+
     /// Duration of the last resolved forward, excluding preselection waits.
     pub(crate) fn last_forward_ms(&self) -> Option<f64> {
         self.last_forward_ms

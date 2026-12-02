@@ -64,17 +64,18 @@ pub struct SchedulerRank {
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
     /// Outputs the engine loop has not returned yet: vLLM `launch`, or the
-    /// first tokens SGLang's overlap loop has not processed yet.
+    /// results SGLang's overlap loop has not processed yet.
     held_outputs: Option<HeldOutputs>,
     /// SGLang `overlap_first_token`; `None` holds outputs for vLLM `launch`.
     sglang_overlap: Option<SglangOverlapFirstTokenConfig>,
-    /// Whether the last resolved pass ran a prefill forward.
+    /// Whether the last resolved pass ran a prefill forward. Until the next
+    /// pass resolves, it also describes the outputs held in `latest`.
     pass_prefilled: bool,
 }
 
 /// vLLM's engine loop returns a pass's outputs only after it launches the
 /// next pass (`launch`), which may be after the pass ends. SGLang's overlap
-/// loop processes a prefill's result only after it has run the next batch
+/// loop processes a pass's result only after it has run the next batch
 /// (`overlap_first_token`).
 #[derive(Default)]
 struct HeldOutputs {
@@ -111,55 +112,74 @@ impl SchedulerRank {
     }
 
     /// SGLang overlap loop (`event_loop_overlap`, v0.5.23
-    /// `scheduler.py:2061-2134`): a prefill's result, with its first tokens,
-    /// is processed only after the next batch has run, so hold them past the
-    /// pass end. While first tokens are held, a later pass's outputs wait
-    /// behind them: the loop processes results in order. Admission rejections
-    /// ran no forward and leave with their pass.
-    fn hold_sglang_first_tokens(
+    /// `scheduler.py:2061-2134`): every batch's result is processed, and its
+    /// tokens sent, only after the next batch has run (`2109-2120`), so hold
+    /// a pass's outputs past its end. When the loop runs another batch, the
+    /// next pass sets the release; otherwise an iteration without a batch
+    /// processes the result at once. Admission rejections ran no forward and
+    /// leave with their pass.
+    fn hold_sglang_outputs(
         &mut self,
         overlap: SglangOverlapFirstTokenConfig,
         outputs: &mut Vec<Output>,
         end_ms: f64,
     ) {
-        let first_tokens = self.pass_prefilled && outputs.iter().any(|output| !output.rejected);
-        let queued = self
-            .held_outputs
-            .as_ref()
-            .is_some_and(|held| !held.returned.is_empty());
-        if !first_tokens && !queued {
+        if outputs.iter().all(|output| output.rejected) {
             return;
         }
-        let launches_next_pass = first_tokens && self.launches_next_pass();
+        let processing_ms = overlap.processing_ms(self.pass_prefilled);
+        let launches_next_pass = self.launches_next_pass();
         let Some(held) = self.held_outputs.as_mut() else {
             return;
         };
         debug_assert!(held.latest.is_none(), "the next pass takes held outputs");
         // `None` waits for the next pass to show whether it runs a prefill.
-        let release_ms = if !first_tokens {
-            Some(end_ms)
-        } else if launches_next_pass && !overlap.disable_consecutive_prefill_overlap {
+        let release_ms = if launches_next_pass {
             None
+        } else if processing_ms == 0.0 && held.returned.is_empty() {
+            return;
         } else {
-            // The loop processes this result once the next batch is launched
-            // (a decode), before it runs the next prefill
-            // (`SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP`, `scheduler.py:2096-2097`),
-            // or in an iteration without a batch: all when this pass ends.
-            if overlap.result_processing_ms == 0.0 && !queued {
-                return;
-            }
-            Some(end_ms + overlap.result_processing_ms)
+            Some(end_ms + processing_ms)
         };
         let (rejected, tokens): (Vec<_>, Vec<_>) = std::mem::take(outputs)
             .into_iter()
             .partition(|output| output.rejected);
         *outputs = rejected;
-        if tokens.is_empty() {
-            return;
-        }
         match release_ms {
+            // Results leave in pass order behind those still held.
             Some(release_ms) => held.returned.push_back((release_ms, tokens)),
             None => held.latest = Some((end_ms, tokens)),
+        }
+    }
+
+    /// SGLang overlap loop: a request this pass retracted is skipped when the
+    /// previous batch's result is processed (v0.5.23
+    /// `batch_result_processor.py:345`, `1023`), so drop the outputs held for it and
+    /// let the scheduler generate them again.
+    fn drop_retracted_results(&mut self, pressure_events: &[crate::engine::PressureEvent]) {
+        let Some((_, outputs)) = self
+            .held_outputs
+            .as_mut()
+            .and_then(|held| held.latest.as_mut())
+        else {
+            return;
+        };
+        for event in pressure_events {
+            if event.kind != crate::engine::PressureKind::SglangRetraction {
+                continue;
+            }
+            let dropped = outputs
+                .iter()
+                .filter(|output| output.request_id == event.request_id && output.token_id.is_some())
+                .count();
+            outputs.retain(|output| output.request_id != event.request_id);
+            if dropped > 0 {
+                self.core
+                    .discard_retracted_output_tokens(event.request_id, dropped);
+            }
+        }
+        if let Some(held) = self.held_outputs.as_mut() {
+            held.latest.take_if(|(_, outputs)| outputs.is_empty());
         }
     }
 
@@ -412,7 +432,7 @@ impl RankEngine for SchedulerRank {
         {
             let processing_ms = self
                 .sglang_overlap
-                .map_or(0.0, |overlap| overlap.result_processing_ms);
+                .map_or(0.0, |overlap| overlap.processing_ms(self.pass_prefilled));
             if let Some(held) = self.held_outputs.as_mut()
                 && let Some((end_ms, outputs)) = held.latest.take()
             {
@@ -521,21 +541,29 @@ impl RankEngine for SchedulerRank {
         let end_without_selection_ms = pass.end_without_selection_ms;
         let previous_returned_ms = pass.previous_returned_ms;
         let prefilled = self.core.prefill_in_pass();
+        if self.sglang_overlap.is_some() {
+            self.drop_retracted_results(&pass.pressure_events);
+        }
         let (same_timestamp_retry, start_effects, completion_effects) = split_pass(pass)?;
         if let Some(held) = self.held_outputs.as_mut()
             && let Some((previous_end_ms, outputs)) = held.latest.take()
         {
             let returned_ms = match self.sglang_overlap {
-                // SGLang processes the held prefill result once this batch has
-                // run: a prefill's `run_batch` returns when its forward ends,
-                // a decode's once it is launched, and no batch at once.
+                // SGLang processes the held result once this batch has run:
+                // a prefill's `run_batch` returns when its forward ends, a
+                // decode's once it is launched, and no batch at once. With
+                // the consecutive-prefill overlap off, a held prefill result
+                // is processed before this prefill runs.
                 Some(overlap) => {
-                    let ran_ms = if prefilled && !overlap.disable_consecutive_prefill_overlap {
+                    let held_prefill = self.pass_prefilled;
+                    let ran_ms = if prefilled
+                        && !(held_prefill && overlap.disable_consecutive_prefill_overlap)
+                    {
                         end_ms
                     } else {
                         started_at_ms
                     };
-                    ran_ms.max(previous_end_ms) + overlap.result_processing_ms
+                    ran_ms.max(previous_end_ms) + overlap.processing_ms(held_prefill)
                 }
                 None => previous_returned_ms.unwrap_or(previous_end_ms),
             };
@@ -595,7 +623,7 @@ impl RankEngine for SchedulerRank {
             }
         }
         if let Some(overlap) = self.sglang_overlap {
-            self.hold_sglang_first_tokens(overlap, &mut pending.effects.outputs, end_ms);
+            self.hold_sglang_outputs(overlap, &mut pending.effects.outputs, end_ms);
         } else if self.held_outputs.is_some()
             // vLLM `launch`: the engine loop returns this pass's outputs once it
             // has launched the next pass, which it forms now if it has work.
@@ -1921,6 +1949,9 @@ mod tests {
                 prefill_ms: 100.0,
                 decode_ms: 10.0,
             },
+            // MTP that never accepts a draft: one token per decode pass.
+            aic_nextn: Some(1),
+            aic_nextn_accept_rates: Some("0.0".to_string()),
             ..EngineConfig::default()
         };
         SchedulerRank::new(
@@ -1934,9 +1965,14 @@ mod tests {
         .unwrap()
     }
 
-    fn overlap(result_processing_ms: f64, disable: bool) -> Option<SglangOverlapFirstTokenConfig> {
+    fn overlap(
+        result_processing_ms: f64,
+        decode_result_processing_ms: Option<f64>,
+        disable: bool,
+    ) -> Option<SglangOverlapFirstTokenConfig> {
         Some(SglangOverlapFirstTokenConfig {
             result_processing_ms,
+            decode_result_processing_ms,
             disable_consecutive_prefill_overlap: disable,
         })
     }
@@ -1997,6 +2033,20 @@ mod tests {
         released
     }
 
+    /// Run passes back to back from `now_ms` until the rank has no work, then
+    /// release what it still holds.
+    fn run_until_drained(rank: &mut SchedulerRank, mut now_ms: f64) -> Vec<(f64, Output)> {
+        let mut released = Vec::new();
+        while rank.is_ready() {
+            let (end_ms, outputs) = overlap_pass(rank, now_ms);
+            released.extend(outputs);
+            now_ms = end_ms;
+        }
+        released.extend(release_all(rank));
+        assert!(rank.is_drained());
+        released
+    }
+
     fn token_times(released: &[(f64, Output)], request_id: Uuid) -> Vec<f64> {
         released
             .iter()
@@ -2005,14 +2055,36 @@ mod tests {
             .collect()
     }
 
+    /// Cancel as offline replay does, also dropping output the scheduler has
+    /// already retired.
+    fn cancel_at(
+        rank: &mut SchedulerRank,
+        request_id: Uuid,
+        now_ms: f64,
+        pending: Option<&mut PendingPass>,
+    ) -> CommandEffects {
+        rank.apply_command_effects(
+            Command::CancelRequest {
+                request_id,
+                discard_pending_output: true,
+            },
+            CommandContext {
+                now_ms,
+                pass_in_flight: pending.is_some(),
+            },
+            pending,
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn sglang_overlap_releases_a_first_token_after_the_next_prefill_forward() {
+    fn sglang_overlap_releases_a_result_after_the_next_prefill_forward() {
         // A prefills over 0..100. B arrives at 100 and prefills over 100..200:
         // the loop runs B's prefill, which blocks until its forward ends,
-        // before it processes A's result. B's first token then follows the
-        // launch of the decode at 200.
+        // before it processes A's result. Every later result follows the
+        // launch of the next decode, and the last one the pass's own end.
         let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_000 + n));
-        let mut rank = overlap_rank(overlap(4.0, false));
+        let mut rank = overlap_rank(overlap(4.0, None, false));
         submit_at(&mut rank, a, 3, 0.0);
         let (end_ms, released) = overlap_pass(&mut rank, 0.0);
         assert_eq!(end_ms, 100.0);
@@ -2026,149 +2098,285 @@ mod tests {
         assert_eq!(end_ms, 200.0);
         assert!(released.is_empty());
         assert_eq!(rank.next_emission_ms(), Some(204.0));
-        let mut released = Vec::new();
-        let mut now_ms = 200.0;
-        while rank.is_ready() {
-            let (end_ms, outputs) = overlap_pass(&mut rank, now_ms);
-            released.extend(outputs);
-            now_ms = end_ms;
-        }
-        released.extend(release_all(&mut rank));
-        assert_eq!(token_times(&released, a), vec![204.0, 210.0, 220.0]);
-        assert_eq!(token_times(&released, b), vec![204.0, 210.0, 220.0]);
+        let released = run_until_drained(&mut rank, 200.0);
+        assert_eq!(token_times(&released, a), vec![204.0, 214.0, 224.0]);
+        assert_eq!(token_times(&released, b), vec![204.0, 214.0, 224.0]);
         // Results leave in the order the loop processes them.
         let order = released
             .iter()
             .map(|(_, output)| output.request_id)
             .collect::<Vec<_>>();
-        assert_eq!(order[..2], [a, b]);
-        assert!(rank.is_drained());
+        assert_eq!(order, [a, b, a, b, a, b]);
+        assert!(
+            released
+                .iter()
+                .all(|(_, output)| output.completed == (output.token_id == Some(12)))
+        );
     }
 
     #[test]
-    fn sglang_overlap_releases_a_first_token_after_the_next_decode_launch() {
-        // The decode after A's prefill is launched at 100; A's result is
-        // processed 15 ms later, after that 10 ms decode ended. Its second
-        // token waits behind the first.
+    fn sglang_overlap_releases_every_result_after_the_next_decode_launch() {
+        // Each decode is launched when the pass before it ends, and that
+        // pass's result is processed 15 ms later, after the 10 ms decode
+        // ended. The last result follows its own pass end.
         let a = Uuid::from_u128(97_011);
-        let mut rank = overlap_rank(overlap(15.0, false));
+        let mut rank = overlap_rank(overlap(15.0, None, false));
         submit_at(&mut rank, a, 3, 0.0);
         assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
         let (end_ms, released) = overlap_pass(&mut rank, 100.0);
         assert_eq!(end_ms, 110.0);
-        assert!(released.is_empty(), "the decode's token follows the first");
+        assert!(released.is_empty(), "the first token follows at 115");
         assert_eq!(rank.next_emission_ms(), Some(115.0));
-        let (end_ms, released) = overlap_pass(&mut rank, 110.0);
-        assert_eq!(end_ms, 120.0);
-        assert_eq!(token_times(&released, a), vec![115.0, 115.0, 120.0]);
+        let released = run_until_drained(&mut rank, 110.0);
+        assert_eq!(token_times(&released, a), vec![115.0, 125.0, 135.0]);
         let tokens = released
             .iter()
             .filter_map(|(_, output)| output.token_id)
             .collect::<Vec<_>>();
         assert_eq!(tokens, vec![10, 11, 12], "stream order is kept");
         assert!(released.last().unwrap().1.completed);
-        assert!(rank.is_drained());
+    }
+
+    #[test]
+    fn sglang_overlap_uniform_processing_delay_keeps_tpot() {
+        // One request alone (c1): one processing time for both pass kinds
+        // shifts every token alike, so TTFT grows by it and TPOT does not
+        // move. A separate decode time moves the last token only.
+        let a = Uuid::from_u128(97_021);
+        let run = |overlap| {
+            let mut rank = overlap_rank(overlap);
+            submit_at(&mut rank, a, 6, 0.0);
+            token_times(&run_until_drained(&mut rank, 0.0), a)
+        };
+        let tpot = |times: &[f64]| (times[times.len() - 1] - times[0]) / (times.len() - 1) as f64;
+        let today = run(None);
+        assert_eq!(today, vec![100.0, 110.0, 120.0, 130.0, 140.0, 150.0]);
+        let uniform = run(overlap(7.0, None, false));
+        assert_eq!(uniform, today.iter().map(|ms| ms + 7.0).collect::<Vec<_>>());
+        assert_eq!(tpot(&uniform), tpot(&today));
+        let split = run(overlap(7.0, Some(9.0), false));
+        assert_eq!(split[0], 107.0);
+        assert_eq!(tpot(&split), tpot(&today) + 2.0 / 5.0);
+    }
+
+    #[test]
+    fn sglang_overlap_holds_a_decode_result_behind_a_following_prefill() {
+        // A decodes over 100..110; B arrives then and prefills over 110..210.
+        // The loop processes A's decode result after B's blocking prefill,
+        // whatever the consecutive-prefill setting: only a prefill followed
+        // by a prefill can skip the overlap. B's first token, processed next,
+        // leaves no earlier.
+        for disable in [false, true] {
+            let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_030 + n));
+            let mut rank = overlap_rank(overlap(4.0, Some(6.0), disable));
+            submit_at(&mut rank, a, 4, 0.0);
+            assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+            let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+            assert_eq!(end_ms, 110.0);
+            assert_eq!(token_times(&released, a), vec![104.0]);
+            submit_at(&mut rank, b, 2, 110.0);
+            let released = run_until_drained(&mut rank, 110.0)
+                .into_iter()
+                .map(|(at_ms, output)| (at_ms, output.request_id))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                released,
+                [(216.0, a), (216.0, b), (226.0, a), (226.0, b), (236.0, a)],
+                "disable={disable}"
+            );
+        }
     }
 
     #[test]
     fn sglang_overlap_disabled_for_consecutive_prefills_processes_before_the_next_prefill() {
         // `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP`: A's result is processed
         // before B's prefill runs, so its first token leaves at 100 + 4.
-        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_020 + n));
-        let mut rank = overlap_rank(overlap(4.0, true));
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_040 + n));
+        let mut rank = overlap_rank(overlap(4.0, None, true));
         submit_at(&mut rank, a, 2, 0.0);
         assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
-        assert_eq!(rank.next_emission_ms(), Some(104.0));
+        assert_eq!(rank.next_emission_ms(), None);
         submit_at(&mut rank, b, 2, 100.0);
         let (end_ms, released) = overlap_pass(&mut rank, 100.0);
         assert_eq!(end_ms, 200.0);
         assert_eq!(token_times(&released, a), vec![104.0]);
-        assert_eq!(rank.next_emission_ms(), Some(204.0));
+        // B's first token waits for the decode after it.
+        assert_eq!(rank.next_emission_ms(), None);
+        let released = run_until_drained(&mut rank, 200.0);
+        assert_eq!(token_times(&released, a), vec![214.0]);
+        assert_eq!(token_times(&released, b), vec![204.0, 214.0]);
     }
 
     #[test]
-    fn sglang_overlap_without_processing_time_and_overlap_matches_the_default() {
-        // Disabled consecutive-prefill overlap and no processing time release
-        // every output when its pass ends, as without the field.
-        let run = |overlap| {
-            let [a, b, c] = [1, 2, 3].map(|n| Uuid::from_u128(97_030 + n));
-            let mut rank = overlap_rank(overlap);
-            submit_at(&mut rank, a, 3, 0.0);
-            let mut released = overlap_pass(&mut rank, 0.0).1;
-            submit_at(&mut rank, b, 1, 100.0);
-            submit_at(&mut rank, c, 4, 100.0);
-            let mut now_ms = 100.0;
-            while rank.is_ready() {
-                let (end_ms, outputs) = overlap_pass(&mut rank, now_ms);
-                assert_eq!(rank.next_emission_ms(), None);
-                released.extend(outputs);
-                now_ms = end_ms;
+    fn sglang_overlap_cancel_drops_held_results_exactly_once() {
+        let a = Uuid::from_u128(97_051);
+        // Held for the next pass: the cancel drops A's first token.
+        let mut rank = overlap_rank(overlap(5.0, None, false));
+        submit_at(&mut rank, a, 3, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        assert!(!rank.is_drained());
+        let cancelled = cancel_at(&mut rank, a, 100.0, None);
+        assert_eq!(cancelled.result, CommandResult::Applied);
+        assert!(cancelled.suppressed_pending_output);
+        assert_eq!(cancelled.retired_requests, vec![a]);
+        assert_eq!(rank.next_emission_ms(), None);
+        assert!(rank.is_drained());
+        let repeated = cancel_at(&mut rank, a, 100.0, None);
+        assert_eq!(repeated.result, CommandResult::Noop);
+        assert!(!repeated.suppressed_pending_output && repeated.retired_requests.is_empty());
+
+        // Queued for 105 while the decode over 100..110 is in flight: the
+        // cancel drops the queued first token and the pass's pending token.
+        let mut rank = overlap_rank(overlap(5.0, None, false));
+        submit_at(&mut rank, a, 3, 0.0);
+        assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+        let mut pass = rank.execute_pass(100.0).unwrap();
+        assert_eq!(rank.next_emission_ms(), Some(105.0));
+        let cancelled = cancel_at(&mut rank, a, 101.0, Some(&mut pass.pending));
+        assert!(cancelled.suppressed_pending_output);
+        assert_eq!(cancelled.retired_requests, vec![a]);
+        assert_eq!(rank.next_emission_ms(), None);
+        let completed = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+        assert!(completed.outputs.is_empty());
+        assert!(rank.is_drained());
+        assert!(rank.take_due_emissions(200.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn sglang_overlap_request_finishing_on_a_held_decode_token_is_retired_once() {
+        // A finishes with its decode token over 100..110 and nothing runs
+        // next: an iteration without a batch processes it 6 ms later. The
+        // scheduler is done with A, but the rank owns it until that release.
+        let a = Uuid::from_u128(97_061);
+        for cancel in [false, true] {
+            let mut rank = overlap_rank(overlap(3.0, Some(6.0), false));
+            submit_at(&mut rank, a, 2, 0.0);
+            assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
+            let (end_ms, released) = overlap_pass(&mut rank, 100.0);
+            assert_eq!((end_ms, token_times(&released, a)), (110.0, vec![103.0]));
+            assert!(!rank.is_ready());
+            assert!(!rank.is_drained());
+            assert_eq!(rank.next_emission_ms(), Some(116.0));
+            if cancel {
+                let cancelled = cancel_at(&mut rank, a, 112.0, None);
+                assert!(cancelled.suppressed_pending_output);
+                assert_eq!(cancelled.retired_requests, vec![a]);
+                assert!(
+                    cancel_at(&mut rank, a, 112.0, None)
+                        .retired_requests
+                        .is_empty()
+                );
+                assert!(rank.take_due_emissions(116.0).unwrap().is_none());
+            } else {
+                let released = rank.take_due_emissions(116.0).unwrap().unwrap().outputs;
+                assert_eq!(released.len(), 1);
+                assert!(released[0].request_id == a && released[0].completed);
+                assert!(rank.take_due_emissions(200.0).unwrap().is_none());
             }
             assert!(rank.is_drained());
-            released
-                .into_iter()
-                .map(|(at_ms, output)| {
-                    (at_ms, output.request_id, output.token_id, output.completed)
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(run(overlap(0.0, true)), run(None));
+        }
     }
 
     #[test]
-    fn sglang_overlap_cancel_drops_held_first_tokens_exactly_once() {
-        // A's first token is held for the next pass, B's in the release queue.
-        for queued in [false, true] {
-            let a = Uuid::from_u128(97_041);
-            let mut rank = overlap_rank(overlap(5.0, queued));
-            submit_at(&mut rank, a, 3, 0.0);
-            assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
-            assert_eq!(rank.next_emission_ms(), queued.then_some(105.0));
-            assert!(!rank.is_drained());
-            let cancelled = rank
-                .apply_command_effects(
-                    Command::CancelRequest {
-                        request_id: a,
-                        discard_pending_output: false,
-                    },
-                    CommandContext {
-                        now_ms: 100.0,
-                        pass_in_flight: false,
-                    },
-                    None,
-                )
-                .unwrap();
-            assert_eq!(cancelled.result, CommandResult::Applied);
-            assert!(cancelled.suppressed_pending_output);
-            assert_eq!(cancelled.retired_requests, vec![a]);
-            assert_eq!(rank.next_emission_ms(), None);
-            assert!(rank.is_drained(), "queued={queued}");
-            let repeated = rank
-                .apply_command_effects(
-                    Command::CancelRequest {
-                        request_id: a,
-                        discard_pending_output: false,
-                    },
-                    CommandContext {
-                        now_ms: 100.0,
-                        pass_in_flight: false,
-                    },
-                    None,
-                )
-                .unwrap();
-            assert_eq!(repeated.result, CommandResult::Noop);
-            assert!(!repeated.suppressed_pending_output);
-            assert!(repeated.retired_requests.is_empty());
+    fn sglang_overlap_drops_the_held_token_of_a_retracted_request() {
+        // A tight pool (14 pages of 4 tokens) makes a decode retract one of
+        // two growing requests. The token the previous decode sampled for it
+        // is still held; SGLang skips the retracted request when it processes
+        // that result, so the token is dropped and generated again after
+        // readmission. Every request still streams each token once, in order.
+        let config = EngineConfig {
+            backend: Backend::Sglang,
+            num_gpu_blocks: 14,
+            block_size: 4,
+            max_num_seqs: 4,
+            max_num_batched_tokens: 32,
+            sglang: crate::engine::SglangConfig {
+                chunked_prefill_size: 32,
+                schedule_conservativeness: 0.3,
+                overlap_first_token: overlap(2.0, Some(3.0), false),
+                ..Default::default()
+            },
+            timing_model: TimingModelConfig::Fixed {
+                prefill_ms: 10.0,
+                decode_ms: 1.0,
+            },
+            aic_nextn: Some(1),
+            aic_nextn_accept_rates: Some("0.0".to_string()),
+            ..EngineConfig::default()
+        };
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 1,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let [r1, r2] = [1, 2].map(|n| Uuid::from_u128(97_090 + n));
+        submit_at(&mut rank, r1, 30, 0.0);
+        let mut released = Vec::new();
+        let (mut now_ms, outputs) = overlap_pass(&mut rank, 0.0);
+        released.extend(outputs);
+        submit_at(&mut rank, r2, 30, now_ms);
+        // The previous pass's outputs, which the next pass's result handling
+        // releases; older results were processed before it.
+        let ids = |outputs: Option<&(f64, Vec<Output>)>| {
+            outputs.map_or_else(Vec::new, |(_, outputs)| {
+                outputs.iter().map(|output| output.request_id).collect()
+            })
+        };
+        let mut dropped = 0;
+        while rank.is_ready() {
+            let before = ids(rank.held_outputs.as_ref().unwrap().latest.as_ref());
+            let pass = rank.execute_pass(now_ms).unwrap();
+            for event in &pass.start_effects.pressure_events {
+                if before.contains(&event.request_id) {
+                    let queued = ids(rank.held_outputs.as_ref().unwrap().returned.back());
+                    assert!(!queued.contains(&event.request_id));
+                    dropped += 1;
+                }
+            }
+            while let Some(at_ms) = rank
+                .next_emission_ms()
+                .filter(|at_ms| *at_ms <= pass.end_ms)
+            {
+                let due = rank.take_due_emissions(at_ms).unwrap().unwrap();
+                released.extend(due.outputs.into_iter().map(|output| (at_ms, output)));
+            }
+            let completed = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
+            released.extend(
+                completed
+                    .outputs
+                    .into_iter()
+                    .map(|output| (pass.end_ms, output)),
+            );
+            now_ms = pass.end_ms;
+        }
+        released.extend(release_all(&mut rank));
+        assert!(rank.is_drained());
+        assert!(
+            dropped > 0,
+            "the pool is tight enough to retract a held request"
+        );
+        for request_id in [r1, r2] {
+            let tokens = released
+                .iter()
+                .filter(|(_, output)| output.request_id == request_id)
+                .map(|(_, output)| output.token_id.unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(tokens, (10..40).collect::<Vec<_>>(), "{request_id}");
+            let times = token_times(&released, request_id);
+            assert!(times.is_sorted(), "{request_id}");
         }
     }
 
     #[test]
     fn sglang_overlap_drains_a_final_first_token_once_after_processing() {
         // A finishes with its first token and nothing runs next: an iteration
-        // without a batch processes the result 6 ms after the pass ends. The
-        // rank is not drained until that completed output is released.
-        let a = Uuid::from_u128(97_051);
-        let mut rank = overlap_rank(overlap(6.0, false));
+        // without a batch processes the result 6 ms after the pass ends.
+        let a = Uuid::from_u128(97_071);
+        let mut rank = overlap_rank(overlap(6.0, None, false));
         submit_at(&mut rank, a, 1, 0.0);
         assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
         assert!(!rank.is_ready());
@@ -2184,29 +2392,16 @@ mod tests {
 
     #[test]
     fn sglang_overlap_command_that_leaves_no_next_pass_processes_the_held_result() {
-        // A's first token waits for the pass B's arrival made ready; cancelling
-        // B leaves no batch, so the loop processes A's result in an empty
+        // A's first token waits for the pass B makes ready; cancelling B
+        // leaves no batch, so the loop processes A's result in an empty
         // iteration at the command, 3 ms later.
-        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_060 + n));
-        let mut rank = overlap_rank(overlap(3.0, false));
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_080 + n));
+        let mut rank = overlap_rank(overlap(3.0, None, false));
         submit_at(&mut rank, a, 1, 0.0);
         submit_at(&mut rank, b, 4, 0.0);
-        // Prefill A and B; then cancel B before the next pass at 100.
         assert!(overlap_pass(&mut rank, 0.0).1.is_empty());
         assert_eq!(rank.next_emission_ms(), None);
-        let cancelled = rank
-            .apply_command_effects(
-                Command::CancelRequest {
-                    request_id: b,
-                    discard_pending_output: false,
-                },
-                CommandContext {
-                    now_ms: 100.0,
-                    pass_in_flight: false,
-                },
-                None,
-            )
-            .unwrap();
+        let cancelled = cancel_at(&mut rank, b, 100.0, None);
         assert!(cancelled.suppressed_pending_output);
         assert!(!rank.is_ready());
         assert_eq!(rank.next_emission_ms(), Some(103.0));
