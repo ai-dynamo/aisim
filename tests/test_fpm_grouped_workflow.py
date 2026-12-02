@@ -7138,7 +7138,12 @@ def test_detached_prediction_and_sweep_reject_duplicate_runtime_dtype(grouped_ca
 
 @pytest.mark.parametrize(
     "geometry,error",
-    [("window", "sliding-window"), ("full", "one block_size_tokens"), ("state", "blocks_per_request=1")],
+    [
+        ("window", "sliding-window"),
+        ("full", "one block_size_tokens"),
+        ("full_only", "one block_size_tokens"),
+        ("state", "blocks_per_request=1"),
+    ],
 )
 def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupported(grouped_case, geometry, error):
     from aisim.sweeper.config import SmartSearchConfig
@@ -7152,7 +7157,9 @@ def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupport
             for group in groups:
                 if group.get("sliding_window"):
                     group["prefix_cacheable"] = False
-        elif geometry == "full":
+        elif geometry in ("full", "full_only"):
+            if geometry == "full_only":
+                groups[:] = groups[:1]
             groups[0]["block_size_tokens"] = 16
             groups.append({**groups[0], "name": "other_full", "block_size_tokens": 32})
         else:
@@ -7172,12 +7179,12 @@ def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupport
         assert [b.deployment_mode for b in enumerate_branches(config, max_seq_len=128)] == ["agg"]
     with pytest.raises(ValueError, match=error):
         SmartSearchConfig(search_space={**raw, "deployment_mode": ["disagg"]}, workload=workload)
-    pin = {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}
-    with pytest.raises(ValueError, match=error):
-        SmartSearchConfig(
-            search_space={**raw, "parallel_configs_by_mode": {"disagg": [{"prefill": pin, "decode": pin}]}},
-            workload=workload,
-        )
+    for pin in ({"tp": 2, "moe_tp": 2}, {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}):
+        with pytest.raises(ValueError, match=error):
+            SmartSearchConfig(
+                search_space={**raw, "parallel_configs_by_mode": {"disagg": [{"prefill": pin, "decode": pin}]}},
+                workload=workload,
+            )
     with pytest.raises(ValueError, match=error):
         CorePredictionConfig.model_validate(_pd_prediction(profile, root))
     with pytest.raises(ValueError, match="set it to auto"):

@@ -383,7 +383,6 @@ def _profile_parallel_configs(
         GroupedTransferUnsupported,
         grouped_pd_observation,
         grouped_pd_pair_requirement,
-        grouped_pd_transfer_evidence,
         grouped_pd_transfer_geometry,
         grouped_pd_transfer_requirements,
         grouped_prefix_caching_requirements,
@@ -551,7 +550,9 @@ def _profile_parallel_configs(
                         prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
                     )
                 else:
-                    grouped_pd_transfer_evidence(prefill.resources.cache_groups)
+                    # Enumeration must keep excluding unsupported geometry that
+                    # SearchSpace already validated as a skippable P/D pair.
+                    grouped_pd_transfer_geometry(prefill, backend_version=backend_version)
             except GroupedTransferUnsupported as error:
                 if require_pinned_pairs or not skip_missing_transfer:
                     raise
