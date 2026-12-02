@@ -1,6 +1,6 @@
 ---
 name: aisim-gpu-selection-and-sizing
-description: Sizes how many GPUs of which type serve a model's request rate within a latency SLA (AISim on CPU). To tune GPUs already chosen, use aisim-deployment-search.
+description: Sizes how many GPUs of which type serve a model's inference request rate within a latency SLA (AISim on CPU). Not for tuning a GPU budget already chosen (use aisim-deployment-search) and not for training jobs.
 license: Apache-2.0
 compatibility: "Python 3.11-3.13; aisim 0.14.x (targets 0.14.0); CPU only; PyYAML (installed with aisim)"
 allowed-tools: Bash Read Write
@@ -69,11 +69,24 @@ NO for combinations AISim handles).
 ## Prerequisites
 
 - `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Check with
-  `aisim --version`. If missing and dependency installation is authorized,
-  install `aisim==0.14.0` in an isolated environment and verify the version.
-  Otherwise ask before downloading packages. The PyPI installer fetches the
-  wheel from `pypi.nvidia.com`. If setup fails, report the error before
-  drawing conclusions about the model or hardware.
+  `aisim --version`. If it is missing, install it and carry on with the
+  task. It is a CPU-only package installed into a virtual environment in
+  the working directory, so it needs no separate approval:
+
+  ```bash
+  python3 -m venv .venv-aisim
+  .venv-aisim/bin/python -m pip install "aisim==0.14.0"
+  .venv-aisim/bin/aisim --version    # expect 0.14.0
+  ```
+
+  Put `.venv-aisim/bin` first on `PATH` so the scripts find `aisim` and
+  PyYAML, and tell the user what you installed. If `python3 -m venv`
+  fails because the environment has no `pip`, create it with
+  `python3 -m venv --without-pip .venv-aisim`, download
+  `https://bootstrap.pypa.io/get-pip.py`, run it with
+  `.venv-aisim/bin/python`, then install as above. The PyPI installer
+  fetches the wheel from `pypi.nvidia.com`. If setup fails, report the
+  error and stop; it says nothing about the model or hardware.
 - Network: none for the roughly 95 models whose configs ship with AISim.
   For other models, AISim fetches `config.json` from huggingface.co over
   HTTPS, and `HF_HUB_OFFLINE` does not stop that fetch. Gated models also
@@ -81,21 +94,31 @@ NO for combinations AISim handles).
 - Files are written under the output directories you pass, plus the
   Python package cache during installation.
 - Memory: AISim exits 3 at once if its memory cap is above free RAM. On a
-  small machine add `--set execution.resources.memory_limit_gb=<GB>`.
+  small machine add `--set execution.resources.memory_limit_gb=<GB>`, with
+  a value below free RAM (`MemAvailable` in `/proc/meminfo`), and
+  `--set execution.resources.cpu_limit=<N>` to run fewer candidates at
+  once; each needs about 1 GB.
 - `SKILL_DIR` below means the directory that contains this `SKILL.md`.
   Run the scripts as `python3 "$SKILL_DIR/scripts/<name>.py"`.
 
 ## Instructions
 
+Work through the steps without pausing between them. Stop only when step
+1 says an input is missing. Always finish with a written answer: what
+ran, the numbers from the saved artifacts labeled as simulated, or the
+failure and its message.
+
 ### 1. Pin the sizing question
 
-Use the supplied values. Ask for missing decisions together before running the ladder:
+Use the supplied values. The inputs are:
 
 - Model (Hugging Face ID) and the GPU types to evaluate. Blackwell first:
   `b200_sxm`, `b300_sxm`, `gb200`, `gb300`. Hopper (`h200_sxm`, `h100_sxm`)
   is available for comparison. GB200 and GB300 are modeled as 4-GPU nodes
   in one NVLink domain, so counts above 4 span nodes. NVFP4 checkpoints need
   a Blackwell GPU type; on Hopper every candidate fails.
+- Backend: one per run. Use the one the user names; if they name none,
+  use `vllm` and say so.
 - Request rate, arrival pattern (`poisson` unless they say evenly spaced)
   and input/output token lengths. Mixed-length workloads are fine.
 - SLA: `ttft_ms` and/or `itl_ms` (AISim checks `itl_ms` against mean TPOT,
@@ -106,17 +129,32 @@ Use the supplied values. Ask for missing decisions together before running the l
   limits. Evaluate those separately from the E2E-only configuration.
   If the user requires a joint compliance share across E2E and TTFT/TPOT,
   state that separate evaluations do not establish that joint share.
-- The capacity rule, stated as two numbers the user agrees to:
+- The capacity rule, two numbers that come from the user:
   - **required SLA-compliant throughput** (`min_goodput_rps`): requests per
-    second that must finish within the per-request SLA. Do not pick it
-    silently. Offer the planned rate as the default and explain why the
-    measured value runs slightly below it on a finite run.
+    second that must finish within the per-request SLA.
   - **required compliance share**: the share of all requests that must meet
     that run's per-request SLA, for example 99%. It is checked in step 5.
-- If either capacity number is missing, propose values and wait for the
-  user's choice. Supplying a request rate alone does not determine how
-  many late requests the user accepts.
 - Optional price per GPU-hour for each GPU type. Never invent prices.
+
+What to do when part of the capacity rule is missing:
+
+- The user gave the throughput requirement but no compliance share: run
+  the sizing now. Their requirement is the rule. Use it as
+  `min_goodput_rps`, and in step 5 use that requirement divided by the
+  request rate for both shares (90 of 100 requests per second is 0.90).
+  Say in the report that no separate compliance share was given and which
+  value you used.
+- The user gave no throughput requirement: a request rate alone does not
+  say how many late requests they accept. Before running any search, ask
+  for it, and for the compliance share if that is missing too. Offer the
+  planned rate and a share such as 99% as defaults, explain that the
+  measured throughput runs slightly below the planned rate on a finite
+  run, and wait for the answer. Stating values you chose yourself is not
+  agreement.
+
+Everything else can be derived: `context_length` is the next power of two
+at or above the longest input plus output, and the request count is the
+request rate times 300 seconds unless the user fixed it.
 
 ### 2. Write sizing.yaml
 
@@ -159,11 +197,16 @@ as sufficient.
 
 ```bash
 python3 "$SKILL_DIR/scripts/size_ladder.py" sizing.yaml \
-  --hardware b200_sxm --out-root ./sizing-b200_sxm
+  --hardware b200_sxm --out-root ./sizing-b200_sxm > ladder-b200_sxm.json
 ```
 
-Use `--hardware` for the GPU type and `--budgets` for the maximum GPU counts
-at each step. Do not override `engine.hardware` or
+The report is printed to standard output; save it as shown. A ladder at
+100 requests per second takes a few minutes per GPU type, so let it
+finish. Use `--hardware` for the GPU type and `--budgets` for the maximum
+GPU counts at each step. When the user owns a fixed number of GPUs, or
+asks whether a given number can carry the load, end `--budgets` at that
+number (`--budgets 1,2,4,8` for eight); the load fits when the ladder
+qualifies a count within it. Do not override `engine.hardware` or
 `optimization.constraints.max_candidate_gpus` with `--set`, including through
 parent mappings such as `engine` or `optimization.constraints`. The script
 rejects those overrides with exit 2 before probing or searching, so its
@@ -182,8 +225,9 @@ script once this skill pins a release that includes the fix. It:
    architecture. A one-GPU KV-memory fit failure can proceed to the ladder.
    For an invalid configuration or an unexplained probe error, quote the
    diagnostic and stop before starting a larger search;
-3. runs `aisim recommend` at budgets 1, 2, 4, 8, 16, each in a fresh
-   directory. It raises the budget only on genuine infeasibility: every
+3. runs `aisim recommend` at budgets 1, 2, 4, 8, 16 (or the `--budgets`
+   you pass), each in a fresh directory. It raises the budget only on
+   genuine infeasibility: every
    evaluated candidate missed the SLA or load constraints, or no shape
    fits the budget. It stops on configuration, data, resource or
    evaluation errors;
@@ -193,12 +237,13 @@ script once this skill pins a release that includes the fix. It:
    It does not revisit untried budgets below the last failure. Use the refined
    `answer.used_gpus` and `answer.config_file` for step 5.
 
-It prints a JSON report with every step and an `answer`. Exit codes:
+It prints a JSON report with every step, an `answer` and a `warnings`
+list; relay every warning to the user. Exit codes:
 
 | Exit | Meaning | What to tell the user |
 |---|---|---|
 | 0 | `answer` holds the smallest qualifying configuration found in the tested search space | GPU count and configuration, with that wording |
-| 1 | nothing qualified up to 16 GPUs in the sampled search | not "impossible"; give the closest misses from the not-feasible rows |
+| 1 | nothing qualified up to the largest budget (16 GPUs by default) in the sampled search | not "impossible"; give the closest misses from the not-feasible rows |
 | 2 | input or configuration error | fix the input; no sizing conclusion |
 | 3 | local resource limit, timeout or evaluation error | no sizing conclusion; retry with a lower memory cap or longer timeout |
 | 4 | no AISim coverage for model, GPU type and backend | Quote the probe reason and stop sizing that combination. No GPU count or cost can be inferred. |
@@ -233,7 +278,8 @@ step or row you report.
 python3 "$SKILL_DIR/scripts/headroom_scan.py" \
   ./sizing-b200_sxm/<phase>-b<budget>/recommendations/0001.yaml \
   --min-compliant-share 0.99 --min-goodput-share 0.90 \
-  --steps 1.0,1.25,1.5,2.0 --workdir ./headroom-b200_sxm
+  --steps 1.0,1.25,1.5,2.0 --workdir ./headroom-b200_sxm \
+  > headroom-b200_sxm.json
 ```
 
 Use the `config_file` from the ladder's `answer`. Set `--min-compliant-share`
@@ -255,8 +301,9 @@ For separate E2E and TTFT/TPOT evaluations, report each compliance share
 separately. If the user needs a joint share, mark it as unestablished; two
 99% shares can have only 98% joint compliance.
 
-Set `traffic.load`, `traffic.stop` and `evaluation.sla` in the prediction
-YAML before scanning. `--set` overrides of these sections, their children or
+The scan reads `traffic.load`, `traffic.stop` and `evaluation.sla` from
+the prediction YAML; the ladder's `config_file` already carries them, so
+it needs no edit. `--set` overrides of these sections, their children or
 parent mappings are rejected with exit 2 before any prediction; otherwise a
 late override could replace a scanned rate or make the verdict use a different
 SLA. Overrides for other settings, such as
@@ -322,8 +369,8 @@ Then state:
 - for established requirements, the count is the smallest qualifying
   configuration found in the tested search space;
 - the SLA is checked on means;
-- separate E2E and TTFT/TPOT compliance shares do not establish a requested
-  joint compliance share;
+- when both E2E and TTFT/TPOT bounds were requested: separate compliance
+  shares do not establish a joint compliance share;
 - the final choice should be measured on hardware with the same request
   rate and arrival pattern.
 
@@ -331,12 +378,13 @@ Then state:
 
 **User:** "We expect 100 requests per second of 2k in / 256 out on
 Qwen3.5-35B-A3B. TTFT must stay under 500 ms and TPOT under 50 ms, 99% of
-requests within SLA. How many B200s or GB300s do we need?"
+requests within SLA, and we need 90 SLA-compliant requests per second.
+How many B200s or GB300s do we need?"
 
 **Agent:**
 
-1. Confirms the inputs and sets `min_goodput_rps: 90` after the user
-   agrees.
+1. Has every input, so asks nothing. Sets `min_goodput_rps: 90` and
+   30,000 requests (300 seconds of arrivals).
 2. Runs `size_ladder.py` for `b200_sxm` and `gb300`.
 3. Runs `headroom_scan.py` with `--min-compliant-share 0.99`.
 4. Reports per type: the GPU count found, whether 1.0x passed the 99% rule,
@@ -346,10 +394,19 @@ Read each result from the saved artifacts. If a type fails the 99% rule at
 1.0x, report that failure and do not present its ladder count as sufficient.
 
 **User:** "I own eight B200s. How many do I need to set aside for 100
-requests per second of the same workload?"
+requests per second of the same workload, with at least 90 SLA-compliant
+requests per second?"
 
-**Agent:** treats it as sizing with `--budgets 1,2,4,8` and reports the
-GPU count found, or that nothing qualified within eight.
+**Agent:** treats it as sizing with `--budgets 1,2,4,8`. No compliance
+share was given, so it uses 90 / 100 = 0.90 for both shares and says so.
+It reports the GPU count found, or that nothing qualified within eight.
+
+**User:** "How many B200s for 50 requests per second of that workload,
+TTFT under 500 ms?"
+
+**Agent:** runs nothing yet. The request has no required SLA-compliant
+throughput and no compliance share, so it asks for both, offering 50
+requests per second and 99% as defaults.
 
 **User:** "We run at concurrency 64. How many GPUs?"
 

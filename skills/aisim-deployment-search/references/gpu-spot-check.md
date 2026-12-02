@@ -13,11 +13,13 @@ They were not run during testing.
 
 `recommendations/*.yaml` are prediction inputs, not deployments. Render a
 selected candidate into Dynamo launch scripts with the generator API that
-ships in the `aisim` wheel. Save as `render.py` and run
-`python3 render.py ./aisim-recommendation <candidate_id> <head-node-ip>`;
-take the candidate ID from the summarizer output. Use the head node's address
-reachable from every serving node and the benchmark host. `127.0.0.1` is only
-appropriate when the deployment and benchmark client all run on one host.
+ships in the `aisim` wheel. Save as `render.py` and run it with the Python
+that has `aisim` installed, for example
+`.venv-aisim/bin/python render.py ./aisim-recommendation <candidate_id> <head-node-ip>`.
+Take the candidate ID from the summarizer's `--json` output (`candidate_id`);
+the rank in a file name such as `0001.yaml` is not the ID. Use the head node's
+address reachable from every serving node and the benchmark host. `127.0.0.1`
+is only appropriate when the deployment and benchmark client all run on one host.
 
 ```python
 import json
@@ -108,7 +110,9 @@ already running and only NATS was started, the list contains only NATS.
   Confirm all expected workers register, `GET /v1/models` succeeds from the
   benchmark host, and a real completion succeeds before benchmarking.
 - Kubernetes: install the matching Dynamo platform and CRDs, set the
-  namespace, model cache and image in the generator overrides, and review
+  namespace, model cache and image in the generator overrides (a
+  `K8sConfig` block next to `ServiceConfig`, with `k8s_namespace`,
+  `k8s_image`, `k8s_pvc_name` and `k8s_model_path_in_pvc`), and review
   `k8s_deploy.yaml` with the user before applying it.
 
 ## 3. Benchmark the simulated workload

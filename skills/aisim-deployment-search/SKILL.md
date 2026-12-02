@@ -1,6 +1,6 @@
 ---
 name: aisim-deployment-search
-description: Ranks serving configs for one model on a GPU type and budget already chosen, simulated on CPU with AISim. For how many GPUs a load needs, use aisim-gpu-selection-and-sizing.
+description: Ranks serving configs for one model on a GPU type and budget already chosen, simulated on CPU with AISim. Not for sizing (how many GPUs a load needs, or whether a GPU count can carry it); use aisim-gpu-selection-and-sizing. Not for published recipes or running deployments.
 license: Apache-2.0
 compatibility: "Python 3.11-3.13; aisim 0.14.x (targets 0.14.0); CPU only for the search; optional GPU spot-check needs a Dynamo host or Kubernetes cluster"
 allowed-tools: Bash Read Write
@@ -71,11 +71,21 @@ NO for combinations AISim handles).
 ## Prerequisites
 
 - `aisim` 0.14.x in a Python 3.11 to 3.13 environment; check with
-  `aisim --version`. If it is missing and dependency installation is
-  authorized, install `aisim==0.14.0` in an isolated environment and
-  verify the version again. Otherwise ask before downloading packages.
-  For an existing installation with the old name, see
+  `aisim --version`. If it is missing, install it and carry on with the
+  task. It is a CPU-only package installed into a virtual environment in
+  the working directory, so it needs no separate approval:
+
+  ```bash
+  python3 -m venv .venv-aisim
+  .venv-aisim/bin/python -m pip install "aisim==0.14.0"
+  .venv-aisim/bin/aisim --version    # expect 0.14.0
+  ```
+
+  Then run `.venv-aisim/bin/aisim`, or put `.venv-aisim/bin` first on
+  `PATH`. Tell the user what you installed. If the environment has no
+  `pip`, or an installation exists under an old name, follow
   [references/install-and-support.md](references/install-and-support.md).
+  If AISim cannot be installed, report the installation error and stop.
 - Model metadata: AISim ships configs for about 95 models. For any other model it
   fetches `config.json` from huggingface.co over HTTPS. `HF_HUB_OFFLINE` does
   not stop that fetch, so a model outside the bundled set needs network
@@ -92,6 +102,11 @@ NO for combinations AISim handles).
 - `SKILL_DIR` below means the directory that contains this `SKILL.md`.
 
 ## Instructions
+
+Work through the steps without pausing between them. Stop only for a
+missing input (step 1) or for approval before GPUs are used (step 6).
+Always finish with a written answer: what ran, the numbers from the saved
+artifacts labeled as simulated, or the failure and its message.
 
 ### 1. Pin the question
 
@@ -114,9 +129,17 @@ Reuse the inputs the user supplied. Before starting a search, identify:
   `pareto`, plus any SLA (`ttft_ms`, `itl_ms`, or `e2e_ms`). `itl_ms` is
   checked against mean TPOT.
 
-Ask once for missing inputs that change the search. If the user supplied an
-exact deployment to predict, go directly to step 5 with their YAML. A CPU
-search can run before choosing whether to deploy its winner.
+Derive what follows from the request instead of asking, and state the
+values you derived: `context_length` is the next power of two at or above
+the longest input plus output (1024 in / 128 out gives 2048), and the
+request count defaults to ten times the concurrency for synthetic traffic
+and to the whole trace for a recorded one. Ask only when the model, GPU
+type, GPU budget, workload or goal is missing, and ask for all of them at
+once. If the user named one exact deployment to predict, skip the search:
+go directly to step 5 with their YAML, or write it from template E when
+they described it in words. If the request also asks to deploy the
+winner, run the CPU search and report it first; deployment waits for the
+approval in step 6.
 
 ### 2. Write recommendation.yaml
 
@@ -131,6 +154,8 @@ parallel shapes whose KV cache cannot hold one such sequence. Keep
 For a mode comparison, use template B: one search per GPU type with
 `engine.mode.choices: [aggregated, disaggregated]` and all three worker
 roles. Hold traffic, backend choices and budget constant across modes.
+For a recorded trace, use template D (`traffic.source.type: trace` with a
+`paths` list).
 For an end-to-end-only limit, set `evaluation.sla.e2e_ms` alone. If the
 user also requires TTFT or TPOT, keep all of their bounds in the report.
 AISim 0.14.0 accepts E2E and token-latency SLAs in separate runs. Hold
@@ -154,7 +179,10 @@ fails with exit 2 unless `--overwrite` is passed, and a failed run can leave
 files behind. Exit codes:
 
 - `0`: at least one candidate selected.
-- `1`: no feasible candidate. Explain why from the not-feasible rows below.
+- `1`: no feasible candidate. Explain why from the not-feasible rows below
+  (step 4 prints each failure reason). Report that reason for this GPU
+  type and stop there; a rerun with other settings, or extra runs the user
+  did not ask for, does not change it.
 - `2`: invalid configuration, or no shape is viable for the model, GPU type
   and backend (for example "no deployment_mode has a viable parallel
   config"). Report the message; do not retry with invented data.
@@ -258,9 +286,22 @@ aisim predict --stack "$pick_stack" \
 ```
 
 If prediction fails, quote its diagnostic and keep the selected YAML and
-output directory. Correct the reported input, integration, or resource
-problem before retrying. Proceed to a hardware spot-check only with a
-successful prediction for the chosen workload.
+output directory. Classify it with the table in
+[references/install-and-support.md](references/install-and-support.md): a
+model that does not fit ("no KV budget") is a different conclusion from
+missing coverage. Give no performance numbers for a failed prediction.
+Correct the reported input, integration, or resource problem before
+retrying. Proceed to a hardware spot-check only with a successful
+prediction for the chosen workload.
+
+The printed table shows mean TTFT, request latency and Inter Token
+Latency. `prediction.json` in the output directory adds `mean_tpot_ms`,
+the time per output token of each request, averaged over requests. Judge
+a per-output-token latency target against `mean_tpot_ms`, which is what
+an `itl_ms` SLA checks. With mixed request lengths it differs from
+`mean_itl_ms`; report both and say which one the target applies to.
+In the per-request records (`requests.jsonl`, and `per_request` in
+`prediction.json`) that per-request value is the field `itl_ms`.
 
 The summary prints a `Timing (<role>): estimator=...; source=...;
 data_version=...` line per worker role; report it with the numbers. For a
@@ -273,11 +314,15 @@ them on the same installation rather than copying them elsewhere.
 Give the CPU result first. Before a command allocates GPUs or changes the
 cluster, obtain approval for the actual pick, GPU count, target host or
 namespace, and duration. An initial request to “deploy the winner” leaves
-the pick open. Show the proposed deployment and wait for confirmation.
-Then follow [references/gpu-spot-check.md](references/gpu-spot-check.md):
-render Dynamo launch scripts for a pick with `aisim.generator` (CPU, no
-approval needed), launch on the user's host or cluster, and benchmark with
-the same arrival process the simulation used:
+the pick open. In the answer that reports the CPU result, name the
+proposed pick, its GPU count and the target, ask the user to confirm them
+and the duration, and end there. Until they do, leave the cluster alone:
+no `kubectl` or `helm` commands, and no reading of kubeconfig or
+credential files. After confirmation, follow
+[references/gpu-spot-check.md](references/gpu-spot-check.md): render
+Dynamo launch scripts for the pick with `aisim.generator` (on CPU), launch
+on the user's host or cluster, and benchmark with the same arrival process
+the simulation used:
 
 - For a trace, use its original per-request lengths and the selected load
   policy. The reference covers Mooncake replay with recorded timestamps,

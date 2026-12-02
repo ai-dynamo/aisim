@@ -8,10 +8,27 @@ SPDX-License-Identifier: Apache-2.0
 ## Fresh install
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-python3 -m pip install "aisim==0.14.0"
-aisim --version          # expect: 0.14.0
+python3 -m venv .venv-aisim
+.venv-aisim/bin/python -m pip install "aisim==0.14.0"
+.venv-aisim/bin/aisim --version          # expect: 0.14.0
 ```
+
+Run `.venv-aisim/bin/aisim`, or put `.venv-aisim/bin` first on `PATH`.
+
+Minimal containers often ship Python without `pip`: `python3 -m venv`
+then fails with "ensurepip is not available". Create the environment
+without `pip` and add it from the PyPA bootstrap script:
+
+```bash
+python3 -m venv --without-pip .venv-aisim
+curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
+.venv-aisim/bin/python get-pip.py
+.venv-aisim/bin/python -m pip install "aisim==0.14.0"
+```
+
+If `uv` is on `PATH`, `uv venv .venv-aisim` followed by
+`uv pip install --python .venv-aisim/bin/python "aisim==0.14.0"` does the
+same without `pip`.
 
 AISim 0.14.0 on PyPI is a small package that fetches a platform wheel from
 `https://pypi.nvidia.com/`. Installation needs access to that index as
