@@ -861,28 +861,6 @@ def get_mla_module_model_specs(
     return specs
 
 
-def get_msa_head_counts(backend: str | None = None) -> list[int]:
-    """Per-rank head axis for the MSA module collectors, descending.
-
-    Derived from the declared MSA model rows: ``native_num_heads // tp`` for
-    each ``tensor_parallel_sizes`` entry (falling back to the sweep's
-    ``module_tp_sizes`` when a row declares none). MSA serves one fixed
-    geometry, so unlike GQA attention there is no shared head grid to sweep;
-    head counts no real shard produces (48/96 -> 3/6 index heads) are never
-    generated.
-    """
-    sweep = get_mla_module_sweep_spec(backend)
-    heads: set[int] = set()
-    for spec in get_mla_module_model_specs(attention_type="msa", backend=backend):
-        tp_sizes = spec.tensor_parallel_sizes or tuple(sweep.module_tp_sizes)
-        for tp in tp_sizes:
-            if spec.native_num_heads % tp == 0:
-                heads.add(spec.native_num_heads // tp)
-    if not heads:
-        raise ValueError("mla_module: no MSA model row yields a per-rank head count (check tensor_parallel_sizes)")
-    return sorted(heads, reverse=True)
-
-
 def get_mla_module_model_aliases(model_path: str, *, backend: str | None = None) -> tuple[str, ...]:
     """Declared artifact aliases of one mla_module model row.
 

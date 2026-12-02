@@ -705,3 +705,15 @@ def test_geometry_guards_reject_unpricable_configs():
             model._validate_qwen4exp_geometry()
     model.extra_params = cfg
     model._validate_qwen4exp_geometry()
+
+
+def test_the_checkpoint_architecture_maps_to_its_own_family():
+    """The Rust state-cache gate reads this mapping, not the wrapper name.
+
+    ``fitted_architecture_requires_state_cache`` resolves the architecture
+    through ``ARCHITECTURE_TO_MODEL_FAMILY`` and requires explicit request
+    state for the registered recurrent families. A missing entry would fall
+    into the "unknown decoder" branch for this config but would also make the
+    family-list membership untestable, so pin the mapping itself.
+    """
+    assert common.ARCHITECTURE_TO_MODEL_FAMILY["Qwen4ExpForConditionalGeneration"] == "QWEN4EXP"
