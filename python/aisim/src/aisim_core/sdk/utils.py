@@ -40,6 +40,7 @@ from aisim_core.sdk.common import (
     Qwen35Config,
     VisionEncoderConfig,
 )
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -1455,6 +1456,22 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
         or config.get("moe_num_experts")
         or config.get("num_experts", 0)
     )
+    # A Gemma 4 checkpoint that enables the routed block but omits its expert
+    # routing is corrupt. Absent values normalize to 0, which the classifier
+    # reads as dense and prices without the routed expert work. Dense
+    # checkpoints (enable_moe_block false) have no routed block and correctly
+    # normalize the same way. Malformed values stay with the classifier's type
+    # and consistency diagnostics.
+    absent = [value is None or (type(value) is int and value == 0) for value in (num_experts, topk)]
+    if (
+        ARCHITECTURE_TO_MODEL_FAMILY[architecture] == "GEMMA4MIX"
+        and config.get("enable_moe_block") is True
+        and any(absent)
+    ):
+        raise InvalidEngineConfigurationError(
+            "Gemma 4 checkpoint enables enable_moe_block but has no routed expert configuration: "
+            f"num_experts={num_experts!r}, topk={topk!r}"
+        )
     moe_inter_size = config.get("moe_intermediate_size", 0) or config.get("intermediate_size", 0)
 
     # Handle NemotronH-specific configuration (only fields unique to NemotronH)
