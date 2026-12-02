@@ -172,18 +172,25 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha }}
+          path: evaluated-pin
+          persist-credentials: false
+          sparse-checkout: python/aisim/src/aisim_core/data/op_latency_pin.json
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.12"
       - name: Install the CPU campaign environment
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates libgomp1
+          sudo apt-get install -y --no-install-recommends ca-certificates jq libgomp1
       - name: Install measurement tooling
         run: |
           python -I -m venv "${RUNNER_TEMP}/trusted-venv"
           PIP_CONFIG_FILE=/dev/null "${RUNNER_TEMP}/trusted-venv/bin/pip" install --require-hashes -r trusted/scripts/e2e_accuracy/requirements.txt
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-accuracy-dataset
           path: ${{ runner.temp }}/accuracy-dataset
@@ -196,6 +203,26 @@ jobs:
         run: |
           "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/e2e_accuracy/fetch_accuracy_measurements.py \
             --manifest "${RUNNER_TEMP}/accuracy-dataset/e2e-accuracy-dataset.json" --output "${RUNNER_TEMP}/accuracy-measurements"
+      - name: Download the evaluated revision's op-latency data once
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
+          HF_HOME: ${{ runner.temp }}/accuracy-hf
+          AISIM_DATA_CACHE: ${{ runner.temp }}/accuracy-op-data
+        run: |
+          pin=evaluated-pin/python/aisim/src/aisim_core/data/op_latency_pin.json
+          if [[ ! -e "${pin}" && ! -L "${pin}" ]]; then
+            echo "The evaluated revision packages its operation tables"
+            exit 0
+          fi
+          if [[ ! -f "${pin}" || -L "${pin}" ]]; then exit 1; fi
+          revision=$(jq -ers '
+            select(length == 1) | .[0] | select(.repo_id == "ai-dynamo/aisim-data")
+            | .revision | select(type == "string" and length == 40 and test("^[0-9a-f]+$"))
+          ' "${pin}") || { echo "::error::Expected a full revision of ai-dynamo/aisim-data in ${pin}"; exit 1; }
+          export AISIM_OP_LATENCY_DATASET="ai-dynamo/aisim-data@${revision}"
+          "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/ci/op_latency_handoff.py pack \
+            --output "${RUNNER_TEMP}/accuracy-measurements/op-latency-data.tar"
       - name: Encrypt private measurements
         env:
           HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
@@ -205,6 +232,7 @@ jobs:
         with:
           name: e2e-accuracy-measurements-${{ inputs.artifact_key }}
           path: ${{ runner.temp }}/accuracy-measurements-encrypted/
+          compression-level: 0
           overwrite: true
           if-no-files-found: error
           retention-days: 7
@@ -281,11 +309,11 @@ jobs:
           wheel = next((Path(os.environ['RUNNER_TEMP']) / 'accuracy-wheel').glob('*.whl'))
           print(wheel_identity(wheel))
           PYCODE
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-accuracy-dataset
           path: ${{ runner.temp }}/accuracy-dataset
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-accuracy-measurements-${{ inputs.artifact_key }}
           path: ${{ runner.temp }}/accuracy-measurements-encrypted
@@ -294,6 +322,19 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
         run: |
           "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/e2e_accuracy/private_artifacts.py open "${RUNNER_TEMP}/accuracy-measurements-encrypted" "${RUNNER_TEMP}/accuracy-measurements"
+      - name: Verify and prepare the installed wheel's op-latency data offline
+        id: op_latency
+        shell: bash
+        env:
+          AISIM_DATA_CACHE: ${{ runner.temp }}/accuracy-op-data
+          AISIM_DATA_OFFLINE: '1'
+        run: |
+          archive="${RUNNER_TEMP}/accuracy-measurements/op-latency-data.tar"
+          if [[ ! -f "${archive}" ]]; then exit 0; fi
+          "${RUNNER_TEMP}/trusted-venv/bin/python" trusted/scripts/ci/op_latency_handoff.py unpack "${archive}"
+          systems_root=$(python -I scripts/performance/prefetch_op_latency.py)
+          test -d "${systems_root}"
+          echo "systems_root=${systems_root}" >> "${GITHUB_OUTPUT}"
       - name: Run both predictors for this shard
         shell: bash
         env:
@@ -303,6 +344,7 @@ jobs:
           PREVIEW: ${{ inputs.preview }}
           CONFIGURATION_MODE: ${{ inputs.configuration_mode }}
           GH_TOKEN: ${{ github.token }}
+          AISIM_E2E_SYSTEMS_ROOT: ${{ steps.op_latency.outputs.systems_root }}
         run: |
           preview_args=()
           if [[ "${PREVIEW}" == 'true' ]]; then preview_args+=(--preview); fi
@@ -387,11 +429,11 @@ jobs:
         run: |
           python -I -m venv "${RUNNER_TEMP}/trusted-venv"
           PIP_CONFIG_FILE=/dev/null "${RUNNER_TEMP}/trusted-venv/bin/pip" install --require-hashes -r trusted/scripts/e2e_accuracy/requirements.txt
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-accuracy-dataset
           path: ${{ runner.temp }}/accuracy-dataset
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: e2e-accuracy-results-${{ inputs.artifact_key }}-shard-*
           path: ${{ runner.temp }}/accuracy-shards-encrypted
@@ -508,7 +550,7 @@ jobs:
           url: ${{ vars.WHEEL_STORAGE_URL }}
           repo: ${{ vars.WHEEL_STORAGE_REPO }}
           token: ${{ secrets.ARTIFACTORY_TOKEN }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: e2e-accuracy-dataset
           path: ${{ runner.temp }}/agentx-dataset
@@ -556,7 +598,8 @@ jobs:
             --revision "$AGENTX_RESOLVED_REVISION" --commit "$EXPECTED_SHA" --branch "$EVALUATED_BRANCH" \
             --wheel "${RUNNER_TEMP}"/agentx-wheel/*.whl --wheel-sha256 "$WHEEL_SHA256" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --shard-index "$SHARD_INDEX" --shard-count 2 "${preview_args[@]}"
+            --shard-index "$SHARD_INDEX" --shard-count 2 \
+            --serving-host-cpu "Intel(R) Xeon(R) Platinum 8559C" "${preview_args[@]}"
           cp "${RUNNER_TEMP}/agentx-inputs/catalog/e2e/agentx.json" "${RUNNER_TEMP}/agentx-results/catalog.json"
       - name: Encrypt private AgentX results
         if: always()
@@ -606,7 +649,7 @@ jobs:
         run: |
           python -I -m venv "${RUNNER_TEMP}/trusted-venv"
           PIP_CONFIG_FILE=/dev/null "${RUNNER_TEMP}/trusted-venv/bin/pip" install --require-hashes -r trusted/scripts/e2e_accuracy/requirements.txt
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: agentx-private-${{ inputs.artifact_key }}-*
           path: ${{ runner.temp }}/agentx-encrypted

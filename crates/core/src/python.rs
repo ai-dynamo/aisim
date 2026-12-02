@@ -19,7 +19,8 @@ use crate::engine::{
 use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
 use crate::perfmodel::engine::runtime::{
-    FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RankDetail, RankPricing,
+    FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
+    RankPricing,
 };
 use crate::perfmodel::engine::{Engine as PerfEngine, RuntimeConfig};
 use crate::replay::{
@@ -27,13 +28,7 @@ use crate::replay::{
     ReplayCaptureOptions, ReplayDeterminism, ReplayEngineConfig, ReplayEngineFactory,
     ReplayOperationPowerDiagnostics, ReplayPhasePowerDiagnostics, ReplayPowerDiagnostics,
     ReplayRoleConfig, ReplayRuntimeInput, ReplaySpec, ReplayTopology, Replayer, TracePowerStats,
-    loadgen::{
-        AgenticProfileOptions, AgenticSnapshotOptions, AgenticWarmupPolicy, ArrivalSpec, DelaySpec,
-        DynamoRequestTrace, LengthSpec, SyntheticImages, SyntheticTraceSpec, Trace,
-        ValidatedAgenticGraph, WekaChatTemplate, WekaClient, WekaImportOptions,
-        WekaNestedTimestampBasis, WekaResolvedTimestampBasis, WorkloadDriver,
-        load_agentic_mooncake, load_weka_agentic_graph_cached,
-    },
+    TrafficBuildOptions, TrafficSpec, build_traffic,
 };
 use crate::{
     DeploymentLimits, EstimationMode, EstimatorConfig, ForwardPassFallbackPolicy,
@@ -182,7 +177,7 @@ struct ConfiguredSpecOnly {
 struct ConfiguredExecutionPayload {
     spec: ReplaySpec,
     #[serde(default)]
-    traffic: Option<Box<RuntimeTraffic>>,
+    traffic: Option<Box<TrafficSpec>>,
     #[serde(default)]
     capture_performance_diagnostics: bool,
     #[serde(default)]
@@ -193,6 +188,8 @@ struct ConfiguredExecutionPayload {
     determinism: ReplayDeterminism,
     #[serde(default)]
     tokenization: Option<TokenizationPayload>,
+    #[serde(default)]
+    extra_cpu_overhead: Option<ExtraCpuOverheadPayload>,
     #[serde(default)]
     detokenization: Option<DetokenizationPayload>,
 }
@@ -217,6 +214,16 @@ fn default_tokenization_workers() -> usize {
     1
 }
 
+/// Unqueued CPU overhead before the engine: fixed plus per input token.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtraCpuOverheadPayload {
+    #[serde(default)]
+    base_ms: f64,
+    #[serde(default)]
+    per_input_token_ms: f64,
+}
+
 /// Detokenization on every token-emitting worker before the client.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,124 +241,11 @@ struct DetokenizationPayload {
 #[derive(Debug, Clone, Copy, Default)]
 struct ServingPath {
     tokenization: Option<TokenizationPayload>,
+    extra_cpu_overhead: Option<ExtraCpuOverheadPayload>,
     detokenization: Option<DetokenizationPayload>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeTraffic {
-    source_type: String,
-    /// Configured deployment model used to time every agentic request. Source
-    /// model labels remain provenance on the validated graph.
-    #[serde(default)]
-    execution_model: Option<String>,
-    #[serde(default)]
-    load_type: Option<String>,
-    #[serde(default)]
-    trace_path: Option<String>,
-    #[serde(default)]
-    trace_paths: Vec<String>,
-    #[serde(default)]
-    trace_format: Option<String>,
-    #[serde(default)]
-    trace_block_size: Option<usize>,
-    #[serde(default)]
-    weka_nested_timestamp_basis: Option<WekaNestedTimestampBasis>,
-    #[serde(default)]
-    weka_client: Option<WekaClient>,
-    #[serde(default)]
-    weka_chat_template: Option<WekaChatTemplate>,
-    /// Keep the loaded Weka graph for later runs in this process (sweeps).
-    #[serde(default)]
-    trace_graph_cache: bool,
-    #[serde(default)]
-    arrival_speedup_ratio: Option<f64>,
-    #[serde(default)]
-    replay_concurrency: Option<usize>,
-    #[serde(default)]
-    agentic_lanes: Option<usize>,
-    #[serde(default)]
-    agentic_snapshot: Option<AgenticSnapshotOptions>,
-    #[serde(default)]
-    agentic_warmup: bool,
-    #[serde(default)]
-    agentic_warmup_policy: AgenticWarmupPolicy,
-    #[serde(default)]
-    agentic_profile: Option<AgenticProfileOptions>,
-    #[serde(default)]
-    isl: Option<usize>,
-    #[serde(default)]
-    osl: Option<usize>,
-    #[serde(default)]
-    cached_prefix_tokens: Option<usize>,
-    // Fixed per-request image workload resolved by the Python geometry layer.
-    #[serde(default)]
-    image_count: Option<usize>,
-    #[serde(default)]
-    image_visual_tokens: Option<usize>,
-    #[serde(default)]
-    image_sequences: Option<u32>,
-    #[serde(default)]
-    image_patch_tokens: Option<u32>,
-    #[serde(default)]
-    image_transformer_tokens: Option<u32>,
-    #[serde(default)]
-    image_output_tokens: Option<u32>,
-    #[serde(default)]
-    image_embedding_bytes: Option<u64>,
-    #[serde(default)]
-    image_identity_pool: Option<u64>,
-    #[serde(default)]
-    request_count: Option<usize>,
-    #[serde(default)]
-    turns_per_session: Option<usize>,
-    #[serde(default)]
-    shared_prefix_ratio: Option<f64>,
-    #[serde(default)]
-    num_prefix_groups: Option<usize>,
-    #[serde(default)]
-    inter_turn_delay_ms: Option<f64>,
-    #[serde(default)]
-    request_rate: Option<f64>,
-    #[serde(default)]
-    arrival_interval_ms: Option<f64>,
-    #[serde(default)]
-    arrival_seed: Option<u64>,
-    #[serde(default)]
-    concurrency: Option<usize>,
-    // Fields consumed by the Python-side optimizer before execution.
-    #[serde(default)]
-    num_request_ratio: Option<f64>,
-    #[serde(default)]
-    kv_load_ratio: Option<serde_json::Value>,
-    #[serde(default)]
-    max_sim_time_ms: Option<f64>,
-}
-
-struct BuiltRuntimeInput {
-    input: ReplayRuntimeInput,
-    weka_nested_timestamp_basis: Option<WekaResolvedTimestampBasis>,
-}
-
-impl BuiltRuntimeInput {
-    fn without_weka_basis(input: ReplayRuntimeInput) -> Self {
-        Self {
-            input,
-            weka_nested_timestamp_basis: None,
-        }
-    }
-}
-
 const AGENTIC_MODEL_PROJECTION_POLICY: &str = "project_to_configured_target";
-
-fn require_agentic_execution_model(traffic: &RuntimeTraffic) -> Result<&str> {
-    traffic
-        .execution_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .context("agentic execution requires a configured target model")
-}
 
 fn validate_public_agentic_engine(
     input: &ReplayRuntimeInput,
@@ -779,7 +673,7 @@ struct IterationPricing {
 
 /// One working rank's operation evidence before correction, each part with
 /// whether it is prefill: one part for a pure rank, up to two for a mixed one.
-/// The rank's memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
+/// A memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
 type RankEvidence = Vec<(Arc<ValidatedTimingPhase>, bool)>;
 
 /// The prefill and decode parts of a mixed operation-graph rank with the
@@ -875,6 +769,13 @@ impl IterationPricing {
         if !enabled {
             return Ok(None);
         }
+        // A single-rank operation graph (attention DP 1) is priced without the
+        // engine's rank memo, so this memo keeps as many workloads as that one.
+        let (_, attention_dp, ..) = native.parallelism();
+        let capacity = match dispatch {
+            IterationDispatch::Operations { .. } if attention_dp == 1 => RANK_MEMO_CAPACITY,
+            _ => 256,
+        };
         Ok(Some(Self {
             model: Arc::clone(model),
             dispatch,
@@ -882,7 +783,7 @@ impl IterationPricing {
             memo: model
                 .fpm_query_coverage()?
                 .is_none()
-                .then(|| Memo::clock(256)),
+                .then(|| Memo::clock(capacity)),
             mixed_splits: Mutex::default(),
         }))
     }
@@ -1083,10 +984,11 @@ impl AicTimingModel {
     /// through [`TimingModel::predict_iteration_ms`] and never a phase, so
     /// work the iteration query cannot describe is rejected here: a vision
     /// tower, speculative decoding other than the MTP rounds a vLLM regression
-    /// was fitted to, and bounded decoder replay. Such a regression pins its
-    /// depth, `nextn` or an MTP scheme's, which the scheduler's `aic_nextn`
-    /// must match. Only vLLM's telemetry gives an MTP decode request its
-    /// verification width as extend.
+    /// was fitted to or a learned artifact was trained on, and bounded decoder
+    /// replay. Such an estimator pins its depth, `nextn` or an MTP scheme's,
+    /// which the scheduler's `aic_nextn` must match. vLLM's telemetry and the
+    /// SGLang step-capture hook give an MTP decode request its verification
+    /// width as extend.
     fn require_fitted_role(
         config: &AicTimingConfig,
         mode: EstimationMode,
@@ -1767,7 +1669,7 @@ impl AicTimingModel {
     /// under name lists that every rank with the same operations shares, a
     /// pure rank's or each part of a mixed rank's. A rank's evidence before
     /// correction depends only on its pricing and query, so it is built once
-    /// per rank-memo entry and returned with every hit.
+    /// per pricing, and a rank-memo entry returns it with every hit.
     fn native_rank_evidence(
         &self,
         pricing: &IterationPricing,
@@ -1962,31 +1864,32 @@ impl AicTimingModel {
     fn operation_part_evidence(
         &self,
         operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
-        fractions: impl Iterator<Item = f64>,
+        fractions: impl Iterator<Item = f64> + Clone,
     ) -> Result<Option<ValidatedTimingPhase>> {
-        let operations = operations
+        let entries = operations
             .iter()
             .zip(fractions)
-            .filter(|(_, fraction)| *fraction > 0.0)
-            .map(|(entry, fraction)| {
-                let mut operation = TimingOperationEvidence::new(
-                    entry.name.clone(),
-                    entry.latency_ms * fraction,
-                    Some(entry.energy_wms * fraction),
-                    TimingEvidenceSource::from_provider(entry.source.clone()),
-                )?;
-                if self.diagnostic_model.is_some() {
-                    let mut details = entry.details.clone();
-                    if let Some(sol) = &mut details.sol {
-                        sol.latency_ms *= fraction;
-                        sol.math_ms *= fraction;
-                        sol.memory_ms *= fraction;
-                    }
-                    operation.details = Some(details);
+            .filter(|(_, fraction)| *fraction > 0.0);
+        // A memo entry keeps this list: size it once, to what it holds.
+        let mut operations = Vec::with_capacity(entries.clone().count());
+        for (entry, fraction) in entries {
+            let mut operation = TimingOperationEvidence::new(
+                entry.name.clone(),
+                entry.latency_ms * fraction,
+                Some(entry.energy_wms * fraction),
+                TimingEvidenceSource::from_native(&entry.source),
+            )?;
+            if self.diagnostic_model.is_some() {
+                let mut details = entry.details.clone();
+                if let Some(sol) = &mut details.sol {
+                    sol.latency_ms *= fraction;
+                    sol.math_ms *= fraction;
+                    sol.memory_ms *= fraction;
                 }
-                Ok(operation)
-            })
-            .collect::<Result<Vec<_>>>()?;
+                operation.details = Some(details);
+            }
+            operations.push(operation);
+        }
         if operations.is_empty() {
             return Ok(None);
         }
@@ -3013,6 +2916,10 @@ fn cap_role_capacity_to_fpm_decode_domain(
     Ok(())
 }
 
+fn is_kv_capacity_load(traffic: Option<&TrafficSpec>) -> bool {
+    traffic.is_some_and(|traffic| traffic.load_type.as_deref() == Some("kv_capacity_fraction"))
+}
+
 fn aggregated_role(engine: &ReplayEngineConfig) -> ReplayRoleConfig {
     ReplayRoleConfig {
         dp_size: engine.dp_size,
@@ -3267,6 +3174,176 @@ fn afd_prefill_memory_tokens(
     u32::try_from(bound).context("AFD prefill memory bound exceeds u32 range")
 }
 
+fn architecture_requires_state_cache(architecture: &str) -> bool {
+    matches!(
+        architecture,
+        "KimiK31ForConditionalGeneration"
+            | "KimiK3ForConditionalGeneration"
+            | "KimiLinearForCausalLM"
+    )
+}
+
+/// Fitted timing does not describe persistent memory. Unknown decoders and
+/// registered recurrent families require explicit request-state geometry.
+fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> {
+    Python::attach(|py| -> PyResult<bool> {
+        let families = py
+            .import("aisim_core.sdk.common")?
+            .getattr("ARCHITECTURE_TO_MODEL_FAMILY")?;
+        let family: Option<String> = families
+            .cast::<PyDict>()?
+            .get_item(architecture)?
+            .map(|value| value.extract())
+            .transpose()?;
+        Ok(
+            family.is_none()
+                || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")),
+        )
+    })
+    .context("cannot resolve the checkpoint architecture in the SDK model registry")
+}
+
+/// Fitted estimators have no op graph. Reuse the SDK's cached checkpoint
+/// loader and shared decoder selection to resolve memory capability only;
+/// trainer metadata and the model's spelling are not architecture evidence.
+fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<bool> {
+    let (architectures, unidentified_or_declared_state) = Python::attach(|py| -> PyResult<_> {
+        let document = py
+            .import("aisim_core.sdk.utils")?
+            .call_method1("_load_model_config_from_model_path", (model_path,))?
+            .cast_into::<PyDict>()?;
+        let architecture = |config: &Bound<'_, PyDict>| -> PyResult<Option<String>> {
+            let Some(value) = config
+                .get_item("architectures")?
+                .filter(|value| !value.is_none())
+            else {
+                return Ok(None);
+            };
+            let values: Vec<String> = value.extract()?;
+            values
+                .into_iter()
+                .next()
+                .filter(|value| !value.trim().is_empty())
+                .map(Some)
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "checkpoint architectures must contain a nonempty architecture",
+                    )
+                })
+        };
+        let mut selected = document.clone();
+        let mut selected_architecture = architecture(&selected)?;
+        let mut architectures: Vec<_> = selected_architecture.iter().cloned().collect();
+        let decoder_contract = py.import("aisim_core.decoder_config")?;
+        let wrapper_problem: Option<String> = decoder_contract
+            .call_method1("wrapper_key_problem", (&document,))?
+            .extract()?;
+        if let Some(message) = wrapper_problem {
+            return Err(pyo3::exceptions::PyValueError::new_err(message));
+        }
+        let decoder_key: Option<String> = decoder_contract
+            .call_method1("decoder_config_key", (&document,))?
+            .extract()?;
+        if let Some(key) = decoder_key {
+            let decoder = document
+                .get_item(&key)?
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "selected decoder config {key:?} is missing from the checkpoint"
+                    ))
+                })?
+                .cast_into::<PyDict>()?;
+            let problem: Option<String> = decoder_contract
+                .call_method1("decoder_config_problem", (&key, &decoder))?
+                .extract()?;
+            if let Some(message) = problem {
+                return Err(pyo3::exceptions::PyValueError::new_err(message));
+            }
+            selected_architecture = architecture(&decoder)?;
+            if let Some(value) = &selected_architecture {
+                architectures.push(value.clone());
+            }
+            selected = decoder;
+        }
+        let markers: Vec<String> = decoder_contract
+            .call_method1(
+                "cache_layout_markers",
+                (&selected, selected_architecture.as_deref()),
+            )?
+            .extract()?;
+        Ok((
+            architectures,
+            selected_architecture.is_none() || !markers.is_empty(),
+        ))
+    })
+    .with_context(|| {
+        format!(
+            "cannot verify replay cache architecture for {model_path:?}; \
+        provide readable checkpoint metadata or explicit state_cache geometry"
+        )
+    })?;
+    ensure!(
+        !architectures.is_empty(),
+        "cannot verify replay cache architecture for {model_path:?}: checkpoint declares no architectures"
+    );
+    if architectures
+        .iter()
+        .any(|name| architecture_requires_state_cache(name))
+    {
+        return Ok(true);
+    }
+    if fitted {
+        // A nested decoder owns the text cache. A token-only wrapper cannot
+        // identify an unnamed child or override its cache-layout declaration.
+        return Ok(unidentified_or_declared_state
+            || fitted_architecture_requires_state_cache(&architectures[architectures.len() - 1])?);
+    }
+    Ok(false)
+}
+
+/// Native replay is also callable without the Python runner. Enforce model
+/// memory requirements here after canonical construction, before either fixed
+/// capacity or automatic sizing can admit a token-only cache. Generic external
+/// timing providers have no checkpoint identity and remain user-defined models.
+fn validate_aic_state_cache(
+    requires_state_cache: bool,
+    role: &ReplayRoleConfig,
+    resources: Option<&crate::perfmodel::fpm::FpmResourceConfig>,
+) -> Result<()> {
+    if !requires_state_cache {
+        return Ok(());
+    }
+    if role.rank.state_cache.is_some() || role.rank.sglang.mamba_cache.is_some() {
+        // Explicit geometry is the user's declaration, subject to the native
+        // vLLM state-cache or SGLang Mamba-pool constraints. Factory validation
+        // also retains SGLang's DP/CP/PP restrictions.
+        return role.rank.validate();
+    }
+    if let Some(resources) = resources {
+        resources.validate()?;
+        resources.require_memory()?;
+        if resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::MambaAlign
+            || (resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::Grouped
+                && resources
+                    .cache_groups
+                    .iter()
+                    .any(|group| group.kind == crate::perfmodel::fpm::FpmCacheKind::State))
+        {
+            // Canonical profile validation and materialize_aic_capacity retain
+            // their deployment-identity, envelope, and allocation checks.
+            // MambaAlign materialization derives the request-state geometry
+            // from the validated shared pool before replay starts.
+            return Ok(());
+        }
+    }
+    bail!(
+        "Replay of a recurrent or unregistered fitted decoder requires explicit state_cache geometry (vLLM G1 only) \
+         or sglang.mamba_cache.max_states under its native constraints, \
+         or a qualified grouped or mamba_align FPM memory profile containing per-request state; \
+         num_gpu_blocks and token-only KV capacity do not account for per-request state"
+    )
+}
+
 fn resolve_role_timing(
     role: &mut ReplayRoleConfig,
     capacity_is_explicit: bool,
@@ -3387,19 +3464,26 @@ fn resolve_role_timing(
             launch.max_cudagraph_capture_size
         );
     }
-    let resources = if config.backend == "vllm" && config.pp == 1 {
-        config.estimator_request(worker_type)?.fpm_resources()?
-    } else {
-        None
+    let memory_resources = |config: &AicTimingConfig| -> Result<_> {
+        if config.backend != "vllm" || config.pp != 1 || config.fpm_profile.is_none() {
+            return Ok(None);
+        }
+        let resources = config.estimator_request(worker_type)?.fpm_resources()?;
+        if let Some(resources) = &resources {
+            resources.require_memory()?;
+        }
+        Ok(resources)
     };
-    if let Some(resources) = &resources {
-        resources.require_memory()?;
-    }
+    // An explicitly supplied pending profile fails before timing data is loaded.
+    let declared_resources = memory_resources(&config)?;
     let mut timing = AicTimingModel::build(&mut config, worker_type, role.rank.vision)?;
-    if let Some(fitted) = timing.fitted() {
-        // The identity may not record attention DP; the engine's width decides.
-        fitted.require_replay_role(role.dp_size, role.rank.decode_speedup_ratio)?;
-    }
+    // An omitted profile can come from the fitted snapshot's pinned identity.
+    let resources = match declared_resources {
+        Some(resources) => Some(resources),
+        None => memory_resources(&config)?,
+    };
+    // Manual state validation reads scheduler depth (acceptance rates and
+    // scratch states), so resolve canonical speculation before validating it.
     if let Some(speculation) = &config.speculation {
         crate::engine::speculation::resolve_speculative_role(
             &mut role.rank,
@@ -3408,6 +3492,41 @@ fn resolve_role_timing(
             config.speculative_depth()?,
             capacity_is_explicit,
         )?;
+    }
+    // Direct FPM graphs are empty. Canonical construction has already checked
+    // this profile architecture against checkpoint metadata, including the
+    // KimiLinear decoder nested in the K3.1 multimodal checkpoint.
+    let profile_architecture = config
+        .fpm_profile
+        .as_ref()
+        .and_then(|profile| profile.get("architecture"))
+        .and_then(serde_json::Value::as_str);
+    let native = timing
+        .diagnostic_model
+        .as_ref()
+        .and_then(|model| model.native_engine());
+    let requires_state_cache = if let Some(architecture) = profile_architecture {
+        architecture_requires_state_cache(architecture)
+            || (timing.is_fitted() && fitted_architecture_requires_state_cache(architecture)?)
+            || native
+                .as_ref()
+                .is_some_and(|engine| engine.requires_explicit_state_cache())
+    } else if native.is_some_and(|engine| engine.requires_explicit_state_cache()) {
+        true
+    } else if role.rank.state_cache.is_some() {
+        // An explicit manual allocation already covers request state; keep
+        // its existing vLLM/G1 validation without another metadata requirement.
+        role.rank.validate()?;
+        false
+    } else {
+        // A native graph can omit recurrent-state ops (notably K3's KDA
+        // layers). A negative leaf predicate is not checkpoint evidence.
+        checkpoint_requires_state_cache(&config.model, timing.is_fitted())?
+    };
+    validate_aic_state_cache(requires_state_cache, role, resources.as_ref())?;
+    if let Some(fitted) = timing.fitted() {
+        // The identity may not record attention DP; the engine's width decides.
+        fitted.require_replay_role(role.dp_size, role.rank.decode_speedup_ratio)?;
     }
     if let Some(model) = &timing.fpm_model
         && model.fpm_query_coverage()?.is_some()
@@ -3683,516 +3802,6 @@ fn afd_derived_kv_blocks(
     Ok(total_tokens as usize)
 }
 
-fn runtime_paths(traffic: &RuntimeTraffic) -> Result<Vec<PathBuf>> {
-    let mut paths = traffic
-        .trace_paths
-        .iter()
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    if paths.is_empty()
-        && let Some(path) = traffic.trace_path.as_deref()
-    {
-        paths.push(PathBuf::from(path));
-    }
-    ensure!(
-        !paths.is_empty(),
-        "trace traffic requires at least one path"
-    );
-    Ok(paths)
-}
-
-/// The largest trace block that divides both the cached prefix and the
-/// engine's scheduler block (the engine block when there is no prefix).
-/// Requests then share exactly the engine blocks inside the prefix, as with
-/// one-token trace blocks, without one hash ID per token. Grouped prefixes are
-/// sized in whole trace blocks, so they keep one-token blocks with a cached
-/// prefix. The driver still hashes prompts at `engine_block_size`.
-fn synthetic_trace_block_size(
-    cached_prefix_tokens: usize,
-    shared_prefix_ratio: f64,
-    engine_block_size: usize,
-) -> usize {
-    if cached_prefix_tokens > 0 && shared_prefix_ratio > 0.0 {
-        return 1;
-    }
-    let (mut a, mut b) = (engine_block_size, cached_prefix_tokens);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
-fn synthetic_arrivals(traffic: &RuntimeTraffic) -> Result<ArrivalSpec> {
-    match traffic.load_type.as_deref().unwrap_or("concurrency") {
-        "concurrency" | "kv_capacity_fraction" => Ok(ArrivalSpec::Burst),
-        "poisson" => {
-            let qps = traffic
-                .request_rate
-                .context("poisson traffic requires request_rate")?;
-            ensure!(
-                qps.is_finite() && qps > 0.0,
-                "request_rate must be positive"
-            );
-            Ok(ArrivalSpec::PoissonQps { qps })
-        }
-        "constant_rate" => {
-            let qps = if let Some(qps) = traffic.request_rate {
-                qps
-            } else {
-                let interval = traffic
-                    .arrival_interval_ms
-                    .context("constant_rate traffic requires an interval or rate")?;
-                ensure!(
-                    interval.is_finite() && interval > 0.0,
-                    "arrival_interval_ms must be positive"
-                );
-                1_000.0 / interval
-            };
-            ensure!(
-                qps.is_finite() && qps > 0.0,
-                "request_rate must be positive"
-            );
-            Ok(ArrivalSpec::ConstantQps { qps })
-        }
-        other => Err(anyhow!("unsupported synthetic load type {other:?}")),
-    }
-}
-
-fn concrete_session_count(traffic: &RuntimeTraffic) -> Result<usize> {
-    if let Some(count) = traffic.request_count {
-        ensure!(count > 0, "request_count must be positive");
-        return Ok(count);
-    }
-    let ratio = traffic
-        .num_request_ratio
-        .context("synthetic traffic requires request_count or num_request_ratio")?;
-    ensure!(
-        ratio.is_finite() && ratio > 0.0,
-        "num_request_ratio must be positive"
-    );
-    let load = traffic
-        .concurrency
-        .map(|value| value as f64)
-        .or(traffic.request_rate)
-        .or_else(|| {
-            traffic
-                .arrival_interval_ms
-                .filter(|value| *value > 0.0)
-                .map(|value| 1_000.0 / value)
-        })
-        .context("relative synthetic stop requires a concrete load")?;
-    Ok(((ratio * load).round() as usize).max(1))
-}
-
-/// Per-request image workload declared by the Python traffic payload, if any.
-fn synthetic_images(traffic: &RuntimeTraffic) -> Result<Option<SyntheticImages>> {
-    let Some(count) = traffic.image_count else {
-        return Ok(None);
-    };
-    Ok(Some(SyntheticImages {
-        count,
-        visual_tokens: traffic
-            .image_visual_tokens
-            .context("image traffic requires image_visual_tokens")?,
-        encoder: crate::engine::EncoderShape {
-            sequences: traffic
-                .image_sequences
-                .context("image traffic requires image_sequences")?,
-            patch_tokens: traffic
-                .image_patch_tokens
-                .context("image traffic requires image_patch_tokens")?,
-            transformer_tokens: traffic
-                .image_transformer_tokens
-                .context("image traffic requires image_transformer_tokens")?,
-            output_tokens: traffic
-                .image_output_tokens
-                .context("image traffic requires image_output_tokens")?,
-        },
-        embedding_bytes: traffic
-            .image_embedding_bytes
-            .context("image traffic requires image_embedding_bytes")?,
-        identity_pool: traffic.image_identity_pool,
-    }))
-}
-
-fn resolve_kv_capacity_concurrency(
-    traffic: &mut RuntimeTraffic,
-    role: &ReplayRoleConfig,
-    replicas: usize,
-) -> Result<Option<usize>> {
-    if traffic.load_type.as_deref() != Some("kv_capacity_fraction") {
-        return Ok(None);
-    }
-    let ratio = traffic
-        .kv_load_ratio
-        .as_ref()
-        .and_then(serde_json::Value::as_f64)
-        .context("kv_capacity_fraction requires one concrete ratio")?;
-    ensure!(
-        ratio.is_finite() && ratio > 0.0,
-        "KV load ratio must be positive"
-    );
-    let isl = traffic.isl.context("KV load requires isl")?;
-    let osl = traffic.osl.context("KV load requires osl")?;
-    let visual_tokens = synthetic_images(traffic)?.map_or(Some(0), |images| {
-        images.count.checked_mul(images.visual_tokens)
-    });
-    let expected_tokens = visual_tokens
-        .and_then(|visual_tokens| isl.checked_add(visual_tokens))
-        .and_then(|tokens| tokens.checked_add(osl / 2))
-        .context("KV-load expected token count overflow")?;
-    ensure!(
-        expected_tokens > 0,
-        "KV load requires positive token lengths"
-    );
-    let capacity = if !role.rank.kv_cache_groups.is_empty() {
-        let request_bytes = role
-            .rank
-            .kv_cache_groups
-            .iter()
-            .try_fold(0u64, |sum, group| {
-                sum.checked_add(group.peak_request_bytes(expected_tokens as u64, 1)?)
-                    .context("grouped KV request bytes overflow")
-            })?;
-        let per_rank = role
-            .rank
-            .kv_cache_capacity_bytes
-            .context("grouped KV load requires byte capacity")?
-            / request_bytes;
-        usize::try_from(per_rank)?
-            .checked_mul(role.dp_size as usize)
-            .and_then(|value| value.checked_mul(replicas))
-            .context("aggregate grouped KV concurrency overflow")?
-    } else {
-        let per_rank_tokens = role
-            .rank
-            .num_gpu_blocks
-            .checked_mul(role.rank.block_size)
-            .context("KV capacity overflow")?;
-        let total_tokens = per_rank_tokens
-            .checked_mul(role.dp_size as usize)
-            .and_then(|value| value.checked_mul(replicas))
-            .context("aggregate KV capacity overflow")?;
-        total_tokens / expected_tokens
-    };
-    ensure!(
-        capacity > 0,
-        "candidate KV capacity cannot hold one request"
-    );
-    let concurrency = ((ratio * capacity as f64) as usize).max(1);
-    traffic.concurrency = Some(concurrency);
-    Ok(Some(concurrency))
-}
-
-fn build_agentic_driver(
-    graph: ValidatedAgenticGraph,
-    traffic: &RuntimeTraffic,
-    engine_block_size: usize,
-    speedup: f64,
-) -> Result<WorkloadDriver> {
-    if let Some(options) = &traffic.agentic_snapshot {
-        let lanes = traffic
-            .agentic_lanes
-            .context("agentic_snapshot requires positive agentic_lanes")?;
-        // Sample recorded time before applying speedup to remaining timers.
-        let prepared = graph.into_prepared_snapshots(lanes, options.clone())?;
-        let mut driver = if traffic.agentic_warmup {
-            WorkloadDriver::new_agentic_warmup_with_policy(
-                prepared,
-                engine_block_size,
-                true,
-                speedup,
-                traffic.agentic_warmup_policy,
-                traffic
-                    .agentic_profile
-                    .as_ref()
-                    .map_or(10_000.0, |profile| profile.global_idle_cap_seconds * 1000.0),
-            )
-        } else {
-            WorkloadDriver::new_agentic_snapshots(prepared, engine_block_size, true, speedup)
-        }?;
-        if let Some(profile) = &traffic.agentic_profile {
-            driver.enable_agentic_profile(profile.clone())?;
-        }
-        Ok(driver)
-    } else {
-        WorkloadDriver::new_agentic_trace_with_options(
-            graph.normalize_starts().speed_up_timing(speedup)?,
-            engine_block_size,
-            true,
-            traffic.agentic_lanes,
-        )
-    }
-}
-
-fn build_runtime_input(
-    traffic: RuntimeTraffic,
-    engine_block_size: usize,
-) -> Result<BuiltRuntimeInput> {
-    ensure!(engine_block_size > 0, "engine block size must be positive");
-    ensure!(
-        traffic.agentic_warmup_policy != AgenticWarmupPolicy::LiveTrajectoryV1
-            || (traffic.agentic_warmup && traffic.agentic_profile.is_some()),
-        "live_trajectory_v1 requires agentic_warmup and agentic_profile"
-    );
-    ensure!(
-        traffic.agentic_warmup_policy != AgenticWarmupPolicy::PrimersOnly || traffic.agentic_warmup,
-        "primers_only requires agentic_warmup"
-    );
-    if let Some(profile) = &traffic.agentic_profile {
-        profile.validate()?;
-        ensure!(
-            traffic.agentic_snapshot.is_some(),
-            "agentic_profile requires agentic_snapshot"
-        );
-        ensure!(
-            traffic.max_sim_time_ms.is_none(),
-            "agentic_profile cannot be combined with max virtual time"
-        );
-    }
-    ensure!(
-        !traffic.agentic_warmup || traffic.agentic_snapshot.is_some(),
-        "agentic_warmup requires agentic_snapshot"
-    );
-    if traffic.agentic_snapshot.is_some() {
-        ensure!(
-            traffic.source_type == "trace"
-                && traffic.load_type.as_deref() == Some("trace_timestamps")
-                && traffic.agentic_lanes.is_some_and(|lanes| lanes > 0)
-                && traffic.replay_concurrency.is_none(),
-            "agentic_snapshot requires trace_timestamps agentic input with positive agentic_lanes"
-        );
-    }
-    ensure!(
-        traffic.source_type == "trace" || traffic.agentic_lanes.is_none(),
-        "agentic_lanes requires agentic trace input"
-    );
-    ensure!(
-        traffic.source_type == "trace" || traffic.weka_nested_timestamp_basis.is_none(),
-        "weka_nested_timestamp_basis requires Weka trace input"
-    );
-    ensure!(
-        traffic.weka_client.is_none()
-            || (traffic.source_type == "trace" && traffic.trace_format.as_deref() == Some("weka")),
-        "weka_client requires Weka trace input"
-    );
-    ensure!(
-        traffic.source_type == "trace" || traffic.weka_chat_template.is_none(),
-        "weka_chat_template requires Weka trace input"
-    );
-    if traffic.source_type == "trace" {
-        let paths = runtime_paths(&traffic)?;
-        let trace_block_size = traffic.trace_block_size.unwrap_or(512);
-        let format = traffic.trace_format.as_deref().unwrap_or("mooncake");
-        let speedup = traffic.arrival_speedup_ratio.unwrap_or(1.0);
-        ensure!(
-            format == "weka" || traffic.weka_nested_timestamp_basis.is_none(),
-            "weka_nested_timestamp_basis requires Weka input"
-        );
-        ensure!(
-            format == "weka" || traffic.weka_chat_template.is_none(),
-            "weka_chat_template requires Weka input"
-        );
-        ensure!(
-            traffic.agentic_lanes != Some(0),
-            "agentic_lanes must be greater than 0"
-        );
-        if traffic.agentic_lanes.is_some() {
-            ensure!(
-                matches!(format, "weka" | "agentic_mooncake" | "dynamo"),
-                "agentic_lanes requires weka, agentic_mooncake, or agentic Dynamo input"
-            );
-        }
-        if format == "agentic_mooncake" {
-            require_agentic_execution_model(&traffic)?;
-            ensure!(
-                traffic.load_type.as_deref() == Some("trace_timestamps"),
-                "agentic_mooncake requires trace_timestamps load"
-            );
-            ensure!(
-                traffic.max_sim_time_ms.is_none(),
-                "agentic trace does not support max virtual time"
-            );
-            ensure!(
-                paths.len() == 1,
-                "agentic_mooncake requires exactly one path"
-            );
-            ensure!(
-                traffic.replay_concurrency.is_none(),
-                "agentic_mooncake does not support concurrency load"
-            );
-            let trace = load_agentic_mooncake(&paths[0], trace_block_size)?;
-            return Ok(BuiltRuntimeInput::without_weka_basis(
-                ReplayRuntimeInput::Workload(build_agentic_driver(
-                    trace,
-                    &traffic,
-                    engine_block_size,
-                    speedup,
-                )?),
-            ));
-        }
-        if format == "weka" {
-            require_agentic_execution_model(&traffic)?;
-            ensure!(
-                traffic.load_type.as_deref() == Some("trace_timestamps"),
-                "weka requires trace_timestamps load"
-            );
-            ensure!(
-                traffic.max_sim_time_ms.is_none(),
-                "Weka agentic trace does not support max virtual time"
-            );
-            ensure!(paths.len() == 1, "weka requires exactly one path");
-            ensure!(
-                traffic.replay_concurrency.is_none(),
-                "Weka agentic trace does not support concurrency load"
-            );
-            let requested_basis = traffic.weka_nested_timestamp_basis.unwrap_or_default();
-            let (trace, resolved_basis, _cache_hit) = load_weka_agentic_graph_cached(
-                &paths[0],
-                traffic.trace_block_size,
-                WekaImportOptions {
-                    nested_timestamp_basis: requested_basis,
-                    client: traffic.weka_client.unwrap_or_default(),
-                    chat_template: traffic.weka_chat_template,
-                },
-                traffic.trace_graph_cache,
-            )?;
-            return Ok(BuiltRuntimeInput {
-                input: ReplayRuntimeInput::Workload(build_agentic_driver(
-                    trace,
-                    &traffic,
-                    engine_block_size,
-                    speedup,
-                )?),
-                weka_nested_timestamp_basis: Some(resolved_basis),
-            });
-        }
-        if format == "dynamo" {
-            let loaded =
-                DynamoRequestTrace::from_request_trace_files(&paths, traffic.trace_block_size)?;
-            let driver = match loaded {
-                DynamoRequestTrace::Standard(trace) => {
-                    ensure!(
-                        traffic.agentic_lanes.is_none(),
-                        "agentic_lanes requires an agentic Dynamo trace"
-                    );
-                    let trace = trace.normalize_session_starts()?.speed_up_timing(speedup)?;
-                    match traffic.replay_concurrency {
-                        Some(cap) => {
-                            WorkloadDriver::new_concurrency(trace, engine_block_size, cap)?
-                        }
-                        None => WorkloadDriver::new_trace(trace, engine_block_size)?,
-                    }
-                }
-                DynamoRequestTrace::Agentic(trace) => {
-                    require_agentic_execution_model(&traffic)?;
-                    ensure!(
-                        traffic.replay_concurrency.is_none(),
-                        "agentic Dynamo trace does not support concurrency load"
-                    );
-                    ensure!(
-                        traffic.max_sim_time_ms.is_none(),
-                        "agentic Dynamo trace does not support max virtual time"
-                    );
-                    build_agentic_driver(trace, &traffic, engine_block_size, speedup)?
-                }
-            };
-            return Ok(BuiltRuntimeInput::without_weka_basis(
-                ReplayRuntimeInput::Workload(driver),
-            ));
-        }
-        ensure!(
-            paths.len() == 1,
-            "trace format {format:?} requires exactly one path"
-        );
-        let mut trace = match format {
-            "mooncake" | "mooncake-delta" => Trace::from_mooncake(&paths[0], trace_block_size)?,
-            "applied_compute_agentic" => {
-                Trace::from_applied_compute_agentic(&paths[0], trace_block_size, 0.0, 0)?
-            }
-            other => return Err(anyhow!("unsupported trace format {other:?}")),
-        };
-        trace = trace.normalize_session_starts()?.speed_up_timing(speedup)?;
-        let delta = format == "mooncake-delta";
-        let concurrency = traffic.replay_concurrency;
-        let driver = match (concurrency, delta) {
-            (Some(cap), true) => {
-                WorkloadDriver::new_concurrency_accumulating_deltas(trace, engine_block_size, cap)?
-            }
-            (Some(cap), false) => WorkloadDriver::new_concurrency(trace, engine_block_size, cap)?,
-            (None, true) => {
-                WorkloadDriver::new_trace_accumulating_deltas(trace, engine_block_size)?
-            }
-            (None, false) => WorkloadDriver::new_trace(trace, engine_block_size)?,
-        };
-        return Ok(BuiltRuntimeInput::without_weka_basis(
-            ReplayRuntimeInput::Workload(driver),
-        ));
-    }
-
-    ensure!(
-        matches!(
-            traffic.source_type.as_str(),
-            "synthetic" | "synthetic-session"
-        ),
-        "unsupported synthetic source type {:?}",
-        traffic.source_type
-    );
-    let sessions = concrete_session_count(&traffic)?;
-    let turns = if traffic.source_type == "synthetic-session" {
-        traffic.turns_per_session.unwrap_or(4)
-    } else {
-        1
-    };
-    let cached_prefix_tokens = traffic.cached_prefix_tokens.unwrap_or(0);
-    let images = synthetic_images(&traffic)?;
-    let shared_prefix_ratio = traffic.shared_prefix_ratio.unwrap_or(0.0);
-    let trace = Trace::synthetic(SyntheticTraceSpec {
-        // Image placeholder spans stay token-exact on a one-token trace block; the
-        // driver still hashes them at `engine_block_size` when it constructs
-        // replay requests.
-        block_size: if images.is_some() {
-            1
-        } else {
-            synthetic_trace_block_size(cached_prefix_tokens, shared_prefix_ratio, engine_block_size)
-        },
-        num_sessions: sessions,
-        turns_per_session: turns,
-        input_tokens: LengthSpec {
-            mean: traffic.isl.context("synthetic traffic requires isl")?,
-            stddev: 0.0,
-        },
-        output_tokens: LengthSpec {
-            mean: traffic.osl.context("synthetic traffic requires osl")?,
-            stddev: 0.0,
-        },
-        cached_prefix_tokens,
-        shared_prefix_ratio,
-        num_prefix_groups: traffic.num_prefix_groups.unwrap_or(0),
-        first_turn_arrivals: synthetic_arrivals(&traffic)?,
-        inter_turn_delays: traffic
-            .inter_turn_delay_ms
-            .filter(|delay| *delay > 0.0)
-            .map_or(DelaySpec::None, DelaySpec::ConstantMs),
-        seed: 0,
-        arrival_seed: traffic.arrival_seed.unwrap_or(42),
-        images,
-    })?;
-    let cap = traffic.concurrency;
-    let accumulate = traffic.source_type == "synthetic-session";
-    let driver = match (cap, accumulate) {
-        (Some(cap), true) => {
-            WorkloadDriver::new_concurrency_accumulating_deltas(trace, engine_block_size, cap)?
-        }
-        (Some(cap), false) => WorkloadDriver::new_concurrency(trace, engine_block_size, cap)?,
-        (None, true) => WorkloadDriver::new_trace_accumulating_deltas(trace, engine_block_size)?,
-        (None, false) => WorkloadDriver::new_trace(trace, engine_block_size)?,
-    };
-    Ok(BuiltRuntimeInput::without_weka_basis(
-        ReplayRuntimeInput::Workload(driver),
-    ))
-}
-
 fn run_with_input(
     spec: ReplaySpec,
     factory: ReplayEngineFactory,
@@ -4219,6 +3828,9 @@ fn run_with_input(
             tokenization.base_ms,
             tokenization.per_input_token_ms,
         )?;
+    }
+    if let Some(extra) = serving_path.extra_cpu_overhead {
+        replayer = replayer.with_extra_cpu_overhead(extra.base_ms, extra.per_input_token_ms)?;
     }
     if let Some(detokenization) = serving_path.detokenization {
         replayer = replayer.with_detokenization(
@@ -4771,7 +4383,7 @@ fn replay_fpm_coverage(
 fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
     let (
         mut spec,
-        mut traffic,
+        traffic,
         capture_performance_diagnostics,
         determinism,
         serving_path,
@@ -4823,6 +4435,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                     telemetry_sample_interval_ms,
                     determinism,
                     tokenization,
+                    extra_cpu_overhead,
                     detokenization,
                 }) => (
                     spec,
@@ -4831,6 +4444,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                     determinism,
                     ServingPath {
                         tokenization,
+                        extra_cpu_overhead,
                         detokenization,
                     },
                     capture_telemetry.then_some(telemetry_sample_interval_ms),
@@ -5014,11 +4628,13 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
             engine_config.prefill_context_parallel_size = role.prefill_context_parallel_size;
             engine_config.num_gpu_blocks_is_explicit = role.num_gpu_blocks_is_explicit;
             engine_config.rank = role.rank;
-            if let Some(traffic) = traffic.as_mut()
-                && let ReplayTopology::Aggregated { workers } = &spec.topology
-                && let Some(concurrency) = resolve_kv_capacity_concurrency(
-                    traffic,
-                    &ReplayRoleConfig {
+            spec.engine = serde_json::to_value(&engine_config)
+                .context("serializing materialized native engine descriptor")?;
+            let sized_by_kv = is_kv_capacity_load(traffic.as_ref());
+            let mut options = TrafficBuildOptions::new(engine_config.rank.block_size);
+            if sized_by_kv && let ReplayTopology::Aggregated { workers } = &spec.topology {
+                options = options.with_kv_capacity(
+                    ReplayRoleConfig {
                         dp_size: engine_config.dp_size,
                         tensor_parallel_size: engine_config.tensor_parallel_size,
                         prefill_context_parallel_size: engine_config.prefill_context_parallel_size,
@@ -5026,15 +4642,14 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                         rank: engine_config.rank.clone(),
                     },
                     workers.initial_workers,
-                )?
-            {
-                spec.max_in_flight = Some(concurrency);
+                );
             }
-            spec.engine = serde_json::to_value(&engine_config)
-                .context("serializing materialized native engine descriptor")?;
             let built_input = traffic
-                .map(|traffic| build_runtime_input(traffic, engine_config.rank.block_size))
+                .map(|traffic| build_traffic(traffic, &options))
                 .transpose()?;
+            if sized_by_kv && let Some(built) = &built_input {
+                spec.max_in_flight = built.max_in_flight;
+            }
             if let Some(built) = &built_input {
                 validate_public_agentic_engine(&built.input, &spec, &engine_config)?;
             }
@@ -5072,7 +4687,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                     )
             }) {
                 let traffic = traffic.as_ref().expect("trace traffic was checked");
-                let built = build_runtime_input(traffic.clone(), prefill.rank.block_size)?;
+                let built = build_traffic(traffic.clone(), &TrafficBuildOptions::new(prefill.rank.block_size))?;
                 if let ReplayRuntimeInput::Workload(driver) = &built.input
                     && driver.is_agentic()
                 {
@@ -5131,36 +4746,36 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
             prediction_provenance.insert("decode".into(), decode_provenance.unwrap_or_else(|| timing_provenance(&decode.rank.timing_model)));
             engine_config.prefill = Some(prefill);
             engine_config.decode = Some(decode);
-            if let Some(traffic) = traffic.as_mut()
-                && let ReplayTopology::Disaggregated { decode, .. } = &spec.topology
-                && let Some(concurrency) = resolve_kv_capacity_concurrency(
-                    traffic,
-                    engine_config
-                        .decode
-                        .as_ref()
-                        .expect("decode role was materialized"),
-                    decode.initial_workers,
-                )?
-            {
-                spec.max_in_flight = Some(concurrency);
-            }
             spec.engine = serde_json::to_value(&engine_config)
                 .context("serializing materialized native engine descriptor")?;
+            let sized_by_kv = is_kv_capacity_load(traffic.as_ref());
+            let mut options = TrafficBuildOptions::new(
+                engine_config
+                    .prefill
+                    .as_ref()
+                    .expect("prefill role was materialized")
+                    .rank
+                    .block_size,
+            );
+            if sized_by_kv && let ReplayTopology::Disaggregated { decode, .. } = &spec.topology {
+                options = options.with_kv_capacity(
+                    engine_config
+                        .decode
+                        .clone()
+                        .expect("decode role was materialized"),
+                    decode.initial_workers,
+                );
+            }
             let built_input = match trace_input {
-                Some(built) => Some(built),
-                None => traffic.map(|traffic| {
-                    build_runtime_input(
-                        traffic,
-                        engine_config
-                            .prefill
-                            .as_ref()
-                            .expect("prefill role was materialized")
-                            .rank
-                            .block_size,
-                    )
-                })
-                .transpose()?,
+                // A KV-sized load is resolved by the build below.
+                Some(built) if !sized_by_kv => Some(built),
+                _ => traffic
+                    .map(|traffic| build_traffic(traffic, &options))
+                    .transpose()?,
             };
+            if sized_by_kv && let Some(built) = &built_input {
+                spec.max_in_flight = built.max_in_flight;
+            }
             if let Some(built) = &built_input {
                 validate_public_agentic_engine(&built.input, &spec, &engine_config)?;
             }
@@ -5868,107 +5483,6 @@ mod tests {
     }
 
     #[test]
-    fn cached_prefix_trace_blocks_share_the_same_engine_blocks_as_one_token_blocks() {
-        let engine_block_size = 64;
-        // Number each request's engine-block sequence hashes in first-seen
-        // order, so traces with different token values compare by sharing.
-        let shared_blocks = |cached_prefix_tokens, shared_prefix_ratio, block_size| {
-            let trace = Trace::synthetic(SyntheticTraceSpec {
-                block_size,
-                num_sessions: 3,
-                turns_per_session: 1,
-                input_tokens: LengthSpec {
-                    mean: 1000,
-                    stddev: 0.0,
-                },
-                output_tokens: LengthSpec {
-                    mean: 1,
-                    stddev: 0.0,
-                },
-                cached_prefix_tokens,
-                shared_prefix_ratio,
-                // Three sessions in two groups put at least two in one group.
-                num_prefix_groups: 2,
-                first_turn_arrivals: ArrivalSpec::Burst,
-                inter_turn_delays: DelaySpec::None,
-                seed: 0,
-                arrival_seed: 42,
-                images: None,
-            })
-            .unwrap();
-            let mut ids = std::collections::HashMap::new();
-            trace
-                .sessions
-                .iter()
-                .map(|session| {
-                    let tokens = session.turns[0].synthesize_tokens(block_size).unwrap();
-                    crate::replay::loadgen::ReplayRequestHashes::from_tokens(
-                        &tokens,
-                        engine_block_size as u32,
-                    )
-                    .sequence_hashes
-                    .into_iter()
-                    .map(|hash| {
-                        let next = ids.len();
-                        *ids.entry(hash).or_insert(next)
-                    })
-                    .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        };
-        for (cached_prefix_tokens, shared_prefix_ratio, expected_block_size) in
-            [(512, 0.0, 64), (500, 0.0, 4), (0, 0.0, 64), (512, 0.72, 1)]
-        {
-            let block_size = synthetic_trace_block_size(
-                cached_prefix_tokens,
-                shared_prefix_ratio,
-                engine_block_size,
-            );
-            assert_eq!(block_size, expected_block_size);
-            assert_eq!(
-                shared_blocks(cached_prefix_tokens, shared_prefix_ratio, block_size),
-                shared_blocks(cached_prefix_tokens, shared_prefix_ratio, 1),
-                "cached_prefix_tokens={cached_prefix_tokens} \
-                 shared_prefix_ratio={shared_prefix_ratio}"
-            );
-        }
-    }
-
-    #[test]
-    fn warmup_requires_a_boolean_and_seeded_snapshot_at_the_native_boundary() {
-        let base = serde_json::json!({
-            "source_type": "trace", "load_type": "trace_timestamps",
-            "trace_path": "unused", "trace_format": "weka", "agentic_lanes": 1,
-        });
-        assert!(
-            !serde_json::from_value::<RuntimeTraffic>(base.clone())
-                .unwrap()
-                .agentic_warmup
-        );
-        for invalid in [
-            serde_json::Value::Null,
-            serde_json::json!(0),
-            serde_json::json!(1),
-            serde_json::json!("true"),
-            serde_json::json!({}),
-        ] {
-            let mut traffic = base.clone();
-            traffic["agentic_warmup"] = invalid;
-            assert!(serde_json::from_value::<RuntimeTraffic>(traffic).is_err());
-        }
-        let mut traffic = base;
-        traffic["agentic_warmup"] = serde_json::json!(true);
-        let traffic = serde_json::from_value::<RuntimeTraffic>(traffic).unwrap();
-        assert!(
-            build_runtime_input(traffic, 64)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("agentic_warmup requires agentic_snapshot")
-        );
-    }
-
-    #[test]
     fn profile_options_are_opt_in_and_strict_at_the_native_boundary() {
         let base = serde_json::json!({
             "source_type": "trace", "load_type": "trace_timestamps",
@@ -5976,14 +5490,14 @@ mod tests {
             "agentic_snapshot": {"seed": 42},
         });
         assert!(
-            serde_json::from_value::<RuntimeTraffic>(base.clone())
+            serde_json::from_value::<TrafficSpec>(base.clone())
                 .unwrap()
                 .agentic_profile
                 .is_none()
         );
         let mut traffic = base.clone();
         traffic["agentic_profile"] = serde_json::json!({});
-        let profile = serde_json::from_value::<RuntimeTraffic>(traffic.clone())
+        let profile = serde_json::from_value::<TrafficSpec>(traffic.clone())
             .unwrap()
             .agentic_profile
             .unwrap();
@@ -5999,7 +5513,7 @@ mod tests {
             serde_json::json!({"unexpected": 1}),
         ] {
             traffic["agentic_profile"] = invalid;
-            assert!(serde_json::from_value::<RuntimeTraffic>(traffic.clone()).is_err());
+            assert!(serde_json::from_value::<TrafficSpec>(traffic.clone()).is_err());
         }
         for invalid in [
             serde_json::json!({"duration_seconds": 0}),
@@ -6009,9 +5523,9 @@ mod tests {
             serde_json::json!({"global_idle_cap_seconds": 0}),
         ] {
             traffic["agentic_profile"] = invalid;
-            let traffic = serde_json::from_value::<RuntimeTraffic>(traffic.clone()).unwrap();
+            let traffic = serde_json::from_value::<TrafficSpec>(traffic.clone()).unwrap();
             assert!(
-                build_runtime_input(traffic, 64)
+                build_traffic(traffic, &TrafficBuildOptions::new(64))
                     .err()
                     .unwrap()
                     .to_string()
@@ -6033,9 +5547,9 @@ mod tests {
             let mut traffic = base.clone();
             traffic["agentic_profile"] = serde_json::json!({});
             traffic[field] = value;
-            let traffic = serde_json::from_value::<RuntimeTraffic>(traffic).unwrap();
+            let traffic = serde_json::from_value::<TrafficSpec>(traffic).unwrap();
             assert!(
-                build_runtime_input(traffic, 64)
+                build_traffic(traffic, &TrafficBuildOptions::new(64))
                     .err()
                     .unwrap()
                     .to_string()
@@ -6081,45 +5595,6 @@ mod tests {
                 .to_string()
                 .contains("image traffic cannot be combined with an encoder pool")
         );
-    }
-
-    #[test]
-    fn snapshot_options_are_strict_at_the_native_json_boundary() {
-        let base = serde_json::json!({
-            "source_type": "trace", "load_type": "trace_timestamps",
-            "trace_path": "unused", "trace_format": "weka", "agentic_lanes": 1,
-        });
-        for invalid in [
-            serde_json::json!({}),
-            serde_json::json!({"seed": true}),
-            serde_json::json!({"seed": -1}),
-            serde_json::json!({"seed": 1.0}),
-            serde_json::json!({"seed": "42"}),
-            serde_json::json!({"seed": 42, "extra": 0}),
-        ] {
-            let mut traffic = base.clone();
-            traffic["agentic_snapshot"] = invalid;
-            assert!(serde_json::from_value::<RuntimeTraffic>(traffic).is_err());
-        }
-        for (field, invalid) in [
-            ("source_type", serde_json::json!("synthetic")),
-            ("load_type", serde_json::json!("concurrency")),
-            ("agentic_lanes", serde_json::json!(0)),
-            ("agentic_lanes", serde_json::Value::Null),
-            ("replay_concurrency", serde_json::json!(1)),
-        ] {
-            let mut traffic = base.clone();
-            traffic["agentic_snapshot"] = serde_json::json!({"seed": u64::MAX});
-            traffic[field] = invalid;
-            let traffic = serde_json::from_value::<RuntimeTraffic>(traffic).unwrap();
-            assert!(
-                build_runtime_input(traffic, 64)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("agentic_snapshot requires")
-            );
-        }
     }
 
     #[test]
@@ -7196,9 +6671,11 @@ mod tests {
                     .expect("this learned replay must fail")
                     .to_string()
             };
+            // MTP passes the role check; the artifact's recorded depth is
+            // checked once it loads, so this missing source fails instead.
             let mut speculative = learned();
             speculative.nextn = 1;
-            assert!(build(speculative, false).contains("does not support speculative decoding"));
+            assert!(!build(speculative, false).contains("speculative decoding"));
             assert!(build(learned(), true).contains("vision encoder"));
             let mut decoder = learned();
             decoder.decoder_replay = true;
@@ -8640,20 +8117,20 @@ mod tests {
         role.rank.kv_cache_capacity_bytes = Some(1000);
         cap_role_capacity_to_fpm_decode_domain(&mut role, Some(1), false).unwrap();
         assert_eq!(role.rank.kv_cache_capacity_bytes, Some(1000));
-        let mut traffic: RuntimeTraffic = serde_json::from_value(serde_json::json!({
+        let traffic: TrafficSpec = serde_json::from_value(serde_json::json!({
             "source_type":"synthetic", "load_type":"kv_capacity_fraction",
-            "kv_load_ratio":1.0, "isl":1152, "osl":4
+            "kv_load_ratio":1.0, "isl":1152, "osl":4, "request_count":1
         }))
         .unwrap();
+        let build = |role: &ReplayRoleConfig| {
+            let options = TrafficBuildOptions::new(64).with_kv_capacity(role.clone(), 2);
+            build_traffic(traffic.clone(), &options).map(|built| built.max_in_flight)
+        };
         // A 32-token window can straddle three 16-token pages (480 bytes).
         // Each rank holds two requests; three DP ranks and two replicas hold 12.
-        assert_eq!(
-            resolve_kv_capacity_concurrency(&mut traffic, &role, 2).unwrap(),
-            Some(12)
-        );
-        assert_eq!(traffic.concurrency, Some(12));
+        assert_eq!(build(&role).unwrap(), Some(12));
         role.rank.kv_cache_capacity_bytes = Some(479);
-        assert!(resolve_kv_capacity_concurrency(&mut traffic, &role, 2).is_err());
+        assert!(build(&role).is_err());
     }
 
     #[test]
@@ -8957,6 +8434,404 @@ mod tests {
         cap_role_capacity_to_fpm_decode_domain(&mut role, Some(64), false).unwrap();
         assert_eq!(role.rank.num_gpu_blocks, 8);
         assert_eq!(role.rank.block_size, 64);
+    }
+
+    #[test]
+    fn k31_replay_requires_state_even_with_fixed_blocks_or_attention_only_profile() {
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        for blocks in [1, 2000] {
+            role.rank.num_gpu_blocks = blocks;
+            let error = validate_aic_state_cache(true, &role, None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("do not account for per-request state")
+            );
+            validate_aic_state_cache(false, &role, None).unwrap();
+        }
+        let mut resources: crate::perfmodel::fpm::FpmResourceConfig =
+            serde_json::from_value(serde_json::json!({
+                "weights_bytes": 0, "activations_bytes": 0,
+                "runtime_overhead_bytes": 0, "comm_overhead_bytes": 0,
+                "cache_layout": "linear", "kv_bytes_per_token": 16,
+                "max_num_tokens": 8192, "max_batch_size": 8,
+                "provenance": "synthetic admission fixture"
+            }))
+            .unwrap();
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+        resources.cache_layout = crate::perfmodel::fpm::FpmCacheLayout::Grouped;
+        resources.kv_bytes_per_token = None;
+        resources.cache_groups = serde_json::from_value(serde_json::json!([{
+            "name": "attention", "kind": "attention", "num_layers": 24,
+            "block_size_tokens": 64, "page_size_bytes": 1024
+        }]))
+        .unwrap();
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+        resources.cache_groups.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "kda", "kind": "state", "num_layers": 69,
+                "block_size_tokens": 64, "page_size_bytes": 1024,
+                "blocks_per_request": 1
+            }))
+            .unwrap(),
+        );
+        for architecture in [
+            "KimiK31ForConditionalGeneration",
+            "KimiK3ForConditionalGeneration",
+            "KimiLinearForCausalLM",
+        ] {
+            let requires_state = architecture_requires_state_cache(architecture);
+            assert!(requires_state);
+            validate_aic_state_cache(requires_state, &role, Some(&resources)).unwrap();
+            let mut attention_only = resources.clone();
+            attention_only.cache_groups.pop();
+            assert!(
+                validate_aic_state_cache(requires_state, &role, Some(&attention_only)).is_err()
+            );
+        }
+        resources
+            .cache_groups
+            .last_mut()
+            .unwrap()
+            .blocks_per_request = Some(0);
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+        resources
+            .cache_groups
+            .last_mut()
+            .unwrap()
+            .blocks_per_request = Some(1);
+        resources.weights_bytes = None;
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+    }
+
+    #[test]
+    fn k31_manual_state_preserves_vllm_g1_validation() {
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        role.rank = serde_json::from_value(serde_json::json!({
+            "num_gpu_blocks":8, "block_size":64, "kv_cache_bytes_per_token":16,
+            "state_cache": {"bytes_per_request":1500}
+        }))
+        .unwrap();
+        validate_aic_state_cache(true, &role, None).unwrap();
+        role.rank.backend = Backend::Sglang;
+        assert!(
+            validate_aic_state_cache(true, &role, None)
+                .unwrap_err()
+                .to_string()
+                .contains("only for backend=vllm")
+        );
+        role.rank.backend = Backend::Vllm;
+        role.rank.num_gpu_blocks = 1;
+        assert!(
+            validate_aic_state_cache(true, &role, None)
+                .unwrap_err()
+                .to_string()
+                .contains("capacity must fit")
+        );
+    }
+
+    #[test]
+    fn fitted_snapshot_restores_grouped_state_for_replay() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().to_str().unwrap();
+        let architecture = "KimiK3ForConditionalGeneration";
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"architectures": [architecture]}).to_string(),
+        )
+        .unwrap();
+        let worker = ForwardPassWorkerType::Decode;
+        let mut identity = ForwardPassPerfModelConfig::new(
+            model_path,
+            "b300_sxm",
+            crate::BackendKind::Vllm,
+            worker,
+        );
+        identity.estimation_mode = EstimationMode::FpmRegression;
+        identity.backend_version = Some("0.25.1".into());
+        identity.moe_tp_size = Some(1);
+        identity.moe_ep_size = Some(1);
+        identity.fpm_profile = Some(serde_json::from_value(serde_json::json!({
+            "schema_version":1, "model":model_path, "model_revision":"local-test",
+            "architecture":architecture, "context_length":4096, "num_experts":1,
+            "provenance":"Synthetic state-cache test fixture.",
+            "deployments":[{
+                "system":"b300_sxm", "backend":"vllm", "backend_version":"0.25.1",
+                "tp":1,"dp":1,"moe_tp":1,"moe_ep":1,"gemm_quant_mode":"nvfp4",
+                "moe_quant_mode":"nvfp4","fmha_quant_mode":"fp8","comm_quant_mode":"half",
+                "kv_cache_dtype":"fp8",
+                "resources":{"weights_bytes":100,"activations_bytes":20,"runtime_overhead_bytes":30,
+                    "comm_overhead_bytes":50,"max_num_tokens":8192,"max_batch_size":1024,
+                    "provenance":"Synthetic allocation.", "cache_layout":"grouped","cache_groups":[
+                    {"name":"kv","kind":"attention","num_layers":1,"block_size_tokens":16,"page_size_bytes":64},
+                    {"name":"state","kind":"state","num_layers":1,"block_size_tokens":16,"page_size_bytes":64,"blocks_per_request":1}
+                ]}
+            }]
+        })).unwrap());
+        let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
+        model
+            .tune_with_fpms(&fitted_training_iterations(&[IterationKind::Decode], false))
+            .unwrap();
+        let saved = model
+            .save_state_snapshot(
+                &dir.path().join("snapshot"),
+                &crate::StateSnapshotOptions::default(),
+            )
+            .unwrap();
+        let mut config = serde_json::to_value(saved).unwrap();
+        config.as_object_mut().unwrap().remove("fpm_profile");
+        let mut role = ReplayRoleConfig::default();
+        role.rank.enable_prefix_caching = false;
+        role.rank.block_size = 16;
+
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config,
+        };
+        resolve_role_timing(
+            &mut role,
+            false,
+            worker,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        )
+        .unwrap();
+        assert_eq!(role.rank.kv_cache_groups.len(), 2);
+        assert!(role.rank.kv_cache_capacity_bytes.unwrap() > 0);
+    }
+
+    #[test]
+    fn k31_fitted_replay_checks_local_checkpoint_after_snapshot_restore() {
+        pyo3::Python::initialize();
+        for architecture in [
+            "KimiK31ForConditionalGeneration",
+            "KimiK3ForConditionalGeneration",
+            "KimiLinearForCausalLM",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let checkpoint = dir.path().join("renamed-checkpoint");
+            std::fs::create_dir(&checkpoint).unwrap();
+            std::fs::write(
+                checkpoint.join("config.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "architectures": [architecture],
+                    "text_config": if architecture == "KimiK3ForConditionalGeneration" {
+                        // A valid decoder without its own architecture still
+                        // inherits the wrapper's recurrent-state requirement.
+                        serde_json::json!({"model_type": "kimi_linear"})
+                    } else {
+                        serde_json::json!({"architectures": ["KimiLinearForCausalLM"]})
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut identity = unknown_regression_identity(ForwardPassWorkerType::Decode);
+            identity.model = checkpoint.to_string_lossy().into_owned();
+            let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
+            model
+                .tune_with_fpms(&fitted_training_iterations(&[IterationKind::Decode], false))
+                .unwrap();
+            let saved = model
+                .save_state_snapshot(
+                    &dir.path().join("snapshot"),
+                    &crate::StateSnapshotOptions::default(),
+                )
+                .unwrap();
+            let mut role = ReplayRoleConfig::default();
+            role.rank.block_size = 16;
+            role.rank.num_gpu_blocks = 16;
+            role.rank.timing_model = TimingModelConfig::External {
+                provider: "aic".into(),
+                config: serde_json::to_value(saved).unwrap(),
+            };
+            // Explicit blocks and a restored fitted predictor cannot hide the
+            // checkpoint's recurrent state, even when its path is renamed.
+            let error = resolve_role_timing(
+                &mut role,
+                true,
+                ForwardPassWorkerType::Decode,
+                None,
+                false,
+                &mut Vec::new(),
+                &mut serde_json::Map::new(),
+            )
+            .err()
+            .expect("state must be declared");
+            assert!(
+                error
+                    .to_string()
+                    .contains("do not account for per-request state"),
+                "{error:#}"
+            );
+            role.rank.kv_cache_bytes_per_token = Some(16);
+            role.rank.state_cache = Some(
+                serde_json::from_value(serde_json::json!({
+                    "bytes_per_request": 128
+                }))
+                .unwrap(),
+            );
+            resolve_role_timing(
+                &mut role,
+                true,
+                ForwardPassWorkerType::Decode,
+                None,
+                false,
+                &mut Vec::new(),
+                &mut serde_json::Map::new(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn fitted_replay_metadata_rejects_unverifiable_architecture_without_guessing_model_name() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, config, expected) in [
+            (
+                "Kimi-K3.1-Pro",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"]}),
+                Some(false),
+            ),
+            (
+                "renamed",
+                serde_json::json!({"architectures": ["UnknownWrapper"],
+                "text_config": {"architectures": ["KimiLinearForCausalLM"]}}),
+                Some(true),
+            ),
+            (
+                "ambiguous-nested",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"],
+                    "text_config": {"text_config": {"architectures": ["KimiLinearForCausalLM"]}}}),
+                None,
+            ),
+            (
+                "empty-k3-decoder",
+                serde_json::json!({"architectures": ["KimiK3ForConditionalGeneration"],
+                    "text_config": {}}),
+                None,
+            ),
+            (
+                "custom-decoder",
+                serde_json::json!({"architectures": ["CustomDecoderForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "registered-mamba",
+                serde_json::json!({"architectures": ["NemotronHForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "registered-recurrent-wrapper",
+                serde_json::json!({"architectures": ["NemotronH_Omni_Reasoning_V3"]}),
+                Some(true),
+            ),
+            (
+                "registered-delta-state",
+                serde_json::json!({"architectures": ["Qwen3_5MoeForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "custom-wrapper",
+                serde_json::json!({"architectures": ["CustomWrapper"],
+                "text_config": {"architectures": ["Qwen3ForCausalLM"]}}),
+                Some(false),
+            ),
+            (
+                "unidentified-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3VLForConditionalGeneration"],
+                "text_config": {"model_type": "kimi_k31", "linear_attn_config": {}}}),
+                Some(true),
+            ),
+            (
+                "unnamed-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"],
+                "text_config": {"num_hidden_layers": 1}}),
+                Some(true),
+            ),
+            (
+                "conflicting-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3VLForConditionalGeneration"],
+                "text_config": {"architectures": ["Qwen3ForCausalLM"], "linear_attn_config": {}}}),
+                Some(true),
+            ),
+            (
+                "known-kimi-unnamed-decoder",
+                serde_json::json!({"architectures": ["KimiK31ForConditionalGeneration"],
+                "text_config": {"model_type": "kimi_k31"}}),
+                Some(true),
+            ),
+            ("missing-architecture", serde_json::json!({}), None),
+        ] {
+            let checkpoint = dir.path().join(name);
+            std::fs::create_dir(&checkpoint).unwrap();
+            std::fs::write(
+                checkpoint.join("config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let actual = checkpoint_requires_state_cache(checkpoint.to_str().unwrap(), true);
+            if let Some(expected) = expected {
+                assert_eq!(actual.unwrap(), expected);
+            } else {
+                assert!(
+                    actual
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cannot verify replay cache architecture")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_replay_metadata_returns_error_when_selected_decoder_is_missing() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+        )
+        .unwrap();
+        // Inject a helper/document disagreement at the Python boundary. Normal
+        // decoder selection only returns keys present in the document.
+        let error = Python::attach(|py| {
+            let module = py.import("aisim_core.decoder_config").unwrap();
+            let original = module.getattr("decoder_config_key").unwrap();
+            let namespace = PyDict::new(py);
+            let document = py
+                .import("aisim_core.sdk.utils")
+                .unwrap()
+                .call_method1(
+                    "_load_model_config_from_model_path",
+                    (dir.path().to_str().unwrap(),),
+                )
+                .unwrap();
+            namespace.set_item("target", document).unwrap();
+            namespace.set_item("original", &original).unwrap();
+            // Other embedded tests may run concurrently. Preserve their normal
+            // selection while injecting a failure only for this cached document.
+            let inconsistent = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "lambda document: 'missing_decoder' if document is target else original(document)"
+                    ),
+                    Some(&namespace),
+                    None,
+                )
+                .unwrap();
+            module.setattr("decoder_config_key", inconsistent).unwrap();
+            let result = checkpoint_requires_state_cache(dir.path().to_str().unwrap(), true);
+            module.setattr("decoder_config_key", original).unwrap();
+            result.unwrap_err()
+        });
+        let message = format!("{error:#}");
+        assert!(message.contains("cannot verify replay cache architecture"));
+        assert!(message.contains("selected decoder config \"missing_decoder\" is missing"));
     }
 
     #[test]
@@ -11466,20 +11341,42 @@ mod tests {
             // One part per pure rank, in rank order; each rank's memo entry
             // keeps the part its pricing recorded.
             assert_eq!(evidence.len(), ranks.len());
-            for (query, (phase, _)) in queries.iter().zip(&evidence) {
-                let entry = model
-                    .estimate_native_iteration(&[rank_metrics(query)], detail)
-                    .unwrap()
-                    .unwrap();
-                let parts = entry.ranks[0]
+            let metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
+            let entries = model
+                .estimate_native_iteration(&metrics, detail)
+                .unwrap()
+                .unwrap();
+            for (entry, (phase, _)) in entries.ranks.iter().zip(&evidence) {
+                let parts = entry
                     .derived(|_| -> Result<RankEvidence> { bail!("the entry keeps no evidence") })
                     .unwrap();
                 assert!(Arc::ptr_eq(&parts[0].0, phase));
+                if capture {
+                    // Named operations are kept in a list of their size.
+                    let operations = &phase.to_phase().operations;
+                    assert_eq!(operations.capacity(), operations.len());
+                }
             }
             kept.push(Arc::clone(&evidence[0].0));
         }
         // Values and diagnostics are kept on separate entries.
         assert!(!Arc::ptr_eq(&kept[0], &kept[1]));
+    }
+
+    #[test]
+    fn single_rank_iteration_memo_keeps_rank_memo_capacity() {
+        pyo3::Python::initialize();
+        let Some(timing) =
+            packaged_op_level_timing("single_rank_iteration_memo_keeps_rank_memo_capacity", false)
+        else {
+            return;
+        };
+        // More than the 256 a multi-rank iteration memo keeps.
+        for tokens in 0..512 {
+            iteration_ms(&timing, &[decode_work(0, 4, 4 * (1025 + tokens), 1 << 20)]);
+        }
+        let memo = timing.iteration.as_ref().unwrap().memo.as_ref().unwrap();
+        assert_eq!(memo.len(), 512);
     }
 
     #[test]

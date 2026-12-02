@@ -155,6 +155,7 @@ class PassLaunchConfig(StrictModel):
 
 
 class SchedulerPredictionConfig(StrictModel):
+    chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
     max_sequences: PositiveInt = 256
     scheduler_select_time_ms: NonNegativeFloat = Field(
@@ -174,8 +175,8 @@ class SchedulerPredictionConfig(StrictModel):
         default=None,
         description=(
             "vLLM only: model vLLM's --async-scheduling, under which an arrival at a busy engine misses the "
-            "batch vLLM has already queued. Unset uses vLLM's default: on, except with ngram drafts "
-            "or MTP with G2 host offload."
+            "batch vLLM has already queued. Replay defaults to async scheduling unless it uses ngram drafts "
+            "or combines MTP and G2 host offload without a recurrent state cache."
         ),
     )
     load_balance_method: Literal["round_robin", "total_tokens"] = Field(
@@ -189,7 +190,10 @@ class SchedulerPredictionConfig(StrictModel):
         default=None,
         description=(
             "vLLM aggregated workers with async scheduling only: CPU launch costs of vLLM's engine loop. A pass's "
-            "outputs then leave once the next pass is launched, and an arrival joins the first pass decided after it."
+            "outputs then leave once the next pass is launched, and an arrival joins the first pass decided after it. "
+            "With an offloading_v0_32 or simple_cpu_v0_32 CPU tier, a finished load is admitted only after vLLM "
+            "(Model Runner V2) polls the connector. With MTP and G2, launch timing requires a recurrent state cache "
+            "and disable_eagle_block_drop=true."
         ),
     )
 
@@ -1059,6 +1063,17 @@ class TokenizationConfig(StrictModel):
     per_input_token_us: NonNegativeFloat = 0.0
 
 
+class ExtraCpuOverheadConfig(StrictModel):
+    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work."""
+
+    base_ms: NonNegativeFloat = 0.0
+    per_input_token_us: NonNegativeFloat = 0.0
+
+    @property
+    def active(self) -> bool:
+        return bool(self.base_ms or self.per_input_token_us)
+
+
 class DetokenizationConfig(StrictModel):
     workers: PositiveInt = 1
     base_ms: NonNegativeFloat = 0.0
@@ -1083,6 +1098,15 @@ class EstimatorPolicyConfig(StrictModel):
     kvcache_quant_mode: str | None = None
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_eplb(self, handler: Any):
+        payload = handler(self)
+        # A snapshot may supply True. Keep omission distinct from authored
+        # False across saved configuration round trips.
+        if "enable_eplb" not in self.model_fields_set:
+            payload.pop("enable_eplb", None)
+        return payload
 
     @model_validator(mode="after")
     def _validate_engine_controls(self):
@@ -1239,6 +1263,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
     tokenization: TokenizationConfig | None = None
+    extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
 
     @field_validator("model", "hardware")
@@ -1270,19 +1295,25 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_worker_hardware(modes={self.mode}, workers=self.workers)
         if self.tokenization is not None and (has_afd(self.workers) or self.workers.encoder is not None):
             raise ValueError("engine.tokenization requires token replay; AFD and analytical EPD are unsupported")
+        extra_cpu_overhead_active = self.extra_cpu_overhead is not None and self.extra_cpu_overhead.active
+        if extra_cpu_overhead_active and (has_afd(self.workers) or self.workers.encoder is not None):
+            raise ValueError("engine.extra_cpu_overhead requires token replay; AFD and analytical EPD are unsupported")
         if (
             self.detokenization is not None
             and self.detokenization.active
             and (has_afd(self.workers) or self.workers.encoder is not None)
         ):
             raise ValueError("engine.detokenization requires token replay; AFD and analytical EPD are unsupported")
-        if self.tokenization is not None and any(
+        if (self.tokenization is not None or extra_cpu_overhead_active) and any(
             worker is not None
             and not is_afd_worker(worker)
             and (worker.frontend is not None or worker.host_profile is not None)
             for worker in (self.workers.aggregated, self.workers.prefill)
         ):
-            raise ValueError("engine.tokenization and SGLang frontend stages both price request tokenization; use one")
+            raise ValueError(
+                "engine.tokenization, engine.extra_cpu_overhead and SGLang frontend stages all price "
+                "request-path CPU time; use one"
+            )
         _validate_afd_workers(self)
         _validate_worker_roles(modes={self.mode}, workers=self.workers, has_transfer=self.kv_transfer is not None)
         _validate_decode_radix_cache(
@@ -1371,8 +1402,16 @@ class ParallelismRecommendationConfig(StrictModel):
 
 
 class SchedulerRecommendationConfig(StrictModel):
+    chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
+
+    @field_validator("chunked_prefill_size")
+    @classmethod
+    def _positive_chunk_range(cls, value):
+        if isinstance(value, IntegerRange) and value.range.min <= 0:
+            raise ValueError("chunked_prefill_size range must be positive")
+        return value
 
 
 class KvCapacityRecommendationConfig(StrictModel):
@@ -1562,6 +1601,12 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
                 raise ValueError(f"backend_version contains unconfigured backend(s): {unknown}")
         _validate_recommendation_host_offload(self)
         _validate_recommendation_host(self, modes=modes, backends=backends)
+        for role in ("aggregated", "prefill", "decode"):
+            worker = getattr(self.workers, role)
+            if worker is None or is_afd_worker(worker):
+                continue
+            if worker.scheduler.chunked_prefill_size is not None and backends != {"sglang"}:
+                raise ValueError(f"workers.{role}.scheduler.chunked_prefill_size requires backend=sglang")
         _validate_speculation(self, modes=modes, backends=backends)
         _validate_backend_block_sizes(backends=backends, modes=modes, workers=self.workers)
         _validate_decode_radix_cache(
@@ -1735,7 +1780,8 @@ def grouped_prefix_caching_requirements(
     if any(group.prefix_cacheable is None for group in groups):
         raise ValueError(
             "grouped FPM cache prefix caching requires every cache group to declare prefix_cacheable; "
-            "set prefix_cacheable (true or false) on each cache group of the profile"
+            "set prefix_cacheable (true or false) on each cache group of a hand-made profile, or import the runtime "
+            "probe again for a profile that was imported before the import wrote this field"
         )
     # The Rust rule table has no rule for a convolution group.
     if any(group.kind == "convolution" for group in groups):
@@ -1825,8 +1871,6 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                 raise ValueError(
                     "mtp speculation with host_offload requires vllm, prefix_caching=true, and no g3_offload"
                 )
-            if role == "aggregated" and cache.host_offload.scope != "dp_rank_local":
-                raise ValueError("mtp speculation with host_offload requires scope=dp_rank_local on workers.aggregated")
             if role != "aggregated" and cache.kvcr is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
@@ -1871,6 +1915,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
         for field, backend, default in (
             ("prefill_schedule_interval", "vllm", 1),
             ("prefill_decode_interval", "sglang", 0),
+            ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),

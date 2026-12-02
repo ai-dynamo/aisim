@@ -25,7 +25,7 @@ from aisim.config.engine import KvCachePredictionConfig
 from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
 from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.deploy import build_backend_deployment
-from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+from aisim.sweeper.parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 from aisim.sweeper.replay import ReplayOutputRequirements, ReplaySpec, RunnerCapabilities
 from aisim.sweeper.sample import unroll_sample
 
@@ -168,10 +168,6 @@ def test_canonical_mtp_host_config_roundtrips_and_preserves_cost_identity(
     [
         ({"scheduler": {"async_scheduling": True}}, "async_scheduling=false"),
         (
-            {"kv_cache": {"host_offload": {"scope": "cluster_shared", "num_host_blocks": 16}}},
-            "dp_rank_local",
-        ),
-        (
             {"kv_cache": {"g3_offload": {"scope": "worker_local", "num_g3_blocks": 16}}},
             "no g3_offload",
         ),
@@ -193,21 +189,43 @@ def test_canonical_mtp_host_config_preserves_composition_limits(change, error) -
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-def test_canonical_mtp_host_config_takes_attention_dp() -> None:
+def test_canonical_mtp_host_rejects_launch_without_a_recurrent_state_cache() -> None:
     engine = _mtp_host_engine()
-    engine["workers"]["aggregated"]["parallelism"]["attention_data"] = 2
+    worker = engine["workers"]["aggregated"]
+    worker["kv_cache"]["host_offload"]["connector"] = "offloading_v0_32"
+    worker["scheduler"]["launch"] = {
+        "decode_ms": 2,
+        "piecewise_ms": 5,
+        "eager_ms": 10,
+        "max_cudagraph_capture_size": 512,
+        "eager_queue_fraction": 0.4,
+    }
+    # Once the rank's state layout is known, the runner selects synchronous scheduling for this uniform G2.
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    with pytest.raises(RuntimeError, match="launch requires vLLM async_scheduling"):
+        EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("scope", ["dp_rank_local", "cluster_shared"])
+def test_canonical_mtp_host_config_takes_attention_dp_and_either_scope(scope) -> None:
+    engine = _mtp_host_engine()
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"]["attention_data"] = 2
+    worker["kv_cache"]["host_offload"]["scope"] = scope
     runtime = _RecordingRuntime()
     config = CorePredictionConfig.model_validate({"engine": engine})
     EngineReplayRunnerFactory(runtime=runtime).create(0).run(prediction_to_replay_spec(config))
     lowered = runtime.execution_spec["spec"]["engine"]
     assert lowered["dp_size"] == 2
     assert lowered["rank"]["aic_nextn"] == 2
+    assert lowered["rank"]["native_host_offload"].get("scope", "dp_rank_local") == scope
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_canonical_mtp_host_config_takes_prefill_and_decode_workers_without_kvcr() -> None:
     engine = _mtp_host_engine(mode="disaggregated")
-    # These workers take either pool scope; an aggregated worker only a local pool.
+    # These workers take either pool scope too.
     engine["workers"]["prefill"]["kv_cache"]["host_offload"]["scope"] = "cluster_shared"
     runtime = _RecordingRuntime()
     config = CorePredictionConfig.model_validate({"engine": engine})
@@ -234,8 +252,15 @@ def test_host_offload_stays_unsupported_with_an_afd_worker(canonical_mtp) -> Non
     }
     engine["workers"]["prefill"]["kv_cache"]["host_offload"] = _host_offload()
     if canonical_mtp:
-        engine["speculation"] = {"kind": "mtp", "params": {"depth": 2}, "expected_accepted_tokens": 1.5}
-    with pytest.raises(ValidationError, match="host_offload is supported only for aggregated or disaggregated"):
+        engine["speculation"] = {
+            "kind": "mtp",
+            "params": {"depth": 2},
+            "expected_accepted_tokens": 1.5,
+        }
+    with pytest.raises(
+        ValidationError,
+        match="host_offload is supported only for aggregated or disaggregated",
+    ):
         CorePredictionConfig.model_validate({"engine": engine})
 
 
@@ -419,6 +444,8 @@ def test_agentic_g2_public_config_preserves_role_scopes_through_native_payload(
 def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
     monkeypatch,
 ) -> None:
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+
     engine = _prediction_engine()
     engine["workers"]["aggregated"]["parallelism"]["tensor"] = 4
     engine["workers"]["aggregated"]["kv_cache"]["host_offload"] = _host_offload()
@@ -439,11 +466,93 @@ def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
         {
             "tp_size": 4,
             "pp_size": 1,
-            "moe_tp_size": 1,
-            "moe_ep_size": 1,
+            "moe_tp_size": None,
+            "moe_ep_size": None,
+            "backend": "vllm",
+            "backend_version": None,
+            "attention_dp_size": 1,
+            "attention_backend": None,
+            "cp_size": 1,
+            "dcp_size": 1,
+            "system": "h200_sxm",
+            "systems_paths": None,
             "kvcache_quant_mode": None,
         }
     ]
+
+
+def test_fixed_timing_host_offload_compiles_without_an_op_dataset(monkeypatch):
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+
+    def unexpected_catalog():
+        pytest.fail("fixed timing and dense cache geometry do not use the performance catalog")
+
+    monkeypatch.setattr("aisim_core.sdk.perf_database.get_systems_paths", unexpected_catalog)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", unexpected_catalog)
+    engine = _prediction_engine()
+    engine.update(model="Qwen/Qwen3-0.6B", backend_version="0.32.0")
+    engine["workers"]["aggregated"]["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+    assert deployment.agg_engine_args["kv_cache_bytes_per_token"] == 114_688
+
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"]["preset"] = False
+    config = CoreRecommendationConfig.model_validate(
+        {"engine": engine, "optimization": {"constraints": {"max_candidate_gpus": 1}}}
+    )
+    sample = unroll_sample(
+        search_space=recommendation_to_sweeper(config).search_space,
+        selection={
+            "backend": "vllm",
+            "deployment_mode": "agg",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 4,
+        },
+        parallel_config=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+    )
+    assert (
+        build_backend_deployment(sample, backend_version="0.32.0").agg_engine_args["kv_cache_bytes_per_token"]
+        == 114_688
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "tensor", "moe_expert", "bytes_per_token"),
+    [
+        # Full-attention layers only: 16 * 2 (K, V) * 4 KV heads * 256 head_dim * 2 bytes.
+        ("Qwen/Qwen3.5-27B", 1, 1, 16 * 2 * 4 * 256 * 2),
+        # TP8 shards the 2 KV heads to one replicated head: 15 * 2 * 1 * 256 * 2.
+        ("Qwen/Qwen3.5-397B-A17B", 8, 8, 15 * 2 * 1 * 256 * 2),
+        ("Qwen/Qwen3.8-2.4T-A95B", 8, 8, 23 * 2 * 1 * 256 * 2),
+        # Kimi K3 keeps a 512 + 64 element MLA latent on 24 layers; its 69 KDA layers hold recurrent state.
+        ("moonshotai/Kimi-K3", 8, 8, 24 * (512 + 64) * 2),
+    ],
+)
+def test_linear_attention_hybrid_auto_geometry_counts_only_full_attention_layers(
+    monkeypatch, model, tensor, moe_expert, bytes_per_token
+) -> None:
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    engine = _prediction_engine()
+    engine.update(model=model, backend_version="0.32.0")
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"].update(tensor=tensor, moe_expert=moe_expert)
+    worker["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+
+    assert deployment.agg_engine_args["kv_cache_bytes_per_token"] == bytes_per_token
+
+
+def test_linear_attention_hybrid_auto_transfer_geometry_counts_only_full_attention_layers() -> None:
+    engine = _prediction_engine(mode="disaggregated")
+    engine.update(model="Qwen/Qwen3.5-27B", backend_version="0.32.0")
+    engine["kv_transfer"] = {"bandwidth_gb_per_second": 400.0, "timing_mode": "destination_missing"}
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+
+    # The prefill worker is TP2: 16 full-attention layers * 2 (K, V) * 2 KV heads * 256 head_dim * 2 bytes.
+    assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 16 * 2 * 2 * 256 * 2
+    assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == 16 * 2 * 2 * 256 * 2
 
 
 def test_prediction_auto_transfer_geometry_uses_prefill_source_shape(
@@ -468,6 +577,138 @@ def test_prediction_auto_transfer_geometry_uses_prefill_source_shape(
     assert [call["tp_size"] for call in calls] == [2]
     assert deployment.prefill_engine_args["kv_transfer_bandwidth"] == 400.0
     assert deployment.decode_engine_args["kv_transfer_timing_mode"] == "destination_missing"
+
+
+def test_saved_prediction_preserves_kv_layout_precision_and_parallelism(
+    monkeypatch,
+) -> None:
+    engine = _prediction_engine(mode="disaggregated")
+    engine.update(
+        backend="sglang",
+        backend_version="0.5.14",
+        kvcache_quant_mode="bfloat16",
+        attention_backend="fa3",
+    )
+    engine["kv_transfer"] = {"bandwidth_gb_per_second": 400.0}
+    prefill = engine["workers"]["prefill"]
+    prefill["timing"] = {
+        "type": "default",
+        "kvcache_quant_mode": "fp8",
+        "attention_backend": "flashmla",
+    }
+    prefill["parallelism"].update(
+        tensor=8,
+        attention_data=2,
+        moe_tensor=2,
+        moe_expert=16,
+        prefill_context=2,
+        decode_context=2,
+    )
+    engine["workers"]["decode"]["timing"] = {"type": "default"}
+    calls = []
+
+    def estimate(model, **identity):
+        calls.append((model, identity))
+        return 9456
+
+    monkeypatch.setattr("aisimulate.compiler.estimate_kv_bytes_per_token", estimate)
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    reloaded = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    deployment = prediction_to_replay_spec(reloaded).backend_deployment
+
+    assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 9456
+    assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == 9456
+    assert calls == [
+        (
+            "example/model",
+            {
+                "tp_size": 8,
+                "pp_size": 1,
+                "moe_tp_size": 2,
+                "moe_ep_size": 16,
+                "backend": "sglang",
+                "backend_version": "0.5.14",
+                "attention_dp_size": 2,
+                "attention_backend": "flashmla",
+                "cp_size": 2,
+                "dcp_size": 2,
+                "system": "h200_sxm",
+                "systems_paths": None,
+                "kvcache_quant_mode": "fp8",
+            },
+        )
+    ]
+
+
+def test_kv_geometry_reads_saved_snapshot_controls_when_unspecified(tmp_path, monkeypatch) -> None:
+    from aisim.compiler import _resolve_kv_bytes_per_token
+
+    engine = _prediction_engine()
+    engine["estimator_config"] = {"state_snapshot": {"path": str(tmp_path)}}
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "estimator_config": engine["estimator_config"],
+                "attention_backend": "flashmla",
+                "kvcache_quant_mode": "fp8",
+            }
+        )
+    )
+    engine["workers"]["aggregated"]["timing"] = {"type": "default"}
+    config = CorePredictionConfig.model_validate_json(
+        CorePredictionConfig.model_validate({"engine": engine}).model_dump_json()
+    )
+    seen = {}
+
+    def estimate(_model, **identity):
+        seen.update(identity)
+        return 18_912
+
+    monkeypatch.setattr("aisimulate.compiler.estimate_kv_bytes_per_token", estimate)
+    assert (
+        _resolve_kv_bytes_per_token(config.engine, config.engine.workers.aggregated, "auto", role="aggregated")
+        == 18_912
+    )
+    assert seen["attention_backend"] == "flashmla"
+    assert seen["kvcache_quant_mode"] == "fp8"
+
+
+def test_unknown_snapshot_kv_identity_uses_dense_checkpoint_geometry(tmp_path) -> None:
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    model_name = "Qwen/Qwen3-0.6B"
+    model = RustForwardPassPerfModel.best_available(
+        ForwardPassPerfModelConfig(
+            model=model_name,
+            system="h200_sxm",
+            backend="vllm",
+            worker_type="aggregated",
+            tp=1,
+            pp=1,
+            attention_dp=1,
+            kv_block_size=16,
+            estimation_mode="fpm_regression",
+            kvcache_quant_mode="unknown",
+        )
+    )
+    pinned = model.save_state_snapshot(tmp_path / "snapshot")
+    assert pinned["kvcache_quant_mode"] == "unknown"
+    engine = _prediction_engine()
+    engine.update(
+        model=model_name,
+        estimation_mode="fpm_regression",
+        estimator_config=pinned["estimator_config"],
+    )
+    worker = engine["workers"]["aggregated"]
+    worker["timing"] = {"type": "default"}
+    worker["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+    args = prediction_to_replay_spec(
+        CorePredictionConfig.model_validate({"engine": engine})
+    ).backend_deployment.agg_engine_args
+    # Bundled Qwen3-0.6B: 28 layers * K/V * 8 KV heads * 128 dims * 2 BF16 bytes.
+    assert args["kv_cache_bytes_per_token"] == 28 * 2 * 8 * 128 * 2
+    assert args["timing_model"]["config"]["kvcache_quant_mode"] == "unknown"
+    RustForwardPassPerfModel.best_available(args["timing_model"]["config"])
 
 
 def test_prediction_transfer_and_cache_geometry_are_independent(monkeypatch) -> None:
@@ -553,6 +794,94 @@ def test_recommendation_carries_fixed_host_descriptor_without_search_dimension()
     assert space.agg_kv_bytes_per_token == 131_072
     assert space.agg_native_host_offload == _host_offload()
     assert "host" not in space.engine_float_ranges
+
+
+@pytest.mark.parametrize(
+    ("feature", "valid_shared", "override_role", "can_size", "root_source"),
+    [
+        ("transfer", True, None, True, "explicit"),
+        ("transfer", False, "prefill", True, "explicit"),
+        ("transfer", True, "prefill", False, "explicit"),
+        ("transfer", True, "decode", True, "explicit"),
+        ("aggregated", False, "aggregated", True, "explicit"),
+        ("prefill", True, "prefill", False, "explicit"),
+        ("decode", False, "decode", True, "explicit"),
+        ("transfer", True, None, True, "environment"),
+        ("transfer", False, None, False, "environment"),
+        ("transfer", False, None, True, "default"),
+    ],
+)
+def test_recommendation_and_prediction_use_the_same_worker_roots_for_auto_kv(
+    tmp_path, monkeypatch, feature, valid_shared, override_role, can_size, root_source
+):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    raw = _load_pre_downloaded_hf_config("zai-org/GLM-5-FP8")
+    (tmp_path / "config.json").write_text(json.dumps({**raw, "architectures": ["LocalMultimodal"], "text_config": raw}))
+    hopper, empty = tmp_path / "hopper", tmp_path / "empty"
+    hopper.mkdir()
+    empty.mkdir()
+    (hopper / "h200_sxm.yaml").write_text("gpu: {sm_version: 90}\n")
+    mode = "aggregated" if feature == "aggregated" else "disaggregated"
+    engine = _prediction_engine(mode=mode)
+    engine.update(model=str(tmp_path), backend_version="0.33.0")
+    shared = str(hopper if valid_shared else empty)
+    if root_source == "explicit":
+        engine["systems_paths"] = [shared]
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", shared)
+        if root_source == "default":
+            engine["systems_paths"] = ["default"]
+    for role, worker in engine["workers"].items():
+        worker["parallelism"]["tensor"] = 1
+        worker["timing"] = {"type": "default"}
+        if role == override_role:
+            worker["timing"]["systems_paths"] = [str(empty if valid_shared else hopper)]
+    if feature == "transfer":
+        engine["kv_transfer"] = {"bytes_per_token": "auto", "bandwidth_gb_per_second": 80}
+    else:
+        engine["workers"][feature]["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+    prediction = CorePredictionConfig.model_validate({"engine": engine})
+    for worker in engine["workers"].values():
+        worker["parallelism"] = {"preset": False, **worker["parallelism"]}
+    config = CoreRecommendationConfig.model_validate(
+        {"engine": engine, "optimization": {"constraints": {"max_candidate_gpus": 2}}}
+    )
+    space = recommendation_to_sweeper(config).search_space
+    selection = {"backend": "vllm", "deployment_mode": "agg" if mode == "aggregated" else "disagg"}
+    for role in engine["workers"]:
+        prefix = "agg" if role == "aggregated" else role
+        selection.update({f"{prefix}_max_num_batched_tokens": 8192, f"{prefix}_max_num_seqs": 4})
+    rank = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    sample = unroll_sample(
+        search_space=space,
+        selection=selection,
+        parallel_config=rank if mode == "aggregated" else DisaggParallelConfig(rank, rank),
+    )
+    source = engine["workers"]["prefill" if feature == "transfer" else feature]
+    paths = source["timing"].get("systems_paths", engine.get("systems_paths", [shared]))
+    if can_size and root_source != "default":
+        assert (
+            estimate_kv_bytes_per_token(
+                str(tmp_path), tp_size=1, pp_size=1, backend_version="0.33.0", system="h200_sxm", systems_paths=paths
+            )
+            == 100_152
+        )
+    for compile_deployment in (
+        lambda: prediction_to_replay_spec(prediction).backend_deployment,
+        lambda: build_backend_deployment(sample, backend_version="0.33.0"),
+    ):
+        if not can_size:
+            with pytest.raises(ValueError, match="sparse MLA.*target GPU"):
+                compile_deployment()
+        elif feature == "transfer":
+            deployment = compile_deployment()
+            assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 100_152
+            assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == 100_152
+        else:
+            role = "agg" if feature == "aggregated" else feature
+            assert getattr(compile_deployment(), f"{role}_engine_args")["kv_cache_bytes_per_token"] == 100_152
 
 
 def test_recommendation_materializes_concrete_host_offload_prediction() -> None:
@@ -742,7 +1071,11 @@ def test_kvcr_defaults_and_overrides() -> None:
         **_kvcr_defaults(),
         "local_g2": {"num_blocks": 4, "policy": "lru", "copy_bandwidth_gbps": 6.0},
     }
-    for local_g2 in ({"num_blocks": 0}, {"num_blocks": 4, "policy": "g3_lru"}, {"policy": "fifo"}):
+    for local_g2 in (
+        {"num_blocks": 0},
+        {"num_blocks": 4, "policy": "g3_lru"},
+        {"policy": "fifo"},
+    ):
         cache["kvcr"] = {"local_g2": local_g2}
         with pytest.raises(ValidationError, match="local_g2"):
             KvCachePredictionConfig.model_validate(cache)
@@ -803,7 +1136,11 @@ def test_kvcr_defaults_match_the_rust_runtime() -> None:
 def test_kvcr_g3_requires_an_explicit_runner_capability(nested) -> None:
     engine = _prediction_engine()
     cache = engine["workers"]["aggregated"]["kv_cache"]
-    cache.update(bytes_per_token=256, host_offload=_host_offload(), kvcr={"local_g2": {"num_blocks": 4}})
+    cache.update(
+        bytes_per_token=256,
+        host_offload=_host_offload(),
+        kvcr={"local_g2": {"num_blocks": 4}},
+    )
 
     def spec() -> ReplaySpec:
         built = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine}))
@@ -830,7 +1167,11 @@ def test_predict_cli_spills_to_kvcr_g3_through_the_real_runtime(tmp_path, capsys
         host_offload={"num_host_blocks": 8, "d2h_bandwidth_gbps": 0},
         kvcr={
             "local_g2": {"num_blocks": 1, "copy_bandwidth_gbps": 0},
-            "g3": {"num_blocks": 8, "latency_to_first_byte_ms": 0, "write_bandwidth_gbps": 0},
+            "g3": {
+                "num_blocks": 8,
+                "latency_to_first_byte_ms": 0,
+                "write_bandwidth_gbps": 0,
+            },
         },
     )
     # Distinct synthetic prompts make the second completed store evict the
@@ -864,6 +1205,88 @@ def test_predict_cli_spills_to_kvcr_g3_through_the_real_runtime(tmp_path, capsys
     report = json.loads(capsys.readouterr().out)
     assert report["completed_requests"] == 2
     assert report["kvcr"]["g3"]["stored_blocks"] > 0
+
+
+def _polled_cpu_tier_hits_ttft(tmp_path, capsys, connector: str, launch: bool) -> list[float]:
+    """TTFT of each CPU-tier hit in 8 four-turn sessions on the tiny-model fixture through `aisim predict`."""
+    engine = _prediction_engine()
+    engine["model"] = str(ROOT / "tests/e2e/configs/unified_cli/fixtures/tiny-model")
+    engine["context_length"] = 8192
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"] = {"replicas": 1, "tensor": 1, "attention_data": 1}
+    worker["scheduler"] = {"max_batched_tokens": 8192, "max_sequences": 64}
+    if launch:
+        worker["scheduler"]["launch"] = {
+            "decode_ms": 2,
+            "piecewise_ms": 5,
+            "eager_ms": 10,
+            "max_cudagraph_capture_size": 512,
+            "eager_queue_fraction": 0.4,
+        }
+    worker["kv_cache"] = {
+        "block_size": 16,
+        "prefix_caching": True,
+        "bytes_per_token": 131072,
+        "capacity": {"type": "fixed", "blocks": 1024},
+        "host_offload": {
+            "scope": "dp_rank_local",
+            "num_host_blocks": 16384,
+            "d2h_bandwidth_gbps": 50,
+            "h2d_bandwidth_gbps": 50,
+            "latency_to_first_byte_ms": 0,
+            "connector": connector,
+        },
+    }
+    worker["timing"] = {"type": "fixed", "prefill_ms": 20, "decode_ms": 10}
+    config = {
+        "engine": engine,
+        "traffic": {
+            "source": {
+                "type": "synthetic-session",
+                "new_input_tokens_per_turn": 1024,
+                "output_tokens_per_turn": 64,
+                "session": {"turns": 4, "shared_prefix_ratio": 0, "prefix_groups": 0, "inter_turn_delay_ms": 1000},
+            },
+            "load": {"type": "constant_rate", "sessions_per_second": 1},
+            "stop": {"sessions": 8},
+        },
+    }
+    name = f"{connector}-{'launch' if launch else 'no-launch'}"
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    out = tmp_path / name
+    argv = ["predict", "--stack", "engine", "--config", str(path), "--format", "json"]
+    assert cli.main([*argv, "--capture-per-request", "--output-dir", str(out)]) == 0
+    assert json.loads(capsys.readouterr().out)["completed_requests"] == 32
+    records = [json.loads(line) for line in (out / "requests.jsonl").read_text().splitlines()]
+    return [
+        record["first_token_ms"] - record["arrival_time_ms"]
+        for record in records
+        if (record["first_admission_host_reused_input_tokens"] or 0) > 0
+    ]
+
+
+def test_launch_polls_v0_32_cpu_tier_loads_through_the_real_runtime(tmp_path, capsys) -> None:
+    # Every later turn of each session restores its earlier turns from the CPU
+    # tier. Without `launch`, a restored request joins the first pass decided
+    # after its copy ends with either v0.32 connector. With `launch`, it waits
+    # for vLLM to poll the connector: the offloading copy starts when the
+    # issuing pass's GPU work ends and a later pass sees it, while SimpleCPU's
+    # starts at that pass's launch end and the next pass sees it. Each hit
+    # therefore takes two more 10 ms decode passes with offloading.
+    ttft = {
+        (connector, launch): _polled_cpu_tier_hits_ttft(tmp_path, capsys, connector, launch)
+        for connector in ("offloading_v0_32", "simple_cpu_v0_32")
+        for launch in (False, True)
+    }
+    assert {len(hits) for hits in ttft.values()} == {8}
+    assert ttft[("offloading_v0_32", False)] == ttft[("simple_cpu_v0_32", False)]
+    gaps = {
+        round(offloading - simple, 6)
+        for offloading, simple in zip(ttft[("offloading_v0_32", True)], ttft[("simple_cpu_v0_32", True)], strict=True)
+    }
+    assert gaps == {20.0}
+    assert min(ttft[("simple_cpu_v0_32", True)]) > max(ttft[("simple_cpu_v0_32", False)])
 
 
 def test_kvcr_supports_the_prefill_role_and_rejects_the_decode_role() -> None:
@@ -1178,3 +1601,83 @@ def test_hicache_rejects_disaggregated_and_recommendation_paths() -> None:
     engine["workers"]["aggregated"]["kv_cache"]["hicache"] = {"num_host_blocks": 32}
     with pytest.raises(ValidationError, match="prediction only"):
         CoreRecommendationConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("local_heads", [2, 4])
+def test_auto_text_kv_ignores_malformed_vision_metadata_and_rereads_local_config(tmp_path, local_heads):
+    from copy import deepcopy
+
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    raw = deepcopy(_load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct"))
+    raw.pop("image_processor_config")
+    raw["text_config"].update(
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        num_hidden_layers=4,
+        head_dim=128,
+        no_rope_layers=[0, 0, 0, 0],
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    (tmp_path / "preprocessor_config.json").write_text("{malformed optional image metadata")
+    kwargs = dict(tp_size=1, pp_size=1, kvcache_quant_mode="bfloat16")
+    assert estimate_kv_bytes_per_token(str(tmp_path), **kwargs) == 4096  # 2 K/V * 2 heads * 128 * 4 layers * 2 B
+    raw["text_config"]["num_key_value_heads"] = local_heads
+    config_path.write_text(json.dumps(raw))
+    assert estimate_kv_bytes_per_token(str(tmp_path), **kwargs) == 2048 * local_heads
+
+
+def test_remote_text_kv_loads_no_llama4_processor(monkeypatch):
+    from copy import deepcopy
+
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk import utils
+
+    model = "example/llama4-text-kv"
+    raw = deepcopy(utils._load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct"))
+    raw.pop("image_processor_config")
+    raw["text_config"].update(
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        num_hidden_layers=4,
+        head_dim=128,
+        no_rope_layers=[0, 0, 0, 0],
+    )
+
+    def fetch(_model, filename, **_kwargs):
+        if filename == "preprocessor_config.json":
+            raise TimeoutError("processor service unavailable")
+        assert filename == "hf_quant_config.json"
+        return None
+
+    monkeypatch.setattr(utils, "_download_hf_config", lambda _: raw)
+    monkeypatch.setattr(utils, "_download_hf_json", fetch)
+    assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1, kvcache_quant_mode="bfloat16") == 4096
+    with pytest.raises(TimeoutError, match="processor service unavailable"):
+        utils._load_model_config_from_model_path(model)
+
+
+@pytest.mark.parametrize("authored", [None, False, True])
+@pytest.mark.parametrize("saved_eplb", [False, True])
+@pytest.mark.parametrize("roundtrip", [False, True])
+def test_snapshot_eplb_distinguishes_omission_from_explicit_false(authored, saved_eplb, roundtrip):
+    from aisim.compiler import _worker_model_control
+
+    payload = _prediction_engine()
+    payload["workers"]["aggregated"]["timing"] = {"type": "default"}
+    if authored is not None:
+        payload["enable_eplb"] = authored
+    config = CorePredictionConfig.model_validate({"engine": payload})
+    if roundtrip:
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    actual = _worker_model_control(
+        config.engine,
+        config.engine.workers.aggregated,
+        "enable_eplb",
+        {"enable_eplb": saved_eplb},
+    )
+    assert actual is (saved_eplb if authored is None else authored)

@@ -21,13 +21,17 @@ from typing import TYPE_CHECKING, Optional
 from aisim_core.sdk import common, config
 from aisim_core.sdk.utils import (
     _get_language_quantization_config,
+    _load_model_config_from_model_path,
     _normalize_quant_algo,
     get_model_config_from_model_path,
     parse_compressed_tensors_quant,
+    validate_fp8_moe_shard,
 )
 
 if TYPE_CHECKING:
     from aisim_core.sdk.models.blocks.moe import MoEBlockShape
+    from aisim_core.sdk.models.hybrid_moe import HybridMoEModel
+    from aisim_core.sdk.models.moe import MOEModel
 
 logger = logging.getLogger(__name__)
 
@@ -417,6 +421,7 @@ def attention_op_keys(
     is_large_ep: bool = False,
     *,
     enable_wideep: bool | None = None,
+    architecture: str | None = None,
 ) -> tuple[str, str]:
     """(context_op, generation_op) support-matrix keys for a model family /
     backend / large-EP combination.
@@ -436,7 +441,7 @@ def attention_op_keys(
 
     if model_family == "DEEPSEEKV4":
         return "deepseek_v4_context_module", "deepseek_v4_generation_module"
-    if model_family == "DEEPSEEKV32":
+    if model_family == "DEEPSEEKV32" or architecture == "KimiK31ForConditionalGeneration":
         return "dsa_context_module", "dsa_generation_module"
     if model_family == "KIMIK3" and backend_name != "vllm":
         # Kimi-K3 full-attention layers are DeepSeek-geometry MLA (NoPE + output
@@ -470,6 +475,25 @@ def power_law_distribution(base: str, alpha: float, *, eplb_suffix: bool = False
     if base != "power_law":
         return base
     return f"{base}_{alpha}_eplb" if eplb_suffix else f"{base}_{alpha}"
+
+
+def validate_model_fp8_moe_shard(
+    model: MOEModel | HybridMoEModel, intermediate_size: int, model_info: dict | None
+) -> None:
+    """Validate native expert blocks with the database and release selected by get_model."""
+    if model.config.moe_quant_mode != common.MoEQuantMode.fp8_block:
+        return
+    info = model_info or {}
+    vllm_version = info.get("backend_version") if model._backend_name == "vllm" else None
+    database = info.get("database") if vllm_version else None
+    validate_fp8_moe_shard(
+        info.get("raw_config") or _load_model_config_from_model_path(model.model_path),
+        intermediate_size,
+        model.config.moe_tp_size,
+        vllm_version=vllm_version,
+        hidden_size=model._hidden_size,
+        sm_version=database.system_spec.get("gpu", {}).get("sm_version") if database is not None else None,
+    )
 
 
 def large_ep_gpus_per_node(model_config: config.ModelConfig) -> int:
@@ -985,8 +1009,14 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
     elif quant_algo is not None and (quant_algo in ("fp8", "fp8_block", "nvfp4") or kv_cache_algo in ("fp8",)):
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.fp8
-        if kv_cache_algo not in ("fp8", "nvfp4"):
+        if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
+
+    # The released K3.1 runtime uses FP8 even without checkpoint KV metadata.
+    # An explicit caller mode still wins over these inferred defaults; BF16
+    # remains available for analytic modeling. FP8 needs a layout selector.
+    if architecture == "KimiK31ForConditionalGeneration":
+        overrides.setdefault("kvcache_quant_mode", common.KVCacheQuantMode.fp8)
 
     return overrides
 
@@ -1183,7 +1213,11 @@ def resolve_kimi_k3_moe_arch_mode(
     """
     if backend_name != "sglang":
         return None
-    if model_path != "moonshotai/Kimi-K3":
+    info = _get_model_info(model_path)
+    if info["architecture"] not in {"KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"}:
+        return None
+    inferred = _infer_quant_modes_from_raw_config(info.get("raw_config", {}), info["architecture"])
+    if inferred.get("moe_quant_mode") != common.MoEQuantMode.w4a16_mxfp4:
         return None
     from aisim_core.sdk.perf_database import is_blackwell_system
 
@@ -1428,12 +1462,26 @@ def resolve_context_fmha_by_data(
 
     info = _get_model_info(model_path)
     family = _architecture_to_model_family(info["architecture"])
+    if (
+        info["architecture"] == "KimiK31ForConditionalGeneration"
+        and getattr(database, "_default_database_mode", common.DatabaseMode.SILICON) == common.DatabaseMode.SOL
+    ):
+        return  # Analytic DSA does not depend on measured FMHA slices.
     inferred = _infer_quant_modes_from_raw_config(info.get("raw_config", {}), info.get("architecture"))
     # Joint (fmha, kv) capability: use the kv mode this estimate will actually
     # run with (explicit wins, else the checkpoint inference).
     kv_mode = model_config.kvcache_quant_mode or inferred.get("kvcache_quant_mode")
-    ctx_op, _ = attention_op_keys(family, backend_name)
-    supported = context_fmha_supported_modes(database, ctx_op, kv_mode)
+    ctx_op, _ = attention_op_keys(family, backend_name, architecture=info.get("architecture"))
+    supported = context_fmha_supported_modes(
+        database,
+        ctx_op,
+        kv_mode,
+        architecture=info["architecture"],
+        attention_backend=model_config.attention_backend,
+        gemm_quant_mode=model_config.gemm_quant_mode
+        or inferred.get("gemm_quant_mode")
+        or common.GEMMQuantMode.bfloat16,
+    )
     if not supported or common.FMHAQuantMode.fp8.name in supported:
         return
 

@@ -565,21 +565,32 @@ def estimate_kv_bytes_per_token(
     *,
     tp_size: int,
     pp_size: int,
-    moe_tp_size: int = 1,
-    moe_ep_size: int = 1,
+    moe_tp_size: int | None = None,
+    moe_ep_size: int | None = None,
     kvcache_quant_mode: str | None = None,
     fpm_profile: dict[str, Any] | None = None,
     worker_type: str = "aggregated",
     system: str | None = None,
     backend: str = "vllm",
     backend_version: str | None = None,
+    systems_paths: list[str] | None = None,
     attention_dp_size: int = 1,
+    attention_backend: str | None = None,
+    cp_size: int = 1,
+    dcp_size: int = 1,
 ) -> int:
-    """Derive per-rank KV bytes/token from the resolved Hugging Face config."""
+    """Derive token-only KV bytes/rank, preserving the model's physical layout.
+
+    Kimi's hybrid model owns its token/state split and packed DSA layout. A
+    generic MLA formula cannot represent it; fixed recurrent state is excluded
+    from this token rate and must be configured separately in Replay.
+    """
 
     if fpm_profile is not None:
         from aisim_core.sdk.fpm_profile import load_fpm_profile
 
+        if dcp_size != 1:
+            raise ValueError("FPM profile KV geometry does not support decode context parallelism")
         deployment = load_fpm_profile(fpm_profile).select(
             model=model_name,
             worker_type=worker_type,
@@ -589,50 +600,107 @@ def estimate_kv_bytes_per_token(
             tp_size=tp_size,
             pp_size=pp_size,
             attention_dp_size=attention_dp_size,
-            moe_tp_size=moe_tp_size,
-            moe_ep_size=moe_ep_size,
+            moe_tp_size=1 if moe_tp_size is None else moe_tp_size,
+            moe_ep_size=1 if moe_ep_size is None else moe_ep_size,
+            cp_size=cp_size,
         )
-        deployment.validate_overrides(kvcache_quant_mode=kvcache_quant_mode)
+        deployment.validate_overrides(kvcache_quant_mode=kvcache_quant_mode, attention_backend=attention_backend)
         if deployment.resources.cache_layout == "grouped":
             raise ValueError("grouped FPM cache has no scalar bytes per token; use its cache groups and byte budget")
         return deployment.resources.kv_bytes_per_token
 
-    from aisim_core.sdk.memory import NaiveKVCacheEstimator
+    # Text-only geometry must not load optional vision processor metadata.
+    # The naive loader also rereads local config.json on every compilation.
+    from pathlib import Path
 
-    estimator = NaiveKVCacheEstimator.from_model_path(
-        model_name,
+    from aisim_core.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY
+    from aisim_core.sdk.memory import NaiveKVCacheEstimator
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    raw_config = (
+        NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
+        if Path(model_name).is_dir()
+        # Memory needs the original serving declaration, before the timing
+        # parser normalizes ModelOpt sidecar fields and loses their scope.
+        else _load_model_config_documents(model_name, include_processor=False)[1]
+    )
+    if raw_config is None:
+        raise ValueError(f"could not load checkpoint geometry for model {model_name!r}")
+    architectures = raw_config.get("architectures") or []
+    architecture = architectures[0] if architectures else None
+    kvcache_quant_mode = _quant_mode_name("kvcache", kvcache_quant_mode)
+    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "KIMIK3":
+        from aisim_core.sdk.config_builders import build_model_config
+        from aisim_core.sdk.models import get_model
+
+        model_config = build_model_config(
+            tp_size=tp_size,
+            pp_size=pp_size,
+            attention_dp_size=attention_dp_size,
+            moe_tp_size=moe_tp_size,
+            # Token geometry is independent of MoE placement. With no authored
+            # topology, use one EP rank and let the canonical resolver infer
+            # MoE TP from the complete attention width (TP * DP * CP).
+            moe_ep_size=1 if moe_tp_size is None and moe_ep_size is None else moe_ep_size,
+            kvcache_quant_mode=kvcache_quant_mode,
+            attention_backend=attention_backend,
+            cp_size=cp_size,
+            dcp_size=dcp_size,
+        )
+        model_config.language_only = True
+        model = get_model(model_name, model_config, backend)
+        return int(model.get_kvcache_rank_bytes_per_token())
+
+    from aisim_core.sdk.config import validate_parallel_size
+
+    validate_parallel_size("dcp_size", dcp_size)
+    # Preserve local quantization and path-based dtype evidence without loading
+    # optional vision processors or caching mutable local config documents.
+    checkpoint_dir = Path(model_name) if Path(model_name).is_dir() else None
+    if checkpoint_dir is not None:
+        from aisim_core.sdk.utils import _load_local_quant_config
+
+        sidecar = _load_local_quant_config(model_name)
+        if sidecar is not None:
+            raw_config = {**raw_config, "hf_quant_config": sidecar}
+    estimator = NaiveKVCacheEstimator.from_hf_config(
+        raw_config,
         tp_size=tp_size,
         pp_size=pp_size,
-        moe_tp_size=moe_tp_size,
-        moe_ep_size=moe_ep_size,
-        allow_hf_config_download=True,
+        moe_tp_size=1 if moe_tp_size is None else moe_tp_size,
+        moe_ep_size=1 if moe_ep_size is None else moe_ep_size,
+        backend=backend,
+        backend_version=backend_version,
+        system=system,
+        systems_paths=systems_paths,
+        checkpoint_dir=checkpoint_dir,
+        include_vision=False,
     )
-    kvcache_quant_mode = _quant_mode_name("kvcache", kvcache_quant_mode)
     if getattr(estimator, "architecture", None) == "DeepseekV4ForCausalLM":
         # The dense formula prices every layer's full BF16 KV (88 KiB/token for V4 Flash). V4 stores
         # FP8 compressed KV (ratio 4 and 128 layers) plus the indexer K; its sliding-window rows are a
         # fixed per-request state, not token bytes. Replicated on every TP rank.
-        from aisim_core.sdk.memory.deepseek_v4 import deepseek_v4_state_cache
-        from aisim_core.sdk.models import _get_model_info
-
         if kvcache_quant_mode not in (None, "fp8"):
             raise ValueError("DeepSeek V4 stores fp8_ds_mla KV; use kvcache_quant_mode fp8")
-        geometry = _get_model_info(model_name)["extra_params"]
-        return int(deepseek_v4_state_cache(geometry, indexer_cache_dtype="auto")["kv_bytes_per_token"])
+        if kvcache_quant_mode is not None:
+            estimator.set_kvcache_quant_mode(kvcache_quant_mode)
+        return int(estimator.kv_bytes_per_token())
     if kvcache_quant_mode is not None:
-        from aisim_core.sdk.common import KVCacheQuantMode
-
-        # V4 is refused above; V4.1's compressed cache has no kv_lora_rank.
-        latent = estimator.geometry.get("kv_lora_rank") or estimator.architecture == "DeepseekV41ForCausalLM"
-        if kvcache_quant_mode == "nvfp4" and latent:
-            raise ValueError(f"{model_name}: an nvfp4 KV cache is modeled only for standard K/V attention")
-        try:
-            estimator.dtype_bytes = KVCacheQuantMode[kvcache_quant_mode].value.memory
-        except KeyError as exc:
-            raise ValueError(f"unsupported kvcache_quant_mode {kvcache_quant_mode!r}") from exc
+        estimator.set_kvcache_quant_mode(kvcache_quant_mode)
     value = estimator.kv_bytes_per_token()
     if value is None or value <= 0:
         raise ValueError(f"could not derive KV bytes per token for model {model_name!r}")
+    if dcp_size != 1:
+        # Decode CP stripes tokens across ranks that otherwise replicate KV.
+        # Match the native model's replication limit; never shard distinct heads.
+        heads = estimator.geometry.get("num_kv_heads")
+        replication = tp_size if estimator.geometry.get("kv_lora_rank") else tp_size // min(tp_size, heads or tp_size)
+        if tp_size % dcp_size or dcp_size > replication:
+            raise ValueError(
+                f"auto KV geometry dcp_size={dcp_size} must divide tp_size={tp_size} "
+                f"and not exceed KV-head replication={replication}"
+            )
+        return -(-int(value) // dcp_size)
     return int(value)
 
 
@@ -640,13 +708,15 @@ def estimate_kv_bytes_per_token(
 def resolve_model_context_length(model_name: str) -> int:
     """Resolve ``context_length: max`` from a local, cached, or HF config."""
 
-    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem
+    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
     from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     # Both modules ship in the same distribution; reuse the canonical loader.
     config = NaiveKVCacheEstimator._load_config(model_name, allow_hf_config_download=True)
     if not isinstance(config, dict):
         raise ValueError(f"could not load Hugging Face config for {model_name!r}")
+    if (problem := wrapper_key_problem(config)) is not None:
+        raise ValueError(f"Hugging Face config for {model_name!r}: {problem}")
     key = decoder_config_key(config)
     decoder = config.get(key)
     if key is not None and (problem := decoder_config_problem(key, decoder)) is not None:
