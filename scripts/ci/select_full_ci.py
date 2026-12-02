@@ -190,8 +190,6 @@ def _is_prediction_path(path: str) -> bool:
             "python/aisim/src/aisim/logging_utils.py",
             "python/aisim/src/aisim_core/",
             "python/aisim/src/aisim/capacity.py",
-            "python/aisim/tools/accuracy_regression_testing/",
-            "python/aisim/tools/accuracy_tracking/",
             "python/aisim/tools/prediction_regression_gate/",
             "tests/test_aic.py",
         )
