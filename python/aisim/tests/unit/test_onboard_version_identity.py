@@ -1052,4 +1052,7 @@ def test_version_probe_honors_model_cache_access_mode(monkeypatch, modes, consum
         assert "nodeName" not in spec
     else:
         assert "affinity" not in spec
-        assert "tolerations" not in spec
+        if modes == ["ReadWriteOnce"]:
+            assert spec["tolerations"] == [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}]
+        else:
+            assert "tolerations" not in spec

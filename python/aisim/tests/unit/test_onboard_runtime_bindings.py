@@ -518,6 +518,47 @@ def test_collection_rejects_different_evidence_snapshots_at_one_path(split_colle
         runtime.verify_collection_runtime_bindings(request, bindings)
 
 
+def test_collection_binding_records_the_overrides_it_validated(split_collection, monkeypatch):
+    from collector.fpm_forward import repeatability
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    overrides = Path(bindings[0]["plan"]["path"]).with_name("generator-overrides.json")
+    verified = _ref(overrides)
+    load = repeatability.load_repeatability_deployment
+
+    def replace_after_validation(directory, **kwargs):
+        deployment = load(directory, **kwargs)
+        if Path(directory) == overrides.parent:
+            overrides.write_text('{"unverified": true}')
+        return deployment
+
+    monkeypatch.setattr(repeatability, "load_repeatability_deployment", replace_after_validation)
+    result = runtime.verify_collection_runtime_bindings(request, bindings)
+    assert verified in result["inputs"]
+    assert _ref(overrides) not in result["inputs"]
+
+
+@pytest.mark.parametrize("kind", ["artifacts", "launch_artifacts"])
+def test_collection_binding_rejects_replaced_phase_evidence(split_collection, monkeypatch, kind):
+    from aisim.support import runtime_collection
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    index = Path(bindings[0]["observations"]["path"])
+    evidence = runtime_collection._evidence
+
+    def replace_after_validation(path, result):
+        if path == index:
+            ref = result["provenance"][kind][0]
+            (index.parent / ref["path"]).write_text("{}")
+        return evidence(path, result)
+
+    monkeypatch.setattr(runtime_collection, "_evidence", replace_after_validation)
+    with pytest.raises(ValueError, match="evidence changed after validation"):
+        runtime.verify_collection_runtime_bindings(request, bindings)
+
+
 def test_renamed_split_collection_requires_exact_review_and_keeps_attempts(split_collection):
     request, bindings = split_collection
     original_request = request.model_dump(mode="json")

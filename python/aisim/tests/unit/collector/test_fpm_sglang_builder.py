@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ast
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -559,12 +560,41 @@ def test_sglang_cell_keeps_private_environment_out_of_archived_scripts(tmp_path,
     worker = tmp_path / "worker"
     for directory, resolve in ((retained, False), (worker, True)):
         directory.mkdir()
-        _render_cell(plan, cell, directory, overrides, resolve_environment=resolve)
-    for path in retained.rglob("*"):
-        if path.is_file():
-            assert secret.encode() not in path.read_bytes(), path.name
-    assert "SGLANG_PRIVATE_SETTING" in (retained / "collector-runtime-env.sh").read_text()
-    assert f"export SGLANG_PRIVATE_SETTING={secret}" in (worker / "collector-runtime-env.sh").read_text()
+        environment = {}
+        _render_cell(plan, cell, directory, overrides, resolve_environment=resolve, worker_environment=environment)
+        assert environment.get("SGLANG_PRIVATE_SETTING") == (secret if resolve else None)
+        for path in directory.rglob("*"):
+            if path.is_file():
+                assert secret.encode() not in path.read_bytes(), path.name
+        assert "export SGLANG_PRIVATE_SETTING=" not in (directory / "collector-runtime-env.sh").read_text()
+
+
+@pytest.mark.parametrize("pod_content", [None, "random"])
+def test_historical_sglang_content_reaches_the_rendered_launcher(tmp_path, monkeypatch, pod_content):
+    content = "sharegpt_chain"
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    historical = _with_worker_environment((name, pod_content)) if pod_content else _with_environment()
+    historical["K8sConfig"]["extra_env"].append(
+        {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(content.encode()).hexdigest()}
+    )
+    monkeypatch.setenv(name, content)
+    plan = _plan(tmp_path, monkeypatch)
+    cell_dir = tmp_path / "worker"
+    cell_dir.mkdir()
+    environment = {}
+    _render_cell(plan, _cell(plan, "prefill"), cell_dir, historical, worker_environment=environment)
+    # Stop at the generated engine command; check the value after all startup exports.
+    startup = (cell_dir / "run.sh").read_text().split("engine_command=(", 1)[0]
+    test_script = cell_dir / "check-startup.sh"
+    test_script.write_text(startup + f'printf %s "${{{name}}}"')
+    observed = subprocess.run(
+        ["bash", str(test_script)],
+        env={**_bare_environ(), **environment},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert observed.stdout == content
 
 
 def test_runtime_environment_gets_the_gate_switch(tmp_path, monkeypatch):

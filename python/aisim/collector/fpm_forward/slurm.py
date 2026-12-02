@@ -76,11 +76,13 @@ class SlurmCellRunner:
         else:
             writer(path, text.encode())
 
-    def _command(self, args: list[str], *, timeout: float = 60, check: bool = True):
+    def _command(self, args: list[str], *, timeout: float = 60, check: bool = True, stdin_text: str | None = None):
         from .runner import _run_command
 
         try:
-            return _run_command(args, timeout=timeout, check=check)
+            return _run_command(
+                args, timeout=timeout, check=check, **({"stdin_text": stdin_text} if stdin_text is not None else {})
+            )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             # Preparation and cleanup also invoke Slurm. Preserve their failure
             # streams even when a campaign formats only str(error), and keep
@@ -255,6 +257,8 @@ class SlurmCellRunner:
             (self.output_dir / "raw" / unit).mkdir(parents=True, exist_ok=True)
 
     def _exec(self, unit: str, command: list[str], *, timeout: int):
+        from .runner import _worker_command
+
         self._require_cpu_policy()
         rank = self.pods().index(unit)
         mounts = [
@@ -266,6 +270,7 @@ class SlurmCellRunner:
             raise ValueError("Slurm container mounts cannot contain newlines or commas")
         # Each srun is a one-node step in the caller's allocation. The engine
         # itself starts the node's TP/DP workers, exactly as in the Pod runtime.
+        command, stdin_args = _worker_command(command, getattr(self, "_worker_environment", None))
         return self._command(
             [
                 "srun",
@@ -295,6 +300,7 @@ class SlurmCellRunner:
                 *command,
             ],
             timeout=timeout,
+            **stdin_args,
         )
 
     def prepare_attempt(

@@ -548,6 +548,13 @@ def test_legacy_probe_reuse_is_read_only_and_new_execution_does_not_replace_atte
         context["launch"] = entry["launch"]
         runner._atomic_json(path, context)
         reference.update(runner._file_metadata(path))
+        for artifact in phase["artifacts"]:
+            if artifact["kind"] == "observation":
+                recorded = output / artifact["path"]
+                observation = json.loads(recorded.read_text())
+                observation["launch"] = entry["launch"]
+                runner._atomic_json(recorded, observation)
+                artifact.update(runner._file_metadata(recorded))
         if not completed:
             phase["status"] = "failed"
     if not completed:
@@ -1382,10 +1389,13 @@ def test_probe_deployment_environment_reaches_startup_and_engine(tmp_path):
     plan = runtime_probe.build_runtime_probe_plan("custom-runtime", launch, load_instrumentation(manifest))
     overrides = runner._cell_generator_overrides(plan, plan.cells[0], runtime_probe.probe_generator_overrides(launch))
     assert all(item in overrides["K8sConfig"]["extra_env"] for item in environment)
-    runner._write_runtime_environment(tmp_path, overrides)
+    worker = {}
+    runner._render_cell(
+        plan, plan.cells[0], tmp_path, runtime_probe.probe_generator_overrides(launch), worker_environment=worker
+    )
+    assert worker == {item["name"]: item["value"] for item in environment}
     startup = (tmp_path / runner.RUNTIME_ENV_FILENAME).read_text()
-    for item in environment:
-        assert f"export {item['name']}={item['value']}" in startup
+    assert all(f"export {item['name']}=" not in startup for item in environment)
 
 
 @pytest.mark.parametrize("worker_type", ["aggregated", None])
@@ -1426,8 +1436,10 @@ def test_k31_prefill_probe_preserves_native_sampling_with_prefix_caching_disable
     assert environment["DYN_BENCH_PREFILL_REAL_SEED"] == "on"
 
 
-@pytest.mark.parametrize("worker_type", ["prefill", "decode"])
-@pytest.mark.parametrize("historical_kv", [0, 128])
+@pytest.mark.parametrize(
+    ("worker_type", "historical_kv"),
+    [("decode", None), ("prefill", 0), ("decode", 0), ("prefill", 128), ("decode", 128)],
+)
 def test_k31_explicit_points_require_zero_historical_kv_for_every_prefill(tmp_path, worker_type, historical_kv):
     from dataclasses import replace
 
@@ -1446,6 +1458,8 @@ def test_k31_explicit_points_require_zero_historical_kv_for_every_prefill(tmp_pa
         ],
         "decode": [{"batch_size": 1, "total_kv_read_tokens": 128}],
     }
+    if historical_kv is None:
+        points["prefill"] = []
     points_path = tmp_path / "points.json"
     points_path.write_text(json.dumps(points))
     canonical, digest = _freeze_benchmark_points(str(points_path))
@@ -1656,13 +1670,14 @@ def test_formal_cell_retries_rejected_evidence_and_pre_staging_failures(tmp_path
             delivery = self.files["run.sh"].parent
             assert delivery != self.cell_dir
             assert delivery.stat().st_mode & 0o777 == 0o700
-            assert runner.shlex.quote(token) in self.files["run.sh"].read_text()
+            assert token not in self.files["run.sh"].read_text()
+            assert self._worker_environment["HF_TOKEN"] == token
             from collector.fpm_forward.slurm import SlurmCellRunner
 
             SlurmCellRunner.stage(self, pods, files)
             assert self.runtime_dir.parent == delivery
             assert not delivery.is_relative_to(self.cell_dir.parent.parent)
-            assert runner.shlex.quote(token) in (self.runtime_dir / "run.sh").read_text()
+            assert runner.shlex.quote(token) not in (self.runtime_dir / "run.sh").read_text()
             delivery_directories.append(delivery)
 
         def execute(self, pods):
@@ -1817,7 +1832,7 @@ def test_formal_cell_retries_rejected_evidence_and_pre_staging_failures(tmp_path
     if failure != "private_cleanup":
         expected.append(("tp4", "prefill"))
     assert executions == expected
-    assert "/__aisimulate_environment_reference__/HF_TOKEN/" in (cell_dir / "run.sh").read_text()
+    assert "export HF_TOKEN=" not in (cell_dir / "run.sh").read_text()
     if failure == "backend_markers":
         from collector.fpm_forward.config import archive_generator_overrides
 
@@ -1874,7 +1889,7 @@ def test_probe_keeps_credentials_out_of_launch_evidence_and_delivers_to_runtime(
                 # filesystem even when the login node's default tmp is local.
                 assert not self.runtime_dir.is_relative_to(output)
                 assert self.runtime_dir.parent.stat().st_mode & 0o777 == 0o700
-                assert runner.shlex.quote(token) in (self.runtime_dir / "run.sh").read_text()
+                assert runner.shlex.quote(token) not in (self.runtime_dir / "run.sh").read_text()
             self.staged_scripts = {path.name: path.read_text() for path in files if path.suffix == ".sh"}
             super().stage(pods, files)
 
@@ -1886,8 +1901,8 @@ def test_probe_keeps_credentials_out_of_launch_evidence_and_delivers_to_runtime(
                 "value_from_env": "HF_TOKEN",
                 "value_sha256": hashlib.sha256(token.encode()).hexdigest(),
             }
-            script = self.staged_scripts["run.sh"]
-            assert runner.shlex.quote(token) in script
+            assert all(runner.shlex.quote(token) not in script for script in self.staged_scripts.values())
+            assert self._worker_environment["HF_TOKEN"] == token
             delivered.append(self.cell.workload_kind)
             super().execute(pods)
             raw = self.output_dir / "raw" / pods[0]
@@ -2196,7 +2211,7 @@ def test_probe_sanitization_failure_persists_terminal_phase(tmp_path, monkeypatc
             if cleanup_fails and executions:
                 raise OSError("teardown denied")
 
-    def sanitize(directory, values, *, cell=None):
+    def sanitize(directory, values, *, cell=None, phase_dir=None):
         logs = Path(directory) / "logs"
         logs.mkdir(exist_ok=True)
         (logs / "unsafe.log").write_text("synthetic private diagnostic")
@@ -2774,38 +2789,187 @@ def test_kubernetes_probe_recovers_private_results_after_pod_deletion(tmp_path, 
     assert all(token.encode() not in path.read_bytes() for path in output.rglob("*") if path.is_file())
 
 
+@pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
+@pytest.mark.parametrize("retained", ["missing", "other_attempt"])
+def test_unavailable_probe_delivery_requires_a_matching_retained_observation(tmp_path, monkeypatch, executor, retained):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    if executor == "kubernetes":
+        launch["deployment"] = {"executor": executor, "image": launch["deployment"]["image"]}
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
+    output = tmp_path / "probe"
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    with monkeypatch.context() as scoped:
+
+        def unavailable(*args, **kwargs):
+            raise OSError("publication storage unavailable")
+
+        scoped.setattr(runtime_probe, "_publish_probe_diagnostics", unavailable)
+        assert runtime_probe.probe_runtime({"tp4": launch}, **kwargs)["status"] == "failed"
+    receipt = next(output.glob("attempts/*/*/*/" + private_inputs.RECEIPT))
+    phase_dir = receipt.parent
+    delivery = private_inputs.private_delivery_path(phase_dir)
+    original = next((delivery / "diagnostics/raw").rglob("synthetic-observation.json")).read_bytes()
+    shutil.rmtree(delivery)
+    public = phase_dir / "raw/node0/retained.json"
+    public.parent.mkdir(parents=True)
+    if retained == "other_attempt":
+        public.write_text(json.dumps({**json.loads(original), "attempt_id": "different"}))
+    result = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+    assert result["status"] == "failed" and "verified retained observation" in str(result)
+    assert receipt.exists() and executions == [("tp4", "prefill")]
+    public.write_bytes(original)
+    result = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+    assert result["status"] == "completed" and result["configurations"]["tp4"]["resumed"]
+    assert not receipt.exists() and executions == [("tp4", "prefill")]
+
+
+@pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
+def test_completed_probe_phase_commit_survives_final_index_interruption(tmp_path, monkeypatch, executor):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "aggregated"
+    if executor == "kubernetes":
+        launch["deployment"] = {"executor": executor, "image": launch["deployment"]["image"]}
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    output = tmp_path / "probe"
+    publish = runner._atomic_json
+
+    def interrupt(path, value):
+        if path.name == "observations.json" and value["configurations"]["tp4"]["attempts"][-1]["status"] == "completed":
+            raise KeyboardInterrupt
+        publish(path, value)
+
+    monkeypatch.setattr(runner, "_atomic_json", interrupt)
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    with pytest.raises(KeyboardInterrupt):
+        runtime_probe.probe_runtime({"tp4": launch}, **kwargs)
+    previous = json.loads((output / "observations.json").read_text())["configurations"]["tp4"]["attempts"][0]
+    assert previous["status"] == "running"
+    monkeypatch.setattr(runner, "_atomic_json", publish)
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: pytest.fail("already completed both phases"))
+    result = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+    assert result["status"] == "completed", result
+    assert result["configurations"]["tp4"]["attempt_id"] == previous["attempt_id"]
+    assert executions == [("tp4", "prefill"), ("tp4", "decode")]
+
+
+@pytest.mark.parametrize("executor", ["slurm", "kubernetes"])
+def test_probe_resume_preserves_unindexed_phase_render(tmp_path, monkeypatch, executor):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "aggregated"
+    if executor == "kubernetes":
+        launch["deployment"] = {"executor": executor, "image": launch["deployment"]["image"]}
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    output = tmp_path / "probe"
+    index_path = output / "observations.json"
+    before = []
+    publish = runner._atomic_json
+
+    def interrupt(path, value):
+        if path == index_path and not before and "decode" in value["configurations"]["tp4"]["attempts"][-1]["phases"]:
+            before.append(path.read_bytes())
+            raise KeyboardInterrupt
+        publish(path, value)
+
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    monkeypatch.setattr(runner, "_atomic_json", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        runtime_probe.probe_runtime({"tp4": launch}, **kwargs)
+    # Host loss bypasses finally. Decode was rendered; only prefill was indexed and run.
+    index_path.write_bytes(before[0])
+    previous = json.loads(before[0])["configurations"]["tp4"]["attempts"][0]
+    assert set(previous["phases"]) == {"prefill"} and executions == [("tp4", "prefill")]
+    orphan = next(output.glob("attempts/*/*/decode"))
+    assert (orphan / "generator-request.json").is_file()
+    (orphan / "partial-render.txt").write_text("partial")
+    monkeypatch.setattr(runner, "_atomic_json", publish)
+    result = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+    assert result["status"] == "completed"
+    assert result["configurations"]["tp4"]["attempt_id"] == previous["attempt_id"]
+    assert executions == [("tp4", "prefill"), ("tp4", "decode")]
+    assert not (orphan / "partial-render.txt").exists()
+    assert next(orphan.parent.glob(".decode-unindexed-*/partial-render.txt")).read_text() == "partial"
+
+
 @pytest.mark.parametrize("available", [True, False])
 def test_observer_cache_path_and_errors_are_projected_without_changing_measurements(tmp_path, available):
+    from collector.fpm_forward import runtime_probe
     from collector.fpm_forward.config import archive_generator_overrides
     from collector.fpm_forward.private_inputs import sanitize_recovered_diagnostics
+    from collector.fpm_forward.runtime_instrumentation import freeze_instrumentation, load_instrumentation
 
     cache = "/private/observer-cache"
-    raw = tmp_path / "raw" / "pod"
+    launch, manifest, _ = _inputs(tmp_path)
+    bundle = freeze_instrumentation(load_instrumentation(manifest), tmp_path / "attempt/instrumentation")
+    plan = runtime_probe.build_runtime_probe_plan("tp4", launch, bundle)
+    context = runtime_probe.launch_context(plan, plan.cells[0], configuration="tp4", attempt_id="attempt")
+    phase_dir = tmp_path / "attempt/prefill"
+    raw = phase_dir / "raw/pod"
     raw.mkdir(parents=True)
+    (phase_dir / runtime_probe.CONTEXT_FILENAME).write_text(json.dumps(context))
     path = raw / "runtime-observation-worker-dp0.json"
     sha = hashlib.sha256(b"source model config").hexdigest()
     measured = {"latency_us": 17.0, "worker": "17"}
-    launch = {"model_config": {"sha256": sha}, "revision": "17"}
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": "aisimulate-runtime-observation/v1",
-                "launch": launch,
-                "loaded_model_config": {"path": f"{cache}/config.json", "sha256": sha},
-                "cpu_affinity_observation": {"error": f"unreadable {cache}"},
-                "error": f"cannot load {cache}",
-                "capture_error": f"cannot capture {cache}",
-                "measurements": measured,
-            }
-        )
-    )
+    binding = {
+        **context["instrumentation_binding"],
+        **{name: context[name] for name in ("attempt_id", "configuration", "phase", "bundle_sha256")},
+        "status": "verified",
+        "pid": 1,
+        "hostname": "fixture",
+        "root": "/bundle",
+        "expected_bundle_sha256": bundle.sha256,
+        "files": bundle.files,
+        "classes": {"worker_class": bundle.manifest["worker_class"]},
+        "imports": {
+            "observer": {"file": "observer.py", "path": "/bundle/observer.py", "sha256": bundle.files["observer.py"]}
+        },
+    }
+    record = {
+        **context,
+        "kind": "worker",
+        "instrumentation_binding": binding,
+        "schema_version": "aisimulate-runtime-observation/v1",
+        "loaded_model_config": {"path": f"{cache}/config.json", "sha256": sha},
+        "cpu_affinity_observation": {"error": f"unreadable {cache}"},
+        "error": f"cannot load {cache}",
+        "capture_error": f"cannot capture {cache}",
+        "measurements": measured,
+    }
+    path.write_text(json.dumps(record))
+    untouched = raw / "bound-without-diagnostics.json"
+    original = json.dumps(
+        {
+            key: value
+            for key, value in record.items()
+            if key not in {"loaded_model_config", "cpu_affinity_observation", "error", "capture_error"}
+        },
+        indent=2,
+    ).encode()
+    untouched.write_bytes(original)
+    unverified = raw / "unbound.json"
+    unverified.write_text(json.dumps({**record, "bundle_sha256": "0" * 64, "value": cache}))
     overrides = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": "HF_HUB_CACHE", "value": cache}]}})
-    sanitize_recovered_diagnostics(tmp_path, overrides, environment={"HF_HUB_CACHE": cache} if available else {})
+    sanitize_recovered_diagnostics(phase_dir, overrides, environment={"HF_HUB_CACHE": cache} if available else {})
+    if available:
+        assert json.loads(unverified.read_text())["value"] == "<redacted>"
+    else:
+        assert not unverified.exists()
     payload = json.loads(path.read_bytes())
     assert cache not in path.read_text() and "<redacted>" in payload["loaded_model_config"]["path"]
     assert "<redacted>" in payload["error"] and "<redacted>" in payload["cpu_affinity_observation"]["error"]
-    assert payload["loaded_model_config"]["sha256"] == sha and payload["launch"] == launch
+    assert payload["loaded_model_config"]["sha256"] == sha and payload["launch"] == context["launch"]
     assert payload["measurements"] == measured
+    assert untouched.read_bytes() == original
 
 
 def test_slurm_publication_index_failure_still_tears_down_worker(tmp_path, monkeypatch):

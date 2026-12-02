@@ -2432,6 +2432,7 @@ impl PyForwardPassPerfModel {
             backend: legacy.backend,
             worker_type,
             backend_version: request.backend_version,
+            fpm_checkpoint_source: None,
             fpm_profile: request
                 .fpm_profile
                 .as_deref()

@@ -357,6 +357,9 @@ pub struct ForwardPassPerfModelConfig {
     /// Full independent model identity, precision and resource profile.
     #[serde(default)]
     pub fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Resolved profile checkpoint: the exact Hub repository or an absolute local directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fpm_checkpoint_source: Option<String>,
 
     /// `tp`, `pp`, `attention_dp`, `moe_tp_size` and `moe_ep_size` hold
     /// [`UNKNOWN_SIZE`] for a fact recorded as `"unknown"`.
@@ -508,6 +511,7 @@ impl ForwardPassPerfModelConfig {
             worker_type,
             backend_version: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             tp: 1,
             pp: 1,
             attention_dp: 1,
@@ -690,7 +694,10 @@ impl ForwardPassPerfModelConfig {
             }
             #[cfg(feature = "python")]
             {
-                let facts = crate::py::validate_forward_pass_profile(&self, None)?;
+                let facts = crate::py::validate_forward_pass_profile(
+                    &self,
+                    self.fpm_checkpoint_source.as_deref(),
+                )?;
                 if self.estimation_mode == EstimationMode::FpmInterpolation
                     && self.estimator_config.fpm_interpolation.method
                         == super::FpmInterpolationMethod::Sol
@@ -699,6 +706,7 @@ impl ForwardPassPerfModelConfig {
                         return Err(invalid_config(&reason));
                     }
                 }
+                self.fpm_checkpoint_source = Some(facts.source.clone());
                 self.fpm_profile = Some(facts.profile);
                 self.gemm_quant_mode = Some(facts.gemm_quant_mode);
                 self.moe_quant_mode = Some(facts.moe_quant_mode);
@@ -772,6 +780,9 @@ impl ForwardPassPerfModelConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
+        if self.fpm_checkpoint_source.is_some() && self.fpm_profile.is_none() {
+            return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
+        }
         crate::perfmodel::execution_profile::validate_config(self)?;
         if self.estimator_config.state_snapshot.is_some()
             && (self.estimation_mode == EstimationMode::Auto

@@ -513,6 +513,7 @@ def _run_command(
     *,
     check: bool = True,
     timeout: int | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     scope = getattr(_COMMAND_SCOPE, "current", None)
     if scope is not None:
@@ -521,6 +522,7 @@ def _run_command(
     try:
         process = subprocess.Popen(
             args,
+            stdin=subprocess.PIPE if stdin_text is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -531,7 +533,7 @@ def _run_command(
             _ACTIVE_COMMANDS.add(process)
         if scope is not None and scope.register(process):
             raise _CommandCancelled("FPM execution was cancelled during command launch")
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = process.communicate(input=stdin_text, timeout=timeout)
     except BaseException as error:
         if process is not None:
             try:
@@ -544,7 +546,7 @@ def _run_command(
         if process is not None:
             with _ACTIVE_COMMANDS_LOCK:
                 _ACTIVE_COMMANDS.discard(process)
-            for stream in (process.stdout, process.stderr):
+            for stream in (getattr(process, "stdin", None), process.stdout, process.stderr):
                 if stream is not None:
                     stream.close()
         if scope is not None:
@@ -644,10 +646,12 @@ class KubernetesCellRunner:
             return resources
         return [(self.kind, self.name, self.namespace)]
 
-    def _kubectl(self, *args: str, check: bool = True, timeout: int | None = None):
-        return _run_command([*self.kubectl, *args], check=check, timeout=timeout)
+    def _kubectl(self, *args: str, check: bool = True, timeout: int | None = None, stdin_text: str | None = None):
+        return _run_command([*self.kubectl, *args], check=check, timeout=timeout, stdin_text=stdin_text)
 
-    def _exec_checked(self, pod: str, command: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    def _exec_checked(
+        self, pod: str, command: list[str], *, timeout: int, worker_environment: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         """Run a pod command without trusting the local kubectl wrapper's exit code.
 
         ``tsh kubectl exec`` can return zero after printing a non-zero remote
@@ -655,10 +659,12 @@ class KubernetesCellRunner:
         staging and benchmark failures remain fail-closed.
         """
 
-        remote_command = shlex.join(command)
+        wrapped, stdin_args = _worker_command(command, worker_environment)
+        remote_command = shlex.join(wrapped)
         script = f"{remote_command}; rc=$?; printf '\\n{REMOTE_EXIT_MARKER}%s\\n' \"$rc\"; exit 0"
         completed = self._kubectl(
             "exec",
+            *(["-i"] if stdin_args else []),
             "-n",
             self.namespace,
             pod,
@@ -668,6 +674,7 @@ class KubernetesCellRunner:
             script,
             check=False,
             timeout=timeout,
+            **stdin_args,
         )
         matches = re.findall(rf"{re.escape(REMOTE_EXIT_MARKER)}(\d+)", completed.stdout + completed.stderr)
         remote_exit = int(matches[-1]) if matches else None
@@ -869,7 +876,8 @@ class KubernetesCellRunner:
                 ],
                 timeout=60,
             )
-            self._exec_checked(pod, command, timeout=60)
+            delivery = getattr(self, "_worker_environment", None)
+            self._exec_checked(pod, command, timeout=60, **({"worker_environment": delivery} if delivery else {}))
 
     def _remote_result_manifest(self, pod: str) -> dict[str, dict[str, int | str]]:
         script = (
@@ -894,10 +902,12 @@ class KubernetesCellRunner:
         return payload
 
     def _run_pod(self, pod: str, timeout_seconds: int) -> tuple[str, subprocess.CompletedProcess[str]]:
+        delivery = getattr(self, "_worker_environment", None)
         completed = self._exec_checked(
             pod,
             ["bash", f"{REMOTE_WORKDIR}/fpm_exec.sh"],
             timeout=timeout_seconds,
+            **({"worker_environment": delivery} if delivery else {}),
         )
         return pod, completed
 
@@ -1103,7 +1113,9 @@ class KubernetesCellRunner:
 
             if not staged_manifest:
                 return
-            redact_diagnostics(Path(temporary), values, cell=getattr(self, "_diagnostic_cell", None))
+            redact_diagnostics(
+                Path(temporary), values, cell=getattr(self, "_diagnostic_cell", None), phase_dir=self.cell_dir
+            )
             # The private staging and output filesystems can differ. Publish
             # already sanitized files atomically from the output filesystem;
             # an interrupted copy cannot leave a partial file in the pod tree.
@@ -1396,7 +1408,7 @@ def _cell_generator_overrides(
     if (
         k31_native_state
         and points is not None
-        and any(point["total_kv_read_tokens"] != 0 for point in json.loads(points[0])["prefill"])
+        and any(point["total_kv_read_tokens"] != 0 for point in json.loads(points[0]).get("prefill", []))
     ):
         raise ValueError("K3.1 mamba none prefill requires total_kv_read_tokens=0 in every explicit point")
     enforce_eager = bool(getattr(plan.options, "enforce_eager", False))
@@ -1982,6 +1994,16 @@ def _configured_sampling_metadata(
     return payload
 
 
+def _worker_command(command: list[str], environment: dict[str, str] | None):
+    """Deliver the private environment over the command's stdin for the lifetime of this worker."""
+    if not environment:
+        return command, {}
+    bootstrap = (
+        "import json,os,sys; env={**os.environ, **json.load(sys.stdin)}; os.execvpe(sys.argv[1], sys.argv[1:], env)"
+    )
+    return ["python3", "-I", "-S", "-c", bootstrap, *command], {"stdin_text": json.dumps(environment)}
+
+
 def _write_runtime_environment(cell_dir: Path, overrides: dict[str, Any]) -> None:
     # Preparation, version detection and the engine must see identical caller
     # inputs, including package discovery controls such as PYTHONUSERBASE.
@@ -2002,6 +2024,7 @@ def _render_cell(
     *,
     smoke: bool = False,
     resolve_environment: bool = True,
+    worker_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if getattr(plan, "backend", "vllm") == "sglang":
         # The Generator's FPM target renders Dynamo vLLM cells only. The SGLang builder asks this function for the
@@ -2014,23 +2037,23 @@ def _render_cell(
             cell_dir,
             generator_overrides,
             smoke=smoke,
-            render_vllm_cell=partial(_render_cell, resolve_environment=resolve_environment),
+            render_vllm_cell=partial(
+                _render_cell, resolve_environment=resolve_environment, worker_environment=worker_environment
+            ),
         )
     from aisim.generator.api import generate_from_request
     from aisim.generator.naive import build_naive_generator_params
     from aisim.generator.request import from_legacy_params
 
+    archive = archive_generator_overrides(generator_overrides)
+    references = {item["name"]: item for item in archive["K8sConfig"]["extra_env"] if "value_from_env" in item}
     rendering = (
-        resolve_archived_generator_overrides(generator_overrides)
-        if resolve_environment
-        else archive_generator_overrides(generator_overrides)
+        resolve_archived_generator_overrides(generator_overrides) if resolve_environment else copy.deepcopy(archive)
     )
-    references = {}
     if not resolve_environment:
         for item in rendering["K8sConfig"]["extra_env"]:
             if "value_from_env" in item:
                 name = item["name"]
-                references[name] = copy.deepcopy(item)
                 item.clear()
                 item.update(
                     name=name, value=f"/__aisimulate_environment_reference__/{name}/{references[name]['value_sha256']}"
@@ -2041,6 +2064,13 @@ def _render_cell(
         rendering,
         smoke=smoke,
     )
+    # Private entries are omitted before generating any Pod, script or
+    # staged file. Keep the effective values (including adapter PYTHONPATH)
+    # solely for the already-verified worker process.
+    entries = overrides["K8sConfig"]["extra_env"]
+    if worker_environment is not None and resolve_environment:
+        worker_environment.update({item["name"]: item["value"] for item in entries if item["name"] in references})
+    overrides["K8sConfig"]["extra_env"] = [item for item in entries if item["name"] not in references]
     # A Dynamo release is provenance, not collection compatibility or template
     # intent. Strip it before schema defaults can derive an image/backend from it.
     overrides.pop("generator_dynamo_version", None)
@@ -2078,12 +2108,13 @@ def _render_cell(
     if errors:
         raise ValueError(f"invalid GeneratorRequest for {cell.cell_id}: {errors}")
     artifacts = generate_from_request(request, output_dir=str(cell_dir))
-    # Scripts deliver concrete environment values to the worker. Retained
-    # request evidence uses digest-bound inputs, like the campaign archive.
+    # Both renderings retain the same digest-bound launch evidence.
     archived = archive_generator_overrides(params)
-    archived["K8sConfig"]["extra_env"] = [
-        references.get(item["name"], item) for item in archived["K8sConfig"]["extra_env"]
-    ]
+    if references:
+        archived_entries = {item["name"]: item for item in archived["K8sConfig"]["extra_env"]}
+        archived_entries.update(references)
+        ordered = [archived_entries.pop(item["name"]) for item in entries]
+        archived["K8sConfig"]["extra_env"] = [*ordered, *archived_entries.values()]
     _atomic_json(cell_dir / "generator-request.json", archived)
     _write_runtime_environment(cell_dir, overrides)
     return artifacts
@@ -2224,19 +2255,22 @@ def _cell_runner(plan: FPMCollectionPlan, cell: FPMCell, manifest: Path, cell_di
     return KubernetesCellRunner(manifest, cell_dir)
 
 
-def _publish_slurm_results(delivery, cell_dir, cell, generator_overrides, campaign_root):
+def _publish_slurm_results(delivery, cell_dir, cell, generator_overrides, campaign_root, *, publish_snapshot=None):
     source = delivery / "diagnostics"
     if source.exists():
         publish_private_diagnostics(
             source,
             cell_dir,
-            lambda snapshot: sanitize_recovered_diagnostics(snapshot, generator_overrides, cell=cell),
+            lambda snapshot: sanitize_recovered_diagnostics(
+                snapshot, generator_overrides, cell=cell, phase_dir=cell_dir
+            ),
             campaign_root=campaign_root,
             runtime_dir=delivery / "slurm-runtime",
+            publish_snapshot=publish_snapshot,
         )
 
 
-def _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, campaign_root):
+def _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, campaign_root, *, publish_snapshot=None):
     delivery = private_delivery_path(cell_dir)
     resource = _cell_runner(plan, cell, cell_dir / FPM_MANIFEST_FILENAME, cell_dir)
     if delivery is not None and (delivery / "diagnostics").is_dir():
@@ -2247,7 +2281,9 @@ def _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, campaign_ro
         resource._private_values = None
     resource.cleanup()
     if delivery is not None:
-        _publish_slurm_results(delivery, cell_dir, cell, generator_overrides, campaign_root)
+        _publish_slurm_results(
+            delivery, cell_dir, cell, generator_overrides, campaign_root, publish_snapshot=publish_snapshot
+        )
     reclaim_delivery(cell_dir)
 
 
@@ -2978,7 +3014,15 @@ def _run_collection_impl(
                     Path(artifact_root), cell_dir, getattr(plan.options, "executor", "kubernetes")
                 )
                 worker_dir = Path(delivery_directory.name)
-            _render_cell(plan, cell, worker_dir, generator_overrides, smoke=smoke)
+            worker_environment = {}
+            _render_cell(
+                plan,
+                cell,
+                worker_dir,
+                generator_overrides,
+                smoke=smoke,
+                **({"worker_environment": worker_environment} if private_delivery else {}),
+            )
             manifest = worker_dir / FPM_MANIFEST_FILENAME
             run_script = worker_dir / FPM_RUN_SCRIPT_FILENAME
             env_script = worker_dir / FPM_ENV_FILENAME
@@ -2997,6 +3041,7 @@ def _run_collection_impl(
                 execute_options["timeout_seconds"] = max(4 * 3600, gate_wait_seconds(env_script.read_text()) + 3600)
             resource = _cell_runner(plan, cell, manifest, cell_dir)
             resource._private_values = sensitive_values
+            resource._worker_environment = worker_environment
             resource._diagnostic_cell = cell
             resource._campaign_root = Path(artifact_root)
             if private_delivery and getattr(plan.options, "executor", "kubernetes") == "slurm":

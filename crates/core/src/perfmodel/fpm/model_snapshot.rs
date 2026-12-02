@@ -296,6 +296,9 @@ pub(crate) fn relocate_snapshot_inputs(
     {
         config.fpm_profile = identity.fpm_profile;
     }
+    if config.fpm_checkpoint_source.is_none() {
+        config.fpm_checkpoint_source = identity.fpm_checkpoint_source;
+    }
     let saved = identity.estimator_config;
     match manifest.kind {
         StateSnapshotKind::Native => {
@@ -369,6 +372,11 @@ fn check_identity(
     let packed = manifest.native.as_ref().is_some_and(|native| native.packed);
     let expected = match rebased_identity(manifest, root)? {
         Some(mut identity) => {
+            // Old manifests recorded only the model label and revision. Their first restore
+            // uses ordinary source selection; a newly saved snapshot pins that choice.
+            if identity.fpm_checkpoint_source.is_none() {
+                identity.fpm_checkpoint_source = base.fpm_checkpoint_source.clone();
+            }
             if !packed {
                 identity.systems_paths = base.systems_paths.clone();
             }

@@ -80,9 +80,41 @@ def is_native_result(path: Path) -> bool:
     )
 
 
-def _observation_envelope(payload):
-    # External observer bundles choose the filename and bind the original bytes.
-    return isinstance(payload, dict) and payload.get("schema_version") == OBSERVATION_SCHEMA
+def _bound_observation(payload, phase_dir):
+    if not isinstance(payload, dict) or payload.get("schema_version") != OBSERVATION_SCHEMA:
+        return False
+    if not isinstance(payload.get("instrumentation_binding"), dict) or payload.get("kind") not in {
+        "worker",
+        "scheduler",
+    }:
+        return False
+    from .runtime_instrumentation import load_instrumentation, read_json
+    from .runtime_observations import _validate_import_binding
+    from .runtime_probe import CONTEXT_FILENAME
+
+    # The phase directory contains collector-owned launch inputs. Worker JSON
+    # can describe a binding but cannot choose the trusted manifest or launch.
+    try:
+        context = read_json(phase_dir / CONTEXT_FILENAME)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", context["attempt_id"]):
+            return False
+        if any(
+            payload.get(key) != context[key]
+            for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
+        ) or any(payload.get(key) != context[key] for key in ("cell_id", "collector_attempt_id") if key in context):
+            return False
+        folder = (
+            phase_dir.parent.parent / "runtime-observations" / context["attempt_id"]
+            if "collector_attempt_id" in context
+            else phase_dir.parent
+        )
+        bundle = load_instrumentation(folder / "instrumentation" / "manifest.json")
+        if context["bundle_sha256"] != bundle.sha256:
+            return False
+        _validate_import_binding(payload, context["instrumentation_binding"], bundle)
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _sanitize_observation(path, payload, values, update):
@@ -121,7 +153,7 @@ def _sanitize_observation(path, payload, values, update):
             update(path, content)
 
 
-def redact_diagnostics(directory, values, *, cell=None, update=None):
+def redact_diagnostics(directory, values, *, cell=None, update=None, phase_dir=None):
     """Sanitize retained text after exact transport verification, before archival."""
     if not values:
         return
@@ -152,7 +184,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                     except ValueError:
                         pass  # Preserve malformed diagnostic text, with secrets removed.
                     else:
-                        if name == "raw" and _observation_envelope(payload):
+                        if name == "raw" and _bound_observation(payload, phase_dir or Path(directory)):
                             _sanitize_observation(path, payload, values, update)
                             continue
                         markers = {}
@@ -243,7 +275,7 @@ def reclaim_delivery(cell_dir, *, update=None, keep_receipt=False):
         update(receipt, None)
 
 
-def discard_diagnostics(directory, *, keep=(), update=None):
+def discard_diagnostics(directory, *, keep=(), update=None, phase_dir=None):
     """Remove logs and config dumps that could not be sanitized."""
     for name in ("raw", "logs"):
         root = Path(directory) / name
@@ -259,7 +291,7 @@ def discard_diagnostics(directory, *, keep=(), update=None):
                     except (OSError, ValueError):
                         pass
                     else:
-                        if _observation_envelope(payload):
+                        if _bound_observation(payload, phase_dir or Path(directory)):
                             _sanitize_observation(path, payload, None, update)
                             continue
             if update is None:
@@ -268,7 +300,7 @@ def discard_diagnostics(directory, *, keep=(), update=None):
                 update(path, None)
 
 
-def sanitize_recovered_diagnostics(directory, overrides, *, cell=None, environment=None, update=None):
+def sanitize_recovered_diagnostics(directory, overrides, *, cell=None, environment=None, update=None, phase_dir=None):
     """Retain diagnostics only when all redaction values match their saved digests."""
     try:
         values = private_values(overrides, verify=True, environment=environment)
@@ -288,9 +320,9 @@ def sanitize_recovered_diagnostics(directory, overrides, *, cell=None, environme
                     update(path, (json.dumps(projection, indent=2, sort_keys=True) + "\n").encode())
                 retained.add(path)
         finally:
-            discard_diagnostics(directory, keep=retained, update=update)
+            discard_diagnostics(directory, keep=retained, update=update, phase_dir=phase_dir)
     else:
-        redact_diagnostics(directory, values, cell=cell, update=update)
+        redact_diagnostics(directory, values, cell=cell, update=update, phase_dir=phase_dir)
 
 
 class PrivateDelivery:
@@ -355,7 +387,13 @@ def private_temporary_directory(campaign, *, prefix):
 
 
 def publish_private_diagnostics(
-    source: Path, phase_dir: Path, sanitize, *, campaign_root: Path, runtime_dir: Path | None = None
+    source: Path,
+    phase_dir: Path,
+    sanitize,
+    *,
+    campaign_root: Path,
+    runtime_dir: Path | None = None,
+    publish_snapshot=None,
 ):
     """Snapshot privately, sanitize completely, then publish only sanitized bytes.
 
@@ -392,7 +430,10 @@ def publish_private_diagnostics(
         if runtime_dir is not None:
             copy_files(runtime_dir, snapshot / "logs" / "slurm-runtime", inputs=runtime_dir.parent)
         sanitize(snapshot)
-        copy_files(snapshot, phase_dir)
+        if publish_snapshot is None:
+            copy_files(snapshot, phase_dir)
+        else:
+            publish_snapshot(snapshot)
 
 
 def delivery_directory(campaign, cell_dir, executor):

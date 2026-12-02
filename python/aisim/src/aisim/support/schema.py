@@ -228,10 +228,6 @@ class FPMDeployment(StrictModel):
     @field_validator("extra_env")
     @classmethod
     def _environment(cls, values: list[dict[str, str]] | None) -> list[dict[str, str]] | None:
-        if values and any("value_from_env" in item for item in values):
-            from collector.fpm_forward.config import archive_generator_overrides
-
-            archive_generator_overrides({"K8sConfig": {"extra_env": values}})
         names = set()
         for item in values or ():
             if item.get("name") == "PYTHONHOME":
@@ -244,6 +240,10 @@ class FPMDeployment(StrictModel):
             ):
                 raise ValueError("extra_env requires unique literal {name, value} environment entries")
             names.add(item["name"])
+        if values:
+            from collector.fpm_forward.config import archive_generator_overrides
+
+            archive_generator_overrides({"K8sConfig": {"extra_env": values}})
         return values
 
     @model_validator(mode="after")

@@ -2114,7 +2114,10 @@ def test_failed_checkpoint_never_recovers_a_wrong_runtime_configuration(campaign
     assert len(calls) == 1
 
 
-def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, tmp_path, monkeypatch):
+@pytest.mark.parametrize("receipt_unlinked", [True, False])
+def test_repeatability_recovers_private_slurm_results_after_host_loss(
+    campaign, tmp_path, monkeypatch, receipt_unlinked
+):
     from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
 
     monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
@@ -2123,6 +2126,7 @@ def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, 
     cell_id = campaign[0].cells[0].cell_id
     monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
     private = []
+    initial_report = []
 
     def interrupt_first_sample(plan, **kwargs):
         result = collect(plan, **kwargs)
@@ -2132,15 +2136,52 @@ def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, 
             (delivery / "diagnostics").mkdir()
             (cell_dir / "raw").rename(delivery / "diagnostics" / "raw")
             private.append(delivery)
+            initial_report.append(report_path.read_bytes())
             raise SystemExit("stopped before the first public measurement copy")
         return result
 
     monkeypatch.setattr(repeatability, "run_collection", interrupt_first_sample)
     args = _args(campaign, tmp_path)
+    report_path = args["output_dir"] / repeatability.REPORT_FILENAME
     with pytest.raises(SystemExit):
         repeatability.run_repeatability(**args)
+    initial_attempt = json.loads(initial_report[0])["samples"][cell_id][0]["attempts"][0]
+    assert initial_attempt["status"] == "running" and "files" not in initial_attempt
+    report_path.write_bytes(initial_report[0])
     expected = {p.name: p.read_bytes() for p in private[0].glob("diagnostics/raw/pod/benchmark*.json")}
     assert expected and private[0].is_dir()
+    # Capture the last durable journal while cleanup removes the receipt.
+    # Restore that durable report to model loss before Python's finally saved it.
+    durable = []
+    reclaim = runner.reclaim_delivery
+
+    def stop_during_reclaim(directory):
+        durable.append(report_path.read_bytes())
+        if receipt_unlinked:
+            reclaim(directory)
+        else:
+            shutil.rmtree(private[0])
+        raise SystemExit("host stopped during reclamation")
+
+    monkeypatch.setattr(runner, "reclaim_delivery", stop_during_reclaim)
+    with pytest.raises(SystemExit, match="during reclamation"):
+        repeatability.run_repeatability(**args, resume=True)
+    assert b'"pending_sweep"' in durable[0]
+    report_path.write_bytes(durable[0])
+    for filename in ("collection-plan.json", next(iter(expected))):
+        unrelated = next((args["output_dir"] / "samples").rglob(filename))
+        original = unrelated.read_bytes()
+        unrelated.write_bytes(original + b" ")
+        with pytest.raises(ValueError, match="files changed"):
+            repeatability.run_repeatability(**args, resume=True)
+        unrelated.write_bytes(original)
+    retained = next((args["output_dir"] / "samples").rglob(next(iter(expected))))
+    original = retained.read_bytes()
+    retained.unlink()
+    with pytest.raises(ValueError, match="journaled results"):
+        repeatability.run_repeatability(**args, resume=True)
+    retained.write_bytes(original)
+    monkeypatch.setattr(runner, "reclaim_delivery", reclaim)
     resumed = repeatability.run_repeatability(**args, resume=True)
     first = resumed["samples"][cell_id][0]["attempts"][0]
     assert first["status"] == "passed" and first["evidence"]["attempt_id"] == "independent-1"

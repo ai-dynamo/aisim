@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import tempfile
 from collections import Counter
@@ -75,7 +76,11 @@ class _IncompleteSample(ValueError):
 
 
 def load_repeatability_deployment(
-    source_campaign_dir: str | Path, *, resolve_environment: bool = False, saved_plan: dict | None = None
+    source_campaign_dir: str | Path,
+    *,
+    resolve_environment: bool = False,
+    saved_plan: dict | None = None,
+    saved_overrides: bytes | None = None,
 ) -> dict[str, Any]:
     """Load the archived effective deployment inputs and verify their plan hash."""
     root = Path(source_campaign_dir).expanduser().resolve()
@@ -85,7 +90,7 @@ def load_repeatability_deployment(
             "source campaign lacks archived generator-overrides.json; supply the original explicit "
             "deployment inputs and verify their generator_config_sha256, or collect a new source campaign"
         )
-    overrides = json.loads(path.read_text())
+    overrides = json.loads(path.read_bytes() if saved_overrides is None else saved_overrides)
     saved = json.loads((root / "collection-plan.json").read_text()) if saved_plan is None else saved_plan
     validate_saved_plan(saved)
     if not isinstance(overrides, dict):
@@ -701,6 +706,82 @@ def _reconcile_diagnostic(attempt, files, cell_path):
     del attempt["pending_diagnostic"]
 
 
+def _verify_sweep(attempt, files, cell_path):
+    pending = attempt["pending_sweep"]
+    saved = attempt["files"]
+    if attempt.get("evidence"):
+        raise ValueError("unexpected sweep of a frozen repeatability sample")
+    for name in (files.keys() | saved.keys()) - pending.keys():
+        if files.get(name) != saved.get(name):
+            raise ValueError("repeatability attempt files changed outside the journaled Slurm sweep")
+    for name, after in pending.items():
+        relative = Path(name).relative_to(cell_path)
+        before = saved.get(name)
+        if relative == Path(RECEIPT):
+            allowed = before is not None and after is None
+        else:
+            result = len(relative.parts) >= 2 and relative.parts[0] in {"raw", "logs"}
+            allowed = after is not None and (result or relative == Path("slurm-cpu-allocation.json"))
+            if result and relative.parts[0] == "raw" and is_native_result(relative) and before not in (None, after):
+                allowed = False
+        if not allowed or ".." in relative.parts or files.get(name) not in (before, after):
+            raise ValueError("repeatability attempt files changed outside the journaled Slurm sweep")
+
+
+def _reconcile_sweep(attempt, files, cell_path, *, directory=None):
+    if "pending_sweep" not in attempt:
+        return
+    _verify_sweep(attempt, files, cell_path)
+    receipt = str(cell_path / RECEIPT)
+    remaining = private_delivery_path(directory / cell_path) if directory is not None and receipt in files else None
+    if receipt not in files or (remaining is not None and not remaining.exists()):
+        # Teardown precedes the saved journal. Once reclamation removed the
+        # private directory, every public result must already match its final digest.
+        if any(files.get(name) != after for name, after in attempt["pending_sweep"].items() if name != receipt):
+            raise ValueError("repeatability Slurm delivery disappeared before all journaled results were retained")
+        if remaining is not None:
+            reclaim_delivery(directory / cell_path)
+            del files[receipt]
+    attempt["files"] = files
+    if receipt not in files:
+        del attempt["pending_sweep"]
+
+
+def _sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt):
+    cell_path = cell_root.relative_to(directory)
+
+    def publish(snapshot):
+        files = _file_manifest(directory)
+        if attempt.get("files", files) != files:
+            raise ValueError("repeatability attempt files changed before Slurm sweep")
+        attempt["files"] = files
+        after = {str(cell_path / name): digest for name, digest in _file_manifest(snapshot).items()}
+        after[str(cell_path / RECEIPT)] = None
+        if attempt.get("pending_sweep", after) != after:
+            raise ValueError("repeatability Slurm results changed after their sweep was journaled")
+        attempt["pending_sweep"] = after
+        # Check every proposed mutation before journaling. A previous native
+        # measurement may be verified, but cannot be silently replaced.
+        _verify_sweep(attempt, files, cell_path)
+        _atomic_json(root / REPORT_FILENAME, report)
+        # Stage outside the sample, on its filesystem, so every public file
+        # matches either its recorded preimage or its verified final digest.
+        with tempfile.TemporaryDirectory(dir=root) as staging:
+            temporary = Path(staging) / "file"
+            for name, digest in after.items():
+                if digest is not None and files.get(name) != digest:
+                    destination = directory / name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(snapshot / destination.relative_to(cell_root), temporary)
+                    os.replace(temporary, destination)
+
+    try:
+        _sweep_slurm_delivery(plan, cell, cell_root, overrides, root, publish_snapshot=publish)
+    finally:
+        _reconcile_sweep(attempt, _file_manifest(directory), cell_path)
+        _save_report(root, report)
+
+
 def _retry_sample_postprocessing(plan, selected, directory, attempt, generator_overrides, root, report):
     """Validate salvaged artifacts without relaunching or rewriting their checkpoint."""
     recovery = {"status": "running"}
@@ -1150,6 +1231,7 @@ def _validate_saved_samples(source, frozen, report, root):
                 if attempt.get("files") is not None:
                     files = _file_manifest(directory)
                     cell_path = Path("artifacts") / plan.sha256[:16] / "cells" / cell["cell_id"]
+                    _reconcile_sweep(attempt, files, cell_path, directory=directory)
                     _reconcile_diagnostic(attempt, files, cell_path)
                     if files != attempt["files"]:
                         raise ValueError("repeatability attempt files changed")
@@ -1279,11 +1361,9 @@ def run_repeatability(
                     if delivery is not None and (delivery / "diagnostics").is_dir():
                         # Host loss can precede the first public copy. Preserve the
                         # completed observation before considering a replacement.
-                        try:
-                            _sweep_slurm_delivery(plan, plan.cells[0], private_cell, generator_overrides, root)
-                        finally:
-                            previous["files"] = _file_manifest(previous_dir)
-                            _save_report(root, report)
+                        _sweep_sample(
+                            plan, plan.cells[0], previous_dir, private_cell, generator_overrides, root, report, previous
+                        )
                     try:
                         _record_sample_evidence(plan, selected, previous_dir, frozen, report, previous)
                     except (FileNotFoundError, _IncompleteSample):

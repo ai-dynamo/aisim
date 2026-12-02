@@ -270,6 +270,25 @@ def _validate_forward_pass_profile(config_json: str, source: str | None = None) 
     # so eligibility, graph sidecars and replay all use the same Hub commit.
     if source is None:
         source = _resolved_model_source(profile.model)
+    else:
+        # A saved Hub repository must match the profile exactly. For local sources
+        # a relative model keeps its original directory even after changing cwd.
+        model_path = Path(profile.model).expanduser()
+        saved_path = Path(source)
+        if saved_path.is_absolute():
+            matches = (
+                saved_path == model_path
+                if model_path.is_absolute()
+                else not model_path.parts or saved_path.parts[-len(model_path.parts) :] == model_path.parts
+            )
+        else:
+            matches = (
+                source == profile.model
+                and not model_path.is_absolute()
+                and not profile.model.startswith(("./", "../", "~"))
+            )
+        if not matches:
+            raise ValueError(f"fpm_checkpoint_source {source!r} does not match profile model {profile.model!r}")
     revision = _revision_for_resolved_source(source, profile.model_revision)
     profile = profile.model_copy(update={"model_revision": revision})
     version = config.get("backend_version")

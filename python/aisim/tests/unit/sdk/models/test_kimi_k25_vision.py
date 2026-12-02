@@ -500,6 +500,27 @@ def test_kimi_processor_preserves_native_and_shared_legacy_side_limits(processor
     assert enc.max_patches_per_side == expected_side
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_mixed_kimi_legacy_side_limit_and_sidecar_merge_width(conflict):
+    from aisim_core.sdk.utils import _kimi_processor_limits
+
+    vision = {"patch_size": 14, "merge_kernel_size": [4, 4]}
+    processor = {
+        "media_proc_cfg": {"in_patch_limit": 8192},
+        "patch_limit_on_one_side": 384,
+        "merge_size": 4,
+        "video_processor": {"merge_size": 4},
+    }
+    if conflict:
+        processor["media_proc_cfg"]["patch_limit_on_one_side"] = 512
+        with pytest.raises(ValueError, match="conflicting explicit image side limits"):
+            _kimi_processor_limits(processor, vision)
+    else:
+        limits = _kimi_processor_limits(processor, vision)
+        assert limits["max_patches_per_side"] == 384
+        assert limits["image_max_patches"] == 8192
+
+
 @pytest.mark.parametrize(
     "processor",
     [

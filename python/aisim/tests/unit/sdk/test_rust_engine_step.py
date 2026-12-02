@@ -1100,11 +1100,13 @@ def test_forward_pass_config_preserves_existing_positional_arguments(tmp_path: P
         "wideep_num_slots": 64,
     }
     config = ForwardPassPerfModelConfig(*legacy_fields.values())
+    assert "fpm_checkpoint_source" not in config.to_dict(resolve_systems_paths=False)
     assert vars(config) == {
         **legacy_fields,
         "afd_routing_location": None,
         "afd_pool_role": None,
         "fpm_profile": None,
+        "fpm_checkpoint_source": None,
         "dcp": None,
         "fpm_fmha_quant_mode": None,
         "moe_kernel_source": None,
@@ -1120,6 +1122,7 @@ def test_forward_pass_config_preserves_existing_positional_arguments(tmp_path: P
         "afd_routing_location": None,
         "afd_pool_role": None,
         "fpm_profile": None,
+        "fpm_checkpoint_source": None,
         "dcp": None,
         "fpm_fmha_quant_mode": None,
         "moe_kernel_source": source,

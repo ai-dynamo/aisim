@@ -1094,6 +1094,7 @@ def import_observations(
 
 
 def run_runtime_command(args: argparse.Namespace) -> int:
+    from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
     from collector.fpm_forward.runtime_probe import normalize_probe_launch, probe_runtime
 
     from .checkpoint import _load, _target, save_checkpoint
@@ -1111,6 +1112,12 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     overrides = {key: getattr(args, key) for key in FPMDeployment.model_fields if getattr(args, key, None) is not None}
     launches, failed, private_environment, detected = {}, {}, {}, {}
     deferred_detection = set()
+    frozen_launches = {}
+    if args.execute and args.resume and (output / "probe-plan.json").is_file():
+        frozen = read_json(contained_file(output, "probe-plan.json"))
+        if frozen.get("schema_version") != "aisimulate-runtime-probe-plan/v1":
+            raise ValueError("unsupported saved runtime probe plan")
+        frozen_launches = _object(frozen.get("configurations"), "saved probe configurations")
 
     def detect_version(name, launch):
         from collector.fpm_forward.config import resolve_archived_generator_overrides
@@ -1142,19 +1149,22 @@ def run_runtime_command(args: argparse.Namespace) -> int:
             if args.execute and launches[name]["identity"].get("runtime_framework_version") is None:
                 from collector.fpm_forward.bundled_instrumentation import bundled_instrumentation
 
-                if (
-                    args.resume
-                    and (output / "probe-plan.json").is_file()
-                    and (
-                        args.instrumentation
-                        or bundled_instrumentation(launches[name]["identity"].get("framework_version"))
-                    )
-                ):
-                    # The probe verifies the frozen identity, reuses completed
-                    # artifacts and tears down interrupted workers before any
-                    # new delivery needs credentials or container detection.
-                    deferred_detection.add(name)
-                    continue
+                if name in frozen_launches:
+                    # The host may stop after the probe froze a version, before
+                    # onboarding could persist that detection in its checkpoint.
+                    frozen = _object(frozen_launches[name], "saved probe launch")
+                    identity = launches[name]["identity"]
+                    frozen_identity = _object(frozen.get("identity"), "saved probe identity")
+                    for field in ("framework_version", "runtime_framework_version"):
+                        if identity.get(field) is None and field in frozen_identity:
+                            identity[field] = frozen_identity[field]
+                    if normalize_probe_launch(launches[name]) != frozen:
+                        raise ValueError("launch settings changed; use a fresh probe output directory")
+                    if args.instrumentation or bundled_instrumentation(
+                        identity.get("runtime_framework_version") or identity.get("framework_version")
+                    ):
+                        deferred_detection.add(name)
+                        continue
                 actual = detect_version(name, launches[name])
                 detected[name] = actual
                 # Preserve old numeric launch identities when observation agrees.

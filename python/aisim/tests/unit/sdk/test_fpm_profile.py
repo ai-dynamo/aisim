@@ -2426,7 +2426,7 @@ def test_registered_glm_auto_retains_sol_with_explicit_fp8_fmha(profile_dict, mo
     )
 
 
-@pytest.mark.parametrize("shadow_during", ["validation", "compilation"])
+@pytest.mark.parametrize("shadow_during", ["validation", "compilation", "restore"])
 def test_profile_graph_keeps_hub_geometry_when_a_local_checkpoint_appears(
     profile_dict, checkpoint_configs, monkeypatch, tmp_path, shadow_during
 ):
@@ -2458,7 +2458,7 @@ def test_profile_graph_keeps_hub_geometry_when_a_local_checkpoint_appears(
     built_layers = []
 
     def record_model(*args, **kwargs):
-        if shadow_during == "compilation":
+        if shadow_during == "compilation" and not local.exists():
             create_shadow()
         model = get_model(*args, **kwargs)
         built_layers.append(model._num_layers)
@@ -2466,12 +2466,64 @@ def test_profile_graph_keeps_hub_geometry_when_a_local_checkpoint_appears(
 
     monkeypatch.setattr(engine, "get_model", record_model)
     path = _write_external_profile_pair(profile_dict, tmp_path)
-    RustForwardPassPerfModel.best_available(
+    forward = RustForwardPassPerfModel.best_available(
         _request(profile_dict, estimator_config={"fpm_interpolation": {"method": "sol", "fpm_parquet_path": str(path)}})
     )
-    assert built_layers == [hub_layers]
+    saved = json.dumps(forward.diagnostics()["provenance"]["config"])
+    restored = ForwardPassPerfModelConfig(**json.loads(saved))
+    assert restored.fpm_checkpoint_source == model_id
+    if shadow_during == "restore":
+        snapshot = forward.save_state_snapshot(tmp_path / "snapshot")
+        assert snapshot["fpm_checkpoint_source"] == model_id
+        create_shadow()
+        RustForwardPassPerfModel.best_available(state_snapshot=tmp_path / "snapshot")
+    RustForwardPassPerfModel.best_available(copy.deepcopy(restored))
+    assert built_layers == [hub_layers] * (3 if shadow_during == "restore" else 2)
     # A new independent request still selects the now-present local checkpoint.
     assert utils.get_model_config_from_model_path(model_id, model_revision=PROFILE_REVISION)["layers"] == hub_layers - 1
+
+
+def test_profile_snapshot_saved_before_checkpoint_source_remains_readable(tmp_path, profile_dict):
+    model = RustForwardPassPerfModel.best_available(_request(profile_dict, "direct", estimation_mode="fpm_regression"))
+    snapshot = tmp_path / "snapshot"
+    saved = model.save_state_snapshot(snapshot)
+    manifest = json.loads((snapshot / "manifest.json").read_text())
+    del manifest["identity"]["fpm_checkpoint_source"]
+    del saved["fpm_checkpoint_source"]
+    data = json.dumps(manifest).encode()
+    (snapshot / "manifest.json").write_bytes(data)
+    saved["estimator_config"]["state_snapshot"]["sha256"] = hashlib.sha256(data).hexdigest()
+    (snapshot / "config.json").write_text(json.dumps(saved))
+    restored = RustForwardPassPerfModel.best_available(state_snapshot=snapshot)
+    assert restored.diagnostics()["provenance"]["config"]["fpm_checkpoint_source"] == profile_dict["model"]
+
+
+def test_saved_local_profile_keeps_original_directory_after_chdir(tmp_path, monkeypatch, profile_dict):
+    model = profile_dict["model"]
+    local = tmp_path / model
+    local.mkdir(parents=True)
+    cfg = {"architectures": [profile_dict["architecture"]]}
+    (local / "config.json").write_text(json.dumps(cfg))
+    monkeypatch.chdir(tmp_path)
+    resolved = _normalize(_request(profile_dict))
+    assert resolved["fpm_checkpoint_source"] == str(local)
+    other = tmp_path / "other"
+    shadow = other / model
+    shadow.mkdir(parents=True)
+    (shadow / "config.json").write_text(json.dumps({"architectures": ["DifferentDecoder"]}))
+    monkeypatch.chdir(other)
+    assert _normalize(ForwardPassPerfModelConfig(**json.loads(json.dumps(resolved)))) == resolved
+    with pytest.raises(ValueError, match="architecture mismatch"):
+        _normalize(_request(profile_dict))
+    (local / "config.json").unlink()
+    with pytest.raises(ValueError, match="config.json not found"):
+        _normalize(resolved)
+
+
+@pytest.mark.parametrize("source", ["other/checkpoint", "/other/checkpoint"])
+def test_saved_profile_source_rejects_a_different_model(profile_dict, source):
+    with pytest.raises(ValueError, match="fpm_checkpoint_source .* does not match profile model"):
+        _normalize(_request(profile_dict, fpm_checkpoint_source=source))
 
 
 def test_profile_topology_accepts_dense_tp_without_moe_partition(profile_dict, monkeypatch):
@@ -3292,6 +3344,7 @@ def test_profile_alias_is_resolved_once_and_persisted_before_eligibility(profile
     request["estimator_config"]["fpm_interpolation"]["text_only"] = True
     resolved = _normalize(request)
     assert reads == [("config.json", "a" * 40)]
+    assert resolved["fpm_checkpoint_source"] == profile_dict["model"]
     assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
     assert resolved["fpm_profile"]["model_revision"] == "a" * 40
     assert _normalize(resolved) == resolved

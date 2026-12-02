@@ -56,8 +56,9 @@ def test_unstamped_native_fpm_is_hash_checked_and_fully_scanned(tmp_path, versio
     assert ("secret" in {f.code for f in findings}) is value.startswith("hf_")
     assert path.read_bytes() == original
     path.write_bytes(original + b"tampered")
-    with pytest.raises(ValueError, match="integrity"):
-        _check_manifest(tmp_path, "manifest.json", manifest, DEFAULT_POLICY, set())
+    findings = _check_manifest(tmp_path, "manifest.json", manifest, DEFAULT_POLICY, set())
+    assert any(f.code == "hash-mismatch" and "integrity" in f.message for f in findings)
+    assert "secret" not in {f.code for f in findings}
 
 
 @pytest.mark.parametrize("key", ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "DOCKER_AUTH_CONFIG"])

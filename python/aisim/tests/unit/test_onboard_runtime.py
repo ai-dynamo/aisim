@@ -3637,11 +3637,16 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
     executions = []
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
 
+    pending_checkpoint = checkpoint.read_bytes()
     assert cli.main([*command, "--execute", *(["--resume"] if resume else [])]) == 0
     assert executions == [("tp2", "prefill"), ("tp2", "decode")]
     assert (output / "probe-plan.json").exists()
     observed = json.loads((output / "observations.json").read_text())["configurations"]["tp2"]
     assert observed["launch"]["identity"]["framework_version"] == (label or "0.27.0")
+    # The host can stop after the probe finished but before onboarding saves
+    # the discovered version. Recovery must work from that older checkpoint.
+    checkpoint.write_bytes(pending_checkpoint)
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("completed probe must be reused"))
     assert cli.main([*command, "--execute", "--resume"]) == 0
     assert len(executions) == 2
     for path in output.rglob("*"):
@@ -4309,7 +4314,8 @@ def test_first_public_probe_delivers_literal_token_without_export(tmp_path, monk
     class Executor(_SyntheticExecutor):
         def stage(self, pods, files):
             super().stage(pods, files)
-            assert runner.shlex.quote(token) in self.files["run.sh"].read_text()
+            assert runner.shlex.quote(token) not in self.files["run.sh"].read_text()
+            assert self._worker_environment["HF_TOKEN"] == token
             delivered.append(self.cell.workload_kind)
 
     monkeypatch.setattr(versioning, "detect_runtime_versions", detect)
@@ -4378,7 +4384,12 @@ def test_probe_backed_collect_fpm_keeps_environment_identity_through_delivery(tm
     def check_delivery(plan, cell, directory, overrides, **kwargs):
         artifacts = render(plan, cell, directory, overrides, **kwargs)
         if kwargs.get("resolve_environment", True):
-            assert f"export {name}={value}" in (directory / runner.RUNTIME_ENV_FILENAME).read_text().splitlines()
+            startup = (directory / runner.RUNTIME_ENV_FILENAME).read_text().splitlines()
+            if form == "literal":
+                assert f"export {name}={value}" in startup
+            else:
+                assert kwargs["worker_environment"][name] == value
+                assert not any(line.startswith(f"export {name}=") for line in startup)
             raise WorkerRendered
         return artifacts
 

@@ -106,16 +106,20 @@ def _native_fixture(
     payload_scale=1,
     mla_width=None,
     mla_page_rows=1,
+    historical_planner=False,
 ):
     adapter = _adapter(monkeypatch)
     scale = attention_block // 64 * payload_scale
     mla_page = max(128 * scale, attention_block * 656) if mla_width is not None else 128 * scale
     pool_page = max(512 * scale, 2 * mla_page + 128 * scale)
-    quantum = 64 * payload_scale
+    indexer_alignment = 1 if attention_block == 64 else 64 * payload_scale
+    quantum = 64 * payload_scale if historical_planner else indexer_alignment
     if mla_width is not None:
         # Native sparse kernels flatten complete token rows across block
         # gaps; packed fixtures must satisfy both MLA and indexer alignment.
         quantum = math.lcm(quantum, mla_width * max(32, mla_page_rows))
+        widest = 2 * mla_page + (128 * scale if uniform else 0)
+        pool_page = max(widest, 128)
     pool_page = (pool_page + quantum - 1) // quantum * quantum
     storage = _Storage(1234, num_blocks * pool_page)
     layers, groups, placements = {}, [], []
@@ -129,7 +133,7 @@ def _native_fixture(
         if stem == "mla":
             alignment = mla_width * max(32, mla_page_rows) if mla_width is not None else pool_page
         elif stem == "indexer":
-            alignment = 64 * payload_scale
+            alignment = indexer_alignment
         spec.get_block_stride_alignment = lambda alignment=alignment: alignment
         spec.block_size, spec.page_size_bytes = (4096 if stem == "kda" else attention_block), page
         if stem == "kda":
@@ -141,6 +145,7 @@ def _native_fixture(
         else:
             spec.dtype, spec.cache_dtype_str = "torch.uint8", None if stem == "indexer" else "fp8"
             spec.unpadded_page_size_bytes = attention_block * width
+            spec.page_size_padded = page if page > spec.unpadded_page_size_bytes else None
         names = [f"{stem}.{i}" for i in range(2)]
         groups.append(SimpleNamespace(layer_names=names, kv_cache_spec=spec, host_resident=False, is_eagle_group=False))
         placements.append(
@@ -963,14 +968,17 @@ def _complete_fixture(
             payload_scale=indexer_width,
             mla_width=mla_latent + mla_rope,
             num_blocks=num_blocks,
+            historical_planner=historical_planner,
         )
     if historical_planner:
         del cache["cache_builder"]
         for record in (cache, scheduled):
             for group in record["groups"]:
                 group.pop("block_stride_alignment_bytes", None)
-                for spec in group.get("layer_specs", {}).values():
-                    del spec["block_stride_alignment_bytes"]
+                for spec in [group, *group.get("layer_specs", {}).values()]:
+                    spec.pop("block_stride_alignment_bytes", None)
+                    if spec["spec_type"].endswith("MLAAttentionSpec"):
+                        spec.pop("page_size_padded", None)
     index = json.loads(path.read_text())
     attempt = index["configurations"]["tp2"]["attempts"][0]
     attempt["bundle"]["sha256"] = bundle.sha256
@@ -1333,10 +1341,9 @@ def test_complete_rank_import_preserves_native_grouping_state_and_precision(
     assert result["status"] == "complete", result["diagnostics"]
     assert len(result["resources"]["cache_groups"]) == 2
     assert result["resources"]["cache_groups"][-1]["blocks_per_request"] == 1
-    # Two 656-byte padded MLA rows plus two 132-byte indexer rows per token,
-    # 64 tokens per block, aligned to 24 indexer kernel pages per pool slot:
-    # lcm(32 * 576 MLA bytes, 64 * 132 indexer bytes) = 202752 bytes.
-    assert result["resources"]["runtime_memory"]["kv_cache_bytes"] == (_BLOCKS - 1) * 24 * 64 * 132
+    # At 64 manager tokens the indexer uses one native kernel block, so
+    # the 100,864-byte combined group rounds to six 18,432-byte MLA pages.
+    assert result["resources"]["runtime_memory"]["kv_cache_bytes"] == (_BLOCKS - 1) * 6 * 32 * 576
     assert len(result["provenance"]["rank_capacities"]) == 4
     assert {capacity["phase"] for capacity in result["provenance"]["rank_capacities"]} == {workload_kind}
     for artifact in result["provenance"]["artifacts"]:
@@ -1411,11 +1418,11 @@ def test_import_rejects_self_consistent_undersized_mla_payload(tmp_path, monkeyp
         group = cache["groups"][0]
         for name, spec in group.get("layer_specs", dict.fromkeys(group["layer_names"], group)).items():
             if name.endswith(".self_attn.attn"):
-                spec["unpadded_page_size_bytes"] = 528 * spec["block_size_tokens"]
+                spec["unpadded_page_size_bytes"] = 288 * spec["block_size_tokens"]
                 if record["kind"] == "worker":
                     view = cache["layer_components"][name][0]
-                    view["shape"][2] = 528
-                    view["stride_bytes"][1] = 528
+                    view["shape"][2] = 288
+                    view["stride_bytes"][1] = 288
 
     # Matching views and scheduler data still do not prove the checkpoint's
     # 512 latent + 64 RoPE FP8 payload; leave all padding/allocation unchanged.
@@ -1438,6 +1445,74 @@ def test_import_rejects_self_consistent_undersized_mla_payload(tmp_path, monkeyp
     assert "MLA payload differs from the checkpoint and backend geometry" in str(result["diagnostics"])
 
 
+def _resize_pool_slot(cache, delta):
+    count = cache["num_blocks"]
+    cache["allocated_cache_bytes"] += count * delta
+    cache["available_cache_bytes"] += count * delta
+    for storage in cache["storages"]:
+        storage["size_bytes"] += count * delta
+    for allocation in cache["tensor_allocations"]:
+        allocation["size"] += count * delta
+        allocation["block_stride"] += delta
+    for components in cache["layer_components"].values():
+        for view in components:
+            view["stride_bytes"][0] += delta
+
+
+def _mla_group_specs(cache):
+    """Locate MLA leaves in a native worker group or its projected scheduler record."""
+    group = cache["groups"][0]
+    names = [name for name in group["layer_names"] if name.endswith(".self_attn.attn")]
+    assert names
+    specs = [group["layer_specs"][name] for name in names] if "layer_specs" in group else [group]
+    return names, specs
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_import_checks_balanced_native_attention_bucket(tmp_path, monkeypatch, historical, split):
+    path, launches = _complete_fixture(
+        tmp_path, monkeypatch, separate_attention=split, historical_planner=historical, mla_rope=0, indexer_dim=64
+    )
+    result = validate_observations(path, launches)["tp2"]
+    if split and not historical:
+        assert result["status"] == "incomplete" and result["resources"] is None
+        assert "must share one native cache group" in str(result["diagnostics"])
+    else:
+        assert result["status"] == "complete", result["diagnostics"]
+        groups = result["resources"]["cache_groups"]
+        if not historical:
+            # Both groupings in this fixture round to the same six 16,384-byte
+            # FlashInfer pages. Pool stride alone cannot establish membership.
+            assert {rank["page_size_bytes"] for rank in result["provenance"]["rank_capacities"]} == {98_304}
+        # One block table per attention group plus one native state page.
+        assert sum(4096 // g["block_size_tokens"] if g["kind"] == "attention" else 1 for g in groups) == (
+            129 if split else 65
+        )
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("extra_blocks", [(0, 0), (258, 0), (0, 258), (258, 258)])
+def test_import_checks_block_count_against_limiting_tp_budget(tmp_path, monkeypatch, historical, extra_blocks):
+    path, launches = _complete_fixture(tmp_path, monkeypatch, historical_planner=historical)
+
+    def budget(record):
+        if record["kind"] == "worker":
+            cache = record["cache"]
+            slot = cache["allocated_cache_bytes"] // cache["num_blocks"]
+            cache["available_cache_bytes"] += extra_blocks[record["tp_rank"]] * slot
+
+    _mutate(path, budget)
+    result = validate_observations(path, launches)["tp2"]
+    if min(extra_blocks) and not historical:
+        assert result["status"] == "incomplete" and result["resources"] is None
+        assert "258 blocks recorded, 516 fit" in str(result["diagnostics"])
+    else:
+        assert result["status"] == "complete", result["diagnostics"]
+        for rank in result["provenance"]["rank_capacities"]:
+            assert rank["initial_free_blocks"] == 257
+
+
 @pytest.mark.parametrize(
     "backend,block,valid",
     [
@@ -1449,7 +1524,7 @@ def test_import_rejects_self_consistent_undersized_mla_payload(tmp_path, monkeyp
     ],
 )
 def test_import_checks_mla_block_size_independently_of_indexer(tmp_path, monkeypatch, backend, block, valid):
-    path, launches = _complete_fixture(tmp_path, monkeypatch, separate_attention=True)
+    path, launches = _complete_fixture(tmp_path, monkeypatch, separate_attention=block != 64)
     launches["tp2"]["precision"]["attention_backend"] = backend
     _replace_launch(path, launches)
     native = "FLASHINFER_MLA_SPARSE" if backend == "trtllm_mla" else "FLASHMLA_SPARSE"
@@ -1460,17 +1535,24 @@ def test_import_checks_mla_block_size_independently_of_indexer(tmp_path, monkeyp
         config["attention_config"]["backend"] = native
         config["cache_config"]["cache_dtype"] = "fp8" if backend == "trtllm_mla" else "fp8_ds_mla"
         cache = record["cache"]
-        mla, indexer = cache["groups"][:2]
-        assert indexer["block_size_tokens"] == 64
-        mla.update(
-            block_size_tokens=block,
-            unpadded_page_size_bytes=block * row_bytes,
-            cache_dtype_str=config["cache_config"]["cache_dtype"],
-        )
+        names, specs = _mla_group_specs(cache)
+        for mla in specs:
+            mla.update(
+                block_size_tokens=block,
+                unpadded_page_size_bytes=block * row_bytes,
+                page_size_padded=mla["spec_page_size_bytes"]
+                if mla["spec_page_size_bytes"] > block * row_bytes
+                else None,
+                block_stride_alignment_bytes=1 if backend == "flashmla" else 32 * row_bytes,
+                cache_dtype_str=config["cache_config"]["cache_dtype"],
+            )
         if record["kind"] == "worker":
             record["attention_backend"][0] = native
             record["attention_groups"][0]["backend"] = native
-            for name in mla["layer_names"]:
+            if backend == "flashmla" and block == 64:
+                group_page = cache["groups"][0]["spec_page_size_bytes"]
+                _resize_pool_slot(cache, group_page - cache["tensor_allocations"][0]["block_stride"])
+            for name in names:
                 view = cache["layer_components"][name][0]
                 view["shape"][1:] = [block, row_bytes]
                 view["stride_bytes"][1:] = [row_bytes, 1]
@@ -1500,17 +1582,7 @@ def test_import_checks_pool_slot_against_attested_planner(tmp_path, monkeypatch,
         if record["kind"] != "worker":
             return
         cache = record["cache"]
-        count = cache["num_blocks"]
-        cache["allocated_cache_bytes"] += count * padding
-        cache["available_cache_bytes"] += count * padding
-        for storage in cache["storages"]:
-            storage["size_bytes"] += count * padding
-        for allocation in cache["tensor_allocations"]:
-            allocation["size"] += count * padding
-            allocation["block_stride"] += padding
-        for components in cache["layer_components"].values():
-            for component in components:
-                component["stride_bytes"][0] += padding
+        _resize_pool_slot(cache, padding)
 
     _mutate(path, pad_slots)
     result = validate_observations(path, launches)["tp2"]
@@ -1520,7 +1592,34 @@ def test_import_checks_pool_slot_against_attested_planner(tmp_path, monkeypatch,
     else:
         assert result["status"] == "incomplete" and result["resources"] is None
         expected = "aligned native planner footprint" if padding % (32 * 576) == 0 else "must contain whole cache rows"
+        if not historical and padding < 0:
+            expected = "placement exceeds its pool block slot"
         assert expected in str(result["diagnostics"])
+
+
+@pytest.mark.parametrize("role", ["mla", "indexer", "state"])
+def test_import_rejects_coherently_enlarged_planner_alignment_and_slot(tmp_path, monkeypatch, role):
+    path, launches = _complete_fixture(tmp_path, monkeypatch)
+    slot = 6 * 32 * 576
+
+    # Twice the native stride still fits every view and every original backend
+    # alignment. One invented layer alignment would make the planner round to it.
+    def enlarge(record):
+        cache = record["cache"]
+        group = cache["groups"][1 if role == "state" else 0]
+        if record["kind"] == "worker":
+            for name, spec in group["layer_specs"].items():
+                if role == "state" or name.endswith(".self_attn.attn") == (role == "mla"):
+                    spec["block_stride_alignment_bytes"] = 2 * slot
+            assert cache["tensor_allocations"][0]["block_stride"] == slot
+            _resize_pool_slot(cache, slot)
+        elif role != "indexer":  # the scheduler has projected the first MLA or KDA layer
+            group["block_stride_alignment_bytes"] = 2 * slot
+
+    _mutate(path, enlarge)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "incomplete" and result["resources"] is None
+    assert "alignment differs from the initialized backend geometry" in str(result["diagnostics"])
 
 
 @pytest.mark.parametrize("missing", ["builder", "alignment"])
@@ -1614,7 +1713,8 @@ def test_import_requires_initialized_indexed_mla_despite_consistent_cache_maps(t
             group.update(
                 spec_page_size_bytes=64 * 132,
                 unpadded_page_size_bytes=64 * 132,
-                block_stride_alignment_bytes=64 * 132,
+                block_stride_alignment_bytes=1,
+                page_size_padded=None,
                 cache_dtype_str=None,
             )
 
@@ -2013,7 +2113,7 @@ def test_import_uses_only_hash_bound_frozen_phase_config(tmp_path, monkeypatch, 
 def test_flashmla_direct_pages_require_page_aligned_pool_stride(
     tmp_path, monkeypatch, padding, block, transposed, compute
 ):
-    path, launches = _complete_fixture(tmp_path, monkeypatch, separate_attention=True)
+    path, launches = _complete_fixture(tmp_path, monkeypatch, separate_attention=block != 64)
     launches["tp2"]["precision"].update(attention_backend="flashmla", gemm_quant_mode=compute, fmha_quant_mode=compute)
     _replace_launch(path, launches)
 
@@ -2023,14 +2123,16 @@ def test_flashmla_direct_pages_require_page_aligned_pool_stride(
         record["resolved_config"]["cache_config"]["mamba_cache_dtype"] = "bfloat16"
         record["resolved_config"]["cache_config"]["cache_dtype"] = "fp8_ds_mla"
         cache = record["cache"]
-        mla = cache["groups"][0]
-        mla.update(
-            block_size_tokens=block,
-            block_stride_alignment_bytes=1 if block == 64 else 64 * 656,
-            unpadded_page_size_bytes=block * 656,
-            cache_dtype_str="fp8_ds_mla",
-            spec_page_size_bytes=max(mla["spec_page_size_bytes"], block * 656),
-        )
+        names, specs = _mla_group_specs(cache)
+        for mla in specs:
+            mla.update(
+                block_size_tokens=block,
+                block_stride_alignment_bytes=1 if block == 64 else 64 * 656,
+                unpadded_page_size_bytes=block * 656,
+                cache_dtype_str="fp8_ds_mla",
+                spec_page_size_bytes=max(mla["spec_page_size_bytes"], block * 656),
+                page_size_padded=mla["spec_page_size_bytes"] if mla["spec_page_size_bytes"] > block * 656 else None,
+            )
         if record["kind"] != "worker":
             return
         record["attention_backend"][0] = "FLASHMLA_SPARSE"
@@ -2038,24 +2140,15 @@ def test_flashmla_direct_pages_require_page_aligned_pool_stride(
         # FlashMLA's MultipleOf(64) spec adds a page-alignment requirement only
         # when a manager block subdivides; the indexer's alignment still applies.
         old = cache["tensor_allocations"][0]["block_stride"]
-        alignment = math.lcm(mla["block_stride_alignment_bytes"], cache["groups"][1]["block_stride_alignment_bytes"])
-        widest = 2 * mla["spec_page_size_bytes"]
+        mla = specs[0]
+        alignment = mla["block_stride_alignment_bytes"]
+        widest = 2 * mla["spec_page_size_bytes"] + (2 * 64 * 132 if block == 64 else 0)
         new = (widest + alignment - 1) // alignment * alignment + padding
-        delta = new - old
+        _resize_pool_slot(cache, new - old)
         count = cache["num_blocks"]
-        cache["allocated_cache_bytes"] += count * delta
-        cache["available_cache_bytes"] += count * delta
-        for storage in cache["storages"]:
-            storage["size_bytes"] += count * delta
-        for allocation in cache["tensor_allocations"]:
-            allocation["size"] += count * delta
-            allocation["block_stride"] = new
-        for components in cache["layer_components"].values():
-            for view in components:
-                view["stride_bytes"][0] = new
         allocation = cache["tensor_allocations"][0]
         allocation["layer_stride"] = mla["spec_page_size_bytes"]
-        for index, name in enumerate(mla["layer_names"]):
+        for index, name in enumerate(names):
             cache["layer_components"][name][0].update(
                 shape=[count, block, 656],
                 stride_bytes=[new, 1, block] if transposed else [new, 656, 1],

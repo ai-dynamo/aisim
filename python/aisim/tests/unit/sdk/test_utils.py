@@ -2580,6 +2580,14 @@ def test_missing_explicit_checkpoint_never_uses_hub(tmp_path, monkeypatch, sourc
         get_model_config_from_model_path(source, model_revision="a" * 40)
 
 
+def test_implicit_regular_file_does_not_shadow_a_hub_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "org").mkdir()
+    (tmp_path / "org" / "model").write_text("file")
+    assert utils._resolved_model_source("org/model") == "org/model"
+    assert utils._resolved_model_source("./org/model") == str(tmp_path / "org" / "model")
+
+
 def test_pinned_processor_ignores_local_directory_created_during_download(tmp_path, monkeypatch):
     from copy import deepcopy
 
@@ -2611,6 +2619,11 @@ def test_pinned_processor_ignores_local_directory_created_during_download(tmp_pa
     assert (parsed["extra_params"].min_pixels, parsed["extra_params"].max_pixels) == (3136, 1003520)
     parsed["raw_config"]["text_config"]["hidden_size"] = -1
     assert raw["text_config"]["hidden_size"] == _QWEN3VL_HF_CONFIG["text_config"]["hidden_size"]
+    (tmp_path / source / "preprocessor_config.json").unlink()
+    (tmp_path / source).rmdir()
+    again = utils.get_model_config_from_model_path(source, model_revision=revision)
+    assert again["raw_config"]["text_config"]["hidden_size"] == again["hidden_size"]
+    assert again["hidden_size"] == raw["text_config"]["hidden_size"]
 
 
 @pytest.mark.parametrize("inline", [[], None, ""])

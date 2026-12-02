@@ -201,6 +201,7 @@ class ForwardPassPerfModelConfig:
     afd_routing_location: str | None = dataclass_field(default=None, kw_only=True)
     afd_pool_role: str | None = dataclass_field(default=None, kw_only=True)
     fpm_profile: dict[str, Any] | None = dataclass_field(default=None, kw_only=True)
+    fpm_checkpoint_source: str | None = dataclass_field(default=None, kw_only=True)
     tp: int | str = 1
     pp: int | str = 1
     attention_dp: int | str = 1
@@ -264,7 +265,13 @@ class ForwardPassPerfModelConfig:
         """Wire form. ``resolve_systems_paths=False`` leaves an empty ``systems_paths`` for a dataset pin to fill."""
         payload = asdict(self)
         # Additive identity stays out of payloads that do not set it.
-        for name in ("encoder_parallel", "deployment_limits", "afd_routing_location", "afd_pool_role"):
+        for name in (
+            "encoder_parallel",
+            "deployment_limits",
+            "afd_routing_location",
+            "afd_pool_role",
+            "fpm_checkpoint_source",
+        ):
             if payload[name] is None:
                 payload.pop(name)
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(self.transfer_policy)

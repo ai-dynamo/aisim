@@ -191,6 +191,12 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                     raise ValueError(
                         "runtime version probe cannot establish one node for the ReadWriteOnce PVC consumers"
                     )
+                if not nodes:
+                    # A bound local volume can still select a GPU node after
+                    # its last consumer exits. Honor the standard NVIDIA taint.
+                    manifest["spec"]["tolerations"] = [
+                        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+                    ]
                 if nodes:
                     # The probe requests no GPUs, so admission may not add the
                     # tolerations that placed the cache consumer on this node.

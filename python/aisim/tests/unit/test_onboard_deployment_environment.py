@@ -292,6 +292,42 @@ def test_inline_environment_preserves_yaml_merge_semantics():
         {"name": "DYN_BENCH_PREFILL_CONTENT", "value": "sharegpt"}
     ]
 
+    shared = "[&first {<<: {name: FIRST, value: old}, value: new}, {<<: *first, name: SECOND}]"
+    assert _inline_overrides(["K8sConfig.extra_env=" + shared])["K8sConfig"]["extra_env"] == [
+        {"name": "FIRST", "value": "new"},
+        {"name": "SECOND", "value": "new"},
+    ]
+
+
+@pytest.mark.parametrize("via_file", [False, True])
+def test_complete_generator_mapping_rejects_ambiguous_input(tmp_path, via_file):
+    from collector.fpm_forward.cli import _parser
+    from collector.fpm_forward.entry import _load_generator_overrides
+
+    value = "{extra_env: [{name: FPM_READINESS_TIMEOUT_SECONDS, value: '900', value: '1'}]}"
+    config = tmp_path / "input.yaml"
+    config.write_text("K8sConfig: " + value)
+    flags = ["--generator-config", str(config)] if via_file else ["--generator-set", "K8sConfig=" + value]
+    with pytest.raises(ValueError, match="duplicate object key"):
+        _load_generator_overrides(_parser().parse_args(flags))
+    config.write_text("K8sConfig: {extra_env: [{name: FPM_READINESS_TIMEOUT_SECONDS, value: '900'}]}")
+    merged = _load_generator_overrides(
+        _parser().parse_args(
+            [
+                "--generator-config",
+                str(config),
+                "--generator-set",
+                "K8sConfig.extra_env=[{name: FPM_READINESS_TIMEOUT_SECONDS, value: '1'}]",
+            ]
+        )
+    )
+    assert merged["K8sConfig"]["extra_env"] == [{"name": "FPM_READINESS_TIMEOUT_SECONDS", "value": "1"}]
+
+
+def test_literal_environment_timeout_is_validated_at_deployment_boundary():
+    with pytest.raises(ValueError, match="integer from 1 through 3600"):
+        FPMDeployment(extra_env=[{"name": "FPM_READINESS_TIMEOUT_SECONDS", "value": "0"}])
+
 
 @pytest.mark.parametrize("value", [None, "1", "900", "3600", "0", "3601", "reference"])
 def test_readiness_preview_requires_a_public_timeout_literal(monkeypatch, value):

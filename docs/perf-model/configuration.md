@@ -84,6 +84,7 @@ identities must be quoted to preserve their exact spelling:
 | --- | --- | --- |
 | `model` | Required | String model name or path; write a numeric identifier as `model: "123"`. |
 | `backend_version` | `null` | Optional string version; write `backend_version: "0.10"` to preserve the trailing zero. |
+| `fpm_checkpoint_source` | Filled when resolving a profile | Exact Hub repository ID or absolute local checkpoint directory used for metadata and graph construction. Saved configurations reuse this source. |
 | `fpm_profile.model_revision` | Required with a profile | Checkpoint revision. A Hub alias is resolved to one immutable commit before eligibility validation; the resolved commit is saved and used for all metadata reads and replay. Full commit IDs and local paths require no Hub resolution. |
 | `attention_backend` | absent | Runtime attention selector. Kimi K3.1 accepts `flashmla` or `trtllm_mla`; FP8 KV requires one of these explicit physical cache layouts. The theoretical BF16 mode also permits the default; the pinned native runtime requires FP8 KV. |
 | `system`, `backend_version`, `tp`, `pp`, `attention_dp`, `moe_tp_size`, `moe_ep_size`, `gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kvcache_quant_mode`, `comm_quant_mode`, `attention_backend` | As above | With `estimation_mode` `fpm_regression` or `fpm_learned`, each may be the literal `"unknown"` for a fact the saver did not know. Every other mode, a `fallback_policy` other than `deny` and an `fpm_profile` reject it. The integer fields accept only the string spelling. |
@@ -535,6 +536,11 @@ class. Schema-only profile and application configuration parsing remain lightwei
 For remote profiles, construction resolves an alias once and retains its immutable
 commit in `fpm_profile.model_revision`. Architecture, quantization and processor
 metadata are read at that commit, including after saving and reloading the model.
+The resolved configuration also saves `fpm_checkpoint_source`. A Hub profile
+therefore stays on its recorded repository and commit if a local directory of
+the same name appears. A relative local checkpoint stays bound to its original
+absolute directory after a working-directory change. Configurations saved
+before this field existed select their source at their next resolution.
 An already supplied full commit ID requires no separate Hub-resolution request.
 
 For measured-only timing, pass `estimation_mode="fpm_interpolation"`,

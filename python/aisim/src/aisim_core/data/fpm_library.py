@@ -45,6 +45,19 @@ METADATA_FILE = "fpm_forward_perf.metadata.json"
 
 ROLE_LIBRARY = "fpm-library"
 ROLE_METADATA = "fpm-library-metadata"
+NATIVE_MEDIAN_POLICIES = {
+    "vllm_native_fpm_prefix_seed_median_v1": (
+        "vllm",
+        "glm53flash_prefix_cache_real_seed_v1",
+        "dynamo_vllm_instrumented_scheduler_fpm_wall_time",
+    ),
+    "sglang_native_fpm_radix_seed_median_v1": (
+        "sglang",
+        "glm53flash_sglang_radix_real_seed_v1",
+        "sglang_native_fpm_rank0_device_timer_wall_time",
+    ),
+}
+NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -161,6 +174,18 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
 
     schema_version: Literal[7] = Field(description="Library schema version with explicit execution identity.")
     coordinate_system: Literal["iteration_totals_balanced_v1"]
+    measurement_policy: (
+        Literal[
+            "dynamo_native_single_sample_v1",
+            "per_row_single_sample_or_median_of_3",
+            "per_row_single_sample_or_full_grid_median_v1",
+            "vllm_native_fpm_prefix_seed_median_v1",
+            "sglang_native_fpm_radix_seed_median_v1",
+            "vllm_native_fpm_model_step_cuda_v1",
+            "vllm_native_ar_model_step_cuda_v1",
+        ]
+        | None
+    ) = Field(default=None, json_schema_extra=_policy_schema)
     system: str
     backend: str
     backend_version: str
@@ -347,6 +372,16 @@ def check_effective_measurement_policy(
             raise FpmContractError(f"FPM sidecar {name} is required after reconstruction")
         if expected is not None and declared != expected:
             raise FpmContractError(f"FPM sidecar {name} {declared!r} differs from the requested {expected!r}")
+    policy = metadata["measurement_policy"]
+    if policy in NATIVE_MEDIAN_POLICIES:
+        if metadata["backend"] != NATIVE_MEDIAN_POLICIES[policy][0]:
+            raise FpmContractError(f"FPM median policy {policy!r} requires its native backend")
+        if (metadata.get("warmup_repeats"), metadata.get("measurement_repeats")) != (5, 10):
+            raise FpmContractError("FPM median sidecar requires 5 warm-up and 10 measurement repeats")
+    elif policy in NATIVE_CUDA_POLICIES and (
+        metadata["backend"] != "vllm" or metadata.get("timing_scope") != "model_step_cuda"
+    ):
+        raise FpmContractError("native CUDA FPM sidecar requires vllm and timing_scope=model_step_cuda")
 
 
 # --------------------------------------------------------------------------- schema-6 recovery

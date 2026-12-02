@@ -804,6 +804,20 @@ def _snapshot_probe_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any
     return artifacts
 
 
+def _require_phase_observation(root: Path, phase, artifacts):
+    context = read_json(_verified_artifact(root, phase["launch_manifest"]))
+    for reference in artifacts:
+        if reference.get("kind") != "observation":
+            continue
+        record = read_json(_verified_artifact(root, reference))
+        if record.get("schema_version") == "aisimulate-runtime-observation/v1" and all(
+            record.get(key) == context[key]
+            for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
+        ):
+            return
+    raise ValueError("collected phase requires a verified retained observation from its original private delivery")
+
+
 def _recorded_attempt_valid(
     root: Path, attempt: dict[str, Any], bundle, phases: tuple[str, ...] = PHASES, *, partial: bool = False
 ) -> bool:
@@ -817,6 +831,7 @@ def _recorded_attempt_valid(
     if frozen.sha256 != bundle.sha256 or set(attempt.get("phases", {})) != set(phases):
         raise ValueError("saved probe attempt does not match its frozen instrumentation")
     for phase in attempt["phases"].values():
+        _require_phase_observation(root, phase, phase["artifacts"])
         for artifact in [phase["launch_manifest"], *phase["artifacts"]]:
             path = root / artifact["path"]
             if (
@@ -956,14 +971,8 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
         # Reclamation can be interrupted after removing the directory but
         # before deleting its receipt. Do not recreate that private delivery.
         if delivery is not None and not delivery.exists():
-            if (
-                plan.options.executor == "kubernetes"
-                and phase.get("collection_succeeded")
-                and not (phase_dir / "raw").is_dir()
-            ):
-                raise ValueError(
-                    "collected Kubernetes results require the original private delivery to resume publication"
-                )
+            if phase.get("collection_succeeded"):
+                _require_phase_observation(root, phase, observation_artifacts(root, phase_dir))
             delivery = None
         with private_temporary_directory(root, prefix="aisimulate-probe-recovery-") as temporary:
             resource.output_dir = delivery / "diagnostics" if delivery is not None else Path(temporary)
@@ -980,6 +989,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
                         snapshot,
                         probe_generator_overrides(plan.launch),
                         cell=cell,
+                        phase_dir=phase_dir,
                         environment={
                             item["name"]: item["value"] for item in plan._environment or [] if "value" in item
                         },
@@ -1003,9 +1013,12 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
             finally:
                 if plan.options.executor == "slurm":
                     publish()
+            completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
+            if completed:
+                _require_phase_observation(root, phase, observation_artifacts(root, phase_dir))
             reclaim_delivery(phase_dir)
         phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
-        if phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True:
+        if completed:
             phase.update(status="completed", artifacts=phase["recovery_artifacts"])
             phase.pop("diagnostic_error", None)
             phase.pop("capture_error", None)
@@ -1221,12 +1234,23 @@ def probe_runtime(
                     phases = previous.get("phases", {})
                     continue_attempt = (
                         bool(phases)
-                        and set(phases) < set(plan.options.workload_kinds)
+                        and previous.get("status") != "completed"
+                        and set(phases) <= set(plan.options.workload_kinds)
                         and all(
                             p.get("status") == "completed" and p.get("collection_succeeded") for p in phases.values()
                         )
                         and _recorded_attempt_valid(root, previous, bundle, tuple(phases), partial=True)
                     )
+                    if continue_attempt and set(phases) == set(plan.options.workload_kinds):
+                        previous.update(status="completed", completed_at=runner._utc_now())
+                        runner._atomic_json(index_path, index)
+                        result.update(
+                            status="completed",
+                            resumed=True,
+                            attempt_id=previous["attempt_id"],
+                            phases=copy.deepcopy(phases),
+                        )
+                        continue
                 except Exception as error:
                     result["status"] = "failed"
                     result["diagnostics"].append(f"previous attempt cleanup failed: {error}")
@@ -1264,6 +1288,10 @@ def probe_runtime(
                 if cell.workload_kind in attempt["phases"]:
                     continue
                 phase_dir = attempt_dir / cell.workload_kind
+                if continue_attempt and phase_dir.exists():
+                    # An unindexed phase has not launched a worker yet. Preserve its
+                    # partial render separately from the verified attempt's inputs.
+                    phase_dir.rename(phase_dir.with_name(f".{cell.workload_kind}-unindexed-{uuid.uuid4().hex}"))
                 phase_dir.mkdir()
                 phase = attempt["phases"][cell.workload_kind] = {"status": "running", "artifacts": []}
                 resource = None
@@ -1293,7 +1321,14 @@ def probe_runtime(
                         # the login node's default temporary directory may be local.
                         delivery_directory = new_delivery_directory(root, phase_dir, plan.options.executor)
                         worker_dir = Path(delivery_directory.name)
-                        runner._render_cell(plan, cell, worker_dir, probe_generator_overrides(delivery))
+                        worker_environment = {}
+                        runner._render_cell(
+                            plan,
+                            cell,
+                            worker_dir,
+                            probe_generator_overrides(delivery),
+                            worker_environment=worker_environment,
+                        )
                         worker_extras = stage_runtime_instrumentation(frozen, worker_dir, context)
                         runner._atomic_json(index_path, index)
                         manifest = worker_dir / runner.FPM_MANIFEST_FILENAME
@@ -1301,6 +1336,7 @@ def probe_runtime(
                         resource.output_dir = worker_dir / "diagnostics"
                         resource.output_dir.mkdir()
                         resource._private_values = sensitive_values
+                        resource._worker_environment = worker_environment
                         resource._diagnostic_cell = cell
                         resource._campaign_root = root
                         if plan.options.executor == "slurm":
@@ -1371,11 +1407,14 @@ def probe_runtime(
                             _publish_probe_diagnostics(
                                 resource.output_dir,
                                 phase_dir,
-                                lambda snapshot: redact_diagnostics(snapshot, sensitive_values, cell=cell),
+                                lambda snapshot: redact_diagnostics(
+                                    snapshot, sensitive_values, cell=cell, phase_dir=phase_dir
+                                ),
                                 campaign_root=root,
                                 runtime_dir=resource.runtime_dir if plan.options.executor == "slurm" else None,
                             )
                         if phase["status"] == "publication_pending":
+                            _require_phase_observation(root, phase, observation_artifacts(root, phase_dir))
                             phase["status"] = "completed"
                     except Exception as error:
                         diagnostics_ok = False

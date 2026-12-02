@@ -16,11 +16,13 @@ from typing import Any
 from .schema import SupportRequest
 
 
-def _file(path: str | Path, *, model_config: bool = False) -> dict[str, str]:
+def _file(path: str | Path, expected_sha256: str, *, model_config: bool = False) -> dict[str, str]:
     path = Path(path).absolute()
     if (path.is_symlink() and not model_config) or not path.is_file():
         raise ValueError(f"runtime evidence must be a regular file: {path}")
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256:
+        raise ValueError(f"runtime evidence changed after validation: {path}")
+    return {"path": str(path), "sha256": expected_sha256}
 
 
 def _read(reference: dict[str, str], *, plan: bool = False) -> tuple[Path, dict[str, Any], bytes]:
@@ -175,6 +177,7 @@ def _collection_controls(cells, deployment, probe_environment=()):
 
 def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, Any]):
     from collector.fpm_forward.repeatability import load_repeatability_deployment, load_repeatability_source
+    from collector.fpm_forward.runtime_instrumentation import contained_file
     from collector.fpm_forward.runtime_probe import validate_collection_probe_launch
 
     path, saved, plan_bytes = _read(binding["plan"], plan=True)
@@ -208,7 +211,9 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     if phase not in request.collection_phases or len(cells) != 1:
         raise ValueError("bound phase requires exactly one matching frozen collection cell")
     bundle = plan.runtime_instrumentation
-    deployment = load_repeatability_deployment(path.parent, saved_plan=saved)
+    overrides_path = contained_file(path.parent, "generator-overrides.json")
+    overrides_bytes = overrides_path.read_bytes()
+    deployment = load_repeatability_deployment(path.parent, saved_plan=saved, saved_overrides=overrides_bytes)
     compared_cells, compared_deployment, controls = _collection_controls(
         plan.cells, deployment, launch["deployment"].get("extra_env") or ()
     )
@@ -247,7 +252,8 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     }
     reviewed["changes"] = sorted([*reviewed["changes"], *controls], key=lambda item: item["field"])
     plan_file = {"path": str(path), "sha256": hashlib.sha256(plan_bytes).hexdigest()}
-    return plan_file, plan, cells[0], bundle, reviewed
+    deployment_file = {"path": str(overrides_path), "sha256": hashlib.sha256(overrides_bytes).hexdigest()}
+    return plan_file, deployment_file, plan, cells[0], bundle, reviewed
 
 
 def collection_runtime_review(request: SupportRequest, binding: dict[str, Any]) -> dict[str, Any]:
@@ -294,7 +300,7 @@ def verify_collection_runtime_plans(request: SupportRequest, bindings: list[dict
                 "configuration": plan.runtime_configuration,
                 "review": deepcopy(binding.get("review")),
             }
-            for binding, _, plan, _, _, _ in verified
+            for binding, _, _, plan, _, _, _ in verified
         },
     }
 
@@ -317,14 +323,16 @@ def _evidence(index: Path, result: dict[str, Any]) -> list[dict[str, str]]:
     from collector.fpm_forward.runtime_instrumentation import contained_file
 
     provenance = result["provenance"]
-    paths = []
+    files = [provenance["observations_index"]]
     for field in ("artifacts", "launch_artifacts", "runtime_artifacts"):
-        paths.extend(contained_file(index.parent, ref["path"]) for ref in provenance[field])
+        files.extend(_file(contained_file(index.parent, ref["path"]), ref["sha256"]) for ref in provenance[field])
     instrumentation = provenance["instrumentation"]
     manifest = contained_file(index.parent, instrumentation["manifest"])
-    paths.append(manifest)
-    paths.extend(contained_file(manifest.parent, name) for name in instrumentation["files"])
-    return [provenance["observations_index"], *(_file(path) for path in paths)]
+    files.append(_file(manifest, result["instrumentation_manifest_sha256"]))
+    files.extend(
+        _file(contained_file(manifest.parent, name), digest) for name, digest in instrumentation["files"].items()
+    )
+    return files
 
 
 def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[dict[str, Any]]) -> dict[str, Any]:
@@ -345,7 +353,7 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
     inputs = [*_evidence(Path(manifest["observations_index"]), source), *manifest["source_artifacts"]]
     phases = {}
     bound = request.profile_deployment().resources.runtime_memory.kv_cache_bytes
-    for binding, plan_file, plan, cell, bundle, _ in verified:
+    for binding, plan_file, deployment_file, plan, cell, bundle, _ in verified:
         plan_path = Path(plan_file["path"])
         phase = binding["phase"]
         try:
@@ -385,7 +393,10 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
             entry = document["configurations"][plan.runtime_configuration]
             attempt = next(value for value in entry["attempts"] if value["attempt_id"] == binding["attempt_id"])
             recorded = attempt["phases"][phase]
-            context = read_json(contained_file(index.parent, recorded["launch_manifest"]["path"]))
+            launch_manifest = recorded["launch_manifest"]
+            context = read_json(
+                contained_file(index.parent, launch_manifest["path"]), expected_sha256=launch_manifest["sha256"]
+            )
             for value in (recorded, context):
                 if (
                     value.get("cell_id") != cell.cell_id
@@ -448,16 +459,18 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
             inputs.extend(
                 [
                     plan_file,
+                    deployment_file,
                     {"path": str(checkpoint_path), "sha256": binding["checkpoint"]["sha256"]},
                     *_evidence(index, result),
                 ]
             )
-            inputs.extend(_file(bundle.root / name) for name in bundle.files)
-            inputs.extend([_file(bundle.manifest_path), _file(plan_path.parent / "generator-overrides.json")])
+            inputs.extend(_file(bundle.root / name, digest) for name, digest in bundle.files.items())
+            inputs.append(_file(bundle.manifest_path, bundle.manifest_sha256))
             config = plan.runtime_launch["model_config"]
-            inputs.append(_file(config["path"], model_config=True))
+            inputs.append(_file(config["path"], config["sha256"], model_config=True))
             inputs.extend(
-                _file(Path(config["path"]).parent / name, model_config=True) for name in config.get("source_files", {})
+                _file(Path(config["path"]).parent / name, digest, model_config=True)
+                for name, digest in config.get("source_files", {}).items()
             )
         except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration) as error:
             raise ValueError(f"{phase}: {error}") from error

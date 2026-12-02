@@ -61,6 +61,7 @@ def _spec(spec, vllm_config):
             dtype=str(spec.dtype),
             cache_dtype_str=spec.cache_dtype_str,
             unpadded_page_size_bytes=spec.unpadded_page_size_bytes,
+            page_size_padded=spec.page_size_padded,
         )
     return group
 

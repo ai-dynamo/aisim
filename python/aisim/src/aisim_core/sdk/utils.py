@@ -684,16 +684,18 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
     if len(image_limits) > 1:
         raise ValueError("Kimi processor has conflicting inline and sidecar image-patch limits")
 
-    image_default_side = side_limit(processor_cfg, 512)
-    side = positive_int(
-        media.get("patch_limit_on_one_side", side_limit(media, image_default_side)), "patch_limit_on_one_side"
-    )
+    legacy_sides = {
+        positive_int(settings["patch_limit_on_one_side"], "patch_limit_on_one_side")
+        for settings in (processor_cfg, media)
+        if "patch_limit_on_one_side" in settings
+    }
+    sides = legacy_sides | {side_limit(settings, 512) for settings in (processor_cfg, media) if "size" in settings}
+    if len(sides) > 1:
+        raise ValueError("Kimi processor has conflicting explicit image side limits")
+    side = next(iter(sides), 512)
     # Legacy Moonshot settings share one limit across image and video;
     # native Transformers processors each independently default to 512.
-    for settings in (processor_cfg, media):
-        if "size" in settings and side_limit(settings, side) != side:
-            raise ValueError("Kimi processor has conflicting explicit image side limits")
-    video_default_side = side if "patch_limit_on_one_side" in media else 512
+    video_default_side = side if legacy_sides else 512
     if side_limit(video, video_default_side) != side:
         raise ValueError("Kimi image and video processor side limits must match")
     for settings in (processor_cfg, media, video):
@@ -701,11 +703,17 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
             raise ValueError("Kimi processor do_resize=False is not modeled")
         if positive_int(settings.get("patch_size", vision_cfg["patch_size"]), "patch_size") != vision_cfg["patch_size"]:
             raise ValueError("Kimi processor patch_size must match vision_config")
-        # A legacy media_proc_cfg container is not a second image processor.
-        # Check any explicit sidecar geometry without inventing defaults for it.
-        merge_default = media.get("merge_kernel_size", media.get("merge_size", 2)) if settings is processor_cfg else 2
-        merge = settings.get("merge_kernel_size", settings.get("merge_size", merge_default))
-        if positive_int(merge, "merge_size") != vision_cfg.get("merge_kernel_size", [2, 2])[0]:
+    expected_merge = vision_cfg.get("merge_kernel_size", [2, 2])[0]
+    # The two image mappings describe one processor. Each actual processor
+    # uses its default only when neither of its settings declares a width.
+    for sources in ((processor_cfg, media), (video,)):
+        merges = {
+            positive_int(settings[key], "merge_size")
+            for settings in sources
+            for key in ("merge_kernel_size", "merge_size")
+            if key in settings
+        } or {2}
+        if merges != {expected_merge}:
             raise ValueError("Kimi processor merge_size must match vision_config")
     for name in ("fixed_output_tokens", "in_patch_limit_video", "max_num_frames_each_video"):
         if media.get(name) is not None:
@@ -2651,7 +2659,8 @@ _load_resolved_model_config.cache_clear = _load_resolved_model_documents.cache_c
 def get_model_config_from_model_path(model_path: str, *, model_revision: str | None = None) -> dict:
     """Resolve moving Hub aliases before consulting immutable metadata caches."""
     source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
-    return _get_model_config_from_resolved_path(source, model_revision=model_revision)
+    parsed = _get_model_config_from_resolved_path(source, model_revision=model_revision)
+    return copy.deepcopy(parsed) if model_revision is not None else parsed
 
 
 # Scoped to one compilation so indirect model lookups share its validated checkpoint.
@@ -2672,7 +2681,7 @@ def _resolve_model_checkpoint(model_path: str, revision: str | None) -> tuple[st
 def _resolved_model_source(model_path: str) -> str:
     """Separate absolute local identities from Hub IDs before cache lookup."""
     path = Path(model_path).expanduser()
-    if path.exists() or path.is_absolute() or model_path.startswith(("./", "../", "~")):
+    if path.is_dir() or path.is_absolute() or model_path.startswith(("./", "../", "~")):
         return str(path.absolute())
     return model_path
 

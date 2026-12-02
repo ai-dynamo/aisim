@@ -660,30 +660,37 @@ def test_kubernetes_detection_and_preparation_use_same_runtime_environment(
     cell_dir.mkdir()
     results.mkdir()
     cell = _cell()
+    worker_environment = {}
     _render_cell(
         _plan(cell),
         cell,
         cell_dir,
         {"K8sConfig": {"k8s_image": deployment.image, "extra_env": deployment.extra_env or []}},
+        worker_environment=worker_environment,
     )
     workload = fpm_runner._workload_document(fpm_runner._manifest_documents(cell_dir / "k8s_deploy.yaml"))
     assert workload["kind"] == "Pod"
     assert "env" not in workload["spec"]["containers"][0]
-
+    assert str(overlay_site) not in (cell_dir / fpm_runner.RUNTIME_ENV_FILENAME).read_text()
     monkeypatch.setattr(fpm_runner, "REMOTE_WORKDIR", str(cell_dir))
     monkeypatch.setattr(fpm_runner, "FPM_RESULTS_DIR", str(results))
     runner = _runner(cell_dir)
-
-    def exec_transport(_pod, command, *, timeout):
-        if drift:
-            env_file = cell_dir / "collector-runtime-env.sh"
-            env_file.write_text(env_file.read_text().replace(str(overlay_site), str(image_site)))
-        command = [base_python if arg == "python3" else arg for arg in command]
-        return subprocess.run(command, env=image_env, capture_output=True, text=True, check=True, timeout=timeout)
-
-    runner._exec_checked = exec_transport
+    runner._worker_environment = worker_environment
     if drift:
-        with pytest.raises(subprocess.CalledProcessError, match="non-zero exit status") as error:
+        runner._worker_environment[overlay_variable] = str(image_site)
+
+    def kubectl(*args, timeout, check=True, stdin_text=None):
+        assert args[0] == "exec" and ("-i" in args) == bool(stdin_text)
+        program = list(args[args.index("--") + 1 :])
+        # Run the emitted container command locally with our isolated image interpreter.
+        program[-1] = program[-1].replace("python3", base_python)
+        return subprocess.run(
+            program, input=stdin_text, env=image_env, capture_output=True, text=True, timeout=timeout, check=check
+        )
+
+    runner._kubectl = kubectl
+    if drift:
+        with pytest.raises(RuntimeError, match="FPM observed runtime changed"):
             runner.prepare_attempt(
                 ["pod-0"],
                 cell_id=cell.cell_id,
@@ -691,7 +698,6 @@ def test_kubernetes_detection_and_preparation_use_same_runtime_environment(
                 attempt_id="attempt-1",
                 runtime_backend_version=detected["backend_version"],
             )
-        assert "FPM observed runtime changed" in error.value.stderr
         return
     runner.prepare_attempt(
         ["pod-0"],
@@ -1097,7 +1103,7 @@ def test_collect_only_publishes_sanitized_diagnostics(tmp_path, monkeypatch, fai
         assert (raw / "worker.log").read_text() == "debug <redacted>"
         assert (tmp_path / "logs/pod-0.container.log").read_text() == "worker <redacted>"
         assert not (raw / "worker.bin").exists()
-        assert (raw / "third-party.json").read_bytes() == payloads["third-party.json"]
+        assert json.loads((raw / "third-party.json").read_text())["value"] == "<redacted>"
     for name in ("benchmark.json", "benchmark.repetitions.jsonl"):
         assert (raw / name).read_bytes() == payloads[name]
 
@@ -3089,11 +3095,11 @@ def test_resume_publishes_saved_zero_kv_prefill_without_rerun(monkeypatch, tmp_p
 
 @pytest.mark.parametrize("repeated_failure", [False, True])
 @pytest.mark.parametrize("initial_cleanup_error", [False, True])
-@pytest.mark.parametrize("failure_stage", ["teardown", "reclamation"])
+@pytest.mark.parametrize("failure_stage", ["teardown", "reclamation", "receipt_unlink"])
 def test_slurm_resume_recovers_after_transient_private_sweep_failure(
     tmp_path, monkeypatch, repeated_failure, initial_cleanup_error, failure_stage
 ):
-    from collector.fpm_forward.private_inputs import SlurmDelivery
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
 
     cell = _cell()
     plan = _plan(cell)
@@ -3144,7 +3150,11 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(
             fail_once()
 
     def reclaim_after_teardown(directory):
-        if failure_stage == "reclamation":
+        if failure_stage == "receipt_unlink":
+            if Path(delivery.name).exists():
+                shutil.rmtree(delivery.name)
+            fail_once()
+        elif failure_stage == "reclamation":
             fail_once()
         reclaim(directory)
 
@@ -3167,7 +3177,9 @@ def test_slurm_resume_recovers_after_transient_private_sweep_failure(
     assert entry["status"] == ("cleanup_failed" if repeated_failure else "passed")
     assert ("private_sweep_cleanup_error" in entry) == repeated_failure
     assert ("cleanup_error" in entry) == (initial_cleanup_error and repeated_failure)
-    assert Path(delivery.name).exists() == repeated_failure
+    assert entry["attempt_id"] == "a1"
+    assert Path(delivery.name).exists() == (repeated_failure and failure_stage != "receipt_unlink")
+    assert (directory / RECEIPT).exists() == repeated_failure
 
 
 @pytest.mark.parametrize("status", ["interrupted", "failed"])
@@ -4855,7 +4867,7 @@ def test_runtime_readiness_configuration_rejects_invalid_budget(seconds):
 def test_runtime_environment_uses_configured_path_and_budget_before_engine(tmp_path):
     cell = _cell()
     plan = _plan(cell)
-    plan.capability = SimpleNamespace(architecture="DeepseekV41ForCausalLM")
+    plan.capability.architecture = "DeepseekV41ForCausalLM"
     plan.options.decoder_replay = False
     settings = {
         "K8sConfig": {
@@ -4865,24 +4877,30 @@ def test_runtime_environment_uses_configured_path_and_budget_before_engine(tmp_p
             ]
         }
     }
-    overrides = _cell_generator_overrides(plan, cell, settings)
-    fpm_runner._write_runtime_environment(tmp_path, overrides)
-    actual = subprocess.run(
+    worker = {}
+    _render_cell(plan, cell, tmp_path, settings, worker_environment=worker)
+    runtime_path = tmp_path / fpm_runner.RUNTIME_ENV_FILENAME
+    assert "/custom/runtime components/src" not in runtime_path.read_text()
+    assert "DYN_FPM_DSV41_REAL_KV=1" in runtime_path.read_text()
+    program, delivery = fpm_runner._worker_command(
         [
             "bash",
             "-c",
             'source "$1"; printf "%s\\n%s\\n" "$PYTHONPATH" "$FPM_READINESS_TIMEOUT_SECONDS"',
             "bash",
-            str(tmp_path / fpm_runner.RUNTIME_ENV_FILENAME),
+            str(runtime_path),
         ],
+        worker,
+    )
+    actual = subprocess.run(
+        program,
+        input=delivery["stdin_text"],
         check=True,
         capture_output=True,
         text=True,
     )
     assert actual.stdout.splitlines() == ["/tmp/fpm-bench:/custom/runtime components/src", "600"]
-    env = {item["name"]: item["value"] for item in overrides["K8sConfig"]["extra_env"]}
-    assert env["PYTHONPATH"] == actual.stdout.splitlines()[0]
-    assert env["DYN_FPM_DSV41_REAL_KV"] == "1"
+    assert worker["PYTHONPATH"] == actual.stdout.splitlines()[0]
 
 
 def test_runtime_default_path_is_adapter_owned():
@@ -5574,27 +5592,82 @@ def test_k31_prefill_resume_retries_historical_kv_and_retains_zero_history(tmp_p
         assert record["attempt_id"] == "original"
 
 
-def test_real_renderer_archives_environment_digest_and_delivers_runtime_value(tmp_path):
-    import hashlib
-    import subprocess
-
-    token = 'synthetic-"private"-$746'
-    cell = _cell(dp=4)
-    _render_cell(_plan(cell), cell, tmp_path, {"K8sConfig": {"extra_env": [{"name": "HF_TOKEN", "value": token}]}})
-    saved = json.loads((tmp_path / "generator-request.json").read_text())
-    entry = next(item for item in saved["K8sConfig"]["extra_env"] if item["name"] == "HF_TOKEN")
-    assert entry == {
-        "name": "HF_TOKEN",
-        "value_from_env": "HF_TOKEN",
-        "value_sha256": hashlib.sha256(token.encode()).hexdigest(),
+@pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
+def test_real_renderer_archives_environment_digest_and_delivers_runtime_value(tmp_path, monkeypatch, executor):
+    token = 'synthetic-"private"-$746 café'
+    expected = {
+        "HF_TOKEN": token,
+        "PRIVATE_EMPTY": "",
+        "PYTHONPATH": "/synthetic/$overlay 'one'",
+        "PYTHONUSERBASE": "/synthetic/user site",
     }
-    # Inspect the engine script's literal shell export through Bash, without
-    # starting the benchmark or evaluating other generated launch commands.
-    line = next(line for line in (tmp_path / "run.sh").read_text().splitlines() if line.startswith("export HF_TOKEN="))
-    result = subprocess.run(
-        ["bash", "-c", line + '\nprintf %s "$HF_TOKEN"'], check=True, text=True, capture_output=True
+    cell = _cell(dp=4)
+    worker = {}
+    _render_cell(
+        _plan(cell),
+        cell,
+        tmp_path,
+        {"K8sConfig": {"extra_env": [{"name": k, "value": v} for k, v in expected.items()]}},
+        worker_environment=worker,
     )
-    assert result.stdout == token
+    assert worker == expected
+    saved = json.loads((tmp_path / "generator-request.json").read_text())
+    for name, value in expected.items():
+        assert {
+            "name": name,
+            "value_from_env": name,
+            "value_sha256": hashlib.sha256(value.encode()).hexdigest(),
+        } in saved["K8sConfig"]["extra_env"]
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            for value in expected.values():
+                if value:
+                    assert value.encode() not in data and json.dumps(value)[1:-1].encode() not in data
+    assert "export PRIVATE_EMPTY=" not in (tmp_path / fpm_runner.RUNTIME_ENV_FILENAME).read_text()
+
+    command = [
+        sys.executable,
+        "-c",
+        "import hashlib, json, os, sys; "
+        "print(json.dumps([hashlib.sha256(os.environ[k].encode()).hexdigest() for k in sys.argv[1:]]))",
+        *expected,
+    ]
+
+    monkeypatch.setattr(fpm_runner, "_command_env", lambda: {"PATH": os.environ["PATH"]})
+
+    def transport(argv, *, stdin_text, **kwargs):
+        assert json.loads(stdin_text) == expected and token not in str(argv)
+        if executor == "kubernetes":
+            assert argv[0] == "exec" and "-i" in argv
+            local = argv[argv.index("--") + 1 :]
+        else:
+            assert argv[0] == "srun"
+            local = argv[argv.index("/usr/bin/env") :]
+        return fpm_runner._run_command(local, stdin_text=stdin_text, **kwargs)
+
+    if executor == "kubernetes":
+        resource = _runner(tmp_path)
+        resource._kubectl = lambda *argv, **kwargs: transport(list(argv), **kwargs)
+        completed = resource._exec_checked("pod0", command, timeout=30, worker_environment=worker)
+    else:
+        monkeypatch.setenv("SLURM_JOB_ID", "1234")
+        resource = SlurmCellRunner(
+            tmp_path / "k8s_deploy.yaml",
+            tmp_path,
+            image="test-image",
+            mounts=(),
+            total_gpus=8,
+            cpus_per_task=16,
+            cpu_bind="cores",
+        )
+        resource._worker_environment = worker
+        resource.hosts = ["node0"]
+        resource._command = transport
+        completed = resource._exec("node0000", command, timeout=30)
+    assert json.loads(completed.stdout.splitlines()[0]) == [
+        hashlib.sha256(v.encode()).hexdigest() for v in expected.values()
+    ]
 
 
 def test_pythonhome_is_rejected_before_fpm_startup_artifacts(tmp_path):

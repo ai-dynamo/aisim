@@ -64,9 +64,15 @@ def _unique_environment_fields(pairs):
 
 
 class _EnvironmentLoader(yaml.SafeLoader):
+    def __init__(self, stream):
+        super().__init__(stream)
+        self.checked_mappings = set()
+
     def flatten_mapping(self, node):
-        # Check each original mapping before YAML expands its merge keys.
-        _unique_environment_fields([(key.value, None) for key, _ in node.value])
+        # Aliases revisit the same node after PyYAML has expanded its merge keys.
+        if node not in self.checked_mappings:
+            _unique_environment_fields([(key.value, None) for key, _ in node.value])
+            self.checked_mappings.add(node)
         super().flatten_mapping(node)
 
 
@@ -85,7 +91,7 @@ def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
             if not isinstance(child, dict):
                 raise TypeError(f"conflicting --generator-set path: {dotted!r}")
             cursor = child
-        if keys == ["K8sConfig", "extra_env"]:
+        if keys in (["K8sConfig"], ["K8sConfig", "extra_env"]):
             try:
                 cursor[keys[-1]] = json.loads(raw_value, object_pairs_hook=_unique_environment_fields)
             except json.JSONDecodeError:
@@ -99,7 +105,7 @@ def _load_generator_overrides(args: argparse.Namespace) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     if args.generator_config:
         with open(args.generator_config, encoding="utf-8") as handle:
-            loaded = yaml.safe_load(handle) or {}
+            loaded = yaml.load(handle, Loader=_EnvironmentLoader) or {}
         if not isinstance(loaded, dict):
             raise TypeError("--generator-config must contain a YAML mapping")
         payload = loaded

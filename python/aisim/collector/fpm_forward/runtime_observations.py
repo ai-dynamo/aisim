@@ -2067,7 +2067,7 @@ def _configuration(
     # campaign-local 0.28.0 adapter audited in runtime/instrumentation/vllm-0.28.0.md, which uses shared slots.
     runtime_version = bundle.manifest["runtime"]["version"]
     release = audited_release(runtime_version, (*MEMORY_SUPPORTED_VERSIONS, "0.28.0"))
-    from .runtime_k31 import is_audited_runtime
+    from .runtime_k31 import LEGACY_SOURCE_REVISION, is_audited_runtime
 
     is_k31_runtime = is_audited_runtime(bundle.manifest["runtime"])
     if is_k31_runtime:
@@ -2292,6 +2292,10 @@ def _configuration(
                     "kv_cache_bytes": accounting["initial_free_blocks"] * accounting["page_size_bytes"],
                 }
             )
+        if is_k31_runtime and bundle.manifest["runtime"]["source_revision"] != LEGACY_SOURCE_REVISION:
+            # The captured default builder consumes the TP workers' profiled budgets; historical receipts
+            # do not bind the selected builder. Physical allocation and budget bounds apply to both.
+            runtime_evidence.validate_rank_block_counts(phase, workers, schedulers)
         prefix_caching[phase] = _phase_prefix_caching(phase, workers, schedulers)
         # Only vLLM 0.33.0 records hold prefix-caching evidence and the startup concurrency.
         if prefix_caching[phase] is not None:

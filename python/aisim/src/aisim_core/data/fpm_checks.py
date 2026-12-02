@@ -30,6 +30,8 @@ from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
     LIBRARY_SCHEMA_IDS,
     MAX_WORKLOAD_COORDINATE,
+    NATIVE_CUDA_POLICIES,
+    NATIVE_MEDIAN_POLICIES,
     NATIVE_REQUIRED_COLUMNS,
     NATIVE_REQUIRED_COLUMNS_V7,
     ROLE_LIBRARY,
@@ -41,6 +43,7 @@ from aisim_core.data.fpm_library import (
     read_library_metadata,
     recover_reconstructed_metadata,
 )
+from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
 ROLE_LEGACY_PROFILE = "fpm-profile"
 
@@ -155,16 +158,6 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     required = NATIVE_REQUIRED_COLUMNS_V7 if library.artifact_schema.endswith("/v7") else NATIVE_REQUIRED_COLUMNS
     if columns is not None and (absent := [c for c in required if c not in columns]):
         add("library-columns", f"library lacks columns the native loader requires: {', '.join(absent)}")
-    if columns is not None and library.artifact_schema.endswith("/v7"):
-        execution = [name for name in NATIVE_REQUIRED_COLUMNS_V7 if name not in NATIVE_REQUIRED_COLUMNS]
-        if set(execution) <= columns:
-            for batch in pq.ParquetFile(_file(root, library.path)).iter_batches(batch_size=4096, columns=execution):
-                for name in execution:
-                    values = batch.column(name)
-                    if values.null_count or not (
-                        pa.types.is_string(values.type) or pa.types.is_large_string(values.type)
-                    ):
-                        add("library-execution-identity", f"schema-7 {name} must contain recorded, non-null strings")
     coordinate_minima = {"batch_size": 1, "total_prefill_tokens": 0, "total_kv_read_tokens": 0}
     if columns is not None and coordinate_minima.keys() <= columns:
         try:
@@ -228,9 +221,76 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
         try:
             for code, message in _check_row_declarations(_file(root, library.path), effective, manifest, columns):
                 add(code, message)
+            if effective["schema_version"] == 7:
+                finding = _check_execution_rows(_file(root, library.path), columns, effective["measurement_policy"])
+                if finding is not None:
+                    add(*finding)
         except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-rows", f"cannot scan the library rows: {exc}")
     return found
+
+
+def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tuple[str, str] | None:
+    # Match the native schema-7 reader. A legacy full-text row can predate KV seed provenance.
+    required = [*EXECUTION_COLUMNS, "workload_kind", "total_kv_read_tokens"]
+    median = NATIVE_MEDIAN_POLICIES.get(policy)
+    evidence = {}
+    if median:
+        _, protocol, boundary = median
+        evidence = dict(
+            measurement_policy=policy,
+            global_warmup_iterations=0,
+            warmup_repeats=5,
+            measurement_repeats=10,
+            state_protocol=protocol,
+            timing_boundary=boundary,
+        )
+    elif policy in NATIVE_CUDA_POLICIES:
+        evidence = dict(measurement_policy=policy, timing_scope="model_step_cuda")
+        required.extend(("measurement_reduction", "source_sample_count"))
+    required.extend(evidence)
+    if missing := set(required) - columns:
+        return "library-measurement-policy", f"schema-7 {policy!r} is missing row evidence: {sorted(missing)}"
+    if "kv_seed_regime" in columns:
+        required.append("kv_seed_regime")
+    for batch in pq.ParquetFile(parquet).iter_batches(batch_size=4096, columns=required):
+        for name in EXECUTION_COLUMNS:
+            values = batch.column(name)
+            if values.null_count or not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)):
+                return "library-execution-identity", f"schema-7 {name} must contain recorded, non-null strings"
+        for row in batch.to_pylist():
+            if any(type(row[name]) is not type(value) or row[name] != value for name, value in evidence.items()):
+                return "library-measurement-policy", f"row measurement evidence differs from {policy!r}"
+            execution = tuple(row[name] for name in EXECUTION_COLUMNS)
+            config_bound = execution != LEGACY_EXECUTION_IDENTITY
+            speculative = row["execution_profile"].startswith("speculative_round")
+            if speculative != (policy == "vllm_native_fpm_model_step_cuda_v1"):
+                return (
+                    "library-measurement-policy",
+                    "speculative-round execution requires the native CUDA measurement policy and vice versa",
+                )
+            if policy == "vllm_native_ar_model_step_cuda_v1" and config_bound:
+                return (
+                    "library-measurement-policy",
+                    "the autoregressive native CUDA policy requires full text execution",
+                )
+            if policy in NATIVE_CUDA_POLICIES:
+                count, reduction = row["source_sample_count"], row["measurement_reduction"]
+                if type(count) is not int or not (
+                    (reduction == "single_sample" and count == 1)
+                    or (reduction == "actual_upper_median" and 2 <= count <= MAX_WORKLOAD_COORDINATE)
+                ):
+                    return "library-measurement-policy", "native CUDA timing reduction and sample count disagree"
+            seed = row.get("kv_seed_regime")
+            if median and seed == "fake_fallback":
+                return "library-measurement-policy", "native median measurements cannot use fake_fallback KV state"
+            if (
+                (config_bound or policy == "vllm_native_ar_model_step_cuda_v1")
+                and (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0)
+                and seed != "real_kv"
+            ):
+                return "library-kv-seed", "config-bound cached prefill/decode requires real_kv provenance"
+    return None
 
 
 _MEDIAN_ROW_POLICY = {

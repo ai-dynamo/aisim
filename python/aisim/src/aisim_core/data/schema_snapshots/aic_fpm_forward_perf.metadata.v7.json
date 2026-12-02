@@ -702,7 +702,11 @@
       "enum": [
         "dynamo_native_single_sample_v1",
         "per_row_single_sample_or_median_of_3",
-        "per_row_single_sample_or_full_grid_median_v1"
+        "per_row_single_sample_or_full_grid_median_v1",
+        "vllm_native_fpm_prefix_seed_median_v1",
+        "sglang_native_fpm_radix_seed_median_v1",
+        "vllm_native_fpm_model_step_cuda_v1",
+        "vllm_native_ar_model_step_cuda_v1"
       ],
       "title": "Measurement Policy",
       "type": "string"

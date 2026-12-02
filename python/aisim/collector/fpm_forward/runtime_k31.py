@@ -365,7 +365,7 @@ def _validate_cache_inventory(cache, model_config):
         raise ValueError("K3.1 cache layers differ from the checkpoint decoder inventory")
 
 
-def _validate_packed_state_partition(groups):
+def _validate_packed_state_partition(groups, *, verify_attention_bucket=False):
     """Check homogeneous KDA pages packed alongside one balanced, mixed-page attention bucket."""
     attention_pages = Counter()
     state_pages = set()
@@ -380,14 +380,17 @@ def _validate_packed_state_partition(groups):
         else:
             attention_blocks.add(group["block_size_tokens"])
             attention_pages.update(pages)
-    if len(attention_blocks) != 1 or len(attention_pages) < 2 or len(state_pages) != 1:
+    if len(attention_blocks) != 1 or len(attention_pages) < 2:
         return
+    # The pinned mixed-page planner keeps an unbalanced bucket whole. For a balanced
+    # one its repeat count sets the minimum group size, so it also stays together.
+    if verify_attention_bucket and sum(group["kind"] == "attention" for group in groups) != 1:
+        raise ValueError("K3.1 compatible mixed-page attention layers must share one native cache group")
     repetitions = set(attention_pages.values())
-    if len(repetitions) != 1:
+    if len(repetitions) != 1 or len(state_pages) != 1:
         return
-    # The pinned block-outermost planner keeps this attention bucket whole.
-    # Its repeat count bounds the chunk size. The native objective minimizes
-    # unused layer slots and breaks ties in favor of the larger chunk.
+    # The native state-packing objective minimizes unused slots and breaks ties
+    # in favor of the larger chunk.
     attention_count = repetitions.pop()
     states = sum(state_counts)
     chunk = min(
@@ -562,7 +565,11 @@ def validate_attention_assignments(worker, *, model_config=None, conv_state_layo
         raise ValueError("K3.1 native attention requires initialized MLA and DSA indexer layers")
     if model_config is not None:
         _validate_cache_inventory(cache, model_config)
-        _validate_packed_state_partition(cache["groups"])
+        source_revision = worker.get("runtime", {}).get("source_revision")
+        _validate_packed_state_partition(
+            cache["groups"],
+            verify_attention_bucket=source_revision is not None and source_revision != LEGACY_SOURCE_REVISION,
+        )
     return observed
 
 
@@ -627,6 +634,47 @@ def _kernel_view_geometry(
     ):
         raise ValueError("K3.1 kernel-block view contradicts native pool stride or layer page coverage")
     return kernel
+
+
+def _validate_planner_alignment(spec, name):
+    """Check the initialized alignment against the pinned CUDA backend and cache spec."""
+    alignment = _positive(spec.get("block_stride_alignment_bytes"), "block stride alignment")
+    if spec["kind"] == "state":
+        allowed = {1}
+    else:
+        block = spec["block_size_tokens"]
+        payload = spec["unpadded_page_size_bytes"]
+        page = spec["spec_page_size_bytes"]
+        row = payload // block
+        indexer = spec["layer_classes"][name].endswith("KimiK3IndexerCache")
+        # AttentionSpec.page_size_bytes uses explicit padding verbatim, including
+        # when copy_with_new_block_size builds a smaller kernel page.
+        padding = spec.get("page_size_padded")
+        if "page_size_padded" in spec and (
+            (padding is None and page != payload)
+            or (padding is not None and (type(padding) is not int or padding != page))
+        ):
+            raise ValueError("K3.1 native attention page padding contradicts its physical page")
+        if not indexer and spec["cache_dtype_str"] != "fp8_ds_mla":
+            # flashinfer_mla_sparse.customize_spec -> align_blocks_to_rows(spec, 32).
+            allowed = {32 * row}
+        else:
+            # FP8 FlashMLA selects MultipleOf(64); the CUDA indexer advertises
+            # fixed size 64, which worker.utils.customize_attention_spec wraps identically.
+            kernel = math.gcd(64, block)
+            if kernel == block:
+                allowed = {1}
+            elif page > payload or padding is not None:
+                allowed = {page}
+            else:
+                allowed = {kernel * row}
+                if "page_size_padded" not in spec:
+                    # Before raw padding was observed, an explicit pad equal to
+                    # the manager payload is indistinguishable from no padding.
+                    allowed.add(page)
+    if alignment not in allowed:
+        raise ValueError("K3.1 native block stride alignment differs from the initialized backend geometry")
+    return alignment
 
 
 def validate_views(
@@ -837,11 +885,9 @@ def validate_views(
             raise ValueError("K3.1 native pool requires the observed CUDA default cache builder")
         group_bytes = Counter()
         alignment = 1
-        for group_id, spec in by_name.values():
+        for name, (group_id, spec) in by_name.items():
             group_bytes[group_id] += _positive(spec["spec_page_size_bytes"], "layer page size")
-            alignment = math.lcm(
-                alignment, _positive(spec.get("block_stride_alignment_bytes"), "block stride alignment")
-            )
+            alignment = math.lcm(alignment, _validate_planner_alignment(spec, name))
         widest = max(group_bytes.values())
         if page != (widest + alignment - 1) // alignment * alignment:
             raise ValueError("K3.1 shared block slot differs from the aligned native planner footprint")
