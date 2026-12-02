@@ -359,8 +359,10 @@ def test_the_builder_manifest_is_not_the_publication_manifest(tmp_path):
         writer.build_record(ROWS, RESULT, builder_manifest, work=tmp_path, **KWARGS)
 
 
-def scored_cell(tmp_path, monkeypatch):
-    """Score a small speculative capture with the real scorer; returns ``(scorer, shard, pairs, result path)``."""
+def scored_cell(tmp_path, monkeypatch, **timing_extra):
+    """Score a small speculative capture with the real scorer; returns ``(scorer, shard, pairs, result path)``.
+
+    ``timing_extra`` adds keys to the timing configuration (for example an ``estimator_config``)."""
     scorer = pytest.importorskip("scripts.fpm_accuracy.score_sglang_steps")
 
     class Estimator:
@@ -411,6 +413,7 @@ def scored_cell(tmp_path, monkeypatch):
                 "moe_ep_size": 2,
                 "estimation_mode": "op_level",
                 "fallback_policy": "deny",
+                **timing_extra,
             }
         )
     )
@@ -444,6 +447,51 @@ def test_real_scorer_output_becomes_a_record(tmp_path, monkeypatch):
     assert (record.results.n_total, record.results.n_scored) == (9, 9)  # three forward passes of each of three rounds
     assumptions = {a.name: a.value for a in record.assumptions}
     assert assumptions["measured_accept_len_mean"] == pytest.approx(2.5) and assumptions["truth_drops"] == {}
+
+
+def test_real_scorer_output_for_a_restored_state_snapshot_needs_the_spec_and_revision_asserted(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    snapshot = {"state_snapshot": {"path": "/snapshots/one", "sha256": "ab" * 32}}
+    scorer, shard, pairs, out = scored_cell(tmp_path, monkeypatch, estimator_config=snapshot)
+    result = json.loads(out.read_text())
+    # the configuration names an explicit root and a system, yet a packed snapshot would replace that root: not recorded
+    assert result["inputs"]["timing_config"]["systems_paths"] and result["inputs"]["timing_config"]["system"]
+    assert result["inputs"]["systems_roots"] is None and result["inputs"]["system_spec_sha256"] is None
+    manifest = {**MANIFEST, "artifacts": [{**MANIFEST["artifacts"][0], "sha256": scorer.sha256_file(shard)}]}
+    spec = systems.spec_file_sha256(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml")
+    kwargs = {**KWARGS, "spec_sha256": spec, "evaluator_revision": recorded_scorer_revision(result)}
+    rows = writer.read_pairs(pairs)
+    with pytest.raises(ValueError, match="recorded no digest of the system spec"):
+        writer.build_record(rows, result, manifest, work=tmp_path / "refused", **kwargs)
+    record, _ = writer.build_record(
+        rows,
+        result,
+        manifest,
+        work=tmp_path / "work",
+        assert_system_spec=True,
+        pairs_sha256=scorer.sha256_file(pairs),
+        **kwargs,
+    )
+    assert (record.results.n_total, record.results.n_scored) == (9, 9)
+    checks = {a.name: (a.value, a.status) for a in record.assumptions}
+    assert checks["op_data_revision_check"] == ("asserted by the producer", "estimated")
+    assert (
+        checks["system_spec_check"][1] == "estimated" and "asserted by the producer" in checks["system_spec_check"][0]
+    )
+    # the same result through the command: refused without the flag, written with it
+    pin = tmp_path / "op_latency_pin.json"
+    pin.write_bytes(PIN)
+    manifest_path = tmp_path / "aisim-manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    command = [
+        "--pairs", str(pairs), "--result", str(out), "--manifest", str(manifest_path), "--dataset-revision", SHA,
+        "--code-version", SHA, "--op-latency-pin", str(pin), "--root", str(tmp_path / "dataset"),
+        "--evaluator-revision", kwargs["evaluator_revision"],
+        "--system-spec", str(systems.PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml"), "--producer-name", "test-producer",
+    ]  # fmt: skip
+    with pytest.raises(ValueError, match="recorded no digest of the system spec"):
+        writer.main(command)
+    assert writer.main([*command, "--assert-system-spec"]) == 0
 
 
 def test_the_writer_command_publishes_scorer_output_and_refuses_a_changed_pairs_file(tmp_path, monkeypatch):
@@ -558,8 +606,14 @@ def test_a_restored_state_snapshot_makes_the_configured_roots_no_evidence_of_the
         writer.check_op_revision({"systems_paths": [named], **snapshot}, SHA, {"op-latency": "cd" * 20})
     kwargs = {**KWARGS, "work": tmp_path / "work"}
     timing = {**RESULT["inputs"]["timing_config"], "systems_paths": [named], **snapshot}
-    inputs = {**RESULT["inputs"], "timing_config": timing, "systems_roots": [named]}
-    record, _ = writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, **kwargs)
+    # what the scorer records for a restored snapshot: no roots and no spec digest (see the real-scorer test below)
+    inputs = {**RESULT["inputs"], "timing_config": timing, "systems_roots": None, "system_spec_sha256": None}
+    record, _ = writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, assert_system_spec=True, **kwargs)
+    check = next(a for a in record.assumptions if a.name == "op_data_revision_check")
+    assert (check.value, check.status) == ("asserted by the producer", "estimated")
+    # even a recorded root that names the pinned revision is not evidence once a snapshot is restored
+    with_roots = {**inputs, "systems_roots": [named]}
+    record, _ = writer.build_record(ROWS, {**RESULT, "inputs": with_roots}, MANIFEST, assert_system_spec=True, **kwargs)
     check = next(a for a in record.assumptions if a.name == "op_data_revision_check")
     assert (check.value, check.status) == ("asserted by the producer", "estimated")
 
