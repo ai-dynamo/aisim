@@ -193,10 +193,12 @@ ZIPF_PUBLISHED = {
         [[11, 7, 6, 7], [10, 3, 7, 10], [11, 5, 4, 8], [8, 8, 6, 6], [10, 9, 8, 7]],
     ),
 }
-# ZIPF_PINNED: 128 tokens (32 verify requests), a point of the sweep's extension past 64
-# tokens. No rows are published there; these values pin the draw the collector would time.
-# The top-k of the collector that produced the published rows gives the same ids, and at
-# EP4 draw 3 breaks a tie in distinct experts by token slots (rank 3 onto rank 0).
+# ZIPF_PINNED: 128 tokens (32 verify requests) and 512 tokens (128 requests, the sweep's
+# last point), points of the sweep's extension past 64 tokens. No rows are published
+# there; these values pin the draw the collector would time. The top-k of the collector
+# that produced the published rows gives the same ids. At 128 tokens and EP4, draw 3
+# breaks a tie in distinct experts by token slots (rank 3 onto rank 0); at 512 tokens and
+# EP4, draws 3 and 4 do (ranks 1 and 2). At EP1 the one rank holds every routed expert.
 ZIPF_PINNED = {
     (128, 2): (
         "e27cb39aa832b0b915b6d8974f66c747d7ebed88364504eacb75ed230a72b859",
@@ -205,6 +207,14 @@ ZIPF_PINNED = {
     (128, 4): (
         "97ac2bc807b3826cc9319921e2596a5a4bccb681b96c7b81f875dd5e53edb73d",
         [[82, 79, 80, 74], [86, 78, 76, 75], [80, 73, 70, 69], [78, 71, 78, 72], [79, 66, 66, 71]],
+    ),
+    (512, 1): (
+        "d7d3e05701341590f8b66f693ec9c1835bef2ec03453c1fdb06cdcb9295ba2e8",
+        [[471], [478], [491], [481], [468]],
+    ),
+    (512, 4): (
+        "d5010e33e39606b734d37debef3f12ca7da845cd5627fb44bd9e71495dc53d09",
+        [[120, 117, 118, 116], [122, 120, 115, 121], [123, 123, 122, 123], [122, 119, 118, 122], [121, 115, 116, 116]],
     ),
 }
 
@@ -242,7 +252,7 @@ def test_zipf_routing_reproduces_the_draws_behind_the_published_rows(num_tokens,
 
 @pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_PINNED))
 def test_zipf_routing_reproduces_the_pinned_draws_past_64_tokens(num_tokens, ep):
-    """128 tokens has no published row: this pins the draw the extended sweep would time."""
+    """128 and 512 tokens have no published rows: this pins the draws the extended sweep would time."""
     _assert_golden(ZIPF_PINNED, num_tokens, ep)
 
 

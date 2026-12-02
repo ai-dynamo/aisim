@@ -203,8 +203,8 @@ def test_moe_plans_each_checkpoint_quant_mode_once_on_the_serving_runner(sm, mod
 
 
 # MTP target verify at 4 tokens a request: every batch to 16, then up to 64 requests
-# (256 tokens), and 1 and 2 tokens.
-ZIPF_TOKENS = (1, 2, *range(4, 65, 4), 72, 80, 96, 112, 128, 160, 192, 224, 256)
+# (256 tokens) and on to 128 requests (512 tokens), and 1 and 2 tokens.
+ZIPF_TOKENS = (1, 2, *range(4, 65, 4), 72, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512)
 # The serving cells' MoE layouts (moe_tp, moe_ep): H200 FP8 TP2/EP2 and TP4/EP4;
 # NVFP4 on B200/B300/GB300 at TP1, B200 TP2 (moe_tp 2) and TP4/EP4.
 ZIPF_FP8 = {("fp8_block", 1, 2, FP8), ("fp8_block", 1, 4, FP8)}
