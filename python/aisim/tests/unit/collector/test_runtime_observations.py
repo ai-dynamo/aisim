@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -24,6 +25,14 @@ from .test_fpm_runtime_memory import _probe_backed_glm_plan, _vllm_config
 from .test_runtime_instrumentation import _manifest
 
 pytestmark = pytest.mark.unit
+
+
+def test_nixl_transfer_source_digest_matches_rust_width_validator():
+    rust_path = Path(__file__).resolve().parents[5] / "crates/core/src/perfmodel/fpm/nixl/transfer_widths.rs"
+    digest_literal = re.search(r'^const SOURCE_DIGEST: &str = "([0-9a-f]{64})";$', rust_path.read_text(), re.MULTILINE)
+    assert digest_literal is not None, "Rust transfer-width source digest must be pinned"
+    sources = json.dumps(runtime_observations.NIXL_TRANSFER_SOURCE_HASHES, sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(sources.encode()).hexdigest() == digest_literal.group(1)
 
 
 @pytest.mark.parametrize("observed", [None, {}, {"hf_quant_config.json": "b" * 64}, {"hf_quant_config.json": "a" * 64}])
