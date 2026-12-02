@@ -602,7 +602,12 @@ def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
     from collector.op_plans import plan
 
     mod = _import_module(monkeypatch)
-    rows = plan("qwen38_module", "sglang", 103).rows
+    # Verify points are opt-in: the default plan (a full collection) holds none, and
+    # --phase verify plans them.
+    assert "verify" not in {row[1] for row in plan("qwen38_module", "sglang", 103).rows}
+    assert mod._cli_plan_rows("generation", 103) == plan("qwen38_module", "sglang", 103).rows
+    rows = mod._cli_plan_rows("verify", 103)
+    assert "verify" not in {row[1] for row in plan("qwen38_module", "sglang", 103).rows}
     # An alias of the declared checkpoint selects the declared module rows.
     selected = mod._cli_rows(
         rows,

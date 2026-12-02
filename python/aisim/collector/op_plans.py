@@ -29,12 +29,14 @@ function and an :class:`OpPlan` entry in ``OP_PLANS``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
@@ -2187,6 +2189,25 @@ _QWEN38_GROUP = (
     "ple_table_dtype",
 )
 
+# The QSA target-verify points are opt-in coverage, as long-context points are
+# (collector/coverage.py): the default plan, which collect.py runs through
+# get_qwen38_module_test_cases, holds none, and only an explicit request plans
+# them (collect_qwen38_module --phase verify, inside qwen38_qsa_verify_coverage).
+# They stay opt-in until the consumer prices verify rows (the Rust loader skips
+# them, perf_database/qwen38.rs) and the GPU smoke passes
+# (benchmarks/evidence/qwen38-qsa-verify-smoke/; collector/sglang/registry.py).
+_QWEN38_QSA_VERIFY = ContextVar("collector_plan_qwen38_qsa_verify", default=False)
+
+
+@contextlib.contextmanager
+def qwen38_qsa_verify_coverage():
+    """Plan the opt-in QSA target-verify points of qwen38_module too, while planning."""
+    token = _QWEN38_QSA_VERIFY.set(True)
+    try:
+        yield
+    finally:
+        _QWEN38_QSA_VERIFY.reset(token)
+
 
 def _qwen38_qsa_points(phase: str, sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
     """The (batch, prefix, x) QSA points of one phase within the sweep's budgets and the model's context."""
@@ -2224,8 +2245,9 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     A row declares the checkpoint (its aliases share the module: attention and PLE
     projections are BF16 and the PLE table FP8 in every declared artifact), its
     attention TP shards and its PLE table dtype; the base sweep gives the points.
-    QSA runs every phase (prefill, decode and MTP target verify) on every TP shard, KV
-    dtype and indexer dtype. ``ple`` runs every TP shard:
+    QSA runs prefill and decode, and the opt-in MTP target verify
+    (qwen38_qsa_verify_coverage), on every TP shard, KV dtype and indexer dtype.
+    ``ple`` runs every TP shard:
     the rank's PLE compute is replicated across attention TP, so each row times the
     same module, and the vocabulary-shard all-reduce stays out of the local-compute
     scope. ``ple_gather`` runs TP 1 only: a TP>1 rank gathers from a vocabulary
@@ -2241,7 +2263,7 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
         max_position = int(row["max_position_embeddings"])
         shards = [int(tp) for tp in row["tensor_parallel_sizes"]]
         ple_dtypes = [str(dtype) for dtype in row["ple_table_dtypes"]]
-        for phase in ("context", "generation", "verify"):
+        for phase in ("context", "generation", "verify") if _QWEN38_QSA_VERIFY.get() else ("context", "generation"):
             points = _qwen38_qsa_points(phase, sweep, max_position)
             for tp in shards:
                 for kv_dtype in sweep["kv_cache_dtypes"]:
