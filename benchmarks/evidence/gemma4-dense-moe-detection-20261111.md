@@ -12,7 +12,7 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `b18c2819f`, the review-round commit on top of the
+The current code head is `236bd108c`, the review-round commit on top of the
 rebase of this branch onto `origin/main` `18306eeff`. It contains the
 omitted-MoE-pair rejection, the single-dimension fallback resolution, the
 pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
@@ -51,7 +51,7 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `b18c2819f`, the review-round commit on the rebase of
+The current code head is `236bd108c`, the review-round commit on the rebase of
 this branch directly onto `origin/main` `18306eeff`; no merge commit remains.
 The pre-rebase history included three merges of `main` (`24d06d418`,
 `1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
@@ -269,9 +269,32 @@ still resolves explicit widths after its own checks. The two expert-tile tests
 that used an architecture-less nested config to exercise omission now pass
 explicit widths and assert the typed rejection for the omitted form.
 
+`1ded0b29e` and `236bd108c` close the download-policy and remaining capacity
+review findings. The classification reads the capacity path adds now keep the
+native path's database-before-download ordering for an unbundled HF ID: when
+the database is unavailable, the fallback's policy-aware loader decides
+whether to fetch metadata, so `allow_hf_config_download=False` reaches the
+offline error without a network read, while local and bundled checkpoints keep
+their validation and an opted-in caller keeps remote loading
+(`test_kv_preflight_respects_offline_checkpoint_policy`,
+`test_kv_fallback_downloads_checkpoint_metadata_when_enabled`,
+`test_kv_native_remote_checkpoint_loading_stays_after_database`,
+`test_kv_checkpoint_policy_preserves_gemma4_validation`). The attention
+dimensions are validated with `validate_parallel_size` before an omitted pair
+is resolved, so a fractional width cannot resolve `1x1`
+(`test_fractional_attention_width_is_rejected_before_pair_resolution`). The
+fallback re-resolves the pair from the loaded pricing config, so a transient
+classification failure cannot price an omitted routed pair as dense
+(`test_estimate_kv_cache_rejects_an_omitted_routed_pair_when_classification_fails`).
+The raw routed probe applies the same per-constructor expert default as the
+geometry read, so a refused wrapper with a GPT-OSS decoder and no explicit
+count is routed (`test_raw_routed_probe_applies_the_gpt_oss_expert_default`,
+`test_estimate_kv_cache_rejects_an_omitted_pair_for_a_gpt_oss_wrapper`). Both
+capacity pages now state the dense Gemma 4 `moe_ep_size` exception.
+
 ### Verification at the current head
 
-Local runs at `b18c2819f`, after rebasing the branch onto `origin/main`
+Local runs at `236bd108c`, after rebasing the branch onto `origin/main`
 `18306eeff`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
@@ -295,15 +318,15 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `b18c2819f` | 2,003 passed, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `b18c2819f` | 480 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `b18c2819f` | 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `b18c2819f` | 1,484 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `b18c2819f` | 6 passed; no skips |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `236bd108c` | 2,016 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `236bd108c` | 480 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `236bd108c` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `236bd108c` | 1,484 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `236bd108c` | 6 passed; no skips |
 | `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
 The pytest row is this command, run from the repository root at
-`b18c2819f`:
+`236bd108c`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -326,10 +349,10 @@ The separate 2026-11-18 run below is a different, nine-path selection and is
 kept as historical context for its own SHA.
 
 The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
-because main added tests during the rebase. The pytest total is four above the
-1,999 recorded at `0f061a6c2` because these commits add three tests and one
-routed parametrization. These are local results. The only commit after
-`b18c2819f` updates this document. **No Full CI run exists for this branch**;
+because main added tests during the rebase. The pytest total is seventeen above
+the 1,999 recorded at `0f061a6c2` because these commits add sixteen tests and
+one routed parametrization. These are local results. The only commit after
+`236bd108c` updates this document. **No Full CI run exists for this branch**;
 admission remains with the maintainer.
 
 ### Support-matrix artifacts at the current head
