@@ -6,12 +6,18 @@
 The core turns one draw's random inputs into the routing and imports no
 torch, so these tests run where CI has no torch. They feed it numpy draws;
 ``test_helper_moe_distribution.py`` checks, with real torch, that
-``zipf_topk_ids`` hands it the draws of the point's torch generator.
+``zipf_topk_ids`` hands it the draws of the point's torch generator. The
+golden tests at the end pin the routing of the draws behind the published
+``zipf_1.04`` rows, rebuilt from torch's CPU generator without torch.
 """
+
+import hashlib
 
 import numpy as np
 import pytest
-from collector.helper import _zipf_topk_ids_from_draws
+from collector.helper import ZIPF_ROUTING_SEED, _zipf_topk_ids_from_draws
+
+from tests.unit.collector._real_torch import real_torch
 
 pytestmark = pytest.mark.unit
 
@@ -78,3 +84,158 @@ def test_zipf_routing_reproduces_the_serving_fit(ep, busiest, typical):
 def test_zipf_routing_rejects_layouts_it_cannot_shard(num_experts, topk, ep):
     with pytest.raises(ValueError, match="zipf routing needs"):
         _draw(np.random.default_rng(0), 4, ep, num_experts=num_experts, topk=topk)
+
+
+# --- The draws behind the published zipf_1.04 rows --------------------------------------
+#
+# aisim-data 110914c6 (H200) and 257447fc (B200, B300, GB300) hold zipf_1.04 MoE rows the
+# collector at a7974eb85 measured. Each token point times five draws from
+# zipf_routing_generator(tokens), torch.Generator(device="cpu").manual_seed(
+# ZIPF_ROUTING_SEED + tokens); each draw takes torch.randperm(512), then
+# torch.rand(tokens, 512, dtype=float64), and routes 10 experts per token at s = 1.04. CI
+# has no torch, so _torch_cpu_draws rebuilds that stream in numpy:
+# - the CPU generator is MT19937 seeded by init_genrand (ATen core/MT19937RNGEngine.h);
+# - randperm of a small n swaps element i with i + random() % (n - i), i = 0 .. n - 2
+#   (ATen native/TensorFactories.cpp randperm_cpu), one 32-bit output per swap;
+# - a float64 uniform takes two outputs, (first << 32 | second) & (2**53 - 1), times 2**-53
+#   (CPUGeneratorImpl::random64, core/TransformationHelper.h uniform_real).
+# The rebuilt draws reproduce every per-draw count the GPU split run recorded from torch's
+# own draws (benchmarks/evidence/qwen38-moe-zipf-routing/split/split.json: EP2, all 18 token
+# points; 32 tokens below), and test_zipf_topk_ids_reproduces_the_golden_draws checks them
+# against torch wherever torch is installed.
+#
+# The golden values are the routing of those draws at a7974eb85. That commit took the top-k
+# with torch.topk, the core with a stable argsort; on these draws the smallest relative gap
+# between a row's sorted top-11 keys is above 1e-5, so the selection and its order depend
+# neither on the sort nor on last-bit differences in log, and both give the ids below. A
+# change to the draw order, the popularity, the Gumbel keys, the top-k order or the
+# busiest-rank tie-break changes a hash and fails here.
+
+_MT_UPPER, _MT_LOWER, _MT_MATRIX = np.uint32(0x80000000), np.uint32(0x7FFFFFFF), np.uint32(0x9908B0DF)
+
+
+def _mt_twist(current, following, far):
+    mixed = (current & _MT_UPPER) | (following & _MT_LOWER)
+    odd = (mixed & np.uint32(1)).astype(bool)
+    return far ^ (mixed >> np.uint32(1)) ^ np.where(odd, _MT_MATRIX, np.uint32(0))
+
+
+def _mt19937(seed: int, count: int) -> np.ndarray:
+    """The first ``count`` 32-bit outputs of MT19937 seeded by init_genrand(seed)."""
+    words = [seed & 0xFFFFFFFF]
+    for index in range(1, 624):
+        words.append((1812433253 * (words[-1] ^ (words[-1] >> 30)) + index) & 0xFFFFFFFF)
+    state = np.array(words, dtype=np.uint32)
+    blocks = []
+    for _ in range(-(-count // 624)):
+        state[0:227] = _mt_twist(state[0:227], state[1:228], state[397:624])
+        state[227:454] = _mt_twist(state[227:454], state[228:455], state[0:227])
+        state[454:623] = _mt_twist(state[454:623], state[455:624], state[227:396])
+        state[623:624] = _mt_twist(state[623:624], state[0:1], state[396:397])
+        out = state.copy()
+        out ^= out >> np.uint32(11)
+        out ^= (out << np.uint32(7)) & np.uint32(0x9D2C5680)
+        out ^= (out << np.uint32(15)) & np.uint32(0xEFC60000)
+        out ^= out >> np.uint32(18)
+        blocks.append(out)
+    return np.concatenate(blocks)[:count]
+
+
+def _torch_cpu_draws(num_tokens: int, *, num_experts: int = 512, draws: int = 5):
+    """The (order, uniform) draws zipf_topk_ids takes from zipf_routing_generator(num_tokens)."""
+    per_draw = (num_experts - 1) + 2 * num_tokens * num_experts
+    stream = _mt19937(ZIPF_ROUTING_SEED + num_tokens, per_draw * draws)
+    result = []
+    for draw in range(draws):
+        words = stream[draw * per_draw : (draw + 1) * per_draw]
+        order = np.arange(num_experts, dtype=np.int64)
+        for i in range(num_experts - 1):
+            j = i + int(words[i]) % (num_experts - i)
+            order[i], order[j] = order[j], order[i]
+        pairs = words[num_experts - 1 :].astype(np.uint64).reshape(-1, 2)
+        bits = ((pairs[:, 0] << np.uint64(32)) | pairs[:, 1]) & np.uint64((1 << 53) - 1)
+        result.append((order, (bits.astype(np.float64) * 2.0**-53).reshape(num_tokens, num_experts)))
+    return result
+
+
+def _ids_sha256(ids) -> str:
+    return hashlib.sha256(np.ascontiguousarray(ids, dtype="<i8").tobytes()).hexdigest()
+
+
+def _golden_routing(num_tokens: int, ep: int):
+    """The five draws' routing, [5, num_tokens, 10] int64."""
+    draws = _torch_cpu_draws(num_tokens)
+    return np.stack([_zipf_topk_ids_from_draws(order, uniform, 10, ep, 1.04) for order, uniform in draws])
+
+
+# (tokens, ep): sha256 of the five draws' [5, tokens, 10] int64 ids (little-endian, C order)
+# and each draw's distinct experts per EP rank after the busiest-rank swap. At 28 tokens and
+# EP4, draw 2 breaks a tie in distinct experts by token slots (rank 3 onto rank 0); at 4
+# tokens and EP4, draws 1 and 3 break ties in both by the lowest rank (ranks 1 and 0).
+ZIPF_GOLDEN = {
+    (32, 2): (
+        "3fea688f179ee9f59c9cb3ea9b7d8918afb8bd09cc80c663f7691400451cd28d",
+        [[80, 61], [73, 71], [77, 65], [70, 68], [74, 61]],
+    ),
+    (32, 4): (
+        "070467c72f66238fa2402a25d021704145c29c77f455bdcb5a439f81c3872cab",
+        [[41, 39, 29, 32], [40, 33, 38, 33], [39, 37, 28, 38], [38, 32, 36, 32], [37, 37, 34, 27]],
+    ),
+    (28, 4): (
+        "9203bf7982afc8501fd2e497968993306e9d22613261e04f897f91e5702a0c7f",
+        [[39, 25, 30, 24], [42, 31, 34, 30], [35, 24, 31, 35], [43, 37, 20, 23], [37, 32, 25, 34]],
+    ),
+    (4, 4): (
+        "9aef52e817601cd4a52966efb61c4f353a1e0d74e1b2651ccdf8cc2c8d2db2e0",
+        [[11, 7, 6, 7], [10, 3, 7, 10], [11, 5, 4, 8], [8, 8, 6, 6], [10, 9, 8, 7]],
+    ),
+}
+
+
+def test_the_rebuilt_generator_is_mt19937():
+    # The C++ standard's check: the 10000th output of a default-seeded mt19937 (seed 5489).
+    assert int(_mt19937(5489, 10000)[-1]) == 4123659995
+
+
+def test_the_rebuilt_draws_are_the_split_runs_torch_draws():
+    """At 32 tokens and EP2 the GPU split run recorded, per draw of torch's own generator, the
+    distinct experts on rank 0 and rank 1 and the token slots on rank 0 (split.json)."""
+    local, other, slots = [], [], []
+    for ids in _golden_routing(32, 2):
+        flat = ids.ravel()
+        local.append(len(set(flat[flat < 256].tolist())))
+        other.append(len(set(flat[flat >= 256].tolist())))
+        slots.append(int((flat < 256).sum()))
+    assert local == [80, 73, 77, 70, 74]
+    assert other == [61, 71, 65, 68, 61]
+    assert slots == [186, 148, 174, 169, 206]
+
+
+@pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_GOLDEN))
+def test_zipf_routing_reproduces_the_draws_behind_the_published_rows(num_tokens, ep):
+    digest, distinct = ZIPF_GOLDEN[(num_tokens, ep)]
+    ids = _golden_routing(num_tokens, ep)
+    assert [_distinct_per_rank(draw, 512, ep) for draw in ids] == distinct
+    assert _ids_sha256(ids) == digest
+
+
+def test_tied_keys_go_to_the_lower_expert_index():
+    """The published draws never tie (see above), so the sort kind cannot change their routing;
+    tied keys show it. The stable argsort takes the lower expert index first, and a sort that
+    is not stable (quicksort, heapsort) orders these ties differently."""
+    uniform = np.random.default_rng(1).choice([0.2, 0.4, 0.6, 0.8], size=(64, 512))
+    # Exponent 0 gives every expert the same popularity: the keys are the four Gumbel values.
+    topk_ids = _zipf_topk_ids_from_draws(np.arange(512), uniform, 10, 1, 0.0)
+    assert topk_ids.tolist() == [np.flatnonzero(row == 0.8)[:10].tolist() for row in uniform]
+
+
+@pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_GOLDEN))
+def test_zipf_topk_ids_reproduces_the_golden_draws(num_tokens, ep):
+    """With torch (the collector image), the entry path the collector calls gives the same ids;
+    without it this test skips and the rebuilt stream stands in."""
+    with real_torch():
+        from collector.helper import zipf_routing_generator, zipf_topk_ids
+
+        generator = zipf_routing_generator(num_tokens)
+        ids = np.stack([zipf_topk_ids(num_tokens, 512, 10, ep, 1.04, generator).numpy() for _ in range(5)])
+    assert _ids_sha256(ids) == ZIPF_GOLDEN[(num_tokens, ep)][0]
