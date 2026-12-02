@@ -89,6 +89,14 @@ def _task_fn(label, behavior, device):
         from helper import FatalCollectError
 
         raise FatalCollectError(f"simulated unusable staging file: {label}")
+    elif behavior == "fatal_persist_other_spelling":
+        # ``collect.py`` imports ``helper`` when it runs from ``collector/``,
+        # while the op modules import ``collector.helper``: both spellings must
+        # resolve to one module object, or this class is not the executor's
+        # ``FatalCollectError`` and the fatal branch never runs.
+        from collector.helper import PerfLogError
+
+        raise PerfLogError(f"simulated unusable staging file: {label}")
     elif behavior == "hang":
         # a wedged kernel: never returns (Event.wait is immune to the shortened
         # time.sleep the parent patched before forking, and survives SIGUSR1)
@@ -470,6 +478,24 @@ class TestTaskExceptions:
         assert _load_failed_ids(tmp_path, "fatal_persist") == {"t0"}
         assert _load_done_ids(tmp_path, "fatal_persist") == set()
         assert {e["task_id"] for e in errors if e.get("error_type") == "WorkerOrphanedTask"} == {"t1", "t2", "t3"}
+
+    def test_fatal_error_from_the_other_module_spelling_stops_the_collection(self, tmp_path):
+        """``collector.helper.PerfLogError`` is the executor's FatalCollectError.
+
+        ``collect.py`` run as a script imports plain ``helper``, while the op
+        modules import ``collector.helper``. Two module objects would define two
+        class hierarchies, so a persistence failure raised by an op module would
+        escape the executor's ``FatalCollectError`` check.
+        """
+        assert sys.modules["collector.helper"] is sys.modules["helper"]
+
+        tasks = _tasks([("t0", "fatal_persist_other_spelling"), ("t1", "normal")])
+        errors = _run(tasks, 1, tmp_path, module_name="fatal_persist_alias")
+
+        assert [e["task_id"] for e in errors if e.get("error_type") == "PerfLogError"] == ["t0"]
+        assert _load_failed_ids(tmp_path, "fatal_persist_alias") == {"t0"}
+        assert _load_done_ids(tmp_path, "fatal_persist_alias") == set()
+        assert {e["task_id"] for e in errors if e.get("error_type") == "WorkerOrphanedTask"} == {"t1"}
 
     def test_oom_records_once_and_restarts_worker(self, tmp_path, monkeypatch):
         oom_error = type("OutOfMemoryError", (Exception,), {})

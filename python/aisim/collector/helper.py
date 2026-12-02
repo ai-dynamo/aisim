@@ -45,6 +45,12 @@ EXIT_CODE_RESTART = 10  # Exit code to indicate restart is needed
 # contain (registry-only op, or a stale shard plan). Distinct from argparse's 2 so a
 # scheduler can mark the shard terminal instead of retrying it.
 EXIT_CODE_OPS_NOT_IN_PLAN = 3
+# A measurement child exits with this when it could not durably persist a row:
+# the perf-log file, not the measured point, is broken, so the parent turns the
+# exit into a FatalCollectError and the op's remaining cases are dropped. The
+# child cannot raise the class across the process boundary, so the code is the
+# signal (see the MSA module collectors' subprocess entrypoints).
+EXIT_CODE_FATAL_PERSIST = 4
 PERF_TRANSACTION_FILENAME = ".perf-finalization.transaction.json"
 SIDECAR_TRANSACTION_FILENAME = ".collection_meta.transaction.json"
 SIDECAR_STAGING_FILENAME = ".collection_meta.pending.yaml"
@@ -4687,3 +4693,20 @@ def get_device_str():
     elif torch.xpu.is_available():
         return "xpu"
     raise RuntimeError("No supported device (need CUDA or XPU)")
+
+
+# ``collector/helper.py`` is imported under two names: ``collector.helper`` by
+# the package modules (``collect.py`` under ``-m``, every op module), and plain
+# ``helper`` when ``collect.py`` runs as a script with ``collector/`` on
+# ``sys.path``. Two module objects would define two ``FatalCollectError``
+# classes and two sets of runtime state, so a ``PerfLogError`` raised through
+# one spelling would not be the ``FatalCollectError`` the executor checks.
+# Register whichever spelling loads first under both names; the second spelling
+# then resolves to this module instead of executing the file again.
+if __name__ in ("helper", "collector.helper"):
+    _helper_module = sys.modules[__name__]
+    sys.modules.setdefault("helper", _helper_module)
+    sys.modules.setdefault("collector.helper", _helper_module)
+    _collector_package = sys.modules.get("collector")
+    if _collector_package is not None:
+        _collector_package.helper = _helper_module

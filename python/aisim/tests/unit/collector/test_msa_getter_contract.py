@@ -31,7 +31,11 @@ class _Dummy:
         self.__dict__.update(kwargs)
 
 
-class _StubPerfLogError(RuntimeError):
+class _StubFatalCollectError(RuntimeError):
+    """Stand-in for ``collector.helper.FatalCollectError`` in the import stub."""
+
+
+class _StubPerfLogError(_StubFatalCollectError):
     """Stand-in for ``collector.helper.PerfLogError`` in the import stub."""
 
 
@@ -78,6 +82,7 @@ def _install_helper_stub(monkeypatch):
     _stub_module(
         monkeypatch,
         "collector.helper",
+        FatalCollectError=_StubFatalCollectError,
         PeriodicGarbageCollector=_PeriodicGCStub,
         PerfLogError=_StubPerfLogError,
         _resolve_local_model_path=lambda path: path,

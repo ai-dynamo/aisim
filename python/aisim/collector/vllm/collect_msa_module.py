@@ -117,6 +117,7 @@ if _REPO_ROOT not in sys.path:
 
 from collector.case_generator import MLAModuleModelSpec, get_mla_module_model_specs
 from collector.helper import (
+    FatalCollectError,
     PerfLogError,
     _resolve_local_model_path,
     benchmark_with_power,
@@ -1710,8 +1711,13 @@ def _cleanup():
     torch.cuda.empty_cache()
 
 
-class PerfLogWriteError(RuntimeError):
-    """Fail the subprocess when a measured MSA row was not durably persisted."""
+class PerfLogWriteError(FatalCollectError):
+    """Fail the op when a measured MSA row was not durably persisted.
+
+    Persistence is part of task completion, and the perf-log file is shared by
+    every remaining point of the op, so the executor drops them instead of
+    re-entering the same broken file once per case.
+    """
 
 
 def _persist_msa_row(
