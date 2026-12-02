@@ -5,6 +5,7 @@ contract, and the orphan keep rule that framework-mode probes depend on."""
 
 import importlib.util
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -312,6 +313,128 @@ def test_golden_facts_status_flags_the_swallowed_resolution_failure(pd):
     assert st["applied"] is False and "rtx_pro_6000_server" in st["reason"]
     assert pd.golden_facts_status("Generated 4 artifacts\n") == {"applied": True}
     assert pd.golden_facts_status("") == {"applied": True}
+
+
+# --- golden render: the generator's own naive path, no `aiconfigurator` executable ---
+
+
+def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch):
+    """render_golden runs naive_render.py with the interpreter of the generator's environment. What
+    lands under golden/ is what the generator's naive path gives for the run's model, GPU count,
+    system, release, deployment target and cli_extra_args: every artifact, and the generator
+    parameters the render started from. The fpm target refuses to render without the
+    --benchmark-mode override, so cli_extra_args that do not reach the generator fail here too."""
+    import yaml
+
+    import aisim
+    from aisim.generator.api import generate_naive_config, load_generator_overrides
+
+    monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
+    sets = ['params.agg.extra_cli_args=["--benchmark-mode","agg"]', "params.agg.trust_remote_code=true"]
+    run = {
+        "repo": "Qwen/Qwen3-32B",
+        "tp": 2,
+        "system": "l40s",
+        "backend": "vllm",
+        "version": "0.30.0",
+        "cli_extra_args": [arg for s in sets for arg in ("--generator-set", s)],
+    }
+    art = pd.render_golden(run, pd.campaign_dir("naive"))
+    assert art is not None, run.get("golden_error")
+    assert run["golden_facts"] == {"applied": True}
+    command = shlex.split((art.parent / "command.txt").read_text().splitlines()[0])
+    assert command[:2] == [sys.executable, str(COMPONENTS / "naive_render.py")]  # not the legacy executable
+    want = generate_naive_config(
+        run["repo"],
+        run["tp"],
+        run["system"],
+        run["backend"],
+        generated_config_version=run["version"],
+        generator_overrides=load_generator_overrides(None, sets),
+        deployment_target=pd.GOLDEN_TARGET["vllm"],
+    )
+    assert want["parallelism"]["tp"] == 2  # the model does not fit one L40S: the GPU count reached the sizing
+    assert {name: (art / name).read_text() for name in want["artifacts"]} == want["artifacts"]
+    assert yaml.safe_load((art / "generator_config.yaml").read_text()) == want["generator_params"]
+
+
+@pytest.fixture()
+def naive_render():
+    spec = importlib.util.spec_from_file_location("naive_render", COMPONENTS / "naive_render.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_naive_render_makes_the_call_cli_generate_made(naive_render, monkeypatch, tmp_path):
+    """The run's inputs reach the generator's naive path as the legacy command passed them: the
+    release as the template version, each --generator-set as a nested override."""
+    seen = {}
+
+    def naive_config(**kwargs):
+        seen.update(kwargs)
+        return {"output_dir": str(tmp_path / "rendered")}
+
+    monkeypatch.setattr(naive_render, "generate_naive_config", naive_config)
+    argv = ["--model-path", "Qwen/Qwen3-32B", "--total-gpus", "2", "--system", "b200_sxm", "--backend", "trtllm"]
+    argv += ["--deployment-target", "dynamo-python", "--config-template-version", "1.3.0rc29"]
+    argv += ["--generator-set", "params.agg.tokens_per_block=128", "--generator-set", "params.agg.kv_cache_dtype=fp8"]
+    naive_render.main([*argv, "--save-dir", str(tmp_path)])
+    assert seen == {
+        "model_path": "Qwen/Qwen3-32B",
+        "total_gpus": 2,
+        "system": "b200_sxm",
+        "backend": "trtllm",
+        "output_dir": str(tmp_path),
+        "generated_config_version": "1.3.0rc29",
+        "generator_dynamo_version": None,
+        "generator_overrides": {"params": {"agg": {"tokens_per_block": 128, "kv_cache_dtype": "fp8"}}},
+        "deployment_target": "dynamo-python",
+    }
+
+
+def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render, monkeypatch, tmp_path):
+    """`cli generate` rendered a Hub repo with no bundled config only when the performance model's
+    parser read its config; the naive path alone sizes any architecture from the raw config. The
+    refusal stays, so a campaign probes the runs it did before."""
+    import argparse
+
+    import aisim_core.sdk.utils as sdk_utils
+
+    unmodeled = {"architectures": ["NoSuchForCausalLM"], "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 100}
+    fetched = []
+
+    def hub_json(hf_id, filename, **_kwargs):
+        fetched.append((hf_id, filename))
+        return dict(unmodeled) if filename == "config.json" else None
+
+    monkeypatch.setattr(sdk_utils, "_download_hf_json", hub_json)
+    try:
+        with pytest.raises(argparse.ArgumentTypeError, match="NoSuchForCausalLM"):
+            naive_render.model_path("opharness-test/unmodeled")
+    finally:
+        sdk_utils._load_model_config_from_model_path.cache_clear()
+    assert ("opharness-test/unmodeled", "config.json") in fetched
+    # a bundled config and a local directory are the generator's to read: no lookup here
+    fetched.clear()
+    assert naive_render.model_path("Qwen/Qwen3-32B") == "Qwen/Qwen3-32B"
+    assert naive_render.model_path(str(tmp_path)) == str(tmp_path)
+    assert fetched == []
+
+
+def test_emit_refuses_the_generator_cli_knob_it_no_longer_reads(pd, monkeypatch, tmp_path, capsys):
+    """AIS_GENERATOR_CLI named the legacy console script. Ignoring it would render in another
+    environment than the one it names, so an emit stops before it touches the campaign."""
+    targets = tmp_path / "targets.yaml"
+    targets.write_text("backends: {sglang: {}}\nfamilies: {}\ntopologies: []\n")
+    argv = ["probe_driver.py", "--targets", str(targets), "--system", "b200_sxm"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--emit-shards", "--url-base", "http://share/c", "--no-upload"])
+    monkeypatch.setattr(pd, "emit_shards", lambda *a, **k: pytest.fail("the emit ran"))
+    monkeypatch.setenv("AIS_GENERATOR_CLI", "/venv/bin/aiconfigurator")
+    with pytest.raises(SystemExit):
+        pd.main()
+    assert "AIS_GENERATOR_PYTHON" in capsys.readouterr().err
 
 
 def test_select_dummy_dir_refuses_another_adapter_when_override_declared(pd, tmp_path):
