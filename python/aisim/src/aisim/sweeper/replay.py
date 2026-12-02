@@ -736,7 +736,7 @@ class RunnerCapabilities:
                 raise ValueError("scheduler.launch requires offline replay")
         agg_sglang = agg_rank.get("sglang") if isinstance(agg_rank, Mapping) else None
         if isinstance(agg_sglang, Mapping) and agg_sglang.get("overlap_output_release") is not None:
-            # Only offline replay releases the first tokens an SGLang rank holds past its pass.
+            # Only offline replay releases the outputs an SGLang rank holds past its pass.
             if not self.supports_sglang_overlap_output_release:
                 raise ValueError("runner does not support scheduler.overlap_output_release; use --stack engine")
             if spec.execution_mode != "offline":

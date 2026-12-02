@@ -811,14 +811,6 @@ KV while that batch is formed, but does not run in it:
   finished requests hold KV, it is skipped instead of retracting.
 - With nothing else to run, the finished requests are freed when their pass
   ends.
-- Not modeled:
-  - SGLang drops from that decode only requests whose next token finishes them
-    by length. A request that ends on a stop token or on a multi-token MTP
-    accept runs there once more, and SGLang retracts rather than skips if that
-    decode does not fit. Replay neither prices that row nor retracts for it.
-  - After an iteration without a batch, SGLang processes the previous result
-    before it forms the next batch. Replay admits the next batch at once,
-    `decode_result_processing_ms` earlier.
 
 ```yaml
 engine:
@@ -887,6 +879,14 @@ Not modeled:
   forward, SGLang processes a result a few milliseconds sooner.
 - The wait of a prefill for a decode that is still on the GPU.
 - The SGLang line at which running a prefill blocks has not been identified.
+- SGLang drops from the decode after a finish only requests whose next token
+  finishes them by length. A request that ends on a stop token or on a
+  multi-token MTP accept runs there once more, and SGLang retracts rather than
+  skips if that decode does not fit. Replay neither prices that row nor
+  retracts for it.
+- After an iteration without a batch, SGLang processes the previous result
+  before it forms the next batch. Replay admits the next batch at once,
+  `decode_result_processing_ms` earlier.
 - The host loop, attention DP, disaggregated and AFD workers, which reject the
   field. Only offline replay (`--stack engine`) releases the held outputs.
 
@@ -896,8 +896,13 @@ the retracted-request skips in
 [`batch_result_processor.py:345`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L345)
 and
 [`:1023`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L1023)
-and the flag's default in
-[`environ.py:693`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L693).
+the flag's default in
+[`environ.py:693`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L693),
+and, for the finished request's slot,
+[`get_num_allocatable_reqs`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L4027-L4050),
+[`_reqs_finishing_inflight` and `update_running_batch`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L4444-L4473)
+and
+[`next_output_finishes_by_length`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_batch.py#L1661-L1663).
 
 <a id="sglang-host-loop-frontend-and-vision"></a>
 

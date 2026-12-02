@@ -234,8 +234,9 @@ class SchedulerPredictionConfig(StrictModel):
         description=(
             "SGLang aggregated workers with MTP only: release each pass's outputs, first tokens included, when the "
             "overlap loop processes its result, after the next batch has run (a decode's launch, a prefill's forward "
-            "end) plus the measured processing time. Unset releases them at their pass end. MTP is required because "
-            "a prefill's blocking run_batch was measured only with it."
+            "end) plus the measured processing time; a finished request keeps its slot and KV until the next batch is "
+            "formed. Unset releases them at their pass end. MTP is required because a prefill's blocking run_batch was "
+            "measured only with it."
         ),
     )
 
