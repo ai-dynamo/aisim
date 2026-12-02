@@ -2562,9 +2562,11 @@ impl ForwardPassPerfModel {
 
     /// Whether estimates read per-request detail of an iteration beyond each
     /// rank's five scheduled counts and sums: `extend_lengths` and
-    /// `past_kv_lengths`, or the length variances. Native estimators never
-    /// do; a regression does through request feature axes, a learned model
-    /// through request, slot or variance features.
+    /// `past_kv_lengths`, or the length variances. A native estimator does
+    /// only through an operation that prices the longest decode request
+    /// (`Engine::reads_longest_decode_kv`); a regression does through
+    /// request feature axes, a learned model through request, slot or
+    /// variance features.
     pub(crate) fn reads_request_detail(&self) -> bool {
         const VARIANCE_FEATURES: [&str; 4] = [
             "var_prefill_length",
@@ -2580,7 +2582,7 @@ impl ForwardPassPerfModel {
             })
         };
         match &self.mode {
-            ForwardPassPerfMode::Native { .. } => false,
+            ForwardPassPerfMode::Native { engine, .. } => engine.reads_longest_decode_kv(),
             ForwardPassPerfMode::Regression { .. } => {
                 use super::RegressionFeatureAxis::*;
                 let Some(provenance) = &self.provenance else {

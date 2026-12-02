@@ -589,13 +589,15 @@ enum RankObserver<'a> {
 }
 
 /// Every scheduled-work field a rank dispatch reads
-/// ([`Engine::rank_latency_ms`]): the five counters and the prefill-length
-/// variance bits, with the detail the entry keeps.
+/// ([`Engine::rank_latency_ms`]): the five counters, the longest decode
+/// request's KV length when the engine reads it
+/// ([`Engine::longest_decode_kv`], else 0) and the prefill-length variance
+/// bits, with the detail the entry keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RankKey([u32; 5], u64, RankDetail);
+struct RankKey([u32; 6], u64, RankDetail);
 
 impl RankKey {
-    fn of(metrics: &ForwardPassMetrics, detail: RankDetail) -> Self {
+    fn of(metrics: &ForwardPassMetrics, longest_decode_kv: u32, detail: RankDetail) -> Self {
         let sched = &metrics.scheduled_requests;
         Self(
             [
@@ -604,6 +606,7 @@ impl RankKey {
                 sched.sum_prefill_kv_tokens,
                 sched.num_decode_requests,
                 sched.sum_decode_kv_tokens,
+                longest_decode_kv,
             ],
             sched.var_prefill_length.to_bits(),
             detail,
@@ -1173,6 +1176,9 @@ pub struct Engine {
     op_memo: OnceLock<OpMemo>,
     /// Name lists of walks without name slots, shared across ranks.
     shared_names: Mutex<Vec<Arc<[String]>>>,
+    /// Whether a generation op reads the longest decode request's KV
+    /// length; decided on first use ([`Self::reads_longest_decode_kv`]).
+    reads_longest_decode_kv: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1391,6 +1397,7 @@ impl Engine {
             rank_memo: OnceLock::new(),
             op_memo: OnceLock::new(),
             shared_names: Mutex::default(),
+            reads_longest_decode_kv: OnceLock::new(),
             context_plan: OpListPlan::new(&spec.context_ops),
             generation_plan: OpListPlan::new(&spec.generation_ops),
             afd_plan: spec.afd_plan,
@@ -2259,6 +2266,7 @@ impl Engine {
                 bs,
                 runtime.beam_width,
                 s,
+                0,
                 runtime.gen_seq_imbalance_correction_scale,
                 false,
                 |index, op, r| {
@@ -2968,6 +2976,64 @@ impl Engine {
     fn op_memo(&self) -> &OpMemo {
         self.op_memo
             .get_or_init(|| OpMemo::new(OP_MEMO_CAPACITY, &self.context_ops, &self.generation_ops))
+    }
+
+    /// Whether a generation op prices with the longest decode request's KV
+    /// length ([`RuntimeContext::max_decode_kv`]): a Qwen3.8 target QSA
+    /// decode op with measured indexer rows
+    /// ([`crate::operators::qwen38::Qwen38QsaOp::reads_longest_decode_kv`]).
+    /// Callers carry per-request decode lengths only to such an engine.
+    pub(crate) fn reads_longest_decode_kv(&self) -> bool {
+        fn reads(op: &Op, db: &PerfDatabase) -> bool {
+            match op {
+                Op::Qwen38Qsa(qsa) => qsa.reads_longest_decode_kv(db),
+                Op::TokenScale(scale) => reads(&scale.op, db),
+                Op::TokenSwitch(switch) => switch.ops().any(|op| reads(op, db)),
+                Op::Overlap(overlap) => overlap
+                    .group_a
+                    .iter()
+                    .chain(&overlap.group_b)
+                    .any(|op| reads(op, db)),
+                Op::Fallback(fallback) => std::iter::once(fallback.primary.as_ref())
+                    .chain(&fallback.fallback)
+                    .any(|op| reads(op, db)),
+                _ => false,
+            }
+        }
+        *self
+            .reads_longest_decode_kv
+            .get_or_init(|| self.generation_ops.iter().any(|op| reads(op, &self.db)))
+    }
+
+    /// The longest KV length among a rank's decode requests, from its
+    /// per-request lists, in their convention, when this engine reads it
+    /// ([`Self::reads_longest_decode_kv`]); 0 otherwise or when unknown. The
+    /// lists hold every scheduled request in no order: a rank without
+    /// prefill tokens holds decode requests and, with an extend length of 0
+    /// each, its zero-token prefill requests. A rank that computes prefill
+    /// gives 0, as its lists cannot tell decode requests apart.
+    fn longest_decode_kv(&self, sched: &crate::ScheduledRequestMetrics) -> u32 {
+        if sched.num_decode_requests == 0
+            || sched.sum_prefill_tokens > 0
+            || !self.reads_longest_decode_kv()
+        {
+            return 0;
+        }
+        let (Some(extend), Some(past)) = (&sched.extend_lengths, &sched.past_kv_lengths) else {
+            return 0;
+        };
+        let cached = |extend: u64| sched.num_prefill_requests > 0 && extend == 0;
+        if extend.iter().filter(|&&e| cached(e)).count() != sched.num_prefill_requests as usize {
+            return 0;
+        }
+        let longest = extend
+            .iter()
+            .zip(past)
+            .filter(|&(&e, _)| !cached(e))
+            .map(|(_, &length)| length)
+            .max()
+            .unwrap_or(0);
+        u32::try_from(longest).unwrap_or(u32::MAX)
     }
 
     /// Query slots of the children each DSv4.1 staged walk pass runs:
@@ -4173,9 +4239,15 @@ impl Engine {
         let detail = detail.unwrap_or(RankDetail::Values);
         self.rank_memo
             .get_or_init(|| Memo::clock(RANK_MEMO_CAPACITY))
-            .get_or_price(&*self.db, RankKey::of(metrics, detail), || {
-                self.price_rank(metrics, Some(detail), None).map(Arc::new)
-            })
+            .get_or_price(
+                &*self.db,
+                RankKey::of(
+                    metrics,
+                    self.longest_decode_kv(&metrics.scheduled_requests),
+                    detail,
+                ),
+                || self.price_rank(metrics, Some(detail), None).map(Arc::new),
+            )
     }
 
     /// One rank's dispatch with its operations in `detail`.
@@ -4575,7 +4647,12 @@ impl Engine {
         if has_decode {
             let n_decode = sched.num_decode_requests.max(1);
             let kv_per_req = sched.sum_decode_kv_tokens / n_decode;
-            let runtime = generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None);
+            // Decode-only here: a mixed rank composed its mix step above.
+            let longest = self.longest_decode_kv(sched);
+            let runtime = RuntimeContext {
+                max_decode_kv: longest,
+                ..generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None)
+            };
             operations.begin(Some(self.generation_plan.slot_names()));
             total += run_generation_ops_step_planned(
                 &self.generation_ops,
@@ -4585,6 +4662,7 @@ impl Engine {
                 n_decode,
                 1,
                 kv_per_req,
+                longest,
                 1.0,
                 false,
                 |index, op, result| {
@@ -7099,6 +7177,146 @@ pub(crate) mod tests {
         assert_eq!(engine.rank_memo.get().unwrap().len(), 3);
     }
 
+    /// A Qwen3.8 engine whose generation graph is one target QSA decode op
+    /// (12 layers of the TP2 test geometry), at MTP depth 3 on B300 SGLang
+    /// 0.5.23, over `db`.
+    pub(crate) fn qwen38_qsa_engine(db: PerfDatabase) -> Engine {
+        let mut config = fixture_engine_config(Some(3));
+        config.system_name = "b300_sxm".into();
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.23".into());
+        config.parallel.tp_size = 2;
+        config.parallel.moe_ep_size = Some(2);
+        let op = Op::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false));
+        Engine::build(EngineSpec::new(config, vec![], vec![op]), Arc::new(db)).unwrap()
+    }
+
+    /// A decode-only rank of `rows` packed query rows whose counters total
+    /// `lengths` (one entry per row), with the per-request lists when
+    /// `lists`.
+    fn decode_rank_with_lengths(lengths: &[u64], lists: bool) -> ForwardPassMetrics {
+        ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_decode_requests: lengths.len() as u32,
+                sum_decode_kv_tokens: lengths.iter().sum::<u64>() as u32,
+                extend_lengths: lists.then(|| vec![1; lengths.len()]),
+                past_kv_lengths: lists.then(|| lengths.to_vec()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn longest_decode_request_reaches_the_qwen38_qsa_op() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db, qsa};
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_root, db) = module_db("b300_sxm", &rows);
+        let (_plain_root, plain_db) = module_db("b300_sxm", &DECODE_ROWS);
+        let engine = qwen38_qsa_engine(db);
+        let plain = qwen38_qsa_engine(plain_db);
+        assert!(engine.reads_longest_decode_kv());
+        assert!(!plain.reads_longest_decode_kv());
+        // Ten MTP verify requests packed as 40 rows of 4 per request: nine
+        // requests at 2048 and one at 65536. The counters' mean is 8396.
+        let mut lengths = vec![2048_u64; 36];
+        lengths.extend([65536; 4]);
+        let with_lists = decode_rank_with_lengths(&lengths, true);
+        let without = decode_rank_with_lengths(&lengths, false);
+        let ms = |engine: &Engine, metrics: &ForwardPassMetrics| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(metrics))
+                .unwrap()
+        };
+        // The oracle: the op at 40 rows and the mean, with and without the
+        // longest request.
+        let op = qsa(false);
+        let op_ms = |max_decode_kv| {
+            op.query(
+                engine.database(),
+                &RuntimeContext {
+                    batch_size: 40,
+                    num_tokens: 40,
+                    s: 8396,
+                    max_decode_kv,
+                    ..RuntimeContext::default()
+                },
+            )
+            .unwrap()
+            .latency_ms
+        };
+        assert!(op_ms(65536) > op_ms(0));
+        assert_eq!(ms(&engine, &with_lists), op_ms(65536));
+        assert_eq!(ms(&engine, &without), op_ms(0));
+        // The rank memo keeps the two workloads apart, though their
+        // counters are equal.
+        assert_eq!(ms(&engine, &with_lists), op_ms(65536));
+        assert_eq!(engine.rank_memo.get().unwrap().len(), 2);
+        // Without indexer rows the lists change nothing.
+        assert_eq!(ms(&plain, &with_lists), ms(&plain, &without));
+        assert_eq!(ms(&plain, &without), ms(&engine, &without));
+        // Ten plain decode requests are 10 query rows, below the switch.
+        let mut decode = vec![2048_u64; 9];
+        decode.push(65536);
+        assert_eq!(
+            ms(&engine, &decode_rank_with_lengths(&decode, true)),
+            ms(&engine, &decode_rank_with_lengths(&decode, false))
+        );
+    }
+
+    #[test]
+    fn longest_decode_kv_reads_only_decode_requests() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db};
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_root, db) = module_db("b300_sxm", &rows);
+        let engine = qwen38_qsa_engine(db);
+        let sched = |prefill: (u32, u32), extend: Vec<u64>, past: Vec<u64>| {
+            crate::ScheduledRequestMetrics {
+                num_prefill_requests: prefill.0,
+                sum_prefill_tokens: prefill.1,
+                num_decode_requests: 2,
+                sum_decode_kv_tokens: 300,
+                extend_lengths: Some(extend),
+                past_kv_lengths: Some(past),
+                ..Default::default()
+            }
+        };
+        // Unordered lists: the longest decode request.
+        assert_eq!(
+            engine.longest_decode_kv(&sched((0, 0), vec![1, 1], vec![200, 100])),
+            200
+        );
+        // A zero-token prefill request (extend 0) is not a decode request.
+        assert_eq!(
+            engine.longest_decode_kv(&sched((1, 0), vec![1, 0, 1], vec![200, 9000, 100])),
+            200
+        );
+        // A rank that computes prefill, or whose zero-token prefill count
+        // does not match, gives 0, as does one without lists.
+        assert_eq!(
+            engine.longest_decode_kv(&sched((1, 64), vec![64, 1, 1], vec![0, 200, 100])),
+            0
+        );
+        assert_eq!(
+            engine.longest_decode_kv(&sched((1, 0), vec![1, 1, 1], vec![9000, 200, 100])),
+            0
+        );
+        let mut bare = sched((0, 0), vec![], vec![]);
+        bare.extend_lengths = None;
+        bare.past_kv_lengths = None;
+        assert_eq!(engine.longest_decode_kv(&bare), 0);
+        // An engine that does not read it, here without indexer rows, gives 0.
+        let (_plain_root, plain_db) = module_db("b300_sxm", &DECODE_ROWS);
+        assert_eq!(
+            qwen38_qsa_engine(plain_db).longest_decode_kv(&sched(
+                (0, 0),
+                vec![1, 1],
+                vec![200, 100]
+            )),
+            0
+        );
+    }
+
     #[test]
     fn lone_operation_rank_skips_the_rank_memo() {
         let engine = build_engine(None);
@@ -7162,7 +7380,7 @@ pub(crate) mod tests {
                 .rank_memo
                 .get()
                 .unwrap()
-                .peek(&RankKey::of(rank, RankDetail::Values))
+                .peek(&RankKey::of(rank, 0, RankDetail::Values))
                 .unwrap();
             assert!(stored <= fired);
         }
@@ -7184,6 +7402,7 @@ pub(crate) mod tests {
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            max_decode_kv: 0,
         };
         // Every field but the one an op reads differs.
         let other = |field: MemoField| match field {
@@ -7196,6 +7415,7 @@ pub(crate) mod tests {
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
+                max_decode_kv: 9001,
             },
             MemoField::BatchSize => RuntimeContext {
                 batch_size: 2,
@@ -7206,6 +7426,7 @@ pub(crate) mod tests {
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
+                max_decode_kv: 9001,
             },
         };
         // One sample of every op variant. Its overlap and fallback hold MLA

@@ -40,6 +40,44 @@ requires rows for each operation's key; `HYBRID` prices a missing key at its
 analytical bound, labeled `sol`; `EMPIRICAL` is unsupported. Within a key,
 utilization is interpolated over the measured batch, prefix and work axes.
 
+### QSA indexer CTA switch and the longest request
+
+The indexer's decode score kernel (`kernel_kernel`, `qsa/mqa.py`) runs 256
+CTAs per query row below `ceil(SMs / 4)` rows and 16 from there on: 33 rows
+on H200 (132 SMs), 37 on B200 and B300 (148) and 38 on GB300 (152). The system
+specs carry no SM count, so AISim lists these four systems. A target decode
+QSA query reads only `qsa` rows whose batch lies on the query's side of the
+switch; beyond the last such row the boundary utilization holds. Other
+systems, and the MTP draft decode, which skips the indexer, interpolate across
+it.
+
+Past the switch the kernel's time follows the batch's longest request rather
+than its mean context. Optional `qsa_indexer` rows (phase `generation`, role
+`target`, the `qsa` key) time the kernel alone, per call and layer:
+
+| Column | Meaning |
+| --- | --- |
+| `batch_size` | `R`, the query rows (4 per request for MTP verify) |
+| `prefix` | `L_short`, the absolute KV length of all rows but one request's 4 |
+| `x` | `L_long`, the absolute KV length of that request's 4 rows |
+| `kernel_source` | the kernel's CTAs per row, `ctas16` or `ctas256` |
+
+With them, each target decode QSA op (verify, plain decode and the MTP draft
+extend, which runs the indexer) adds per layer
+
+`max(0, idx(R, L_mean, L_max) - idx(R, L_mean, L_mean))`
+
+when `R` is at or past the switch. `R` is the op's query rows (verify:
+requests times `nextn + 1`), `L_mean` the mean KV length the `qsa` rows are
+read at and `L_max` the longest decode request's. `idx` is piecewise linear in
+`R`, `L_short` and `L_long` over rows on the same side of the switch and holds
+the boundary value outside them. The term is 0 without these rows, below the
+switch and without per-request lengths. Those come from the
+`ForwardPassMetrics` lists `extend_lengths` and `past_kv_lengths` of a rank
+without prefill tokens. Replay's iteration pricing passes them for every
+decode-only rank when the table has the rows; its per-phase decode pricing
+passes only the mean and gets no term.
+
 SGLang offloads the PLE table to pinned host memory for a BF16 model on CUDA
 and prefetches the next PLE layer's rows on a side stream during the previous
 layer. AISim does not price that gather and keeps the table out of device

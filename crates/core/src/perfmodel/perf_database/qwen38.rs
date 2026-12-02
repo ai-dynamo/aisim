@@ -9,17 +9,18 @@
 //! | column | meaning |
 //! |---|---|
 //! | `architecture` | always `Qwen4ExpForConditionalGeneration` |
-//! | `component` | `qsa`, `ple`, or `ple_gather` (gather evidence; not priced) |
-//! | `phase` | `context` or `generation` |
-//! | `role` | QSA: `target` or `mtp_draft`; PLE: `target` |
+//! | `component` | `qsa`, `qsa_indexer` (optional), `ple`, or `ple_gather` (gather evidence; not priced) |
+//! | `phase` | `context` or `generation` (`qsa_indexer`: `generation`) |
+//! | `role` | QSA: `target` or `mtp_draft`; QSA indexer and PLE: `target` |
 //! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE) |
 //! | `indexer_n_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio` | QSA indexer geometry (0 for PLE) |
 //! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE) |
 //! | `ple_table_dtype` | PLE table dtype (`none` for QSA) |
-//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode), new tokens per request (context) or absolute KV length (decode). PLE: `batch_size * x` tokens |
+//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode), new tokens per request (context) or absolute KV length (decode). QSA indexer: query rows `R`, the absolute KV length `L_short` of all rows but one request's 4, and the absolute KV length `L_long` of those 4 rows (`L_short <= L_long`). PLE: `batch_size * x` tokens |
+//! | `kernel_source` | the timed kernel source; QSA indexer rows name the score kernel's CTAs per query row (`ctas16`, `ctas256`) |
 //! | `used_cuda_graph` | whether the timed call ran under the serving CUDA graph |
 //! | `measurement_scope` | always `local_compute` (the TP all-reduce is excluded) |
-//! | `latency` | milliseconds per layer |
+//! | `latency` | milliseconds per layer (QSA indexer: per call of the decode score kernel alone) |
 //!
 //! Only the requested system/backend/version primary file is read: these
 //! module measurements are never inherited from other versions, declared
@@ -27,10 +28,21 @@
 //! malformed present file is fatal. Within one key the reader interpolates
 //! utilization (`SOL / latency`) over the measured axes, holding the
 //! boundary utilization outside the measured range, and returns
-//! `SOL(query) / utilization`.
+//! `SOL(query) / utilization`. The decode score kernel of the QSA indexer
+//! runs 256 CTAs per query row below a switch row count and 16 from it on
+//! (`Qwen38QsaOp`); target decode rows are read only from grid batches on
+//! the query's side of that switch.
+//!
+//! `qsa_indexer` rows time that score kernel alone on synthetic keys, under
+//! the same key identity as the target `qsa` decode rows. A file or key
+//! without them prices as before. They price how much one request with a
+//! longer context than the rest of the batch adds to the indexer
+//! (`Qwen38QsaOp`), read piecewise linearly in `R`, `L_short` and
+//! `L_long`, with the boundary value held outside the measured range.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -105,6 +117,8 @@ impl PleKey {
 #[derive(Default)]
 struct Grids {
     qsa: FxHashMap<QsaKey, BatchCurves>,
+    /// Indexer score-kernel latency by `R`, then `L_short`, then `L_long`.
+    qsa_indexer: FxHashMap<QsaKey, BatchCurves>,
     ple: FxHashMap<PleKey, Curve>,
 }
 
@@ -214,19 +228,31 @@ impl Qwen38ModuleTable {
         Ok(self.grids()?.ple.contains_key(&PleKey::of(op)))
     }
 
+    /// Whether the table holds `qsa_indexer` rows for this QSA op's exact key.
+    pub fn covers_qsa_indexer(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
+        Ok(self.grids()?.qsa_indexer.contains_key(&QsaKey::of(op)))
+    }
+
     /// Per-layer QSA latency; `Ok(None)` is a coverage gap. `sol(batch,
     /// prefix, x)` anchors utilization interpolation and boundary holds.
+    /// With `cta_switch_rows`, batch grid rows on the other side of the
+    /// indexer's CTA switch from `batch` are not read: `batch` and the rows
+    /// read are all below it or all at or above it. Beyond the last grid row
+    /// on its side the boundary utilization holds; a side without grid rows
+    /// reads the whole grid.
     pub fn query_qsa(
         &self,
         op: &Qwen38QsaOp,
         batch: u32,
         prefix: u32,
         x: u32,
+        cta_switch_rows: Option<u32>,
         sol: &dyn Fn(f64, f64, f64) -> Result<f64, AicError>,
     ) -> Result<Option<f64>, AicError> {
         let Some(batches) = self.qsa_rows(op)? else {
             return Ok(None);
         };
+        let side = switch_side(batches, batch, cta_switch_rows);
         // The MTP draft decode reads the selection its draft extend captured
         // (indexer_budget + ratio - 1 columns, qwen_sparse_attn_backend.py
         // `lookup_mtp_sparse_indices` and `QSAMTPSharedSparseIndices.lookup`)
@@ -242,13 +268,52 @@ impl Qwen38ModuleTable {
         };
         let failure = RefCell::new(None);
         let sol_at = |b: f64, p: f64, w: f64| anchor(sol(b, p, w), &failure);
-        let util = interpolate(batches, f64::from(batch), |b, prefixes| {
+        let at_batch = |b: f64, prefixes: &PrefixCurves| {
             interpolate(prefixes, f64::from(prefix), |p, curve| {
                 interpolate(curve, f64::from(x), |w, latency| sol_at(b, p, w) / latency)
             })
-        });
+        };
+        let util = match side {
+            Some(side) => interpolate_within(batches, side, f64::from(batch), at_batch),
+            None => interpolate(batches, f64::from(batch), at_batch),
+        };
         let latency = sol_at(f64::from(batch), f64::from(prefix), f64::from(x)) / util;
         finish(latency, failure)
+    }
+
+    /// Per-call, per-layer latency in ms of the QSA indexer's decode score
+    /// kernel at `rows` query rows, one request's 4 rows at absolute KV
+    /// length `long` and the others at `short`: piecewise linear in the
+    /// measured rows, `short` and `long`, holding the boundary value outside
+    /// them. `cta_switch_rows` keeps the rows read on `rows`' side of the CTA
+    /// switch, as in [`Self::query_qsa`]. `Ok(None)` when the op's key has
+    /// no `qsa_indexer` rows.
+    pub fn query_qsa_indexer(
+        &self,
+        op: &Qwen38QsaOp,
+        rows: u32,
+        short: u32,
+        long: u32,
+        cta_switch_rows: Option<u32>,
+    ) -> Result<Option<f64>, AicError> {
+        let Some(batches) = self.grids()?.qsa_indexer.get(&QsaKey::of(op)) else {
+            return Ok(None);
+        };
+        let at_rows = |_: f64, shorts: &PrefixCurves| {
+            interpolate(shorts, f64::from(short), |_, longs| {
+                interpolate(longs, f64::from(long), |_, &latency| latency)
+            })
+        };
+        let latency = match switch_side(batches, rows, cta_switch_rows) {
+            Some(side) => interpolate_within(batches, side, f64::from(rows), at_rows),
+            None => interpolate(batches, f64::from(rows), at_rows),
+        };
+        if !latency.is_finite() || latency <= 0.0 {
+            return Err(invalid(
+                "QSA indexer interpolation produced an invalid latency",
+            ));
+        }
+        Ok(Some(latency))
     }
 
     /// Per-layer PLE latency at `tokens`; `Ok(None)` is a coverage gap.
@@ -302,6 +367,52 @@ fn finish(latency: f64, failure: RefCell<Option<AicError>>) -> Result<Option<f64
 fn interpolate<T>(map: &BTreeMap<u32, T>, at: f64, value: impl Fn(f64, &T) -> f64) -> f64 {
     let below = map.range(..=at.floor().max(0.0) as u32).next_back();
     let above = map.range(at.ceil().max(0.0) as u32..).next();
+    blend(below, above, at, value)
+}
+
+/// The grid range on `batch`'s side of a CTA switch at `switch_rows` query
+/// rows: below it, or at and above it. `None` without a switch or when that
+/// side of `map` holds no grid row.
+fn switch_side<T>(
+    map: &BTreeMap<u32, T>,
+    batch: u32,
+    switch_rows: Option<u32>,
+) -> Option<RangeInclusive<u32>> {
+    let switch = switch_rows?;
+    // `batch < switch` makes `switch` positive.
+    let side = if batch < switch {
+        0..=switch - 1
+    } else {
+        switch..=u32::MAX
+    };
+    map.range(side.clone()).next().is_some().then_some(side)
+}
+
+/// [`interpolate`] over the grid coordinates in `side` only.
+fn interpolate_within<T>(
+    map: &BTreeMap<u32, T>,
+    side: RangeInclusive<u32>,
+    at: f64,
+    value: impl Fn(f64, &T) -> f64,
+) -> f64 {
+    let (lo, hi) = (*side.start(), *side.end());
+    let floor = at.floor().max(0.0) as u32;
+    let ceil = at.ceil().max(0.0) as u32;
+    let below = (floor >= lo)
+        .then(|| map.range(lo..=floor.min(hi)).next_back())
+        .flatten();
+    let above = (ceil <= hi)
+        .then(|| map.range(ceil.max(lo)..=hi).next())
+        .flatten();
+    blend(below, above, at, value)
+}
+
+fn blend<T>(
+    below: Option<(&u32, &T)>,
+    above: Option<(&u32, &T)>,
+    at: f64,
+    value: impl Fn(f64, &T) -> f64,
+) -> f64 {
     match (below, above) {
         (Some((&lo, a)), Some((&hi, b))) if hi > lo => {
             let t = (at - f64::from(lo)) / f64::from(hi - lo);
@@ -380,7 +491,56 @@ fn load(path: &Path) -> Result<Grids, AicError> {
                 "a component's phase mixes CUDA-graph and eager rows",
             ));
         }
+        let qsa_key = |role: String| -> Result<QsaKey, AicError> {
+            let key = QsaKey {
+                is_context,
+                role,
+                tp_size: row.u32(tp_size)?,
+                hidden_size: row.u32(hidden_size)?,
+                num_heads: row.u32(num_heads)?,
+                num_kv_heads: row.u32(num_kv_heads)?,
+                head_dim: row.u32(head_dim)?,
+                indexer_n_heads: row.u32(indexer_n_heads)?,
+                indexer_head_dim: row.u32(indexer_head_dim)?,
+                indexer_budget: row.u32(indexer_budget)?,
+                indexer_compress_ratio: row.u32(indexer_compress_ratio)?,
+                kv_cache_dtype: row.str_owned(kv_cache_dtype)?,
+                indexer_dtype: row.str_owned(indexer_dtype)?,
+            };
+            if !matches!(key.kv_cache_dtype.as_str(), "bfloat16" | "fp8")
+                || !matches!(key.indexer_dtype.as_str(), "bfloat16" | "fp8_e4m3")
+            {
+                return Err(invalid("unknown QSA KV or indexer dtype"));
+            }
+            Ok(key)
+        };
         match component_name {
+            "qsa_indexer" => {
+                let role = row.str_owned(role)?;
+                if is_context || role != "target" {
+                    return Err(invalid(
+                        "QSA indexer rows time the target decode score kernel",
+                    ));
+                }
+                if prefix == 0 || prefix > x {
+                    return Err(invalid(
+                        "QSA indexer rows need 0 < L_short (prefix) <= L_long (x)",
+                    ));
+                }
+                if grids
+                    .qsa_indexer
+                    .entry(qsa_key(role)?)
+                    .or_default()
+                    .entry(batch)
+                    .or_default()
+                    .entry(prefix)
+                    .or_default()
+                    .insert(x, latency)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate QSA indexer key and work coordinate"));
+                }
+            }
             "qsa" => {
                 let role = row.str_owned(role)?;
                 if !matches!(role.as_str(), "target" | "mtp_draft")
@@ -391,26 +551,7 @@ fn load(path: &Path) -> Result<Grids, AicError> {
                 if !is_context && prefix != 0 {
                     return Err(invalid("decode QSA uses absolute KV length with prefix 0"));
                 }
-                let key = QsaKey {
-                    is_context,
-                    role,
-                    tp_size: row.u32(tp_size)?,
-                    hidden_size: row.u32(hidden_size)?,
-                    num_heads: row.u32(num_heads)?,
-                    num_kv_heads: row.u32(num_kv_heads)?,
-                    head_dim: row.u32(head_dim)?,
-                    indexer_n_heads: row.u32(indexer_n_heads)?,
-                    indexer_head_dim: row.u32(indexer_head_dim)?,
-                    indexer_budget: row.u32(indexer_budget)?,
-                    indexer_compress_ratio: row.u32(indexer_compress_ratio)?,
-                    kv_cache_dtype: row.str_owned(kv_cache_dtype)?,
-                    indexer_dtype: row.str_owned(indexer_dtype)?,
-                };
-                if !matches!(key.kv_cache_dtype.as_str(), "bfloat16" | "fp8")
-                    || !matches!(key.indexer_dtype.as_str(), "bfloat16" | "fp8_e4m3")
-                {
-                    return Err(invalid("unknown QSA KV or indexer dtype"));
-                }
+                let key = qsa_key(role)?;
                 if grids
                     .qsa
                     .entry(key)
@@ -481,7 +622,7 @@ pub(crate) mod tests {
         rows: &[(&'static str, &'static str, &'static str, i64, i64, i64, f64)],
     ) {
         let n = rows.len();
-        let qsa_row = |c: &str| c == "qsa";
+        let qsa_row = |c: &str| matches!(c, "qsa" | "qsa_indexer");
         let int = |name: &'static str, qsa_value: i64| {
             Col::I64(
                 name,
@@ -568,7 +709,7 @@ pub(crate) mod tests {
         let op = qsa(false);
         // A linear SOL makes utilization interpolation exact at the samples.
         let sol = |b: f64, _p: f64, x: f64| Ok(1e-3 * b * x);
-        let at = |b, x| table.query_qsa(&op, b, 0, x, &sol).unwrap().unwrap();
+        let at = |b, x| table.query_qsa(&op, b, 0, x, None, &sol).unwrap().unwrap();
         assert!((at(1, 1024) - 0.10).abs() < 1e-12);
         assert!((at(4, 4096) - 0.30).abs() < 1e-12);
         let mid = at(1, 2560);
@@ -578,7 +719,12 @@ pub(crate) mod tests {
         // A different KV dtype or role is a coverage gap, not a fallback.
         let mut fp8 = qsa(false);
         fp8.kv_cache_dtype = KvCacheQuantMode::Fp8;
-        assert!(table.query_qsa(&fp8, 1, 0, 1024, &sol).unwrap().is_none());
+        assert!(
+            table
+                .query_qsa(&fp8, 1, 0, 1024, None, &sol)
+                .unwrap()
+                .is_none()
+        );
         assert!(table.covers_qsa(&op).unwrap());
         // The MTP draft decode reads the target decode rows (an upper bound
         // that includes the skipped indexer) when it has none of its own.
@@ -587,12 +733,191 @@ pub(crate) mod tests {
         assert!(table.covers_qsa(&draft).unwrap());
         assert!(table.borrows_target_rows(&draft).unwrap());
         assert!(!table.borrows_target_rows(&op).unwrap());
-        assert!((table.query_qsa(&draft, 1, 0, 1024, &sol).unwrap().unwrap() - 0.10).abs() < 1e-12);
+        assert!(
+            (table
+                .query_qsa(&draft, 1, 0, 1024, None, &sol)
+                .unwrap()
+                .unwrap()
+                - 0.10)
+                .abs()
+                < 1e-12
+        );
         // Its cost stops growing at the indexer budget (2048): the draft reuses
         // the extend's selection, while the target grows with the context.
-        let draft_at = |x| table.query_qsa(&draft, 1, 0, x, &sol).unwrap().unwrap();
+        let draft_at = |x| {
+            table
+                .query_qsa(&draft, 1, 0, x, None, &sol)
+                .unwrap()
+                .unwrap()
+        };
         assert!((draft_at(65536) - draft_at(2048)).abs() < 1e-12);
         assert!(draft_at(2048) < at(1, 4096) && at(1, 65536) > at(1, 4096));
+    }
+
+    /// A target decode row at `batch` query rows and KV length 4096.
+    fn decode_row(
+        batch: i64,
+        latency: f64,
+    ) -> (&'static str, &'static str, &'static str, i64, i64, i64, f64) {
+        ("qsa", "generation", "target", batch, 0, 4096, latency)
+    }
+
+    #[test]
+    fn qsa_decode_rows_stay_on_the_query_side_of_the_cta_switch() {
+        // SOL linear in the batch: utilization is batch / latency, 100 at 24
+        // and 32 rows and 200 at 40 and 48 rows.
+        let (_dir, grid) = table(&[
+            decode_row(24, 0.24),
+            decode_row(32, 0.32),
+            decode_row(40, 0.20),
+            decode_row(48, 0.24),
+        ]);
+        let op = qsa(false);
+        let sol = |b: f64, _p: f64, _x: f64| Ok(b);
+        let at = |batch, switch| {
+            grid.query_qsa(&op, batch, 0, 4096, switch, &sol)
+                .unwrap()
+                .unwrap()
+        };
+        // B300 switches at 37 rows. 36 rows hold the utilization of 32 rows
+        // (36 / 100), where crossing the switch would blend in 40 rows
+        // (36 / 150).
+        assert!((at(36, Some(37)) - 0.36).abs() < 1e-12);
+        assert!((at(36, None) - 0.24).abs() < 1e-12);
+        // 37 and 38 rows hold the utilization of 40 rows (r / 200).
+        assert!((at(37, Some(37)) - 0.185).abs() < 1e-12);
+        assert!((at(38, Some(37)) - 0.19).abs() < 1e-12);
+        // Within one side the grid interpolates as before.
+        assert_eq!(at(28, Some(37)), at(28, None));
+        assert_eq!(at(44, Some(37)), at(44, None));
+        assert!((at(44, Some(37)) - 0.22).abs() < 1e-12);
+        // A side without grid rows reads the whole grid.
+        let (_dir, below_only) = table(&[decode_row(24, 0.24), decode_row(32, 0.32)]);
+        let only = |switch| {
+            below_only
+                .query_qsa(&op, 38, 0, 4096, switch, &sol)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(only(Some(37)), only(None));
+        assert!((only(Some(37)) - 0.38).abs() < 1e-12);
+    }
+
+    /// QSA indexer rows `(R, L_short, L_long, latency)`.
+    fn indexer_rows(
+        cells: &[(i64, i64, i64, f64)],
+    ) -> Vec<(&'static str, &'static str, &'static str, i64, i64, i64, f64)> {
+        let mut rows = vec![decode_row(40, 0.2)];
+        rows.extend(cells.iter().map(|&(r, short, long, ms)| {
+            ("qsa_indexer", "generation", "target", r, short, long, ms)
+        }));
+        rows
+    }
+
+    #[test]
+    fn qsa_indexer_rows_are_optional_and_read_piecewise_linearly() {
+        let op = qsa(false);
+        // A table without them answers no indexer query.
+        let (_dir, plain) = table(&[decode_row(40, 0.2)]);
+        assert!(!plain.covers_qsa_indexer(&op).unwrap());
+        assert_eq!(
+            plain.query_qsa_indexer(&op, 40, 2048, 8192, None).unwrap(),
+            None
+        );
+
+        let (_dir, table) = table(&indexer_rows(&[
+            (32, 2048, 8192, 0.02),
+            (40, 2048, 8192, 0.10),
+            (40, 2048, 32768, 0.20),
+            (40, 32768, 32768, 0.30),
+            (40, 32768, 131072, 0.50),
+            (48, 2048, 8192, 0.14),
+            (48, 2048, 32768, 0.28),
+            (48, 32768, 32768, 0.42),
+            (48, 32768, 131072, 0.70),
+        ]));
+        assert!(table.covers_qsa_indexer(&op).unwrap());
+        let at = |rows, short, long| {
+            table
+                .query_qsa_indexer(&op, rows, short, long, None)
+                .unwrap()
+                .unwrap()
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        // Measured points.
+        assert!(close(at(40, 2048, 8192), 0.10));
+        assert!(close(at(48, 32768, 131072), 0.70));
+        // Linear in L_long: halfway from 8192 to 32768.
+        assert!(close(at(40, 2048, 20480), 0.15));
+        // Linear in L_short: halfway from 2048 to 32768, both at L_long 32768.
+        assert!(close(at(40, 17408, 32768), 0.25));
+        // Linear in R: halfway from 40 to 48.
+        assert!(close(at(44, 2048, 8192), 0.12));
+        // Outside the measured range each axis holds its boundary value.
+        assert!(close(at(40, 2048, 2048), 0.10));
+        assert!(close(at(40, 2048, 262144), 0.20));
+        assert!(close(at(40, 131072, 262144), 0.50));
+        assert!(close(at(512, 2048, 8192), 0.14));
+        assert!(close(at(8, 2048, 8192), 0.02));
+        // The CTA switch keeps the rows read on the query's side: 38 rows
+        // hold the 40-row value (crossing it would read 0.08), 36 rows the
+        // 32-row control.
+        let switched = |rows| {
+            table
+                .query_qsa_indexer(&op, rows, 2048, 8192, Some(37))
+                .unwrap()
+                .unwrap()
+        };
+        assert!(close(at(38, 2048, 8192), 0.08));
+        assert!(close(switched(38), 0.10));
+        assert!(close(switched(36), 0.02));
+        // Another key, here an FP8 KV cache, has no rows.
+        let mut fp8 = qsa(false);
+        fp8.kv_cache_dtype = KvCacheQuantMode::Fp8;
+        assert!(!table.covers_qsa_indexer(&fp8).unwrap());
+        assert_eq!(
+            table.query_qsa_indexer(&fp8, 40, 2048, 8192, None).unwrap(),
+            None
+        );
+        // The indexer rows do not change the QSA decode rows.
+        let sol = |b: f64, _p: f64, x: f64| Ok(1e-6 * b * x);
+        assert_eq!(
+            table.query_qsa(&op, 40, 0, 4096, None, &sol).unwrap(),
+            plain.query_qsa(&op, 40, 0, 4096, None, &sol).unwrap()
+        );
+    }
+
+    #[test]
+    fn malformed_qsa_indexer_rows_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BASENAME);
+        for bad in [
+            // Only the target decode runs the score kernel.
+            ("qsa_indexer", "context", "target", 40, 2048, 8192, 0.1),
+            (
+                "qsa_indexer",
+                "generation",
+                "mtp_draft",
+                40,
+                2048,
+                8192,
+                0.1,
+            ),
+            // L_short must be positive and at most L_long.
+            ("qsa_indexer", "generation", "target", 40, 0, 8192, 0.1),
+            ("qsa_indexer", "generation", "target", 40, 32768, 8192, 0.1),
+            // Positive work and latency.
+            ("qsa_indexer", "generation", "target", 0, 2048, 8192, 0.1),
+            ("qsa_indexer", "generation", "target", 40, 2048, 8192, 0.0),
+        ] {
+            write_rows(&path, &[decode_row(40, 0.2), bad]);
+            let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+            assert!(table.covers_qsa_indexer(&qsa(false)).is_err(), "{bad:?}");
+        }
+        let row = ("qsa_indexer", "generation", "target", 40, 2048, 8192, 0.1);
+        write_rows(&path, &[decode_row(40, 0.2), row, row]);
+        let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+        assert!(table.covers_qsa_indexer(&qsa(false)).is_err());
     }
 
     #[test]
