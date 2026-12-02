@@ -919,7 +919,8 @@ def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(c
         {
             "engine": {
                 "mode": "disaggregated",
-                "model": checkpoint(quant=NVFP4_NVIDIA_QUANT),
+                # B200 TP1 serves with a BF16 GDN state, the iteration cell's dtype.
+                "model": checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16")),
                 "hardware": "b200_sxm",
                 "backend": "sglang",
                 "backend_version": "0.5.23",

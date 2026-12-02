@@ -630,11 +630,15 @@ are resident.
   unmeasured configuration: B200 TP1 at 8 requests adds about 980 us per
   decode iteration at `nextn` 3 and nothing at `nextn` 2.
 - A decode iteration cell is keyed by system, TP/EP size, `nextn`, GDN verify
-  lane and state dtype, so a configuration must declare the lane it serves
-  (`linear_attention_replayssm_spec`, `linear_attention_verify_backend`):
-  without it the resolved lane may have no cell, and the iteration prices
-  no term (noted `not measured`). The KV dtype the captures ran with (B300
-  TP1 FP8) is not part of the key.
+  lane and state dtype, so a configuration must declare the lane and state
+  it serves (`linear_attention_replayssm_spec`,
+  `linear_attention_decode_backend`, `linear_attention_verify_backend`, and
+  the checkpoint's `mamba_ssm_dtype`; see the cell table above): without
+  them the resolved lane may have no cell, and the iteration prices no term
+  (noted `not measured`). For example, H200 TP4/EP4 needs
+  `linear_attention_decode_backend: flashinfer` and the Blackwell cells a
+  BF16 state. The KV dtype the captures ran with (B300 TP1 FP8) is not part
+  of the key.
 - At one request the forward passes already price above SGLang's timers
   (verify +2.6..+4.3 %, draft +0.9..+5.5 % on the held-out seed), which the
   missing work between the timers used to hide. With the decode iteration
