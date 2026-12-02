@@ -87,8 +87,12 @@ included, before the scheduler loads.
 - Each completed attempt records its prefill chunks, including rejected
   attempts. Each point records its per-request lengths. Each attempt records
   its prompt segments, cache salts, scheduled token counts and dispatches.
-  The collector matches chunks to these lengths and counts, including mixed
-  prefill/decode steps in a discarded attempt. A missing graph receipt leaves
+  The collector matches chunks to these lengths and counts. In a prefill
+  campaign, the collector rejects the cell if any forward of a discarded
+  one-token prefill contains a decode request. It reports
+  `GLM discarded one-token prefill contains decode requests` and the artifact
+  path. In a decode campaign, discarded attempts can include mixed
+  prefill/decode steps. A missing graph receipt leaves
   its runtime mode and padding unknown. Each cold prefill slot uses its own
   token rotation and cache salt for each attempt. Each decode slot reuses its
   fixed token rotation across attempts, including slots with no seed. Every
@@ -212,8 +216,15 @@ this producer. The cell selects these rules, not the artifact:
   preparation.
   Scheduled prefill variance uses the requests' complete prompt lengths.
   Scheduled decode variance uses their KV context lengths at that step.
+  Each request in a discarded one-token prefill finishes when it samples
+  its first token, so every forward in that attempt must contain only
+  prefill requests.
   For discarded prefill forwards, terminal chunks and their earlier
   continuations constrain which full prompts contributed to each variance.
+  If the variances require a continuing request to change prompt length,
+  the reader reports `GLM rejected prefill variances contradict the prompt lengths of continuing chunks`.
+  If the prompt lengths consistent with a forward's variance cannot start
+  from the recorded prefixes, it reports `GLM rejected prefill variances cannot match the recorded cached prefixes`.
   When later forwards schedule the next chunks of requests from the same
   earlier forward, the combined count of those chunks for each prompt
   length cannot exceed the number of requests of that length in the earlier
