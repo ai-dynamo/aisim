@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
+# The VLLM_MXFP4_USE_MARLIN mapping is adapted and modified from vLLM v0.20.0-v0.24.0;
+# sources, revisions and license are listed in THIRD_PARTY_NOTICES.md.
 
 """Checkpoint quantization metadata, without predictor imports or dtype guessing.
 
