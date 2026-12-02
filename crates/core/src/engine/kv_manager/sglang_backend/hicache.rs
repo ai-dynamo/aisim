@@ -260,6 +260,25 @@ impl HiCache {
         true
     }
 
+    /// Write-through gives a new state on an already backed-up node its own host copy (SGLang
+    /// `_should_backup_after_insert` with `needs_incremental_backup`), e.g. on the node a
+    /// branch checkpoint splits from a backed-up edge.
+    pub(super) fn back_up_inserted_state(
+        &mut self,
+        cache: &mut RadixCache,
+        node: NodeId,
+        owner: Uuid,
+    ) {
+        if self.write_policy != SglangHiCacheWritePolicy::WriteBack
+            && cache.host_backup_resident(node)
+            && cache.has_device_mamba_state(node)
+            && !cache.has_mamba_host_state(node)
+            && self.reserve_mamba_host_state(cache, owner)
+        {
+            cache.set_mamba_host_state(node);
+        }
+    }
+
     /// Back `node` up now and wait for every outstanding backup, as write-back eviction does.
     fn backup_and_drain(&mut self, cache: &mut RadixCache, node: NodeId, owner: Uuid) {
         self.backup(cache, node, owner, None);

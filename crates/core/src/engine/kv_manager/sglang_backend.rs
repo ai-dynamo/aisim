@@ -249,6 +249,8 @@ pub struct SglangKvManager {
 pub struct DecodeTokenReservation {
     pages: Vec<KvPageId>,
     next: usize,
+    /// Lazy-mode tracking slots this decode step holds for checkpoints it crosses.
+    mamba_boundary_states: usize,
 }
 
 pub struct SglangDestinationReservation {
@@ -456,6 +458,17 @@ impl SglangKvManager {
         let new = self.cache.mark_mamba_checkpoint(tail);
         debug_assert!(self.mamba_used_states(config) <= config.max_states);
         new
+    }
+
+    /// Under write-through HiCache, copy the insert target's state to the host if its node is
+    /// already backed up.
+    fn back_up_inserted_state(&mut self, node: NodeId) {
+        if self.mamba_cache.is_some()
+            && let Some(host) = &mut self.hicache
+        {
+            host.back_up_inserted_state(&mut self.cache, node, Uuid::nil());
+            self.collect_host_events();
+        }
     }
 
     /// SGLang's per-path state cap after a new state at `tail`, which runs after the insert's
@@ -1136,14 +1149,18 @@ impl SglangKvManager {
                 .materialized_tokens
                 .is_multiple_of(config.decode_checkpoint_interval)
         {
-            if config.strategy == crate::engine::SglangMambaStrategy::ExtraBufferLazy
-                && self.mamba_free_states() == 0
-            {
-                // Lazy mode takes a boundary's second tracking slot without evicting. With
-                // none free, the forward tracks in place and the request's last tracked state
-                // is lost (SGLang `mamba_lazy_prealloc_at_boundary`).
-                lease.mamba_decode_checkpoint = None;
-                lease.mamba_prefill_checkpoint = None;
+            if config.strategy == crate::engine::SglangMambaStrategy::ExtraBufferLazy {
+                // Lazy mode takes a boundary's second tracking slot without evicting and holds
+                // it through the decode forward. With none free, the forward tracks in place
+                // and the request's last tracked state is lost (SGLang
+                // `mamba_lazy_prealloc_at_boundary`).
+                if self.mamba_free_states() > reservation.mamba_boundary_states {
+                    reservation.mamba_boundary_states += 1;
+                    lease.mamba_decode_checkpoint = Some(lease.materialized_tokens);
+                } else {
+                    lease.mamba_decode_checkpoint = None;
+                    lease.mamba_prefill_checkpoint = None;
+                }
             } else {
                 lease.mamba_decode_checkpoint = Some(lease.materialized_tokens);
             }
@@ -1279,6 +1296,9 @@ impl SglangKvManager {
             session_id,
             cache_salt,
         );
+        if donates_state {
+            self.back_up_inserted_state(new_last_node);
+        }
         if new_state {
             self.cap_mamba_path(new_last_node);
         }
@@ -1318,7 +1338,9 @@ impl SglangKvManager {
             self.cache
                 .insert_page_hashes_from_node(last_node, first_new_token, page_hashes, pages);
         // The donated state lands at the new tail while the old anchor is still pinned.
-        if self.mark_mamba_state(new_last_node) {
+        let new_state = self.mark_mamba_state(new_last_node);
+        self.back_up_inserted_state(new_last_node);
+        if new_state {
             self.cap_mamba_path(new_last_node);
         }
 
@@ -1353,7 +1375,11 @@ impl SglangKvManager {
         if !pages.is_empty() {
             self.log_trace("allocation", pages.len() * self.cache.page_size());
         }
-        Some(DecodeTokenReservation { pages, next: 0 })
+        Some(DecodeTokenReservation {
+            pages,
+            next: 0,
+            mamba_boundary_states: 0,
+        })
     }
 
     pub(crate) fn reserve_destination_lease(
@@ -1869,6 +1895,18 @@ mod tests {
         host_states: usize,
         configure: impl FnOnce(&mut crate::engine::SglangMambaCacheConfig),
     ) -> SglangKvManager {
+        mamba_hicache_manager_with(
+            crate::engine::SglangHiCacheWritePolicy::WriteBack,
+            host_states,
+            configure,
+        )
+    }
+
+    fn mamba_hicache_manager_with(
+        write_policy: crate::engine::SglangHiCacheWritePolicy,
+        host_states: usize,
+        configure: impl FnOnce(&mut crate::engine::SglangMambaCacheConfig),
+    ) -> SglangKvManager {
         let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
         let mut config = mamba_config(16);
         config.max_host_states = Some(host_states);
@@ -1876,7 +1914,7 @@ mod tests {
         manager.enable_mamba_cache(config);
         manager.enable_hicache(
             SglangHiCacheConfig {
-                write_policy: crate::engine::SglangHiCacheWritePolicy::WriteBack,
+                write_policy,
                 ..SglangHiCacheConfig::new(1024)
             },
             1024,
@@ -2024,15 +2062,18 @@ mod tests {
     }
 
     #[test]
-    fn mamba_kv_eviction_drops_the_evicted_leaf_state() {
+    fn mamba_kv_eviction_drops_the_evicted_leaf_whole_with_its_state() {
         let mut manager = mamba_manager(4);
         let tokens: Vec<u32> = (0..64).collect();
         mamba_seed(&mut manager, &tokens);
+        // One token of pressure frees the whole leaf: truncating it would leave KV that no
+        // state ends.
         manager.evict(1);
         manager.validate_mamba_capacity().unwrap();
         assert_eq!(manager.cache.mamba_checkpoint_count(), 0);
+        assert_eq!(manager.cache.available_tokens(), 4096);
         let hashes = manager.cache.page_hashes(&tokens);
-        assert_eq!(manager.cache.mamba_prefix_match(&hashes), (0, 63));
+        assert_eq!(manager.cache.mamba_prefix_match(&hashes), (0, 0));
     }
 
     #[test]
@@ -2119,32 +2160,77 @@ mod tests {
     }
 
     #[test]
-    fn mamba_lazy_decode_checkpoint_needs_a_free_slot() {
-        for spare in [0, 1] {
+    fn mamba_lazy_decode_checkpoints_hold_their_free_slots_through_the_step() {
+        for spare in 0..3 {
             let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
             manager.enable_mamba_cache(crate::engine::SglangMambaCacheConfig {
                 strategy: crate::engine::SglangMambaStrategy::ExtraBufferLazy,
                 decode_checkpoint_interval: 128,
-                ..mamba_config(3 + spare)
+                ..mamba_config(5 + spare)
             });
             mamba_seed(&mut manager, &(5000..5064).collect::<Vec<_>>());
-            // A lazy request holds two slots; with the cached state the pool is full.
-            let prompt: Vec<u32> = (0..127).collect();
-            let mut lease = RadixRequestLease::default();
-            assert_eq!(
-                manager.allocate_for_request_lease(&prompt, &mut lease),
-                Some(0)
-            );
+            // Two lazy requests hold two slots each; with the cached state the pool is full.
+            let mut leases = (0..2u32)
+                .map(|request| {
+                    let prompt = (request * 1000..request * 1000 + 127).collect::<Vec<_>>();
+                    let mut lease = RadixRequestLease::default();
+                    assert_eq!(
+                        manager.allocate_for_request_lease(&prompt, &mut lease),
+                        Some(0)
+                    );
+                    lease
+                })
+                .collect::<Vec<_>>();
             assert_eq!(manager.mamba_free_states(), spare);
-            let mut reservation = manager.reserve_decode_pages(1).unwrap();
-            manager.extend_decode(&mut lease, &mut reservation);
-            assert_eq!(
-                lease.mamba_decode_checkpoint,
-                (spare > 0).then_some(128),
-                "spare={spare}"
-            );
+            // Both cross 128 in one decode step: each spare slot serves one of them.
+            let mut reservation = manager.reserve_decode_pages(2).unwrap();
+            for lease in &mut leases {
+                manager.extend_decode(lease, &mut reservation);
+            }
+            let tracked = leases
+                .iter()
+                .filter(|lease| lease.mamba_decode_checkpoint == Some(128))
+                .count();
+            assert_eq!(tracked, spare.min(2), "spare={spare}");
             manager.release_decode_reservation(reservation);
-            manager.abort(lease);
+            for lease in leases {
+                manager.abort(lease);
+            }
+        }
+    }
+
+    #[test]
+    fn mamba_write_through_backs_up_the_state_a_branch_checkpoint_adds_to_a_backed_up_edge() {
+        for (policy, host_states) in [
+            (crate::engine::SglangHiCacheWritePolicy::WriteThrough, 2),
+            (crate::engine::SglangHiCacheWritePolicy::WriteBack, 0),
+        ] {
+            let mut manager = mamba_hicache_manager_with(policy, 8, |_| {});
+            let first: Vec<u32> = (0..192).collect();
+            mamba_seed(&mut manager, &first);
+            // Write-through backs the 192-token leaf up, its state included.
+            manager.complete_host_boundary(0.0);
+            manager.advance_host(1.0e9);
+            // A prompt sharing 100 tokens records a branch checkpoint at 64. Its insert splits
+            // the backed-up edge there; the new node inherits the host copy of its KV, and
+            // write-through then copies the node's new state alone.
+            let second: Vec<u32> = (0..100).chain(1000..1100).collect();
+            mamba_seed(&mut manager, &second);
+            let split = manager
+                .cache
+                .mamba_match(&manager.cache.page_hashes(&first[..64]), false)
+                .node
+                .unwrap();
+            assert_eq!(
+                manager.cache.has_mamba_host_state(split),
+                host_states > 0,
+                "{policy:?}"
+            );
+            assert_eq!(
+                manager.cache.mamba_host_state_count(),
+                host_states,
+                "{policy:?}"
+            );
         }
     }
 
