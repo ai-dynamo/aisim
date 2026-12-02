@@ -66,6 +66,11 @@ pub(super) struct SglangConfig {
     pub(super) vlm_cache_bytes: u64,
     /// Whether a pass is one iteration of the overlap scheduler loop.
     pub(super) host_loop: bool,
+    /// `overlap_output_release`: SGLang's overlap loop forms the next batch
+    /// before it processes the previous result, so a request that finished in
+    /// one pass still holds its running slot and KV while the next pass is
+    /// formed, without running in it.
+    pub(super) hold_finishing_slots: bool,
     /// Frontend worker pools ahead of the scheduler inbox.
     pub(super) frontend: Option<FrontendConfig>,
 }
@@ -182,6 +187,7 @@ impl SglangConfig {
                 .and_then(|s| s.vlm_cache_bytes)
                 .unwrap_or(DEFAULT_VLM_CACHE_BYTES),
             host_loop: sglang.is_some_and(|s| s.host_loop),
+            hold_finishing_slots: sglang.is_some_and(|s| s.hold_finishing_slots),
             frontend: sglang.and_then(|s| s.frontend.clone()),
         }
     }
