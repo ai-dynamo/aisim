@@ -293,10 +293,18 @@ interpolated in N between base-grid widths of the BF16 GEMM table, because
 the collector has not measured them. That prices the merged GEMM about 0.6 %
 above `in_proj_qkvz` alone, and near 1024 tokens at 0.75-0.91 of the two
 separate GEMMs, where SGLang's switch implies about 1. Every prediction
-therefore steps up at 1025 tokens: on B200 TP2 this operation is 1.12 ms per
-forward at 1024 tokens, where the two GEMMs would be 1.29 ms, and 1.37 ms at
-1025 tokens (one-request prefill at c3340d4fb on op data `257447fc`;
-[`switch_step.py`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.py),
+steps up at 1025 tokens: on B200 TP2 this operation is 1.12 ms per forward at
+1024 tokens and 1.37 ms at 1025 tokens, a step of 0.25 ms with two parts:
+
+- About 0.17 ms is the merged GEMM priced low at up to 1024 tokens: the two
+  GEMMs would be 1.29 ms at 1024 tokens.
+- The other 0.08 ms is the separate `in_proj_qkvz` GEMM's own rise from 1.116
+  to 1.192 ms between 1024 and 1025 tokens. That is measured kernel
+  behaviour, not a pricing error: the BF16 GEMM table holds measured rows for
+  this shape at both 1024 and 1025 rows.
+
+These are one-request prefills at c3340d4fb on op data `257447fc`
+([`switch_step.py`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.py),
 output in
 [`switch_step.txt`](../../../benchmarks/evidence/qwen38-mtp-graph/gdn-in-proj-fusion/switch_step.txt)).
 The exact merged widths are in the collector's
