@@ -43,7 +43,17 @@ pub(super) struct SglangRequest {
 }
 
 impl SglangRequest {
+    #[cfg(test)]
     pub(super) fn new(req: DirectRequest, block_size: usize, output_storage_hint: usize) -> Self {
+        Self::new_with_prefix_caching(req, block_size, output_storage_hint, true)
+    }
+
+    pub(super) fn new_with_prefix_caching(
+        req: DirectRequest,
+        block_size: usize,
+        output_storage_hint: usize,
+        enable_prefix_caching: bool,
+    ) -> Self {
         let prompt_len = req.tokens.len();
         let max_output_tokens = req.effective_max_output_tokens();
         let output_capacity = output_storage_hint.min(max_output_tokens);
@@ -57,6 +67,7 @@ impl SglangRequest {
         let uuid = req.uuid.unwrap_or_else(Uuid::new_v4);
         kv_lease.request_id = uuid;
         kv_lease.session_id = req.session_id;
+        kv_lease.skip_page_hashes = !enable_prefix_caching;
         kv_lease.reserve_completion(completion_tokens, block_size);
         kv_lease.ensure_page_hashes(&sequence_tokens, block_size);
 

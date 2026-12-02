@@ -800,7 +800,12 @@ impl SglangCore {
             max_output_tokens,
             request.output_token_ids.is_some(),
         );
-        let mut request = SglangRequest::new(request, self.config.block_size, output_storage_hint);
+        let mut request = SglangRequest::new_with_prefix_caching(
+            request,
+            self.config.block_size,
+            output_storage_hint,
+            self.config.enable_prefix_caching,
+        );
         // Admission, retraction and speculative decode all consume this budget.
         request.max_output_tokens = max_output_tokens;
         request.budget_max_output_tokens = budget_max_output_tokens;
