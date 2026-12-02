@@ -120,6 +120,10 @@ pub(crate) struct SglangCore {
     /// they leave the batch at once and are handed off when the next iteration
     /// observes that forward.
     inflight_source: Vec<SglangRequest>,
+    /// `hold_finishing_slots`: requests that finished in the last pass. Its
+    /// result is processed only after the next batch is formed, so they keep
+    /// their running slot and KV through this pass's formation but do not run.
+    pub(super) finishing: Vec<SglangRequest>,
     /// Device time of the forward the last pass launched under the host loop.
     last_forward_ms: Option<f64>,
     /// When each later PP stage finishes the forward it last took; empty without later stages.
@@ -354,6 +358,7 @@ impl SglangCore {
             unreceived: VecDeque::new(),
             last_boundary_ms: None,
             inflight_source: Vec::new(),
+            finishing: Vec::new(),
             last_forward_ms: None,
             pipeline_stage_free_ms: Vec::new(),
             last_forward_ready_ms: None,
@@ -712,6 +717,7 @@ impl SglangCore {
             .chain(&self.prebuilt_ready)
             .chain(&self.running)
             .chain(&self.inflight_source)
+            .chain(&self.finishing)
             .chain(&self.unreceived)
             .map(|request| request.uuid)
             .chain(self.host.iter().flat_map(HostLoop::request_ids))
@@ -948,6 +954,14 @@ impl SglangCore {
             .position(|request| request.uuid == request_id)
         {
             Some(self.inflight_source.remove(index))
+        } else if let Some(index) = self
+            .finishing
+            .iter()
+            .position(|request| request.uuid == request_id)
+        {
+            // Its result is still unprocessed: it owns KV like a running row.
+            was_running = true;
+            Some(self.finishing.remove(index))
         } else if let Some(index) = self
             .unreceived
             .iter()
@@ -1520,6 +1534,18 @@ impl SglangCore {
         if !grouped {
             self.resume_after_idle_time(now_ms);
         }
+        // `hold_finishing_slots`: finished requests alone leave the core idle.
+        // If virtual time passed since their pass, an iteration without a
+        // batch has already processed its result and freed them.
+        if !self.finishing.is_empty()
+            && self
+                .last_boundary_ms
+                .is_some_and(|boundary_ms| now_ms > boundary_ms)
+        {
+            for request in std::mem::take(&mut self.finishing) {
+                self.complete_source(request, 0.0);
+            }
+        }
         let defer_prefill = self.prefill_rounds_remaining > 0;
         let remaining_after_round = self.prefill_rounds_remaining.saturating_sub(1);
         let new_token_ratio_before = self.new_token_ratio;
@@ -1599,8 +1625,9 @@ impl SglangCore {
                 self.new_token_ratio,
                 &self.running,
                 self.batch_is_full,
-                (stage == AdmissionStage::FreshKv)
-                    .then(|| self.source_holds.held_len() + self.inflight_source.len()),
+                (stage == AdmissionStage::FreshKv).then(|| {
+                    self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
+                }),
             )
         } else {
             Default::default()
@@ -1734,7 +1761,10 @@ impl SglangCore {
         } else {
             Vec::new()
         };
-        let skip_decode = !finishing_inflight.is_empty()
+        // `hold_finishing_slots`: the last pass's finished requests left the
+        // batch but still hold KV, so the same skip applies.
+        let skip_decode = (!finishing_inflight.is_empty()
+            || (!prefill_pass && !self.finishing.is_empty()))
             && !decode_memory_fits(&self.running, &self.kv_manager, &self.config);
         if !finishing_inflight.is_empty() {
             self.batch_is_full = false;
@@ -1835,7 +1865,19 @@ impl SglangCore {
         } else {
             Vec::new()
         };
-        for request in decode.completed_requests.drain(..) {
+        // `hold_finishing_slots`: this pass is formed, so the overlap loop now
+        // processes the last pass's result and frees its finished requests;
+        // this pass's finished requests hold their slots until the next one.
+        let released_finishing = !self.finishing.is_empty();
+        let finished = if self.config.hold_finishing_slots {
+            std::mem::replace(
+                &mut self.finishing,
+                std::mem::take(&mut decode.completed_requests),
+            )
+        } else {
+            std::mem::take(&mut decode.completed_requests)
+        };
+        for request in finished {
             self.complete_source(request, 0.0);
         }
         // Under the host loop, this pass observes the forward the previous one launched.
@@ -2144,6 +2186,11 @@ impl SglangCore {
                     crate::engine::generalized::SameTimestampRetry::Countdown { remaining }
                 }
                 (None, None) if self.new_token_ratio != new_token_ratio_before => {
+                    crate::engine::generalized::SameTimestampRetry::Retry
+                }
+                // An iteration without a batch processed the last result:
+                // the freed slots may admit work at once.
+                (None, None) if released_finishing && !self.model_work_in_pass => {
                     crate::engine::generalized::SameTimestampRetry::Retry
                 }
                 (None, None) => crate::engine::generalized::SameTimestampRetry::Exhausted,
