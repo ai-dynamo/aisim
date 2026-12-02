@@ -602,6 +602,9 @@ pub(crate) struct Worker {
     transfer_widths: Option<transfer_widths::Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
+    // The earlier PP1 compact projection saved the group count without the full GPU page geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed_mla_group_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gpu_mla_pages: Option<layout::MlaPages>,
     tp_rank: Option<u64>,
@@ -1076,6 +1079,15 @@ impl Worker {
                 return Err(conflict("packed MLA member pages"));
             }
             self.packed_mla_members = Some(members.clone());
+        }
+        if let Some(count) = other.packed_mla_group_count {
+            if self
+                .packed_mla_group_count
+                .is_some_and(|ours| ours != count)
+            {
+                return Err(conflict("packed MLA transfer groups"));
+            }
+            self.packed_mla_group_count = Some(count);
         }
         if let Some(pages) = &other.gpu_mla_pages {
             self.gpu_mla_pages
@@ -1751,6 +1763,16 @@ impl NixlIdentity {
                     }
                     worker.gpu_mla_pages =
                         layout::MlaPages::observed(row, order, worker.runtime_version.as_deref());
+                    if worker.gpu_mla_pages.is_some()
+                        && worker
+                            .packed_mla_members
+                            .as_ref()
+                            .is_some_and(|members| !members.is_empty())
+                    {
+                        worker.packed_mla_group_count = row["cache"]["groups"]
+                            .as_array()
+                            .map(|groups| layout::packed_mla_group_count(groups));
+                    }
                 }
                 worker
             })
@@ -4991,13 +5013,14 @@ mod tests {
                     .contains("kv_cache_layout")
             );
         }
-        for field in ["attempt_id", "dp_rank"] {
+        for (field, value) in [
+            ("dp_rank", json!(1)),
+            ("configuration", json!("other")),
+            ("attempt_id", json!("other")),
+            ("bundle_sha256", json!("other")),
+        ] {
             let mut unrelated = second.clone();
-            unrelated[field] = if field == "dp_rank" {
-                json!(1)
-            } else {
-                json!("two")
-            };
+            unrelated[field] = value;
             assert!(NixlIdentity::compact_workers(&[first.clone(),unrelated], None).unwrap()[1]["gpu_cache_layout"].is_null());
         }
         first["runtime"]["version"] = json!("0.32.0");
@@ -5018,9 +5041,15 @@ mod tests {
             "kv_transfer_config":{"kv_buffer_device":"cpu","enable_permute_local_kv":true}, "model_config":{"use_mla":false}}}),
         );
         assert_eq!(named.kv_cache_layout.as_ref().unwrap().names().len(), 2);
+        let receiver = observed(
+            json!({"phase":"decode","raw_cache_config":{"kv_cache_layout":"LBNHC"},
+            "resolved_config":{"model_config":{"use_mla":false},
+                "kv_transfer_config":{"kv_buffer_device":"cuda","enable_permute_local_kv":false}}}),
+        );
         for (mut left, right) in [(named.clone(), policy.clone()), (policy, named)] {
             left.combine(&right).unwrap();
             assert_eq!(left.kv_cache_layout, Layouts::named("LBHNC"));
+            assert!(left.excludes_layout(&receiver, Some("0.33.0"), false));
         }
     }
 

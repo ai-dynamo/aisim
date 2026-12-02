@@ -4832,6 +4832,48 @@ def test_draft_preserves_prior_mla_gpu_page_projection(tmp_path, capsys, monkeyp
     assert any("block_tokens" in worker.get("gpu_mla_pages", {}) for worker in workers) == (omit is None)
 
 
+@pytest.mark.parametrize("counted", [False, True])
+def test_finalized_packed_mla_projection_reconstructs_the_recorded_group_count(tmp_path, capsys, counted):
+    from aisim.support import runtime
+    from aisim.support.finalization import _finalized_resources, _merge_resources
+
+    _, _, request, _ = _imported(tmp_path, capsys, layout="kernel_view")
+    cell = runtime.verify_runtime_profile(request)["resources"]
+    evidence = json.loads(cell["runtime_memory"]["provenance"])
+    # A detached serving archive can select a CUDA connector. Its indexer uses a
+    # whole kernel block per row, which both generations of the compact writer recognize.
+    for item in evidence["artifacts"]:
+        row = item["evidence"]
+        if row["kind"] == "worker":
+            row["resolved_config"]["model_config"]["use_mla"] = True
+            row["resolved_config"]["kv_transfer_config"] = {"kv_connector": "NixlConnector", "kv_buffer_device": "cuda"}
+            cache = row["cache"]
+            cache["kv_cache_layout"] = "BLHNC"
+            cache["layer_tensors"]["indexer.0"][0].update(
+                shape=[cache["num_blocks"], 16, 16],
+                stride_bytes=[4096, 16, 1],
+                kernel_block_size_tokens=64,
+                kernel_block_stride=0,
+            )
+    cell["runtime_memory"]["provenance"] = json.dumps(evidence)
+    manifest = {}
+    archived = _merge_resources(
+        [cell],
+        manifest,
+        source_references=True,
+        include_page_or_query_geometry=False,
+        include_packed_group_count=counted,
+    )
+    saved = json.loads(manifest["cell_observations"][0]["runtime_memory"]["provenance"])["worker_observations"]
+    assert all("gpu_mla_pages" not in row for row in saved)
+    assert {row["packed_mla_group_count"] for row in saved if "packed_mla_group_count" in row} == (
+        {1} if counted else set()
+    )
+    assert any(row.get("packed_mla_members") for row in saved)
+    restored, _ = _finalized_resources(request, [cell], {}, source_references=True, saved_manifest=manifest)
+    assert restored == archived
+
+
 def _use_scheduler_layout_campaign(monkeypatch):
     campaign = _campaign
 

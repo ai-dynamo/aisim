@@ -351,6 +351,7 @@ _PD_REPLAY_WINDOW = (
 @pytest.mark.parametrize("compact", [False, True])
 def test_packed_mla_handoff_compares_observed_member_pages(compact):
     from aisim import _runtime
+    from aisim.support.runtime import _worker_observations
 
     def role(
         phase,
@@ -364,7 +365,7 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
         names=("a", "b"),
         connector="NixlConnector",
         separate_groups=False,
-        prior_projection=False,
+        projection="current",
     ):
         spec = {
             "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
@@ -407,7 +408,10 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
             "resolved_config": {
                 "model_config": {"use_mla": True},
                 "parallel_config": {"pipeline_parallel_size": pp},
-                "kv_transfer_config": {"kv_connector": connector, "kv_buffer_device": "cuda"},
+                "kv_transfer_config": {
+                    "kv_connector": connector,
+                    "kv_buffer_device": "cuda",
+                },
             },
             "cache": {
                 "groups": [group],
@@ -419,23 +423,44 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
         }
         if separate_groups:
             rank["cache"]["groups"] = [
-                {**group, "layer_names": [name], "layer_specs": {name: group["layer_specs"][name]}} for name in names
+                {
+                    **group,
+                    "layer_names": [name],
+                    "layer_specs": {name: group["layer_specs"][name]},
+                }
+                for name in names
             ]
             rank["cache"]["model_runner"]["kernel_block_sizes"] = [16] * len(names)
+            # Two different compression specs can share one physical row.
+            if separate_groups == "compressed":
+                name = names[1]
+                rank["cache"]["groups"][1]["tokens_per_state"] = 4
+                rank["cache"]["groups"][1]["layer_specs"][name] = {
+                    **group["layer_specs"][name],
+                    "tokens_per_state": 4,
+                }
+                views[name][0].update(shape=[4, 4, 16], stride_bytes=[256, 16, 1])
         if layout is not None:
             rank["cache"]["kv_cache_layout"] = layout
         evidence = {"artifacts": [{"evidence": rank}]}
         if compact:
-            workers = json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))
+            workers = _worker_observations(
+                evidence,
+                include_page_or_query_geometry=projection == "current",
+                include_packed_group_count=projection != "members",
+            )
             if not incomplete and pp == 1 and version == "0.33.0" and layout in ("BLHNC", None):
                 assert workers[0]["packed_mla_members"] == dict(zip(names, ([0, 64], [offset, size]), strict=False))
             elif pp == 1 and version == "0.33.0" and layout == "LBNHC":
                 assert workers[0]["packed_mla_members"] == {}
             else:
                 assert "packed_mla_members" not in workers[0]
-            if prior_projection:
-                for worker in workers:
-                    worker.pop("gpu_mla_pages", None)
+            if projection != "current":
+                assert "gpu_mla_pages" not in workers[0]
+                if projection == "group_count":
+                    assert workers[0]["packed_mla_group_count"] == len(rank["cache"]["groups"])
+                else:
+                    assert "packed_mla_group_count" not in workers[0]
             evidence = {"worker_observations": workers}
         return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
 
@@ -457,12 +482,16 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     narrow = role("prefill", 64, size=48)
     assert "packed MLA member pages" in narrow.requirement(role("decode", 64, layout="LBNHC"))
     layer_first = role("decode", 64, layout="LBNHC")
-    assert "packed MLA member pages" in role("prefill", 64, separate_groups=True).requirement(layer_first)
+    for grouped in (True, "compressed"):
+        assert "packed MLA member pages" in role("prefill", 64, separate_groups=grouped).requirement(layer_first)
     other_name = role("decode", 64, names=("a", "c"), layout="LBNHC")
     assert "packed MLA member pages" in sender.requirement(other_name)
     if compact:
-        assert role("prefill", 64, separate_groups=True, prior_projection=True).requirement(layer_first) is None
-        assert sender.requirement(role("decode", 64, names=("a", "c"), layout="LBNHC", prior_projection=True)) is None
+        assert role("prefill", 64, separate_groups=True, projection="members").requirement(layer_first) is None
+        counted = role("prefill", 64, separate_groups=True, projection="group_count")
+        assert "packed MLA member pages" in counted.requirement(layer_first)
+        assert role("prefill", 64, projection="group_count").requirement(layer_first) is None
+        assert sender.requirement(role("decode", 64, names=("a", "c"), layout="LBNHC", projection="members")) is None
     for prefill_layout, decode_layout in (("LBNHC", "BLHNC"), ("BLHNC", "LBNHC")):
         prefill = role("prefill", 64, layout=prefill_layout, connector="NixlPushConnector")
         decode = role("decode", 64, layout=decode_layout, connector="NixlPushConnector")
@@ -4413,6 +4442,17 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
         observed("decode", {"worker_observations": compact})
 
 
+def test_selected_grouped_rows_accept_equivalent_physical_dtype_aliases():
+    from aisim import _runtime
+
+    def role(phase, dtype):
+        return _runtime.GroupedPdObservation(phase, ("{}", None, "auto"), row=(dtype, None, "0.33.0", 1), tp_size=1)
+
+    assert role("prefill", "bf16").requirement(role("decode", "bfloat16")) is None
+    assert role("prefill", "bfloat16").requirement(role("decode", "bf16")) is None
+    assert "kv_cache_dtype" in role("prefill", "fp8").requirement(role("decode", "bfloat16"))
+
+
 def test_grouped_pd_compares_cache_dtype_aliases_only_on_an_observed_checked_connector():
     from aisim import _runtime
 
@@ -7853,16 +7893,33 @@ def test_grouped_search_materializes_only_topologies_that_cover_the_context(grou
     assert deployment.prefill_engine_args["max_model_len"] == deployment.decode_engine_args["max_model_len"] == 512
     viable = {"tp": 1, "attention_dp": 2, "moe_tp": 1, "moe_ep": 2, "replicas": 1}
     for role in ("prefill", "decode"):
-        partial = {**raw, "parallel_custom_configs_by_mode": {"disagg": {role: [viable]}}}
+        partial = {
+            **raw,
+            "parallel_custom_configs_by_mode": {"disagg": {role: [viable]}},
+        }
         (branch,) = enumerate_branches(SmartSearchConfig(search_space=partial, workload=workload), max_seq_len=512)
         assert {(c.prefill.shape.tp, c.decode.shape.tp) for c in branch.parallel_configs} == {(1, 1)}
+    exact = {"parallel_configs_by_mode": {"disagg": [{"prefill": viable, "decode": viable}]}}
+    (pinned,) = enumerate_branches(
+        SmartSearchConfig(search_space={**raw, **exact}, workload=workload),
+        max_seq_len=512,
+    )
+    assert {(c.prefill.shape.tp, c.decode.shape.tp) for c in pinned.parallel_configs} == {(1, 1)}
     shape = {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}
-    pinned = {**raw, "parallel_configs": [{"prefill": shape, "decode": shape}]}
-    with pytest.raises(ValueError, match="context_length exceeds runtime memory max_model_len"):
-        enumerate_branches(SmartSearchConfig(search_space=pinned, workload=workload), max_seq_len=512)
+    pair = {"prefill": shape, "decode": shape}
+    for selection in (
+        {"parallel_configs": [pair]},
+        {"parallel_configs_by_mode": {"disagg": [pair]}},
+    ):
+        with pytest.raises(ValueError, match="context_length exceeds runtime memory max_model_len=256"):
+            enumerate_branches(
+                SmartSearchConfig(search_space={**raw, **selection}, workload=workload),
+                max_seq_len=512,
+            )
     with pytest.raises(ValueError, match="context_length exceeds runtime memory max_model_len"):
         enumerate_branches(
-            SmartSearchConfig(search_space={**raw, "context_length": 513}, workload=workload), max_seq_len=513
+            SmartSearchConfig(search_space={**raw, "context_length": 513}, workload=workload),
+            max_seq_len=513,
         )
 
 

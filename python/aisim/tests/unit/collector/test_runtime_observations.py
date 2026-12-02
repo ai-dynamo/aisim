@@ -7072,7 +7072,7 @@ def test_selected_widths_preserve_every_measurement_of_the_same_rank_across_cell
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-@pytest.mark.parametrize("peer", ["different", "unmeasured"])
+@pytest.mark.parametrize("peer", ["different", "unmeasured", "split_error"])
 def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase, peer):
     from aisim import _runtime
     from aisim.support.finalization import _merge_resources
@@ -7089,11 +7089,13 @@ def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, 
         if row["kind"] == "worker" and row["dp_rank"] == 1:
             if peer == "different":
                 shift(row)
+            elif peer == "split_error":
+                row["cache"]["nixl_transfer"]["error"] = "audited DS split failed"
             else:
                 row["cache"].pop("nixl_transfer", None)
 
     _mutate(path, change_peer)
-    if peer == "unmeasured":
+    if peer in ("unmeasured", "split_error"):
         imported = runtime_observations.validate_observation_phase(
             path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
         )["resources"]

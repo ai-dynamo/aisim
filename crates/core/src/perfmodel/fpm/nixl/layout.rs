@@ -1465,6 +1465,17 @@ fn packed_gpu_members(cache: &Value, bound_views: bool) -> Option<BTreeMap<Strin
     (!members.is_empty() && members.len() == views.len()).then_some(members)
 }
 
+pub(super) fn packed_mla_group_count(groups: &[Value]) -> usize {
+    groups
+        .iter()
+        .filter(|group| {
+            group["layer_names"]
+                .as_array()
+                .is_some_and(|names| !names.is_empty())
+        })
+        .count()
+}
+
 /// Physical PP1 MLA GPU pages observed independently of the connector selected for serving.
 /// Their member layout applies to CUDA block-first registration; Pull can split a single-group row.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
@@ -1503,12 +1514,7 @@ impl MlaPages {
         let members = (layouts & BLOCK_FIRST != 0)
             .then(|| packed_gpu_members(cache, true))
             .flatten();
-        let shared_groups = members.is_some()
-            && groups
-                .iter()
-                .filter(|g| g["layer_names"].as_array().is_some_and(|n| !n.is_empty()))
-                .count()
-                > 1;
+        let shared_groups = members.is_some() && packed_mla_group_count(groups) > 1;
         let block_tokens = mla_block_sizes(cache).map(|(_, kernel)| kernel);
         let mut region_widths = BTreeMap::new();
         // A packed sender advertises every participating layer in its member map. For a
@@ -1672,7 +1678,11 @@ pub(super) fn packed_members_conflict(
                 {
                     continue;
                 }
-                if p_pages.is_some_and(|pages| pages.shared_groups) {
+                if p_pages.is_some_and(|pages| pages.shared_groups)
+                    || prefill
+                        .packed_mla_group_count
+                        .is_some_and(|count| count > 1)
+                {
                     continue;
                 }
                 if let (Some(known), Some(required)) = (

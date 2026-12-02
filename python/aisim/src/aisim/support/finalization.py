@@ -203,6 +203,7 @@ def _merge_resources(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
+    include_packed_group_count: bool = True,
     include_page_or_query_geometry: bool = True,
     include_mla_region_sizes: bool = True,
 ) -> dict[str, Any]:
@@ -301,6 +302,7 @@ def _merge_resources(
                     include_class_bounds=include_class_bounds,
                     include_transfer_widths=include_transfer_widths,
                     include_packed_members=include_packed_members,
+                    include_packed_group_count=include_packed_group_count,
                     include_page_or_query_geometry=include_page_or_query_geometry,
                     include_mla_region_sizes=include_mla_region_sizes,
                 )
@@ -396,6 +398,8 @@ def _finalized_resources(
         include_mla_region_sizes=not saved_workers or any(_has_mla_region_sizes(rows) for rows in saved_workers),
         include_page_or_query_geometry=not saved_workers
         or any(_has_page_or_query_geometry(rows) for rows in saved_workers),
+        include_packed_group_count=not saved_workers
+        or not all(_old_worker_projection(rows, ("packed_mla_group_count",)) for rows in saved_workers),
         include_packed_members=not saved_workers
         or not all(_old_worker_projection(rows, ("packed_mla_members",)) for rows in saved_workers),
         include_transfer_widths=not saved_workers

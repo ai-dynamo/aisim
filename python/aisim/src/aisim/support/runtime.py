@@ -435,6 +435,7 @@ _LATER_WORKER_FIELDS = (
     "packed_backend_names_complete",
     "transfer_widths",
     "packed_mla_members",
+    "packed_mla_group_count",
     "gpu_mla_pages",
     "backend_name_source",
 )
@@ -488,6 +489,7 @@ def _worker_observations(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
+    include_packed_group_count: bool = True,
     include_page_or_query_geometry: bool = True,
     include_mla_region_sizes: bool = True,
 ) -> list:
@@ -540,6 +542,9 @@ def _worker_observations(
             if pages := worker.get("gpu_mla_pages"):
                 pages.pop("block_tokens", None)
                 pages.pop("region_widths", None)
+    if not include_packed_group_count:
+        for worker in workers:
+            worker.pop("packed_mla_group_count", None)
     if not include_packed_members:
         for worker in workers:
             worker.pop("packed_mla_members", None)
@@ -615,6 +620,7 @@ def _observed_transfer_settings(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
+    include_packed_group_count: bool = True,
     include_page_or_query_geometry: bool = True,
     include_mla_region_sizes: bool = True,
 ) -> dict[str, Any]:
@@ -649,6 +655,7 @@ def _observed_transfer_settings(
             include_class_bounds=include_class_bounds,
             include_transfer_widths=include_transfer_widths,
             include_packed_members=include_packed_members,
+            include_packed_group_count=include_packed_group_count,
             include_page_or_query_geometry=include_page_or_query_geometry,
             include_mla_region_sizes=include_mla_region_sizes,
         )
@@ -947,6 +954,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
                 include_class_bounds=_has_selected_class_bounds(workers),
                 include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
+                include_packed_group_count=not _old_worker_projection(workers, ("packed_mla_group_count",)),
                 include_packed_members=not _old_worker_projection(workers, ("packed_mla_members",)),
                 include_page_or_query_geometry=_has_page_or_query_geometry(workers),
                 include_mla_region_sizes=_has_mla_region_sizes(workers),

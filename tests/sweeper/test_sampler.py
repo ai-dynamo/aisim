@@ -155,12 +155,23 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
 
 
 @pytest.mark.parametrize("algorithm", [None, "bayesian"], ids=["embedded", "seeded"])
-@pytest.mark.parametrize(("top", "measured"), [(66, 65_536), (128, 256), (100_000, 100_000)])
-def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(monkeypatch, algorithm, top, measured):
+@pytest.mark.parametrize(
+    ("top", "measured", "single_group"),
+    [
+        (66, 65_536, False),
+        (128, 256, False),
+        (100_000, 100_000, False),
+        (66, 65_536, True),
+        (128, 256, True),
+    ],
+)
+def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(monkeypatch, algorithm, top, measured, single_group):
     from vizier import pyvizier as vz
 
     name = "agg_max_num_batched_tokens"
-    bounds = _union_scheduler_ranges([range(64, top + 1), range(measured, measured + 1)])
+    bounds = _union_scheduler_ranges(
+        [range(64, measured + 1)] if single_group else [range(64, top + 1), range(measured, measured + 1)]
+    )
     branch = replace(
         _branch(),
         knob_choices={"backend": ["trtllm"]},
@@ -179,7 +190,9 @@ def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(monkeypatch, al
     sampler = make_branch_sampler(branch, study_id=f"sparse_{uuid.uuid4().hex}", algorithm=algorithm, seed=42)
     (suggestion,) = sampler.suggest(1)
     value = suggestion.selection[name]
-    assert isinstance(value, int) and (64 <= value <= top or value == measured)
+    assert isinstance(value, int) and (
+        64 <= value <= measured if single_group else 64 <= value <= top or value == measured
+    )
 
 
 def test_seeded_bayesian_uses_float64_from_an_fp32_runtime() -> None:

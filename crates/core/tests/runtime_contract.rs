@@ -1551,8 +1551,25 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             if !matches!(case, "single_dcp" | "unknown_model" | "different_model") {
                 config["fpm_profile"] = json!({"model":"org/Model", "deployments":[other, row]});
             }
+            if name == "decode" {
+                config = match case {
+                    "array_config" => json!([]),
+                    "string_config" => json!("invalid"),
+                    "numeric_config" => json!(42),
+                    "null_config" => Value::Null,
+                    "boolean_config" => json!(false),
+                    "empty_config" | "omitted_config" => json!({}),
+                    _ => config,
+                };
+            }
             let mut role = rank.clone();
             role["timing_model"] = json!({"type":"external","provider":provider,"config":config});
+            if name == "decode" && case == "omitted_config" {
+                role["timing_model"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("config");
+            }
             spec.engine[name] = json!({"rank":role});
         }
         Replayer::new(
@@ -1572,6 +1589,8 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             "single_dcp",
             "unknown_model",
             "absent_backend",
+            "empty_config",
+            "omitted_config",
         ] {
             assert_eq!(
                 run(provider, case)
@@ -1580,6 +1599,19 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                     .completed_requests,
                 1,
                 "{provider}/{case}"
+            );
+        }
+        for case in [
+            "array_config",
+            "string_config",
+            "numeric_config",
+            "null_config",
+            "boolean_config",
+        ] {
+            let error = run(provider, case).unwrap_err().to_string();
+            assert!(
+                error.contains("grouped timing config must be an object"),
+                "{provider}/{case}: {error}"
             );
         }
         for case in [
