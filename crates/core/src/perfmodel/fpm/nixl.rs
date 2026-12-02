@@ -4186,8 +4186,12 @@ mod tests {
     #[test]
     fn declared_backends_on_an_anonymous_packed_push_worker_preserve_the_full_set() {
         let identity = |phase, names: Value, layout: Option<&str>, compact| {
-            let mut row = json!({"kind":"worker","phase":phase,"runtime":{"version":"0.33.0"},"attention_backend":names,
-                "resolved_config":{"kv_transfer_config":{"kv_connector":"NixlPushConnector","kv_buffer_device":"cuda"}}});
+            let mut row = json!({"kind":"worker", "attention_backend":names});
+            if phase == "prefill" {
+                row["phase"] = json!(phase);
+                row["runtime"] = json!({"version":"0.33.0"});
+                row["resolved_config"] = json!({"kv_transfer_config":{"kv_connector":"NixlPushConnector","kv_buffer_device":"cuda"}});
+            }
             if let Some(name) = layout {
                 row["cache"]["kv_cache_layout"] = json!(name);
             }
@@ -6458,8 +6462,8 @@ mod tests {
         }
         for (layers, heads, fits) in [(3, 2, true), (4, 4, true), (2, 4, false), (4, 8, false)] {
             let peer = project(json!({"n_layer":layers,"n_head":heads}));
-            assert_eq!(ambiguous.possible_mismatch(&peer).is_none(), fits);
-            assert_eq!(peer.possible_mismatch(&ambiguous).is_none(), fits);
+            assert_eq!(ambiguous.possible_mismatch(&peer, true).is_none(), fits);
+            assert_eq!(peer.possible_mismatch(&ambiguous, true).is_none(), fits);
             assert_eq!(ambiguous.clone().merge(&peer).is_ok(), fits);
         }
     }
