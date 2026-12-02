@@ -200,29 +200,41 @@ segments, so a short prefill waits on the host. The last prefill op is a
 host floor `H`: the launches per prefill forward times the host time of one
 launch. Both were measured on SGLang v0.5.23 for each system and TP/EP size
 (on B200, B300 and GB300 a forward below 128 new tokens per request makes
-about 180 fewer launches; the H200 count does not change). The H200 host
-times are upper bounds: there the GPU is busy about half of the wall.
-The engine prices the prefill as `max(G + 0.181 H, H)`, where `G` is the GPU
+about 180 fewer launches; the H200 count does not change). The host time of
+one launch is the FPM wall divided by the launches, median over the
+single-request benchmark shapes (32, 128 and 512 new tokens) that are
+host-bound, with the GPU busy under half the forward in at least half of
+their forwards. Single-request shapes are used because serving prefills
+are 92 % single-request (AgentX seed 7: 92.2 % one request, 6.8 % two, of
+12,768 prefill forwards). B300 TP4/EP4 has no host-bound shape, as rank 0's
+GPU spins in collectives on every shape, so it takes the median of all its
+shapes. The H200 values rest on one 128-token shape per cell whose GPU is
+busy for about half of the wall, so they are upper bounds.
+The engine prices the prefill as `max(G + 0.182 H, H)`, where `G` is the GPU
 time of the other prefill ops; the floor op reports the difference from `G`.
 A host-bound prefill hides its GPU work behind the launches. A GPU-bound one
-leaves 0.181 of the host time exposed: measured as `(W - G) / H` (FPM wall,
+leaves 0.182 of the host time exposed: measured as `(W - G) / H` (FPM wall,
 nsys kernel union on rank 0) on 12 GPU-bound TP1 benchmark shapes, 2048 and
 4096 new tokens x 1 and 2 requests. The per-GPU medians are close (B200
-0.171, B300 0.184, GB300 0.177), so one value serves every GPU; 0.181 is the
+0.174, B300 0.185, GB300 0.177), so one value serves every GPU; 0.182 is the
 mean of the 12 shapes. TP>1 shapes are left out because rank 0's GPU spins in
 collectives there, so its busy time is not compute. H200 has no TP1 serving
 cell and uses the same value.
 
-| System | TP / EP | Launches (< 128 / >= 128 tokens) | Host us per launch |
-| --- | --- | --- | --- |
-| `b200_sxm` | 1 / 1 | 1511 / 1695 | 20.7 |
-| `b200_sxm` | 2 / 1 | 1632 / 1816 | 22.7 |
-| `b300_sxm` | 1 / 1 | 1575 / 1759 | 23.9 |
-| `b300_sxm` | 4 / 4 | 1660 / 1844 | 26.7 |
-| `gb300` | 1 / 1 | 1539 / 1723 | 34.5 |
-| `gb300` | 4 / 4 | 1663 / 1847 | 37.3 |
-| `h200_sxm` | 2 / 2 | 1469 | 25.75 |
-| `h200_sxm` | 4 / 4 | 1469 | 28.6 |
+| System | TP / EP | Launches (< 128 / >= 128 tokens) | Host us per launch | Shapes used |
+| --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 / 1 | 1511 / 1695 | 20.4 | single-request, host-bound |
+| `b200_sxm` | 2 / 1 | 1632 / 1816 | 25.0 | single-request, host-bound |
+| `b300_sxm` | 1 / 1 | 1575 / 1759 | 23.8 | single-request, host-bound |
+| `b300_sxm` | 4 / 4 | 1660 / 1844 | 26.7 | all (none host-bound) |
+| `gb300` | 1 / 1 | 1539 / 1723 | 34.5 | single-request, host-bound |
+| `gb300` | 4 / 4 | 1663 / 1847 | 37.3 | single-request, host-bound |
+| `h200_sxm` | 2 / 2 | 1469 | 25.9 | single-request, host-bound (upper bound) |
+| `h200_sxm` | 4 / 4 | 1469 | 28.5 | single-request, host-bound (upper bound) |
+
+The per-shape measurements and the script that recomputes this table and
+the exposed share are in
+[`benchmarks/evidence/qwen38-prefill-host-floor/`](../../../benchmarks/evidence/qwen38-prefill-host-floor/README.md).
 
 Any other system, TP/EP size or SGLang version, and a prefill without MTP,
 get no floor. The agg estimator's composed steps pay the floor of their
