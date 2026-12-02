@@ -1407,6 +1407,16 @@ The source references below describe Dynamo at
 Use the implementation and defaults in the pinned collection image when
 reproducing a campaign; benchmark adapters and sampling policies can change.
 
+The rest of this section describes the vLLM self-benchmark. An SGLang
+self-benchmark has no Dynamo worker: the collector stages its own launcher
+into a stock SGLang image, and the launcher builds SGLang's engine, plans the
+points from the limits and CUDA graph sizes that engine reports, and writes
+rank results of the same schema. Planning, staging, the in-pod gate,
+validation and publication are shared with vLLM. The guided `onboard`
+commands do not accept SGLang; see
+[SGLang cells](../../../python/aisim/collector/README.md#sglang-cells) and
+[Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector).
+
 #### Scheduler and request construction
 
 With benchmark mode enabled, vLLM's
