@@ -245,6 +245,15 @@ def get_model(
             raise InvalidEngineConfigurationError(f"{field} requires backend=sglang")
         if forward_model == "fpm":
             raise InvalidEngineConfigurationError(f"{field} is not supported with forward_model='fpm'")
+    # SGLang ``--cuda-graph-backend-prefill``; the Rust engine checks that the
+    # prefill host floor prices the same value.
+    if getattr(model_config, "cuda_graph_backend_prefill", None) is not None:
+        if backend_name != "sglang":
+            raise InvalidEngineConfigurationError("cuda_graph_backend_prefill requires backend=sglang")
+        if forward_model == "fpm":
+            raise InvalidEngineConfigurationError(
+                "cuda_graph_backend_prefill is not supported with forward_model='fpm'"
+            )
 
     if database is not None:
         if database.backend != backend_name:

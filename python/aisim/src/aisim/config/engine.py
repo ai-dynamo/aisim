@@ -1098,6 +1098,8 @@ class EstimatorPolicyConfig(StrictModel):
     # --enable-linear-replayssm-spec (False is SGLang's default).
     linear_attention_verify_backend: str | None = None
     linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill; None is unknown (never a default).
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -1116,6 +1118,16 @@ class EstimatorPolicyConfig(StrictModel):
         from aisim_core.sdk.config import normalize_linear_attention_backend
 
         return normalize_linear_attention_backend(value, info.field_name)
+
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
 
     @model_validator(mode="after")
     def _validate_engine_controls(self):

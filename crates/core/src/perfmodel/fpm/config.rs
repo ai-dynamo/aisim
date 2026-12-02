@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{EstimatorConfig, ForwardPassWorkerType};
-use crate::common::enums::{DatabaseMode, EncoderParallel, TransferPolicy};
+use crate::common::enums::{
+    DatabaseMode, EncoderParallel, PrefillCudaGraphBackend, TransferPolicy,
+};
 use crate::{AfdPoolRole, AfdRoutingLocation, AicError, BackendKind};
 
 const fn one() -> u32 {
@@ -440,6 +442,10 @@ pub struct ForwardPassPerfModelConfig {
     /// target verify for Gated DeltaNet layers. `false` is SGLang's default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear_attention_replayssm_spec: bool,
+    /// SGLang `--cuda-graph-backend-prefill`: `breakable`, `full` or
+    /// `disabled`. `None` is unknown; it is never resolved to a default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graph_backend_prefill: Option<PrefillCudaGraphBackend>,
     #[serde(default)]
     pub moe_backend: Option<String>,
     #[serde(default)]
@@ -550,6 +556,7 @@ impl ForwardPassPerfModelConfig {
             linear_attention_decode_backend: None,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             enable_shared_layer: None,
             strict_provenance: false,
             encoder_parallel: None,
@@ -1093,6 +1100,26 @@ impl ForwardPassPerfModelConfig {
                  linear_attention_decode_backend, linear_attention_verify_backend or \
                  linear_attention_replayssm_spec overrides",
             ));
+        }
+        if self.cuda_graph_backend_prefill.is_some() {
+            if self.backend != BackendKind::Sglang {
+                return Err(invalid_config(
+                    "cuda_graph_backend_prefill requires backend=sglang",
+                ));
+            }
+            if self.afd_pool_role.is_some() || self.afd_routing_location.is_some() {
+                return Err(invalid_config(
+                    "AFD does not support cuda_graph_backend_prefill",
+                ));
+            }
+            if self.estimation_mode == EstimationMode::FpmInterpolation
+                || self.fpm_profile.is_some()
+            {
+                return Err(invalid_config(
+                    "fpm_interpolation does not support cuda_graph_backend_prefill: \
+                     whole-forward FPM data does not record the prefill CUDA-graph backend",
+                ));
+            }
         }
         if self.nextn > 5 {
             return Err(invalid_config("nextn must be in 0..=5"));
@@ -2157,6 +2184,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cuda_graph_backend_prefill_round_trips_and_stays_out_when_unset() {
+        let default = config(serde_json::json!({"backend": "sglang"}));
+        assert_eq!(default.cuda_graph_backend_prefill, None);
+        let wire = serde_json::to_value(&default).unwrap();
+        assert!(wire.get("cuda_graph_backend_prefill").is_none());
+        for value in ["breakable", "full", "disabled"] {
+            let pinned = config(serde_json::json!({
+                "backend": "sglang", "cuda_graph_backend_prefill": value
+            }));
+            pinned.validate().unwrap();
+            let wire = serde_json::to_value(&pinned).unwrap();
+            assert_eq!(wire["cuda_graph_backend_prefill"], value);
+            let round_trip: ForwardPassPerfModelConfig = serde_json::from_value(wire).unwrap();
+            assert_eq!(round_trip, pinned);
+            assert_eq!(
+                round_trip
+                    .cuda_graph_backend_prefill
+                    .map(PrefillCudaGraphBackend::as_str),
+                Some(value)
+            );
+        }
+        // SGLang's internal tc_piecewise is not a flag value.
+        let mut value = serde_json::json!({
+            "model": "Qwen/Qwen3-32B", "system": "h200_sxm", "backend": "sglang",
+            "worker_type": "aggregated", "cuda_graph_backend_prefill": "tc_piecewise"
+        });
+        let error =
+            serde_json::from_value::<ForwardPassPerfModelConfig>(value.clone()).unwrap_err();
+        assert!(error.to_string().contains("unknown variant"), "{error}");
+        value["cuda_graph_backend_prefill"] = serde_json::Value::Null;
+        let unset: ForwardPassPerfModelConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(unset.cuda_graph_backend_prefill, None);
+    }
+
+    #[test]
+    fn cuda_graph_backend_prefill_is_rejected_where_it_cannot_be_priced() {
+        let rejected = |value: serde_json::Value, message: &str| {
+            let error = config(value).validate().unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        };
+        for backend in ["vllm", "trtllm"] {
+            rejected(
+                serde_json::json!({"backend": backend, "cuda_graph_backend_prefill": "disabled"}),
+                "cuda_graph_backend_prefill requires backend=sglang",
+            );
+        }
+        for afd in [
+            serde_json::json!({"afd_pool_role": "a"}),
+            serde_json::json!({"afd_routing_location": "a"}),
+        ] {
+            let mut value =
+                serde_json::json!({"backend": "sglang", "cuda_graph_backend_prefill": "breakable"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(afd.as_object().unwrap().clone());
+            rejected(value, "AFD does not support cuda_graph_backend_prefill");
+        }
+        for fallback in ["deny", "allow"] {
+            let cfg = config(serde_json::json!({
+                "backend": "sglang",
+                "estimation_mode": "fpm_interpolation",
+                "fallback_policy": fallback,
+                "cuda_graph_backend_prefill": "disabled"
+            }));
+            let error = crate::ForwardPassPerfModel::best_available(cfg).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("fpm_interpolation does not support cuda_graph_backend_prefill"),
+                "{error}"
+            );
         }
     }
 

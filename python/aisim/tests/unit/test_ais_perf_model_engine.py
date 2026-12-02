@@ -2345,6 +2345,7 @@ OTHER_SHARED_ENGINE_FIELDS = {
     "ais_perf_model",
     "attention_backend",
     "comm_quant_mode",
+    "cuda_graph_backend_prefill",
     "enable_chunked_prefill",
     "enable_eplb",
     "fmha_quant_mode",

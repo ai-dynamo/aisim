@@ -68,7 +68,7 @@ domains instead of the single values above; see
 
 | Block | Page |
 | --- | --- |
-| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization` | [This page](#deployment-fields) |
+| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization`, `cuda_graph_backend_prefill` | [This page](#deployment-fields) |
 | `engine.workers.<role>.{hardware, startup_seconds, parallelism, scheduler}`, `engine.enable_chunked_prefill` | [Workers](workers.md) |
 | `engine.workers.<role>.kv_cache` | [KV cache](kv-cache.md) |
 | `engine.kv_transfer` | [P/D KV transfer](kv-transfer.md) |
@@ -112,6 +112,7 @@ Field tables on these pages use the following columns:
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
+| `engine.cuda_graph_backend_prefill` | Unset (unknown) | fixed | SGLang `--cuda-graph-backend-prefill` of the deployment: `breakable`, `full` or `disabled`. SGLang only; rejected with AFD and whole-forward FPM interpolation. Only the Qwen3.8-Flash-Next prefill host floor reads it; see [Prefill CUDA graph backend](#prefill-cuda-graph-backend). |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
 
 <a id="tokenization"></a>
@@ -343,6 +344,67 @@ frontend and the host CPU. The values above are only an illustration.
 - Replay telemetry samples count a completion when the engine finishes the
   request, before the client receives it.
 - Setting both costs to `0` is the same as omitting the block.
+
+<a id="prefill-cuda-graph-backend"></a>
+
+## Prefill CUDA graph backend
+
+`engine.cuda_graph_backend_prefill` records how the SGLang deployment runs a
+prefill forward, as its `--cuda-graph-backend-prefill` server argument says:
+
+| Value | SGLang prefill | Pricing |
+|---|---|---|
+| `breakable` | Graph segments replayed between eager kernels | The measured launch table |
+| `full` | One captured graph per token bucket | Not measured: priced as `breakable`, labelled |
+| `disabled` | Every kernel launched eagerly | A measured eager row; until one exists, priced as `breakable`, labelled |
+| unset | Unknown | Priced as `breakable`, labelled |
+
+```yaml
+engine:
+  backend: sglang
+  cuda_graph_backend_prefill: disabled
+```
+
+Map the deployment's launch command or recipe to the field:
+
+- `--cuda-graph-backend-prefill X` (an InferenceX recipe writes it as the
+  server argument `"cuda-graph-backend-prefill": "X"`) gives `X`.
+- `--disable-cuda-graph` or `--disable-prefill-cuda-graph` gives `disabled`
+  (SGLang v0.5.23 `arg_groups/cuda_graph_hook.py`), unless
+  `--cuda-graph-backend-prefill` is also given: that one wins.
+- No flag leaves the field unset. SGLang v0.5.23 resolves it to `breakable`
+  on CUDA (`model_executor/cuda_graph_config.py`, `default_prefill_backend`)
+  unless its compatibility checks turn the graph off for the configuration,
+  for example with pipeline parallelism. The Qwen3.8-Flash-Next launch-cost
+  captures ran without the flag and show graph launches in every prefill
+  forward. A config writer who knows the deployment ran SGLang v0.5.23 on
+  CUDA without the flag may set `breakable` and cite this default; AISim
+  never sets it.
+
+The field is part of the estimator identity (`ais_perf_model` entries, saved
+configurations and state snapshots carry it) and only the
+[Qwen3.8-Flash-Next prefill host floor](../../perf-model/models/qwen38-flash-next.md#prefill-host-floor)
+reads it; other models carry it unpriced. Only a measured row changes the
+price:
+
+- `breakable` reads the launch table measured with the breakable graph.
+- `disabled` reads its eager row when the deployment's system and TP/EP size
+  has one. No eager row is measured yet, so today it reads the breakable row.
+- `full` is not measured. A full prefill graph launches far fewer kernels
+  than the breakable one, so the breakable price over-prices it. No current
+  truth point or recipe uses `full`, so it is labelled rather than rejected;
+  when a deployment needs it, a not-measured error will replace the label.
+- Unset reads the breakable row, today's behavior.
+
+A floor read from the breakable row for another value has source `estimated`
+in the operation breakdown, and the role's
+[`prediction_provenance`](../../reference/cli.md#standard-output) carries a note, for
+example
+`Timing (aggregated) note: context_host_launch: prefill graph backend unknown; priced as breakable`.
+The three notes are `eager prefill not measured for this deployment`
+(`disabled`), `full prefill graph not measured; priced as breakable` (`full`)
+and `prefill graph backend unknown; priced as breakable` (unset). A floor that
+reads a row measured for the value, or no floor at all, has no note.
 
 ## Backend versions
 

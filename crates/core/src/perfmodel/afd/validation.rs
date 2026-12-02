@@ -96,6 +96,7 @@ mod tests {
             name: "context_host_launch".into(),
             tp_size: 1,
             moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
         });
         for role in [AfdPoolRole::A, AfdPoolRole::F] {
             let err = validate_pool_op(&floor, role).unwrap_err();

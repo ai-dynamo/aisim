@@ -1462,7 +1462,8 @@ impl Engine {
     }
 
     /// The eager-prefill host floor (`Qwen38PrefillHostOp`) is combined with
-    /// the context ops before it, so it may only be the last context op.
+    /// the context ops before it, so it may only be the last context op. It
+    /// prices the engine's SGLang `cuda_graph_backend_prefill`.
     fn validate_prefill_host_floor(spec: &EngineSpec) -> Result<(), AicError> {
         let floors = spec
             .context_ops
@@ -1477,7 +1478,38 @@ impl Engine {
                 "the prefill host floor must be the last context op, once".into(),
             ));
         }
+        let backend = spec.engine.cuda_graph_backend_prefill;
+        if backend.is_some() && spec.engine.backend != crate::BackendKind::Sglang {
+            return Err(AicError::InvalidEngineConfig(
+                "cuda_graph_backend_prefill requires backend=sglang".into(),
+            ));
+        }
+        if let Some(Op::Qwen38PrefillHost(floor)) = spec.context_ops.last()
+            && floor.cuda_graph_backend_prefill != backend
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "the prefill host floor prices cuda_graph_backend_prefill {:?}, the engine {:?}",
+                floor.cuda_graph_backend_prefill, backend
+            )));
+        }
         Ok(())
+    }
+
+    /// Notes on prices this engine reads from data measured on another
+    /// configuration, each `"<op>: <label>"`. The Qwen3.8-Flash-Next prefill
+    /// host floor notes a prefill CUDA-graph backend priced from the breakable
+    /// table (see `Qwen38PrefillHostOp::pricing_label`). Empty when every
+    /// price matches the deployment.
+    pub fn pricing_notes(&self) -> Vec<String> {
+        self.context_ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Qwen38PrefillHost(floor) => floor
+                    .pricing_label(&self.db)
+                    .map(|label| format!("{}: {label}", floor.name)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn validate_fpm_spec(spec: &EngineSpec) -> Result<Option<FpmExecutionBinding>, AicError> {
@@ -2642,8 +2674,8 @@ impl Engine {
                 0,
                 seq_imbalance_correction_scale,
                 None,
-            )?
-            .latency_ms;
+            )?;
+            let (host, source) = (host.latency_ms, host.source);
             // Without a floor (SOL, another backend or version, no measured
             // cell) the share is 0 whatever the GPU time: no second pass.
             let prefill = if gen_tokens == 0 || host == 0.0 {
@@ -2667,7 +2699,7 @@ impl Engine {
             on_op(
                 MixedPass::SharedNonAttention,
                 floor,
-                PerformanceResult::new(share, crate::operators::Source::Empirical),
+                PerformanceResult::new(share, source),
             );
         }
         Ok(parts)
@@ -2784,13 +2816,14 @@ impl Engine {
             if op.is_context_attention() || op.name().starts_with("draft_") {
                 continue;
             }
-            if op.is_prefill_host_floor() {
+            if let Op::Qwen38PrefillHost(floor) = op {
                 // The eager-prefill host floor is added after the passes
-                // (`mixed_step_breakdown_with`); here it folds 0 in its slot.
+                // (`mixed_step_breakdown_with`); here it folds 0 in its slot,
+                // with the source its share will carry.
                 on_op(
                     MixedPass::SharedNonAttention,
                     op,
-                    PerformanceResult::new(0.0, crate::operators::Source::Empirical),
+                    PerformanceResult::new(0.0, floor.source(&self.db)),
                 );
                 continue;
             }
@@ -4717,6 +4750,7 @@ pub(crate) mod tests {
             name: "context_host_launch".into(),
             tp_size: 1,
             moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
         });
         let check = |context: Vec<Op>, generation: Vec<Op>| {
             Engine::validate_prefill_host_floor(&EngineSpec::new(
@@ -4746,6 +4780,7 @@ pub(crate) mod tests {
             name: "context_host_launch".into(),
             tp_size: 1,
             moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
         });
         let mut context = vec![floor];
         context.extend(context_ops());
@@ -4770,6 +4805,71 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("prefill host floor"));
     }
 
+    #[test]
+    fn prefill_host_floor_prices_the_engine_graph_backend_and_notes_substitutes() {
+        use crate::PrefillCudaGraphBackend::{Breakable, Disabled, Full};
+        use crate::operators::qwen38::Qwen38PrefillHostOp;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/sglang/0.5.23")).unwrap();
+        let spec = |engine_backend, floor_backend| {
+            let mut config = fixture_engine_config(None);
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.cuda_graph_backend_prefill = engine_backend;
+            let floor = Op::Qwen38PrefillHost(Qwen38PrefillHostOp {
+                name: "context_host_launch".into(),
+                tp_size: 1,
+                moe_ep_size: 1,
+                cuda_graph_backend_prefill: floor_backend,
+            });
+            let context = vec![context_ops().swap_remove(0), floor];
+            EngineSpec::new(config, context, generation_ops())
+        };
+        let build = |spec| {
+            let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+            Engine::build(spec, Arc::new(db))
+        };
+        for (backend, notes) in [
+            (Some(Breakable), vec![]),
+            (
+                Some(Disabled),
+                vec!["context_host_launch: eager prefill not measured for this deployment"],
+            ),
+            (
+                Some(Full),
+                vec!["context_host_launch: full prefill graph not measured; priced as breakable"],
+            ),
+            (
+                None,
+                vec!["context_host_launch: prefill graph backend unknown; priced as breakable"],
+            ),
+        ] {
+            let engine = build(spec(backend, backend)).unwrap();
+            assert_eq!(engine.pricing_notes(), notes, "{backend:?}");
+        }
+        // The floor must price the engine's backend.
+        let err = build(spec(Some(Disabled), None)).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("prices cuda_graph_backend_prefill None"),
+            "{err}"
+        );
+        // The setting is SGLang's.
+        let mut vllm = spec(Some(Breakable), Some(Breakable));
+        vllm.engine.backend = BackendKind::Vllm;
+        let err = Engine::validate_prefill_host_floor(&vllm).unwrap_err();
+        assert!(err.to_string().contains("requires backend=sglang"), "{err}");
+        // An engine without a floor has no notes.
+        let mut plain = spec(None, None);
+        plain.context_ops.pop();
+        assert!(build(plain).unwrap().pricing_notes().is_empty());
+    }
+
     fn fixture_engine_config(nextn: Option<u32>) -> EngineConfig {
         EngineConfig {
             schema_version: crate::ENGINE_CONFIG_SCHEMA_VERSION,
@@ -4786,6 +4886,7 @@ pub(crate) mod tests {
             linear_attention_decode_backend: None,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 tp_size: 8,

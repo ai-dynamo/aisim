@@ -431,21 +431,19 @@ pub(crate) fn run_context_ops_planned<'a>(
             shared_query(op_memo, db, OpList::Context, index, op, &ctx)
         })?;
         if op.is_prefill_host_floor() {
-            floor = Some((index, op, result.latency_ms));
+            floor = Some((index, op, result.latency_ms, result.source));
             continue;
         }
         total += result.latency_ms;
         on_op(index, op, result);
     }
-    if let Some((index, op, host_ms)) = floor {
+    if let Some((index, op, host_ms, source)) = floor {
         // The floor's share: what the host adds to the GPU time of the other ops.
+        // It keeps the floor's source (`Estimated` when read from another
+        // prefill graph backend's table).
         let share = floored_prefill_ms(total, host_ms) - total;
         total += share;
-        on_op(
-            index,
-            op,
-            Cow::Owned(PerformanceResult::new(share, Source::Empirical)),
-        );
+        on_op(index, op, Cow::Owned(PerformanceResult::new(share, source)));
     }
     Ok(total)
 }

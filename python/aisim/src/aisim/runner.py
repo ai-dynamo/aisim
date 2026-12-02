@@ -113,6 +113,7 @@ _AIC_TIMING_FIELD_ALIASES = {
     "linear_attention_decode_backend": ("linear_attention_decode_backend", "aic_linear_attention_decode_backend"),
     "linear_attention_verify_backend": ("linear_attention_verify_backend", "aic_linear_attention_verify_backend"),
     "linear_attention_replayssm_spec": ("linear_attention_replayssm_spec", "aic_linear_attention_replayssm_spec"),
+    "cuda_graph_backend_prefill": ("cuda_graph_backend_prefill", "aic_cuda_graph_backend_prefill"),
     "attention_backend": ("aic_attention_backend",),
     "enable_eplb": ("aic_enable_eplb",),
     "wideep_num_slots": ("aic_wideep_num_slots",),
@@ -130,6 +131,7 @@ _OPTIONAL_AIC_SELECTORS = frozenset(
         "linear_attention_prefill_backend",
         "linear_attention_decode_backend",
         "linear_attention_verify_backend",
+        "cuda_graph_backend_prefill",
     }
 )
 

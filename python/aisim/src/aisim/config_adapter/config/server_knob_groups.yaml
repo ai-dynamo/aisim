@@ -34,6 +34,7 @@ groups:
     - linear_attention_decode_backend
     - linear_attention_verify_backend
     - linear_attention_replayssm_spec
+    - cuda_graph_backend_prefill
     - gemm_kernel_source
   SpeculativeConfig:
     - speculative_method

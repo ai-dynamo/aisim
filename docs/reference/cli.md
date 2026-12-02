@@ -545,7 +545,12 @@ report a null version with a reason. Fixed/polynomial timing also has no data
 version; polynomial timing reports source `built_in`, which covers both the default
 and explicit polynomial selection. Its unavailable reason names built-in timing;
 fixed timing uses `configured` and a matching reason. Custom runners that omit provenance report an
-explicit `unavailable_reason`. Malformed runner provenance fails before report
+explicit `unavailable_reason`. A role whose operation-level estimator priced
+an operation from data measured on another configuration also has `notes`, a
+list of `<operation>: <label>` strings that the text output prints as
+`Timing (<role>) note: ...` lines; see the
+[prefill CUDA graph backend](../replay/engine/README.md#prefill-cuda-graph-backend).
+Malformed runner provenance fails before report
 output with a diagnostic naming the invalid field. These are the executed estimator's values, not the
 requested `auto` mode. The same fields appear in saved `prediction.json`.
 

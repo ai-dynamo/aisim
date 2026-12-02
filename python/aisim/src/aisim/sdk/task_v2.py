@@ -510,6 +510,9 @@ class Task:
     # role, with the same requirements as the prefill and decode lanes.
     linear_attention_verify_backend: str | None = field(default=None, kw_only=True)
     linear_attention_replayssm_spec: bool = field(default=False, kw_only=True)
+    # SGLang --cuda-graph-backend-prefill ("breakable", "full" or "disabled");
+    # None is unknown, never a default. Shared by every role; SGLang only.
+    cuda_graph_backend_prefill: str | None = field(default=None, kw_only=True)
     wideep_num_slots: int | None = None  # EPLB slot count; defaults to num_experts when None
     gemm_quant_mode: common.GEMMQuantMode | None = None
     moe_quant_mode: common.MoEQuantMode | None = None
@@ -792,6 +795,7 @@ class Task:
         self.linear_attention_replayssm_spec = config.normalize_linear_attention_replayssm_spec(
             self.linear_attention_replayssm_spec
         )
+        self.cuda_graph_backend_prefill = config.normalize_cuda_graph_backend_prefill(self.cuda_graph_backend_prefill)
         # Canonicalize at construction so downstream config and routing see
         # exactly one spelling for the only supported engine-step backend.
         self.engine_step_backend = validate_engine_step_backend(self.engine_step_backend)
@@ -1929,6 +1933,7 @@ class Task:
             linear_attention_decode_backend=self.linear_attention_decode_backend,
             linear_attention_verify_backend=self.linear_attention_verify_backend,
             linear_attention_replayssm_spec=self.linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=self.cuda_graph_backend_prefill,
             wideep_num_slots=self.wideep_num_slots,
             forward_model=self.forward_model or "op_level",
             moe_comm_backend=None,

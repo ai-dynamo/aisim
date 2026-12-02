@@ -72,6 +72,23 @@ def normalize_linear_attention_replayssm_spec(value: bool) -> bool:
     return value
 
 
+def normalize_cuda_graph_backend_prefill(value: str | None) -> str | None:
+    """Validate an optional SGLang ``--cuda-graph-backend-prefill`` value.
+
+    The values are owned by the Rust core (``PrefillCudaGraphBackend``).
+    ``None`` means the deployment's backend is unknown; it is never replaced
+    by a default.
+    """
+    if value is None:
+        return None
+    from aisim_core._native import CUDA_GRAPH_BACKENDS_PREFILL
+
+    if value not in CUDA_GRAPH_BACKENDS_PREFILL:
+        choices = ", ".join(repr(choice) for choice in CUDA_GRAPH_BACKENDS_PREFILL)
+        raise ValueError(f"cuda_graph_backend_prefill must be one of {choices} or None, got {value!r}.")
+    return value
+
+
 def has_video_input(
     *,
     num_videos: int = 0,
@@ -195,6 +212,11 @@ class ModelConfig:
     # the Rust engine validates them and carries them in EngineConfig.
     linear_attention_verify_backend: str | None = field(default=None, kw_only=True)
     linear_attention_replayssm_spec: bool = field(default=False, kw_only=True)
+    # SGLang ``--cuda-graph-backend-prefill`` ("breakable" | "full" | "disabled";
+    # the legacy disable flags mean "disabled"). ``None`` is unknown, never a
+    # resolved default. Explicit values require backend=sglang; the Rust engine
+    # validates them and carries them in EngineConfig.
+    cuda_graph_backend_prefill: str | None = field(default=None, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks
@@ -249,6 +271,7 @@ class ModelConfig:
         self.linear_attention_replayssm_spec = normalize_linear_attention_replayssm_spec(
             self.linear_attention_replayssm_spec
         )
+        self.cuda_graph_backend_prefill = normalize_cuda_graph_backend_prefill(self.cuda_graph_backend_prefill)
 
     def resolve_moe_parallelism(self) -> tuple[int, int]:
         """Resolve and validate MoE parallelism dimensions in-place.

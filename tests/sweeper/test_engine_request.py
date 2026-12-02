@@ -27,6 +27,7 @@ CONTROLS = {
     "linear_attention_decode_backend": "triton",
     "linear_attention_verify_backend": "flashinfer",
     "linear_attention_replayssm_spec": True,
+    "cuda_graph_backend_prefill": "disabled",
     "attention_backend": "fa3",
     "gemm_quant_mode": "fp8",
     "moe_quant_mode": "fp8",

@@ -91,6 +91,7 @@ _TOP_PASSTHROUGH: frozenset[str] = frozenset(
         "linear_attention_decode_backend",
         "linear_attention_verify_backend",
         "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
         "wideep_num_slots",
     }
 )
@@ -107,6 +108,7 @@ _CONFIG_SCALARS: frozenset[str] = frozenset(
         "linear_attention_decode_backend",
         "linear_attention_verify_backend",
         "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
         "wideep_num_slots",
     }
 )
