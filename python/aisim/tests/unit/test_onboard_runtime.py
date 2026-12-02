@@ -4816,6 +4816,25 @@ def test_verified_v2_probe_keeps_measured_widths_and_reads_the_previous_projecti
             runtime.verify_runtime_profile(request)
 
 
+@pytest.mark.parametrize("historical", [False, True])
+def test_draft_preserves_prior_mla_gpu_page_projection(tmp_path, capsys, monkeypatch, historical):
+    from aisim.support import runtime
+
+    with monkeypatch.context() as writer:
+        if historical:
+            project = runtime._worker_observations
+            writer.setattr(
+                runtime,
+                "_worker_observations",
+                lambda *a, **kw: project(*a, **{**kw, "include_page_or_query_geometry": False}),
+            )
+        _, _, request, _ = _imported(tmp_path, capsys, layout="kernel_view")
+    verified = runtime.verify_runtime_profile(request)
+    assert verified["status"] == "complete"
+    workers = runtime.runtime_probe_manifest(request)["nixl_observation"]["worker_observations"]
+    assert any("gpu_mla_pages" in worker for worker in workers) != historical
+
+
 def _use_scheduler_layout_campaign(monkeypatch):
     campaign = _campaign
 

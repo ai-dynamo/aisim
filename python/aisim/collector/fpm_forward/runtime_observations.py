@@ -726,6 +726,8 @@ def _layer_views(
         runtime_memory._kernel_state_count(tokens, 1) == 0
         and type(kernel[0]) is int
         and kernel[0] > 0
+        and type(kernel[1]) is int
+        and kernel[1] > 0
         and group_kernel % kernel[0] == 0
     ):
         expected = kernel

@@ -1242,6 +1242,13 @@ impl Decoder {
         let query_head_candidates = self == Self::Falcon
             && config.flag("new_decoder_architecture") == Some(false)
             && config.flag("multi_query") == Some(false);
+        let query_heads = positive(config.attribute("num_attention_heads"))
+            .map(|n| BTreeSet::from([n]))
+            .or_else(|| {
+                (self == Self::Falcon)
+                    .then(|| config.rw_candidates(overrides, "num_attention_heads", "n_head"))
+                    .flatten()
+            });
         let heads = HeadGeometry {
             num_kv_heads,
             possible_heads,
@@ -1250,11 +1257,15 @@ impl Decoder {
         };
         let divided_head_size = divided.filter(|_| divided_only);
         // An explicitly registered NemotronH still identifies its layer classes without head scalars.
-        (!heads.is_empty() || divided_head_size.is_some() || ordered && self == Self::NemotronH)
+        (!heads.is_empty()
+            || query_heads.is_some()
+            || divided_head_size.is_some()
+            || ordered && self == Self::NemotronH)
             .then(|| UniformAttention {
                 architecture: Some(self.name().to_owned()),
                 ordered_architecture: ordered,
                 query_head_candidates,
+                query_heads,
                 heads,
                 divided_head_size,
             })
@@ -1272,6 +1283,9 @@ pub(super) struct UniformAttention {
     // Falcon's old non-MQA decoder partitions query heads; only KV heads may replicate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) query_head_candidates: bool,
+    // The decoder partitions query heads across TP even when its KV heads replicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) query_heads: Option<BTreeSet<u64>>,
     #[serde(flatten)]
     pub(super) heads: HeadGeometry,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1333,7 +1347,12 @@ impl UniformAttention {
             .num_kv_heads
             .filter(|n| !self.query_head_candidates || n.is_multiple_of(tp))
             .and_then(local);
-        if self.heads.num_kv_heads.is_some() && num_kv_heads.is_none() {
+        if self.heads.num_kv_heads.is_some() && num_kv_heads.is_none()
+            || self
+                .query_heads
+                .as_ref()
+                .is_some_and(|counts| counts.iter().all(|n| !n.is_multiple_of(tp)))
+        {
             // This exact count can neither shard nor replicate on these ranks.
             return Some(HeadGeometry {
                 possible_heads: Some(BTreeSet::new()),

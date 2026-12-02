@@ -552,6 +552,13 @@ impl TransferMetadata {
             saved.heads.merge(&attention.heads)?;
             saved.ordered_architecture |= attention.ordered_architecture;
             saved.query_head_candidates |= attention.query_head_candidates;
+            if let Some(other) = &attention.query_heads {
+                let counts = saved.query_heads.get_or_insert_with(|| other.clone());
+                counts.retain(|n| other.contains(n));
+                if counts.is_empty() {
+                    return Err(conflict("query heads"));
+                }
+            }
         }
         if let Some(names) = &other.registered_layers
             && self.registered_layers.get_or_insert_with(|| names.clone()) != names
@@ -595,6 +602,8 @@ pub(crate) struct Worker {
     transfer_widths: Option<transfer_widths::Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_mla_pages: Option<layout::MlaPages>,
     tp_rank: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dp_rank: Option<u64>,
@@ -726,18 +735,7 @@ impl Worker {
             .filter(|device| known(device))
             .map(|device| device == "cpu");
         let raw_groups = rank["raw_cache_config"]["groups"].as_array();
-        let mla_groups = groups.is_some_and(|groups| {
-            !groups.is_empty()
-                && groups
-                    .iter()
-                    .all(|g| g["kind"] == "attention" && layout::single_head_mla(g))
-        }) && raw_groups.is_none_or(|raw| {
-            !raw.is_empty()
-                && groups.is_some_and(|normalized| {
-                    raw.len() == normalized.len()
-                        && raw.iter().all(|g| layout::raw_mla_group(g, normalized))
-                })
-        });
+        let mla_groups = layout::mla_groups(groups, raw_groups);
         let use_mla = config
             .pointer("/model_config/use_mla")
             .and_then(Value::as_bool)
@@ -1078,6 +1076,11 @@ impl Worker {
                 return Err(conflict("packed MLA member pages"));
             }
             self.packed_mla_members = Some(members.clone());
+        }
+        if let Some(pages) = &other.gpu_mla_pages {
+            self.gpu_mla_pages
+                .get_or_insert_with(Default::default)
+                .merge(pages)?;
         }
         if let Some(widths) = &other.transfer_widths {
             self.transfer_widths = Some(match &self.transfer_widths {
@@ -1742,10 +1745,12 @@ impl NixlIdentity {
                 }
                 if !previous_layouts {
                     worker.kv_cache_layout = worker.registration_layout();
+                    let order = layout::possible_gpu(&worker);
                     if worker.single_head_mla {
-                        worker.packed_mla_members =
-                            layout::packed_mla_members(row, layout::possible_gpu(&worker));
+                        worker.packed_mla_members = layout::packed_mla_members(row, order);
                     }
+                    worker.gpu_mla_pages =
+                        layout::MlaPages::observed(row, order, worker.runtime_version.as_deref());
                 }
                 worker
             })
@@ -3493,12 +3498,12 @@ impl NixlIdentity {
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
         let push = mode == Some(TransferMode::Push);
-        if (self.workers.iter().any(|w| w.packed_mla_members.is_some())
-            || decode
-                .workers
-                .iter()
-                .any(|w| w.packed_mla_members.is_some()))
-            && incompatible(&|p, d| layout::packed_members_conflict(p, d, layouts, push))
+        if self
+            .workers
+            .iter()
+            .chain(&decode.workers)
+            .any(|w| w.packed_mla_members.is_some() || w.gpu_mla_pages.is_some())
+            && incompatible(&|p, d| layout::packed_members_conflict(p, d, (layouts, layouts), push))
         {
             return Some(("packed MLA member pages", "prefill".into(), "decode".into()));
         }
@@ -3627,6 +3632,7 @@ impl NixlIdentity {
                 version,
                 no_repack,
                 layouts,
+                push,
             )
         {
             return Some((
@@ -3727,12 +3733,19 @@ impl NixlIdentity {
                     (a.tp_rank.is_none() || b.tp_rank.is_none() || a.tp_rank == b.tp_rank)
                         && !excludes_backend(a, b)
                 };
-                if !roster::can_pair(p, d, |a, b| compatible(a, b) && !excludes(a, b)) {
-                    let field = if roster::can_pair(p, d, compatible) {
-                        "kv_cache_layout"
-                    } else {
-                        "attention_backend"
-                    };
+                if !roster::can_pair(p, d, |a, b| {
+                    compatible(a, b)
+                        && !excludes(a, b)
+                        && !layout::packed_members_conflict(a, b, (layouts, layouts), push)
+                }) {
+                    let field =
+                        if roster::can_pair(p, d, |a, b| compatible(a, b) && !excludes(a, b)) {
+                            "packed MLA member pages"
+                        } else if roster::can_pair(p, d, compatible) {
+                            "kv_cache_layout"
+                        } else {
+                            "attention_backend"
+                        };
                     return Some((field, "prefill workers".into(), "decode workers".into()));
                 }
             }
@@ -3913,11 +3926,62 @@ mod tests {
     }
 
     #[test]
-    fn old_falcon_query_heads_must_shard_while_independent_kv_heads_may_replicate() {
-        let geometry = |multi_query, queries, tp| {
+    fn llama_and_qwen_query_heads_must_shard_independently_of_the_kv_heads() {
+        for (name, model_type) in [("LlamaForCausalLM", "llama"), ("Qwen2ForCausalLM", "qwen2")] {
+            for (query, tp, fits) in [(8, 16, false), (8, 8, true), (16, 16, true)] {
+                let cfg = json!({"model_config":{"hf_config":{"architectures":[name],"model_type":model_type,
+                    "num_attention_heads":query,"num_key_value_heads":1,"hidden_size":512}}});
+                let facts =
+                    TransferMetadata::configured(&cfg, Some(false), Some(name), &Value::Null)
+                        .unwrap();
+                let rank = facts
+                    .uniform_attention
+                    .unwrap()
+                    .rank_heads(tp, Some(name))
+                    .unwrap();
+                assert_eq!(rank.num_kv_heads == Some(1), fits);
+                if !fits {
+                    assert!(rank.possible_heads.unwrap().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recorded_query_count_constrains_tp_even_without_kv_dimensions() {
+        let config = json!({"model_config":{"hf_config":{"architectures":["FalconForCausalLM"],
+            "model_type":"falcon","num_attention_heads":8,"new_decoder_architecture":true}}});
+        let metadata = TransferMetadata::configured(
+            &config,
+            Some(false),
+            Some("FalconForCausalLM"),
+            &Value::Null,
+        )
+        .unwrap();
+        let attention = metadata.uniform_attention.unwrap();
+        assert!(
+            attention
+                .rank_heads(16, Some("FalconForCausalLM"))
+                .unwrap()
+                .possible_heads
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            attention
+                .rank_heads(8, Some("FalconForCausalLM"))
+                .unwrap()
+                .possible_heads
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn old_query_heads_must_shard_while_independent_kv_heads_may_replicate() {
+        let geometry = |new, multi_query, queries, tp| {
             let config = json!({"model_config":{"hf_config":{"architectures":["FalconForCausalLM"],
                 "model_type":"falcon","num_attention_heads":queries,"hidden_size":512,
-                "new_decoder_architecture":false, "multi_query":multi_query}}});
+                "new_decoder_architecture":new, "multi_query":multi_query,"num_kv_heads":1}}});
             let metadata = TransferMetadata::configured(
                 &config,
                 Some(false),
@@ -3931,9 +3995,16 @@ mod tests {
                 .rank_heads(tp, Some("FalconForCausalLM"))
                 .unwrap()
         };
-        assert!(geometry(false, 8, 16).possible_heads.unwrap().is_empty());
-        assert_eq!(geometry(false, 8, 8).num_kv_heads, Some(1));
-        assert_eq!(geometry(true, 16, 16).num_kv_heads, Some(1));
+        for (new, multi_query) in [(false, false), (false, true), (true, false)] {
+            assert!(
+                geometry(new, multi_query, 8, 16)
+                    .possible_heads
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(geometry(new, multi_query, 8, 8).num_kv_heads, Some(1));
+            assert_eq!(geometry(new, multi_query, 16, 16).num_kv_heads, Some(1));
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ from aisim.sweeper.sampler import (
     _decoder_for,
     _index_decoder,
     _vizier_algorithm,
+    canonical_json,
     make_branch_sampler,
 )
 from aisim.sweeper.search_space import BranchSpace, ConditionalDimensionSpace, _union_scheduler_ranges
@@ -692,8 +693,6 @@ def test_random_covers_topologies_and_exhausts_complete_configurations():
 
 
 def test_random_large_log_domain_is_lazy_and_honors_gpu_budget():
-    from dataclasses import replace
-
     from aisim.sweeper.sampler import RandomBranchSampler
 
     branch = replace(
@@ -712,8 +711,6 @@ def test_random_large_log_domain_is_lazy_and_honors_gpu_budget():
 
 
 def test_conditional_random_skips_exhausted_arms():
-    from dataclasses import replace
-
     branch = _conditional_branch()
     branch = replace(
         branch,
@@ -730,8 +727,6 @@ def test_conditional_random_skips_exhausted_arms():
 
 
 def test_continuous_random_batch_services_pending_retries_fifo():
-    from dataclasses import replace
-
     from aisim.sweeper.sampler import RandomBranchSampler
 
     sampler = RandomBranchSampler(replace(_branch(), float_ranges={"kv_load_ratio": (0.1, 0.9)}), seed=7)
@@ -752,8 +747,6 @@ def test_continuous_random_batch_services_pending_retries_fifo():
 
 
 def test_single_slot_random_asks_allow_retries_and_new_configurations():
-    from dataclasses import replace
-
     from aisim.sweeper.sampler import RandomBranchSampler
 
     sampler = RandomBranchSampler(replace(_branch(), float_ranges={"kv_load_ratio": (0.1, 0.9)}), seed=7)
@@ -873,8 +866,6 @@ def test_smallest_first_does_not_retry_shapes_above_the_bound():
 
 
 def test_conditional_min_gpus_timeout_leaves_second_trial_for_new_selector():
-    from dataclasses import replace
-
     sampler = make_branch_sampler(replace(_conditional_branch(), prefer_smallest=True), study_id="two-trials")
     (first,) = sampler.suggest(1)
     sampler.retry(first)  # The evaluator timed out on the first of two trials.
@@ -886,10 +877,6 @@ def test_conditional_min_gpus_timeout_leaves_second_trial_for_new_selector():
 
 @pytest.mark.parametrize("values", [({"v": 1}, {"v": 2}), (["a"], ["b"]), (1, True)])
 def test_min_gpus_retries_preserve_json_selector_identities(values):
-    from dataclasses import replace
-
-    from aisim.sweeper.sampler import canonical_json
-
     branch = _conditional_branch()
     selector = branch.conditional_dimensions[0].selector
     branch = replace(branch, knob_choices={**branch.knob_choices, selector: list(values)}, prefer_smallest=True)

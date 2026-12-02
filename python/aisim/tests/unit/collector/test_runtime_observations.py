@@ -3775,6 +3775,105 @@ def test_import_uses_the_audited_layer_strided_mapping_for_patch_releases(tmp_pa
     assert result["status"] == "complete", result["diagnostics"]
 
 
+def test_indexed_gpu_manager_rows_constrain_only_a_measured_cuda_mla_handoff(tmp_path):
+    from aisim import _runtime
+    from aisim.support import runtime
+
+    def worker(phase, swap):
+        path, launches = observation_fixture(tmp_path / f"{phase}-{swap}", layout="kernel_view")
+
+        def relocate(record):
+            if swap and record["kind"] == "worker":
+                cache = record["cache"]
+                for allocation in cache["tensor_allocations"]:
+                    offset = 0 if allocation["layers"] == ["indexer.0"] else 256
+                    allocation["offset"] = offset
+                    for name in allocation["layers"]:
+                        cache["layer_tensors"][name][0]["storage_offset_bytes"] = offset
+
+        _mutate(path, relocate)
+        batch = runtime_observations.validate_observation_phase(
+            path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+        )
+        receipt = json.loads(batch["resources"]["runtime_memory"]["provenance"])
+        return next(
+            entry["evidence"]
+            for entry in receipt["artifacts"]
+            if entry["evidence"]["kind"] == "worker" and entry["evidence"]["phase"] == phase
+        )
+
+    def observation(record, device, compact):
+        phase = record["phase"]
+        selected = {key: record[key] for key in ("kind", "phase", "tp_rank", "dp_rank", "runtime")}
+        selected.update(
+            cache={"kv_cache_layout": "BLHNC"},
+            resolved_config={
+                "model_config": {"use_mla": True},
+                "kv_transfer_config": {"kv_connector": "NixlConnector", "kv_buffer_device": device},
+            },
+        )
+        evidence = {"artifacts": [{"evidence": row} for row in (record, selected)]}
+        if compact:
+            workers = runtime._worker_observations(evidence)
+            pages = next(w["gpu_mla_pages"]["members"] for w in workers if "gpu_mla_pages" in w)
+            assert pages["indexer.0"][1] == 256 and pages["latent.0"][1] == 3840
+            assert not any(
+                "gpu_mla_pages" in w
+                for w in runtime._worker_observations(evidence, include_page_or_query_geometry=False)
+            )
+            evidence = {"worker_observations": workers}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
+
+    prefill = worker("prefill", False)
+    same, swapped = (worker("decode", other_order) for other_order in (False, True))
+    for compact in (False, True):
+        for device in ("cuda", "cpu", None):
+            source = observation(prefill, device, compact)
+            assert source.requirement(observation(same, device, compact)) is None
+            reason = source.requirement(observation(swapped, device, compact))
+            if device == "cuda":
+                assert reason and ("packed" in reason or "layout" in reason)
+            else:
+                assert reason is None
+
+
+def test_compressed_kernel_requires_evidence_of_the_manager_view_remap():
+    group = {
+        "kind": "attention",
+        "block_size_tokens": 64,
+        "layer_names": ["x"],
+        "layer_specs": {
+            "x": {
+                "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
+                "cache_role": "INDEXER",
+                "tokens_per_state": "2",
+                "page_size_bytes": 192,
+                "dtype": "torch.uint8",
+            }
+        },
+        "layer_classes": {"x": "vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache"},
+    }
+
+    def check(kernel, stride, shape, strides):
+        view = {
+            "storage_id": "s",
+            "storage_offset_bytes": 0,
+            "element_size_bytes": 1,
+            "kernel_block_size_tokens": kernel,
+            "kernel_block_stride": stride,
+            "shape": shape,
+            "stride_bytes": strides,
+            "block_axis": 0,
+            "dtype": "torch.uint8",
+        }
+        return runtime_observations._layer_views("x", [view], "s", 0, 192, 2, 384, group, "fp8", 64)
+
+    with pytest.raises(ValueError, match="kernel block contradicts"):
+        check(32, 0, [4, 16, 4], [96, 4, 1])
+    check(32, 3, [5, 16, 4], [64, 4, 1])
+    check(64, 0, [2, 32, 4], [192, 4, 1])
+
+
 @pytest.mark.parametrize("byte_offset", [3840, 3841])
 def test_import_accepts_the_kernel_block_view_of_the_indexer(tmp_path, byte_offset):
     path, launches = observation_fixture(tmp_path, layout="kernel_view")

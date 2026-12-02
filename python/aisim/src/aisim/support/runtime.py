@@ -435,6 +435,7 @@ _LATER_WORKER_FIELDS = (
     "packed_backend_names_complete",
     "transfer_widths",
     "packed_mla_members",
+    "gpu_mla_pages",
     "backend_name_source",
 )
 
@@ -454,6 +455,17 @@ def _has_selected_class_bounds(rows: list[dict[str, Any]]) -> bool:
     )
 
 
+def _has_page_or_query_geometry(rows: list[dict[str, Any]]) -> bool:
+    return isinstance(rows, list) and any(
+        isinstance(row, dict)
+        and (
+            "gpu_mla_pages" in row
+            or (isinstance(heads := row.get("uniform_attention"), dict) and "query_heads" in heads)
+        )
+        for row in rows
+    )
+
+
 def _worker_observations(
     evidence: dict[str, Any],
     architecture: str | None = None,
@@ -469,6 +481,7 @@ def _worker_observations(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
+    include_page_or_query_geometry: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -504,6 +517,16 @@ def _worker_observations(
             worker.pop("backend_name_source", None)
             if classes := worker.get("backend_class_count"):
                 classes.pop("upper_bound", None)
+    if old_projection or not include_page_or_query_geometry:
+        for worker in workers:
+            worker.pop("gpu_mla_pages", None)
+            if (attention := worker.get("uniform_attention")) and "query_heads" in attention:
+                del attention["query_heads"]
+                # Older writers emitted a constructor only with KV dimensions or a known NemotronH layer order.
+                if not attention.keys() - {"architecture", "ordered_architecture", "query_head_candidates"} and not (
+                    attention.get("architecture") == "NemotronHForCausalLM" and attention.get("ordered_architecture")
+                ):
+                    del worker["uniform_attention"]
     if not include_packed_members:
         for worker in workers:
             worker.pop("packed_mla_members", None)
@@ -579,6 +602,7 @@ def _observed_transfer_settings(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
+    include_page_or_query_geometry: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -611,6 +635,7 @@ def _observed_transfer_settings(
             include_class_bounds=include_class_bounds,
             include_transfer_widths=include_transfer_widths,
             include_packed_members=include_packed_members,
+            include_page_or_query_geometry=include_page_or_query_geometry,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -908,6 +933,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 include_class_bounds=_has_selected_class_bounds(workers),
                 include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
                 include_packed_members=not _old_worker_projection(workers, ("packed_mla_members",)),
+                include_page_or_query_geometry=_has_page_or_query_geometry(workers),
             )
             if "worker_observations" in fresh:
                 fresh["worker_observations"].sort(key=_json)

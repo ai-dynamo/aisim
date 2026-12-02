@@ -284,6 +284,7 @@ pub(super) fn engines_routable(
     version: Option<&str>,
     no_repack: bool,
     layouts: u8,
+    push: bool,
 ) -> bool {
     if ![prefill, decode].iter().any(|r| {
         r.engines
@@ -330,7 +331,26 @@ pub(super) fn engines_routable(
                 .collect()
         })
         .collect();
+    let mut packed = Vec::new();
+    for (i, sender) in engines[..senders_count].iter().enumerate() {
+        for (j, receiver) in engines[senders_count..].iter().enumerate() {
+            for (rank, p) in &sender.workers {
+                if let Some(d) = receiver.workers.get(rank)
+                    && has_packed_evidence(p)
+                    && has_packed_evidence(d)
+                {
+                    packed.push((i, senders_count + j, p, d));
+                }
+            }
+        }
+    }
     let fits = |domains: &[u8]| {
+        if packed
+            .iter()
+            .any(|&(i, j, p, d)| packed_members_conflict(p, d, (domains[i], domains[j]), push))
+        {
+            return false;
+        }
         options.iter().all(|choices| {
             let mut senders = Vec::new();
             let mut receivers = Vec::new();
@@ -346,7 +366,7 @@ pub(super) fn engines_routable(
         })
     };
     // A single TP row has no second worker to constrain the same engine's physical layout.
-    if options.len() == 1 {
+    if options.len() == 1 && packed.is_empty() {
         return fits(&domains);
     }
     fn choose(domains: &mut [u8], fits: &impl Fn(&[u8]) -> bool) -> bool {
@@ -474,6 +494,20 @@ pub(super) fn prefix_cacheable(group: &Value) -> Option<bool> {
         }
     }
     Some(cacheable)
+}
+
+pub(super) fn mla_groups(groups: Option<&Vec<Value>>, raw_groups: Option<&Vec<Value>>) -> bool {
+    groups.is_some_and(|groups| {
+        !groups.is_empty()
+            && groups
+                .iter()
+                .all(|g| g["kind"] == "attention" && single_head_mla(g))
+    }) && raw_groups.is_none_or(|raw| {
+        !raw.is_empty()
+            && groups.is_some_and(|normalized| {
+                raw.len() == normalized.len() && raw.iter().all(|g| raw_mla_group(g, normalized))
+            })
+    })
 }
 
 pub(super) fn records_one_head(group: &Value) -> bool {
@@ -942,6 +976,10 @@ pub(super) fn packed_mla_members(
     if layouts & BLOCK_FIRST == 0 {
         return Some(BTreeMap::new());
     }
+    packed_gpu_members(cache, false)
+}
+
+fn packed_gpu_members(cache: &Value, bound_views: bool) -> Option<BTreeMap<String, (u64, u64)>> {
     let groups = cache["groups"].as_array()?;
     let kernels = cache["model_runner"]["kernel_block_sizes"].as_array()?;
     let block = groups.first()?["block_size_tokens"]
@@ -985,14 +1023,35 @@ pub(super) fn packed_mla_members(
             let [view] = views.get(name)?.as_array()?.as_slice() else {
                 return None;
             };
-            let stride = view["stride_bytes"][0].as_u64().filter(|v| *v > 0)?;
+            let view_stride = view["stride_bytes"][0].as_u64().filter(|v| *v > 0)?;
+            let view_kernel = view["kernel_block_size_tokens"]
+                .as_u64()
+                .filter(|&n| n > 0)?;
+            let mapping = view["kernel_block_stride"].as_u64()?;
+            let (stride, count) = if mapping == 0 && view_kernel == kernel {
+                (view_stride, blocks)
+            } else if bound_views && mapping > 0 && kernel.is_multiple_of(view_kernel) {
+                // Bound views address manager block b at b * mapping. Recover the measured manager stride.
+                let manager_stride = view_stride.checked_mul(mapping)?;
+                if !manager_stride.is_multiple_of(ratio) {
+                    return None;
+                }
+                let last = cache["num_blocks"]
+                    .as_u64()?
+                    .checked_sub(1)?
+                    .checked_mul(mapping)?;
+                (
+                    manager_stride / ratio,
+                    last.checked_add(block / view_kernel)?,
+                )
+            } else {
+                return None;
+            };
             let offset = view["storage_offset_bytes"].as_u64()?;
             let width = spec["page_size_bytes"].as_u64()? / ratio;
             if storage["storage_id"].as_str()? != view["storage_id"].as_str()?
                 || view["block_axis"] != 0
-                || view["shape"][0] != blocks
-                || view["kernel_block_stride"] != 0
-                || view["kernel_block_size_tokens"] != kernel
+                || view["shape"][0] != count
                 || size / stride != blocks
                 || width == 0
                 || row_stride
@@ -1012,46 +1071,181 @@ pub(super) fn packed_mla_members(
         .then_some(members)
 }
 
-/// Test both physical row orders when a capture retains member coordinates without recording the layout.
+/// Physical PP1 MLA GPU pages observed independently of the connector selected for serving.
+/// Their member layout applies to CUDA block-first registration; Pull can split a single-group row.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+pub(super) struct MlaPages {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    members: Option<BTreeMap<String, (u64, u64)>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_groups: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region_names: Option<BTreeSet<String>>,
+}
+
+impl MlaPages {
+    pub(super) fn observed(rank: &Value, layouts: u8, version: Option<&str>) -> Option<Self> {
+        if version?.split('+').next()? != "0.33.0"
+            || rank["resolved_config"]["parallel_config"]["pipeline_parallel_size"] != 1
+        {
+            return None;
+        }
+        let cache = &rank["cache"];
+        let groups = cache["groups"].as_array()?;
+        let raw = rank["raw_cache_config"]["groups"].as_array();
+        if !mla_groups(Some(groups), raw)
+            || groups.iter().chain(raw.into_iter().flatten()).any(|g| {
+                g.get("enable_kv_transfer")
+                    .is_some_and(|enabled| enabled != true)
+                    || g.get("host_resident").is_some_and(|host| host != false)
+            })
+        {
+            return None;
+        }
+        let members = (layouts & BLOCK_FIRST != 0)
+            .then(|| packed_gpu_members(cache, true))
+            .flatten();
+        let shared_groups = members.is_some()
+            && groups
+                .iter()
+                .filter(|g| g["layer_names"].as_array().is_some_and(|n| !n.is_empty()))
+                .count()
+                > 1;
+        // A packed sender advertises every participating layer in its member map. For a
+        // layer-first receiver, use NIXL registration addresses to establish the region names.
+        let region_names = (|| {
+            let mut addresses = BTreeSet::new();
+            let mut names = BTreeSet::new();
+            let views = cache["layer_tensors"].as_object()?;
+            let blocks = cache["num_blocks"].as_u64().filter(|n| *n > 0)?;
+            let stores: BTreeMap<_, _> = cache["storages"]
+                .as_array()?
+                .iter()
+                .filter(|s| {
+                    s["device"]
+                        .as_str()
+                        .is_some_and(|n| n == "cuda" || n.starts_with("cuda:"))
+                })
+                .filter_map(|s| Some((s["storage_id"].as_str()?, s["size_bytes"].as_u64()?)))
+                .collect();
+            for group in groups {
+                for name in group["layer_names"].as_array()? {
+                    let name = name.as_str()?;
+                    let [view] = views.get(name)?.as_array()?.as_slice() else {
+                        return None;
+                    };
+                    let storage = view["storage_id"].as_str()?;
+                    let address =
+                        attention_address(group, name, view, *stores.get(storage)?, blocks)?;
+                    if !names.insert(name.to_owned()) || !addresses.insert((storage, address)) {
+                        return None;
+                    }
+                }
+            }
+            (!names.is_empty() && names.len() == views.len()).then_some(names)
+        })();
+        (members.is_some() || region_names.is_some()).then_some(Self {
+            members,
+            shared_groups,
+            region_names,
+        })
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) -> Result<(), AicError> {
+        if let Some(other) = &other.members {
+            if self.members.as_ref().is_some_and(|ours| ours != other) {
+                return Err(conflict("packed MLA member pages"));
+            }
+            self.members = Some(other.clone());
+        }
+        if let Some(other) = &other.region_names {
+            if self.region_names.as_ref().is_some_and(|ours| ours != other) {
+                return Err(conflict("cache region names"));
+            }
+            self.region_names = Some(other.clone());
+        }
+        self.shared_groups |= other.shared_groups;
+        Ok(())
+    }
+}
+
+fn selected_gpu_pages(worker: &Worker) -> Option<&MlaPages> {
+    (worker.host_buffer == Some(false) && worker.use_mla == Some(true))
+        .then_some(worker.gpu_mla_pages.as_ref())
+        .flatten()
+}
+
+fn has_packed_evidence(worker: &Worker) -> bool {
+    worker.packed_mla_members.is_some() || selected_gpu_pages(worker).is_some()
+}
+
 pub(super) fn packed_members_conflict(
     prefill: &Worker,
     decode: &Worker,
-    layouts: u8,
+    layouts: (u8, u8),
     push: bool,
 ) -> bool {
-    let (Some(packed_p), Some(packed_d)) =
-        (&prefill.packed_mla_members, &decode.packed_mla_members)
-    else {
+    if !has_packed_evidence(prefill) || !has_packed_evidence(decode) {
         return false;
-    };
-    let (p, d) = (
-        possible_gpu(prefill) & layouts,
-        possible_gpu(decode) & layouts,
-    );
+    }
+    let p = possible_gpu(prefill) & layouts.0;
+    let d = possible_gpu(decode) & layouts.1;
     if p == 0 || d == 0 {
-        return false; // The layout admission check reports this conflict.
+        return false;
     }
     let empty = BTreeMap::new();
-    for class in [LAYER_FIRST, BLOCK_FIRST]
+    let p_pages = selected_gpu_pages(prefill);
+    let d_pages = selected_gpu_pages(decode);
+    fn local_map<'a>(
+        worker: &'a Worker,
+        class: u8,
+        pages: Option<&'a MlaPages>,
+        empty: &'a BTreeMap<String, (u64, u64)>,
+    ) -> Option<&'a BTreeMap<String, (u64, u64)>> {
+        if class == LAYER_FIRST {
+            Some(empty)
+        } else {
+            worker
+                .packed_mla_members
+                .as_ref()
+                .or_else(|| pages?.members.as_ref())
+        }
+    }
+    for source in [LAYER_FIRST, BLOCK_FIRST]
         .into_iter()
         .filter(|class| p & class != 0)
     {
-        let p = if class == LAYER_FIRST {
-            &empty
-        } else {
-            packed_p
-        };
-        for class in [LAYER_FIRST, BLOCK_FIRST]
+        for dest in [LAYER_FIRST, BLOCK_FIRST]
             .into_iter()
             .filter(|class| d & class != 0)
         {
-            let d = if class == LAYER_FIRST {
-                &empty
-            } else {
-                packed_d
+            let (Some(sender), Some(receiver)) = (
+                local_map(prefill, source, p_pages, &empty),
+                local_map(decode, dest, d_pages, &empty),
+            ) else {
+                return false;
             };
-            // Pull receives on decode. Push checks both roles.
-            if p == d || d.is_empty() && (!push || p.is_empty()) {
+            if sender == receiver {
+                return false;
+            }
+            if !push && receiver.is_empty() {
+                if p_pages.is_some_and(|pages| pages.shared_groups) {
+                    continue;
+                }
+                if let (Some(known), Some(required)) = (
+                    p_pages,
+                    d_pages.and_then(|pages| pages.region_names.as_ref()),
+                ) && known.members.is_some()
+                    && !required.iter().all(|name| {
+                        sender.contains_key(name)
+                            || known
+                                .region_names
+                                .as_ref()
+                                .is_some_and(|names| names.contains(name))
+                    })
+                {
+                    continue;
+                }
                 return false;
             }
         }

@@ -353,6 +353,8 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
         compression=1,
         names=("a", "b"),
         connector="NixlConnector",
+        separate_groups=False,
+        prior_projection=False,
     ):
         spec = {
             "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
@@ -405,6 +407,11 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
                 "layer_tensors": views,
             },
         }
+        if separate_groups:
+            rank["cache"]["groups"] = [
+                {**group, "layer_names": [name], "layer_specs": {name: group["layer_specs"][name]}} for name in names
+            ]
+            rank["cache"]["model_runner"]["kernel_block_sizes"] = [16] * len(names)
         if layout is not None:
             rank["cache"]["kv_cache_layout"] = layout
         evidence = {"artifacts": [{"evidence": rank}]}
@@ -416,6 +423,9 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
                 assert workers[0]["packed_mla_members"] == {}
             else:
                 assert "packed_mla_members" not in workers[0]
+            if prior_projection:
+                for worker in workers:
+                    worker.pop("gpu_mla_pages", None)
             evidence = {"worker_observations": workers}
         return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
 
@@ -432,6 +442,13 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert "packed MLA member pages" in role("prefill", 64, names=("a",)).requirement(role("decode", 64, names=("b",)))
     assert "packed MLA member pages" in role("prefill", 64, layout="LBNHC").requirement(role("decode", 64))
     assert sender.requirement(role("decode", 64, layout="LBNHC")) is None
+    layer_first = role("decode", 64, layout="LBNHC")
+    assert "packed MLA member pages" in role("prefill", 64, separate_groups=True).requirement(layer_first)
+    other_name = role("decode", 64, names=("a", "c"), layout="LBNHC")
+    assert "packed MLA member pages" in sender.requirement(other_name)
+    if compact:
+        assert role("prefill", 64, separate_groups=True, prior_projection=True).requirement(layer_first) is None
+        assert sender.requirement(role("decode", 64, names=("a", "c"), layout="LBNHC", prior_projection=True)) is None
     for prefill_layout, decode_layout in (("LBNHC", "BLHNC"), ("BLHNC", "LBNHC")):
         prefill = role("prefill", 64, layout=prefill_layout, connector="NixlPushConnector")
         decode = role("decode", 64, layout=decode_layout, connector="NixlPushConnector")
@@ -443,6 +460,50 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     for older in ("0.31.0", "0.32.0"):
         assert role("prefill", 64, older).requirement(role("decode", 128, older)) is None
     assert role("prefill", 64, pp=2).requirement(role("decode", 128, pp=2)) is None
+
+
+def test_packed_mla_worker_pairing_uses_the_same_layout_and_backend_on_each_tp_rank():
+    from aisim import _runtime
+
+    def role(phase, placements):
+        workers = [
+            {
+                "phase": phase,
+                "tp_rank": rank,
+                "dp_rank": 0,
+                "backends": [name.lower()],
+                "recorded_backend_sets": [[name]],
+                "backend_name_source": "declared",
+                "host_buffer": False,
+                "permit_permute": None,
+                "requires_hma": False,
+                "use_mla": True,
+                "single_head_mla": True,
+                "kv_cache_layout": layout,
+                "gpu_cache_layout": layout,
+                "transfer_mode": "pull",
+                "runtime_version": "0.33.0",
+                "packed_mla_members": {"a": [0, 64], "b": [offset, 64]},
+            }
+            for rank, name, layout, offset in placements
+        ]
+        archive = {
+            "source": "runtime_observations",
+            "rank_capacities": [{"phase": phase} for _ in workers],
+            "worker_observations": workers,
+        }
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps(archive), None, "auto"), ("bfloat16", "0.33.0", None, 2), 2
+        )
+
+    packed = "BLHNC"
+    anonymous = role("prefill", [(None, "A", packed, 64), (None, "B", packed, 128)])
+    assert anonymous.requirement(role("decode", [(None, "A", packed, 128), (None, "B", packed, 64)]))
+    assert anonymous.requirement(role("decode", [(None, "B", packed, 128), (None, "A", packed, 64)])) is None
+    ranked = role("prefill", [(0, "A", packed, 64), (1, "A", packed, 128)])
+    assert ranked.requirement(role("decode", [(0, "A", None, 128), (1, "A", packed, 128)]))
+    assert ranked.requirement(role("decode", [(0, "A", None, 128), (1, "A", None, 128)])) is None
+    assert ranked.requirement(role("decode", [(0, "A", None, 64), (1, "A", packed, 128)])) is None
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -7292,7 +7353,8 @@ def _materialize_grouped_suggestion(space, suggestion):
     )
 
 
-def test_grouped_search_materializes_only_topologies_that_cover_the_context(grouped_case):
+@pytest.mark.parametrize("layout", ["grouped", "linear"])
+def test_grouped_search_materializes_only_topologies_that_cover_the_context(grouped_case, layout):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.sampler import RandomBranchSampler
     from aisim.sweeper.search_space import enumerate_branches
@@ -7301,6 +7363,11 @@ def test_grouped_search_materializes_only_topologies_that_cover_the_context(grou
     profile = _with_transfer_markers(_with_prefix_evidence(original))
     for deployment in profile["deployments"]:
         deployment["resources"]["runtime_memory"]["max_model_len"] = 256 if deployment["tp"] == 2 else 512
+        if layout == "linear":
+            resources = deployment["resources"]
+            resources["cache_layout"] = "linear"
+            resources["kv_bytes_per_token"] = 1
+            del resources["cache_groups"]
     raw = {**_pd_search(profile, root), "context_length": 512}
     workload = Workload(isl=32, osl=3, concurrency=1, request_count=2)
     config = SmartSearchConfig(search_space=raw, workload=workload)
@@ -7311,6 +7378,11 @@ def test_grouped_search_materializes_only_topologies_that_cover_the_context(grou
     (suggestion,) = RandomBranchSampler(branch, seed=42).suggest(1)
     deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
     assert deployment.prefill_engine_args["max_model_len"] == deployment.decode_engine_args["max_model_len"] == 512
+    viable = {"tp": 1, "attention_dp": 2, "moe_tp": 1, "moe_ep": 2, "replicas": 1}
+    for role in ("prefill", "decode"):
+        partial = {**raw, "parallel_custom_configs_by_mode": {"disagg": {role: [viable]}}}
+        (branch,) = enumerate_branches(SmartSearchConfig(search_space=partial, workload=workload), max_seq_len=512)
+        assert {(c.prefill.shape.tp, c.decode.shape.tp) for c in branch.parallel_configs} == {(1, 1)}
     shape = {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}
     pinned = {**raw, "parallel_configs": [{"prefill": shape, "decode": shape}]}
     with pytest.raises(ValueError, match="context_length exceeds runtime memory max_model_len"):

@@ -15,7 +15,9 @@ These CPU simulations compare implementation `3a7498c97baad2367e04e540fe14d7c4d2
 
 The 288 short cases span three vLLM releases, six cache layouts, four choices of which rank caches prefixes, two pool sizes and sync/async scheduling. All complete 14 requests and process 373 tokens. Each workload starts with fresh worker state and includes its own prefix reuse. The CLI runs start with a fresh simulator and recycle requests according to the configured concurrency. Timings, request latencies and token counts are simulator outputs. There were no GPU runs or model weights in these comparisons.
 
-The 400-run comparison used implementation `3a7498c97` (288 short, 68 P/D, 44 aggregate). The released native at `cbc75aff9` reproduced those predictions across the same 400 runs. The `verify` command checks archived evidence, while the `run` commands below execute the selected native.
+The 400-run comparison used implementation `3a7498c97` (288 short, 68 P/D, 44 aggregate). The optimized native libraries built from `cbc75aff9` and `2492cb85a` each reproduced all 400 predictions. The `verify` command checks archived evidence. The `run` commands below execute the selected native.
+
+In a separate 24-case activation comparison, three vLLM 0.31.0 handoffs changed from 2 ms to 7 ms. Each transferred zero bytes and processed 2, 3 or 16 prompt positions while sampling the first output. The other 21 cases retained their 2 ms duration. For the three-position case, the decode worker reused 32 positions of the 35-token prompt, executed three positions, and sampled one output in the 7 ms prefill forward. Reproduce the timing and token counts with `cargo test --manifest-path crates/core/Cargo.toml --features embed-python --lib activated_grouped_decode_prices_the_prompt_positions_actually_computed_when_sampling`.
 
 ## Inspect or reproduce
 
@@ -73,7 +75,7 @@ The CLI inputs preserve the YAML configurations as JSON objects and the three or
 
 ## Causes and controls
 
-The verifier checks each stage's diagnostic fields against the original control runs and request traces. The reference file records their source checksums. For each suite, case and stage, it gives the canonical JSON digest of all stage members except `cause` and `fields`. This covers the complete request-event pairs, control reports and restoring masks. For all 63 long P/D mask runs, the verifier applies the recorded field changes to the preceding prediction and checks the resulting report digest. Mask 0 must reproduce the scheduled prediction and the restoring mask must reproduce its predecessor. Each short queue-restoration digest must also match its preceding prediction. [Diagnostic references](controls/stage-diagnostics.json)
+The verifier checks each stage's diagnostic fields against the archived digests of the controls and request traces. The reproduction commands above run the zero-decode-prefill control on the selected native. For each suite, case and stage, it gives the canonical JSON digest of all stage members except `cause` and `fields`. This covers the complete request-event pairs, control reports and restoring masks. For all 63 long P/D mask runs, the verifier applies the recorded field changes to the preceding prediction and checks the resulting report digest. Mask 0 must reproduce the scheduled prediction and the restoring mask must reproduce its predecessor. Each short queue-restoration digest must also match its preceding prediction. [Diagnostic references](controls/stage-diagnostics.json)
 
 A case's `stages` list names each transition relevant to that case. It records the actual before/after values for every field changed at that transition, including changes later offset by another stage.
 
@@ -106,7 +108,7 @@ AISIM_DIAGNOSTIC_REVERT=1 replay "$scratch/admission" --suite pd \
     --case v033ckpt-coarse-on-async --expect 0b17c18d4 --out "$scratch/fifo"
 AISIM_DIAGNOSTIC_DROP_WINDOW_HITS=1 replay "$scratch/window" --suite short \
     --expect 2b0cf36cf --out "$scratch/window-drop"
-git -C "$repo" worktree add --detach "$scratch/queue" "$product"
+git -C "$repo" worktree add --detach "$scratch/queue" 4c830ee5919714658a2127b02e70ba136e3adacd
 git -C "$scratch/queue" apply --index "$evidence/controls/destination-queue.patch"
 test "$(git -C "$scratch/queue" write-tree)" = f82e115a3f92eb02e115adb7429f55ce5650ae26
 build "$scratch/queue"

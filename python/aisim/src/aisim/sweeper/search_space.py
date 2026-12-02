@@ -563,7 +563,7 @@ def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRan
     return IntegerRangeUnion(tuple(merged))
 
 
-def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
+def _fpm_scheduler_domains(space, mode, candidates, max_seq_len):
     """Intersect each selected deployment's measured scheduler settings or declared limits with the search domain."""
     from aisim.fpm_profile import load_fpm_profile
 
@@ -591,7 +591,6 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         context = (
             (None if role == "agg" else getattr(space, f"{role}_context_length"))
             or max_seq_len
-            or space.context_length
             or profile.context_length
         )
         if measured and context > resources.runtime_memory.max_model_len:
@@ -659,16 +658,18 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
 
     groups = {}
     mismatch = None
-    pinned = space.parallel_configs_by_mode.get(
-        mode, space.parallel_configs
-    ) or space.parallel_custom_configs_by_mode.get(mode)
+    pinned_pairs = space.parallel_configs_by_mode.get(mode, space.parallel_configs)
+    pinned_roles = space.parallel_custom_configs_by_mode.get(mode, {})
     for candidate in candidates:
         role_limits = [limits(role, _parallel_role(candidate, role).shape) for role in roles]
-        reason = next((items for items in role_limits if isinstance(items, str)), None)
-        if reason:
-            if pinned:
-                raise NoViableParallelConfig(reason)
-            mismatch = reason
+        excluded = False
+        for role, reason in zip(roles, role_limits, strict=True):
+            if isinstance(reason, str):
+                if pinned_pairs or role in pinned_roles:
+                    raise NoViableParallelConfig(reason)
+                mismatch = reason
+                excluded = True
+        if excluded:
             continue
         settings = tuple(item for items in role_limits for item in items)
         groups.setdefault(settings, []).append(candidate)
@@ -726,8 +727,6 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
 
 
 def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
-    if max_seq_len is None:
-        max_seq_len = search_space.context_length
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -1013,6 +1012,7 @@ def enumerate_branches(
     profile or model supplies its maximum context length.
     """
     ss = config.search_space
+    shared_context = max_seq_len if max_seq_len is not None else ss.context_length
     branches: list[BranchSpace] = []
     skipped: list[str] = []  # modes dropped because no backend was viable
     skip_warnings: list[str] = []
@@ -1084,7 +1084,7 @@ def enumerate_branches(
             continue
         candidate_configs = profile_configs if profile_configs is not None else pinned
         try:
-            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs, max_seq_len)
+            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs, shared_context)
         except NoViableParallelConfig as error:
             if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
                 raise
@@ -1105,7 +1105,7 @@ def enumerate_branches(
             legal = []
             for domain, topologies, _ in scheduler_domains:
                 try:
-                    legal.extend(_legal_parallel_configs(domain, deployment_mode, backend, max_seq_len, topologies))
+                    legal.extend(_legal_parallel_configs(domain, deployment_mode, backend, shared_context, topologies))
                 except (NoPerfDatabase, NoViableParallelConfig):
                     continue
             legal = [
@@ -1140,7 +1140,9 @@ def enumerate_branches(
                         if not candidates:
                             continue
                         probe_space = ss.model_copy(update={"gpu_budget": max(c.total_gpus for c in candidates)})
-                        legal = _legal_parallel_configs(probe_space, deployment_mode, backend, max_seq_len, candidates)
+                        legal = _legal_parallel_configs(
+                            probe_space, deployment_mode, backend, shared_context, candidates
+                        )
                     except (NoPerfDatabase, NoViableParallelConfig):
                         continue
                     over_budget.extend(

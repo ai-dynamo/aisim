@@ -209,9 +209,12 @@ Grouped FPM scheduler domains stay attached to each selected topology through
 sampling and deployment. Measured memory requires the recorded token and sequence
 limits. An explicit GPU memory fraction domain must include the recorded
 `gpu_memory_utilization`, which the selected topology uses. Declared resources
-permit choices within their bounds. Rust's cache-budget
-check removes chunks that exceed startup capacity while retaining smaller fitting
-choices. An unpinned P/D pair missing transfer evidence can be skipped while a
+permit choices within their bounds. For a declared window cache, search checks
+startup capacity at the largest allowed GPU memory fraction and retains smaller
+fitting chunks. When the memory fraction varies, search checks startup capacity
+again for each sampled fraction. For full-attention and state groups without a
+sliding window, startup capacity at a fixed context is independent of prefill
+chunk size. An unpinned P/D pair missing transfer evidence can be skipped while a
 valid aggregated branch remains available. Conflicting or corrupt evidence still
 fails validation, as does missing transfer evidence for a P/D-only search.
 

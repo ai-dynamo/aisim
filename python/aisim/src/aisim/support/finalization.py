@@ -203,6 +203,7 @@ def _merge_resources(
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
     include_packed_members: bool = True,
+    include_page_or_query_geometry: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -299,6 +300,7 @@ def _merge_resources(
                     include_class_bounds=include_class_bounds,
                     include_transfer_widths=include_transfer_widths,
                     include_packed_members=include_packed_members,
+                    include_page_or_query_geometry=include_page_or_query_geometry,
                 )
             evidence["artifacts"] = [
                 {
@@ -353,7 +355,13 @@ def _finalized_resources(
     profile that has runtime-probe evidence stays linear, so the merged groups are returned in the linear layout.
     Every other profile, such as a config-derived one, gets the merged grouped measurements, as before.
     """
-    from .runtime import _has_selected_class_bounds, _old_worker_projection, as_saved_resources, runtime_probe_manifest
+    from .runtime import (
+        _has_page_or_query_geometry,
+        _has_selected_class_bounds,
+        _old_worker_projection,
+        as_saved_resources,
+        runtime_probe_manifest,
+    )
 
     probe = runtime_probe_manifest(source)
     if probe is not None:
@@ -382,6 +390,8 @@ def _finalized_resources(
         include_selected_names=not saved_workers
         or not all(_old_worker_projection(rows, ("backend_selected_names",)) for rows in saved_workers),
         include_class_bounds=not saved_workers or any(_has_selected_class_bounds(rows) for rows in saved_workers),
+        include_page_or_query_geometry=not saved_workers
+        or any(_has_page_or_query_geometry(rows) for rows in saved_workers),
         include_packed_members=not saved_workers
         or not all(_old_worker_projection(rows, ("packed_mla_members",)) for rows in saved_workers),
         include_transfer_widths=not saved_workers
