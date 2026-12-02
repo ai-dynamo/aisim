@@ -1598,6 +1598,11 @@ mod tests {
     /// `power_law_1.2` at moe_ep 2 and the moe_ep 8 sibling; `uniform` at
     /// moe_ep 4, where no zipf rows exist.
     fn zipf_fixture(mode: DatabaseMode) -> (tempfile::TempDir, PerfDatabase) {
+        zipf_fixture_at(mode, [16, 32])
+    }
+
+    /// The zipf fixture's slices with their two rows at `tokens`.
+    fn zipf_fixture_at(mode: DatabaseMode, tokens: [i64; 2]) -> (tempfile::TempDir, PerfDatabase) {
         use crate::perf_database::energy_test_fixtures::{
             Col, write_energy_systems_root, write_parquet,
         };
@@ -1615,7 +1620,7 @@ mod tests {
             &data.join("moe_perf.parquet"),
             &[
                 Col::Str("moe_dtype", vec!["fp8_block"; rows]),
-                Col::I64("num_tokens", slices.iter().flat_map(|_| [16, 32]).collect()),
+                Col::I64("num_tokens", slices.iter().flat_map(|_| tokens).collect()),
                 Col::I64("hidden_size", vec![2560; rows]),
                 Col::I64("inter_size", slices.iter().flat_map(|s| [s.1; 2]).collect()),
                 Col::I64("topk", vec![10; rows]),
@@ -1681,6 +1686,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn zipf_moe_raises_above_its_largest_collected_tokens() {
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Hybrid] {
+            // zipf rows at 32 and 64 tokens (0.09 and 0.14 ms per layer).
+            let (_tmp, db) = zipf_fixture_at(mode, [32, 64]);
+            let op = verify_moe("zipf_1.04", 640, 2);
+            // At and below the largest collected token count: the rows, as before.
+            let last = op.query(&db, 64).unwrap();
+            assert_eq!(
+                (last.source, last.latency_ms),
+                (Source::Silicon, 0.14 * 36.0)
+            );
+            let mid = op.query(&db, 48).unwrap();
+            assert!((mid.latency_ms - 0.115 * 36.0).abs() < 1e-12, "{mode:?}");
+            // One token more: a typed miss, no held utilization and no other rows.
+            let error = op.query(&db, 65).expect_err("above the zipf rows");
+            assert!(error.is_missing_perf_data(), "{mode:?}: {error:?}");
+            let message = error.to_string();
+            for part in [
+                "routing distribution zipf_1.04 end at 64 tokens",
+                "quant: \"fp8_block\"",
+                "inter_size: 640",
+                "moe_tp_size: 1",
+                "moe_ep_size: 2",
+                "num_tokens=65 is above them",
+                "unsupported for this layout until zipf_1.04 rows above 64 tokens are collected",
+            ] {
+                assert!(
+                    message.contains(part),
+                    "{mode:?}: {part:?} not in {message}"
+                );
+            }
+            // Other distributions keep holding their boundary utilization.
+            let power_law = verify_moe("power_law_1.2", 640, 2).query(&db, 65).unwrap();
+            assert_eq!(power_law.source, Source::Silicon, "{mode:?}");
+            assert!(power_law.latency_ms >= 0.17 * 36.0, "{mode:?}");
+        }
+        // SOL never reads the rows; EMPIRICAL keeps estimating from the zipf
+        // utilization, held at its largest collected token count.
+        let (_tmp, sol) = zipf_fixture_at(DatabaseMode::Sol, [32, 64]);
+        let roofline = verify_moe("zipf_1.04", 640, 2).query(&sol, 65).unwrap();
+        assert_eq!(roofline.source, Source::Sol);
+        assert_eq!(
+            roofline.latency_ms,
+            verify_moe("power_law_1.2", 640, 2)
+                .query(&sol, 65)
+                .unwrap()
+                .latency_ms
+        );
+        let (_tmp2, empirical) = zipf_fixture_at(DatabaseMode::Empirical, [32, 64]);
+        let estimate = verify_moe("zipf_1.04", 640, 2)
+            .query(&empirical, 65)
+            .unwrap();
+        assert_eq!(estimate.source, Source::Empirical);
     }
 
     #[test]
