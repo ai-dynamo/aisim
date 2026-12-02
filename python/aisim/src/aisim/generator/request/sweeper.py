@@ -18,6 +18,7 @@ from typing import Any
 
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
 from ..linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params, worker_lanes
+from ..prefill_cuda_graph import CUDA_GRAPH_BACKEND_PREFILL_FIELD, prefill_cuda_graph_params, worker_prefill_cuda_graph
 from .schema import (
     BackendSpec,
     EmitTargets,
@@ -401,15 +402,20 @@ def from_sweeper_candidate(
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
 
     # The evaluated SGLang linear-attention lanes are engine-wide: every role
-    # launches with them, except ReplaySSM verify on a prefill worker
-    # (rendering checks that the template emits them).
+    # launches with them, except ReplaySSM verify on a prefill worker. The
+    # evaluated prefill graph backend goes to every role that runs prefill.
+    # Rendering checks that the template emits them.
+    prefill_graph_backend = config.get(CUDA_GRAPH_BACKEND_PREFILL_FIELD)
     try:
         lanes = {
-            role: linear_attention_params(
-                backend=backend,
-                role=role,
-                **worker_lanes(role, {field: config.get(field) for field in LINEAR_ATTENTION_FIELDS}),
-            )
+            role: {
+                **linear_attention_params(
+                    backend=backend,
+                    role=role,
+                    **worker_lanes(role, {field: config.get(field) for field in LINEAR_ATTENTION_FIELDS}),
+                ),
+                **prefill_cuda_graph_params(backend=backend, **worker_prefill_cuda_graph(role, prefill_graph_backend)),
+            }
             for role in roles
         }
     except ValueError as exc:
