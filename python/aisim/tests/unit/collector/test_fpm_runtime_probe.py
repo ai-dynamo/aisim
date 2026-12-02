@@ -2480,7 +2480,16 @@ def test_kubernetes_recovery_keeps_evidence_through_second_interruption(tmp_path
             raw.mkdir(parents=True)
             (raw / "salvaged-observation.json").write_text(
                 json.dumps(
-                    {"schema_version": "aisimulate-runtime-observation/v1", "unresolved_fields": [], "synthetic": True}
+                    {
+                        **json.loads((resource.cell_dir / runtime_probe.CONTEXT_FILENAME).read_bytes()),
+                        "schema_version": "aisimulate-runtime-observation/v1",
+                        "kind": "worker",
+                        "dp_rank": 0,
+                        "tp_rank": 0,
+                        "pp_rank": 0,
+                        "unresolved_fields": [],
+                        "synthetic": True,
+                    }
                 )
             )
             logs = resource.output_dir / "logs"
@@ -2979,16 +2988,22 @@ def test_completed_probe_rechecks_saved_attempt_and_rank_ownership(tmp_path, mon
 
 
 @pytest.mark.parametrize(
-    ("executor", "source"),
+    ("executor", "source", "status"),
     [
-        ("kubernetes", "private"),
-        ("slurm", "private"),
-        ("kubernetes", "public"),
-        ("slurm", "runtime"),
-        ("kubernetes", "archive"),
+        ("kubernetes", "private", "publication_pending"),
+        ("slurm", "private", "publication_pending"),
+        ("kubernetes", "public", "publication_pending"),
+        ("slurm", "runtime", "publication_pending"),
+        ("kubernetes", "archive", "publication_pending"),
+        *(
+            (executor, "private", status)
+            for executor in ("kubernetes", "slurm")
+            for status in ("running", "interrupted", "cleanup_failed")
+        ),
+        *((executor, "salvaged", "interrupted") for executor in ("kubernetes", "slurm")),
     ],
 )
-def test_pending_probe_checks_available_observation_ownership_before_teardown(tmp_path, monkeypatch, executor, source):
+def test_probe_checks_available_observation_ownership_before_teardown(tmp_path, monkeypatch, executor, source, status):
     from collector.fpm_forward import private_inputs, runner, runtime_probe
 
     launch, manifest, _ = _inputs(tmp_path)
@@ -3026,14 +3041,25 @@ def test_pending_probe_checks_available_observation_ownership_before_teardown(tm
     elif source == "archive":
         native = phase_dir / "evidence-original/extra-observation.json"
     native.parent.mkdir(parents=True, exist_ok=True)
-    native.write_text(json.dumps({**record, "attempt_id": "a" * 32}))
+    foreign = json.dumps({**record, "attempt_id": "a" * 32})
+    if source == "salvaged":
+        monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: native.write_text(foreign))
+    else:
+        native.write_text(foreign)
+    index = json.loads(pending.read_bytes())
+    previous = index["configurations"]["tp4"]["attempts"][0]
+    phase = previous["phases"]["prefill"]
+    if status != "publication_pending":
+        previous["status"] = phase["status"] = status
+        phase.pop("collection_succeeded")
+        if source == "private":
+            # A live pod can publish another revision under the same filename.
+            monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: native.write_text(json.dumps(record)))
     if source == "archive":
-        index = json.loads(pending.read_bytes())
-        phase = index["configurations"]["tp4"]["attempts"][0]["phases"]["prefill"]
         phase["artifacts"] = [
             {"kind": "observation", "path": str(native.relative_to(output)), **runner._file_metadata(native)}
         ]
-        pending.write_text(json.dumps(index))
+    pending.write_text(json.dumps(index))
     before = pending.read_bytes()
     cleanups.clear()
     resumed = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["configurations"]["tp4"]
@@ -3041,9 +3067,16 @@ def test_pending_probe_checks_available_observation_ownership_before_teardown(tm
     assert not cleanups and len(executions) == 1
     assert receipt.exists() and native.exists() and pending.read_bytes() == before
 
-    # A correctly owned but unresolved capture can release its worker and start a replacement.
     if source == "private":
-        native.write_text(json.dumps({**record, "unresolved_fields": ["cache"]}))
+        monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
+        if status == "publication_pending":
+            native.write_text(json.dumps({**record, "unresolved_fields": ["cache"]}))
+        else:
+            # No complete observation was written before the worker stopped.
+            # Its saved resource identity still authorizes releasing it.
+            for path in (delivery / "diagnostics/raw").rglob("*.json"):
+                path.unlink()
+            native.write_text('{"schema_version":')
         resumed = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["configurations"]["tp4"]
         assert resumed["status"] == "completed" and resumed["attempt_id"] != first["attempt_id"]
         assert phase_dir in cleanups and len(executions) == 2

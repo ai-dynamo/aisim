@@ -1101,12 +1101,13 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                     runtime_dir=runtime_dir,
                 )
 
-            completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
+            # Salvage can replace a local pod result or retrieve a new one.
+            # Verify both sets before either can authorize teardown.
+            _verify_recovery_observation_owners(root, phase, phase_dir, resource.output_dir, runtime_dir)
             if not (
                 delivery is not None and plan.options.executor == "kubernetes" and phase.get("collection_succeeded")
             ):
                 runner._salvage_artifacts(resource, cell.cell_id)
-            if completed:
                 _verify_recovery_observation_owners(root, phase, phase_dir, resource.output_dir, runtime_dir)
             try:
                 if plan.options.executor == "kubernetes":
@@ -1118,6 +1119,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 if plan.options.executor == "slurm":
                     publish()
             phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+            completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
             if completed and not rejected:
                 phase["artifacts"] = phase["recovery_artifacts"]
                 rejected = _phase_capture_error(root, phase, phase["artifacts"])
