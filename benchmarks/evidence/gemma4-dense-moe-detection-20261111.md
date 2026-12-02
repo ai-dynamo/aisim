@@ -12,7 +12,7 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `9c8e85f96`, the review-round commit on top of the
+The current code head is `b18c2819f`, the review-round commit on top of the
 rebase of this branch onto `origin/main` `18306eeff`. It contains the
 omitted-MoE-pair rejection, the single-dimension fallback resolution, the
 pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
@@ -51,7 +51,7 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `9c8e85f96`, the review-round commit on the rebase of
+The current code head is `b18c2819f`, the review-round commit on the rebase of
 this branch directly onto `origin/main` `18306eeff`; no merge commit remains.
 The pre-rebase history included three merges of `main` (`24d06d418`,
 `1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
@@ -255,9 +255,23 @@ requires `(2, 1)` for both the omitted and explicit forms. The routed
 disaggregated task test uses prefill DP2/EP2 and decode DP4/EP4, so each role's
 attention width is asserted separately.
 
+`b18c2819f` closes the last classification gap. When the config parser refuses
+an architecture outside AIC's registry, `check_is_moe` raises and the estimator
+treated the checkpoint as dense, so an omitted pair resolved to `1x1` even when
+the raw config declares routed experts that the naive fallback prices.
+`_classify_checkpoint_moe` now falls back to the checkpoint's own declaration,
+using the same expert keys and positive-integer rule as the fallback's geometry
+read, so the omitted-pair rule covers the checkpoint the fallback would price
+(`test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_architecture`).
+The pre-database `resolve_moe_parallelism` gate stays limited to supported
+architectures because a refused one has no native build to mirror; the fallback
+still resolves explicit widths after its own checks. The two expert-tile tests
+that used an architecture-less nested config to exercise omission now pass
+explicit widths and assert the typed rejection for the omitted form.
+
 ### Verification at the current head
 
-Local runs at `9c8e85f96`, after rebasing the branch onto `origin/main`
+Local runs at `b18c2819f`, after rebasing the branch onto `origin/main`
 `18306eeff`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
@@ -281,15 +295,15 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `9c8e85f96` | 2,002 passed, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `9c8e85f96` | 480 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `9c8e85f96` | 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `9c8e85f96` | 1,484 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `9c8e85f96` | 6 passed; no skips |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `b18c2819f` | 2,003 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `b18c2819f` | 480 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `b18c2819f` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `b18c2819f` | 1,484 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `b18c2819f` | 6 passed; no skips |
 | `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
 The pytest row is this command, run from the repository root at
-`9c8e85f96`:
+`b18c2819f`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -312,11 +326,11 @@ The separate 2026-11-18 run below is a different, nine-path selection and is
 kept as historical context for its own SHA.
 
 The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
-because main added tests during the rebase. The pytest total is three above the
-1,999 recorded at `0f061a6c2` because this commit adds two tests and one routed
-parametrization. These are local results. The only commit after `9c8e85f96`
-updates this document. **No Full CI run exists for this branch**; admission
-remains with the maintainer.
+because main added tests during the rebase. The pytest total is four above the
+1,999 recorded at `0f061a6c2` because these commits add three tests and one
+routed parametrization. These are local results. The only commit after
+`b18c2819f` updates this document. **No Full CI run exists for this branch**;
+admission remains with the maintainer.
 
 ### Support-matrix artifacts at the current head
 
