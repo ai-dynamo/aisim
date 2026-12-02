@@ -1002,6 +1002,8 @@ def test_model_recovery_command_repeats_the_selection_revision_and_cache(run, tm
     status, _, err = run(*argv, "--cache-dir", str(cache), "--offline")
     expected = f"aisim data fetch --category model-config --model {ALPHA} --revision {'e' * 40} --cache-dir '{cache}'"
     assert status == 1 and f"`{expected}`" in err
+    status, _, err = run("fetch", "--category", "model-config", "--model", ALPHA, "--refresh", "--offline")
+    assert status == 1 and f"`aisim data fetch --category model-config --model {ALPHA} --refresh`" in err
 
 
 @pytest.mark.parametrize("command", ["fetch", "init"])

@@ -320,6 +320,8 @@ def _model_fetch_command(args: argparse.Namespace) -> str:
             command += ["--revision", args.revision]
     if args.cache_dir:
         command += ["--cache-dir", args.cache_dir]
+    if getattr(args, "refresh", False):  # without it, a retry would accept the old pin and look like a refresh
+        command.append("--refresh")
     return shlex.join(command)
 
 
