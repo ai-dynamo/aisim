@@ -239,6 +239,11 @@ impl RadixCache {
         Some(nodes)
     }
 
+    /// A completed host copy, with no backup in flight.
+    pub(crate) fn host_backup_resident(&self, node: NodeId) -> bool {
+        self.host_backup(node) == Some(HostBackup::Resident)
+    }
+
     pub(crate) fn host_backup(&self, node: NodeId) -> Option<HostBackup> {
         self.hicache.as_ref()?.nodes.get(&node)?.backup
     }

@@ -139,14 +139,18 @@ pipeline parallelism must be one. It works with MTP and with [HiCache](#sglang-h
 
 ```yaml
 engine:
+  backend: sglang
   workers:
     aggregated:
       kv_cache:
         block_size: 64
+        hicache:                     # optional
+          num_host_blocks: 140274
+          write_policy: write_back
         mamba_cache:
           max_states: 320            # the deployment's effective max_mamba_cache_size
           strategy: extra_buffer_lazy
-          max_host_states: 1227      # required with hicache
+          max_host_states: 1227      # with hicache only: its host state slots
 ```
 
 | Field under `mamba_cache` | Default | Meaning |
@@ -154,7 +158,7 @@ engine:
 | `max_states` | Required | State slots per attention-DP rank: the deployment's effective `max_mamba_cache_size`, which SGLang logs at startup (`Mamba Cache is allocated. max_mamba_cache_size: N`). Running requests, waiting copies and cached states share it. |
 | `prefill_checkpoint_interval` | `64` | Prefill checkpoint grid in tokens: SGLang's lcm of the Mamba chunk (64) and the page. A multiple of `block_size`. |
 | `decode_checkpoint_interval` | `256` | SGLang `--mamba-track-interval`. A multiple of `prefill_checkpoint_interval`. |
-| `strategy` | `extra_buffer` | SGLang `--mamba-radix-cache-strategy`: `extra_buffer` or `extra_buffer_lazy`. |
+| `strategy` | `extra_buffer` | SGLang `--mamba-radix-cache-strategy`: `extra_buffer` or `extra_buffer_lazy`. `extra_buffer` assumes overlap scheduling, SGLang's default; see [the state pool](#sglang-hybrid-prefix-states). |
 | `max_states_per_path` | Unset (no cap) | SGLang `--mamba-max-states-per-path`. Positive. |
 | `max_host_states` | Unset | State slots of the HiCache host Mamba pool (`Allocating ... hierarchical Mamba cache (N state slots)`). Required with `hicache`, rejected without it. |
 
@@ -177,7 +181,9 @@ A finished request donates its last tracked state; with none tracked since its
 last publication it donates nothing.
 
 **The state pool.** A running request holds three slots with `extra_buffer` and
-two with `extra_buffer_lazy`. A request whose match ends on a state takes one
+two with `extra_buffer_lazy`. The three are SGLang's count with overlap
+scheduling, its default. A deployment launched with `--disable-overlap-schedule`
+holds two with `extra_buffer`, which this option cannot express. A request whose match ends on a state takes one
 private copy at matching and keeps it across admission retries. Each cached
 state holds one slot. When a request, a copy or a prefill checkpoint needs a
 slot and none is free, the least recently used state that no request pins is
@@ -189,16 +195,21 @@ evicted:
   hit.
 - A leaf goes whole, KV and state, through KV eviction.
 
-KV-pressure eviction drops the state of every leaf it evicts. If no state can be
+KV-pressure eviction removes whole leaves with their states; with this option it
+never truncates a leaf, as SGLang evicts nodes whole. If no state can be
 evicted while no running request could free one, the replay stops with an
 error. With `max_states_per_path`, a new state frees the shallowest states on its
 path beyond the cap; tails, forks, leaves and pinned states stay, and so does
 their KV. With `extra_buffer_lazy`, a decode checkpoint takes a slot only if one
-is free; otherwise the request loses its tracked state.
+is free, and holds it through the decode step, so requests crossing a checkpoint
+in the same step compete for the free slots. A request that finds none loses its
+tracked state.
 
 **With HiCache.** A backup copies the node's state too, while host state slots
 last; it evicts the least recently demoted host-only state first, removing a
-host-only leaf whole. Under `write_back`, evicting an interior state first backs
+host-only leaf whole. Under write-through, a new state on a node that is already
+backed up, such as one a branch checkpoint splits from a backed-up edge, gets
+its own host copy. Under `write_back`, evicting an interior state first backs
 its node up, as SGLang does. A host copy still ends a hit after the device copy
 is gone, so a device-plus-host hit ends at the deepest node with either copy,
 and a request matching a host-only state still takes a device slot for its copy.
@@ -214,7 +225,13 @@ modeled:
 - the state refresh of LPM scoring matches;
 - the lazy strategy releasing a running request's pin on its source state when
   the pool is full;
-- SGLang's EAGLE bigram radix keys, which shift each key by one token under MTP.
+- SGLang's EAGLE bigram radix keys, which shift each key by one token under MTP;
+- `--disable-overlap-schedule`, under which an `extra_buffer` request holds two
+  slots, not three;
+- under MTP, the lazy strategy taking its decode tracking slot whenever its draft
+  window can reach a checkpoint, not only when it crosses one;
+- a backup that finds no host state slot to free: it proceeds without the state,
+  where SGLang's backup fails.
 
 The [historical Qwen diagnostic receipt](../../../benchmarks/evidence/sglang-mamba-cache/README.md)
 records an earlier non-speculative version of this option. It does not qualify
