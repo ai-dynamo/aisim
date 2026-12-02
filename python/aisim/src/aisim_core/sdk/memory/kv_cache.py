@@ -112,6 +112,7 @@ from aisim_core.sdk.models.helpers import (
     _apply_model_quant_defaults,
     _infer_quant_modes_from_raw_config,
     check_is_moe,
+    dense_gemma4_moe_ep_error,
     resolve_sglang_mla_compute,
     resolve_trtllm_mla_compute,
     validate_dense_gemma4_moe_ep,
@@ -1357,14 +1358,84 @@ def _raw_decoder_expert_count(decoder: dict) -> int | None:
     return defaults[2] if defaults is not None else None
 
 
-def _raw_config_declares_routed_experts(model_path: str) -> bool:
+def _raw_config_selects_dense_vllm_decoder(
+    raw_config: dict[str, Any],
+    decoder: dict[str, Any],
+    key: str | None,
+    *,
+    backend: str,
+    backend_version: str | None,
+) -> bool:
+    """Whether the fallback's selected vLLM decoder ignores the expert keys.
+
+    ``NaiveKVCacheEstimator`` drops MLA, indexer and expert dimensions once the
+    serving wrapper selects one of the dense vLLM decoders. A leftover
+    ``num_experts`` in a flat Llama checkpoint therefore must not make the raw
+    probe classify the request as routed: the fallback prices that checkpoint as
+    the dense decoder it selects. A conflicting architecture keeps the experts,
+    exactly as the fallback does.
+    """
+    if backend != "vllm":
+        return False
+    architectures = raw_config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    elif not isinstance(architectures, (list, tuple)):
+        architectures = ()
+    architecture = architectures[0] if architectures and isinstance(architectures[0], str) else None
+    model_type = raw_config.get("model_type")
+    parent_type = model_type if isinstance(model_type, str) else _TEXT_CONFIG_DEFAULTS.get(architecture, (None,))[0]
+    try:
+        if key is None:
+            if not _uses_bare_decoder(raw_config, backend, backend_version):
+                return False
+            raw_decoder = dict(raw_config)
+            _, selected = _select_text_decoder(raw_decoder, None, architecture, parent_type, backend, backend_version)
+            resolved = selected is not None and (
+                not architecture or selected == (raw_decoder.get("architectures") or [None])[0]
+            )
+        else:
+            raw_decoder = inherit_decoder_precision(raw_config, decoder)[0]
+            if key == "text_config" and parent_type in _TEXT_DEFAULTS_BY_MODEL_TYPE:
+                raw_decoder.setdefault("model_type", _TEXT_DEFAULTS_BY_MODEL_TYPE[parent_type])
+            text_only = False
+            if architectures:
+                _, _, native_text = wrapper_runtime(
+                    list(architectures),
+                    backend_version,
+                    raw_config.get("auto_map"),
+                    _TEXT_ONLY_DECODERS,
+                )
+                architecture = native_text or select_wrapper_architecture(
+                    list(architectures),
+                    backend_version,
+                    raw_config.get("auto_map"),
+                    _TEXT_WRAPPERS if key == "text_config" else set(),
+                )
+                text_only = native_text is not None
+            _, selected = _select_text_decoder(
+                raw_decoder, None if text_only else key, architecture, parent_type, backend, backend_version
+            )
+            resolved = text_only or (key == "text_config" and architecture in _TEXT_WRAPPERS)
+    except Exception:
+        # Let the raw declaration decide when the fallback's selection itself
+        # cannot be reproduced; the fallback will report that config failure.
+        return False
+    return bool(resolved and selected in _VLLM_DENSE_DECODERS)
+
+
+def _raw_config_declares_routed_experts(
+    model_path: str, *, backend: str = "vllm", backend_version: str | None = None
+) -> bool:
     """Whether the checkpoint's own config declares routed experts.
 
     Only used when the config parser refuses the architecture. The checkpoint is
     then outside AIC's model registry, but the raw declaration still says
     whether it routes experts, and that is what the naive fallback prices
-    (``NaiveKVCacheEstimator`` reads the same keys). Unreadable metadata returns
-    ``False``, preserving the historical fallback path.
+    (``NaiveKVCacheEstimator`` reads the same keys). A decoder the fallback
+    selects as dense ignores leftover expert keys, so this probe does too.
+    Unreadable metadata returns ``False``, preserving the historical fallback
+    path.
 
     The key set, positive-integer rule and per-constructor expert default mirror
     the fallback's geometry read so the width gate classifies a checkpoint
@@ -1380,10 +1451,16 @@ def _raw_config_declares_routed_experts(model_path: str) -> bool:
     decoder = raw_config.get(nested) if nested is not None else None
     if not isinstance(decoder, dict):
         decoder = raw_config
+    if _raw_config_selects_dense_vllm_decoder(
+        raw_config, decoder, nested, backend=backend, backend_version=backend_version
+    ):
+        return False
     return _raw_decoder_expert_count(decoder) is not None
 
 
-def _classify_checkpoint_moe(model_path: str) -> tuple[bool, bool]:
+def _classify_checkpoint_moe(
+    model_path: str, *, backend: str = "vllm", backend_version: str | None = None
+) -> tuple[bool, bool]:
     """Return ``(is_routed_moe, architecture_supported)`` for a checkpoint.
 
     ``check_is_moe`` reads the cached checkpoint metadata. A checkpoint whose
@@ -1403,12 +1480,12 @@ def _classify_checkpoint_moe(model_path: str) -> tuple[bool, bool]:
     except InvalidEngineConfigurationError:
         raise
     except Exception:
-        return _raw_config_declares_routed_experts(model_path), False
+        return _raw_config_declares_routed_experts(model_path, backend=backend, backend_version=backend_version), False
 
 
-def _model_is_moe(model_path: str) -> bool:
+def _model_is_moe(model_path: str, *, backend: str = "vllm", backend_version: str | None = None) -> bool:
     """Whether a checkpoint routes experts, including outside the model registry."""
-    return _classify_checkpoint_moe(model_path)[0]
+    return _classify_checkpoint_moe(model_path, backend=backend, backend_version=backend_version)[0]
 
 
 def _checkpoint_config_is_local(model_path: str) -> bool:
@@ -1634,7 +1711,9 @@ class KVCacheEstimator:
         # Resolve the MoE widths after the dense diagnostic above: a dense
         # checkpoint with explicit expert parallelism must hear that rule, not a
         # width-inference error about dims it never reads.
-        is_moe, architecture_supported = _classify_checkpoint_moe(model_path)
+        is_moe, architecture_supported = _classify_checkpoint_moe(
+            model_path, backend=backend, backend_version=backend_version
+        )
         resolved_moe_tp, resolved_moe_ep = _resolve_moe_dimensions(
             is_moe=is_moe,
             tp_size=tp_size,
@@ -4416,7 +4495,7 @@ def estimate_kv_cache(
         fallback_moe_tp, fallback_moe_ep = _resolve_moe_dimensions(
             # With no offline config, from_model_path below reports the missing
             # metadata. Do not download it just to classify the fallback layout.
-            is_moe=_model_is_moe(model_path) if can_read_config else False,
+            is_moe=(_model_is_moe(model_path, backend=backend, backend_version=version) if can_read_config else False),
             tp_size=int(tp_size),
             attention_dp_size=int(attention_dp_size),
             cp_size=int(cp_size),
@@ -4466,6 +4545,18 @@ def estimate_kv_cache(
         if model_class is not None or naive._selected_decoder is not None:
             naive._validate_attention_tp()
         experts = naive.geometry.get("num_experts") if naive.geometry.get("num_routed_layers", 1) else 0
+        if (
+            not experts
+            and moe_ep_size not in (None, 1)
+            and (
+                naive.architecture == "Gemma4ForConditionalGeneration"
+                or (naive._selected_decoder or {}).get("model_type") == "gemma4_text"
+            )
+        ):
+            # The metadata the fallback just priced is authoritative. Both
+            # earlier ``validate_dense_gemma4_moe_ep`` reads may have failed
+            # transiently, so apply the rule to the loaded geometry as well.
+            raise dense_gemma4_moe_ep_error(moe_ep_size) from exc
         if experts and (moe_tp_size is not None or moe_ep_size is not None):
             ranks = build_model_config(
                 tp_size=tp_size,
@@ -4475,7 +4566,12 @@ def estimate_kv_cache(
                 moe_tp_size=moe_tp_size,
                 moe_ep_size=moe_ep_size,
             )
-            naive.moe_tp_size, naive.moe_ep_size = ranks.resolve_moe_parallelism()
+            try:
+                naive.moe_tp_size, naive.moe_ep_size = ranks.resolve_moe_parallelism()
+            except (ValueError, TypeError, KeyError) as error:
+                # Match the native gate: a routed layout the engine rejects is a
+                # terminal configuration error, not a fallback-eligible miss.
+                raise InvalidEngineConfigurationError(str(error)) from error
             # vLLM distributes the remainder one expert at a time over the first EP ranks.
             if experts < naive.moe_ep_size or (backend != "vllm" and experts % naive.moe_ep_size):
                 raise ValueError(
