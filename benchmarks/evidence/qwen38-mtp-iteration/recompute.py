@@ -25,7 +25,7 @@ N_MIN = 5
 CLOSE_PCT = 5.0
 FPM_MIN_STEPS = 50
 TYPES = ("sampling", "commit", "other")
-# One-bucket cells: per-request parts from the measured cell with the same GDN commit lane and sampling path.
+# One-bucket cells: "per-request part from B300 (same SM103 kernels)", the B300 row of the same TP/EP size.
 BORROW = {("gb300", 1, 1): ("b300_sxm", 1, 1), ("gb300", 4, 4): ("b300_sxm", 4, 4)}
 
 
