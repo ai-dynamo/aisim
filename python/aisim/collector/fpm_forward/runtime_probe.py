@@ -764,6 +764,17 @@ export PYTHONPATH="/tmp/fpm-bench/runtime-instrumentation:/tmp/fpm-bench${{PYTHO
     return [archive, context_path, Path(__file__).parent / "runtime" / INSTRUMENTATION_LOADER]
 
 
+def _native_observation(path):
+    if path.suffix == ".json":
+        try:
+            record = json.loads(path.read_text())
+        except (ValueError, UnicodeError):
+            return None
+        if isinstance(record, dict) and record.get("schema_version") == "aisimulate-runtime-observation/v1":
+            return record
+    return None
+
+
 def observation_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any]]:
     artifacts = []
     for directory in (phase_dir, phase_dir / "raw", phase_dir / "logs"):
@@ -775,14 +786,7 @@ def observation_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any]]:
                 continue
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise ValueError("runtime artifacts must be regular files within the probe output")
-            kind = "runtime-artifact"
-            if path.suffix == ".json":
-                try:
-                    payload = json.loads(path.read_text())
-                except (ValueError, UnicodeError):
-                    payload = None
-                if isinstance(payload, dict) and payload.get("schema_version") == "aisimulate-runtime-observation/v1":
-                    kind = "observation"
+            kind = "observation" if _native_observation(path) is not None else "runtime-artifact"
             artifacts.append({"path": str(path.relative_to(root)), "kind": kind, **runner._file_metadata(path)})
     return artifacts
 
@@ -816,6 +820,39 @@ def _read_probe_artifact(root, reference):
     )
 
 
+def _require_observation_owner(record, context):
+    if record.get("schema_version") != "aisimulate-runtime-observation/v1" or any(
+        record.get(key) != context[key] for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
+    ):
+        raise _MismatchedProbeContext(
+            "collected phase requires a verified retained observation from its original private delivery and attempt"
+        )
+
+
+def _verify_recovery_observation_owners(root, phase, phase_dir, source, runtime_dir):
+    """Check available envelopes before teardown, even when rank collection was incomplete."""
+    context = _read_probe_artifact(root, phase["launch_manifest"])
+    for key in ("artifacts", "recovery_artifacts"):
+        for reference in phase.get(key, []):
+            if reference["kind"] == "observation":
+                _require_observation_owner(_read_probe_artifact(root, reference), context)
+
+    # The Slurm runtime mount also contains staged inputs. Check the same
+    # worker-produced files that diagnostic publication would preserve.
+    for directory in (phase_dir, source, runtime_dir):
+        if directory is None:
+            continue
+        patterns = ("**/*.json",) if directory == runtime_dir else ("*.json", "raw/**/*.json", "logs/**/*.json")
+        for pattern in patterns:
+            for path in directory.glob(pattern):
+                if directory == runtime_dir and (directory.parent / path.relative_to(directory)).exists():
+                    continue
+                if path.is_symlink() or not path.resolve().is_relative_to(directory):
+                    raise ValueError("runtime observations must be regular files in their original delivery")
+                if path.is_file() and (record := _native_observation(path)) is not None:
+                    _require_observation_owner(record, context)
+
+
 def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None) -> str | None:
     """Return definitive capture errors; I/O, digest and ownership failures must propagate."""
     from .runtime_observations import expected_ranks, observation_rank
@@ -836,14 +873,7 @@ def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None)
         if reference.get("kind") != "observation":
             continue
         record = _read_probe_artifact(root, reference)
-        if record.get("schema_version") != "aisimulate-runtime-observation/v1" or any(
-            record.get(key) != context[key]
-            for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
-        ):
-            raise _MismatchedProbeContext(
-                "collected phase requires a verified retained observation from its original private delivery "
-                "and attempt"
-            )
+        _require_observation_owner(record, context)
         try:
             rank = observation_rank(record, topology)
         except ValueError as error:
@@ -1048,8 +1078,11 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
             resource.output_dir = delivery / "diagnostics" if delivery is not None else Path(temporary)
             resource.output_dir.mkdir(parents=True, exist_ok=True)
             resource._private_values = ()
-            if delivery is not None and plan.options.executor == "slurm":
-                resource.runtime_dir = delivery / "slurm-runtime"
+            runtime_dir = (
+                delivery / "slurm-runtime" if delivery is not None and plan.options.executor == "slurm" else None
+            )
+            if runtime_dir is not None:
+                resource.runtime_dir = runtime_dir
 
             def publish():
                 _publish_probe_diagnostics(
@@ -1065,16 +1098,17 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                         },
                     ),
                     campaign_root=root,
-                    runtime_dir=resource.runtime_dir
-                    if delivery is not None and plan.options.executor == "slurm"
-                    else None,
+                    runtime_dir=runtime_dir,
                 )
 
+            completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
+            if not (
+                delivery is not None and plan.options.executor == "kubernetes" and phase.get("collection_succeeded")
+            ):
+                runner._salvage_artifacts(resource, cell.cell_id)
+            if completed:
+                _verify_recovery_observation_owners(root, phase, phase_dir, resource.output_dir, runtime_dir)
             try:
-                if not (
-                    delivery is not None and plan.options.executor == "kubernetes" and phase.get("collection_succeeded")
-                ):
-                    runner._salvage_artifacts(resource, cell.cell_id)
                 if plan.options.executor == "kubernetes":
                     # Once the pod is gone this is the only copy. Publish the
                     # sanitized bytes before teardown, even on repeated resume.
@@ -1083,7 +1117,6 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
             finally:
                 if plan.options.executor == "slurm":
                     publish()
-            completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
             phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
             if completed and not rejected:
                 phase["artifacts"] = phase["recovery_artifacts"]

@@ -2978,6 +2978,77 @@ def test_completed_probe_rechecks_saved_attempt_and_rank_ownership(tmp_path, mon
         assert executions == [("tp2", "prefill")] * 2
 
 
+@pytest.mark.parametrize(
+    ("executor", "source"),
+    [
+        ("kubernetes", "private"),
+        ("slurm", "private"),
+        ("kubernetes", "public"),
+        ("slurm", "runtime"),
+        ("kubernetes", "archive"),
+    ],
+)
+def test_pending_probe_checks_available_observation_ownership_before_teardown(tmp_path, monkeypatch, executor, source):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    if executor == "kubernetes":
+        launch["deployment"] = {"executor": executor, "image": launch["deployment"]["image"]}
+    executions, cleanups = [], []
+
+    class Tracked(_SyntheticExecutor):
+        def cleanup(self):
+            cleanups.append(self.cell_dir)
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Tracked(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
+    output = tmp_path / "probe"
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    with monkeypatch.context() as scoped:
+
+        def unavailable(*args, **kwargs):
+            raise OSError("storage unavailable")
+
+        scoped.setattr(runtime_probe, "_publish_probe_diagnostics", unavailable)
+        first = runtime_probe.probe_runtime({"tp4": launch}, **kwargs)["configurations"]["tp4"]
+    assert first["phases"]["prefill"]["status"] == "publication_pending"
+    receipt = next(output.glob("attempts/*/*/*/" + private_inputs.RECEIPT))
+    phase_dir = receipt.parent
+    delivery = private_inputs.private_delivery_path(phase_dir)
+    native = next((delivery / "diagnostics/raw").rglob("synthetic-observation.json"))
+    record = json.loads(native.read_bytes())
+    pending = output / "observations.json"
+    if source == "public":
+        native = phase_dir / "raw/extra-observation.json"
+    elif source == "runtime":
+        native = delivery / "slurm-runtime/worker/results/extra-observation.json"
+    elif source == "archive":
+        native = phase_dir / "evidence-original/extra-observation.json"
+    native.parent.mkdir(parents=True, exist_ok=True)
+    native.write_text(json.dumps({**record, "attempt_id": "a" * 32}))
+    if source == "archive":
+        index = json.loads(pending.read_bytes())
+        phase = index["configurations"]["tp4"]["attempts"][0]["phases"]["prefill"]
+        phase["artifacts"] = [
+            {"kind": "observation", "path": str(native.relative_to(output)), **runner._file_metadata(native)}
+        ]
+        pending.write_text(json.dumps(index))
+    before = pending.read_bytes()
+    cleanups.clear()
+    resumed = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["configurations"]["tp4"]
+    assert resumed["status"] == "failed" and "original private delivery" in str(resumed["diagnostics"])
+    assert not cleanups and len(executions) == 1
+    assert receipt.exists() and native.exists() and pending.read_bytes() == before
+
+    # A correctly owned but unresolved capture can release its worker and start a replacement.
+    if source == "private":
+        native.write_text(json.dumps({**record, "unresolved_fields": ["cache"]}))
+        resumed = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["configurations"]["tp4"]
+        assert resumed["status"] == "completed" and resumed["attempt_id"] != first["attempt_id"]
+        assert phase_dir in cleanups and len(executions) == 2
+
+
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
 @pytest.mark.parametrize("retained", ["missing", "other_attempt"])
 def test_unavailable_probe_delivery_requires_a_matching_retained_observation(tmp_path, monkeypatch, executor, retained):
