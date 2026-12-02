@@ -275,8 +275,12 @@ measured on serving, which already fuses at up to 1024 tokens.
 The switch reads the token count the step is priced at, which can differ
 from the forward's:
 
-- A mixed step switches on its prefill and decode tokens together, the
-  forward's total.
+- A composed mixed step switches on its combined token count, prefill plus
+  `gen x (nextn + 1)` verify tokens. That is an approximation: with MTP, SGLang
+  runs the prefill and the verify as separate forwards, each with its own
+  switch. When the prefill is at most 1024 tokens but the combined count is
+  above, AISim prices both parts unfused; the error is at most about 0.17 ms
+  per step on B200 TP2.
 - A prefill-only step of `n` requests from forward-pass metrics is priced at
   `n x floor(tokens / n)` tokens (the per-request mean, as for every model), so
   up to `n - 1` tokens above 1024 still take the fused GEMM. Three requests
@@ -289,8 +293,8 @@ above `in_proj_qkvz` alone, and near 1024 tokens at 0.75-0.91 of the two
 separate GEMMs, where SGLang's switch implies about 1. Every prediction
 therefore steps up at 1025 tokens: on B200 TP2 this operation is 1.12 ms per
 forward at 1024 tokens, where the two GEMMs would be 1.29 ms, and 1.37 ms at
-1025 tokens. The exact merged widths are being added to the collector's
-`Qwen4ExpForConditionalGeneration` GEMM row.
+1025 tokens. The exact merged widths are in the collector's
+`Qwen4ExpForConditionalGeneration` GEMM row (#1073) but not yet collected.
 
 ## GDN verification
 
