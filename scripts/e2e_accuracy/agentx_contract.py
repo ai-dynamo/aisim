@@ -845,11 +845,14 @@ def validate_warmup(run, value):
     if not isinstance(value, dict) or set(value) != expected_keys or value["rule"] != "W1":
         raise ValueError("Invalid warm-up exclusion")
     requests = value["requests"]
+    # The counters are exact integers: a float (2.0) or a boolean (True for one) must not pass an equality check.
     if (
         not isinstance(requests, list)
         or not requests
         or any(type(n) is not int or not 1 <= n <= len(run["pairs"]) for n in requests)
         or requests != sorted(set(requests))
+        or type(value["excluded"]) is not int
+        or type(value["excluded_matched"]) is not int
         or value["excluded"] != len(requests)
         or not finite(value["window_s"])
         or value["window_s"] < 0
@@ -865,7 +868,9 @@ def validate_warmup(run, value):
         item = value[metric]
         if not isinstance(item, dict) or set(item) != {"n", "excluded", "e2e", "e2e_se", "quantile", "quantile_se"}:
             raise ValueError("Invalid warm-up request metric")
-        if any(not _number(item[k], optional=True) for k in ("e2e_se", "quantile_se")):
+        if any(type(item[k]) is not int for k in ("n", "excluded")):
+            raise ValueError("Invalid warm-up request metric counter")
+        if any(not _number(item[k], optional=True) for k in ("e2e", "quantile", "e2e_se", "quantile_se")):
             raise ValueError("Invalid warm-up request metric standard error")
         if {k: item[k] for k in ("n", "excluded", "e2e", "quantile")} != point_metrics(kept, metric):
             raise ValueError("Warm-up metrics do not reconcile with the published pairs")

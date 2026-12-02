@@ -519,15 +519,15 @@ def test_learned_models_retrain_every_evaluation(tmp_path, monkeypatch):
     assert len(trained) == 2 and json.loads(output.read_text()) == {"wheel": 2}
 
 
-def warmup_observations(count=400):
-    """Two cold-start requests (TTFT 9 s and 8 s) issued at 0 and 50 ms, then steady requests every second."""
+def warmup_observations(count=400, cold_requests=2):
+    """Cold-start requests (TTFT 9 s and 8 s) issued at 0 and 50 ms, then steady requests every second."""
     rows = []
     for i in range(count):
-        cold = i < 2
+        cold = i < cold_requests
         rows.append(
             observation(
                 f"r{i}",
-                start_ms=(0, 50)[i] if cold else 10_000 + 1000 * (i - 2),
+                start_ms=(0, 50)[i] if cold else 10_000 + 1000 * (i - cold_requests),
                 ttft_ms=(9000.0, 8000.0)[i] if cold else 100.0,
                 tpot_ms=10.0,
             )
@@ -638,8 +638,8 @@ def test_warmup_counts_an_unmatched_exclusion_but_not_as_matched():
     assert block["ttft_ms"]["n"] == 398
 
 
-def warmup_published(**changes):
-    rows = warmup_observations()
+def warmup_published(cold_requests=2, **changes):
+    rows = warmup_observations(cold_requests=cold_requests)
     scores = score(rows, warmup_predictions(rows), "successful_profile_span")
     run = published(**scores, measured_requests=len(rows), **changes)
     run["accuracy_metrics"]["warmup"] = warmup_metrics(run["pairs"], warmup_requests(rows, run["pairs"], run["lanes"]))
@@ -664,6 +664,14 @@ def test_published_warmup_metrics_reconcile_with_pairs_and_v1():
         lambda r: r["accuracy_metrics"]["warmup"].update(requests=[1, 401]),
         lambda r: r["accuracy_metrics"]["warmup"].update(excluded_matched=1),
         lambda r: r["accuracy_metrics"]["warmup"].update(excluded=3),
+        # Counters are exact integers: 2.0 equals 2 but is refused.
+        lambda r: r["accuracy_metrics"]["warmup"].update(excluded=2.0),
+        lambda r: r["accuracy_metrics"]["warmup"].update(excluded_matched=2.0),
+        lambda r: r["accuracy_metrics"]["warmup"]["ttft_ms"].update(
+            n=r["accuracy_metrics"]["warmup"]["ttft_ms"]["n"] * 1.0
+        ),
+        lambda r: r["accuracy_metrics"]["warmup"]["tpot_ms"].update(excluded=0.0),
+        lambda r: r["accuracy_metrics"]["warmup"]["tpot_ms"].update(excluded=False),
         lambda r: r["accuracy_metrics"]["warmup"]["ttft_ms"].update(e2e=1.0),
         lambda r: r["accuracy_metrics"]["warmup"]["tpot_ms"].update(n=5),
         lambda r: r["accuracy_metrics"]["warmup"].update(extra=1),
@@ -674,6 +682,21 @@ def test_published_warmup_metrics_reconcile_with_pairs_and_v1():
         change(broken)
         with pytest.raises(ValueError):
             validate_result(broken)
+
+
+def test_published_warmup_counters_reject_booleans_where_the_expected_count_is_one():
+    run = warmup_published(cold_requests=1)
+    assert (
+        run["accuracy_metrics"]["warmup"]["excluded"] == 1
+        and run["accuracy_metrics"]["warmup"]["excluded_matched"] == 1
+    )
+    validate_result(run)
+    for key in ("excluded", "excluded_matched"):
+        for bad in (True, 1.0):
+            broken = json.loads(json.dumps(run))
+            broken["accuracy_metrics"]["warmup"][key] = bad
+            with pytest.raises(ValueError):
+                validate_result(broken)
 
 
 def test_unavailable_runs_cannot_publish_warmup_metrics():

@@ -1199,11 +1199,13 @@ test("AgentX shows rule W1 beside the official metrics, only over the runs that 
   const rows = html.split("<tr data-w1-entry>").slice(1);
   assert.equal(rows.length, 5);
   const [m1, m2, m3, escaped, h200] = rows;
-  assert.match(m1, /15\.0% → 16\.3%/);
-  assert.match(m1, /40\.0% → 25\.0%/);
+  assert.match(m1, /15\.0% → 16\.3%<small>2 of 3 runs<\/small>/);
+  assert.match(m1, /40\.0% → 25\.0%<small>2 of 3 runs<\/small>/);
   assert.match(m1, /4 requests<small>2 of 3 runs<\/small>/);
   // W1 unavailable for a current run is not labelled historical; a result without the key is.
   assert.match(m2, /Unavailable/);
+  // The reason names the non-completed run as well as the measurement-quality causes: a failed replay publishes no W1.
+  assert.match(m2, /the run did not complete, no issue times, or more exclusions than V1 allows/);
   assert.doesNotMatch(m2, /historical result/);
   assert.match(m3, /Not computed<\/span><small>historical result/);
   // Published model names are escaped, and entries that differ by hardware are told apart.
@@ -1216,7 +1218,12 @@ test("AgentX shows rule W1 beside the official metrics, only over the runs that 
   const point = vm.runInContext("window.AgentX.metricsTable(runs.slice(0,2))", context);
   assert.match(point, /data-metric="w1-excluded"[^>]*><th scope="row">Warm-up requests excluded \(rule W1\)<\/th><td>4<\/td>/);
   assert.match(point, /data-metric="w1-e2e-ttft_ms"[^>]*>.*40\.00% → 25\.00%/);
-  assert.match(vm.runInContext("window.AgentX.metricsTable(runs.slice(3,4))", context), /Unavailable: no issue times/);
+  assert.match(point, /warm-up requests excluded: 4 · 2 of 2 runs/);
+  // A cell that averages fewer runs than the entry has says so: the null TTFT e2e of one run drops that run from that cell only.
+  const partialTable = vm.runInContext("window.AgentX.warmupTable(partial)", context);
+  assert.match(partialTable, /30\.0% → 20\.0%<small>1 of 2 runs<\/small>/);
+  assert.match(partialTable, /15\.0% → 16\.3%<small>2 of 2 runs<\/small>/);
+  assert.match(vm.runInContext("window.AgentX.metricsTable(runs.slice(3,4))", context), /Unavailable: the run did not complete, no issue times/);
   assert.ok(!vm.runInContext("window.AgentX.metricsTable(runs.slice(4,5))", context).includes("w1-"));
 });
 
