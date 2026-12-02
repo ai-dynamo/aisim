@@ -183,6 +183,9 @@ pub(crate) struct SglangArgs {
     pub scheduler_recv_interval: Option<usize>,
     pub vlm_cache_bytes: Option<u64>,
     pub host_loop: bool,
+    /// `overlap_output_release`: a finished request keeps its slot and KV
+    /// until the next batch is formed.
+    pub hold_finishing_slots: bool,
     pub disaggregation_decode_enable_radix_cache: bool,
     pub num_reserved_decode_tokens: Option<usize>,
     pub disaggregation_decode_extra_slots: Option<usize>,

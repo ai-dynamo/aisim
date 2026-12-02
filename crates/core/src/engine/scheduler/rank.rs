@@ -842,6 +842,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             scheduler_recv_interval: Some(config.sglang.scheduler_recv_interval),
             vlm_cache_bytes: Some(config.sglang.vlm_cache_bytes),
             host_loop: config.sglang.host_loop,
+            hold_finishing_slots: config.sglang.overlap_output_release.is_some(),
             disaggregation_decode_enable_radix_cache: config
                 .sglang
                 .disaggregation_decode_enable_radix_cache,
@@ -1935,11 +1936,18 @@ mod tests {
     // documented behavior (v0.5.23 `scheduler.py:2061-2156`); no SGLang code
     // or test is copied.
     fn overlap_rank(overlap: Option<SglangOverlapOutputReleaseConfig>) -> SchedulerRank {
+        overlap_rank_with_slots(overlap, 8)
+    }
+
+    fn overlap_rank_with_slots(
+        overlap: Option<SglangOverlapOutputReleaseConfig>,
+        max_num_seqs: usize,
+    ) -> SchedulerRank {
         let config = EngineConfig {
             backend: Backend::Sglang,
             num_gpu_blocks: 64,
             block_size: 4,
-            max_num_seqs: 8,
+            max_num_seqs,
             max_num_batched_tokens: 64,
             sglang: crate::engine::SglangConfig {
                 chunked_prefill_size: 64,
@@ -2076,6 +2084,23 @@ mod tests {
             pending,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sglang_overlap_releases_a_last_token_before_the_prefill_its_slot_admits() {
+        // Max running 1. A prefills over 0..100 and decodes its last token over
+        // 100..110 while B waits. The loop forms the next batch before it
+        // processes A's result, so A still holds the only slot: that iteration
+        // has no batch and processes the result at once (110 + 4). B prefills
+        // from 110; releasing the slot one pass early would hold A's last token
+        // behind B's whole prefill (210 + 4).
+        let [a, b] = [1, 2].map(|n| Uuid::from_u128(97_100 + n));
+        let mut rank = overlap_rank_with_slots(overlap(4.0, None, false), 1);
+        submit_at(&mut rank, a, 2, 0.0);
+        submit_at(&mut rank, b, 2, 0.0);
+        let released = run_until_drained(&mut rank, 0.0);
+        assert_eq!(token_times(&released, a), vec![104.0, 114.0]);
+        assert_eq!(token_times(&released, b), vec![214.0, 224.0]);
     }
 
     #[test]
