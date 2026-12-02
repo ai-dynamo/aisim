@@ -77,9 +77,11 @@ the H200 term, mostly mHC (H200 300-365 us per verify) and MoE (H200 155-190 us)
 | H200 TP4 | 5.9 (+5.9) | 6.1 (-6.1) | 1.1 (-0.6) |
 
 The term was added because the verify graph's framework kernels and idle are real and unpriced elsewhere: without it
-H200 is 5.5-6.1 % under. Blackwell verify is over-priced with it mainly because the GDN `in_proj_ba` projection is priced
-as its own GEMM while SGLang fuses it into `in_proj_qkvz` (153-214 us per verify); that and the inside-block bound are
-open, measured separately before either changes the constants.
+H200 is 5.5-6.1 % under. Blackwell verify was over-priced with it mainly because the GDN `in_proj_ba` projection was
+priced as its own GEMM (153-214 us per verify) while SGLang fuses it into `in_proj_qkvz`: nsys of every captured cell
+shows 36 `in_proj` + 36 `out_proj` + 1 logits GEMM per verify pass and no `in_proj_ba` kernel
+([`gdn-in-proj-fusion/`](gdn-in-proj-fusion/README.md)). That is resolved: the two projections are now priced as one
+fused BF16 GEMM up to 1024 tokens. The table above predates that change. The inside-block bound stays open.
 
 ## Files
 
@@ -92,6 +94,7 @@ open, measured separately before either changes the constants.
 | `graph_idle_split.py`, `idle/<point>.{json,txt}` | Idle split by neighbouring kernel families, largest gap kinds per batch |
 | `term_whatif.py`, `term_whatif.txt` | Seed-7 verify with and without the term |
 | `cupti/` | GB300 TP4/EP4 draft cells from an nsys-free CUPTI capture, with the GB300 TP1 calibration |
+| `gdn-in-proj-fusion/` | nsys GEMM kernel counts per verify pass and the fused `in_proj` what-if |
 
 Point IDs: 447675 B200 TP1, 447676 B200 TP2/EP1, 447622 GB300 TP1, 447134 B300 TP1, 447141 B300 TP4/EP4, 447790 H200
 TP2/EP2, 447796 H200 TP4/EP4.
