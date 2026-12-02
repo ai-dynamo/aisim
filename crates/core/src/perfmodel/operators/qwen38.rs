@@ -456,8 +456,9 @@ pub struct Qwen38MtpGraphOp {
 /// 101.0 on B300 TP4/EP4 (nsys), although its FlashInfer RMSNorm kernel is shorter
 /// (92.9 against 151.1 us). On the seed-7 pairs the measured cells move the draft
 /// extend MAPE from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias
-/// +5.65 %): the derived cells scored better on the draft phase, and the measured
-/// cells are kept for the draft extend.
+/// +5.65 %; `benchmarks/evidence/qwen38-mtp-graph/cupti/whatif_seed7.txt`, and
+/// `seed7/` there for the rescored build): the derived cells scored better on the
+/// draft phase, and the measured cells are kept for the draft extend.
 /// `(system, tp_size, draft_extend_us, draft_decode_us)`.
 type MtpGraphCell = (&'static str, u32, f64, f64);
 

@@ -84,6 +84,13 @@ shows 36 `in_proj` + 36 `out_proj` + 1 logits GEMM per verify pass and no `in_pr
 ([`gdn-in-proj-fusion/`](gdn-in-proj-fusion/README.md)). That is resolved: the two projections are now priced as one
 fused BF16 GEMM up to 1024 tokens. The table above predates that change. The inside-block bound stays open.
 
+`seed7/` scores the final build (c3340d4fb: the fused GEMM and the GB300 TP4/EP4 CUPTI cells) against 83a068333 (the
+fused GEMM only) on every held-out point (`c3340d4fb_vs_83a068333.md`, MAPE % with signed bias per cell and phase).
+`score_point.sh` and `score_all.sh` wrap the step scorer (`scripts/fpm_accuracy/score_sglang_steps.py`, scorer commit
+2cdec2be8) with the campaign's gates, `summarize.py` pools the per-point outputs per cell, and
+`447623_<build>.log` are the scorer's lines for GB300 TP4/EP4. The per-point outputs and scored pairs, the published
+step captures and the timing configs they read are kept with the campaign evidence, not here.
+
 ## Files
 
 | File | Content |
@@ -97,7 +104,8 @@ fused BF16 GEMM up to 1024 tokens. The table above predates that change. The ins
 | `cupti/` | GB300 TP4/EP4 draft cells from an nsys-free CUPTI capture, with the GB300 TP1 calibration |
 | `gdn-in-proj-fusion/` | nsys GEMM kernel counts per verify pass and the fused `in_proj` what-if |
 | `mhc-offsets/` | Known verify offsets: AISim mHC price against serving per cell, the B200 TP1 six-kernel mix |
-| `tracer/` | B200 TP1 CUPTI against nsys per batch (`tracer_bs.py`, `cupti_bs.json`, `nsys3100201_bs.json`) |
+| `seed7/` | Seed-7 scoring of the final build against 83a068333: scorer wrappers, pooled table, GB300 TP4/EP4 scorer logs |
+| `tracer/` | B200 TP1 CUPTI against nsys per batch (`tracer_bs.py`, `cupti_bs.json`, `nsys3100201_bs.json`; nsys has 2 verify passes at batch 2, CUPTI 25) |
 
 Point IDs: 447675 B200 TP1, 447676 B200 TP2/EP1, 447622 GB300 TP1, 447134 B300 TP1, 447141 B300 TP4/EP4, 447790 H200
 TP2/EP2, 447796 H200 TP4/EP4.
