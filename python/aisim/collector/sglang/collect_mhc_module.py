@@ -82,7 +82,8 @@ _ARCHITECTURE_COMPAT = {
 # A forward of L layers runs 1 read, 2L-1 seams and 1 post.
 #
 # The ops below time those same calls on serving's own HcRead/HcUpdate objects,
-# each over both per-layer sites in one CUDA graph (num_sites=2): "pre" the read,
+# each call over both per-layer sites (num_sites=2), _GRAPH_CALLS calls per CUDA
+# graph: "pre" the read,
 # "post" the post, "fused_post_pre" the seam.
 #
 # Deviation (pre and post rows, every SM): the plan collects pre and post only
@@ -422,6 +423,19 @@ def _kernel_source(layer, op: str, num_tokens: int, norm_fused: bool) -> str:
     raise ValueError(f"unsupported mHC op: {op}")
 
 
+# Calls captured back to back in one CUDA graph; a row is the replay time
+# divided by this count (helper.benchmark_with_power repeat_n). Serving runs
+# these calls inside its decode and verify graphs, between the sublayers'
+# kernels. With one call per graph, a call shorter than graph.replay()'s host
+# cost timed that cost instead: the one-call SGLang 0.5.23 rows at small token
+# counts step in multiples of about 2.1 us (4.2, 6.3, 8.4, 10.4 us on B200 and
+# B300), not with their kernels. The count applies to every token count and both
+# architectures; it changes a row only where the call was shorter than the
+# replay cost. Repeating one call reuses its inputs, which stay in L2 as they
+# did across the one-call replays.
+_GRAPH_CALLS = 32
+
+
 def _benchmark_mhc_kernel(
     *,
     device: str,
@@ -438,7 +452,7 @@ def _benchmark_mhc_kernel(
         kernel_func=timed_kernel,
         num_warmups=num_warmup,
         num_runs=num_iterations,
-        repeat_n=1,
+        repeat_n=_GRAPH_CALLS,
         allow_graph_fail=False,
         use_cuda_graph=True,
     ) as bench_result:
@@ -742,8 +756,10 @@ def _qwen4exp_kernel(attn, ffn, op: str, hyper_input, block_output):
     Deviation (mix and mix_prenormed rows at one token, SM100/103 only): the row
     includes the wait for hc_combine_gate on the gate stream, which serving overlaps
     with the attention or MoE sublayer between mix and combine; the row reads high
-    by at most that kernel's latency, and the combine rows exclude it. Retire by
-    timing the gate kernel as its own row once the consumer prices the overlap.
+    by at most that kernel's latency (3.08 us mean on B200 TP1 in serving,
+    benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/kernels_b200_tp1_bs4.txt), which
+    can be about half the row, and the combine rows exclude it. Retire by timing
+    the gate kernel as its own row once the consumer prices the overlap.
     """
     gate_stream = attn._gate_stream
     mix_forks_gate = gate_stream is not None and hyper_input.shape[0] == 1 and hyper_input.dtype == torch.bfloat16
