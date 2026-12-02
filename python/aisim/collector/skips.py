@@ -464,12 +464,13 @@ SKIPS: list[dict] = [
     # 78-88; is_sm100 is capability major 10), so every FP8-indexer case of the
     # Qwen3.8-Flash-Next module op fails at its module build there.
     {"backend": "sglang", "op": "qwen38_module", "indexer_dtype": "fp8_e4m3", "sm": [80, 86, 89, 120]},
-    # The Qwen3.8-Flash-Next QSA verify mode (collect_qwen38_module, phase verify) is not
-    # validated on a GPU: its two re-smokes did not pass their pass rules, written before
-    # each run, which leaves the rows' absolute level unresolved, and the consumer skips
-    # verify rows (perf_database/qwen38.rs). A full collection would spend about 1 GPU-h
-    # per SM on them. Source: benchmarks/evidence/qwen38-qsa-verify-smoke/README.md.
-    # Removing this entry takes a new approval, after a smoke passes.
+    # Nothing reads the Qwen3.8-Flash-Next QSA verify rows (collect_qwen38_module, phase
+    # verify): the Rust qwen38 loader reads and skips them (perf_database/qwen38.rs), so
+    # a full collection would spend about 1 GPU-h per SM on rows no prediction uses.
+    # Their two re-smokes also failed pass rules written before each run
+    # (benchmarks/evidence/qwen38-qsa-verify-smoke/README.md). Delete this entry only
+    # when both hold: a smoke, run from a branch commit without it, passes, and a
+    # consumer reads verify rows.
     {"backend": "sglang", "op": "qwen38_module", "phase": "verify"},
     # TRT-LLM's and vLLM's GDN run functions take no SSM state dtype and run the
     # float32 state (op_plans._gdn_rows_without_state_dtype), so a bfloat16-state
