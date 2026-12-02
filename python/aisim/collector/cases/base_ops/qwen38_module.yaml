@@ -6,7 +6,8 @@ op: qwen38_module
 description: >
   Shared sweeps of the Qwen3.8-Flash-Next module op (qwen38_module_perf): the QSA
   attention module (component qsa: prefill and decode; its MTP target-verify points
-  are declared, and collector/skips.py leaves them out) and the
+  are declared, and collector/skips.py leaves them out), its indexer's score kernel
+  alone (component qsa_indexer) and the
   per-layer embedding (components ple and ple_gather). Model geometry, TP shards and the PLE table dtype come from the
   model row (cases/models/Qwen4ExpForConditionalGeneration_cases.yaml,
   model_case_values.qwen38_module); collector/op_plans.py expands them.
@@ -66,6 +67,48 @@ common_case_values:
     qsa_verify_batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     qsa_verify_kv_lengths: [16384, 32768, 65536, 98304, 131072, 196608, 262144]
     qsa_verify_query_lengths: [4]
+    # QSA indexer score kernel alone (component qsa_indexer, phase generation): the
+    # TileLang decode MQA kernel of the indexer on R query rows, 4 per request as MTP
+    # target verify scores them, one request at absolute KV length L_long and the other
+    # R/4 - 1 at L_short (collector/sglang/collect_qwen38_module.py
+    # _run_qsa_indexer_point). Past the 256 -> 16 CTA switch above, the kernel's time
+    # follows the batch's longest request, which the qsa rows (every request at one
+    # length) cannot show. The point columns mean something else for this component:
+    # batch_size is R, the query rows (not requests); prefix is L_short, the length of
+    # the short requests (not a cached prefix); x is L_long, the long request's absolute
+    # KV length. L_short = L_long is the uniform batch. Each grid crosses its rows with
+    # its (L_short, L_long) pairs: the first is past the switch on every declared GPU
+    # (40 rows and up), the second a control below it (32 rows: 256 CTAs per row on
+    # H200, B200, B300 and GB300). The indexer dtype is the kernel's scoring dtype. The
+    # KV-cache dtype is serving's (B300 serves fp8_e4m3) and labels the row only: the
+    # kernel reads no KV cache.
+    qsa_indexer_kv_cache_dtypes: [fp8]
+    qsa_indexer_dtypes: [bfloat16]
+    qsa_indexer_grids:
+    - rows: [40, 48, 64, 96, 128, 192, 256, 384, 512]
+      length_pairs:
+      - [2048, 8192]
+      - [2048, 32768]
+      - [2048, 65536]
+      - [2048, 131072]
+      - [2048, 196608]
+      - [2048, 262144]
+      - [32768, 32768]
+      - [32768, 65536]
+      - [32768, 131072]
+      - [32768, 196608]
+      - [32768, 262144]
+      - [131072, 131072]
+      - [131072, 196608]
+      - [131072, 262144]
+    - rows: [32]
+      length_pairs:
+      - [2048, 8192]
+      - [2048, 32768]
+      - [2048, 65536]
+      - [2048, 131072]
+      - [2048, 196608]
+      - [2048, 262144]
     # PLE is priced token-major: a context row is one request of x new tokens,
     # a generation row is batch_size decode tokens.
     ple_context_tokens: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]

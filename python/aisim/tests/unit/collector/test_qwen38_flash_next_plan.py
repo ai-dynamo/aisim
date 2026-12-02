@@ -552,6 +552,74 @@ def test_sglang_rows_time_every_case_once_on_one_build_per_key(monkeypatch):
             assert len({x - prefix for _b, prefix, x in row_points}) == 1
 
 
+# The QSA indexer kernel grid: rows past the 256 -> 16 CTA switch crossed with the
+# (L_short, L_long) pairs, and a 32-row control below the switch at L_short 2048.
+INDEXER_ROWS = (40, 48, 64, 96, 128, 192, 256, 384, 512)
+INDEXER_LONG = (8192, 32768, 65536, 131072, 196608, 262144)
+INDEXER_PAIRS = (
+    *((2048, long) for long in INDEXER_LONG),
+    *((32768, long) for long in (32768, 65536, 131072, 196608, 262144)),
+    *((131072, long) for long in (131072, 196608, 262144)),
+)
+
+
+@pytest.mark.parametrize("sm", [89, 90, 100, 103, 120])
+def test_qsa_indexer_cases_are_the_declared_grid_and_its_control_on_every_sm(sm):
+    cases = [case for case in _module_cases(sm) if case.component == "qsa_indexer"]
+    # TP 1 (the indexer is replicated across attention TP); serving's KV-cache dtype labels the row.
+    assert {
+        (case.phase, case.role, case.tp_size, case.kv_cache_dtype, case.indexer_dtype, case.ple_table_dtype)
+        for case in cases
+    } == {("generation", "target", 1, "fp8", "bfloat16", "none")}
+    points = [(case.batch_size, case.prefix, case.x) for case in cases]
+    expected = {(rows, short, long) for rows in INDEXER_ROWS for short, long in INDEXER_PAIRS}
+    expected |= {(32, 2048, long) for long in INDEXER_LONG}
+    assert len(points) == len(set(points)) == len(expected) == 132
+    assert set(points) == expected
+
+
+@pytest.mark.parametrize("sm", [80, 86])
+def test_qsa_indexer_cases_follow_the_fp8_kv_skip_where_sglang_has_no_fp8_kv_cache(sm):
+    """The rows carry serving's FP8 KV-cache dtype as their label, so the entry that leaves
+    FP8-KV cases out on SM80/86 leaves them out too; no deployment there serves FP8 KV."""
+    assert not [case for case in _module_cases(sm) if case.component == "qsa_indexer"]
+    assert "qsa_indexer" in {case.component for case in OP_PLANS["qwen38_module"].expand()}
+
+
+def test_sglang_times_the_qsa_indexer_cases_in_one_row_shortest_requests_first():
+    (row,) = [row for row in plan("qwen38_module", "sglang", 103).rows if row[0] == "qsa_indexer"]
+    assert row[:8] == ["qsa_indexer", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
+    assert len(row[8]) == 132
+    shorts = [short for _rows, short, _long in row[8]]
+    assert shorts == sorted(shorts)
+
+
+@pytest.mark.parametrize("sm", [90, 100, 103])
+def test_qsa_indexer_declarations_leave_the_other_components_unchanged(monkeypatch, sm):
+    import collector.op_plans as op_plans
+
+    default = plan("qwen38_module", "sglang", sm)
+    declared = op_plans.get_base_common_case_values
+    monkeypatch.setattr(op_plans, "get_base_common_case_values", lambda op: {**declared(op), "qsa_indexer_grids": []})
+    without = plan("qwen38_module", "sglang", sm)
+    assert not [case for case in without.cases if case.component == "qsa_indexer"]
+    assert [case for case in default.cases if case.component != "qsa_indexer"] == without.cases
+    assert [row for row in default.rows if row[0] != "qsa_indexer"] == without.rows
+
+
+def test_a_qsa_indexer_pair_whose_short_request_is_the_longer_fails_loudly(monkeypatch):
+    import collector.op_plans as op_plans
+
+    declared = op_plans.get_base_common_case_values
+    monkeypatch.setattr(
+        op_plans,
+        "get_base_common_case_values",
+        lambda op: {**declared(op), "qsa_indexer_grids": [{"rows": [40], "length_pairs": [[8192, 2048]]}]},
+    )
+    with pytest.raises(ValueError, match="L_short <= L_long"):
+        OP_PLANS["qwen38_module"].expand()
+
+
 @pytest.mark.parametrize(
     ("sm", "dtype", "dispatches"),
     [

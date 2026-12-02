@@ -577,11 +577,17 @@ def test_a_verify_point_whose_sub_times_exceed_its_call_is_recorded_and_not_pers
         ("qsa", "verify", [[1, 16380, 16384], [1, 16381, 16384]], r"one draft width, got q_len \[3, 4\]"),
         ("qsa", "generation", [[32, 123900, 123904]], "prefix 0"),
         ("qsa", "draft_extend", [[1, 0, 4]], "unknown qwen38_module phase"),
+        ("qsa_indexer", "verify", [[40, 2048, 8192]], "generation rows"),
+        ("qsa_indexer", "generation", [[42, 2048, 8192]], "4 rows per request"),
+        ("qsa_indexer", "generation", [[40, 8192, 2048]], "L_short <= L_long"),
     ],
 )
 def test_malformed_points_are_rejected_before_the_build(monkeypatch, component, phase, points, message):
     mod, timed = _runner(monkeypatch)
-    dtypes = ("bfloat16", "bfloat16", "none") if component == "qsa" else ("none", "none", "float8_e4m3fn")
+    dtypes = {
+        "qsa": ("bfloat16", "bfloat16", "none"),
+        "qsa_indexer": ("fp8", "bfloat16", "none"),
+    }.get(component, ("none", "none", "float8_e4m3fn"))
     with pytest.raises(ValueError, match=message):
         mod.run_qwen38_module(component, phase, "target", 1, *dtypes, FP8, points, 0)
     assert "load" not in timed
@@ -622,6 +628,8 @@ def test_cli_runs_no_qsa_verify_case_while_skips_leave_them_out(monkeypatch):
         ({"phase": "context", "tp_size": 1, "kv_cache_dtype": "bfloat16", "indexer_dtype": "bfloat16"}, 4),
         ({"phase": "generation", "tp_size": 1}, 4),
         ({"component": "ple", "phase": "context"}, 3),
+        # The QSA indexer kernel grid is one row.
+        ({"component": "qsa_indexer", "phase": "generation"}, 1),
     ],
 )
 def test_a_cli_collection_hands_exactly_its_plan_rows_to_collect_py(monkeypatch, selection, rows):
@@ -984,7 +992,14 @@ def test_ple_decode_pools_hold_one_compressed_qsa_page_per_request(monkeypatch):
 
 @pytest.mark.parametrize(
     ("component", "dtypes"),
-    [("qsa", ("none", "bfloat16", "none")), ("ple", ("bfloat16", "none", "float8_e4m3fn")), ("other", ("none",) * 3)],
+    [
+        ("qsa", ("none", "bfloat16", "none")),
+        ("ple", ("bfloat16", "none", "float8_e4m3fn")),
+        ("other", ("none",) * 3),
+        # The indexer rows carry a serving KV-cache dtype as a label; their inputs are bfloat16 only.
+        ("qsa_indexer", ("none", "bfloat16", "none")),
+        ("qsa_indexer", ("fp8", "fp8_e4m3", "none")),
+    ],
 )
 def test_rows_with_another_components_dtypes_are_rejected(monkeypatch, component, dtypes):
     mod = _import_module(monkeypatch)
@@ -999,3 +1014,259 @@ def test_host_availability_counts_reclaimable_page_cache(monkeypatch, tmp_path):
     meminfo.write_text("MemTotal: 2147483648 kB\nMemFree: 131072000 kB\nMemAvailable: 2056257536 kB\n")
     monkeypatch.setattr(mod, "_PROC_MEMINFO", str(meminfo))
     assert mod._host_available_bytes() == 2056257536 * 1024
+
+
+# --- QSA indexer kernel alone (component qsa_indexer) ---------------------------------
+
+
+def test_the_indexer_layout_is_four_verify_rows_per_request_with_the_long_request_first(monkeypatch):
+    mod = _import_module(monkeypatch)
+    layout = mod._qsa_indexer_layout(CONFIG, 12, 2048, 8192)
+    # 4 indexer heads padded to the kernel's 8; 64-token pages hold 16 compressed keys.
+    assert (layout.rows, layout.query_heads, layout.head_dim, layout.compressed_page) == (12, 8, 128, 16)
+    # The graph-wide table spans the model's 262,144-token context: 65,536 compressed keys.
+    assert layout.max_pages == 4096
+    # block_topk = 2048 / 4 = 512 takes fast_topk, which scores no row of at most 512 keys.
+    assert layout.min_scored_len == 512
+    # Each request's 4 rows at L - 3 .. L tokens, compressed by 4: the long request first.
+    assert layout.context_lens == [2047, 2047, 2047, 2048] + [511, 511, 511, 512] * 2
+    # Pages from 1 in request order (8192 / 64 = 128, then 32 each), zeros past each request.
+    assert [row[:2] for row in layout.page_table[::4]] == [[1, 2], [129, 130], [161, 162]]
+    assert layout.page_table[0][127:129] == [128, 0] and layout.page_table[3] == layout.page_table[0]
+    assert {len(row) for row in layout.page_table} == {4096}
+    assert layout.pages == 193
+    with pytest.raises(ValueError, match="exceeds the model's context length"):
+        mod._qsa_indexer_layout(CONFIG, 40, 2048, 262145)
+
+
+def test_an_indexer_point_the_device_cannot_hold_is_refused_before_allocation_without_a_build(monkeypatch):
+    mod, timed = _runner(monkeypatch)
+    # 512 rows at 131,072 tokens: 128 requests' compressed keys (about 1 GiB) and the
+    # 512 x 65,536 float32 logits do not fit in 1 GiB; 40 rows at 2048 / 8192 do.
+    big = mod._qsa_indexer_bytes(mod._qsa_indexer_layout(CONFIG, 512, 131072, 262144))
+    assert 2**30 < big < 2 * 2**30
+    monkeypatch.setattr(mod.torch.cuda, "mem_get_info", lambda *_: (2**30, 80 * 2**30), raising=False)
+    monkeypatch.setattr(
+        mod,
+        "_run_qsa_indexer_point",
+        lambda _config, rows, short, long, **_kw: timed["points"].append((rows, short, long)) or (0.2, None, "k", True),
+    )
+    with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): 1/2 point\(s\) refused.*does not fit"):
+        mod.run_qwen38_module(
+            "qsa_indexer",
+            "generation",
+            "target",
+            1,
+            "fp8",
+            "bfloat16",
+            "none",
+            FP8,
+            [[512, 131072, 262144], [40, 2048, 8192]],
+            0,
+        )
+    assert timed["points"] == [(40, 2048, 8192)]
+    assert [(row["component"], row["batch_size"], row["prefix"], row["x"]) for row in timed["rows"]] == [
+        ("qsa_indexer", 40, 2048, 8192)
+    ]
+    # The kernel runs alone: no module is built.
+    assert "load" not in timed
+    with pytest.raises(ValueError, match="TP 1"):
+        mod.run_qwen38_module(
+            "qsa_indexer", "generation", "target", 2, "fp8", "bfloat16", "none", FP8, [[40, 2048, 8192]], 0
+        )
+    # Explicit points past the model's context are rejected before anything runs.
+    with pytest.raises(ValueError, match="L_long <= the model's context length 262144"):
+        mod.run_qwen38_module(
+            "qsa_indexer", "generation", "target", 1, "fp8", "bfloat16", "none", FP8, [[40, 2048, 262148]], 0
+        )
+
+
+def test_indexer_rows_carry_the_indexer_geometry_and_four_query_rows_per_request(monkeypatch):
+    mod = _import_module(monkeypatch)
+    logged = []
+    monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
+    monkeypatch.setattr(mod, "log_perf", lambda **kwargs: logged.append(kwargs) or True)
+    mod._log_row(
+        perf_filename="/tmp/qwen38_module_perf.txt",
+        model_path=FP8,
+        config=CONFIG,
+        component="qsa_indexer",
+        phase="generation",
+        role="target",
+        tp_size=1,
+        kv_cache_dtype="fp8",
+        indexer_dtype="bfloat16",
+        ple_table_dtype="none",
+        batch_size=48,
+        prefix=32768,
+        x=196608,
+        used_cuda_graph=True,
+        latency_ms=0.2201,
+        kernel_source="sglang_qsa_indexer[tilelang_qsa_mqa_decode,ctas16]",
+        device_name="GPU",
+        power_stats=None,
+    )
+    (call,) = logged
+    (row,) = call["item_list"]
+    assert list(row) == ROW_COLUMNS
+    # The indexer's geometry, no attention head counts.
+    assert [row[key] for key in ROW_COLUMNS[7:14]] == [0, 0, 0, 4, 128, 2048, 4]
+    assert (row["batch_size"], row["prefix"], row["x"], row["seq_len"]) == (48, 32768, 196608, 4)
+    # The row's latency is the kernel's own time; it carries no sub-times of a call.
+    assert (row["latency"], row["indexer_latency"], row["topk_latency"]) == ("0.2201", "", "")
+    assert call["kernel_source"].endswith(",ctas16]")
+
+
+def test_indexer_kernel_durations_are_one_decode_mqa_kernel_per_call(monkeypatch):
+    mod = _import_module(monkeypatch)
+
+    def kernel(name, dur, device=0):
+        return {"cat": "kernel", "name": name, "dur": dur, "args": {"device": device}}
+
+    events = [kernel("kernel_kernel", 220.0), kernel("kernel_kernel", 218.0), kernel("kernel_kernel", 900.0, device=1)]
+    events.append({"cat": "cuda_runtime", "name": "cudaGraphLaunch", "dur": 5.0, "args": {}})
+    assert mod._decode_mqa_kernel_durations(events, 2, 0) == pytest.approx([0.220, 0.218])
+    # Another kernel in the call (a dtype copy, a logits fill) means it did not run as serving's.
+    with pytest.raises(RuntimeError, match="2 decode MQA kernels and 3 kernels in all over 2 calls"):
+        mod._decode_mqa_kernel_durations([*events, kernel("fill_kernel", 3.0)], 2, 0)
+    # Two kernels over one call cannot be told apart.
+    with pytest.raises(RuntimeError, match="2 decode MQA kernels and 2 kernels in all over 1 calls"):
+        mod._decode_mqa_kernel_durations(events, 1, 0)
+    with pytest.raises(RuntimeError, match="recorded no CUDA kernel"):
+        mod._decode_mqa_kernel_durations(events[3:], 2, 0)
+
+
+def test_an_indexer_row_is_the_median_over_both_key_fills_and_prints_each(monkeypatch):
+    mod = _import_module(monkeypatch)
+    latency, line = mod._qsa_indexer_latency([[0.20, 0.22, 0.21], [0.23, 0.21, 0.22]], 0.25)
+    assert latency == pytest.approx(0.215)
+    assert "key fill 0 median 0.2100 ms (min 0.2000, max 0.2200, n=3)" in line
+    assert "key fill 1 median 0.2200 ms" in line
+    assert "fill 1 vs fill 0 +4.76 %" in line
+    assert "key fills agree within their spread" in line
+    # A content dependence shows as fills outside each other's spread; it is reported, not refused.
+    _latency, differing = mod._qsa_indexer_latency([[0.10, 0.11, 0.10], [0.20, 0.21, 0.20]], 0.25)
+    assert "KEY FILLS DIFFER beyond their spread" in differing
+    assert line.endswith("graph replay 0.2500 ms per call")
+    # Under another profiler (probe.trace_case, rows discarded) the row takes the replay time.
+    assert mod._qsa_indexer_latency([None, None], 0.25) == (0.25, "graph replay 0.2500 ms per call")
+
+
+def test_the_cta_recorder_reads_the_level_the_kernel_receives_and_restores_the_chooser(monkeypatch):
+    mod = _import_module(monkeypatch)
+
+    def choose(rows, _device):
+        return 16 if rows >= 37 else 256
+
+    mqa = types.SimpleNamespace(_decode_ctas_per_row=choose)
+    levels = []
+    with mod._recorded_cta_levels(mqa, levels):
+        assert mqa._decode_ctas_per_row(48, None) == 16
+    assert mqa._decode_ctas_per_row is choose
+    assert mod._ctas_label(levels) == "ctas16"
+
+
+def _fake_indexer_gpu(monkeypatch, mod, *, chooses_ctas=True):
+    """Stand-ins for torch, SGLang's mqa module, benchmark_with_power and the profiler, logging
+    each step of one qsa_indexer point in order."""
+    log = []
+
+    class Generator:
+        def __init__(self, device):
+            self.seed = None
+
+        def manual_seed(self, seed):
+            self.seed = seed
+            return self
+
+    class Tensor:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, _key):
+            return self
+
+        def normal_(self, generator):
+            log.append(("fill", self.name, generator.seed))
+            return self
+
+    def tensor(data, **_kw):
+        log.append(("table", len(data)))
+        return Tensor("table")
+
+    for name, value in {
+        "device": lambda spec: spec,
+        "Generator": Generator,
+        "zeros": lambda *_shape, **_kw: Tensor("q"),
+        "empty": lambda *_shape, **_kw: Tensor("k_cache"),
+        "tensor": tensor,
+        "bfloat16": "bfloat16",
+        "int32": "int32",
+    }.items():
+        monkeypatch.setattr(mod.torch, name, value, raising=False)
+    monkeypatch.setattr(mod.torch.cuda, "synchronize", lambda: None, raising=False)
+    monkeypatch.setattr(mod.torch.cuda, "current_device", lambda: 0, raising=False)
+
+    def qsa_mqa_decode(q, k_cache, page_table, context_lens, max_model_len, *, min_scored_len):
+        if chooses_ctas:  # TileLang path: the kernel's CTA level comes from _decode_ctas_per_row
+            mqa._decode_ctas_per_row(40, None)
+        log.append(("decode", max_model_len, min_scored_len))
+
+    mqa = types.SimpleNamespace(qsa_mqa_decode=qsa_mqa_decode, _decode_ctas_per_row=lambda rows, _device: 16)
+    package = types.ModuleType("sglang.srt.layers.attention.qsa")
+    package.mqa = mqa
+    for name in ("sglang", "sglang.srt", "sglang.srt.layers", "sglang.srt.layers.attention"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.attention.qsa", package)
+
+    @contextlib.contextmanager
+    def benchmark_with_power(**kwargs):
+        log.append(("benchmark", kwargs["use_cuda_graph"]))
+        yield {"latency_ms": 0.25, "power_stats": None, "used_cuda_graph": True}
+
+    durations = iter([[220.0, 224.0, 222.0], [221.0, 223.0, 219.0]])
+
+    def profiled(kernel_func, *, use_graph, warmups, replays):
+        kernel_func()
+        log.append(("profile", use_graph, replays))
+        return [
+            {"cat": "kernel", "name": "kernel_kernel", "dur": dur, "args": {"device": 0}} for dur in next(durations)
+        ]
+
+    monkeypatch.setattr(mod, "benchmark_with_power", benchmark_with_power)
+    monkeypatch.setattr(mod, "_profiled_kernel_events", profiled)
+    monkeypatch.setattr(mod, "_QSA_INDEXER_REPLAYS", 3)
+    return log
+
+
+def test_an_indexer_point_probes_the_cta_level_then_times_both_key_fills(monkeypatch):
+    mod = _import_module(monkeypatch)
+    log = _fake_indexer_gpu(monkeypatch, mod)
+    latency, power, source, used_graph = mod._run_qsa_indexer_point(CONFIG, 40, 2048, 8192, device="cuda:0")
+    # The query (seed 2) and the first key fill, the probe that reads the CTA level, one
+    # benchmark for power and the replay time, then one profile per key fill.
+    decode = ("decode", 65536, 512)
+    assert log == [
+        ("fill", "q", 2),
+        ("table", 40),
+        ("table", 40),
+        ("fill", "k_cache", 0),
+        decode,
+        ("benchmark", True),
+        decode,
+        ("profile", True, 3),
+        ("fill", "k_cache", 1),
+        decode,
+        ("profile", True, 3),
+    ]
+    # The median of both fills' kernel durations (us -> ms).
+    assert latency == pytest.approx(0.2215)
+    assert (power, source, used_graph) == (None, "sglang_qsa_indexer[tilelang_qsa_mqa_decode,ctas16]", True)
+
+
+def test_an_indexer_point_whose_call_runs_no_tilelang_kernel_fails_before_timing(monkeypatch):
+    mod = _import_module(monkeypatch)
+    log = _fake_indexer_gpu(monkeypatch, mod, chooses_ctas=False)
+    with pytest.raises(RuntimeError, match="ran no TileLang decode MQA kernel"):
+        mod._run_qsa_indexer_point(CONFIG, 40, 2048, 8192, device="cuda:0")
+    assert not [entry for entry in log if entry[0] in ("benchmark", "profile")]

@@ -2201,7 +2201,7 @@ def _sglang_mhc_rows(case: MhcCase, sm_version: int | None, runner: str | None) 
 
 # --- Qwen3.8-Flash-Next modules: qwen38_module (SGLang) -----------------------------
 
-_QWEN38_COMPONENTS = ("qsa", "ple", "ple_gather")
+_QWEN38_COMPONENTS = ("qsa", "qsa_indexer", "ple", "ple_gather")
 # A field a component does not have (the PLE rows' attention dtypes, the QSA rows' table dtype).
 _QWEN38_NONE = "none"
 
@@ -2209,11 +2209,13 @@ _QWEN38_NONE = "none"
 class Qwen38ModuleCase(NamedTuple):
     """One timed point of a Qwen3.8-Flash-Next module (one qwen38_module_perf row).
 
-    ``component`` is qsa, ple or ple_gather; ``role`` target. QSA context: each of
-    ``batch_size`` requests extends ``x`` new tokens over ``prefix`` cached ones; QSA
-    generation: one decode token per request at absolute KV length ``x`` (prefix 0);
+    ``component`` is qsa, qsa_indexer, ple or ple_gather; ``role`` target. QSA context:
+    each of ``batch_size`` requests extends ``x`` new tokens over ``prefix`` cached ones;
+    QSA generation: one decode token per request at absolute KV length ``x`` (prefix 0);
     QSA verify (MTP target verify): each request verifies ``x - prefix`` draft tokens
     over ``prefix`` cached ones, so its last query token attends ``x`` KV entries.
+    QSA indexer (generation): the indexer's score kernel on ``batch_size`` query rows,
+    4 per request, one request at absolute KV length ``x`` and the others at ``prefix``.
     PLE rows are token-major: context is one request of ``x`` tokens (batch 1,
     prefix 0), generation is ``batch_size`` decode tokens (x 1, prefix 0).
     """
@@ -2275,6 +2277,19 @@ def _qwen38_qsa_points(phase: str, sweep: dict, max_position: int) -> list[tuple
     ]
 
 
+def _qwen38_indexer_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
+    """The (rows, L_short, L_long) points of the QSA indexer kernel: each declared grid's
+    rows crossed with its (L_short, L_long) pairs, within the model's context."""
+    points = []
+    for grid in sweep["qsa_indexer_grids"]:
+        for short, long in grid["length_pairs"]:
+            if not int(short) <= int(long):
+                raise ValueError(f"qsa_indexer length pair {[short, long]} needs L_short <= L_long")
+            if int(long) <= max_position:
+                points += [(int(rows), int(short), int(long)) for rows in grid["rows"]]
+    return points
+
+
 def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     """Every QSA and PLE point of each Qwen4-Exp model row, one module build after another.
 
@@ -2283,6 +2298,11 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     attention TP shards and its PLE table dtype; the base sweep gives the points.
     QSA runs every phase (prefill, decode and MTP target verify) on every TP shard, KV
     dtype and indexer dtype; collector/skips.py leaves SGLang's verify cases out.
+    ``qsa_indexer`` runs TP 1 on each declared indexer dtype: the indexer is replicated
+    across attention TP (a ReplicatedLinear with unsharded heads,
+    layers/attention/qsa/qsa_indexer.py:81-87), so its score kernel's inputs are the same
+    on every rank. Its declared KV-cache dtype is serving's and only labels the row: the
+    kernel reads only the compressed index keys.
     ``ple`` runs every TP shard:
     the rank's PLE compute is replicated across attention TP, so each row times the
     same module, and the vocabulary-shard all-reduce stays out of the local-compute
@@ -2310,6 +2330,23 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
                             )
                             for point in points
                         ]
+        indexer_points = _qwen38_indexer_points(sweep, max_position)
+        for kv_dtype in sweep["qsa_indexer_kv_cache_dtypes"]:
+            for indexer_dtype in sweep["qsa_indexer_dtypes"]:
+                cases += [
+                    Qwen38ModuleCase(
+                        "qsa_indexer",
+                        "generation",
+                        "target",
+                        1,
+                        str(kv_dtype),
+                        str(indexer_dtype),
+                        _QWEN38_NONE,
+                        *point,
+                        model_path,
+                    )
+                    for point in indexer_points
+                ]
         for component, component_shards in (("ple", shards), ("ple_gather", [1])):
             for phase in ("context", "generation"):
                 points = (
@@ -2338,7 +2375,8 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
 
 def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -> list[tuple[list, tuple]]:
     """One run_qwen38_module_worker task per module build: a QSA prefill batch, every
-    point of one QSA verify draft width, or every point of a QSA decode or PLE group.
+    point of one QSA verify draft width, or every point of a QSA decode, QSA indexer or
+    PLE group (a QSA indexer row builds no module: it times the kernel alone).
 
     A verify build sizes its CUDA-graph state by its draft width (q_len tokens per
     request), so a row holds one width. A row keeps the module key, then the

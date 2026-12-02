@@ -32,6 +32,19 @@ Components and measurement boundaries:
     requests runs ``seq_len`` = q_len draft tokens over ``prefix`` = x - q_len cached
     ones, so its last query token attends ``x`` KV entries (_run_qsa_verify_point).
     collector/skips.py leaves the verify cases out of the plan; see the entry's reason.
+  * ``qsa_indexer`` (phase ``generation``): the QSA indexer's score kernel alone, the
+    TileLang decode MQA kernel (``kernel_kernel``) one ``qsa_mqa_decode`` call launches
+    (layers/attention/qsa/mqa.py:662-683, from QSAIndexer.select_decode_tokens,
+    qsa_indexer.py:538-563), on ``batch_size`` query rows laid out as MTP target verify
+    scores them: 4 rows per request, one request at absolute KV length ``x`` and the
+    others at ``prefix`` (_qsa_indexer_layout). No module is built: the kernel runs on
+    synthetic keys (deviation note at _run_qsa_indexer_point). Top-k, the indexer and
+    QKV GEMMs, KV preparation, sparse attention and metadata are outside the boundary.
+    For this component ``batch_size`` is the query rows, ``prefix`` the short requests'
+    length and ``x`` the long request's. Rows carry the indexer geometry, no attention
+    head counts, serving's KV-cache dtype as a label (the kernel reads no KV cache) and
+    ``seq_len`` 4 (query rows per request); the kernel source names the CTAs per row
+    the kernel ran with (``ctas16``, ``ctas256``).
   * ``ple``: ``Qwen4ExpPLELayer.forward`` on its consume path
     (qwen4_exp.py:1326-1436): rows already gathered to the device by start_prefetch
     are scaled, projected to key and value, normalized per stream, gated and run
@@ -48,7 +61,8 @@ Components and measurement boundaries:
 Rows carry measurement_scope=local_compute: one rank's work, no collective, and
 ``seq_len``, the query tokens per request (gdn_perf and kda_perf carry the verify
 draft width in the same column): x for context rows, 1 for generation rows, q_len for
-verify rows. A table written before the column reads x (context) and 1 (generation).
+verify rows, 4 for qsa_indexer rows. A table written before the column reads x
+(context) and 1 (generation).
 
 Verify rows also carry two sub-times of the timed call, in milliseconds per call like
 ``latency``: ``indexer_latency``, the indexer's TileLang decode MQA scoring kernel
@@ -99,9 +113,10 @@ import sys
 import tempfile
 import traceback
 from array import array
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 from importlib.metadata import version as get_version
+from typing import NamedTuple
 
 import torch
 
@@ -892,6 +907,16 @@ def _profile_qsa_sub_times(kernel_func, *, use_graph: bool) -> tuple[float, floa
     if blocked is not None:
         print(f"  [qwen38] QSA verify sub-times not profiled: {blocked}; this run's rows carry none")
         return None
+    events = _profiled_kernel_events(
+        kernel_func, use_graph=use_graph, warmups=_SUB_TIME_WARMUPS, replays=_SUB_TIME_REPLAYS
+    )
+    return _qsa_sub_kernel_times(events, _SUB_TIME_REPLAYS, torch.cuda.current_device())
+
+
+def _profiled_kernel_events(kernel_func, *, use_graph: bool, warmups: int, replays: int) -> list[dict]:
+    """The chrome-trace events of ``replays`` profiled runs of one call, after ``warmups``
+    unprofiled ones: the call captured into its own CUDA graph and replayed when
+    ``use_graph``, run eagerly otherwise, under the torch profiler (CUPTI kernel records)."""
     from torch.profiler import ProfilerActivity, profile
 
     graph = None
@@ -902,24 +927,23 @@ def _profile_qsa_sub_times(kernel_func, *, use_graph: bool) -> tuple[float, floa
             kernel_func()
         run = graph.replay
     try:
-        for _ in range(_SUB_TIME_WARMUPS):
+        for _ in range(warmups):
             run()
         torch.cuda.synchronize()
         with profile(activities=[ProfilerActivity.CUDA]) as profiler:
-            for _ in range(_SUB_TIME_REPLAYS):
+            for _ in range(replays):
                 run()
             torch.cuda.synchronize()
-        fd, path = tempfile.mkstemp(prefix="qwen38-qsa-sub-times-", suffix=".json")
+        fd, path = tempfile.mkstemp(prefix="qwen38-kernel-times-", suffix=".json")
         os.close(fd)
         try:
             profiler.export_chrome_trace(path)
             with open(path) as trace:
-                events = json.load(trace).get("traceEvents", [])
+                return json.load(trace).get("traceEvents", [])
         finally:
             os.unlink(path)
     finally:
         del graph, run
-    return _qsa_sub_kernel_times(events, _SUB_TIME_REPLAYS, torch.cuda.current_device())
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1286,6 +1310,311 @@ def _run_qsa_verify_point(model_runner, layer, config, batch_size, prefix, x, ta
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# QSA indexer points (component qsa_indexer)
+# ═══════════════════════════════════════════════════════════════════════
+
+# Query rows per request: MTP target verify (--speculative-algorithm NEXTN,
+# --speculative-num-steps 3) scores --speculative-num-draft-tokens = 4 rows per request,
+# each at its own length (qwen_sparse_attn_backend.py _graph_speculative_layout :385-477).
+QSA_INDEXER_ROWS_PER_REQUEST = 4
+# Full-KV tokens per page for compressed QSA (arg_groups/model_overrides/qwen4_exp.py:89-96).
+_QSA_PAGE_TOKENS = 64
+# Each point is timed on two seeded N(0, 1) key fills (the key-content independence
+# check), with these profiled replays per fill after its warm-up replays.
+_QSA_INDEXER_KEY_SEEDS = (0, 1)
+_QSA_INDEXER_QUERY_SEED = 2
+_QSA_INDEXER_WARMUPS = 5
+_QSA_INDEXER_REPLAYS = 20
+
+
+class _QsaIndexerLayout(NamedTuple):
+    """The decode MQA inputs of one qsa_indexer point, as host values (no device memory)."""
+
+    rows: int
+    query_heads: int  # indexer heads padded to the kernel's multiple of 8
+    head_dim: int
+    compressed_page: int  # compressed keys per full-KV page
+    pages: int  # pages of the synthetic compressed cache, the reserved page 0 included
+    max_pages: int  # the CUDA-graph page-table width
+    page_table: list  # one row per query row: its request's page ids, then zeros
+    context_lens: list  # compressed keys each query row reads
+    min_scored_len: int
+
+
+def _qsa_indexer_layout(config: dict, rows: int, l_short: int, l_long: int) -> _QsaIndexerLayout:
+    """The serving-like decode MQA inputs of ``rows`` query rows: one request at absolute
+    KV length ``l_long``, the other rows / 4 - 1 at ``l_short``, the long request first.
+
+    Each input and its serving population site:
+      * rows: target verify scores 4 query rows per request, request i's rows at the
+        sequence lengths L - 3 .. L (_graph_speculative_layout,
+        qwen_sparse_attn_backend.py:385-477, row_lengths prefix_len + 1 .. seq_len). The
+        kernel's grid runs every row's first CTA before any row's second (mqa.py:336,
+        T.Kernel(batch, ctas_per_row)), so where the long request sits among the rows
+        changes only the order within one CTA slice.
+      * context_lens: each row's compressed length, floor(row length / compress_ratio)
+        (_update_qsa_cuda_graph_metadata :1159-1161; compressed_decode_view,
+        qsa/metadata.py:298-324).
+      * page_table: each row holds its request's full-KV page ids
+        (_update_qsa_cuda_graph_metadata :1194-1203, one row per query row :455-457), in
+        the graph-wide table of width ceil(ceil(max_context_len / ratio) / compressed page)
+        (init_cuda_graph_state :850-875); max_context_len is the model's context length
+        (:237), the checkpoint's max_position_embeddings without --context-length. The
+        kernel reads page id p as compressed slots p * compressed_page + block
+        (metadata.py:307-311), so the synthetic cache holds one compressed page per
+        full-KV page. Pages are handed out in request order from page 1, never the
+        pool's reserved page 0.
+      * query heads: the indexer's q is padded to a multiple of 8 heads for the decode MQA
+        kernel (qsa_indexer.py:760-765, padded by the fused prep :200-214).
+      * min_scored_len: block_topk (indexer_budget / compress_ratio, qsa_indexer.py:73) on
+        the fast_topk path, which CUDA takes when block_topk is 512 (:551-563); else 0. A
+        row whose compressed length is at most it is not scored (mqa.py:347).
+    """
+    per_request = QSA_INDEXER_ROWS_PER_REQUEST
+    ratio = int(config["indexer_compress_ratio"])
+    compressed_page = _QSA_PAGE_TOKENS // ratio
+    max_context_len = int(config["max_position_embeddings"])
+    if l_long > max_context_len:
+        raise ValueError(f"L_long={l_long} exceeds the model's context length {max_context_len}")
+    max_blocks = -(-max_context_len // ratio)
+    max_pages = max(1, -(-max_blocks // compressed_page))
+    block_topk = int(config["indexer_budget"]) // ratio
+    page_table, context_lens = [], []
+    next_page = 1
+    for length in [l_long] + [l_short] * (rows // per_request - 1):
+        count = -(-length // _QSA_PAGE_TOKENS)
+        table = list(range(next_page, next_page + count)) + [0] * (max_pages - count)
+        next_page += count
+        for row_length in range(length - per_request + 1, length + 1):
+            page_table.append(table)
+            context_lens.append(row_length // ratio)
+    return _QsaIndexerLayout(
+        rows=rows,
+        query_heads=-(-int(config["indexer_n_heads"]) // 8) * 8,
+        head_dim=int(config["indexer_head_dim"]),
+        compressed_page=compressed_page,
+        pages=next_page,
+        max_pages=max_pages,
+        page_table=page_table,
+        context_lens=context_lens,
+        min_scored_len=block_topk if block_topk == 512 else 0,
+    )
+
+
+def _qsa_indexer_bytes(layout: _QsaIndexerLayout) -> int:
+    """Device bytes a point allocates: the bfloat16 compressed cache and query, the int32
+    page table and context lengths, and one float32 logits buffer (rows x max_model_len).
+    The captured graphs' own logits (at most 134 MB at 512 rows) fall inside the 10 %
+    margin _qsa_indexer_refusal keeps."""
+    max_model_len = layout.max_pages * layout.compressed_page
+    return (
+        layout.pages * layout.compressed_page * layout.head_dim * 2
+        + layout.rows * layout.query_heads * layout.head_dim * 2
+        + layout.rows * (layout.max_pages + 1) * 4
+        + layout.rows * max_model_len * 4
+    )
+
+
+def _qsa_indexer_refusal(config: dict, shape, free_bytes: int) -> str | None:
+    """Why the device cannot hold a qsa_indexer point's inputs, refused before allocating them."""
+    rows, l_short, l_long = shape
+    needed = _qsa_indexer_bytes(_qsa_indexer_layout(config, rows, l_short, l_long))
+    if needed > 0.9 * free_bytes:
+        return (
+            f"{KERNEL_LIMIT}: does not fit: the decode MQA inputs need {needed / 2**30:.1f} GiB of device "
+            f"memory, {free_bytes / 2**30:.1f} GiB is free"
+        )
+    return None
+
+
+def _decode_mqa_kernel_durations(trace_events, replays: int, device: int | None) -> list[float]:
+    """Per-call durations (ms) of the indexer's decode MQA kernel from the chrome-trace
+    events of ``replays`` profiled replays of one qsa_mqa_decode call on ``device``.
+
+    The call launches that kernel (_QSA_INDEXER_KERNEL) and nothing else: the inputs are
+    already in the kernel's dtypes, layout and head padding, and the logits are allocated
+    unfilled (min_scored_len > 0, mqa.py:583-593). Another kernel, or another count, means
+    the call did not run as serving's does, and the durations are refused."""
+    durations = []
+    kernels = 0
+    for event in trace_events:
+        if event.get("cat") != "kernel":
+            continue
+        args = event.get("args") or {}
+        if device is not None and args.get("device") is not None and int(args["device"]) != device:
+            continue
+        kernels += 1
+        if str(event.get("name", "")) == _QSA_INDEXER_KERNEL:
+            durations.append(float(event["dur"]) / 1e3)
+    if not kernels:
+        raise RuntimeError(
+            "the QSA indexer profile recorded no CUDA kernel: the torch profiler's CUPTI kernel tracing "
+            "returned no kernel activity in this process"
+        )
+    if len(durations) != replays or kernels != replays:
+        raise RuntimeError(
+            f"the QSA indexer profile recorded {len(durations)} decode MQA kernels and {kernels} kernels in all "
+            f"over {replays} calls, not the one kernel per call qsa_mqa_decode launches in serving"
+        )
+    return durations
+
+
+@contextmanager
+def _recorded_cta_levels(mqa, levels: list):
+    """Record the CTAs per query row SGLang's _decode_ctas_per_row hands the decode MQA
+    kernel (qsa/mqa.py:549-554, called at :618 with q.shape[0]) during one probe call;
+    the value the kernel received, not one re-derived from the SM count."""
+    choose = mqa._decode_ctas_per_row
+
+    def recorded(*args, **kwargs):
+        level = choose(*args, **kwargs)
+        levels.append(int(level))
+        return level
+
+    mqa._decode_ctas_per_row = recorded
+    try:
+        yield
+    finally:
+        mqa._decode_ctas_per_row = choose
+
+
+def _run_qsa_indexer_point(config, rows, l_short, l_long, *, device):
+    """Time the QSA indexer's score kernel alone at one point; returns
+    (latency_ms, power_stats, kernel_source, used_cuda_graph).
+
+    The call is SGLang's own qsa_mqa_decode (qsa/mqa.py:662-683), as select_decode_tokens
+    makes it for decode, target verify and draft extend (qsa_indexer.py:538-563,
+    775-788), on the inputs _qsa_indexer_layout builds. It is captured in a CUDA graph,
+    as serving's verify graph holds it, and the row's latency is the kernel's own device
+    time per call: the median of its CUPTI durations over _QSA_INDEXER_REPLAYS profiled
+    replays on each of the two key fills, each after _QSA_INDEXER_WARMUPS warm-up replays.
+    The replays run back to back, so the cache is warm, as for the other qwen38_module rows.
+    Every point prints both fills' medians, their difference and a verdict, the
+    key-content independence check (_qsa_indexer_latency).
+
+    Deviation (every SM): kernel alone, synthetic keys. The compressed keys and the query
+    are seeded N(0, 1) values, not keys the indexer wrote from real activations; serving
+    writes them in the prefill forwards of the history (the qsa rows run those,
+    _fill_qsa_history), which at 512 rows of 131,072 tokens would be about 16.6 million
+    prefill tokens per point. The kernel's time depends on context_lens and the CTAs per
+    row, not on the key contents: it reads every key of a scored row and runs the same
+    GEMM, ReLU and sum whatever the values (qsa/mqa.py:326-383). Three differences from
+    serving remain, each likely to make these rows read low:
+      * Contention: serving's verify graph runs the indexer chain on the layer's alternate
+        stream beside qkv_proj, the q/k norm and RoPE below 1024 tokens
+        (qwen4_exp.py:110, 1918-1947), every row count here; this kernel runs alone.
+      * Cache: back-to-back replays keep the keys in L2 when they fit. At L_short 2048
+        only the long request is scored (the short rows' 511-512 compressed keys are at or
+        below min_scored_len), so at most 16 MiB is read and stays cached; small batches
+        at L_short 32768 (about 34 MiB at 40 rows) likely fit too. In serving the other
+        layers' kernels run between two calls of this layer.
+      * Layout: the pages are contiguous per request, where serving's allocator may
+        scatter them.
+    The serving smoke check (one point near R 48, 108k / 187k tokens, against serving's
+    per-call kernel time) bounds the first two there; the small-key region above is not
+    covered by it. Retire if a module build can reach these contexts at these row counts.
+
+    The kernel source names the kernel and the CTAs per row it ran with
+    (_recorded_cta_levels, _ctas_label), read from the probe call before anything is
+    timed, so a host whose qsa_mqa_decode takes another path fails the point there. The
+    power stats, and a CUDA-event time per graph
+    replay that is printed and not persisted, come from benchmark_with_power on the first
+    fill, so the staging schema matches the other rows' (log_perf fixes it at the first
+    row). Under another profiler (probe.trace_case, whose rows are discarded) the kernel
+    cannot be profiled and the row takes that graph replay time.
+    """
+    from sglang.srt.layers.attention.qsa import mqa
+
+    clock = PhaseClock()
+    layout = _qsa_indexer_layout(config, rows, l_short, l_long)
+    torch_device = torch.device(device)
+    try:
+        generator = torch.Generator(device=torch_device)
+        q = torch.zeros(rows, layout.query_heads, layout.head_dim, dtype=torch.bfloat16, device=torch_device)
+        q[:, : int(config["indexer_n_heads"])].normal_(generator=generator.manual_seed(_QSA_INDEXER_QUERY_SEED))
+        k_cache = torch.empty(
+            layout.pages, layout.compressed_page, 1, layout.head_dim, dtype=torch.bfloat16, device=torch_device
+        )
+        page_table = torch.tensor(layout.page_table, dtype=torch.int32, device=torch_device)
+        context_lens = torch.tensor(layout.context_lens, dtype=torch.int32, device=torch_device)
+        max_model_len = layout.max_pages * layout.compressed_page
+        clock.mark("inputs")
+
+        def kernel_func():
+            return mqa.qsa_mqa_decode(
+                q, k_cache, page_table, context_lens, max_model_len, min_scored_len=layout.min_scored_len
+            )
+
+        levels: list[int] = []
+        fills: list[list[float] | None] = []
+        results = None
+        source = None
+        for seed in _QSA_INDEXER_KEY_SEEDS:
+            k_cache.normal_(generator=generator.manual_seed(seed))
+            if results is None:
+                with _recorded_cta_levels(mqa, levels):
+                    kernel_func()
+                torch.cuda.synchronize()
+                source = f"sglang_qsa_indexer[tilelang_qsa_mqa_decode,{_ctas_label(levels)}]"
+                with benchmark_with_power(
+                    device=torch_device,
+                    kernel_func=kernel_func,
+                    num_warmups=8,
+                    num_runs=10,
+                    repeat_n=1,
+                    allow_graph_fail=False,
+                    use_cuda_graph=True,
+                ) as results:
+                    pass
+            blocked = _sub_time_profile_blocked()
+            if blocked is not None:
+                print(f"  [qwen38] QSA indexer kernel not profiled: {blocked}; the row takes the graph replay time")
+                fills.append(None)
+                continue
+            events = _profiled_kernel_events(
+                kernel_func, use_graph=True, warmups=_QSA_INDEXER_WARMUPS, replays=_QSA_INDEXER_REPLAYS
+            )
+            fills.append(_decode_mqa_kernel_durations(events, _QSA_INDEXER_REPLAYS, torch.cuda.current_device()))
+        clock.mark("bench")
+        latency, parts = _qsa_indexer_latency(fills, results["latency_ms"])
+        print(f"  [qwen38 qsa_indexer] R={rows} L_short={l_short} L_long={l_long} {source}: {parts}")
+        return latency, results["power_stats"], source, bool(results.get("used_cuda_graph", True))
+    finally:
+        torch.cuda.empty_cache()
+        clock.add_to(_POINT_PHASE_TOTALS)
+        print(f"  [qwen38 point timing] qsa_indexer R={rows}, L_short={l_short}, L_long={l_long}: {clock.render()}")
+
+
+def _qsa_indexer_latency(fills, replay_ms: float) -> tuple[float, str]:
+    """A qsa_indexer row's latency (ms) and its log line: the median of every profiled
+    kernel duration over the key fills, each fill's median, min, max and count, the
+    second fill's median against the first's, and the key-content verdict. The verdict is
+    an observation for the run's reviewer, never a refusal: the fills agree when each
+    fill's median lies within the other fill's min-max spread. Without any profiled fill
+    (another profiler), the graph replay time."""
+    import statistics
+
+    parts = []
+    for seed, durations in zip(_QSA_INDEXER_KEY_SEEDS, fills, strict=True):
+        if durations is not None:
+            parts.append(
+                f"key fill {seed} median {statistics.median(durations):.4f} ms "
+                f"(min {min(durations):.4f}, max {max(durations):.4f}, n={len(durations)})"
+            )
+    measured = [durations for durations in fills if durations is not None]
+    if len(measured) == len(_QSA_INDEXER_KEY_SEEDS) == 2:
+        first, second = (statistics.median(durations) for durations in measured)
+        seed_a, seed_b = _QSA_INDEXER_KEY_SEEDS
+        parts.append(f"fill {seed_b} vs fill {seed_a} {100 * (second / first - 1):+.2f} %")
+        agree = min(measured[1]) <= first <= max(measured[1]) and min(measured[0]) <= second <= max(measured[0])
+        parts.append("key fills agree within their spread" if agree else "KEY FILLS DIFFER beyond their spread")
+    parts.append(f"graph replay {replay_ms:.4f} ms per call")
+    if not measured:
+        return replay_ms, "; ".join(parts)
+    return statistics.median([value for durations in measured for value in durations]), "; ".join(parts)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # PLE points
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -1501,7 +1830,11 @@ def _log_row(
     sub_times: tuple[float, float] | None = None,
 ):
     qsa = component == "qsa"
+    indexer = component in ("qsa", "qsa_indexer")
     measured = _latency_columns(component, phase, latency_ms, sub_times)
+    query_rows = (
+        QSA_INDEXER_ROWS_PER_REQUEST if component == "qsa_indexer" else _query_tokens_per_request(phase, prefix, x)
+    )
     if not log_perf(
         item_list=[
             {
@@ -1516,17 +1849,17 @@ def _log_row(
                 "num_heads": int(config["num_attention_heads"]) if qsa else 0,
                 "num_kv_heads": int(config["num_key_value_heads"]) if qsa else 0,
                 "head_dim": int(config["head_dim"]) if qsa else 0,
-                "indexer_n_heads": int(config["indexer_n_heads"]) if qsa else 0,
-                "indexer_head_dim": int(config["indexer_head_dim"]) if qsa else 0,
-                "indexer_budget": int(config["indexer_budget"]) if qsa else 0,
-                "indexer_compress_ratio": int(config["indexer_compress_ratio"]) if qsa else 0,
+                "indexer_n_heads": int(config["indexer_n_heads"]) if indexer else 0,
+                "indexer_head_dim": int(config["indexer_head_dim"]) if indexer else 0,
+                "indexer_budget": int(config["indexer_budget"]) if indexer else 0,
+                "indexer_compress_ratio": int(config["indexer_compress_ratio"]) if indexer else 0,
                 "kv_cache_dtype": kv_cache_dtype,
                 "indexer_dtype": indexer_dtype,
                 "ple_table_dtype": ple_table_dtype,
                 "batch_size": batch_size,
                 "prefix": prefix,
                 "x": x,
-                "seq_len": _query_tokens_per_request(phase, prefix, x),
+                "seq_len": query_rows,
                 "used_cuda_graph": bool(used_cuda_graph),
                 "measurement_scope": MEASUREMENT_SCOPE,
                 **measured,
@@ -1549,6 +1882,14 @@ def _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype)
             raise ValueError(f"unsupported QSA dtypes kv={kv_cache_dtype!r}, indexer={indexer_dtype!r}")
         if ple_table_dtype != _NONE:
             raise ValueError("QSA rows carry no PLE table dtype")
+    elif component == "qsa_indexer":
+        # The KV-cache dtype only labels the row (the kernel reads no KV cache); the inputs
+        # are built in bfloat16 only (_run_qsa_indexer_point).
+        if kv_cache_dtype not in SGLANG_KV_DTYPE or (indexer_dtype, ple_table_dtype) != ("bfloat16", _NONE):
+            raise ValueError(
+                "QSA indexer rows carry a serving KV-cache dtype, the indexer dtype bfloat16 and no PLE table "
+                f"dtype, got kv={kv_cache_dtype!r}, indexer={indexer_dtype!r}, ple_table={ple_table_dtype!r}"
+            )
     elif component in ("ple", "ple_gather"):
         if (kv_cache_dtype, indexer_dtype) != (_NONE, _NONE):
             raise ValueError("PLE rows carry no attention dtypes")
@@ -1557,9 +1898,17 @@ def _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype)
 
 
 def _check_points(component: str, phase: str, shapes) -> None:
-    """Points as op_plans._qwen38_qsa_points writes them, [batch, prefix, x]; explicit
-    points (main --points) are held to the same form."""
-    if phase == "verify":
+    """Points as op_plans._qwen38_qsa_points and _qwen38_indexer_points write them,
+    [batch, prefix, x]; explicit points (main --points) are held to the same form."""
+    if component == "qsa_indexer":
+        per_request = QSA_INDEXER_ROWS_PER_REQUEST
+        if phase != "generation":
+            raise ValueError(f"QSA indexer rows are generation rows, not {phase!r}")
+        if any(rows < per_request or rows % per_request for (rows, _s, _l) in shapes):
+            raise ValueError(f"QSA indexer points are [rows, L_short, L_long] with {per_request} rows per request")
+        if any(not per_request <= short <= long for (_r, short, long) in shapes):
+            raise ValueError(f"QSA indexer points need {per_request} <= L_short <= L_long")
+    elif phase == "verify":
         if component != "qsa":
             raise ValueError(f"only the QSA module has a verify phase, not {component!r}")
         if any(p < 1 or x <= p for (_b, p, x) in shapes):
@@ -1646,6 +1995,13 @@ def run_qwen38_module(
         max_total_tokens = max(kv_alloc_tokens(s) for s in runnable)
         max_total_tokens += max(1024, max_total_tokens // 20)
         max_running_requests = max(b for (b, _p, _x) in runnable)
+    elif component == "qsa_indexer":
+        # No module build: the kernel runs alone on synthetic inputs (_run_qsa_indexer_point).
+        if tp_size != 1:
+            raise ValueError("QSA indexer rows are TP 1: the indexer is replicated across attention TP")
+        context = int(config["max_position_embeddings"])
+        if any(long > context for (_rows, _short, long) in shapes):
+            raise ValueError(f"QSA indexer points need L_long <= the model's context length {context}")
     else:
         layer_id, overrides = _ple_overrides(config, component)
         if component == "ple_gather":
@@ -1674,17 +2030,21 @@ def run_qwen38_module(
     ok = 0
     failures: list[str] = []
     try:
-        model_runner = load_model_runner(
-            model_path,
-            overrides,
-            f"{component}_tp{tp_size}",
-            kv_cache_dtype,
-            indexer_dtype,
-            max_total_tokens,
-            max_running_requests,
-            device=device,
-        )
-        layer = _text_model(model_runner).layers[layer_id]
+        if component == "qsa_indexer":
+            free_bytes = int(torch.cuda.mem_get_info(device)[0])
+            refuse(shapes, refused, lambda s: _qsa_indexer_refusal(config, s, free_bytes))
+        else:
+            model_runner = load_model_runner(
+                model_path,
+                overrides,
+                f"{component}_tp{tp_size}",
+                kv_cache_dtype,
+                indexer_dtype,
+                max_total_tokens,
+                max_running_requests,
+                device=device,
+            )
+            layer = _text_model(model_runner).layers[layer_id]
         if component == "qsa":
             _validate_qsa_layer(model_runner, layer, config, tp_size)
             capacity = kv_pool_capacity_tokens(model_runner)
@@ -1699,7 +2059,7 @@ def run_qwen38_module(
                     return over_kv_pool(request, page, capacity, counted_as_prefill)
 
                 refuse(shapes, refused, over_pool)
-        else:
+        elif component != "qsa_indexer":
             if layer.ple is None:
                 raise RuntimeError(f"layer {layer_id} built no PLE")
             table_dtype = layer.ple.ple_embedding.ngram_embedding.weight.dtype
@@ -1729,6 +2089,8 @@ def run_qwen38_module(
                     latency, power, source, used_graph = _run_qsa_decode_point(
                         model_runner, layer, config, b, x, tp_size, graph_state, device=device
                     )
+                elif component == "qsa_indexer":
+                    latency, power, source, used_graph = _run_qsa_indexer_point(config, b, p, x, device=device)
                 else:
                     latency, power, source, used_graph = _run_ple_point(
                         model_runner, layer.ple, config, component, phase, b, x, tp_size, device=device
@@ -2077,7 +2439,7 @@ def _run_points(row, gpu_id: int, output_path: str | None) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Qwen3.8-Flash-Next QSA/PLE module collector for SGLang")
-    parser.add_argument("--component", choices=["qsa", "ple", "ple_gather"], required=True)
+    parser.add_argument("--component", choices=["qsa", "qsa_indexer", "ple", "ple_gather"], required=True)
     parser.add_argument("--phase", choices=["context", "generation", "verify"], required=True)
     parser.add_argument(
         "--model",
@@ -2094,7 +2456,8 @@ def main():
         metavar="BATCH,PREFIX,X",
         help=(
             "smoke or diagnosis: time these points instead of the row's planned ones, on the build of the "
-            "one plan row the other flags select (verify: PREFIX = X - q_len; generation: PREFIX = 0)"
+            "one plan row the other flags select (verify: PREFIX = X - q_len; generation: PREFIX = 0; "
+            "qsa_indexer: ROWS,L_SHORT,L_LONG)"
         ),
     )
     parser.add_argument("--output-path", default=None)
