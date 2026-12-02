@@ -340,23 +340,13 @@ REGISTRY: list[OpEntry] = [
     # decode on SM100. Not yet run to completion: PLE on SM90 since the
     # forward-context and decode-pool fixes, and ple_gather (the full-table
     # build) on any GPU; their failures are recorded, not predicted.
-    # QSA verify mode (MTP target verify) is not yet validated on a GPU and is
-    # opt-in (op_plans.qwen38_qsa_verify_coverage): a full collection plans no
-    # verify case, and only `collect_qwen38_module --phase verify` plans them.
-    # The H200 TP2 re-smoke (6 points, 0.092 GPU-h) passed batch 8 and the
-    # slope rule and stopped at batch 10. Option B stopped under its committed
-    # rule: the B300 TP1 re-smoke failed rules 2 and 3 at batch 9; every check
-    # against tracer-free FPM steps with known contexts passed on both SKUs;
-    # the absolute level against the nsys per-layer references is unresolved
-    # (benchmarks/evidence/qwen38-qsa-verify-smoke/). A verify point costs about
-    # 10 s on the GPU (62 s for 6 points in one process, about 5 s of it
-    # first-point setup), so the full opt-in plan (1,344 cases on SM90/100/103:
-    # TP 1, 2, 4 x 2 KV x 2 indexer dtypes x 112 points) would take about 3.5-4
-    # GPU-h per SM. The approved sweep is 896 rows (8 serving configurations x
-    # 112 points), about 5 GPU-h with GB300's 4-GPU node held: an opt-in sweep
-    # runs only those configurations, one plan row each. Verify stays opt-in
-    # until the consumer prices verify rows (perf_database/qwen38.rs skips them)
-    # and the GPU smoke passes.
+    # QSA verify mode (MTP target verify, with indexer and top-k sub-times): two
+    # GPU re-smokes ran (H200 TP2, B300 TP1); neither passed its pass rules,
+    # which were written before each run. Every check against tracer-free FPM
+    # steps with known contexts passed on both GPUs; the absolute level against
+    # serving's nsys per-layer references is unresolved.
+    # benchmarks/evidence/qwen38-qsa-verify-smoke/README.md has the rows, the
+    # rules and the results. collector/skips.py leaves the verify cases out.
     OpEntry(
         op="qwen38_module",
         module="collector.sglang.collect_qwen38_module",
