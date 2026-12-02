@@ -21,6 +21,10 @@ from aisim_core.sdk.rust_engine_step import estimate_mixed_step_breakdown_with_r
 pytestmark = pytest.mark.unit
 
 LAYERS = 48
+# PREFILL_HOST_EXPOSED and the b200_sxm rows of PREFILL_LAUNCH_COST in qwen38.rs.
+PREFILL_HOST_EXPOSED = 0.182
+B200_TP1_US = 20.4e-3
+B200_TP2_US = 25.0e-3
 
 
 def _text_config(**overrides):
@@ -295,12 +299,12 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
         estimator.close()
 
 
-@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * 20.7e-3), (2, 1632 * 22.7e-3), (4, 0.0)])
+@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * B200_TP1_US), (2, 1632 * B200_TP2_US), (4, 0.0)])
 def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     """SGLang's eager prefill is host-bound when short: the last context op is a host
     floor H (launches x host time per launch, measured for b200_sxm TP1 and TP2, not TP4),
-    and the step is max(G + 0.181 H, H) of the other ops' time G. Only MTP
-    prefills carry it (the launch counts were measured with MTP on)."""
+    and the step is max(G + b H, H) of the other ops' time G, b = PREFILL_HOST_EXPOSED.
+    Only MTP prefills carry it (the launch counts were measured with MTP on)."""
     path = checkpoint()
     model = build(path, tp=tp, nextn=3)
     assert json.loads(model.context_ops[-1]._spec_json()) == {
@@ -340,7 +344,7 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         assert operations[-1]["name"] == "context_host_launch"
         gpu = sum(o["latency_ms"] for o in operations[:-1])
-        step_ms = max(gpu + 0.181 * host_ms, host_ms)
+        step_ms = max(gpu + PREFILL_HOST_EXPOSED * host_ms, host_ms)
         assert operations[-1]["latency_ms"] == pytest.approx(step_ms - gpu)
         assert estimator.estimate_forward_pass_time_ms([step]) == pytest.approx(step_ms)
     finally:
@@ -358,20 +362,20 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     }
     floor = {gen: m["per_op_latency_ms"]["context_host_launch"] for gen, m in mixed.items()}
     gpu = mixed[0]["latency_ms"] - floor[0]
-    assert floor[0] == pytest.approx(max(gpu + 0.181 * host_ms, host_ms) - gpu)
+    assert floor[0] == pytest.approx(max(gpu + PREFILL_HOST_EXPOSED * host_ms, host_ms) - gpu)
     assert floor[2] == pytest.approx(floor[0])
     assert mixed[2]["latency_ms"] > mixed[0]["latency_ms"]
 
 
 @pytest.mark.parametrize(
-    ("tp", "ctx", "isl", "host_ms"),
-    [(2, 64, 256, 1632 * 22.7e-3), (1, 192, 96, 1511 * 20.7e-3)],
+    ("tp", "ctx", "isl", "host_ms", "host_bound"),
+    [(2, 64, 256, 1632 * B200_TP2_US, True), (1, 192, 96, 1511 * B200_TP1_US, False)],
 )
-def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint, tp, ctx, isl, host_ms):
+def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint, tp, ctx, isl, host_ms, host_bound):
     """A chunked prefill (ctx < isl, host-bound here) and a step of two 96-token prefill
     requests (ctx > isl: 96 new tokens per request, below the 128-token switch although
-    the step has 192) take the floor at min(ctx, isl - prefix) new tokens per request;
-    decode work never changes the share, even when the prefill is host-bound."""
+    the step has 192; GPU-bound here) take the floor at min(ctx, isl - prefix) new tokens
+    per request; decode work never changes the share, even when the prefill is host-bound."""
     model = build(checkpoint(), tp=tp, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
     shares = []
@@ -382,7 +386,9 @@ def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint,
         shares.append(step["per_op_latency_ms"]["context_host_launch"])
         if gen == 0:
             gpu = step["latency_ms"] - shares[0]
-    assert shares[0] == pytest.approx(max(gpu + 0.181 * host_ms, host_ms) - gpu)
+    # Host-bound: the GPU time hides behind the floor, so the step is H alone.
+    assert (gpu < (1 - PREFILL_HOST_EXPOSED) * host_ms) == host_bound
+    assert shares[0] == pytest.approx(max(gpu + PREFILL_HOST_EXPOSED * host_ms, host_ms) - gpu)
     assert shares[1] == pytest.approx(shares[0])
 
 
@@ -457,8 +463,8 @@ def test_prefill_host_floor_switches_launch_count_at_128_new_tokens(checkpoint, 
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         gpu = sum(o["latency_ms"] for o in operations[:-1])
-        host_ms = launches * 20.7e-3
-        assert operations[-1]["latency_ms"] == pytest.approx(max(gpu + 0.181 * host_ms, host_ms) - gpu)
+        host_ms = launches * B200_TP1_US
+        assert operations[-1]["latency_ms"] == pytest.approx(max(gpu + PREFILL_HOST_EXPOSED * host_ms, host_ms) - gpu)
     finally:
         estimator.close()
 

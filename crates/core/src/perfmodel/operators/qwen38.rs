@@ -684,45 +684,55 @@ pub struct Qwen38PrefillHostOp {
 /// Share of the host floor that stays exposed when the GPU work is longer:
 /// `step = max(G + PREFILL_HOST_EXPOSED * H, H)`. Measured on the launch-cost
 /// benchmark (idle server, FPM wall `W`, nsys kernel union `G` on rank 0, `H`
-/// = launches x host us per launch below) as `(W - G) / H` on 12 GPU-bound TP1
-/// shapes, 2048 and 4096 new tokens x 1 and 2 requests (aisim-data-internal
-/// f50d7ab1): per-system medians 0.171 on B200 (job 3117534), 0.184 on B300
-/// (job 1772104) and 0.177 on GB300 (job 2505988), so one value fits all
-/// systems; 0.181 is the mean of the 12 shapes. TP>1 cells are left out: rank
-/// 0's GPU spins in collectives while it waits for the other ranks, so `G` is
-/// not its compute (GB300 TP4/EP4: `G` 87.8 ms against `W` 69.3 ms). H200 has no
-/// TP1 serving cell and uses the same value. Host-bound shapes hide the GPU
-/// work entirely (`W = H` within 1 % RMS on GB300 TP1 and TP4/EP4, jobs 2501126
-/// and 2501128, partly by construction since `H` comes from the same shapes),
-/// hence no GPU term below `H`.
-pub const PREFILL_HOST_EXPOSED: f64 = 0.181;
+/// = the shape's launches x the host us per launch below) as `(W - G) / H` on
+/// 12 GPU-bound TP1 shapes, 2048 and 4096 new tokens x 1 and 2 requests
+/// (aisim-data-internal f50d7ab1): per-system medians 0.174 on B200 (job
+/// 3117534), 0.185 on B300 (job 1772104) and 0.177 on GB300 (job 2505988), so
+/// one value fits all systems; 0.182 is the mean of the 12 shapes, recomputed
+/// with the launch table below by
+/// `benchmarks/evidence/qwen38-prefill-host-floor/recompute.py`. TP>1 cells are
+/// left out: rank 0's GPU spins in collectives while it waits for the other
+/// ranks, so `G` is not its compute (GB300 TP4/EP4: `G` 87.8 ms against `W`
+/// 69.3 ms). H200 has no TP1 serving cell and uses the same value. Host-bound
+/// shapes hide the GPU work entirely (`W = H` within 1 % RMS on GB300 TP1 and
+/// TP4/EP4, jobs 2501126 and 2501128, partly by construction since `H` comes
+/// from the same shapes), hence no GPU term below `H`.
+pub const PREFILL_HOST_EXPOSED: f64 = 0.182;
 
 /// Per-request new tokens from which a forward runs the long launch count.
 const PREFILL_LONG_TOKENS: u32 = 128;
 
 /// `(system, tp_size, moe_ep_size, launches below PREFILL_LONG_TOKENS,
-/// launches at or above it, host us per launch)`. Launches: CUDA launch API calls per prefill
-/// forward in nsys (exactly constant within a shape). Host us per launch: the
-/// median, over the cell's host-bound shapes (GPU busy under half the wall; 32-512
-/// tokens x 1-4 requests), of the FPM wall divided by the launch count (FPM device
-/// timer, SGLang v0.5.23 release image, AgentX-free idle server). Jobs: B200 TP1
-/// 3113698, TP2 3117086 (its launch count drops by about 105 from two requests
-/// per forward; the single-request count is kept, as serving prefills one request
-/// at a time; its single-request walls of 42.0 and 44.2 ms at 32 and 128 tokens
-/// sit 12 % and 7 % above this floor, and the 32-token one is bimodal); B300 TP1
-/// 1766473, TP4/EP4 1766474
-/// (all nine shapes, rank 0 waits in collectives); GB300 TP1 2501126, TP4/EP4
-/// 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278 (both upper bounds: GPU busy
-/// is near half of the wall).
+/// launches at or above it, host us per launch)`, as printed by
+/// `benchmarks/evidence/qwen38-prefill-host-floor/recompute.py` from the
+/// per-shape table there (a unit test keeps the two equal). Launches: CUDA
+/// launch API calls per single-request prefill forward in nsys (exactly
+/// constant within a shape). Host us per launch: the FPM wall (FPM device
+/// timer, SGLang v0.5.23 release image, AgentX-free idle server) divided by the
+/// launch count, median over the cell's single-request host-bound shapes (32,
+/// 128 and 512 tokens; host-bound: GPU busy under half the forward in at least
+/// half of its nsys forwards). Single-request because serving prefills are
+/// 92 % single-request (AgentX seed 7 at aisim 52f362128, 12,768 prefill
+/// forwards: 1 request 92.2 %, 2 6.8 %, 3 0.8 %, 4 0.2 %). B300 TP4/EP4 has no
+/// such shape (rank 0 waits in collectives, so its GPU is busy on every
+/// shape) and takes the median over all nine shapes instead. B200 TP2 rests on
+/// two shapes, 25.7 and 24.3 us at 32 and 128 tokens, whose walls of 42.0 and
+/// 44.2 ms sit 2.9 % above and 2.6 % below this floor (`(W - H) / H`); the
+/// 32-token one is bimodal. A two-request forward there makes about 105 fewer
+/// launches; the single-request count is kept. H200 rests on one shape per cell
+/// (128 tokens) whose GPU is busy for 0.49 of the wall, so both values are
+/// upper bounds; its launches and wall cover the target extend only. Jobs: B200
+/// TP1 3113698, TP2 3117086; B300 TP1 1766473, TP4/EP4 1766474; GB300 TP1
+/// 2501126, TP4/EP4 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278.
 const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 8] = [
-    ("b200_sxm", 1, 1, 1511, 1695, 20.7),
-    ("b200_sxm", 2, 1, 1632, 1816, 22.7),
-    ("b300_sxm", 1, 1, 1575, 1759, 23.9),
+    ("b200_sxm", 1, 1, 1511, 1695, 20.4),
+    ("b200_sxm", 2, 1, 1632, 1816, 25.0),
+    ("b300_sxm", 1, 1, 1575, 1759, 23.8),
     ("b300_sxm", 4, 4, 1660, 1844, 26.7),
     ("gb300", 1, 1, 1539, 1723, 34.5),
     ("gb300", 4, 4, 1663, 1847, 37.3),
-    ("h200_sxm", 2, 2, 1469, 1469, 25.75),
-    ("h200_sxm", 4, 4, 1469, 1469, 28.6),
+    ("h200_sxm", 2, 2, 1469, 1469, 25.9),
+    ("h200_sxm", 4, 4, 1469, 1469, 28.5),
 ];
 
 impl Qwen38PrefillHostOp {
@@ -938,12 +948,12 @@ pub(crate) mod tests {
     #[test]
     fn prefill_host_floor_reads_the_launch_table() {
         let (_root, db) = b200_db("0.5.23");
-        // B200 TP1: 1511 launches below 128 new tokens, 1695 from 128, 20.7 us each.
-        assert!((host(1).host_ms(&db, 32) - 1511.0 * 0.0207).abs() < 1e-9);
-        assert!((host(1).host_ms(&db, 128) - 1695.0 * 0.0207).abs() < 1e-9);
+        // B200 TP1: 1511 launches below 128 new tokens, 1695 from 128, 20.4 us each.
+        assert!((host(1).host_ms(&db, 32) - 1511.0 * 0.0204).abs() < 1e-9);
+        assert!((host(1).host_ms(&db, 128) - 1695.0 * 0.0204).abs() < 1e-9);
         assert_eq!(host(1).query(&db, 4096).unwrap().source, Source::Empirical);
         // B200 TP2 has its own row; TP4 and other expert-parallel sizes have none.
-        assert!((host(2).host_ms(&db, 4096) - 1816.0 * 0.0227).abs() < 1e-9);
+        assert!((host(2).host_ms(&db, 4096) - 1816.0 * 0.025).abs() < 1e-9);
         assert_eq!(host(4).host_ms(&db, 4096), 0.0);
         let mut ep2 = host(1);
         ep2.moe_ep_size = 2;
@@ -992,7 +1002,7 @@ pub(crate) mod tests {
             )
             .unwrap()
             .latency_ms;
-        let h = 1695.0 * 0.0207;
+        let h = 1695.0 * 0.0204;
         let ops = vec![gpu.clone(), floor.clone()];
         let mut seen = Vec::new();
         let total =
