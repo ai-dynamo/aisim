@@ -252,6 +252,29 @@ class Qwen38FlashModel(Qwen35Model):
     def activation_hidden_size(self) -> int:
         return self.extra_params.hc_count * self._hidden_size
 
+    def _mtp_extend_reads_verify_routing(self) -> bool:
+        """Whether the MTP layer's MoE in the draft extend reads the verify routing.
+
+        The draft extend runs ``nextn + 1`` tokens per request, as the target verify
+        does, and its MoE follows the zipf_1.04 rows the target verify reads: on
+        H200 (FP8 block experts, TP2/EP2 and TP4/EP4) nsys of SGLang v0.5.23 serving
+        puts the MTP-layer MoE in the draft extend 10 % below to 4 % above those rows
+        across batches 7-14, against 2-27 % above the power_law_1.2 rows. Routing
+        that several tokens of one request share is what the zipf fit reproduces;
+        the single-token draft decodes match power_law_1.2 instead (10 % below to
+        11 % above, zipf_1.04 11-23 % below), so they keep it. Checked where the
+        MTP experts have zipf_1.04 rows of their own quantization: the FP8
+        checkpoint, whose target experts are FP8 block like its MTP experts. The
+        NVFP4 checkpoints keep power_law_1.2 for the MTP layer, unchecked: their
+        MTP experts are FP8 or BF16 and no zipf_1.04 rows exist in those
+        quantizations."""
+        return (
+            bool(self._nextn)
+            and self.config.workload_distribution == "power_law"
+            and self.config.moe_quant_mode == common.MoEQuantMode.fp8_block
+            and self._mtp_moe_quant == common.MoEQuantMode.fp8_block
+        )
+
     def _generation_moe_distribution(self) -> str:
         """With MTP every generation forward verifies ``nextn + 1`` tokens per
         request; its decoder-layer MoE reads the verify routing in place of
@@ -441,6 +464,8 @@ class Qwen38FlashModel(Qwen35Model):
             if self.config.workload_distribution == "power_law"
             else self.config.workload_distribution
         )
+        if prefix == "draft_mtp_extend" and self._mtp_extend_reads_verify_routing():
+            workload = VERIFY_MOE_DISTRIBUTION
         layer = [
             # The shared token embedding, the two pre-fusion RMSNorms, then
             # fc_embedding on the embedding and fc_hidden on each of the

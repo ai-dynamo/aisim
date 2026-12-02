@@ -264,7 +264,7 @@ _H200_TP2_DECODE_FUSED_CONV = 0.0028332799673080446
 
 @pytest.mark.parametrize("nextn", [0, 3])
 def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, nextn):
-    """H200 TP2 serves Qwen3.8 MTP with ReplaySSM verify and a float32 state. A decode
+    """H200 TP2/EP2 serves Qwen3.8 MTP with ReplaySSM verify and a float32 state (its MoE layout has the verify zipf rows). A decode
     step of 8 requests verifies 32 tokens: each of the 36 GDN layers costs its verify
     rows (the ReplaySSM recurrence; the projection split and the conv update) instead
     of the single-token decode rows at batch 32, which a step without MTP keeps."""
@@ -275,8 +275,8 @@ def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, ne
         backend_version="0.5.23",
         worker_type="aggregated",
         tp=2,
-        moe_tp_size=2,
-        moe_ep_size=1,
+        moe_tp_size=1,
+        moe_ep_size=2,
         nextn=nextn,
         database_mode="HYBRID",
         estimation_mode="op_level",
@@ -853,17 +853,19 @@ def _moe_specs(ops):
 @pytest.mark.parametrize("nextn", [0, 1, 3])
 def test_only_the_mtp_verify_moe_reads_the_zipf_routing(checkpoint, nextn):
     """With MTP every decode forward verifies nextn + 1 tokens per request; the
-    decoder layers' MoE there reads zipf_1.04. The prefill, plain decode and the
-    MTP layer's own MoE (draft prefill, extend and decodes) keep power_law_1.2."""
+    decoder layers' MoE there reads zipf_1.04, and so does the MTP layer's MoE in
+    the draft extend of the FP8 checkpoint (several tokens per request, checked on
+    H200). The prefill, plain decode, the draft prefill and the single-token draft
+    decodes keep power_law_1.2."""
     model = build(checkpoint(), tp=2, ep=2, nextn=nextn)
     generation = {moe["name"]: moe["workload_distribution"] for moe in _moe_specs(model.generation_ops)}
     context = {moe["name"]: moe["workload_distribution"] for moe in _moe_specs(model.context_ops)}
     target = {name: generation.pop(name) for name in ("generation_gdn_moe", "generation_full_moe")}
     assert set(target.values()) == {"zipf_1.04" if nextn else "power_law_1.2"}
-    expected_draft = {"draft_mtp_extend_moe"} if nextn else set()
+    expected_draft = {"draft_mtp_extend_moe": "zipf_1.04"} if nextn else {}
     if nextn > 1:
-        expected_draft.add("draft_mtp_decode_moe")
-    assert generation == dict.fromkeys(expected_draft, "power_law_1.2")
+        expected_draft["draft_mtp_decode_moe"] = "power_law_1.2"
+    assert generation == expected_draft
     assert set(context.values()) == {"power_law_1.2"}
     assert ("draft_mtp_prefill_moe" in context) == bool(nextn)
     # A distribution named explicitly on the model config is kept.
@@ -930,7 +932,8 @@ def test_verify_moe_prices_the_zipf_rows_and_other_moe_the_power_law_rows(
     expected = {
         "generation_gdn_moe": (32, False, moe_quant, "zipf_1.04"),
         "generation_full_moe": (32, False, moe_quant, "zipf_1.04"),
-        "draft_mtp_extend_moe": (32, False, mtp_quant, "power_law_1.2"),
+        # The draft extend reads zipf_1.04 where the MTP experts have those rows (FP8 checkpoint).
+        "draft_mtp_extend_moe": (32, False, mtp_quant, "zipf_1.04" if quant is FP8_QUANT else "power_law_1.2"),
         "draft_mtp_decode_moe": (8, False, mtp_quant, "power_law_1.2"),
         "plain_decode_moe": (8, False, moe_quant, "power_law_1.2"),
         "context_gdn_moe": (1024, True, moe_quant, "power_law_1.2"),
