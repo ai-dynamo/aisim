@@ -53,6 +53,11 @@ def test_deployment_rejects_ambiguous_environment(env):
         FPMDeployment(extra_env=env)
 
 
+def test_deployment_names_both_supported_environment_forms():
+    with pytest.raises(ValueError, match=r"\{name, value\} or \{name, value_from_env, value_sha256\}"):
+        FPMDeployment(extra_env=[{"name": "EXAMPLE", "value_from_env": "EXAMPLE"}])
+
+
 def test_preview_redacts_environment_credentials_and_keeps_execution_arguments(tmp_path, capsys):
     from aisimulate.support.fpm import run_fpm
 
@@ -190,6 +195,24 @@ def test_shell_quoted_private_value_is_redacted():
 
     value = "synthetic'quote"
     assert _redact_diagnostic(shlex.quote(value), (value,), ("CUSTOM_AUTH",)) == "<redacted>"
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("value", ["x'y", 'sample\' with "quotes" and $sign', "xy", "é", "é\x01", "\x1b"])
+def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale):
+    from aisimulate.support.versioning import _redact_diagnostic
+    from collector.fpm_forward.private_inputs import redact
+
+    trace = subprocess.run(
+        ["bash", "-xc", ': "$SAMPLE_LABEL"; : "before $SAMPLE_LABEL after"'],
+        env={"SAMPLE_LABEL": value, "LC_ALL": locale},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    for sanitized in (_redact_diagnostic(trace, (value,), ("SAMPLE_LABEL",)), redact(trace, {"SAMPLE_LABEL": value})):
+        assert sanitized.count("<redacted>") == 2
+        assert "before <redacted> after" in sanitized
 
 
 @pytest.mark.parametrize("separator", [":", ": ", ":  "])

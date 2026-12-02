@@ -1322,6 +1322,34 @@ def test_kimi_k31_fpm_attention_policy_pins_native_backend_and_row_identity(tmp_
         }
 
 
+@pytest.mark.parametrize(
+    ("backend", "dtype"),
+    [("flashmla", "float16"), ("flashmla", "bfloat16"), ("trtllm_mla", "float16")],
+)
+def test_backend_version_only_plan_checks_k31_flashmla_compute(tmp_path, backend, dtype):
+    path, _ = _kimi_k31_config(tmp_path)
+    checkpoint = json.loads(path.read_bytes())
+    checkpoint["text_config"].update(dtype=dtype, torch_dtype=dtype)
+    path.write_text(json.dumps(checkpoint))
+    args = dict(
+        backend="vllm",
+        model_path=str(path.parent),
+        system="b200_sxm",
+        selected_ops=set(),
+        has_model_cases=False,
+        options=FPMCollectionOptions.from_args(
+            _args(fpm_measure_power=False, fpm_kv_cache_dtypes=["fp8"], fpm_attention_backend=backend)
+        ),
+        model_config_path=str(path),
+        collector_config={"aic_database_version": "0.1.dev24216+g266e88c05"},
+    )
+    if backend == "flashmla" and dtype == "float16":
+        with pytest.raises(ValueError, match="FLASHMLA_SPARSE requires a bfloat16 checkpoint"):
+            build_collection_plan(**args)
+    else:
+        assert build_collection_plan(**args).cells
+
+
 _ENTRY_ERROR = "layer_types entries must be nonempty strings"
 # Config intake's message for a layer count field that is not an integer of at least 1.
 _COUNT_ERROR = "{field} must be an integer >=1, not a boolean, float or numeric string"

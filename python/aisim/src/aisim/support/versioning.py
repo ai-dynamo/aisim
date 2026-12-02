@@ -31,6 +31,8 @@ print("AISIM_RUNTIME_VERSION=" + json.dumps(result, sort_keys=True))
 def _redact_diagnostic(
     diagnostic: str, sensitive_values: tuple[str, ...], sensitive_names: tuple[str, ...] = ()
 ) -> str:
+    from collector.fpm_forward.private_inputs import diagnostic_value_forms
+
     variants: dict[str, bool] = {}
     for index, value in enumerate(sensitive_values):
         if not value:
@@ -38,7 +40,7 @@ def _redact_diagnostic(
         name = sensitive_names[index] if index < len(sensitive_names) else None
         public_flag = name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
         for variant in (value, value.replace("$", "$$")):
-            for encoded in (variant, repr(variant)[1:-1], json.dumps(variant)[1:-1], shlex.quote(variant)):
+            for encoded in diagnostic_value_forms(variant):
                 variants[encoded] = variants.get(encoded, False) or not public_flag
     for value in sorted(variants, key=len, reverse=True):
         if variants[value]:

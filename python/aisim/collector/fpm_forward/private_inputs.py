@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 from pathlib import Path
@@ -43,18 +44,52 @@ def _offline_flags(values):
     }
 
 
+def diagnostic_value_forms(value):
+    forms = {
+        value,
+        repr(value)[1:-1],
+        json.dumps(value)[1:-1],
+        json.dumps(value, ensure_ascii=False)[1:-1],
+        shlex.quote(value),
+    }
+    if "'" in value:
+        # Bash xtrace closes and reopens single quotes around an escaped quote.
+        # Its outer quotes may surround a longer argument containing the value.
+        escaped = value.replace("'", r"'\''")
+        forms.update((escaped, "'" + escaped + "'"))
+    if not value.isascii() or not value.isprintable():
+        # In ANSI-C quotes Bash uses octal UTF-8 bytes in the C locale, and
+        # preserves printable multibyte characters in a UTF-8 locale.
+        escapes = dict(
+            zip(
+                "\a\b\t\n\v\f\r\x1b\\'",
+                (r"\a", r"\b", r"\t", r"\n", r"\v", r"\f", r"\r", r"\E", r"\\", r"\'"),
+                strict=True,
+            )
+        )
+        octal = []
+        unicode_text = []
+        for char in value:
+            encoded = escapes.get(char)
+            if encoded is None:
+                encoded = (
+                    char
+                    if char.isascii() and char.isprintable()
+                    else "".join(f"\\{byte:03o}" for byte in char.encode("utf-8", errors="surrogatepass"))
+                )
+            octal.append(encoded)
+            unicode_text.append(char if not char.isascii() and char.isprintable() else encoded)
+        forms.update(("$'" + "".join(octal) + "'", "$'" + "".join(unicode_text) + "'"))
+    return forms
+
+
 def redact(text, values):
     flags = _offline_flags(values)
     if isinstance(values, dict):
         values = [value for name, value in values.items() if name not in flags]
-    for value in sorted(set(values), key=len, reverse=True):
-        for representation in (
-            json.dumps(value)[1:-1],
-            json.dumps(value, ensure_ascii=False)[1:-1],
-            repr(value)[1:-1],
-            value,
-        ):
-            text = text.replace(representation, "<redacted>")
+    forms = {form for value in values if value for form in diagnostic_value_forms(value)}
+    for form in sorted(forms, key=len, reverse=True):
+        text = text.replace(form, "<redacted>")
     for name, value in flags.items():
         if name not in text:
             continue

@@ -46,7 +46,7 @@ from .glm53flash_points import (
     validate_glm_limits,
 )
 from .memory_admission import TopologyMemoryDecision, filter_memory_infeasible_topologies
-from .model_capability import kimi_k31_native_attention_backend
+from .model_capability import kimi_k31_native_attention_backend, validate_kimi_k31_checkpoint_compute
 from .runtime import sglbench_grid
 from .runtime.fpm_memory_observer import MEMORY_SUPPORTED_VERSIONS, audited_release
 from .runtime.sglbench_compat import TESTED_VERSIONS as SGLANG_TESTED_VERSIONS
@@ -1454,6 +1454,8 @@ def build_collection_plan(
         "KimiK31ForConditionalGeneration"
     ]:
         raise ValueError("Kimi K3.1 requires the K3.1 top-level architecture identity")
+    if k31_policy and backend == "vllm":
+        validate_kimi_k31_checkpoint_compute(options.attention_backend, capability.model_config.effective_payload)
     if k31_policy and options.measure_power:
         raise ValueError(
             "the pinned Kimi K3.1 runtime does not support power measurement; "

@@ -57,6 +57,12 @@ def kimi_k31_native_attention_backend(architecture: str | None, backend: str | N
     return {"flashmla": "FLASHMLA_SPARSE", "trtllm_mla": "FLASHINFER_MLA_SPARSE"}.get(backend)
 
 
+def validate_kimi_k31_checkpoint_compute(attention_backend: str, checkpoint: dict[str, Any]) -> None:
+    # The pinned vLLM FlashMLASparseBackend declares BF16 as its only supported compute dtype.
+    if attention_backend == "flashmla" and (checkpoint.get("dtype") or checkpoint.get("torch_dtype")) != "bfloat16":
+        raise ValueError("K3.1 FLASHMLA_SPARSE requires a bfloat16 checkpoint")
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class ResolvedModelConfig:
     """Immutable model-config evidence used to derive and hash an FPM plan."""

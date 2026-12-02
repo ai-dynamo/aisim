@@ -34,7 +34,7 @@ from .config import (
     semantic_generator_overrides,
 )
 from .entry import _load_generator_overrides
-from .model_capability import ResolvedModelConfig, load_model_config
+from .model_capability import ResolvedModelConfig, load_model_config, validate_kimi_k31_checkpoint_compute
 from .planner import FPMCell, _backend_policies, _canonical_hash
 from .private_inputs import (
     RECEIPT,
@@ -340,8 +340,7 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
             "flashmla",
         }:
             raise ValueError("K3.1 native probe requires explicit sparse MLA and FP8 cache")
-        if precision["attention_backend"] == "flashmla" and compute_dtype != "bfloat16":
-            raise ValueError("K3.1 FLASHMLA_SPARSE requires a bfloat16 checkpoint")
+        validate_kimi_k31_checkpoint_compute(precision["attention_backend"], config)
     for name in ("gemm_quant_mode", "moe_quant_mode"):
         actual = getattr(inferred.get(name), "name", inferred.get(name))
         if actual is None:

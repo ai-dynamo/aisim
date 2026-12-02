@@ -91,6 +91,12 @@ Exact measured hits and measured-only `method: direct` interpolation do not
 need this roofline. Physical page padding and cache capacity never determine
 the recurrent element width.
 
+Engine spec schema 32 stores `KdaOp.recurrent_state_dtype` in the KDA
+operation's `recurrent_state_dtype` field. The Python native binding exposes
+the recorded value as `KDAKernel._recurrent_state_dtype`. When upgrading
+from schema 31 or rolling back to it, regenerate saved binary engine specs
+from their model configuration using the destination version.
+
 ## Hybrid FPM/OP deprecation and migration
 
 The legacy `forward_model="fpm"` route that combines an autoregressive target

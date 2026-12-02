@@ -238,7 +238,10 @@ class FPMDeployment(StrictModel):
                 or "\x00" in item.get("value", "")
                 or item["name"] in names
             ):
-                raise ValueError("extra_env requires unique literal {name, value} environment entries")
+                raise ValueError(
+                    "extra_env requires unique environment names and entries of the form "
+                    "{name, value} or {name, value_from_env, value_sha256}"
+                )
             names.add(item["name"])
         if values:
             from collector.fpm_forward.config import archive_generator_overrides

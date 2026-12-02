@@ -1571,7 +1571,9 @@ An onboarding agent should investigate and author a campaign-local adapter when 
 ### Kimi K3.1 first-prefill and decode probes
 
 The source-pinned K3.1 adapter accepts independent `prefill` and `decode`
-configurations. Both use Mamba cache mode `none`, FP32 recurrent state,
+configurations. The pinned image lacks the power-window hook. Set
+`collection.measure_power: false` or pass `--no-fpm-measure-power` before
+planning either role, including smoke runs. Both use Mamba cache mode `none`, FP32 recurrent state,
 disabled prefix caching, and no speculation. Each role requires its own
 initialized-rank observations and native measurement evidence. Aggregated
 collection remains unsupported by this adapter.
