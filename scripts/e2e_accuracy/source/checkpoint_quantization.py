@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
-# The VLLM_MXFP4_USE_MARLIN mapping is adapted and modified from vLLM v0.20.0-v0.24.0;
-# sources, revisions and license are listed in THIRD_PARTY_NOTICES.md.
+# The VLLM_MXFP4_USE_MARLIN mapping is adapted and modified from vLLM v0.20.0-v0.23.0
+# (v0.24.0 removed the variable); all sources are listed in THIRD_PARTY_NOTICES.md:
+# https://github.com/vllm-project/vllm/blob/88d34c6409e9fb3c7b8ca0c04756f061d2099eb1/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+# https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+# https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/envs.py
 
 """Checkpoint quantization metadata, without predictor imports or dtype guessing.
 
