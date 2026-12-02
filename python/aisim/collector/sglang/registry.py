@@ -344,8 +344,10 @@ REGISTRY: list[OpEntry] = [
     # opt-in (op_plans.qwen38_qsa_verify_coverage): a full collection plans no
     # verify case, and only `collect_qwen38_module --phase verify` plans them.
     # The H200 TP2 re-smoke (6 points, 0.092 GPU-h) passed batch 8 and the
-    # slope rule and stopped at batch 10; the B300 TP1 re-smoke stopped at
-    # batch 9, and the owner's decision on the mode is pending
+    # slope rule and stopped at batch 10. Option B stopped under its committed
+    # rule: the B300 TP1 re-smoke failed rules 2 and 3 at batch 9; every check
+    # against tracer-free FPM steps with known contexts passed on both SKUs;
+    # the absolute level against the nsys per-layer references is unresolved
     # (benchmarks/evidence/qwen38-qsa-verify-smoke/). A verify point costs about
     # 10 s on the GPU (62 s for 6 points in one process, about 5 s of it
     # first-point setup), so the full opt-in plan (1,344 cases on SM90/100/103:
