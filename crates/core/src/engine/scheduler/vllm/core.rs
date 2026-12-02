@@ -218,6 +218,10 @@ pub(crate) struct SchedulerState {
     /// Conservative upper bound for every order admitted to any waiting queue.
     /// Retaining removed orders keeps this valid across preemption and stale slots.
     max_queued_waiting_order: u64,
+    /// Largest order pushed to a queue front (preempted, or moved to the
+    /// connector queue). A request queued ahead of a smaller order has an order
+    /// at most this. Never lowered.
+    max_requeued_waiting_order: u64,
     #[cfg(test)]
     connector_waiting_selections: usize,
 }
@@ -374,19 +378,37 @@ impl SchedulerState {
         if waiting_order >= self.max_queued_waiting_order {
             return queue.len();
         }
-        queue
-            .iter()
-            .position(|queued| {
-                let is_live = self.waiting_members.contains(queued)
-                    || (include_connector_waiting
-                        && self.connector_waiting_members.contains(queued));
-                is_live
-                    && self
-                        .requests
-                        .get(queued)
-                        .is_some_and(|request| request.waiting_order > waiting_order)
-            })
-            .unwrap_or(queue.len())
+        let live_order = |queued: &Uuid| {
+            let is_live = self.waiting_members.contains(queued)
+                || (include_connector_waiting && self.connector_waiting_members.contains(queued));
+            if !is_live {
+                return None;
+            }
+            Some(self.requests.get(queued)?.waiting_order)
+        };
+        let first_later = || {
+            queue
+                .iter()
+                .position(|queued| live_order(queued).is_some_and(|order| order > waiting_order))
+                .unwrap_or(queue.len())
+        };
+        if waiting_order < self.max_requeued_waiting_order {
+            return first_later();
+        }
+        // Nothing later than this order is queued ahead of a smaller one, so
+        // the later requests end the queue. Search from the tail, where an
+        // out-of-order handoff belongs.
+        let mut index = queue.len();
+        for (position, queued) in queue.iter().enumerate().rev() {
+            match live_order(queued) {
+                Some(order) if order > waiting_order => index = position,
+                Some(_) => break,
+                None => {}
+            }
+        }
+        // Holds unless a retired id is resubmitted while its old slot remains.
+        debug_assert_eq!(index, first_later());
+        index
     }
 
     /// Restore a destination removed during transfer without changing the
@@ -432,13 +454,7 @@ impl SchedulerState {
         }
         self.record_queued_length(uuid);
         self.waiting.push_front(uuid);
-        if self
-            .requests
-            .get(&uuid)
-            .is_some_and(VllmRequestState::owns_destination_capacity)
-        {
-            self.materialized_waiting.push_front(uuid);
-        }
+        self.mark_materialized_waiting(uuid);
     }
 
     /// Remove the selected head from its authoritative waiting queue.
@@ -507,6 +523,11 @@ impl SchedulerState {
     }
 
     fn mark_materialized_waiting(&mut self, uuid: Uuid) {
+        // Every push to a queue front passes through here.
+        if let Some(request) = self.requests.get(&uuid) {
+            self.max_requeued_waiting_order =
+                self.max_requeued_waiting_order.max(request.waiting_order);
+        }
         if self
             .requests
             .get(&uuid)
@@ -6123,7 +6144,13 @@ mod waiting_queue_tests {
         // check would incorrectly append some out-of-order activations here.
         core.state.remove_from_waiting(ids[50]);
         core.state.prepend_waiting(ids[50]);
-        for &id in &ids[20..25] {
+        // Below a requeued order the search still runs from the front.
+        let state = &core.state;
+        assert_eq!(
+            state.insertion_index_for_waiting_order(&state.waiting, 30, false),
+            0
+        );
+        for &id in &ids[55..60] {
             core.state.remove_from_waiting(id);
             core.state.restore_connector_waiting_front(id, false);
         }
