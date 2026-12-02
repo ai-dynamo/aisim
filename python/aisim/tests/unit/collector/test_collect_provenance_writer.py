@@ -8166,4 +8166,4 @@ def test_the_qwen38_module_cli_collects_through_collect_py_with_its_record(tmp_p
     (error,) = [e for e in errors if e.get("task_id") == case_id]
     assert "b=8, prefix=0, x=4096: RuntimeError: stubbed kernel failure" in error["error_message"]
     # collect.py exited 0, but the CLI reports the failed row.
-    assert qmod._collection_shortfall(str(output_root)).startswith("1 failure record(s)")
+    assert qmod._collection_shortfall(str(output_root), {}).startswith("1 failure record(s)")

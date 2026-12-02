@@ -93,6 +93,7 @@ import gc
 import glob
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1949,23 +1950,44 @@ def _earlier_results(output_root: str) -> list[str]:
     """What an earlier run left in ``output_root``: a collection's staging, tables, record or
     errors (helper.stale_output_artifacts), any other table's staging or parquet, or a
     --points diagnosis. A run in a directory holding them would append to them, and a
-    collection would finalize them under its own record."""
+    collection would finalize them under its own record.
+
+    An earlier run's log directory (``<scope>_<timestamp>/``, with its run summary and
+    failure records) is not among them: collect.py finds staging only directly under the
+    root, so it finalizes nothing from there, and a rerun after a run whose every row
+    failed (which leaves only that directory) may use the same root. Its summary is not
+    this run's; _collection_shortfall reads only the summaries the run wrote."""
     names = set(stale_output_artifacts(output_root, PERF_BASENAME))
     names.update(name for name in os.listdir(output_root) if name.endswith(("_perf.txt", ".parquet")))
     names.update(name for name in (POINTS_RECORD, POINTS_ROWS) if os.path.exists(os.path.join(output_root, name)))
     return sorted(names)
 
 
-def _collection_shortfall(output_root: str) -> str | None:
+def _collection_summaries(output_root: str) -> dict[str, tuple[int, int]]:
+    """Each collect.py run summary in ``output_root``'s log directories, with its
+    modification time and size, which tell a summary a later run wrote or rewrote."""
+    root = os.path.abspath(output_root)
+    summaries = {}
+    for path in glob.glob(os.path.join(root, "*", "collection_summary_sglang.json")):
+        stat = os.stat(path)
+        summaries[path] = (stat.st_mtime_ns, stat.st_size)
+    return summaries
+
+
+def _collection_shortfall(output_root: str, earlier_summaries: dict[str, tuple[int, int]]) -> str | None:
     """Why a collect.py run that exited 0 did not collect every selected row, or None.
 
     collect.py records a failed row and still exits 0 (the failure is data), and it
-    finalizes nothing when no row produced one. The output root held no earlier results
-    (_earlier_results), so its run summary and record are this run's."""
+    finalizes nothing when no row produced one. ``earlier_summaries`` is
+    _collection_summaries before the run: the run's summaries are the ones it created or
+    rewrote, so an earlier run's failures in the same root never count. The root held no
+    earlier table or record (_earlier_results), so its record is this run's."""
     import yaml
 
     root = os.path.abspath(output_root)
-    summaries = sorted(glob.glob(os.path.join(root, "*", "collection_summary_sglang.json")))
+    summaries = sorted(
+        path for path, stamp in _collection_summaries(root).items() if earlier_summaries.get(path) != stamp
+    )
     if not summaries:
         return "collect.py wrote no collection summary"
     failures = 0
@@ -1999,11 +2021,13 @@ def _collect_rows(rows, output_path: str | None) -> int:
             "without them, or resume an interrupted collection with collect.py --resume"
         )
     command = _collect_command(rows)
-    print(f"[qwen38] collect.py in {output_root}: {' '.join(command)}")
+    # Shell-quoted: the --case-filter values hold spaces, quotes and brackets.
+    print(f"[qwen38] collect.py command: cd {shlex.quote(output_root)} && {shlex.join(command)}")
+    earlier_summaries = _collection_summaries(output_root)
     returncode = subprocess.run(command, cwd=output_root, check=False).returncode
     if returncode:
         return returncode
-    shortfall = _collection_shortfall(output_root)
+    shortfall = _collection_shortfall(output_root, earlier_summaries)
     if shortfall:
         print(f"[qwen38] collection incomplete: {shortfall}", file=sys.stderr)
         return 1
