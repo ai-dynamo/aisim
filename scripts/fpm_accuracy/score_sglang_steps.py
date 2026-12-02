@@ -256,8 +256,11 @@ def runtime_distribution():
     return {"name": dist.metadata["Name"], "version": dist.version}
 
 
-def system_spec_sha256(timing_config):
+def system_spec_sha256(timing_config, resolved=None):
     """SHA-256 of the system spec the estimator resolves, or None when it cannot be named from the configuration.
+
+    ``resolved`` is the ``resolved_roots`` of the same configuration: the spec is then read from those real paths (a
+    root that did not exist is skipped), so the digest and the recorded roots come from one resolution of the links.
 
     With explicit ``systems_paths`` the spec is ``<root>/<system>.yaml`` (roots expanded like the SDK does), named only
     when every root that holds one holds the same file, because the root that built the estimator is not reported.
@@ -270,7 +273,10 @@ def system_spec_sha256(timing_config):
     if not system or not roots or any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
         return None  # decided from the configuration alone: no runtime is needed to say that nothing can be named
     systems = runtime_module("aisim_core.data.systems")
-    paths = [Path(os.path.abspath(os.path.expanduser(root))) / f"{system}.yaml" for root in roots]
+    if resolved is not None:
+        paths = [Path(found) / f"{system}.yaml" for found in resolved if found is not None]
+    else:
+        paths = [Path(os.path.abspath(os.path.expanduser(root))) / f"{system}.yaml" for root in roots]
     # The native constructor may skip a root whose data is not usable, so the root that built the estimator is not
     # known: the digest is named only when every root that holds the spec holds the same one.
     digests = {systems.spec_file_sha256(path) for path in paths if path.is_file()}
@@ -292,6 +298,22 @@ def resolved_roots(timing_config):
         return None
     expanded = [os.path.expanduser(r) for r in roots]
     return [os.path.realpath(r) if os.path.exists(r) else None for r in expanded]
+
+
+def bound_to_roots(timing_config, resolved):
+    """``timing_config`` with each explicit ``systems_paths`` root replaced by the real path it was resolved to.
+
+    The estimator then opens the directories that the recorded digest and ``inputs.systems_roots`` describe, even if a
+    link is retargeted after the resolution. A root that did not exist keeps its configured string. The configuration
+    that the result records is the one given, not this one.
+    """
+    if resolved is None:
+        return timing_config
+    roots = [
+        found if found is not None else root
+        for found, root in zip(resolved, timing_config["systems_paths"], strict=True)
+    ]
+    return {**timing_config, "systems_paths": roots}
 
 
 def build_estimator(timing_config):
@@ -983,7 +1005,10 @@ def score(args):
     model_local = is_local_model(model)
     model_config = Path(model) / "config.json" if model_local else None
     model_config_sha256 = sha256_file(model_config) if model_config and model_config.is_file() else None
-    spec_sha256 = system_spec_sha256(timing_config)  # the spec the estimator is about to read
+    systems_roots = resolved_roots(
+        timing_config
+    )  # one resolution of the links: the digest, the record and the estimator
+    spec_sha256 = system_spec_sha256(timing_config, systems_roots)  # the spec the estimator is about to read
     if any(int(timing_config.get(key) or 1) > 1 for key in ("attention_dp", "attention_dp_size")):
         raise ValueError("attention_dp > 1 needs one record per DP rank joined by iteration; not supported")
     mode = estimation_mode(timing_config)
@@ -1001,8 +1026,7 @@ def score(args):
         # and which it does not report, so the verdicts could describe the wrong model; refused before one is built
         raise ValueError("op-level scoring needs fallback_policy 'deny' in the timing configuration")
     width = speculation_depth(timing_config) + 1
-    systems_roots = resolved_roots(timing_config)  # the data the estimator is about to read, as it is now
-    estimator = build_estimator(timing_config)
+    estimator = build_estimator(bound_to_roots(timing_config, systems_roots))
     if getattr(estimator, "dataset_revisions", None):
         spec_sha256 = None  # a data pin replaced the requested roots: the spec that was read is not the one named
     gates = parse_gates(args.gate)

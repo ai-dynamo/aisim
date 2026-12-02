@@ -2635,6 +2635,64 @@ def test_a_systems_root_that_resolves_differently_while_scoring_is_refused(tmp_p
     ]  # a link that stays put scores
 
 
+def test_the_spec_digest_the_roots_and_the_estimator_come_from_one_resolution_of_the_links(tmp_path, monkeypatch):
+    systems = pytest.importorskip("aisim_core.data.systems")
+    first, second = tmp_path / "aisim-data-a", tmp_path / "aisim-data-b"
+    for directory, name in ((first, "a"), (second, "b")):
+        directory.mkdir()
+        (directory / "h200_sxm.yaml").write_text(f"data_dir: data/h200_sxm\ngpu: {{name: {name}}}\n")
+    link = tmp_path / "systems"
+    link.symlink_to(first)
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    config = {
+        "fallback_policy": "deny",
+        "estimation_mode": "op_level",
+        "nextn": 0,
+        "system": "h200_sxm",
+        "systems_paths": [str(link)],
+    }
+    timing = root / "timing.json"
+    timing.write_text(json.dumps(config))
+    real_resolved, calls, opened = scorer.resolved_roots, [], []
+
+    def retarget(directory):
+        link.unlink()
+        link.symlink_to(directory)
+
+    def moves_right_after_the_resolution(cfg):
+        calls.append(1)
+        if len(calls) > 1:
+            retarget(first)  # back at A when the run looks again, so the final check alone would pass
+        found = real_resolved(cfg)
+        if len(calls) == 1:
+            retarget(second)  # A -> B right after the links were resolved
+        return found
+
+    def build(cfg):
+        opened.append(cfg["systems_paths"])
+        retarget(second)  # moves during construction, and returns to A before the end
+        retarget(first)
+        return Ratio()
+
+    monkeypatch.setattr(scorer, "resolved_roots", moves_right_after_the_resolution)
+    monkeypatch.setattr(scorer, "build_estimator", build)
+    out = root / "result.json"
+    scorer.main(["score", "--shards", str(root), "--timing-config", str(timing), "--cell", "cell", "--out", str(out)])
+    inputs = json.loads(out.read_text())["inputs"]
+    assert inputs["systems_roots"] == [str(first.resolve())]
+    assert inputs["system_spec_sha256"] == systems.spec_file_sha256(first / "h200_sxm.yaml")  # A's, not B's
+    assert opened == [[str(first.resolve())]]  # the estimator opens the directory the two fields name
+    assert inputs["timing_config"]["systems_paths"] == [str(link)]  # the record keeps the configuration as given
+
+
+def test_an_estimator_is_bound_to_the_resolved_roots_and_a_missing_root_keeps_its_string():
+    config = {"nextn": 0, "systems_paths": ["/links/a", "/links/absent"]}
+    bound = scorer.bound_to_roots(config, ["/data/a", None])
+    assert bound["systems_paths"] == ["/data/a", "/links/absent"] and config["systems_paths"][0] == "/links/a"
+    assert scorer.bound_to_roots({"nextn": 0}, None) == {"nextn": 0}  # roots that are not explicit are left alone
+
+
 def test_a_scorer_that_changes_while_scoring_is_not_attributed_to_a_commit(tmp_path, monkeypatch):
     calls = []
 

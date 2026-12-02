@@ -321,7 +321,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   is not reported; null when the roots differ, are omitted or `default` (the SDK resolves those from its environment or
   default dataset), or a data pin replaced them), the directory each explicit `systems_paths` root resolved to when scoring
   started (`inputs.systems_roots`, one real path per root, null for a root that did not exist; null when the roots are
-  not explicit; a root that resolves differently by the end of the run is an error) and the resolved shifted-step mode of
+  not explicit; the system spec digest, these roots and the estimator come from one resolution of the links, the estimator being given the resolved real paths, so a link that moves meanwhile cannot make them describe different data; a root that resolves differently by the end of the run is an error) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result. `runtime.scorer` names the scorer
   file's SHA-256 and, in a git checkout, its commit and whether the file differed from it; `runtime.distribution` names the
