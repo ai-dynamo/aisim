@@ -1328,6 +1328,31 @@ def test_engine_overrides_add_fields_but_cannot_replace_a_mapped_one(tmp_path):
             config(point, engine_overrides={name: 1})
 
 
+def test_scheduler_overrides_add_fields_but_cannot_replace_a_mapped_one(tmp_path):
+    point = loaded(tmp_path)
+    overlap = {"result_processing_ms": 5.2, "disable_consecutive_prefill_overlap": False}
+    scheduler = config(point, scheduler_overrides={"overlap_first_token": overlap})["engine"]["workers"]["aggregated"][
+        "scheduler"
+    ]
+    assert scheduler["overlap_first_token"] == overlap and scheduler["scheduler_recv_interval"] == 1
+    assert "overlap_first_token" not in config(point)["engine"]["workers"]["aggregated"]["scheduler"]
+    for name in ("max_batched_tokens", "scheduler_recv_interval", "prefill_decode_interval"):
+        with pytest.raises(ValueError, match="would replace"):
+            config(point, scheduler_overrides={name: 1})
+
+
+def test_cli_passes_scheduler_set_values_as_json_and_rejects_others(tmp_path):
+    root = fetched(tmp_path / "fetched")
+    output = tmp_path / "config.json"
+    base = ["config", "--root", str(root), "--point", "900001", "--database-version", "0.5.23", "--output", str(output)]
+    cache.main([*base, "--scheduler-set", 'overlap_first_token={"result_processing_ms": 5.5}'])
+    scheduler = json.loads(output.read_text())["engine"]["workers"]["aggregated"]["scheduler"]
+    assert scheduler["overlap_first_token"] == {"result_processing_ms": 5.5}
+    for bad in ("nopair", "x=notjson", "=1"):
+        with pytest.raises(SystemExit):
+            cache.main([*base, "--scheduler-set", bad])
+
+
 def test_a_serving_host_cpu_becomes_the_top_level_key_the_prediction_process_looks_host_costs_up_with(tmp_path):
     point = loaded(tmp_path)
     assert "serving_host_cpu" not in config(point)

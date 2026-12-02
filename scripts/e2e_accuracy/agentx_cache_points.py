@@ -598,12 +598,14 @@ def replay_config(
     model=None,
     op_data_probe=None,
     engine_overrides=None,
+    scheduler_overrides=None,
     serving_host_cpu=None,
 ):
     """Replay configuration from the point's resolved settings; raises for what the replay cannot represent.
 
     ``engine_overrides`` adds engine fields the manifests do not carry (kernel lanes, host CPU costs); it may not
-    replace a field this mapping sets. ``serving_host_cpu`` is the CPU model of the serving host as the host-cost
+    replace a field this mapping sets. ``scheduler_overrides`` does the same for ``workers.aggregated.scheduler`` (a
+    measured ``overlap_first_token``). ``serving_host_cpu`` is the CPU model of the serving host as the host-cost
     entries name it: the prediction process then looks the queued tokenizer and unqueued request-path costs up in the
     pinned host-cost dataset instead of taking explicit ``engine.tokenization`` values.
     """
@@ -713,6 +715,11 @@ def replay_config(
         if name in engine:
             raise ValueError(f"The engine override {name!r} would replace a setting the point's manifest sets")
         engine[name] = value
+    scheduler = engine["workers"]["aggregated"]["scheduler"]
+    for name, value in (scheduler_overrides or {}).items():
+        if name in scheduler:
+            raise ValueError(f"The scheduler override {name!r} would replace a setting the point's manifest sets")
+        scheduler[name] = value
     if op_data_probe is not None:
         probe_path(op_data_probe, database_version, engine["hardware"])
     host = {} if serving_host_cpu is None else {"serving_host_cpu": serving_host_cpu}
@@ -830,6 +837,7 @@ def run_point(
     model_dir=MODEL_DIR,
     op_data_probe=None,
     engine_overrides=None,
+    scheduler_overrides=None,
     observed_outputs=True,
     keep_corpus=False,
     serving_host_cpu=None,
@@ -857,6 +865,7 @@ def run_point(
         model=model,
         op_data_probe=op_data_probe,
         engine_overrides=engine_overrides,
+        scheduler_overrides=scheduler_overrides,
         serving_host_cpu=serving_host_cpu,
     )
     directory.mkdir(parents=True, exist_ok=False)
@@ -924,6 +933,7 @@ def run_point(
         "prediction_database_version": database_version,
         "replay_corpus": replay_corpus,
         "engine_overrides": engine_overrides or {},
+        "scheduler_overrides": scheduler_overrides or {},
         "serving_host_cpu": config.get("serving_host_cpu"),
         "prefill_graph_backend": dict(
             zip(("value", "source"), prefill_graph_backend(point["workload"]["server"]["args"]), strict=True)
@@ -982,6 +992,13 @@ def main(argv=None):
             help="add an engine field the manifest does not carry; repeatable",
         )
         command.add_argument(
+            "--scheduler-set",
+            action="append",
+            default=[],
+            metavar="NAME=JSON",
+            help="add a workers.aggregated.scheduler field the manifest does not carry; repeatable",
+        )
+        command.add_argument(
             "--serving-host-cpu",
             help="CPU model of the serving host as the host-cost entries name it; the host-cost lookup then applies",
         )
@@ -1000,15 +1017,19 @@ def main(argv=None):
             )
     args = parser.parse_args(argv)
     if args.command != "fetch":
-        overrides = {}
-        for item in args.engine_set:
-            name, separator, text = item.partition("=")
-            if not separator or not name:
-                parser.error("--engine-set expects NAME=JSON")
-            try:
-                overrides[name] = json.loads(text)
-            except ValueError:
-                parser.error(f"--engine-set {name}: the value is not JSON")
+        overrides, scheduler_overrides = {}, {}
+        for option, items, target in (
+            ("--engine-set", args.engine_set, overrides),
+            ("--scheduler-set", args.scheduler_set, scheduler_overrides),
+        ):
+            for item in items:
+                name, separator, text = item.partition("=")
+                if not separator or not name:
+                    parser.error(f"{option} expects NAME=JSON")
+                try:
+                    target[name] = json.loads(text)
+                except ValueError:
+                    parser.error(f"{option} {name}: the value is not JSON")
     if args.command == "fetch":
         fetch(args.revision, args.output, args.point, model_dir=args.model_dir, corpus=not args.no_corpus)
     elif args.command == "config":
@@ -1021,6 +1042,7 @@ def main(argv=None):
             model=args.model,
             op_data_probe=args.op_data_probe,
             engine_overrides=overrides,
+            scheduler_overrides=scheduler_overrides,
             serving_host_cpu=args.serving_host_cpu,
         )
         args.output.write_bytes(canonical(config))
@@ -1035,6 +1057,7 @@ def main(argv=None):
             model_dir=args.model_dir,
             op_data_probe=args.op_data_probe,
             engine_overrides=overrides,
+            scheduler_overrides=scheduler_overrides,
             observed_outputs=not args.trace_outputs,
             keep_corpus=args.keep_corpus,
             serving_host_cpu=args.serving_host_cpu,
