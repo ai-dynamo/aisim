@@ -147,6 +147,80 @@ def _trt_mxfp4_profile(version: str | None, hardware: str, args: dict, evidence:
     return selected
 
 
+# In the reviewed vLLM releases 0.20.0-0.23.x, a true VLLM_MXFP4_USE_MARLIN
+# returns the Marlin MXFP4 MoE backend before automatic selection
+# (fused_moe/oracle/mxfp4.py: v0.20.0 line 385, v0.21.0 line 422, v0.22.0 and
+# v0.23.0 line 526). That function checks an explicit --moe-backend and a true
+# FlashInfer MXFP4 variable below first (and LoRA in v0.20.0). Expert- and
+# data-parallel layouts are unverified: expert parallel with some all-to-all
+# backends selects batched experts. None of these are mapped. v0.24.0 removed
+# the variable from vllm/envs.py. The label is
+# the collector's kernel_source for that lane; it names vLLM's gpt-oss MoE
+# method, the only MXFP4 architecture resolved here.
+_VLLM_MXFP4_MARLIN_RELEASES = ((0, 20), (0, 23))
+_VLLM_MXFP4_MARLIN_REMOVED = (0, 24)
+_VLLM_MXFP4_PRECEDING_ENV = (
+    "VLLM_USE_FLASHINFER_MOE_MXFP4_BF16",
+    "VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8",
+    "VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8_CUTLASS",
+)
+_VLLM_GPT_OSS_MARLIN_KERNEL_SOURCE = "vllm_gptossmxfp4moe_marlin_marlinexperts"
+
+
+def _vllm_bool(name: str, value) -> bool:
+    try:
+        # vllm/envs.py parses these with maybe_convert_bool: bool(int(value)).
+        return bool(int(str(value)))
+    except ValueError:
+        raise QuantizationMappingError(f"unparsed {name} value: {value!r}", kind="unverified_kernel_mapping") from None
+
+
+def _vllm_mxfp4_kernel_source(version: str | None, args: dict, evidence: dict) -> str | None:
+    """Return the MoE kernel lane a recipe forces through vLLM's environment, if any."""
+    environment = args.get("recipe_environment") or {}
+    value = environment.get("VLLM_MXFP4_USE_MARLIN")
+    if value is None:
+        return None
+    release = re.fullmatch(r"(\d+)\.(\d+)\.\d+", version or "")
+    minor = (int(release.group(1)), int(release.group(2))) if release else None
+    mapping = {"framework_version": version, "VLLM_MXFP4_USE_MARLIN": value}
+    if minor is not None and minor >= _VLLM_MXFP4_MARLIN_REMOVED:
+        evidence["moe_kernel_mapping"] = mapping | {"effect": "ignored: removed from vllm/envs.py in v0.24.0"}
+        return None
+    first, last = _VLLM_MXFP4_MARLIN_RELEASES
+    if minor is None or not first <= minor <= last:
+        raise QuantizationMappingError(
+            "VLLM_MXFP4_USE_MARLIN is mapped only for reviewed vLLM releases (0.20.0-0.23.x)",
+            kind="unverified_kernel_mapping",
+            details=mapping,
+        )
+    if not _vllm_bool("VLLM_MXFP4_USE_MARLIN", value):
+        evidence["moe_kernel_mapping"] = mapping | {"effect": "automatic backend selection"}
+        return None
+    preceding = [
+        name for name in _VLLM_MXFP4_PRECEDING_ENV if name in environment and _vllm_bool(name, environment[name])
+    ]
+    if str(args.get("moe_backend") or "auto") != "auto":
+        preceding.append("--moe-backend")
+    if args.get("enable_lora"):
+        preceding.append("--enable-lora")
+    if args.get("enable_expert_parallel") or int(args.get("data_parallel_size") or 1) > 1:
+        preceding.append("expert or data parallel")
+    if preceding:
+        raise QuantizationMappingError(
+            f"VLLM_MXFP4_USE_MARLIN is not mapped together with {', '.join(preceding)}",
+            kind="unverified_kernel_mapping",
+            details=mapping | {"preceding_controls": preceding},
+        )
+    evidence["moe_kernel_mapping"] = mapping | {
+        "effect": "Marlin MXFP4 MoE backend",
+        "moe_kernel_source": _VLLM_GPT_OSS_MARLIN_KERNEL_SOURCE,
+        "source": f"https://github.com/vllm-project/vllm/blob/v{version}/"
+        "vllm/model_executor/layers/fused_moe/oracle/mxfp4.py",
+    }
+    return _VLLM_GPT_OSS_MARLIN_KERNEL_SOURCE
+
+
 def resolve_checkpoint_quantization(
     checkpoint: dict,
     *,
@@ -214,6 +288,7 @@ def resolve_checkpoint_quantization(
     }
     dynamic = cfg.get("activation_scheme") == "dynamic"
     approximations = detail["approximations"]
+    moe_kernel_source = None
     groups = cfg.get("config_groups") or {}
     categories: dict[str, set[str]] = defaultdict(set)
     if not algorithm:
@@ -234,6 +309,8 @@ def resolve_checkpoint_quantization(
         gemm_algo, moe_algo = "bfloat16", "w4a16_mxfp4"
         if backend == "trtllm":
             moe_algo = _trt_mxfp4_profile(framework_version, hardware, runtime_args or {}, detail)
+        elif backend == "vllm":
+            moe_kernel_source = _vllm_mxfp4_kernel_source(framework_version, runtime_args or {}, detail)
     elif algorithm == "mxfp8":
         if cfg.get("weight_block_size") != [1, 32]:
             raise QuantizationMappingError("MXFP8 scale layout is unresolved", details=detail)
@@ -322,4 +399,7 @@ def resolve_checkpoint_quantization(
             )
     if exclusions or detail["category_algorithms"]:
         detail["requires_checkpoint_split"] = True
-    return {"gemm": gemm, "moe": moe, "evidence": detail}
+    result = {"gemm": gemm, "moe": moe, "evidence": detail}
+    if moe_kernel_source is not None:
+        result["moe_kernel_source"] = moe_kernel_source
+    return result

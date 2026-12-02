@@ -349,7 +349,11 @@ checkout and committed snapshots unchanged.
   block size, memory fraction, KV dtype, prefix caching, chunked prefill, and
   context limit. Request count, length distribution, NumPy sampler, and seed
   come from the resolved workload. Source graph/kernel controls remain evidence
-  when the engine does not model them. Assumptions are applied and labeled by
+  when the engine does not model them. A verified kernel control pins the replay
+  MoE lane instead (see the resolver's kernel-control rule); the point
+  configuration then shows `moe_kernel_source`, and the legacy AIC adapter is
+  marked unsupported. A known measured framework version is shown as
+  `measured_backend_version`. Assumptions are applied and labeled by
   source preparation before either predictor runs.
 - Four independent CI jobs each run two CPU prediction workers (180 seconds per
   point). Selection happens before partitioning; sorted point IDs are distributed
