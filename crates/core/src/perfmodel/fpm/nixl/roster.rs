@@ -1154,6 +1154,12 @@ fn kernel_states_match(tokens: &Value, kernel: u64, states: u64) -> bool {
     lower <= scaled && scaled < lower + num
 }
 
+/// NIXL includes layers with at most one token per state when selecting its common kernel.
+pub(super) fn participates_in_transfer_kernel(spec: &Value) -> bool {
+    let tokens = &spec["tokens_per_state"];
+    recorded_token_state(tokens) && !kernel_states_match(tokens, 1, 0)
+}
+
 fn valid_stock_layer_spec(spec: &Value, group: &Value, first: &Value, worker: bool) -> bool {
     // The hybrid importer accepts a recorded fractional token state as a string.
     if !recorded_token_state(&spec["tokens_per_state"])

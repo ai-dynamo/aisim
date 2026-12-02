@@ -927,7 +927,7 @@ fn gpu_region_owners(rank: &Value) -> Option<BTreeSet<String>> {
 }
 
 /// PP1 NIXL 0.33 compares offsets and member page widths for whole packed MLA rows.
-/// Use only unsplit GPU manager views with the full logical kernel on every group.
+/// Every participating group must have the same measured GPU kernel and physical block stride.
 pub(super) fn packed_mla_members(
     rank: &Value,
     layouts: u8,
@@ -949,6 +949,11 @@ pub(super) fn packed_mla_members(
     let block = groups.first()?["block_size_tokens"]
         .as_u64()
         .filter(|n| *n > 0)?;
+    let kernel = kernels.first()?.as_u64().filter(|&n| n > 0)?;
+    if !block.is_multiple_of(kernel) {
+        return None;
+    }
+    let ratio = block / kernel;
     let [storage] = cache["storages"].as_array()?.as_slice() else {
         return None;
     };
@@ -957,33 +962,41 @@ pub(super) fn packed_mla_members(
         return None;
     }
     let size = storage["size_bytes"].as_u64()?;
-    let blocks = cache["num_blocks"].as_u64().filter(|n| *n > 0)?;
+    let blocks = cache["num_blocks"].as_u64()?.checked_mul(ratio)?;
+    if blocks == 0 {
+        return None;
+    }
     let views = cache["layer_tensors"].as_object()?;
     let mut members = BTreeMap::new();
     let mut row_stride = None;
-    for (group, kernel) in groups.iter().zip(kernels) {
+    let mut transfer_kernel_proven = ratio == 1;
+    for (group, selected) in groups.iter().zip(kernels) {
         if group["kind"] != "attention"
             || !single_head_mla(group)
             || group["block_size_tokens"] != block
-            || kernel.as_u64()? != block
+            || selected.as_u64()? != kernel
         {
             return None;
         }
-        for name in group["layer_names"].as_array()? {
+        let names = group["layer_names"].as_array()?;
+        let mut participates = !names.is_empty();
+        for name in names {
             let name = name.as_str()?;
             let spec = &group["layer_specs"][name];
+            participates &= super::roster::participates_in_transfer_kernel(spec);
             let [view] = views.get(name)?.as_array()?.as_slice() else {
                 return None;
             };
             let stride = view["stride_bytes"][0].as_u64().filter(|v| *v > 0)?;
             let offset = view["storage_offset_bytes"].as_u64()?;
-            let width = spec["page_size_bytes"].as_u64().filter(|v| *v > 0)?;
+            let width = spec["page_size_bytes"].as_u64()? / ratio;
             if storage["storage_id"].as_str()? != view["storage_id"].as_str()?
                 || view["block_axis"] != 0
                 || view["shape"][0] != blocks
                 || view["kernel_block_stride"] != 0
-                || view["kernel_block_size_tokens"] != block
+                || view["kernel_block_size_tokens"] != kernel
                 || size / stride != blocks
+                || width == 0
                 || row_stride
                     .replace(stride)
                     .is_some_and(|other| other != stride)
@@ -993,8 +1006,12 @@ pub(super) fn packed_mla_members(
                 return None;
             }
         }
+        // Compressed layers are absent from the connector's kernel selection. One wholly
+        // participating group proves no larger common divisor than this measured kernel.
+        transfer_kernel_proven |= participates;
     }
-    (!members.is_empty() && members.len() == views.len()).then_some(members)
+    (transfer_kernel_proven && !members.is_empty() && members.len() == views.len())
+        .then_some(members)
 }
 
 /// Test both physical row orders when a capture retains member coordinates without recording the layout.

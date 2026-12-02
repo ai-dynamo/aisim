@@ -445,6 +445,77 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert role("prefill", 64, pp=2).requirement(role("decode", 128, pp=2)) is None
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_packed_mla_handoff_compares_physical_pages_after_manager_blocks_split(compact):
+    from aisim import _runtime
+
+    def role(phase, alias, recorded_kernel=True):
+        # The two singleton MLA groups alias one dense storage. Four 256-token manager blocks
+        # are eight 128-token CUTLASS MLA pages with 576 BF16 values per token.
+        logical_width = 256 * 576 * 2
+        physical_width = logical_width // 2
+        names = ["a", alias]
+        groups = []
+        for name, kind in zip(names, ["MLAAttentionSpec", "SlidingWindowMLASpec"], strict=True):
+            spec = {
+                "spec_type": f"vllm.v1.kv_cache_interface.{kind}",
+                "num_kv_heads": 1,
+                "tokens_per_state": 1,
+                "page_size_bytes": logical_width,
+            }
+            groups.append(
+                {
+                    **spec,
+                    "kind": "attention",
+                    "block_size_tokens": 256,
+                    "layer_names": [name],
+                    "layer_specs": {name: spec},
+                }
+            )
+        view = {
+            "storage_id": "s0",
+            "storage_offset_bytes": 0,
+            "stride_bytes": [physical_width, physical_width, 1152, 1],
+            "shape": [8, 1, 128, 1152],
+            "element_size_bytes": 1,
+            "block_axis": 0,
+            "kernel_block_size_tokens": 128,
+            "kernel_block_stride": 0,
+        }
+        rank = {
+            "kind": "worker",
+            "phase": phase,
+            "runtime": {"version": "0.33.0"},
+            "resolved_config": {
+                "model_config": {"use_mla": True},
+                "parallel_config": {"pipeline_parallel_size": 1},
+                "kv_transfer_config": {"kv_connector": "NixlConnector", "kv_buffer_device": "cuda"},
+            },
+            "cache": {
+                "kv_cache_layout": "BLHNC",
+                "num_blocks": 4,
+                "groups": groups,
+                "layer_tensors": {name: [view] for name in names},
+                "storages": [{"storage_id": "s0", "size_bytes": 4 * logical_width, "device": "cuda:0"}],
+            },
+        }
+        if recorded_kernel:
+            rank["cache"]["model_runner"] = {"kernel_block_sizes": [128, 128]}
+        evidence = {"artifacts": [{"evidence": rank}]}
+        if compact:
+            workers = json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))
+            assert workers[0].get("packed_mla_members") == (
+                {name: [0, physical_width] for name in names} if recorded_kernel else None
+            )
+            evidence = {"worker_observations": workers}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
+
+    sender = role("prefill", "b")
+    assert sender.requirement(role("decode", "b")) is None
+    assert "packed MLA member pages" in sender.requirement(role("decode", "c"))
+    assert sender.requirement(role("decode", "c", recorded_kernel=False)) is None
+
+
 def _with_transfer_markers(profile, *, version="0.31.0"):
     """The P/D markers of a hand-made profile on every grouped deployment, with the page as the transfer bytes."""
     profile = deepcopy(profile)
@@ -3933,6 +4004,25 @@ def test_grouped_push_compares_possible_unphased_backend_sets_after_compaction(v
         observed("decode", {"worker_observations": compact})
 
 
+def test_grouped_pd_compares_cache_dtype_aliases_only_on_an_observed_checked_connector():
+    from aisim import _runtime
+
+    def role(phase, dtype, checked):
+        settings = {"model_config": {"dtype": "bfloat16"}, "cache_config": {"cache_dtype": dtype}}
+        if checked is not None:
+            settings["kv_transfer_config"] = {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"enforce_handshake_compat": checked},
+            }
+        return _runtime.GroupedPdObservation(phase, (json.dumps({"runtime_settings": settings}), None, "auto"))
+
+    for checked in (None, False, True):
+        sender = role("prefill", "fp8", checked)
+        receiver = role("decode", "fp8_e4m3", checked)
+        assert (sender.requirement(receiver) is None) == (checked is not True)
+        assert "kv_cache_dtype" in sender.requirement(role("decode", "fp8_e5m2", checked))
+
+
 @pytest.mark.parametrize(
     "field,initial,changed",
     [
@@ -3999,9 +4089,13 @@ def test_grouped_pd_compares_initialized_handoff_fields(grouped_case, field, ini
                 "raw_cache_config": {"groups": [{**group, "head_size": head_size}]},
             }
             return json.dumps({"artifacts": [{"evidence": worker}]})
+        settings = {"model_config": {"model": model}, "cache_config": {"cache_dtype": kv_cache_dtype}}
+        if field == "kv_cache_dtype":
+            # CUDA fp8 aliases have identical storage. A checked NIXL handshake hashes their exact spelling.
+            settings["kv_transfer_config"] = {"kv_connector": "NixlConnector"}
         return json.dumps(
             {
-                "runtime_settings": {"model_config": {"model": model}, "cache_config": {"cache_dtype": kv_cache_dtype}},
+                "runtime_settings": settings,
                 "artifacts": [{"evidence": {"kind": "worker", "attention_backend": attention_backend}}],
             }
         )

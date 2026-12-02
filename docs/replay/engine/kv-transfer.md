@@ -176,7 +176,9 @@ coordinates and counts permit.
 A vLLM 0.33.0 worker that receives PP1 MLA cache pages as whole packed rows
 checks each member layer's byte offset and page width against its peer. Replay
 applies that check when the saved layouts and GPU views identify the registered
-pages. Older captures can lack those measurements.
+pages. When the worker splits a manager block into several physical pages,
+NIXL divides the layer's logical page width by that count. Older captures can
+lack those measurements.
 
 On vLLM 0.33.0, indexed import checks that Mamba state tensors occupy
 consecutive bytes in the order recorded by the cache spec. Moving the second
