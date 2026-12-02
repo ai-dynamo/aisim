@@ -39,14 +39,12 @@ def evidence(script):
 
 
 def test_readme_residual_table_is_the_script_output(script, evidence):
-    """The README's model-against-FPM table is what the script prints for the table the code holds."""
-    readme = (SCRIPT.parent / "README.md").read_text(encoding="utf-8")
-    fpm = script.load()[1]
-    for cell, (inside, outside) in script.residuals(evidence, fpm).items():
-        row = (
-            f"| {cell[0]} TP{cell[1]}/EP{cell[2]} | {script.span(inside)} | {script.span(outside, with_batches=True)} |"
-        )
-        assert row in readme.splitlines(), row
+    """The README's model-against-FPM table is, line for line, what the script prints for the table the code holds."""
+    expected = script.residual_table(evidence, script.load()[1])
+    lines = (SCRIPT.parent / "README.md").read_text(encoding="utf-8").splitlines()
+    start = lines.index(expected[0])
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("|")), len(lines))
+    assert lines[start:end] == expected
 
 
 def test_mtp_iteration_table_is_the_script_output(evidence):
