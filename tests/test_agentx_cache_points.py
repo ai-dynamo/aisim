@@ -1039,6 +1039,37 @@ def test_every_resolved_setting_no_mapping_consumes_is_reported_not_modeled(tmp_
     }
 
 
+def test_recipe_flags_the_resolved_settings_omit_and_no_mapping_reads_are_reported(tmp_path):
+    point = loaded(tmp_path)
+    point["workload"]["server"]["args"] = {
+        **point["workload"]["server"]["args"],
+        # Dropped before: the worker records no resolved value and no mapping reads them.
+        "schedule-policy": "shortest-prefill-first",
+        "strip-thinking-cache": True,
+        "tokenizer-worker-num": 6,
+        # Read by the mapping, recorded under another resolved name, or reported under the resolved name.
+        "scheduler-recv-interval": 10,
+        "tensor-parallel-size": 1,
+        "mamba-ssm-dtype": "float32",
+    }
+    assert cache.not_modeled(point["workload"]) == {
+        "mamba_ssm_dtype": "float32",
+        "recipe_flags_not_modeled": {
+            "schedule-policy": "shortest-prefill-first",
+            "strip-thinking-cache": True,
+            "tokenizer-worker-num": 6,
+        },
+    }
+    # The tokenizer worker count is consumed only when the overrides lower the same count.
+    lowered = {"tokenization": {"workers": 6, "per_input_token_us": 1.0}}
+    assert cache.not_modeled(point["workload"], lowered)["recipe_flags_not_modeled"] == {
+        "schedule-policy": "shortest-prefill-first",
+        "strip-thinking-cache": True,
+    }
+    other = {"tokenization": {"workers": 1, "per_input_token_us": 1.0}}
+    assert "tokenizer-worker-num" in cache.not_modeled(point["workload"], other)["recipe_flags_not_modeled"]
+
+
 @pytest.mark.parametrize(
     "path,value",
     [

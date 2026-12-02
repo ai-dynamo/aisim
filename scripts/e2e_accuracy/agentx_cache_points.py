@@ -111,6 +111,29 @@ PREFILL_DELAYER_FLAGS = {
     "prefill-delayer-max-delay-ms": "max_delay_ms",
 }
 VERIFY_BACKEND_DEFAULT = "no recipe flag: the verify lane is unset (SGLang default)"
+# Requested recipe flags the mapping reads itself (prefill_graph_backend, scheduler_recv_interval,
+# prefill_decode_interval, linear_attention_verify_backend, the Mamba checkpoint settings, the model name fallback).
+# Any other recipe flag is consumed only through its resolved setting (CONSUMED_ARGS) or is reported by not_modeled.
+RECIPE_FLAGS_READ = frozenset(
+    {
+        "served-model-name",
+        "cuda-graph-backend-prefill",
+        "disable-cuda-graph",
+        "disable-prefill-cuda-graph",
+        "scheduler-recv-interval",
+        "prefill-decode-interval",
+        "linear-attn-verify-backend",
+        "mamba-track-interval",
+        "mamba-max-states-per-path",
+    }
+)
+# Recipe flags whose resolved setting the worker records under another name.
+RECIPE_FLAG_ALIASES = {
+    "tensor-parallel-size": "tp_size",
+    "expert-parallel-size": "ep_size",
+    "data-parallel-size": "dp_size",
+    "pipeline-parallel-size": "pp_size",
+}
 KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
 HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
 # The worker's host pools (KV, Mamba state, indexer) must add up to the configured host size within this fraction.
@@ -713,10 +736,27 @@ def mamba_cache_config(point_id, server):
     return config, sources
 
 
-def not_modeled(workload):
-    """Resolved server settings no mapping consumes, with their values, for the report."""
+def not_modeled(workload, engine_overrides=None):
+    """Server settings no mapping consumes, with their values, for the report.
+
+    Resolved settings come first, under their resolved names. The worker records only a subset of its settings, so
+    requested recipe flags that subset leaves out and no mapping reads are listed too, under
+    ``recipe_flags_not_modeled`` (only when there are any). ``--tokenizer-worker-num`` counts as consumed when
+    ``engine_overrides`` lower the same count into ``engine.tokenization.workers``.
+    """
     effective = workload["server"]["effective"]
     result = {name: value for name, value in sorted(effective["server_args"].items()) if name not in CONSUMED_ARGS}
+    workers = ((engine_overrides or {}).get("tokenization") or {}).get("workers")
+    flags = {}
+    for flag, value in sorted((workload["server"].get("args") or {}).items()):
+        name = RECIPE_FLAG_ALIASES.get(flag, flag.replace("-", "_"))
+        if flag in RECIPE_FLAGS_READ or name in CONSUMED_ARGS or name in effective["server_args"]:
+            continue
+        if flag == "tokenizer-worker-num" and workers is not None and workers == value:
+            continue
+        flags[flag] = value
+    if flags:
+        result["recipe_flags_not_modeled"] = flags
     pools = effective.get("hicache")
     if pools is not None:
         # The replay models the host KV pool and the host Mamba state slots (``kv_cache.mamba_cache``); the indexer
@@ -1150,7 +1190,7 @@ def run_point(
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},
-        "not_modeled": not_modeled(point["workload"]),
+        "not_modeled": not_modeled(point["workload"], engine_overrides),
         "runtime_caveat": point["workload"].get("runtime_caveat"),
         "acceptance": point["workload"].get("acceptance"),
         **scores,
