@@ -95,6 +95,52 @@ launch-bound kernels on the side stream at the constant latency, minus the
 q/k/v projection they overlap. The result is reported with source
 `estimated`.
 
+## QSA context
+
+SGLang v0.5.23 scores the query rows of every QSA decode, MTP target verify
+and draft extend in one TileLang decode MQA kernel. It launches the smallest
+of 1, 16 and 256 CTAs per row that is at least `ceil(4 * SMs / rows)`, where
+the rows are the requests times their query tokens
+(`srt/layers/attention/qsa/mqa.py`, `_decode_ctas_per_row`). With 256 CTAs per
+row, the call's cost follows its total work, so AISim reads the QSA layer at
+the batch's mean context. Past the switch, each row's 16 (or 1) CTAs stride
+over that row's own context, so the call lasts as long as its longest request.
+AISim then reads it at the batch's longest context.
+
+| System | SMs | Mean up to | Longest from | MTP verify at `nextn` 3 |
+| --- | --- | --- | --- | --- |
+| `h200_sxm` | 132 | 32 rows | 33 rows | 9 requests |
+| `b200_sxm`, `b300_sxm` | 148 | 36 rows | 37 rows | 10 requests |
+| `gb300` | 152 | 37 rows | 38 rows | 10 requests |
+
+Other systems and SGLang versions keep the mean. In FPM step captures, the
+draft-extend time past the switch followed the longest context (R² 0.90-0.95
+on H200 TP2 and B300 TP1) better than the mean (0.61-0.87). Below the switch
+the mean fit better.
+
+The longest context comes from the `past_kv_lengths` of a decode-only
+forward-pass rank, plus the current token. SGLang replay fills them. A caller
+that passes totals only (Sweeper, Planner, the static CLI, and replay when it
+prices each rank's phases, as with a `decode_speedup_ratio` other than 1) gets
+the mean as before, and a QSA call past the switch is then reported with
+source `estimated`. The rows are the scheduled requests', not the CUDA-graph batch
+that serving pads them to. A rank that computes prefill and decode reads the
+mean; SGLang MTP never schedules one. The MTP draft decode (`mtp_draft`) reads
+a budget-sized selection at any context and keeps its pricing.
+
+### MTP verify rows
+
+The table's `verify` rows time the target verify. Each of `batch_size`
+requests runs `seq_len` = `nextn + 1` query tokens over `x - seq_len` cached
+tokens, so its last query token attends `x` keys, as for a decode row. The
+target verify and the draft extend read these rows at their requests and at
+`x` = context + `nextn`, with the context (mean or longest, above) including
+the current token. Until the table holds verify rows for the key and width,
+they read the decode rows at all `batch * (nextn + 1)` rows and `x` = context,
+as before, and report source `estimated`. A table written before the
+`seq_len` column holds context rows (`seq_len` = `x`) and decode rows
+(`seq_len` = 1) only.
+
 ## Prefill host floor
 
 SGLang runs an MTP prefill (target extend and draft prefill) as a breakable
@@ -165,6 +211,7 @@ are resident.
   `linear_attention_verify_backend` and `linear_attention_replayssm_spec`,
   which are carried and rendered but not yet priced: GDN verification uses the
   decode lane and the recurrent verify.
-- QSA and GDN verification are priced as `nextn + 1` decode tokens per request;
-  their shared-KV verify kernels have no width channel.
+- GDN verification is priced as `nextn + 1` decode tokens per request; its
+  verify kernels have no width channel. QSA verification reads
+  `verify` rows when the table has them (see [MTP verify rows](#mtp-verify-rows)).
 - Accuracy has not been measured.

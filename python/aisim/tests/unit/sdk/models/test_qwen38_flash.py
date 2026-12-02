@@ -8,9 +8,13 @@ vendored; these tests write a synthetic config with the published geometry.
 
 import json
 from collections import Counter
+from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model
@@ -237,6 +241,212 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
     assert len(overlap) == 1 and '"quant_mode":"fp8_block"' in overlap[0]._spec_json().replace(" ", "")
     # Draft prefill extends over the prompt.
     assert any(op._name == "draft_mtp_prefill_qsa" for op in model.context_ops)
+
+
+@pytest.mark.parametrize("nextn", [0, 1, 3])
+def test_target_qsa_calls_carry_their_query_tokens_per_request(checkpoint, nextn):
+    """With MTP every target decode is a verify of nextn + 1 tokens per request, and the
+    draft extend runs the same width; the draft decodes and every prefill run one per
+    request (decode) or their own extend (prefill)."""
+    model = build(checkpoint(), tp=2, nextn=nextn)
+    width = {s["name"]: s["query_tokens"] for s in _kinds(model.generation_ops, "Qwen38Qsa")}
+    assert width.pop("generation_qsa") == nextn + 1
+    if nextn:
+        assert width == {"draft_mtp_extend_qsa": nextn + 1}
+    else:
+        assert width == {}
+    decodes = [s["TokenScale"]["op"] for s in _specs(model.generation_ops) if "TokenScale" in s]
+    assert [op["Qwen38Qsa"]["query_tokens"] for op in decodes if "Qwen38Qsa" in op] == ([1] if nextn > 1 else [])
+    assert {s["query_tokens"] for s in _kinds(model.context_ops, "Qwen38Qsa")} == {1}
+
+
+def _qsa_systems_root(tmp_path, qsa, verify_rows):
+    """The default systems root with a synthetic H200 Qwen3.8 module table for the ``qsa``
+    op's key: decode rows at the packed batches 32 and 40 and contexts 8192 and 65536, and
+    with ``verify_rows`` target-verify rows (4 query tokens per request) at 8 and 10
+    requests whose last query token attends the context plus 3 drafts."""
+    default = Path(default_systems_path())
+    root = tmp_path / "systems"
+    root.mkdir()
+    for entry in default.iterdir():
+        if entry.name != "data":
+            (root / entry.name).symlink_to(entry)
+    data = root / "data/h200_sxm"
+    data.mkdir(parents=True)
+    for entry in (default / "data/h200_sxm").iterdir():
+        if entry.name != "qwen38":
+            (data / entry.name).symlink_to(entry)
+    rows = [
+        ("generation", 32, 0, 8192, 1, 0.135),
+        ("generation", 32, 0, 65536, 1, 0.189),
+        ("generation", 40, 0, 8192, 1, 0.150),
+        ("generation", 40, 0, 65536, 1, 0.240),
+    ]
+    if verify_rows:
+        rows += [
+            ("verify", 8, 8191, 8195, 4, 0.30),
+            ("verify", 8, 65535, 65539, 4, 0.40),
+            ("verify", 10, 8191, 8195, 4, 0.35),
+            ("verify", 10, 65535, 65539, 4, 0.70),
+        ]
+    n = len(rows)
+    key = {
+        name: [qsa[name]] * n
+        for name in (
+            "tp_size",
+            "hidden_size",
+            "num_heads",
+            "num_kv_heads",
+            "head_dim",
+            "indexer_n_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "indexer_compress_ratio",
+            "indexer_dtype",
+        )
+    }
+    directory = root / "data/h200_sxm/qwen38/sglang/0.5.23"
+    directory.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "kernel_source": ["fixture"] * n,
+                "architecture": ["Qwen4ExpForConditionalGeneration"] * n,
+                "component": ["qsa"] * n,
+                "phase": [row[0] for row in rows],
+                "role": ["target"] * n,
+                **key,
+                "kv_cache_dtype": [qsa["kv_cache_dtype"].lower()] * n,
+                "ple_table_dtype": ["none"] * n,
+                "batch_size": [row[1] for row in rows],
+                "prefix": [row[2] for row in rows],
+                "x": [row[3] for row in rows],
+                "seq_len": [row[4] for row in rows],
+                "used_cuda_graph": [True] * n,
+                "measurement_scope": ["local_compute"] * n,
+                "latency": [row[5] for row in rows],
+            }
+        ),
+        directory / "qwen38_module_perf.parquet",
+    )
+    return root
+
+
+def _verify_step(lengths, lists):
+    """A decode-only rank of ``lengths`` requests (each including the current token) at
+    MTP nextn 3, in the packed operation-graph convention: 4 requests per request at the
+    integer mean context, and with ``lists`` each request's past KV once per verified token."""
+    requests = 4 * len(lengths)
+    scheduled = {
+        "num_decode_requests": requests,
+        "sum_decode_kv_tokens": requests * (sum(lengths) // len(lengths)),
+    }
+    if lists:
+        scheduled["extend_lengths"] = [1] * requests
+        scheduled["past_kv_lengths"] = [length - 1 for length in lengths for _ in range(4)]
+    return {"version": 1, "scheduled_requests": scheduled}
+
+
+@pytest.mark.parametrize("verify_rows", [False, True])
+def test_verify_qsa_reads_the_longest_request_past_the_indexer_switch(checkpoint, tmp_path, verify_rows):
+    """H200's indexer runs 16 CTAs per query row from 33 rows (132 SMs): an MTP verify of
+    10 requests (40 rows) lasts as long as its longest request, 8 requests (32 rows) cost
+    their total work. With per-request lengths the target verify and the draft extend
+    read the longest context past the switch; with totals only they keep the mean,
+    labeled estimated. Without verify rows they read the decode rows at all 40 rows
+    (estimated); with them, the verify rows at 10 requests and context + 3."""
+    path = checkpoint()
+    model = build(path, tp=2, nextn=3)
+    (qsa,) = [s for s in _kinds(model.generation_ops, "Qwen38Qsa") if s["name"] == "generation_qsa"]
+    root = _qsa_systems_root(tmp_path, qsa, verify_rows)
+    config = ForwardPassPerfModelConfig(
+        model=path,
+        system="h200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type="aggregated",
+        tp=2,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        nextn=3,
+        database_mode="HYBRID",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+        systems_paths=(str(root),),
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+
+        def priced(lengths, lists):
+            detail = estimator.estimate_forward_pass_detailed([_verify_step(lengths, lists)])
+            (rank,) = detail["ranks"]
+            return detail["latency_ms"], {o["name"]: (o["latency_ms"], o["source"]) for o in rank["operations"]}
+
+        layers = {"generation_qsa": qsa["scale_factor"], "draft_mtp_extend_qsa": 1.0}
+        # 10 requests: mean context 8192 (81920 / 10), longest 65536.
+        past_switch = [65536, 1824] + [1820] * 8
+        # 8 requests: mean 8192 (65536 / 8), longest 32769.
+        below_switch = [32769] + [4681] * 7
+        longest_ms, longest = priced(past_switch, lists=True)
+        mean_ms, mean = priced(past_switch, lists=False)
+        below_ms, below = priced(below_switch, lists=True)
+        below_totals_ms, below_totals = priced(below_switch, lists=False)
+        own = "silicon" if verify_rows else "estimated"
+        at = {
+            # (longest past the switch, mean past the switch, mean below it), per layer.
+            False: (0.240, 0.150, 0.135),
+            True: (0.70, 0.35, 0.30),
+        }[verify_rows]
+        for name, count in layers.items():
+            assert longest[name] == (pytest.approx(at[0] * count), own)
+            assert mean[name] == (pytest.approx(at[1] * count), "estimated")
+            assert below[name] == below_totals[name] == (pytest.approx(at[2] * count), own)
+        # Nothing else moves: the draft decode reads its budget-sized selection.
+        for name in set(longest) - set(layers):
+            assert longest[name] == mean[name]
+        assert longest_ms - mean_ms == pytest.approx((at[0] - at[1]) * sum(layers.values()))
+        assert below_ms == below_totals_ms
+        assert estimator.estimate_forward_pass_time_ms([_verify_step(past_switch, True)]) == pytest.approx(longest_ms)
+    finally:
+        estimator.close()
+
+
+@pytest.mark.parametrize(("model", "nextn"), [("Qwen/Qwen3-8B", 0), ("Qwen/Qwen3-8B", 3)])
+def test_other_models_ignore_per_request_lengths(model, nextn):
+    """Only the Qwen3.8 QSA reads per-request contexts: another model's estimate is the
+    same with and without ``past_kv_lengths``, past any CTA switch."""
+    config = ForwardPassPerfModelConfig(
+        model=model,
+        system="h200_sxm",
+        backend="sglang",
+        worker_type="aggregated",
+        nextn=nextn,
+        database_mode="SOL",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        width = nextn + 1
+        for lengths in ([4096] * 8, [1024] * 63 + [131072]):
+            requests = width * len(lengths)
+            totals = {
+                "num_decode_requests": requests,
+                "sum_decode_kv_tokens": requests * (sum(lengths) // len(lengths)),
+            }
+            lists = totals | {
+                "extend_lengths": [1] * requests,
+                "past_kv_lengths": [length - 1 for length in lengths for _ in range(width)],
+            }
+            steps = [[{"version": 1, "scheduled_requests": scheduled}] for scheduled in (totals, lists)]
+            assert estimator.estimate_forward_pass_detailed(steps[0]) == estimator.estimate_forward_pass_detailed(
+                steps[1]
+            )
+            assert estimator.estimate_forward_pass_time_ms(steps[0]) == estimator.estimate_forward_pass_time_ms(
+                steps[1]
+            )
+    finally:
+        estimator.close()
 
 
 @pytest.mark.parametrize(("nextn", "kernels"), [(3, 26), (1, 8)])

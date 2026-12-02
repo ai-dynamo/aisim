@@ -639,11 +639,12 @@ impl Availability<'_> {
                 module_file() && self.db.qwen38.covers_qsa(o)?,
                 format!(
                     "{BASENAME} QSA rows for {} (role={}, tp_size={}, is_context={}, \
-                     kv_cache_dtype={}, indexer_dtype={})",
+                     query_tokens={}, kv_cache_dtype={}, indexer_dtype={})",
                     o.name,
                     o.role,
                     o.tp_size,
                     o.is_context,
+                    o.query_tokens,
                     o.kv_cache_dtype.mapping().name,
                     o.indexer_dtype
                 ),

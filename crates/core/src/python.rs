@@ -656,8 +656,10 @@ enum FpmEvidencePhase {
 /// A recorded estimate's phase, three iteration totals and correction bits.
 type FpmEvidenceKey = (FpmEvidencePhase, u32, u32, u32, u64);
 
-/// A group iteration: every rank's query in DP order.
-type IterationKey = Vec<RankQuery>;
+/// A group iteration: every rank's query in DP order, each with the longest
+/// decode context its operation graph reads (0 when it reads none; see
+/// [`IterationPricing::request_contexts`]).
+type IterationKey = Vec<(RankQuery, u32)>;
 
 /// A recorded rank estimate's kind, the rank's query and the bits of the
 /// iteration's correction.
@@ -678,6 +680,12 @@ struct IterationPricing {
     /// the phase memo's does. Absent while the model collects lookup coverage,
     /// which counts every invocation.
     memo: Option<Memo<IterationKey, Arc<PricedIteration>>>,
+    /// Whether the operation graph reads each decode rank's per-request
+    /// contexts (a Qwen3.8 QSA past its indexer's CTA switch; see
+    /// [`PerfEngine::reads_request_contexts`]): its ranks then carry
+    /// `extend_lengths` and `past_kv_lengths`
+    /// ([`AicTimingModel::operation_rank_metrics`]).
+    request_contexts: bool,
     /// How a mixed operation-graph rank's operations split into prefill and
     /// decode evidence, per operation-name list the model reports.
     mixed_splits: Mutex<Vec<Arc<MixedSplit>>>,
@@ -791,6 +799,8 @@ impl IterationPricing {
         Ok(Some(Self {
             model: Arc::clone(model),
             dispatch,
+            request_contexts: matches!(dispatch, IterationDispatch::Operations { .. })
+                && native.reads_request_contexts(),
             mix_step_passes: native.mix_step_passes(),
             memo: model
                 .fpm_query_coverage()?
@@ -1518,6 +1528,80 @@ impl AicTimingModel {
         Ok(Some(query))
     }
 
+    /// `query`'s metrics with the per-request detail of `rank`'s work in the
+    /// packed convention of [`Self::rank_query`], for an operation graph that
+    /// reads it ([`IterationPricing::request_contexts`]): `extend_lengths` and
+    /// `past_kv_lengths` with one entry per packed request, prefill requests
+    /// first. A prefill request lists its new tokens and prefix. A decode
+    /// request is listed once per verified token (`verify_width` times), each a
+    /// one-token decode over the request's past KV, its context excluding the
+    /// current token, as the packed counters price `B * v` requests at their
+    /// full context.
+    fn operation_rank_metrics(
+        query: &RankQuery,
+        rank: &RankWork,
+    ) -> Result<crate::ForwardPassMetrics> {
+        let mut metrics = rank_metrics(query);
+        let (mut extend, mut past) = (Vec::new(), Vec::new());
+        if query[1] > 0 {
+            let prefill = rank
+                .prefill
+                .as_ref()
+                .context("prefill query without prefill work")?;
+            ensure!(
+                prefill.requests.len() == prefill.totals.batch_size,
+                "rank {} reported {} prefill requests for a batch of {}",
+                rank.dp_rank,
+                prefill.requests.len(),
+                prefill.totals.batch_size
+            );
+            for &(new_tokens, prefix_tokens, _) in &prefill.requests {
+                extend.push(new_tokens as u64);
+                past.push(prefix_tokens as u64);
+            }
+        }
+        if query[3] > 0 {
+            let decode = rank
+                .decode
+                .as_ref()
+                .context("decode query without decode work")?;
+            ensure!(
+                decode.lengths.len() == decode.batch_size
+                    && decode.lengths.iter().all(|length| *length > 0),
+                "rank {} reported {} decode context lengths for a batch of {}, each length \
+                 including its current token",
+                rank.dp_rank,
+                decode.lengths.len(),
+                decode.batch_size
+            );
+            for &length in &decode.lengths {
+                for _ in 0..decode.verify_width {
+                    extend.push(1);
+                    past.push(length as u64 - 1);
+                }
+            }
+        }
+        if !extend.is_empty() {
+            metrics.scheduled_requests.extend_lengths = Some(extend);
+            metrics.scheduled_requests.past_kv_lengths = Some(past);
+        }
+        Ok(metrics)
+    }
+
+    /// The longest context of `rank`'s decode requests, including the current
+    /// token, when `pricing` reads it; 0 otherwise. Keys a priced iteration
+    /// beside its rank queries.
+    fn rank_context_key(pricing: &IterationPricing, rank: &RankWork) -> u32 {
+        if !pricing.request_contexts {
+            return 0;
+        }
+        rank.decode
+            .as_ref()
+            .and_then(|decode| decode.lengths.iter().max())
+            .and_then(|&longest| u32::try_from(longest).ok())
+            .unwrap_or(0)
+    }
+
     /// Price one iteration with the canonical model: the plain estimate of
     /// whole-model FPM, with each rank's phase terms when its table carries
     /// power, its detailed estimate while diagnostics are captured, and for
@@ -1529,11 +1613,19 @@ impl AicTimingModel {
         &self,
         pricing: &IterationPricing,
         queries: &[RankQuery],
+        ranks: Option<&[RankWork]>,
         capture: bool,
     ) -> Result<PricedIteration> {
         let dispatch = pricing.dispatch;
         let model = &pricing.model;
-        let metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
+        let metrics: Vec<_> = match ranks.filter(|_| pricing.request_contexts) {
+            Some(ranks) => queries
+                .iter()
+                .zip(ranks)
+                .map(|(query, rank)| Self::operation_rank_metrics(query, rank))
+                .collect::<Result<_>>()?,
+            None => queries.iter().map(rank_metrics).collect(),
+        };
         let whole_model = matches!(dispatch, IterationDispatch::WholeModel { .. });
         if whole_model && !capture && !self.fpm_power {
             let total_ms = model
@@ -2190,12 +2282,22 @@ impl TimingModel for AicTimingModel {
         }
         let capture = self.diagnostic_model.is_some();
         let price = || {
-            self.price_iteration(pricing, &queries, capture)
+            self.price_iteration(pricing, &queries, Some(ranks), capture)
                 .map(Arc::new)
         };
         let priced = match &pricing.memo {
             Some(memo) => {
-                memo.get_or_price_by(&OnThread, queries.as_slice(), <[RankQuery]>::to_vec, price)?
+                let key: IterationKey = queries
+                    .iter()
+                    .zip(ranks)
+                    .map(|(query, rank)| (*query, Self::rank_context_key(pricing, rank)))
+                    .collect();
+                memo.get_or_price_by(
+                    &OnThread,
+                    key.as_slice(),
+                    <[(RankQuery, u32)]>::to_vec,
+                    price,
+                )?
             }
             None => price()?,
         };
@@ -9527,7 +9629,9 @@ mod tests {
         // detailed route. Both must satisfy these values independently.
         for capture in [false, true] {
             for _ in 0..2 {
-                let priced = timing.price_iteration(pricing, &queries, capture).unwrap();
+                let priced = timing
+                    .price_iteration(pricing, &queries, None, capture)
+                    .unwrap();
                 assert!(close(priced.total_ms, 25.5), "{}", priced.total_ms);
                 assert!(close(priced.wait_ms, 40.5), "{}", priced.wait_ms);
                 assert_eq!(priced.estimate.is_some(), capture);
@@ -10070,6 +10174,74 @@ mod tests {
         ] {
             assert!(AicTimingModel::rank_query(dispatch, &empty_context).is_err());
         }
+    }
+
+    #[test]
+    fn op_graph_replay_lists_request_contexts_for_the_qwen38_qsa() {
+        use crate::operators::qwen38::tests::qsa_db;
+        use crate::perfmodel::engine::runtime::tests::{packed_decode_metrics, qwen38_qsa_engine};
+
+        pyo3::Python::initialize();
+        let decode = |batch, x, latency| ("qsa", "generation", "target", batch, 0, x, latency);
+        let (_root, db) = qsa_db(
+            "h200_sxm",
+            "0.5.23",
+            &[decode(40, 8192, 0.150), decode(40, 65536, 0.240)],
+            &[1; 2],
+        );
+        let model = Arc::new(ForwardPassPerfModel::from_engine(
+            Arc::new(qwen38_qsa_engine(db, 3, 4).unwrap()),
+            Default::default(),
+        ));
+        let engine = Python::attach(|py| py.None());
+        let timing = with_iteration_pricing(python_timing_model(engine, false), &model);
+        let pricing = timing.iteration.as_ref().unwrap();
+        assert!(pricing.request_contexts);
+        // An SGLang decode rank of 10 requests verifying 4 tokens each (40
+        // query rows, past H200's switch), its lengths including the current
+        // token.
+        let rank = |lengths: &[usize]| RankWork {
+            dp_rank: 0,
+            prefill: None,
+            decode: Some(crate::engine::DecodeWork {
+                batch_size: lengths.len(),
+                active_kv_tokens: lengths.iter().sum(),
+                mean_context_length: lengths.iter().sum::<usize>() / lengths.len(),
+                kv_bound_tokens: 1 << 24,
+                lengths: lengths.to_vec(),
+                widths: vec![4; lengths.len()],
+                verify_width: 4,
+            }),
+        };
+        let mut skewed = vec![65536, 1824];
+        skewed.extend([1820; 8]);
+        let even = [8192; 10];
+        // Same totals, so the same rank query: the iteration memo keys the
+        // longest context, and the pass reads it.
+        let (skewed, even) = (rank(&skewed), rank(&even));
+        let query = AicTimingModel::rank_query(pricing.dispatch, &skewed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            query,
+            AicTimingModel::rank_query(pricing.dispatch, &even)
+                .unwrap()
+                .unwrap()
+        );
+        for _ in 0..2 {
+            assert!((iteration_ms(&timing, std::slice::from_ref(&skewed)) - 0.240).abs() < 1e-9);
+            assert!((iteration_ms(&timing, std::slice::from_ref(&even)) - 0.150).abs() < 1e-9);
+        }
+        // The metrics list each request's past KV once per verified token,
+        // matching the packed counters.
+        let metrics = AicTimingModel::operation_rank_metrics(&query, &skewed).unwrap();
+        let mut lengths = vec![65536, 1824];
+        lengths.extend([1820; 8]);
+        assert_eq!(
+            metrics.scheduled_requests,
+            packed_decode_metrics(&lengths, 4, true).scheduled_requests
+        );
+        crate::perfmodel::fpm::validate_forward_pass_metrics(&metrics).unwrap();
     }
 
     /// A packaged Qwen3-0.6B operation-level model, or `None` when the
@@ -10774,7 +10946,7 @@ mod tests {
                 .map(|rank| AicTimingModel::rank_query(dispatch, rank).unwrap().unwrap())
                 .collect();
             let evidence = timing
-                .price_iteration(pricing, &queries, capture)
+                .price_iteration(pricing, &queries, None, capture)
                 .unwrap()
                 .evidence;
             // One part per pure rank, in rank order; each rank's memo entry

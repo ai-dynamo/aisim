@@ -135,7 +135,8 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   pool execution plan; P2P fabric selectors and independent F-node width
 //   are part of the same positional wire-format change.
 // - 31 (Qwen3.8-Flash-Next): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
-//   module variants and the Qwen38PrefillHost eager-prefill host floor. The
+//   module variants and the Qwen38PrefillHost eager-prefill host floor
+//   (Qwen38Qsa ends with `query_tokens`, the MTP verify width). The
 //   same unreleased schema also gives `GdnOp` a
 //   tail-appended `linear_attention_backend` (a positional bincode op-layout
 //   change; the serde default covers JSON only) and `EngineConfig` the

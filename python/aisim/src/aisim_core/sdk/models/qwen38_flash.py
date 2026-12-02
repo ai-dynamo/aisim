@@ -243,7 +243,11 @@ class Qwen38FlashModel(Qwen35Model):
     # Module ops
     # ------------------------------------------------------------------
 
-    def _qsa(self, name: str, count: float, context: bool, role: str = "target"):
+    def _qsa(self, name: str, count: float, context: bool, role: str = "target", query_tokens: int = 1):
+        """One QSA call of ``count`` layers. ``query_tokens`` per request: 1 for a
+        decode, ``nextn + 1`` for the MTP target verify and the draft extend, whose
+        generation batch the engine already widens by that much
+        (``Qwen38QsaOp::query_tokens``)."""
         cfg: common.Qwen38FlashConfig = self.extra_params
         return _native(
             "Qwen38Qsa",
@@ -263,6 +267,7 @@ class Qwen38FlashModel(Qwen35Model):
             kv_cache_dtype=self.config.kvcache_quant_mode.name,
             indexer_dtype=self._qsa_indexer_dtype,
             projection_quant_mode="bfloat16",
+            query_tokens=int(query_tokens),
         )
 
     def _hc(self, name: str, count: float, role: str):
@@ -348,7 +353,9 @@ class Qwen38FlashModel(Qwen35Model):
             name = op._name
             if name in replaced or name.endswith("_ffn_norm"):
                 if name == f"{phase}_attention":
-                    result.append(self._qsa(f"{phase}_qsa", counts["full"], context))
+                    # With MTP every target decode is a verify of nextn + 1 tokens.
+                    width = 1 if context else int(self._nextn or 0) + 1
+                    result.append(self._qsa(f"{phase}_qsa", counts["full"], context, query_tokens=width))
                 continue
             result.append(op)
             if name == f"{phase}_embedding_ar":
@@ -370,10 +377,10 @@ class Qwen38FlashModel(Qwen35Model):
     # MTP (NEXTN) draft
     # ------------------------------------------------------------------
 
-    def _mtp_layer_ops(self, prefix: str, context: bool, role: str, count: int) -> list:
+    def _mtp_layer_ops(self, prefix: str, context: bool, role: str, count: int, query_tokens: int = 1) -> list:
         """``count`` forwards of the MTP head: input fusion, one QSA + MoE
         layer with hyper-connections, the final stream mix and the shared LM
-        head."""
+        head. ``query_tokens`` per request of its QSA call (see ``_qsa``)."""
         cfg: common.Qwen38FlashConfig = self.extra_params
         h = self._hidden_size
         tp = self.config.tp_size
@@ -394,7 +401,7 @@ class Qwen38FlashModel(Qwen35Model):
             ops.GEMM(f"{prefix}_fc_embedding_gemm", count, h, h, bf16),
             self._token_scaled(ops.GEMM(f"{prefix}_fc_hidden_gemm", count, h, h, bf16), cfg.hc_count, 1),
             *self._hc_sites(prefix, 2 * count, final_mixes=count, plain_reads=count),
-            self._qsa(f"{prefix}_qsa", count, context, role=role),
+            self._qsa(f"{prefix}_qsa", count, context, role=role, query_tokens=query_tokens),
             ops.CustomAllReduce(f"{prefix}_qsa_ar", count, h, tp),
         ]
         ffn = self._ffn_context_ops if context else self._ffn_generation_ops
@@ -442,7 +449,7 @@ class Qwen38FlashModel(Qwen35Model):
         nextn = int(self._nextn)
         width = nextn + 1
         draft = []
-        for op in self._mtp_layer_ops("draft_mtp_extend", context=False, role="target", count=1):
+        for op in self._mtp_layer_ops("draft_mtp_extend", context=False, role="target", count=1, query_tokens=width):
             # Logits only for each request's last accepted token.
             draft.append(self._token_scaled(op, 1, width) if op._name.endswith("_logits_gemm") else op)
         # The graph's framework kernels (see _DRAFT_EXTEND_GLUE_KERNELS): launch-bound,

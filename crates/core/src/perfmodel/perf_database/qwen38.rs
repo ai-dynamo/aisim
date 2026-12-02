@@ -10,13 +10,14 @@
 //! |---|---|
 //! | `architecture` | always `Qwen4ExpForConditionalGeneration` |
 //! | `component` | `qsa`, `ple`, or `ple_gather` (gather evidence; not priced) |
-//! | `phase` | `context` or `generation` |
-//! | `role` | QSA: `target` or `mtp_draft`; PLE: `target` |
+//! | `phase` | `context`, `generation`, or (QSA only) `verify`: the MTP target verify |
+//! | `role` | QSA: `target` or `mtp_draft` (verify: `target`); PLE: `target` |
 //! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE) |
 //! | `indexer_n_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio` | QSA indexer geometry (0 for PLE) |
 //! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE) |
 //! | `ple_table_dtype` | PLE table dtype (`none` for QSA) |
-//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode), new tokens per request (context) or absolute KV length (decode). PLE: `batch_size * x` tokens |
+//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode; `x - seq_len` for verify), new tokens per request (context) or the KV length the last query token attends (decode, verify). PLE: `batch_size * x` tokens |
+//! | `seq_len` | query tokens per request: `x` (context), 1 (generation), the verify width `nextn + 1` (verify). Optional: a table without the column holds context and generation rows only and reads them by that rule |
 //! | `used_cuda_graph` | whether the timed call ran under the serving CUDA graph |
 //! | `measurement_scope` | always `local_compute` (the TP all-reduce is excluded) |
 //! | `latency` | milliseconds per layer |
@@ -27,7 +28,9 @@
 //! malformed present file is fatal. Within one key the reader interpolates
 //! utilization (`SOL / latency`) over the measured axes, holding the
 //! boundary utilization outside the measured range, and returns
-//! `SOL(query) / utilization`.
+//! `SOL(query) / utilization`. Verify rows form their own grid per key and
+//! `seq_len`, over `batch_size` and `x` (`prefix` follows as `x - seq_len`),
+//! anchored on [`Qwen38QsaOp::verify_sol`].
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -45,6 +48,8 @@ pub const BASENAME: &str = "qwen38_module_perf.parquet";
 type Curve = BTreeMap<u32, f64>;
 type PrefixCurves = BTreeMap<u32, Curve>;
 type BatchCurves = BTreeMap<u32, PrefixCurves>;
+/// Verify rows: batch -> x -> latency.
+type VerifyCurves = BTreeMap<u32, Curve>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct QsaKey {
@@ -105,6 +110,8 @@ impl PleKey {
 #[derive(Default)]
 struct Grids {
     qsa: FxHashMap<QsaKey, BatchCurves>,
+    /// MTP target-verify rows by generation key and query tokens per request.
+    qsa_verify: FxHashMap<(QsaKey, u32), VerifyCurves>,
     ple: FxHashMap<PleKey, Curve>,
 }
 
@@ -204,8 +211,50 @@ impl Qwen38ModuleTable {
     }
 
     /// Whether the table holds rows that answer this QSA op (see `qsa_rows`).
+    /// A verify-shaped op (`query_tokens` above 1) is answered by its own
+    /// verify rows or, estimated, by the decode rows of its key.
     pub fn covers_qsa(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
-        Ok(self.qsa_rows(op)?.is_some())
+        Ok(self.qsa_rows(op)?.is_some() || self.verify_rows(op)?.is_some())
+    }
+
+    /// Whether the table holds verify rows for this verify-shaped op.
+    pub fn covers_qsa_verify(&self, op: &Qwen38QsaOp) -> Result<bool, AicError> {
+        Ok(self.verify_rows(op)?.is_some())
+    }
+
+    /// The verify rows of a verify-shaped op (`query_tokens` above 1): its
+    /// generation key at its query width.
+    fn verify_rows(&self, op: &Qwen38QsaOp) -> Result<Option<&VerifyCurves>, AicError> {
+        if op.query_tokens <= 1 {
+            return Ok(None);
+        }
+        Ok(self
+            .grids()?
+            .qsa_verify
+            .get(&(QsaKey::of(op), op.query_tokens)))
+    }
+
+    /// Per-layer latency of a verify-shaped QSA call from its verify rows at
+    /// `requests` (fractional when the packed rows do not divide) and `x`, the
+    /// KV length each request's last query token attends; `Ok(None)` without
+    /// such rows. `sol(requests, x)` anchors utilization interpolation.
+    pub fn query_qsa_verify(
+        &self,
+        op: &Qwen38QsaOp,
+        requests: f64,
+        x: u32,
+        sol: &dyn Fn(f64, f64) -> Result<f64, AicError>,
+    ) -> Result<Option<f64>, AicError> {
+        let Some(batches) = self.verify_rows(op)? else {
+            return Ok(None);
+        };
+        let failure = RefCell::new(None);
+        let sol_at = |b: f64, w: f64| anchor(sol(b, w), &failure);
+        let util = interpolate(batches, requests, |b, curve| {
+            interpolate(curve, f64::from(x), |w, latency| sol_at(b, w) / latency)
+        });
+        let latency = sol_at(requests, f64::from(x)) / util;
+        finish(latency, failure)
     }
 
     /// Whether the table holds rows for this PLE op's exact key.
@@ -337,6 +386,8 @@ fn load(path: &Path) -> Result<Grids, AicError> {
     let batch_size = reader.col("batch_size")?;
     let prefix_col = reader.col("prefix")?;
     let x_col = reader.col("x")?;
+    // Written since the verify phase; older tables read by the absence rule.
+    let seq_len_col = reader.col_optional("seq_len");
     let used_cuda_graph = reader.col("used_cuda_graph")?;
     let measurement_scope = reader.col("measurement_scope")?;
     let kernel_source = reader.col("kernel_source")?;
@@ -349,12 +400,33 @@ fn load(path: &Path) -> Result<Grids, AicError> {
         if row.str(architecture)? != ARCHITECTURE {
             return Err(invalid(format!("rows must describe {ARCHITECTURE}")));
         }
-        let is_context = match row.str(phase)? {
-            "context" => true,
-            "generation" => false,
+        let phase_name = row.str(phase)?;
+        let (is_context, is_verify) = match phase_name {
+            "context" => (true, false),
+            "generation" => (false, false),
+            "verify" => (false, true),
             other => return Err(invalid(format!("unknown phase {other:?}"))),
         };
         let (batch, prefix, x) = (row.u32(batch_size)?, row.u32(prefix_col)?, row.u32(x_col)?);
+        // Query tokens per request: context rows extend x, generation rows
+        // decode one, verify rows run seq_len over x - seq_len cached tokens.
+        let query_tokens = match (row.u32_optional(seq_len_col)?, phase_name) {
+            (Some(width), _) => width,
+            (None, "context") => x,
+            (None, "generation") => 1,
+            (None, _) => return Err(invalid("verify rows require seq_len")),
+        };
+        let consistent = match phase_name {
+            "context" => query_tokens == x,
+            "generation" => query_tokens == 1,
+            _ => query_tokens >= 1 && prefix >= 1 && prefix.checked_add(query_tokens) == Some(x),
+        };
+        if !consistent {
+            return Err(invalid(format!(
+                "{phase_name} row seq_len {query_tokens} does not match prefix {prefix} and x {x} \
+                 (context: x; generation: 1; verify: x - prefix, at least one cached token)"
+            )));
+        }
         let latency = row.f64(latency_col)?;
         if batch == 0 || x == 0 || !latency.is_finite() || latency <= 0.0 {
             return Err(invalid("rows require positive work and latency"));
@@ -371,7 +443,7 @@ fn load(path: &Path) -> Result<Grids, AicError> {
         // One CUDA-graph mode per (component, phase): serving runs each phase
         // under one execution mode.
         if *graphs
-            .entry(format!("{component_name}/{is_context}"))
+            .entry(format!("{component_name}/{phase_name}"))
             .or_insert(graph)
             != graph
         {
@@ -383,11 +455,11 @@ fn load(path: &Path) -> Result<Grids, AicError> {
             "qsa" => {
                 let role = row.str_owned(role)?;
                 if !matches!(role.as_str(), "target" | "mtp_draft")
-                    || (is_context && role == "mtp_draft")
+                    || ((is_context || is_verify) && role == "mtp_draft")
                 {
                     return Err(invalid(format!("invalid QSA role {role:?}")));
                 }
-                if !is_context && prefix != 0 {
+                if !is_context && !is_verify && prefix != 0 {
                     return Err(invalid("decode QSA uses absolute KV length with prefix 0"));
                 }
                 let key = QsaKey {
@@ -410,6 +482,20 @@ fn load(path: &Path) -> Result<Grids, AicError> {
                 {
                     return Err(invalid("unknown QSA KV or indexer dtype"));
                 }
+                if is_verify {
+                    if grids
+                        .qsa_verify
+                        .entry((key, query_tokens))
+                        .or_default()
+                        .entry(batch)
+                        .or_default()
+                        .insert(x, latency)
+                        .is_some()
+                    {
+                        return Err(invalid("duplicate QSA verify key and work coordinate"));
+                    }
+                    continue;
+                }
                 if grids
                     .qsa
                     .entry(key)
@@ -425,6 +511,9 @@ fn load(path: &Path) -> Result<Grids, AicError> {
                 }
             }
             "ple" | "ple_gather" => {
+                if is_verify {
+                    return Err(invalid("only the QSA module has verify rows"));
+                }
                 if prefix != 0 || (is_context && batch != 1) || (!is_context && x != 1) {
                     return Err(invalid(
                         "PLE rows are token-major: context batch 1, decode x 1, prefix 0",
@@ -460,7 +549,7 @@ fn load(path: &Path) -> Result<Grids, AicError> {
             other => return Err(invalid(format!("unknown component {other:?}"))),
         }
     }
-    if grids.qsa.is_empty() && grids.ple.is_empty() {
+    if grids.qsa.is_empty() && grids.qsa_verify.is_empty() && grids.ple.is_empty() {
         return Err(invalid("present table holds no priced rows"));
     }
     Ok(grids)
@@ -473,12 +562,24 @@ pub(crate) mod tests {
     use crate::operators::qwen38::tests::{ple, qsa};
     use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
 
+    /// A row `(component, phase, role, batch, prefix, x, latency)`.
+    pub(crate) type Row = (&'static str, &'static str, &'static str, i64, i64, i64, f64);
+
     /// Rows `(component, phase, role, batch, prefix, x, latency)` for the
-    /// TP2 BF16 test geometry.
-    pub(crate) fn write_rows(
-        path: &Path,
-        rows: &[(&'static str, &'static str, &'static str, i64, i64, i64, f64)],
-    ) {
+    /// TP2 BF16 test geometry, in a table written before the `seq_len`
+    /// column.
+    pub(crate) fn write_rows(path: &Path, rows: &[Row]) {
+        write_table(path, rows, None);
+    }
+
+    /// [`write_rows`] with the `seq_len` column (query tokens per request),
+    /// one value per row.
+    pub(crate) fn write_rows_with_seq_len(path: &Path, rows: &[Row], seq_len: &[i64]) {
+        assert_eq!(rows.len(), seq_len.len());
+        write_table(path, rows, Some(seq_len));
+    }
+
+    fn write_table(path: &Path, rows: &[Row], seq_len: Option<&[i64]>) {
         let n = rows.len();
         let qsa_row = |c: &str| c == "qsa";
         let int = |name: &'static str, qsa_value: i64| {
@@ -539,17 +640,18 @@ pub(crate) mod tests {
                 Col::I64("x", rows.iter().map(|r| r.5).collect()),
                 Col::Bool(
                     "used_cuda_graph",
-                    rows.iter().map(|r| r.1 == "generation").collect(),
+                    rows.iter().map(|r| r.1 != "context").collect(),
                 ),
                 Col::Str("measurement_scope", vec!["local_compute"; n]),
                 Col::F64("latency", rows.iter().map(|r| r.6).collect()),
-            ],
+            ]
+            .into_iter()
+            .chain(seq_len.map(|values| Col::I64("seq_len", values.to_vec())))
+            .collect::<Vec<_>>(),
         );
     }
 
-    fn table(
-        rows: &[(&'static str, &'static str, &'static str, i64, i64, i64, f64)],
-    ) -> (tempfile::TempDir, Qwen38ModuleTable) {
+    fn table(rows: &[Row]) -> (tempfile::TempDir, Qwen38ModuleTable) {
         let dir = tempfile::tempdir().unwrap();
         write_rows(&dir.path().join(BASENAME), rows);
         let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
@@ -630,5 +732,156 @@ pub(crate) mod tests {
         // A missing file is an empty table.
         let empty = Qwen38ModuleTable::new(dir.path().join("absent"));
         assert!(!empty.covers_qsa(&qsa(true)).unwrap());
+    }
+
+    /// The MTP target verify of the test geometry at nextn 3 (4 query tokens
+    /// per request).
+    pub(crate) fn verify_op() -> Qwen38QsaOp {
+        let mut op = qsa(false);
+        op.query_tokens = 4;
+        op
+    }
+
+    #[test]
+    fn tables_without_seq_len_read_context_x_and_generation_one() {
+        let rows = [
+            ("qsa", "context", "target", 1, 0, 1024, 0.5),
+            ("qsa", "generation", "target", 1, 0, 1024, 0.1),
+        ];
+        let sol = |b: f64, p: f64, x: f64| Ok(1e-3 * b * (p + x));
+        // A table written before the column loads its context and decode rows
+        // by the absence rule, and the same rows with the column read alike.
+        let (_old_dir, old) = table(&rows);
+        let new_dir = tempfile::tempdir().unwrap();
+        write_rows_with_seq_len(&new_dir.path().join(BASENAME), &rows, &[1024, 1]);
+        let new = Qwen38ModuleTable::new(new_dir.path().to_path_buf());
+        for table in [&old, &new] {
+            let at = |op: &Qwen38QsaOp| table.query_qsa(op, 1, 0, 1024, &sol).unwrap().unwrap();
+            assert!((at(&qsa(true)) - 0.5).abs() < 1e-12);
+            assert!((at(&qsa(false)) - 0.1).abs() < 1e-12);
+            // A verify-shaped op is covered by the decode rows of its key
+            // (priced as estimated), but has no verify rows of its own.
+            assert!(table.covers_qsa(&verify_op()).unwrap());
+            assert!(!table.covers_qsa_verify(&verify_op()).unwrap());
+        }
+    }
+
+    #[test]
+    fn verify_rows_form_their_own_grid_by_query_width() {
+        let dir = tempfile::tempdir().unwrap();
+        write_rows_with_seq_len(
+            &dir.path().join(BASENAME),
+            &[
+                ("qsa", "generation", "target", 8, 0, 16384, 0.10),
+                // prefix = x - seq_len: the last of 4 query tokens attends x keys.
+                ("qsa", "verify", "target", 8, 16380, 16384, 0.20),
+                ("qsa", "verify", "target", 8, 65532, 65536, 0.40),
+                ("qsa", "verify", "target", 10, 16380, 16384, 0.30),
+                ("qsa", "verify", "target", 10, 65532, 65536, 0.60),
+            ],
+            &[1, 4, 4, 4, 4],
+        );
+        let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+        let op = verify_op();
+        assert!(table.covers_qsa_verify(&op).unwrap());
+        // A SOL linear in the batch: utilization interpolation is exact at the
+        // samples and, between batches 8 and 10 at x = 16384, averages the
+        // utilizations 8/0.2 and 10/0.3 (x 1e-6 * 16384): 9 / ((40 + 100/3) / 2).
+        let sol = |b: f64, x: f64| Ok(1e-6 * b * x);
+        let at = |requests, x| {
+            table
+                .query_qsa_verify(&op, requests, x, &sol)
+                .unwrap()
+                .unwrap()
+        };
+        assert!((at(8.0, 16384) - 0.20).abs() < 1e-12);
+        assert!((at(10.0, 65536) - 0.60).abs() < 1e-12);
+        assert!((at(9.0, 16384) - 9.0 / ((40.0 + 100.0 / 3.0) / 2.0)).abs() < 1e-12);
+        // Another width and a decode have no verify rows.
+        let mut five = verify_op();
+        five.query_tokens = 5;
+        assert!(
+            table
+                .query_qsa_verify(&five, 8.0, 16384, &sol)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            table
+                .query_qsa_verify(&qsa(false), 8.0, 16384, &sol)
+                .unwrap()
+                .is_none()
+        );
+        // The decode grid holds only its own row: batch 10 holds batch 8's
+        // utilization (SOL 1e-3 * b * x), whatever the verify rows say.
+        let decode_sol = |b: f64, _p: f64, x: f64| Ok(1e-3 * b * x);
+        let decode = |batch| {
+            table
+                .query_qsa(&qsa(false), batch, 0, 16384, &decode_sol)
+                .unwrap()
+                .unwrap()
+        };
+        assert!((decode(8) - 0.10).abs() < 1e-12);
+        assert!((decode(10) - 0.10 * 10.0 / 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn malformed_verify_rows_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BASENAME);
+        let fails = |rows: &[Row], seq_len: Option<&[i64]>| {
+            match seq_len {
+                Some(seq_len) => write_rows_with_seq_len(&path, rows, seq_len),
+                None => write_rows(&path, rows),
+            }
+            Qwen38ModuleTable::new(dir.path().to_path_buf())
+                .covers_qsa(&qsa(false))
+                .is_err()
+        };
+        // A verify row needs its query width.
+        assert!(fails(
+            &[("qsa", "verify", "target", 8, 16380, 16384, 0.2)],
+            None
+        ));
+        // prefix = x - seq_len, with at least one cached token.
+        assert!(fails(
+            &[("qsa", "verify", "target", 8, 16000, 16384, 0.2)],
+            Some(&[4])
+        ));
+        assert!(fails(
+            &[("qsa", "verify", "target", 8, 0, 4, 0.2)],
+            Some(&[4])
+        ));
+        // Only the target QSA verifies.
+        assert!(fails(
+            &[("qsa", "verify", "mtp_draft", 8, 16380, 16384, 0.2)],
+            Some(&[4])
+        ));
+        assert!(fails(
+            &[("ple", "verify", "target", 1, 0, 4, 0.2)],
+            Some(&[4])
+        ));
+        // Context rows extend x, generation rows decode one.
+        assert!(fails(
+            &[("qsa", "context", "target", 1, 0, 1024, 0.5)],
+            Some(&[1])
+        ));
+        assert!(fails(
+            &[("qsa", "generation", "target", 1, 0, 1024, 0.1)],
+            Some(&[4])
+        ));
+        // Duplicate verify coordinates.
+        assert!(fails(
+            &[
+                ("qsa", "verify", "target", 8, 16380, 16384, 0.2),
+                ("qsa", "verify", "target", 8, 16380, 16384, 0.3),
+            ],
+            Some(&[4, 4])
+        ));
+        // Well-formed verify rows load.
+        assert!(!fails(
+            &[("qsa", "verify", "target", 8, 16380, 16384, 0.2)],
+            Some(&[4])
+        ));
     }
 }

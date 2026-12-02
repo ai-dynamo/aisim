@@ -75,6 +75,24 @@ correction; reporting them does not change any estimate. The field is additive,
 omitted when empty, and absent for whole-model FPM. Learned and regression
 estimators have no rank entries.
 
+Per-request lists (`extend_lengths`, `past_kv_lengths`) change a native
+estimate in one place only: the Qwen3.8-Flash-Next QSA layer of an operation
+graph. On a decode-only rank
+past the SGLang v0.5.23 indexer's CTA switch (from 33 query rows per rank on
+H200, 37 on B200 and B300, 38 on GB300), it reads the rank's longest
+per-request context: the largest `past_kv_lengths` entry of a decode request
+(an `extend_lengths` entry of at least 1), plus the current token. Below the
+switch, and on every other operation and model, the mean from the sums prices
+the rank, with or without the lists (see
+[QSA context](models/qwen38-flash-next.md#qsa-context)). Without
+`past_kv_lengths` (Sweeper, Planner, the static CLI and any caller with totals
+only), the QSA layer past the switch keeps the mean, as before, and is
+reported with source `estimated`. In the packed operation-graph convention
+(`B*v` decode requests, see [Engine replay timing](#engine-replay-timing)),
+the lists hold one entry per packed request: each request's past KV once per
+verified token, each with an extend of 1. A rank that computes prefill and
+decode reads the mean.
+
 ### Engine identity controls
 
 Canonical JSON/YAML requires string values for text fields. Numeric-looking YAML
@@ -966,7 +984,13 @@ bound. Operation-level timing reads packed decode counters: `B*v` requests at
 `s` tokens each, where `s` is the mean context including the current token and
 `v` the configured verification width. A tuned operation-level model therefore
 looks up a decode pass's online correction at `(B*v, B*v*s)`, where per-rank
-phase timing looked it up at `B` requests and their past KV tokens.
+phase timing looked it up at `B` requests and their past KV tokens. When the
+operation graph reads per-request contexts (the Qwen3.8-Flash-Next QSA layer,
+see [Per-iteration queries](#per-iteration-queries)), each rank also carries
+`extend_lengths` and `past_kv_lengths` in that packed convention: each prefill
+request's new tokens and prefix, then each decode request's past KV once per
+verified token. The iteration cache then keys each rank's longest context
+beside its counters.
 
 Against the former per-rank phase timing, the canonical query changes these
 results: an operation-level vLLM or TensorRT-LLM pass that computes prefill and

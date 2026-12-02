@@ -589,13 +589,15 @@ enum RankObserver<'a> {
 }
 
 /// Every scheduled-work field a rank dispatch reads
-/// ([`Engine::rank_latency_ms`]): the five counters and the prefill-length
-/// variance bits, with the detail the entry keeps.
+/// ([`Engine::rank_latency_ms`]): the five counters, the prefill-length
+/// variance bits and the longest decode context the walk reads
+/// ([`Engine::longest_decode_context`], 0 when it reads none), with the
+/// detail the entry keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RankKey([u32; 5], u64, RankDetail);
+struct RankKey([u32; 5], u64, u32, RankDetail);
 
 impl RankKey {
-    fn of(metrics: &ForwardPassMetrics, detail: RankDetail) -> Self {
+    fn of(metrics: &ForwardPassMetrics, longest_context: u32, detail: RankDetail) -> Self {
         let sched = &metrics.scheduled_requests;
         Self(
             [
@@ -606,6 +608,7 @@ impl RankKey {
                 sched.sum_decode_kv_tokens,
             ],
             sched.var_prefill_length.to_bits(),
+            longest_context,
             detail,
         )
     }
@@ -1173,6 +1176,10 @@ pub struct Engine {
     op_memo: OnceLock<OpMemo>,
     /// Name lists of walks without name slots, shared across ranks.
     shared_names: Mutex<Vec<Arc<[String]>>>,
+    /// Whether a decode rank's longest per-request context can change its
+    /// price: a Qwen3.8 QSA target generation op on a system whose indexer
+    /// CTA switch is modeled (see [`Self::longest_decode_context`]).
+    reads_request_contexts: bool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1358,8 +1365,15 @@ impl Engine {
                 ));
             }
         }
+        Self::validate_qsa_query_tokens(&spec, nextn)?;
+        let reads_request_contexts = crate::operators::qwen38::qsa_indexer_sms(&db).is_some()
+            && Self::any_op(
+                &spec.generation_ops,
+                &|op| matches!(op, Op::Qwen38Qsa(qsa) if !qsa.is_context && qsa.role == "target"),
+            );
         let spec_sha256 = spec.content_sha256()?;
         Ok(Engine {
+            reads_request_contexts,
             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
                 && match spec
                     .engine
@@ -1448,6 +1462,83 @@ impl Engine {
             ));
         }
         Ok(())
+    }
+
+    /// Whether `pred` holds for an op of `ops`, including the members of
+    /// token-scaled, overlap, fallback and DSv4.1 stage composites.
+    fn any_op(ops: &[Op], pred: &dyn Fn(&Op) -> bool) -> bool {
+        ops.iter().any(|op| {
+            pred(op)
+                || match op {
+                    Op::TokenScale(scaled) => Self::any_op(std::slice::from_ref(&scaled.op), pred),
+                    Op::Overlap(group) => {
+                        Self::any_op(&group.group_a, pred) || Self::any_op(&group.group_b, pred)
+                    }
+                    Op::Fallback(fallback) => {
+                        Self::any_op(std::slice::from_ref(&fallback.primary), pred)
+                            || Self::any_op(&fallback.fallback, pred)
+                    }
+                    Op::Dsv41Stage(stage) => Self::any_op(&stage.children, pred),
+                    _ => false,
+                }
+        })
+    }
+
+    /// A Qwen3.8 QSA generation op running more than one query token per
+    /// request (MTP target verify, draft extend) prices `batch / query_tokens`
+    /// requests of the decode batch, which the engine widens by `nextn + 1`:
+    /// its width must be that one.
+    fn validate_qsa_query_tokens(spec: &EngineSpec, nextn: u32) -> Result<(), AicError> {
+        let widened = |op: &Op| {
+            matches!(op, Op::Qwen38Qsa(qsa)
+                if qsa.query_tokens > 1 && u64::from(qsa.query_tokens) != u64::from(nextn) + 1)
+        };
+        if Self::any_op(
+            &spec.context_ops,
+            &|op| matches!(op, Op::Qwen38Qsa(qsa) if qsa.query_tokens > 1),
+        ) || Self::any_op(&spec.generation_ops, &widened)
+        {
+            return Err(AicError::InvalidEngineConfig(format!(
+                "a Qwen3.8 QSA op with query_tokens above 1 must be a generation op at the \
+                 engine's verify width nextn + 1 = {}",
+                u64::from(nextn) + 1
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether a forward-pass rank's per-request contexts can change its
+    /// price (see [`Self::longest_decode_context`]). Replay fills
+    /// `past_kv_lengths` for operation graphs only when they do.
+    pub(crate) fn reads_request_contexts(&self) -> bool {
+        self.reads_request_contexts
+    }
+
+    /// The longest per-request context of a decode-only rank, in the `s`
+    /// convention (its past KV plus the current token), for the Qwen3.8 QSA
+    /// past its indexer's CTA switch. 0 (read the mean) when the graph never
+    /// reads it, the rank also computes prefill, or its `past_kv_lengths` are
+    /// absent or do not list one entry per decode request: decode entries
+    /// compute at least one token, and a fully cached prefill request lists 0.
+    fn longest_decode_context(&self, sched: &crate::ScheduledRequestMetrics) -> u32 {
+        if !self.reads_request_contexts || sched.sum_prefill_tokens > 0 {
+            return 0;
+        }
+        let (Some(extend), Some(past)) = (&sched.extend_lengths, &sched.past_kv_lengths) else {
+            return 0;
+        };
+        let (mut requests, mut longest) = (0_u64, 0_u64);
+        for (_, &past) in extend.iter().zip(past).filter(|(extend, _)| **extend > 0) {
+            requests += 1;
+            longest = longest.max(past);
+        }
+        if requests == 0 || requests != u64::from(sched.num_decode_requests) {
+            return 0;
+        }
+        longest
+            .checked_add(1)
+            .and_then(|longest| u32::try_from(longest).ok())
+            .unwrap_or(0)
     }
 
     /// The eager-prefill host floor (`Qwen38PrefillHostOp`) is combined with
@@ -2181,6 +2272,7 @@ impl Engine {
                 bs,
                 runtime.beam_width,
                 s,
+                0,
                 runtime.gen_seq_imbalance_correction_scale,
                 false,
                 |index, op, r| {
@@ -4084,9 +4176,15 @@ impl Engine {
         let detail = detail.unwrap_or(RankDetail::Values);
         self.rank_memo
             .get_or_init(|| Memo::clock(RANK_MEMO_CAPACITY))
-            .get_or_price(&*self.db, RankKey::of(metrics, detail), || {
-                self.price_rank(metrics, Some(detail), None).map(Arc::new)
-            })
+            .get_or_price(
+                &*self.db,
+                RankKey::of(
+                    metrics,
+                    self.longest_decode_context(&metrics.scheduled_requests),
+                    detail,
+                ),
+                || self.price_rank(metrics, Some(detail), None).map(Arc::new),
+            )
     }
 
     /// One rank's dispatch with its operations in `detail`.
@@ -4486,7 +4584,12 @@ impl Engine {
         if has_decode {
             let n_decode = sched.num_decode_requests.max(1);
             let kv_per_req = sched.sum_decode_kv_tokens / n_decode;
-            let runtime = generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None);
+            // A decode-only rank: a mixed rank returned above, reading the mean.
+            let longest = self.longest_decode_context(sched);
+            let runtime = RuntimeContext {
+                longest_context: longest,
+                ..generation_op_runtime(n_decode, 1, kv_per_req, 1.0, 0, None)
+            };
             operations.begin(Some(self.generation_plan.slot_names()));
             total += run_generation_ops_step_planned(
                 &self.generation_ops,
@@ -4496,6 +4599,7 @@ impl Engine {
                 n_decode,
                 1,
                 kv_per_req,
+                longest,
                 1.0,
                 false,
                 |index, op, result| {
@@ -4686,6 +4790,164 @@ pub(crate) mod tests {
                 dcp_size: 1,
             }),
         ]
+    }
+
+    /// An H200 SGLang 0.5.23 TP2 engine at `nextn` whose generation graph is
+    /// one Qwen3.8 QSA layer of the test geometry running `query_tokens` per
+    /// request, over `db`.
+    pub(crate) fn qwen38_qsa_engine(
+        db: PerfDatabase,
+        nextn: u32,
+        query_tokens: u32,
+    ) -> Result<Engine, AicError> {
+        let mut config = fixture_engine_config(Some(nextn));
+        config.system_name = "h200_sxm".into();
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.23".into());
+        config.parallel.tp_size = 2;
+        config.parallel.moe_tp_size = Some(2);
+        config.parallel.moe_ep_size = Some(1);
+        let mut qsa = crate::operators::qwen38::tests::qsa(false);
+        qsa.scale_factor = 1.0;
+        qsa.query_tokens = query_tokens;
+        Engine::build(
+            EngineSpec::new(config, Vec::new(), vec![Op::Qwen38Qsa(qsa)]),
+            Arc::new(db),
+        )
+    }
+
+    /// Packed operation-graph telemetry of a decode rank whose requests have
+    /// `lengths` (each including the current token) and verify `width` tokens:
+    /// `B * width` requests at the integer mean, with each request's past KV
+    /// listed once per verified token when `lists`.
+    pub(crate) fn packed_decode_metrics(
+        lengths: &[u64],
+        width: u32,
+        lists: bool,
+    ) -> ForwardPassMetrics {
+        let requests = lengths.len() as u32 * width;
+        let mean = lengths.iter().sum::<u64>() / lengths.len() as u64;
+        let mut metrics = ForwardPassMetrics::default();
+        let scheduled = &mut metrics.scheduled_requests;
+        scheduled.num_decode_requests = requests;
+        scheduled.sum_decode_kv_tokens = requests * mean as u32;
+        if lists {
+            scheduled.extend_lengths = Some(vec![1; requests as usize]);
+            scheduled.past_kv_lengths = Some(
+                lengths
+                    .iter()
+                    .flat_map(|length| std::iter::repeat_n(length - 1, width as usize))
+                    .collect(),
+            );
+        }
+        metrics
+    }
+
+    #[test]
+    fn qwen38_qsa_rank_reads_the_longest_request_past_the_indexer_switch() {
+        use crate::operators::qwen38::tests::qsa_db;
+        let decode = |batch, x, latency| ("qsa", "generation", "target", batch, 0, x, latency);
+        let (_root, db) = qsa_db(
+            "h200_sxm",
+            "0.5.23",
+            &[
+                decode(32, 8192, 0.135),
+                decode(32, 65536, 0.189),
+                decode(40, 8192, 0.150),
+                decode(40, 65536, 0.240),
+            ],
+            &[1; 4],
+        );
+        let engine = qwen38_qsa_engine(db, 3, 4).unwrap();
+        assert!(engine.reads_request_contexts());
+        let latency = |metrics: &ForwardPassMetrics| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(metrics))
+                .unwrap()
+        };
+        // 10 requests (40 query rows, past H200's switch at 33): mean context
+        // 8192 (81920 / 10), longest 65536. Exact grid points of the decode rows.
+        let mut past_switch = vec![65536, 1824];
+        past_switch.extend([1820; 8]);
+        // 8 requests (32 rows, below the switch): mean 65536 / 8 = 8192.
+        let mut below_switch = vec![32769];
+        below_switch.extend([4681; 7]);
+        // Alternate with and without lists: the rank memo keys the longest.
+        for _ in 0..2 {
+            let longest = latency(&packed_decode_metrics(&past_switch, 4, true));
+            assert!((longest - 0.240).abs() < 1e-9, "{longest}");
+            let totals = latency(&packed_decode_metrics(&past_switch, 4, false));
+            assert!((totals - 0.150).abs() < 1e-9, "{totals}");
+            for lists in [true, false] {
+                let below = latency(&packed_decode_metrics(&below_switch, 4, lists));
+                assert!((below - 0.135).abs() < 1e-9, "{below}");
+            }
+        }
+        // Lists that do not give each decode request a computed token read
+        // the mean.
+        let mut unmarked = packed_decode_metrics(&past_switch, 4, true);
+        unmarked.scheduled_requests.extend_lengths.as_mut().unwrap()[0] = 0;
+        assert!((latency(&unmarked) - 0.150).abs() < 1e-9);
+        // The detailed estimate reports the same operation at the longest.
+        let detailed = engine
+            .forward_pass_estimate(&[packed_decode_metrics(&past_switch, 4, true)], true, None)
+            .unwrap();
+        let operation = &detailed.ranks[0].operations[0];
+        assert!((operation.latency_ms - 0.240).abs() < 1e-9);
+        assert_eq!(operation.source, "estimated");
+    }
+
+    #[test]
+    fn qwen38_qsa_query_tokens_must_match_the_verify_width() {
+        use crate::operators::qwen38::tests::qsa_db;
+        let rows = [("qsa", "generation", "target", 1, 0, 1024, 0.1)];
+        let engine = |nextn, query_tokens| {
+            let (_root, db) = qsa_db("h200_sxm", "0.5.23", &rows, &[1]);
+            qwen38_qsa_engine(db, nextn, query_tokens)
+        };
+        assert!(engine(3, 4).is_ok());
+        assert!(engine(0, 1).is_ok());
+        assert!(engine(3, 1).is_ok());
+        let error = engine(2, 4).unwrap_err().to_string();
+        assert!(error.contains("nextn + 1 = 3"), "{error}");
+        // The switch is modeled for SGLang 0.5.23 only.
+        let (_root, db) = qsa_db("h200_sxm", "0.5.24", &rows, &[1]);
+        let other = qwen38_qsa_engine(db, 3, 4).unwrap();
+        assert!(!other.reads_request_contexts());
+    }
+
+    #[test]
+    fn non_qwen38_estimates_are_identical_with_and_without_request_lengths() {
+        for nextn in [None, Some(1)] {
+            let engine = build_engine(nextn);
+            assert!(!engine.reads_request_contexts());
+            let width = nextn.unwrap_or(0) + 1;
+            for lengths in [vec![4096_u64; 8], {
+                let mut lengths = vec![1024_u64; 63];
+                lengths.push(131_072);
+                lengths
+            }] {
+                let estimate = |lists| {
+                    engine
+                        .forward_pass_estimate(
+                            &[packed_decode_metrics(&lengths, width, lists)],
+                            true,
+                            None,
+                        )
+                        .unwrap()
+                };
+                let (with, without) = (estimate(true), estimate(false));
+                assert_eq!(with.latency_ms, without.latency_ms);
+                assert_eq!(with.ranks[0].operations, without.ranks[0].operations);
+                let latency = |lists| {
+                    engine
+                        .forward_pass_time_ms(&[packed_decode_metrics(&lengths, width, lists)])
+                        .unwrap()
+                };
+                assert_eq!(latency(true), latency(false));
+                assert_eq!(latency(true), without.latency_ms.unwrap());
+            }
+        }
     }
 
     #[test]
@@ -6697,7 +6959,7 @@ pub(crate) mod tests {
                 .rank_memo
                 .get()
                 .unwrap()
-                .peek(&RankKey::of(rank, RankDetail::Values))
+                .peek(&RankKey::of(rank, 0, RankDetail::Values))
                 .unwrap();
             assert!(stored <= fired);
         }
@@ -6719,6 +6981,7 @@ pub(crate) mod tests {
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            longest_context: 0,
         };
         // Every field but the one an op reads differs.
         let other = |field: MemoField| match field {
@@ -6731,6 +6994,7 @@ pub(crate) mod tests {
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
+                longest_context: 9000,
             },
             MemoField::BatchSize => RuntimeContext {
                 batch_size: 2,
@@ -6741,6 +7005,7 @@ pub(crate) mod tests {
                 seq_imbalance_correction_scale: 1.25,
                 gen_seq_imbalance_correction_scale: 1.5,
                 num_image_tokens: 3,
+                longest_context: 9000,
             },
         };
         // One sample of every op variant. Its overlap and fallback hold MLA

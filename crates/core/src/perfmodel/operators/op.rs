@@ -78,6 +78,12 @@ pub struct RuntimeContext {
     pub gen_seq_imbalance_correction_scale: f64,
     /// Number of vision-encoder tokens per image (encoder phase only).
     pub num_image_tokens: u32,
+    /// Longest per-request context of a decode-only forward-pass rank, in the
+    /// convention of `s` (past KV plus the current token), when the rank's
+    /// `past_kv_lengths` carry it and the graph reads it; 0 otherwise. Only
+    /// the Qwen3.8 QSA generation op reads it, past its indexer's CTA switch
+    /// (`Qwen38QsaOp`); every other op ignores it.
+    pub longest_context: u32,
 }
 impl Default for RuntimeContext {
     fn default() -> Self {
@@ -90,6 +96,7 @@ impl Default for RuntimeContext {
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            longest_context: 0,
         }
     }
 }

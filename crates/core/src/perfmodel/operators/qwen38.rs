@@ -115,6 +115,87 @@ pub struct Qwen38QsaOp {
     pub kv_cache_dtype: KvCacheQuantMode,
     pub indexer_dtype: String,
     pub projection_quant_mode: GemmQuantMode,
+    /// Query tokens each request runs in one generation call: 1 for a decode,
+    /// `nextn + 1` for the MTP target verify and the MTP draft extend
+    /// (`qwen38_module_perf` column `seq_len`). The engine's decode batch
+    /// already counts every one of them (`batch * (nextn + 1)` rows), so the
+    /// call serves `batch / query_tokens` requests. Tail-appended within the
+    /// unreleased schema 31 (bincode payloads are positional).
+    #[serde(
+        default = "crate::operators::gemm::default_seq_split",
+        deserialize_with = "crate::operators::gemm::deserialize_positive_split"
+    )]
+    pub query_tokens: u32,
+}
+
+/// Streaming multiprocessors per GPU of the systems whose QSA indexer switch
+/// AISim models, from nsys `TARGET_INFO_GPU` of the SGLang v0.5.23 FPM
+/// captures (H200 132, B200 and B300 148, GB300 152).
+const QSA_INDEXER_SMS: [(&str, u32); 4] = [
+    ("h200_sxm", 132),
+    ("b200_sxm", 148),
+    ("b300_sxm", 148),
+    ("gb300", 152),
+];
+
+/// CTAs per query row SGLang v0.5.23 launches the QSA indexer's TileLang
+/// decode MQA kernel with: the smallest of 1, 16 and 256 that is at least
+/// `ceil(4 * SMs / rows)`, else 256 (`_DECODE_CTAS_PER_ROW_LEVELS` and
+/// `_decode_ctas_per_row`, `python/sglang/srt/layers/attention/qsa/mqa.py:541-554`).
+/// `rows` are the query tokens passed to the kernel (`q.shape[0]`, mqa.py:618):
+/// decode, target verify and draft extend all score through it
+/// (`qsa_indexer.py:694-697, 775-787`).
+pub fn qsa_indexer_ctas_per_row(sms: u32, rows: u32) -> u32 {
+    const LEVELS: [u32; 3] = [1, 16, 256];
+    let wanted = (4 * u64::from(sms)).div_ceil(u64::from(rows.max(1)));
+    LEVELS
+        .into_iter()
+        .find(|&level| u64::from(level) >= wanted)
+        .unwrap_or(LEVELS[2])
+}
+
+/// The system's SM count when the QSA indexer switch is modeled for this
+/// database: SGLang v0.5.23 on a system of [`QSA_INDEXER_SMS`].
+pub fn qsa_indexer_sms(db: &PerfDatabase) -> Option<u32> {
+    if db.backend != "sglang" || db.version != "0.5.23" {
+        return None;
+    }
+    QSA_INDEXER_SMS
+        .iter()
+        .find(|(system, _)| *system == db.system)
+        .map(|&(_, sms)| sms)
+}
+
+/// Which per-request context a QSA decode-shaped call is read at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaContextRule {
+    /// 256 CTAs per query row: the call's cost follows its total work, so the
+    /// batch's mean context prices it. Also the rule where the switch is not
+    /// modeled (another system, backend or version).
+    Mean,
+    /// Past the switch (16 or 1 CTAs per row) each row's CTAs stride over that
+    /// row's own context, so the call lasts as long as its longest request.
+    Longest,
+    /// Past the switch, but the caller passed totals only (no
+    /// `past_kv_lengths`): priced at the mean as before, labeled `estimated`.
+    MeanWithoutLengths,
+}
+
+impl QsaContextRule {
+    /// The rule for `rows` query tokens on `db`'s system, with the batch's
+    /// longest per-request context known (`has_longest`) or not.
+    pub fn select(db: &PerfDatabase, rows: u32, has_longest: bool) -> Self {
+        match qsa_indexer_sms(db) {
+            Some(sms) if qsa_indexer_ctas_per_row(sms, rows) < 256 => {
+                if has_longest {
+                    Self::Longest
+                } else {
+                    Self::MeanWithoutLengths
+                }
+            }
+            _ => Self::Mean,
+        }
+    }
 }
 
 impl Qwen38QsaOp {
@@ -125,6 +206,14 @@ impl Qwen38QsaOp {
             return Err(config_error(format!(
                 "QSA role {:?} is not a valid phase/role pair",
                 self.role
+            )));
+        }
+        if self.query_tokens == 0
+            || (self.query_tokens > 1 && (self.is_context || self.role != "target"))
+        {
+            return Err(config_error(format!(
+                "QSA query_tokens {} is valid only as 1, or above 1 for a target generation call",
+                self.query_tokens
             )));
         }
         if self.tp_size == 0
@@ -216,6 +305,33 @@ impl Qwen38QsaOp {
         prefix: f64,
         x: f64,
     ) -> Result<PerformanceResult, AicError> {
+        self.roofline(spec, batch, prefix, x, self.is_context)
+    }
+
+    /// Roofline of one verify-shaped call (`query_tokens` above 1), the
+    /// anchor of its `verify` rows: `requests` requests, each running
+    /// `query_tokens` query tokens over `x - query_tokens` cached ones, so its
+    /// last query token attends `x` keys.
+    pub fn verify_sol(
+        &self,
+        spec: &SystemSpec,
+        requests: f64,
+        x: f64,
+    ) -> Result<PerformanceResult, AicError> {
+        let width = f64::from(self.query_tokens);
+        self.roofline(spec, requests, (x - width).max(0.0), width, true)
+    }
+
+    /// [`Self::sol`] of `batch` requests that each extend `x` new tokens over
+    /// `prefix` cached ones (`extends`), or decode one token at KV length `x`.
+    fn roofline(
+        &self,
+        spec: &SystemSpec,
+        batch: f64,
+        prefix: f64,
+        x: f64,
+        extends: bool,
+    ) -> Result<PerformanceResult, AicError> {
         self.validate()?;
         if batch <= 0.0 || x <= 0.0 {
             return Ok(PerformanceResult::sol(SolComponents::new(0.0, 0.0)));
@@ -230,7 +346,7 @@ impl Qwen38QsaOp {
         let draft = self.role == "mtp_draft";
         // (new tokens per request, key positions summed over its queries,
         // selected positions summed over its queries, keys read once)
-        let (new_tokens, positions, selected, keys) = if self.is_context {
+        let (new_tokens, positions, selected, keys) = if extends {
             // Query i (1-based) sees prefix + i positions.
             let positions = x * prefix + x * (x + 1.0) / 2.0;
             let selected = if prefix + x <= budget {
@@ -263,7 +379,7 @@ impl Qwen38QsaOp {
             2.0
         };
         let weights = self.weight_bytes() / self.scale_factor.max(f64::EPSILON);
-        let selected_keys = if self.is_context {
+        let selected_keys = if extends {
             keys.min(budget.max(x))
         } else {
             keys.min(budget)
@@ -303,6 +419,9 @@ impl Qwen38QsaOp {
         if batch == 0 || x == 0 {
             return Ok(PerformanceResult::zero());
         }
+        if !self.is_context && self.role == "target" {
+            return self.query_target_generation(db, ctx, analytical);
+        }
         let measured = db.qwen38.query_qsa(self, batch, prefix, x, &|b, p, w| {
             Ok(self.sol(spec, b, p, w)?.latency_ms)
         })?;
@@ -326,6 +445,74 @@ impl Qwen38QsaOp {
                     source,
                 ))
             }
+            None => miss(db, "QSA attention", analytical),
+        }
+    }
+
+    /// A target generation call: a decode (`query_tokens` 1), or the MTP
+    /// target verify or draft extend, whose `ctx.batch_size` rows are
+    /// `query_tokens` per request.
+    ///
+    /// Context: the indexer scores every row through one decode MQA kernel;
+    /// with 256 CTAs per row its cost follows the total work, so the batch's
+    /// mean context `ctx.s` prices it (as for every caller before). Past the
+    /// switch to 16 CTAs per row ([`QsaContextRule`], from the actual rows:
+    /// CUDA-graph batch padding is not modeled) each row's CTAs stride over
+    /// its own context and the call lasts as long as the longest request, so
+    /// it is read at `ctx.longest_context` (both include the current token).
+    /// A caller with totals only passes no longest context: the mean then
+    /// prices it, labeled `estimated`.
+    ///
+    /// Rows: a verify-shaped call reads its own `verify` rows at `batch /
+    /// query_tokens` requests and `x = context + query_tokens - 1`, the KV
+    /// length its last query token attends. Without them (or for a decode)
+    /// it reads the decode rows at all `ctx.batch_size` rows and `x =
+    /// context`, labeled `estimated` for a verify-shaped call. SOL and the
+    /// HYBRID bound for missing rows keep the decode roofline at the mean.
+    fn query_target_generation(
+        &self,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+        analytical: PerformanceResult,
+    ) -> Result<PerformanceResult, AicError> {
+        let spec = &db.system_spec;
+        let (rows, mean) = (ctx.batch_size, ctx.s);
+        let rule = QsaContextRule::select(db, rows, ctx.longest_context > 0);
+        let context = match rule {
+            QsaContextRule::Longest => ctx.longest_context.max(mean),
+            QsaContextRule::Mean | QsaContextRule::MeanWithoutLengths => mean,
+        };
+        let context_known = rule != QsaContextRule::MeanWithoutLengths;
+        let label = |own_rows: bool| {
+            if own_rows && context_known {
+                Source::Silicon
+            } else {
+                Source::Estimated
+            }
+        };
+        let width = self.query_tokens;
+        if width > 1 {
+            let x = context
+                .checked_add(width - 1)
+                .ok_or_else(|| config_error("QSA verify context overflows u32"))?;
+            let requests = f64::from(rows) / f64::from(width);
+            if let Some(latency) = db.qwen38.query_qsa_verify(self, requests, x, &|b, w| {
+                Ok(self.verify_sol(spec, b, w)?.latency_ms)
+            })? {
+                return Ok(PerformanceResult::new(
+                    latency * self.scale_factor,
+                    label(true),
+                ));
+            }
+        }
+        let measured = db.qwen38.query_qsa(self, rows, 0, context, &|b, p, w| {
+            Ok(self.sol(spec, b, p, w)?.latency_ms)
+        })?;
+        match measured {
+            Some(latency) => Ok(PerformanceResult::new(
+                latency * self.scale_factor,
+                label(width == 1),
+            )),
             None => miss(db, "QSA attention", analytical),
         }
     }
@@ -782,6 +969,7 @@ pub(crate) mod tests {
             kv_cache_dtype: KvCacheQuantMode::Bfloat16,
             indexer_dtype: "bfloat16".into(),
             projection_quant_mode: GemmQuantMode::Bfloat16,
+            query_tokens: 1,
         }
     }
 
@@ -1039,11 +1227,188 @@ pub(crate) mod tests {
         assert!(growth_after > 0.0 && growth_after < 16.0 * growth_before);
     }
 
+    /// A systems root holding `system`'s spec and a Qwen3.8 module table of
+    /// the TP2 BF16 test geometry (`seq_len` per row), loaded for SGLang
+    /// `version`.
+    pub(crate) fn qsa_db(
+        system: &str,
+        version: &str,
+        rows: &[crate::perf_database::qwen38::tests::Row],
+        seq_len: &[i64],
+    ) -> (tempfile::TempDir, PerfDatabase) {
+        let root = tempfile::tempdir().unwrap();
+        let spec = format!("{system}.yaml");
+        std::fs::copy(crate::test_systems::path(&spec), root.path().join(&spec)).unwrap();
+        let data = root
+            .path()
+            .join("data")
+            .join(system)
+            .join("qwen38/sglang")
+            .join(version);
+        std::fs::create_dir_all(&data).unwrap();
+        crate::perf_database::qwen38::tests::write_rows_with_seq_len(
+            &data.join(crate::perf_database::qwen38::BASENAME),
+            rows,
+            seq_len,
+        );
+        let db = PerfDatabase::load(root.path(), system, "sglang", version).unwrap();
+        (root, db)
+    }
+
+    #[test]
+    fn qsa_indexer_switch_follows_sglang_ctas_per_row() {
+        // ceil(4 * SMs / rows) against the levels 1, 16, 256 (mqa.py:541-554):
+        // H200 (132 SMs): 528 / 32 = 16.5 -> 256 CTAs; 528 / 33 = 16 -> 16.
+        assert_eq!(qsa_indexer_ctas_per_row(132, 32), 256);
+        assert_eq!(qsa_indexer_ctas_per_row(132, 33), 16);
+        // B200/B300 (148 SMs): 592 / 36 = 16.4 -> 256; 592 / 37 = 16 -> 16.
+        assert_eq!(qsa_indexer_ctas_per_row(148, 36), 256);
+        assert_eq!(qsa_indexer_ctas_per_row(148, 37), 16);
+        // GB300 (152 SMs): 608 / 37 = 16.4 -> 256; 608 / 38 = 16 -> 16.
+        assert_eq!(qsa_indexer_ctas_per_row(152, 37), 256);
+        assert_eq!(qsa_indexer_ctas_per_row(152, 38), 16);
+        // One CTA per row from 4 * SMs rows; one row gets 256.
+        assert_eq!(qsa_indexer_ctas_per_row(132, 527), 16);
+        assert_eq!(qsa_indexer_ctas_per_row(132, 528), 1);
+        assert_eq!(qsa_indexer_ctas_per_row(132, 1), 256);
+
+        let decode = [("qsa", "generation", "target", 1, 0, 1024, 0.1)];
+        let rule = |system, version, rows, has_longest| {
+            let (_root, db) = qsa_db(system, version, &decode, &[1]);
+            QsaContextRule::select(&db, rows, has_longest)
+        };
+        assert_eq!(rule("h200_sxm", "0.5.23", 32, true), QsaContextRule::Mean);
+        assert_eq!(
+            rule("h200_sxm", "0.5.23", 33, true),
+            QsaContextRule::Longest
+        );
+        assert_eq!(
+            rule("h200_sxm", "0.5.23", 33, false),
+            QsaContextRule::MeanWithoutLengths
+        );
+        assert_eq!(rule("b300_sxm", "0.5.23", 36, true), QsaContextRule::Mean);
+        assert_eq!(
+            rule("b300_sxm", "0.5.23", 37, true),
+            QsaContextRule::Longest
+        );
+        // The switch is modeled for SGLang 0.5.23 only.
+        assert_eq!(rule("h200_sxm", "0.5.24", 40, true), QsaContextRule::Mean);
+    }
+
+    #[test]
+    fn target_generation_reads_the_longest_context_past_the_switch() {
+        // H200 decode rows at the packed batches 32, 33 and 40; verify rows
+        // (4 query tokens) at 8 and 10 requests. Mean context 8192, longest
+        // 65536 (both including the current token).
+        let decode = |batch, x, latency| ("qsa", "generation", "target", batch, 0, x, latency);
+        let verify = |batch, x, latency| ("qsa", "verify", "target", batch, x - 4, x, latency);
+        let decode_rows = [
+            decode(32, 8192, 0.135),
+            decode(32, 65536, 0.189),
+            decode(33, 8192, 0.137),
+            decode(33, 65536, 0.193),
+            decode(40, 8192, 0.150),
+            decode(40, 65536, 0.240),
+        ];
+        let ctx = |rows, longest_context| RuntimeContext {
+            batch_size: rows,
+            s: 8192,
+            longest_context,
+            ..RuntimeContext::default()
+        };
+        let (_root, db) = qsa_db("h200_sxm", "0.5.23", &decode_rows, &[1; 6]);
+        let op = qsa(false);
+        let price = |op: &Qwen38QsaOp, rows, longest| {
+            let result = op.query(&db, &ctx(rows, longest)).unwrap();
+            (result.latency_ms / op.scale_factor, result.source)
+        };
+        let close = |(a, _): (f64, Source), b: f64| (a - b).abs() < 1e-9;
+        // A decode below the switch reads the mean whatever the longest.
+        assert_eq!(price(&op, 32, 65536), price(&op, 32, 0));
+        assert!(close(price(&op, 32, 65536), 0.135));
+        assert_eq!(price(&op, 32, 65536).1, Source::Silicon);
+        // Past it (33 rows on 132 SMs) it reads the longest; with totals only,
+        // the mean, labeled estimated.
+        assert!(close(price(&op, 33, 65536), 0.193));
+        assert_eq!(price(&op, 33, 65536).1, Source::Silicon);
+        assert!(close(price(&op, 33, 0), 0.137));
+        assert_eq!(price(&op, 33, 0).1, Source::Estimated);
+
+        // The MTP verify (4 query tokens per request) without verify rows:
+        // today's decode rows at all of its rows, labeled estimated. 10
+        // requests are 40 rows, past the switch; 8 are 32, below it.
+        let verify_op = crate::perf_database::qwen38::tests::verify_op();
+        let verify_op = Qwen38QsaOp {
+            scale_factor: op.scale_factor,
+            ..verify_op
+        };
+        assert!(close(price(&verify_op, 40, 65536), 0.240));
+        assert!(close(price(&verify_op, 40, 0), 0.150));
+        assert!(close(price(&verify_op, 32, 65536), 0.135));
+        for (rows, longest) in [(40, 65536), (40, 0), (32, 65536)] {
+            assert_eq!(price(&verify_op, rows, longest).1, Source::Estimated);
+        }
+
+        // With verify rows it reads them at rows / 4 requests and the KV
+        // length its last query token attends: the context plus 3 drafts.
+        let mut rows = decode_rows.to_vec();
+        rows.extend([
+            verify(8, 8195, 0.30),
+            verify(8, 65539, 0.40),
+            verify(10, 8195, 0.35),
+            verify(10, 65539, 0.70),
+        ]);
+        let mut seq_len = vec![1; 6];
+        seq_len.extend([4; 4]);
+        let (_root, db) = qsa_db("h200_sxm", "0.5.23", &rows, &seq_len);
+        let price = |rows, longest| {
+            let result = verify_op.query(&db, &ctx(rows, longest)).unwrap();
+            (result.latency_ms / verify_op.scale_factor, result.source)
+        };
+        assert!(close(price(40, 65536), 0.70));
+        assert_eq!(price(40, 65536).1, Source::Silicon);
+        assert!(close(price(32, 65536), 0.30));
+        assert_eq!(price(32, 65536).1, Source::Silicon);
+        assert!(close(price(40, 0), 0.35));
+        assert_eq!(price(40, 0).1, Source::Estimated);
+        // The decode still reads its own rows.
+        let decode_price = op.query(&db, &ctx(33, 65536)).unwrap();
+        assert!((decode_price.latency_ms / op.scale_factor - 0.193).abs() < 1e-9);
+    }
+
+    #[test]
+    fn verify_roofline_reads_each_request_kv_once() {
+        let spec = crate::perf_database::energy_test_fixtures::energy_test_spec();
+        let mut verify = qsa(false);
+        verify.query_tokens = 4;
+        // 10 requests of 4 query tokens, the last attending 65539 keys, against
+        // 40 single-token decodes at 65536: the same projection and selection
+        // work, but each request reads its selected KV once.
+        let verify_sol = verify.verify_sol(&spec, 10.0, 65539.0).unwrap();
+        let decode_sol = qsa(false).sol(&spec, 40.0, 0.0, 65536.0).unwrap();
+        assert!(verify_sol.latency_ms > 0.0 && verify_sol.latency_ms < decode_sol.latency_ms);
+        // A context extend of 4 tokens over 65535 cached is the same roofline.
+        let extend = qsa(true).sol(&spec, 10.0, 65535.0, 4.0).unwrap();
+        assert_eq!(verify_sol.latency_ms, extend.latency_ms);
+    }
+
     #[test]
     fn qsa_rejects_invalid_identity() {
         let mut op = qsa(true);
         op.role = "mtp_draft".into();
         assert!(op.validate().is_err());
+        // Only a target generation call runs more than one query token.
+        for (context, role) in [(true, "target"), (false, "mtp_draft")] {
+            let mut op = qsa(context);
+            op.role = role.into();
+            op.query_tokens = 4;
+            assert!(op.validate().is_err());
+        }
+        let mut op = qsa(false);
+        op.query_tokens = 0;
+        assert!(op.validate().is_err());
+        op.query_tokens = 4;
+        assert!(op.validate().is_ok());
         let mut op = qsa(false);
         op.indexer_dtype = "fp4".into();
         assert!(op.validate().is_err());
