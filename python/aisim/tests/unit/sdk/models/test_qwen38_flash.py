@@ -883,7 +883,8 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
 
 def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(checkpoint):
     """A disaggregated decode role runs no prefill, so with the prefill graph
-    backend unset only the prefill role's provenance carries the floor's note."""
+    backend unset only the prefill role's provenance carries the floor's note;
+    the decode role carries only its own MTP decode-iteration notes."""
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
     from aisim.runner import EngineReplayRunnerFactory
@@ -918,7 +919,9 @@ def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(c
     report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
     provenance = report.metadata["prediction_provenance"]
     assert provenance["prefill"]["notes"] == [f"context_host_launch: {GRAPH_BACKEND_LABELS[None]}"]
-    assert "notes" not in provenance["decode"]
+    decode_notes = provenance["decode"].get("notes", [])
+    assert not [note for note in decode_notes if note.startswith("context_host_launch")]
+    assert all(note.startswith("iteration_") for note in decode_notes)
 
 
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])
