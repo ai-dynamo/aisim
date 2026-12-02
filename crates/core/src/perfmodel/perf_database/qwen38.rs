@@ -16,10 +16,18 @@
 //! | `indexer_n_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio` | QSA indexer geometry (0 for PLE) |
 //! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE) |
 //! | `ple_table_dtype` | PLE table dtype (`none` for QSA) |
-//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode), new tokens per request (context) or absolute KV length (decode). PLE: `batch_size * x` tokens |
+//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode; `x - seq_len` for verify), new tokens per request (context) or absolute KV length (decode, verify). PLE: `batch_size * x` tokens |
+//! | `seq_len` | query tokens per request: `x` for context, 1 for generation, the draft width (`q_len`) for verify; a table written before the column holds none and reads `x` (context) and 1 (generation). Not read |
 //! | `used_cuda_graph` | whether the timed call ran under the serving CUDA graph |
 //! | `measurement_scope` | always `local_compute` (the TP all-reduce is excluded) |
 //! | `latency` | milliseconds per layer |
+//! | `indexer_latency`, `topk_latency` | QSA verify rows only: the call's indexer scoring kernel (TileLang decode MQA) and block top-k kernel, milliseconds per call; null on every other row, absent from tables written before them. Not read yet |
+//!
+//! In a verify row, `latency - indexer_latency - topk_latency` is the rest of
+//! the call. Pricing the call as rest + indexer + top-k at different contexts
+//! holds only while the indexer chain, which runs on the layer's alternate
+//! stream beside the QKV projection, norm and RoPE, is the slower of the two
+//! streams; otherwise part of the indexer and top-k time is hidden.
 //!
 //! Only the requested system/backend/version primary file is read: these
 //! module measurements are never inherited from other versions, declared
