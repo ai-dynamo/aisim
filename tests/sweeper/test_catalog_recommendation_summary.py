@@ -209,6 +209,39 @@ def test_summary_reads_recorded_native_0140(summarizer, monkeypatch, tmp_path, c
         assert "sla_ok=-" in output
 
 
+def test_all_requests_ranks_full_ledger_and_keeps_original_yaml(summarizer, artifact, monkeypatch, tmp_path, capsys):
+    ledger = artifact["recommendation"]
+    template = ledger["candidates"][0]
+    rows = []
+    for cid, score, completed, compliant in (
+        ("one-late", 9, 2, 1),
+        ("qualified", 8, 2, 2),
+        ("outside-view", 7, 2, 2),
+        ("unfinished", 10, 1, 1),
+        ("missing-goodput", 11, 2, None),
+    ):
+        candidate = copy.deepcopy(template)
+        candidate.update(candidate_id=cid, score=score)
+        candidate["metrics"].update(
+            completed_requests=completed, goodput_completed_requests=compliant, mean_e2e_latency_ms=2500
+        )
+        rows.append(candidate)
+    ledger.update(candidates=rows, views={"top_n": ["one-late", "qualified"]})
+    assert (
+        invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "2", "--best-per-mode", "--json")
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert [(r["candidate_id"], r["config_file"]) for r in result["selected"]] == [
+        ("qualified", "recommendations/0002.yaml"),
+        ("outside-view", None),
+    ]
+    assert result["best_per_mode"]["agg"]["candidate_id"] == "qualified"
+    assert result["summary"]["feasible_without_required_counts"] == 3
+    assert invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "3", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["selected"] == []
+
+
 def test_ladder_classifies_recorded_native_0140():
     spec = importlib.util.spec_from_file_location(
         "native_ladder", ROOT / "skills/aisim-gpu-selection-and-sizing/scripts/size_ladder.py"

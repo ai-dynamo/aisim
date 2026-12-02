@@ -69,9 +69,11 @@ NO for combinations AISim handles).
 ## Prerequisites
 
 - `aisim` 0.14.x in a Python 3.11 to 3.13 environment. Check with
-  `aisim --version`. If it is not installed, ask before installing
-  (`python3 -m pip install "aisim==0.14.0"`), because that downloads
-  packages.
+  `aisim --version`. If missing and dependency installation is authorized,
+  install `aisim==0.14.0` in an isolated environment and verify the version.
+  Otherwise ask before downloading packages. The PyPI installer fetches the
+  wheel from `pypi.nvidia.com`. If setup fails, report the error before
+  drawing conclusions about the model or hardware.
 - Network: none for the roughly 95 models whose configs ship with AISim.
   For other models, AISim fetches `config.json` from huggingface.co over
   HTTPS, and `HF_HUB_OFFLINE` does not stop that fetch. Gated models also
@@ -87,7 +89,7 @@ NO for combinations AISim handles).
 
 ### 1. Pin the sizing question
 
-Confirm each of these with the user and write them down in the answer:
+Use the supplied values. Ask for missing decisions together before running the ladder:
 
 - Model (Hugging Face ID) and the GPU types to evaluate. Blackwell first:
   `b200_sxm`, `b300_sxm`, `gb200`, `gb300`. Hopper (`h200_sxm`, `h100_sxm`)
@@ -98,7 +100,10 @@ Confirm each of these with the user and write them down in the answer:
   and input/output token lengths. Mixed-length workloads are fine.
 - SLA: `ttft_ms` and/or `itl_ms` (AISim checks `itl_ms` against mean TPOT,
   time per output token per request), or `e2e_ms` alone. These are bounds
-  on aggregate means, not percentiles.
+  on aggregate means, not percentiles. For a 3-second mean end-to-end
+  target, set only `evaluation.sla: {e2e_ms: 3000}`; AISim supports it
+  directly. Ask for TTFT/TPOT limits only if the user also needs separate
+  limits. Evaluate those separately from the E2E-only configuration.
 - The capacity rule, stated as two numbers the user agrees to:
   - **required SLA-compliant throughput** (`min_goodput_rps`): requests per
     second that must finish within the per-request SLA. Do not pick it
@@ -106,6 +111,9 @@ Confirm each of these with the user and write them down in the answer:
     measured value runs slightly below it on a finite run.
   - **required compliance share**: the share of all requests that must meet
     the per-request SLA, for example 99%. It is checked in step 5.
+- If either capacity number is missing, propose values and wait for the
+  user's choice. Supplying a request rate alone does not determine how
+  many late requests the user accepts.
 - Optional price per GPU-hour for each GPU type. Never invent prices.
 
 ### 2. Write sizing.yaml
@@ -175,8 +183,9 @@ script once this skill pins a release that includes the fix. It:
    evaluated candidate missed the SLA or load constraints, or no shape
    fits the budget. It stops on configuration, data, resource or
    evaluation errors;
-4. runs an ascending refinement: each budget from the last failing one +
-   1 up to the qualifying GPU count - 1.
+4. stops increasing the cap at the first qualifying budget, then tests
+   smaller untried budgets in ascending order. Use the refined
+   `answer.used_gpus` and `answer.config_file` for step 5.
 
 It prints a JSON report with every step and an `answer`. Exit codes:
 
@@ -186,7 +195,7 @@ It prints a JSON report with every step and an `answer`. Exit codes:
 | 1 | nothing qualified up to 16 GPUs in the sampled search | not "impossible"; give the closest misses from the not-feasible rows |
 | 2 | input or configuration error | fix the input; no sizing conclusion |
 | 3 | local resource limit, timeout or evaluation error | no sizing conclusion; retry with a lower memory cap or longer timeout |
-| 4 | no AISim coverage for model, GPU type and backend | AISim cannot size this combination |
+| 4 | no AISim coverage for model, GPU type and backend | Quote the probe reason and stop sizing that combination. No GPU count or cost can be inferred. |
 
 A step with status `qualified_partial` (AISim exit 3 with a selected
 result) means some candidates were resource-limited; say the result covers
@@ -243,6 +252,11 @@ SLA. Overrides for other settings, such as
 
 It exits 3 if any load could not be evaluated.
 
+- Accept a count only when the 1.0x row passes, the sizing window covers
+  at least 300 seconds, and the evidence applies to that exact pick. If the
+  user requested a shorter sizing run, label the ladder result provisional
+  and relay its warnings, even when the separately extended scan passes.
+  An unknown 1.0x result leaves capacity unverified.
 - If the 1.0x row fails, the configuration does not meet the user's
   compliance rule at the planned load. To retry above its GPU count, set
   `optimization.constraints.min_candidate_gpus` to that count + 1, start
@@ -267,11 +281,13 @@ It exits 3 if any load could not be evaluated.
 
 ### 6. Cost (only with user-supplied prices)
 
-Per GPU type: cost per hour = GPUs x price per GPU-hour. Cost per million
-SLA-compliant output tokens = cost per hour / (SLA-compliant output tokens
-per second x 3600 / 1,000,000). SLA-compliant output tokens per second is
-`sla_compliant_output_tok_s` in the summarizer's `--json` output. Label
-it as SLA-compliant output tokens, not total generated tokens.
+For each qualifying type, use `answer.used_gpus` and the passing 1.0x
+headroom row's `sla_compliant_output_tok_s` for that same configuration.
+For example, four GPUs at $4.50 per GPU-hour cost $18/hour. At 2,500
+SLA-compliant output tokens/s they deliver 9 million such tokens/hour:
+$18 / 9 = **$2 per million SLA-compliant output tokens**. Use the user's
+prices and the simulated rate in their result. If the rate is missing or
+zero, report the hourly price only; raw token throughput counts late work.
 
 ### 7. Report
 

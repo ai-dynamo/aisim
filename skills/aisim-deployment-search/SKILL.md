@@ -71,10 +71,11 @@ NO for combinations AISim handles).
 ## Prerequisites
 
 - `aisim` 0.14.x in a Python 3.11 to 3.13 environment; check with
-  `aisim --version`. If it is missing, ask before installing
-  (`python3 -m pip install "aisim==0.14.0"`), because that downloads
-  packages. Remove an old `aisimulate` install first (see
-  [references/install-and-support.md](references/install-and-support.md)).
+  `aisim --version`. If it is missing and dependency installation is
+  authorized, install `aisim==0.14.0` in an isolated environment and
+  verify the version again. Otherwise ask before downloading packages.
+  For an existing installation with the old name, see
+  [references/install-and-support.md](references/install-and-support.md).
 - Model metadata: AISim ships configs for about 95 models. For any other model it
   fetches `config.json` from huggingface.co over HTTPS. `HF_HUB_OFFLINE` does
   not stop that fetch, so a model outside the bundled set needs network
@@ -94,7 +95,7 @@ NO for combinations AISim handles).
 
 ### 1. Pin the question
 
-Confirm back to the user, one line each:
+Reuse the inputs the user supplied. Before starting a search, identify:
 
 - Model: Hugging Face ID, for example `Qwen/Qwen3.5-35B-A3B`.
 - GPU type: an AISim system ID. Blackwell first: `b200_sxm`, `b300_sxm`,
@@ -111,7 +112,9 @@ Confirm back to the user, one line each:
   `pareto`, plus any SLA (`ttft_ms`, `itl_ms`, or `e2e_ms`). `itl_ms` is
   checked against mean TPOT.
 
-Ask once for anything missing. Do not invent an SLA.
+Ask once for missing inputs that change the search. If the user supplied an
+exact deployment to predict, go directly to step 5 with their YAML. A CPU
+search can run before choosing whether to deploy its winner.
 
 ### 2. Write recommendation.yaml
 
@@ -122,6 +125,14 @@ uses the model maximum (262144 tokens for Qwen3.5) and silently drops
 parallel shapes whose KV cache cannot hold one such sequence. Keep
 `parallelism: {preset: default}` unless the user names shapes. Start with
 `optimizer.max_trials` between 8 and 32 and tell the user it is a sample.
+
+For a mode comparison, use template B: one search per GPU type with
+`engine.mode.choices: [aggregated, disaggregated]` and all three worker
+roles. Hold traffic, backend choices and budget constant across modes.
+For an end-to-end limit, set `evaluation.sla.e2e_ms` alone. For a
+goodput goal, select `goodput` or `goodput_per_gpu` and set
+`optimization.strict_sla: true`. This checks aggregate latency; step 4
+verifies a promise about **every** request.
 
 ### 3. Run the search on CPU
 
@@ -176,10 +187,18 @@ lists the not-feasible candidates and why, and states how many rows it
 left out. Add `--json` for machine-readable output. Report the top three
 and say how many candidates were evaluated and rejected.
 
+If **every request** must meet a bound, pass the workload's full request
+count, for example `--require-all-requests 320` for 320 requests. The
+summarizer checks every feasible candidate in `recommendation.json` for
+`goodput_completed_requests == completed_requests == 320` before ranking.
+If none qualify, report that result for this sample. A mean of 2.5 seconds
+can hide a 4-second request under a 3-second limit. For a mean-only SLA,
+use the ordinary summary.
+
 When the user compares modes (aggregated against disaggregated), add
 `--best-per-mode`. The best candidate of a mode can rank below the top
-three; the script prints it anyway. If it has no YAML file, export one
-with `--export <candidate_id> --to best-<mode>.yaml`.
+three; the script prints it anyway. If a mode has no qualifying candidate,
+report that explicitly.
 When comparing modes, disclose that an omitted `engine.kv_transfer` (a null
 `kv_transfer_bandwidth` in the result) assumes zero KV-transfer delay, so the
 disaggregated result can be optimistic. For a deployment decision, rerun the
@@ -191,13 +210,26 @@ At fixed concurrency, `throughput_per_gpu` favors the smallest pool that
 holds the load. If the user cares about latency too, say so and offer a
 `pareto` run.
 
-### 5. Predict the short list in detail
+### 5. Predict the selected configuration
+
+Use the chosen row's `config_file` under the search output directory.
+If it is null, export that row by candidate ID. For example, for an
+every-request deadline on 320 requests:
+
+```bash
+python3 "$SKILL_DIR/scripts/summarize_recommendation.py" ./aisim-recommendation \
+  --require-all-requests 320 --export "$candidate_id" --to ./selected.yaml
+```
+
+Set `pick_yaml` to the selected or exported path (or the exact input YAML
+for a prediction-only request). Filtering can put a different candidate
+ahead of the one in `0001.yaml`.
 
 ```bash
 aisim predict --stack engine \
-  --config ./aisim-recommendation/recommendations/0001.yaml \
+  --config "$pick_yaml" \
   --capture-per-request \
-  --output-dir ./aisim-pick-0001
+  --output-dir ./aisim-pick
 ```
 
 The summary prints a `Timing (<role>): estimator=...; source=...;
@@ -208,7 +240,10 @@ them on the same installation rather than copying them elsewhere.
 
 ### 6. Spot-check on GPUs (only with approval)
 
-Stop and ask before this step: which picks, how many GPUs, for how long.
+Give the CPU result first. Before a command allocates GPUs or changes the
+cluster, obtain approval for the actual pick, GPU count, target host or
+namespace, and duration. An initial request to “deploy the winner” leaves
+the pick open. Show the proposed deployment and wait for confirmation.
 Then follow [references/gpu-spot-check.md](references/gpu-spot-check.md):
 render Dynamo launch scripts for a pick with `aisim.generator` (CPU, no
 approval needed), launch on the user's host or cluster, and benchmark with

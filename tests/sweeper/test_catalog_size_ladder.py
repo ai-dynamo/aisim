@@ -460,6 +460,7 @@ def test_headroom_parses_saved_consumer_fixture(
     assert row["status"] == expected["headroom_status"]
     assert row["compliant_share"] == expected["headroom_compliant_share"]
     assert row["goodput_share"] == pytest.approx(expected["headroom_goodput_share"])
+    assert row["sla_compliant_output_tok_s"] == consumer_fixture["prediction_report"]["goodput_output_throughput_tok_s"]
 
 
 @pytest.mark.parametrize(

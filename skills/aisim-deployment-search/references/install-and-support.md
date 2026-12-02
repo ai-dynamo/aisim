@@ -13,9 +13,11 @@ python3 -m pip install "aisim==0.14.0"
 aisim --version          # expect: 0.14.0
 ```
 
-AISim supports Python 3.11 to 3.13. If no wheel exists for the platform,
-pip builds from source, which needs a Rust toolchain and takes about four
-minutes.
+AISim 0.14.0 on PyPI is a small package that fetches a platform wheel from
+`https://pypi.nvidia.com/`. Installation needs access to that index as
+well as PyPI. Use Python 3.11–3.13 on a supported platform and verify
+`aisim --version` before simulating. If installation fails, report the
+installation error; a missing wheel says nothing about model or GPU coverage.
 
 ## Migrating from `aisimulate` or `aiconfigurator`
 
