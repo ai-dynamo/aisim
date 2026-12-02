@@ -92,6 +92,7 @@ def test_native_graph_boundary_precision_and_state(path, backend, tp):
     assert model.get_kvcache_bytes_per_sequence(0) == state + 11 * 2048
     assert model.get_kvcache_bytes_per_sequence(131072) == state + 11 * 71436288
     assert model.get_kvcache_bytes_per_sequence(4) - model.get_kvcache_bytes_per_sequence(3) == 11 * 644
+    assert model.get_kvcache_rank_bytes_per_token() == 5995.0
     fixed = model.get_kvcache_bytes_per_sequence(0)
     assert model.get_kvcache_batch_capacity(2 * fixed + 5995 * 8192, 2) == 8192
 
@@ -446,6 +447,8 @@ def test_sglang_bf16_kv_doubles_only_the_latent_cache():
     per_pool = {m: m.get_kvcache_bytes_per_sequence(4) - m.get_kvcache_bytes_per_sequence(0) for m in (fp8, bf16)}
     assert per_pool[fp8] == 11 * (4 * 512 + 132)
     assert per_pool[bf16] == 11 * (4 * 1024 + 132)
+    assert fp8.get_kvcache_rank_bytes_per_token() == 11 * (512 + 33)
+    assert bf16.get_kvcache_rank_bytes_per_token() == 11 * (1024 + 33)
     long = {m: m.get_kvcache_bytes_per_sequence(131072) - m.get_kvcache_bytes_per_sequence(0) for m in (fp8, bf16)}
     assert long[bf16] - long[fp8] == 11 * 131072 * 512
 
@@ -817,7 +820,9 @@ def test_tp1_fits_one_gb300_only_with_the_nvfp4_checkpoint(backend, version, tmp
             systems_path=str(root),
         )
 
-    assert estimate("nvidia/GLM-5.3-Flash-NVFP4", "nvfp4")["total_kv_size_bytes"] > 0
+    nvfp4_estimate = estimate("nvidia/GLM-5.3-Flash-NVFP4", "nvfp4")
+    assert nvfp4_estimate["total_kv_size_bytes"] > 0
+    assert nvfp4_estimate["kv_size_per_token_bytes"] == 5995.0
     with pytest.raises(ValueError, match="no KV budget"):
         estimate("zai-org/GLM-5.3-Flash", "fp8_block")
 
