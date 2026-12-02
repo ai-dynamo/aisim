@@ -42,8 +42,8 @@ names are left out.
 | Image | `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime@sha256:f49b925f4b87dddc8e4ce22bfdfa263720608fcad57126b56fa240032b380157`, the digest on the setup page. The jobs ran a squashfs import of it. Each job's record carries that file's hash (`35e27ecc876f459772b37826b2ca27ed10d24c703aa1d4b021199a35de1ff92d`), copied from the hash stored when the image was imported; the jobs did not hash the file again, and it is not the registry digest. Installed packages: ai-dynamo 1.7.0, tensorrt-llm 1.4.0rc2. | declared; the packages are measured; the file hash was measured at import |
 | Dynamo | v1.7.0 (`1a96a04cc606e5f36c5a473f5127cf9b860679c2`) with the four `dynamo.trtllm` files of `a00ba2c9b06ad7fd16028665da8f3edcdd19218d`, a commit of an unpublished Dynamo change. Each job recorded the sha256 of the files it replaced and of the files it installed; they match those two commits. | measured; the match is derived |
 | AISim | The receipts record no AISim commit and no script hash. `adapt_gbdt.py` ran the planner-rule and later-capture replays before its `--admission planner-tick` option was committed. The rule as committed reproduces, row for row, the labels admitted in all 12 of those replays. The replays ran a release build of the Rust model (sha256 `2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003`); the Rust sources are unchanged since `5e05bba23e2edb25a50e9a08652a2f40618d1a0e` on main. The analysis script that ran the control, the diagnostic and the tick-phase replays wrote the library's hash into their receipts as `runtime_library`. `adapt_gbdt.py` does not write that field; it was run with the same library. | measured; the source of the build and the row-for-row check are derived; the `adapt_gbdt.py` library is declared |
-| Raw data | The captures are on the cluster scratch file system and in a private working copy. They are not published. `ROLE.capture-selection.json` gives the sha256 of each of the 18 capture files. The client's raw request exports stayed on the cluster. | measured |
-| SGLang comparison capture | Job 5520049, run on 1 November 2026 (UTC). It is the deployment in the SGLang column of [Tested identities](../../../docs/perf-model/fpm-self-service/native-pd-setup.md#tested-identities): the same model revision, image digest `sha256:b9ddf09444b4c454605b68ab2dbd7e99b6bdbe5fa7a459935edaa78c61592549`, SGLang `0.0.0.dev1+ge087e662b`, Dynamo 1.5.0, Mooncake transfer, eight B200s of one host with four per role, TP4/EP4. Load: the same trace and client revisions as above, client seed 42, 16, 32, 64 and 128 lanes for 1,200 s each; 2,703 measured requests, no errors. After 33 smoke passes were dropped, 20,254 prefill and 611,590 decode passes were scored. The capture is not in this repository. It is in the public dataset `ai-dynamo/aisim-data` ([pull request 9](https://huggingface.co/datasets/ai-dynamo/aisim-data/discussions/9), merged on 1 December 2026). The receipts under `receipts/sglang-5520049/` carry the hash of the replayed half only, not of the capture. | measured in that job's own records, which are not published here; not rechecked for this folder |
+| Raw data | The captures are on the cluster scratch file system and in a private working copy. They are not published. The scoring run recorded the sha256 of each of the 18 capture files; that record is not published here either. The client's raw request exports stayed on the cluster. | measured |
+| SGLang comparison capture | Job 5520049, run on 1 November 2026 (UTC). It is the deployment in the SGLang column of [Tested identities](../../../docs/perf-model/fpm-self-service/native-pd-setup.md#tested-identities): the same model revision, image digest `sha256:b9ddf09444b4c454605b68ab2dbd7e99b6bdbe5fa7a459935edaa78c61592549`, SGLang `0.0.0.dev1+ge087e662b`, Dynamo 1.5.0, Mooncake transfer, eight B200s of one host with four per role, TP4/EP4. Load: the same trace and client revisions as above, client seed 42, 16, 32, 64 and 128 lanes for 1,200 s each; 2,703 measured requests, no errors. After 33 smoke passes were dropped, 20,254 prefill and 611,590 decode passes were scored. The capture is not in this repository. It is in the public dataset `ai-dynamo/aisim-data` ([pull request 9](https://huggingface.co/datasets/ai-dynamo/aisim-data/discussions/9), merged on 1 December 2026). The receipts of the SGLang runs, which are not published here, carry the hash of the replayed half only, not of the capture. | measured in that job's own records, which are not published here; not rechecked for this folder |
 
 ### Requests per job and tier
 
@@ -298,8 +298,9 @@ against.
 Requests and Errors are per job: the AgentX requests of the measured phase
 over all tiers. Warmup requests and the four smoke requests are not counted.
 The two P/D rows of a job repeat them. Records include idle heartbeats.
-[`receipts/run-completion.json`](receipts/run-completion.json) has the figures
-per job and tier.
+The requests, errors and warmup requests per tier are under
+[Requests per job and tier](#requests-per-job-and-tier). The summary file they
+were compiled into is not published here.
 
 - **Labels.** Seed is declared. Scheduler state and exit code, process exits,
   capture report and Records are measured. Requests and Errors are measured
@@ -317,6 +318,11 @@ per job and tier.
   recorded no error and the worker exited 0.
 
 ## Tools and receipts
+
+The table lists what the scoring run wrote, not what this folder holds. Three
+of the receipts are kept here: `ROLE.selfservice.json` for the captures with
+client seed 42 (jobs 6418388 and 6418391). `tables.md` is kept too. The other
+receipts are in the private working copy.
 
 | Tool | In the repository | Receipts | Files |
 | --- | --- | --- | ---: |
@@ -350,21 +356,17 @@ to a file by the runner.
   in the label reports.
 - **Runtime library.** All 28 `adapt_scheduled.py` receipts record one runtime
   library sha256. The 12 `adapt_gbdt.py` receipts record none.
-- **What changed on publication.** The receipts are copies of the scoring
-  run's files under new names. 72 of the 123 are byte for byte the tool's
-  output. In the other 51 (every `*.adaptation.json`, `ROLE.selfservice.json`
-  and the SGLang `ROLE.b-only.json`) the absolute path of the run folder was
-  cut from the path fields (`seed`, `feedback`, `runtime_library.path`,
-  `capture`, `later_capture.capture`, `source`); nothing else was changed. The
-  relative paths that remain name files of the run folder, which is not
-  published. `tables.md` and the two engine files are byte for byte their
-  originals.
-- **Added afterwards.** `receipts/run-completion.json` and
-  `receipts/label-bias-by-gap.json` were compiled from the run records for
-  this page and the README. The nine control label reports were written on
-  1 December 2026 by `label_bias.py` from the control replays' stored
-  per-pass predictions; `tables.md` was not regenerated and does not show
-  them. The [capture checks](capture-checks.md) list their own files.
+- **What changed on publication.** The three kept receipts are copies of the
+  scoring run's files. The absolute path of the run folder was cut from their
+  path fields; nothing else was changed. The relative paths that remain name
+  files of the run folder, which is not published.
+  `tables.md` and the two engine files are byte for byte their originals.
+- **Added afterwards.** Two summaries were compiled from the run records for
+  this page and the README: the completion facts per job and tier, and the
+  label bias split by publication gap. Neither is published here. The nine
+  control label reports were written on 1 December 2026 by `label_bias.py`
+  from the control replays' stored per-pass predictions; `tables.md` was not
+  regenerated and does not show them.
 - **Identity files.** `ROLE.identity.json` was used for training and scoring
   only. It has no `kv_block_size`, which Replay puts into the identity it
   resolves, so a model trained with it does not load in Replay as it is.

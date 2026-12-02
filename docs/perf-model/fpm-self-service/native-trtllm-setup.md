@@ -24,7 +24,7 @@ transfer example uses an NVFP4 checkpoint.
 [Checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/tree/fb2764a5cf321eaa5070ca8f9e892818f477c16d) ·
 [Upstream P/D test](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/disaggregated/test_disaggregated.py#L3066-L3133) ·
 [Upstream engine settings](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/deepseek_v41_serving.py#L42-L75) ·
-[Capture-check receipts](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/capture-checks.md) ·
+[Capture checks](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/capture-checks.md) ·
 [Measured results](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/README.md) ·
 [Timer report](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/iteration-timer.md) ·
 [Earlier results with the forward-only GPU label](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/README.md)

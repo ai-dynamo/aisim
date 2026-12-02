@@ -63,9 +63,8 @@ is the forward-only GPU time, not the iteration timer. Two pages here complete
 the record:
 
 - [Capture checks](capture-checks.md): the pilot checks as they passed on this
-  deployment, with their receipts. The label check compared the label with the
-  GPU time. The setup page's label check, against the iteration timer, was run
-  later and is in
+  deployment. The label check compared the label with the GPU time. The setup
+  page's label check, against the iteration timer, was run later and is in
   [the folder for the released label](../fpm_trtllm_agentx_iterlatency_20261202/capture-checks.md).
 - [Run record](provenance.md): workload, observed settings, GPU time, run
   completion and the tools behind each receipt.
@@ -95,7 +94,8 @@ produced them, the first `N * 50 // 100` train the seed with the same `train`
 command, and the rest are replayed with
 `adapt_gbdt.py --admission planner-tick --tick-seconds 5 --record-predictions`.
 Every pass is predicted by the frozen seed and by the online model before its
-label can be admitted.
+label can be admitted. All replays passed the restore check of
+[guide step 5](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#5-optional-adapt-and-save).
 
 ## Captures
 
@@ -122,8 +122,8 @@ All six jobs ended in the scheduler state COMPLETED with exit code 0:0, and
 every supervised process (smoke client, AgentX client, workers, frontend)
 exited 0. The AgentX client recorded no failed request in any tier. Each of
 the nine role captures holds counters 1 to N with none missing, repeated or
-out of order. [`receipts/run-completion.json`](receipts/run-completion.json)
-has the figures per job.
+out of order. The [run record](provenance.md#run-completion) has the figures
+per job.
 
 ## B only
 
@@ -311,7 +311,8 @@ decode-only passes.
   the seed-7 replay with the grid moved by 3.75 s, the 171 decode-only labels
   before a gap have a label bias of +7.2% and the other 147 of +0.9%. In the
   seed-11 replay at 0 s, the 157 labels before a gap have +4.2% and the other
-  143 have +5.2% ([`receipts/label-bias-by-gap.json`](receipts/label-bias-by-gap.json)).
+  143 have +5.2%. This split by publication gap was computed from the
+  replays' per-pass predictions and is not published here.
   The diagnostic that leaves gap labels out was not run on an aggregated
   replay with biased labels.
 - **With fair labels the aggregated online model is still behind.** At the
@@ -471,7 +472,7 @@ labels is a pass before a publication gap.
 - `capture-checks.md` and `provenance.md`: the capture checks and the run
   record.
 - `tables.md`: every result table above, from Captures on, generated from the
-  receipts.
+  scoring run's receipts.
 - `engine/aggregated.yaml`, `engine/pd.yaml`: the engine files the workers
   loaded, kept byte for byte. The P/D workers also got the override shown on
   the setup page (NIXL transceiver, 1,800 s transfer wait, 2 GiB host KV cache
@@ -484,33 +485,19 @@ labels is a pass before a publication gap.
   model, with the limits raised and prefix reuse turned on:
   [`deepseek_v41_serving.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/deepseek_v41_serving.py#L42-L75)
   at v1.4.0rc2, Apache-2.0, copyright NVIDIA.
-- `receipts/JOB/` (jobs 6418388 to 6418390 aggregated; 6418391, 6418392 and
-  6418394 P/D), per role:
-  - `ROLE.selfservice.json`: counts, split and scores of B only, B+C and, for
-    the seed-42 jobs, the later capture. `ROLE.evaluate.log` is the B-only
-    table as text.
-  - `ROLE.identity.json`: the deployment identity passed to `train --identity`.
-  - `ROLE.capture-selection.json` and `ROLE.selection.json`: the selected line
-    ranges of the capture with their hashes, and the split receipt.
-  - `ROLE.bc-planner-rule.adaptation.json`: the B+C replay's receipt, with the
-    labels admitted, both models' error and the restore check. All replays
-    passed the restore check.
-  - `ROLE.bc-control-gym-rule.adaptation.json` and
-    `ROLE.bc-diagnostic-no-pause.adaptation.json`: the control and the
-    diagnostic. The diagnostic's receipt calls a publication gap a pause.
-  - `ROLE.bc-phase-SECONDS.adaptation.json`: the replays with the tick grid
-    moved.
-  - `ROLE.bc-label-bias.json` and `ROLE.bc-phase-SECONDS-label-bias.json`: the
-    label reports, with the label bias and the publication gaps.
-    `ROLE.bc-control-gym-rule-label-bias.json` is the same report for the
-    control.
-  - `ROLE.later-capture.adaptation.json` and `ROLE.later-capture.selection.json`
-    (seed-42 jobs): guide step 5 on the later job.
-- `receipts/sglang-5520049/`: the SGLang runs.
-- `receipts/6406962/` and `receipts/6406963/`: the capture checks' reports and
-  inputs, listed in `capture-checks.md`.
-- `receipts/run-completion.json` and `receipts/label-bias-by-gap.json`:
-  completion facts per job, and the label bias of the decode-only labels of
-  the 18 aggregated and P/D decode B+C replays, split by publication gap.
+- `receipts/6418388/aggregated.selfservice.json`,
+  `receipts/6418391/prefill.selfservice.json` and
+  `receipts/6418391/decode.selfservice.json`: the score receipts of the three
+  captures with client seed 42, which the
+  [folder for the released label](../fpm_trtllm_agentx_iterlatency_20261202/README.md)
+  is compared with. Each holds the counts, the split and the scores of B only,
+  of B+C with the planner's rule and of the later capture.
+
+Only these three receipts are kept in the repository. The runs wrote more: the
+score receipts of the other six captures, the receipts of every replay, the
+label reports, the selections, the SGLang runs and the files of the capture
+checks. They are in the private working copy. A figure on these pages that
+comes from one of them has no receipt here; `tables.md` holds the result
+tables generated from them.
 
 The captures, the per-pass predictions and the checkpoints are not stored here.

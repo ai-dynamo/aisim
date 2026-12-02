@@ -136,18 +136,17 @@ as counted by the server. In flight is the mean / max number of requests in
 flight as the client reported it.
 
 Both jobs ended in the scheduler state COMPLETED with exit code 0:0, and every
-supervised process (smoke client, AgentX client, workers, frontend) exited 0
-(`receipts/JOB/capture/exit.json`). The AgentX client recorded no failed
-request in any tier. The shared validator reports each of the three captures
-valid with no issues (`receipts/JOB/ROLE.capture.json`). No worker or frontend
-log holds a line about a dropped, lagged or failed trace record.
+supervised process (smoke client, AgentX client, workers, frontend) exited 0.
+The AgentX client recorded no failed request in any tier. The shared validator
+reports each of the three captures valid with no issues. No worker or frontend
+log holds a line about a dropped, lagged or failed trace record. The exit
+records, the validator's reports and the logs are not published here.
 
 One warning. In job 6762900 PyTorch logged one failed GPU allocation on the
 prefill worker, in the drain after the 64-lane tier (2,034,237,440 bytes
 asked, 2,000,945,152 free on device 3). The worker kept running: the pass
 counter has no gap, the client recorded no error and the worker exited 0. The
-published log excerpt does not hold that line. The 25 November folder records
-the same kind of warning for one of its jobs.
+25 November folder records the same kind of warning for one of its jobs.
 
 ## B only
 
@@ -208,8 +207,8 @@ Mean / median / 95th-percentile error on the replayed half.
   admitted labels follow an idle period, all under a second.
 - **Decode labels are still read unevenly.** 282 of the 578 admitted decode
   labels are the last record before a gap in publication, and the admitted
-  labels are 4.1% slower than a fair sample
-  (`receipts/6762900/decode.bc-label-bias.json`). The 25 November folder
+  labels are 4.1% slower than a fair sample. These figures come from the
+  replay's label report, which is not published here. The 25 November folder
   [explains this](../fpm_trtllm_agentx_bc_20261126/README.md#why-the-online-model-is-worse-here).
 
 [tables.md](tables.md) has every table of this scoring, including B+C by pass
@@ -273,40 +272,39 @@ predicts at 831 ms. Without them it is -0.6%.
   iteration timer measures, the passes that follow an idle period and what
   they do to the scores.
 - [capture-checks.md](capture-checks.md): the pilot checks with the released
-  label (jobs 6751332 and 6751333) and their receipts.
+  label (jobs 6751332 and 6751333).
 - [tables.md](tables.md): every table of the scoring, written by
-  `results_tables.py` of the rerun package from the receipts.
+  `results_tables.py` of the rerun package from the scoring run's receipts.
 - [label-comparison.md](label-comparison.md): the two labels side by side for
   client seed 42, written by `compare_labels.py` from the receipts of both
-  folders.
-- `receipts/6762899/` (aggregated) and `receipts/6762900/` (P/D), per role:
+  scoring runs.
+- `receipts/6762899/` (aggregated) and `receipts/6762900/` (P/D):
   - `ROLE.selfservice.json`: label, tool hashes, splits and every score.
-  - `ROLE.after-idle.json` and `ROLE.after-idle-by-tier.json`: the passes
-    after an idle period, their label time and the error on them.
-    `prefill.first-chunk-example.json` (P/D): the first-chunk example of the
+  - `ROLE.after-idle.json`: the passes after an idle period, their label time
+    and the error on them. `ROLE.after-idle-by-tier.json` (aggregated and
+    prefill) counts them per part of the capture.
+    `prefill.first-chunk-example.json` is the first-chunk example of the
     timer report, for both labels.
-  - `ROLE.bc-label-bias.json`: the labels the planner's rule admitted.
-  - `ROLE.bc-planner-rule.adaptation.json`: the receipt of the online replay.
-  - `ROLE.capture.json`, `ROLE.selection.json`, `ROLE.capture-selection.json`,
-    `ROLE.staging.json`, `ROLE.identity.json`, `ROLE.evaluate.log`: the
-    validator's report, the two selections with the hash of each capture
-    file, the staging record with the smoke cutoff, the model identity and
-    the evaluator's output.
-  - `dynamo-release.json`, `runtime.json`, `image.sha256`, `source.json`: what
-    the job served with.
-  - `capture/`: the window receipt, exit statuses, KV capacity, the frontend's
-    model list, the four smoke requests and an excerpt of each worker log.
-- `receipts/gpu-label-control/`: `after_idle.py` run on the 25 November
-  seed-42 captures.
-- `receipts/MANIFEST.json`: every copied file with its source and hash. Two
-  kinds of file were edited: local path prefixes were removed from scoring
-  receipts, and worker logs are excerpts.
+  - `dynamo-release.json`: the hashes of the four `dynamo.trtllm` files the
+    job served with, beside the release's.
+- `receipts/6751332/` and `receipts/6751333/`: the pilot's timing and reuse
+  reports and its `dynamo-release.json`. [capture-checks.md](capture-checks.md)
+  describes them.
+- `receipts/MANIFEST.json`: each receipt above, `tables.md` and
+  `label-comparison.md`, with its source in the private working copy and its
+  hash. In the six files it marks as edited, the local path prefix was
+  removed.
 - `receipts/scoring-tools.json`: hashes of the trainer and of the rerun
   package's scoring scripts, taken when the receipts were copied.
 
-The captures themselves and the per-pass prediction files are not published.
-Paths that begin `evidence/` or `scoring/` in the receipts are folders of the
-private working copy.
+Only these receipts are kept in the repository. The runs wrote more: the
+validator's reports, the selections, the replay and label reports, the window
+and exit records, the worker logs, the pilot's raw records and the after-idle
+report on the 25 November captures. They are in the private working copy, with
+the captures and the per-pass prediction files. A figure on these pages that
+comes from one of them has no receipt here.
+Paths that begin `evidence/` in the receipts (the `capture` fields) are
+folders of the private working copy.
 
 The scoring used this repository's `validate_native_capture.py`,
 `prepare_native_training.py`, trainer and `adapt_gbdt.py`. Each

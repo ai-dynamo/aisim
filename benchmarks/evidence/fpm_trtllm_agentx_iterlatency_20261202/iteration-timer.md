@@ -113,8 +113,8 @@ is counted too, because the idle record is published while it runs. That is
 two of the 50 aggregated passes here (mixed passes of 1.07 s that hold no
 wait) and the two forward-only labels of a second or more in the 25 November
 capture. `after_idle.py` in the rerun package wrote
-`receipts/JOB/ROLE.after-idle.json`; the same report on the 25 November
-captures is in `receipts/gpu-label-control/`.
+`receipts/JOB/ROLE.after-idle.json`. The forward-only rows come from the same
+report on the 25 November captures, which is not published here.
 
 | Role | Label | Selected passes | After an idle period | Label of 1 s or more | Longest label | Share of all label time | Median label: after idle / other |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -207,7 +207,7 @@ Two passes of the aggregated replay, as the frozen seed predicted them, show
 both effects. A prefill-only pass with a label of 127 ms was predicted at
 18.2 s. A pass with a label of 10.1 s, published 10.2 s after the previous
 pass, was predicted at 0.1 s. The per-pass prediction file is not published;
-`receipts/6762899/aggregated.bc-planner-rule.adaptation.json` has its hash.
+`receipts/6762899/aggregated.selfservice.json` has its hash.
 
 The first chunk of a new prompt on the P/D prefill worker shows how the wait
 is learned (`receipts/6762900/prefill.first-chunk-example.json`). Such a pass

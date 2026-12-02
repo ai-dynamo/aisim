@@ -1,8 +1,0 @@
-[
-  {
-    "path": "traces/prefill/fpm.662022891013681510.000000.jsonl.gz",
-    "sha256": "358d3796a246720ea696c29e1a199737a235c349736961ca1893f90de108337b",
-    "first_line": 15,
-    "last_line": 55361
-  }
-]

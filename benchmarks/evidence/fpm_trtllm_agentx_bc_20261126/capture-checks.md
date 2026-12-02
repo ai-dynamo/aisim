@@ -59,50 +59,22 @@ default log level. So the checks qualify the configuration, not each capture.
   bytes each rank received.
 - The P/D job has one client for both roles.
 
-The tools in `scripts/fpm_self_service/trtllm_pilot/` reproduce the reuse and
-transfer reports from the files below. The two reuse reports come out byte for
-byte. The three timing reports were written by the earlier version of
-`check_pilot_timing.py`, which compared the label with
-`gpuForwardTimeMS / 1000`. The current tool expects the iteration timer and
-rejects these traces. Only excerpts of the worker logs are kept here, so run
-`check_handoff.py` with `--prefill-log prefill/worker-log-excerpt.log` and
-`--decode-log decode/worker-log-excerpt.log`. Its report then matches
-`handoff.json` except for file paths, the two log hashes and the two log line
-numbers. The jobs ran earlier copies of the same tools.
+The jobs ran earlier copies of the tools in
+`scripts/fpm_self_service/trtllm_pilot/`. The current reuse check reproduces
+the two reuse reports byte for byte from the pilot's files. The three timing
+reports were written by the earlier version of `check_pilot_timing.py`, which
+compared the label with `gpuForwardTimeMS / 1000`. The current tool expects
+the iteration timer and rejects these traces.
 
 The pilot jobs did not run the shared validator, which is the first command
-of the setup page's check block. Run now on these three traces, with the
-identity in the log excerpts, it reports each of them valid with no issues.
+of the setup page's check block. Run later on these three traces, with the
+identity in the worker logs, it reports each of them valid with no issues.
 
-Receipts are under `receipts/6406962/` (aggregated) and `receipts/6406963/`
-(P/D):
-
-- `client.jsonl`: one line per request, with token counts and the server's
-  usage. The 39 completion lines hold hashes of the prompt and the reply. The
-  two chat lines hold the one-sentence question and the number of stream
-  chunks. There is no other prompt or reply text. `smoke.log` is the client's
-  closing line.
-- `registered-models.json`, `kv-capacity.json`, `gpu-memory-after-load.csv`
-  and `exit.json`: the frontend's model list at registration, each worker's KV
-  capacity, GPU memory after load and the exit status of every process.
-- `ROLE/engine-pilot.jsonl`: the raw engine stats written by the tap.
-  `ROLE/traces/*.jsonl.gz`: the same worker's native trace.
-- `ROLE/timing-check.json`, `ROLE/reuse-check.json` (aggregated and prefill)
-  and `handoff.json` (P/D): the three reports.
-- `ROLE/transfers/*.csv` (P/D): TRT-LLM's KV transfer records. The decode
-  `*_gen_transfer_summary.csv` files are the receipts `handoff.json` reads.
-  The prefill files hold the sends. Their times are local, eight hours behind
-  the UTC times elsewhere.
-- `ROLE/worker-log-excerpt.log`: 45 lines of the worker log, unchanged: the
-  engine arguments, the KV capacity, the trace and publisher start, and the 41
-  lines that map a request to its engine ID. The full logs are not published.
-  For the P/D job, `handoff.json` gives the hashes of the full prefill and
-  decode logs and the line of the multi-chunk request in each. The hash of
-  the full aggregated log is not recorded here.
-- Paths that begin `/pilot-run/pilot/` in `handoff.json`, `smoke.log` and the
-  log excerpts are the run folder inside the container, which is
-  `receipts/JOB/` here. `/models/...` in the excerpts is the model folder
-  inside the container.
+The pilot's files are not published here: the timing, reuse and hand-off
+reports, the client's request records, the tap's raw engine stats, the native
+traces, TRT-LLM's KV transfer records and the worker logs. The
+[folder for the released label](../fpm_trtllm_agentx_iterlatency_20261202/capture-checks.md#receipts)
+keeps the timing and reuse reports of its own pilot.
 
 ## The 41 pilot requests
 
@@ -125,9 +97,9 @@ Receipts are under `receipts/6406962/` (aggregated) and `receipts/6406963/`
 | Prefill tokens computed by the worker | 969,415 | 660,167 |
 | Client time, first start to last end (s) | 32.6 | 25.6 |
 
-Token counts are the server's usage in `client.jsonl`. Totals and seconds are
-derived from it. Prefill tokens computed is `prefill_tokens_computed` in
-`reuse-check.json`. The exact repeat of the long prompt returned different
-text from the cold request in both jobs (`repeat_text_matches_cold` is false);
-the reuse check does not require the texts to match, and the cause was not
-looked into.
+Token counts are the server's usage, as the pilot client recorded it for each
+request. Totals and seconds are derived from those records. Prefill tokens
+computed is `prefill_tokens_computed` in the reuse report. The exact repeat of
+the long prompt returned different text from the cold request in both jobs
+(`repeat_text_matches_cold` is false); the reuse check does not require the
+texts to match, and the cause was not looked into.
