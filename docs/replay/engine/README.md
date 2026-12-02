@@ -372,14 +372,27 @@ Map the deployment's launch command or recipe to the field:
 - `--disable-cuda-graph` or `--disable-prefill-cuda-graph` gives `disabled`
   (SGLang v0.5.23 `arg_groups/cuda_graph_hook.py`), unless
   `--cuda-graph-backend-prefill` is also given: that one wins.
-- No flag leaves the field unset. SGLang v0.5.23 resolves it to `breakable`
-  on CUDA (`model_executor/cuda_graph_config.py`, `default_prefill_backend`)
-  unless its compatibility checks turn the graph off for the configuration,
-  for example with pipeline parallelism. The Qwen3.8-Flash-Next launch-cost
-  captures ran without the flag and show graph launches in every prefill
-  forward. A config writer who knows the deployment ran SGLang v0.5.23 on
-  CUDA without the flag may set `breakable` and cite this default; AISim
-  never sets it.
+- No flag leaves the field unset. SGLang v0.5.23 then resolves the backend
+  at launch: `breakable` on CUDA (`model_executor/cuda_graph_config.py`,
+  `default_prefill_backend`), unless `apply_cuda_graph_compatibility` in
+  `arg_groups/cuda_graph_hook.py` turns the prefill graph off for the
+  configuration. It does for pipeline parallelism (PP > 1), decode context
+  parallelism (DCP > 1), attention context parallelism without
+  breakable-graph support, two-batch overlap, an unvalidated MoE all-to-all
+  backend, and multimodal and KDA linear-attention models outside its
+  allowlists, among others. The Qwen3.8-Flash-Next launch-cost captures ran
+  without the flag and show graph launches in every prefill forward.
+
+Set the field only to the backend the deployment actually resolved to, and
+leave it unset when that is not known; AISim never sets it. A set value is
+not a label: the deployment generator renders it as an explicit
+`--cuda-graph-backend-prefill`, and SGLang skips
+`apply_cuda_graph_compatibility` (and its other automatic prefill-graph
+choices in the same file) for an explicit backend. A Task pinned to
+`breakable` with DCP 2, for example, would force a prefill graph capture that
+SGLang would otherwise turn off, and likely fail at startup. An unset field
+keeps SGLang's own resolution at launch, and replay labels the floor
+`prefill graph backend unknown`.
 
 The field is part of the estimator identity (`ais_perf_model` entries, saved
 configurations and state snapshots carry it) and only the
@@ -413,8 +426,9 @@ disaggregated decode role never carries these notes.
 
 The deployment generator, for Task results and Sweeper candidates alike,
 renders a set value as SGLang's `--cuda-graph-backend-prefill` on aggregated
-and prefill workers, and emits nothing for an unset value. A disaggregated
-decode worker runs no prefill forward and gets no flag; SGLang v0.5.23 then
+and prefill workers, which overrides SGLang's own resolution as described
+above, and emits nothing for an unset value. A disaggregated decode worker
+runs no prefill forward and gets no flag; SGLang v0.5.23 then
 disables its prefill graph (`apply_cuda_graph_disaggregation_roles` in
 `arg_groups/cuda_graph_hook.py`). An explicit decode-worker override still
 renders. The launch template comes from the generated config version
