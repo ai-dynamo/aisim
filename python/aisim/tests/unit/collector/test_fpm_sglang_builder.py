@@ -464,15 +464,11 @@ def test_dep_cell_command(tmp_path, monkeypatch, phase, expected):
 def test_dep_cell_asks_the_gate_for_two_rank_files_and_the_pod_for_two_gpus(tmp_path, monkeypatch):
     plan = _dep_plan(tmp_path, monkeypatch)
     cell = _cell(plan, "decode", "dep")
-    _render_vllm(plan, cell, tmp_path / "vllm")
 
     _render(plan, cell, tmp_path / "sglang")
 
-    vllm, sglang = _files(tmp_path / "vllm"), _files(tmp_path / "sglang")
-    # The environment of the gate is the vLLM render's: one node, and two data-parallel ranks on it. In its
-    # mode without etcd the gate waits for one rank file per local rank (runtime/fpm_exec.sh), which is what
-    # the launcher writes for a cell with two attention-DP ranks.
-    assert sglang["fpm_env.sh"] == vllm["fpm_env.sh"]
+    sglang = _files(tmp_path / "sglang")
+    # The gate waits for one rank file per local data-parallel rank on this node.
     exports = sglang["fpm_env.sh"].splitlines()
     for line in ("export FPM_NODE_COUNT=1", "export FPM_DATA_PARALLEL_SIZE=2", "export FPM_LOCAL_DATA_PARALLEL_SIZE=2"):
         assert line in exports
@@ -514,8 +510,11 @@ def test_only_the_command_line_of_run_script_changes(tmp_path, monkeypatch, phas
     )
     # The hardware environment of the Generator stays.
     assert "export NCCL_CUMEM_ENABLE=1" in sglang_lines
-    for name in ("fpm_env.sh", "generator-request.json"):
-        assert (tmp_path / "sglang" / name).read_bytes() == (tmp_path / "vllm" / name).read_bytes()
+    assert sglang["generator-request.json"] == vllm["generator-request.json"]
+    wait_export = r"^export FPM_WAIT_TIMEOUT_SECONDS=\d+$"
+    assert re.sub(wait_export, "", sglang["fpm_env.sh"], flags=re.MULTILINE) == re.sub(
+        wait_export, "", vllm["fpm_env.sh"], flags=re.MULTILINE
+    )
     for name in ("run.sh", "fpm_env.sh"):
         subprocess.run(["bash", "-n", str(tmp_path / "sglang" / name)], check=True)
         assert (tmp_path / "sglang" / name).stat().st_mode == (tmp_path / "vllm" / name).stat().st_mode
@@ -643,22 +642,25 @@ def test_run_script_starts_the_launcher_by_path_in_its_own_session(tmp_path, mon
     assert options.sglang_argv == f"{ENGINE} {TOKEN_BUDGET} {launcher.STREAMING_FLAG}".split()
 
 
-def test_gate_deadline_leaves_the_launcher_more_than_one_engine_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("phase", "calls"), [("prefill", 6), ("decode", 4)])
+def test_gate_allows_the_last_point_to_finish_after_a_full_retry(tmp_path, monkeypatch, phase, calls):
     plan = _plan(tmp_path, monkeypatch)
-    _render(plan, _cell(plan, "prefill"), tmp_path / "cell")
+    artifacts = _render(plan, _cell(plan, phase), tmp_path / "cell")
 
     command = _command(tmp_path / "cell")
     launcher_deadline = int(command[command.index("--benchmark-timeout") + 1])
     (gate_deadline,) = re.findall(
         r"^export FPM_WAIT_TIMEOUT_SECONDS=(\d+)$", (tmp_path / "cell" / "fpm_env.sh").read_text(), flags=re.MULTILINE
     )
-    assert (launcher_deadline, int(gate_deadline)) == (10200, 11400)
-    assert builder._DEADLINE_LEAD_SECONDS == 600
-    # What remains holds the point in flight and the launcher's last wait, with time for the shutdown and the write.
-    assert (
-        int(gate_deadline) - launcher_deadline
-        >= launcher.ENGINE_CALL_TIMEOUT_SECONDS + launcher.FINAL_WAIT_SECONDS + 60
+    assert artifacts["fpm_env.sh"] == (tmp_path / "cell" / "fpm_env.sh").read_text()
+    assert launcher_deadline == 10200
+    # Start just before admission closes. Each call may wait for the engine and then the recorder.
+    final_point_end = (
+        launcher_deadline
+        - 1
+        + calls * (launcher.ENGINE_CALL_TIMEOUT_SECONDS + launcher.driver.RunSettings.log_wait_seconds)
     )
+    assert final_point_end + launcher.FINAL_WAIT_SECONDS + 60 < int(gate_deadline)
 
 
 # ---------------------------------------------------------------------------------------------------------------

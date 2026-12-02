@@ -4,7 +4,7 @@
 """Cell builder of the SGLang self-benchmark: the vLLM FPM render of a cell, rewritten for the launcher.
 
 The Generator owns the resource Pod and the hardware facts of a cell, and its FPM target renders vLLM cells
-only. An SGLang cell is therefore the vLLM FPM render of the same cell with three files rewritten:
+only. An SGLang cell adapts four files from the vLLM FPM render of the same cell:
 
 - ``run.sh``: the one ``engine_command=(...)`` line becomes the command of ``runtime/sglbench_launcher.py``,
   token by token through the closed table ``_TRANSLATION``. Every other line stays.
@@ -12,9 +12,9 @@ only. An SGLang cell is therefore the vLLM FPM render of the same cell with thre
   vLLM image, which a stock SGLang image does not have.
 - ``collector-runtime-env.sh``: one more line switches the gate (``runtime/fpm_exec.sh``) to its mode without
   etcd.
+- ``fpm_env.sh``: the gate allows a started point to finish, including one cache-miss retry.
 
-``fpm_env.sh`` and ``generator-request.json`` stay as rendered. The request file records the request that was
-made to the Generator, which is a vLLM request.
+``generator-request.json`` records the vLLM request made to the Generator.
 
 Whatever cannot be translated refuses the cell with a ``ValueError`` that names what was found. Nothing is
 passed on untranslated. A value of the two real-state switches or of the content variable that the inputs of
@@ -124,13 +124,15 @@ _BLOCK_END = "fi"
 
 # The Generator sets the gate's deadline to the vLLM benchmark timeout plus 600 s
 # (src/aisim/generator/builders/fpm_builder.py ``_benchmark_wait_timeout_seconds``), and the gate counts it
-# from the start of run.sh. The launcher looks at its own deadline between points only, and one engine call
-# may wait 900 s (runtime/sglbench_launcher.py ``ENGINE_CALL_TIMEOUT_SECONDS``). With the launcher's deadline
-# this much before the vLLM timeout, 1,200 s remain for one engine call at its limit, the engine shutdown,
-# the write of the result files and the launcher's last wait of 5 s. A point is up to three engine calls, and
-# six when it is staged again. A point that needs more than this margin ends the cell at the gate's deadline
-# (status 124); no result is published from such a cell.
+# from the start of run.sh. Keep the launcher's admission window and the existing 1,200 s of headroom
+# for startup skew, shutdown and writing artifacts. Extend the gate for the longest in-flight point:
+# seed/warm/measure for prefill, seed/run for decode, with one full retry on a cache miss. Each call
+# may spend 900 s generating and another 30 s waiting for recorder lines. The render tests bind these
+# bounds to the standalone launcher's and driver's defaults.
 _DEADLINE_LEAD_SECONDS = 600
+_STAGE_BUDGET_SECONDS = 900 + 30
+_FINAL_POINT_CALLS = {"prefill": 6, "decode": 4}
+_GATE_WAIT_EXPORT = re.compile(r"^export FPM_WAIT_TIMEOUT_SECONDS=(.*)$", re.MULTILINE)
 # The launcher counts its deadline from its own start, so the engine build is inside it. Less than this
 # cannot hold a build.
 _MIN_DEADLINE_SECONDS = 60
@@ -601,6 +603,13 @@ def _require_one_node(env_script: str) -> None:
         )
 
 
+def gate_wait_seconds(env_script: str) -> int:
+    values = _GATE_WAIT_EXPORT.findall(env_script)
+    if len(values) != 1 or re.fullmatch(r"[1-9][0-9]*", values[0]) is None:
+        raise _refused(f"{FPM_ENV_FILENAME} must export one positive FPM_WAIT_TIMEOUT_SECONDS")
+    return int(values[0])
+
+
 def _shell_word(quoted: str) -> str:
     """The value of an ``export NAME=<word>`` line of run.sh, which the Generator writes with ``shlex.quote``."""
     try:
@@ -719,7 +728,12 @@ def render_cell(
     runtime_env_path = cell_dir / _RUNTIME_ENV_FILENAME
 
     # Every check passes before the first file is written, so the directory never holds a mix of the two.
-    _require_one_node((cell_dir / FPM_ENV_FILENAME).read_text())
+    env_path = cell_dir / FPM_ENV_FILENAME
+    env_script = env_path.read_text()
+    _require_one_node(env_script)
+    generator_wait = gate_wait_seconds(env_script)
+    gate_wait = generator_wait + _FINAL_POINT_CALLS[cell.workload_kind] * _STAGE_BUDGET_SECONDS
+    env_script = _GATE_WAIT_EXPORT.sub(f"export FPM_WAIT_TIMEOUT_SECONDS={gate_wait}", env_script)
     run_script = _sglang_run_script(run_path.read_text(), is_moe=plan.capability.is_moe)
     manifest = _without_working_dir(manifest_path.read_text())
     runtime_env = runtime_env_path.read_text()
@@ -728,6 +742,12 @@ def render_cell(
     runtime_env += f"export {GATE_SWITCH_ENV}=1\n"
 
     run_path.write_text(run_script)
+    env_path.write_text(env_script)
     manifest_path.write_text(manifest)
     runtime_env_path.write_text(runtime_env)
-    return {**artifacts, FPM_RUN_SCRIPT_FILENAME: run_script, FPM_MANIFEST_FILENAME: manifest}
+    return {
+        **artifacts,
+        FPM_RUN_SCRIPT_FILENAME: run_script,
+        FPM_ENV_FILENAME: env_script,
+        FPM_MANIFEST_FILENAME: manifest,
+    }

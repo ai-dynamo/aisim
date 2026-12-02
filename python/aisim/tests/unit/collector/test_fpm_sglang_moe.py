@@ -1271,7 +1271,7 @@ def _fake_cluster(plan, changed=None):
             }
             (self.pod / "collector-provenance.json").write_text(json.dumps(provenance))
 
-        def execute(self, _pods):
+        def execute(self, _pods, *, timeout_seconds):
             payloads = (
                 _manifest_files(plan, self.cell)
                 if plan.options.benchmark_points_json is not None

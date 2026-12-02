@@ -2129,6 +2129,15 @@ def test_a_deadline_that_passes_after_the_last_point_leaves_the_run_complete(tmp
     assert on_disk["timing"]["benchmark_elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
 
 
+def test_final_prefill_measurement_finishes_when_the_deadline_passes_in_its_warm_shot(tmp_path):
+    last = len(_plan_only(tmp_path, "prefill").built.points)
+    fake = _start(tmp_path, "prefill", faults={(last, "warm", 0): "deadline"})
+
+    on_disk = _assert_accepted(fake)
+    assert on_disk["results"][-1]["point"] == fake.built.point_dicts()[-1]
+    assert on_disk["timing"]["benchmark_elapsed_seconds"] >= FAKE_TIMEOUT_SECONDS
+
+
 @pytest.mark.parametrize(
     ("mode", "reason"),
     [("decode", "measured_decode_context_mismatch"), ("prefill", "measured_prefill_tokens_mismatch")],

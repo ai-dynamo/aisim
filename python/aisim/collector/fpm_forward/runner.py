@@ -2624,6 +2624,13 @@ def _run_collection_impl(
                     f"Generator FPM target did not emit {FPM_MANIFEST_FILENAME}, "
                     f"{FPM_ENV_FILENAME}, {FPM_RUN_SCRIPT_FILENAME}, and {RUNTIME_ENV_FILENAME}"
                 )
+            execute_options = {}
+            if sglang_plan:
+                from .sglang_fpm_builder import gate_wait_seconds
+
+                # The host starts its clock before preflight. Give the gate its rendered budget plus
+                # time for preflight and teardown, including when the caller sets a longer benchmark timeout.
+                execute_options["timeout_seconds"] = max(4 * 3600, gate_wait_seconds(env_script.read_text()) + 3600)
             resource = _cell_runner(plan, cell, manifest, cell_dir)
             # A prior invocation may have left the same-named workload alive
             # (cleanup timeout, killed collector host) even when THIS
@@ -2704,7 +2711,7 @@ def _run_collection_impl(
             _record_points_receipts(resource, pods, plan, cell, attempt_id, phase="before", smoke=smoke)
             phase_marks["stage_s"] = round(time.monotonic() - mark, 3)
             mark = time.monotonic()
-            resource.execute(pods)
+            resource.execute(pods, **execute_options)
             _record_points_receipts(resource, pods, plan, cell, attempt_id, phase="after", smoke=smoke)
             phase_marks["execute_wall_s"] = round(time.monotonic() - mark, 3)
             mark = time.monotonic()

@@ -716,8 +716,9 @@ def _run_cells(monkeypatch, root: Path, plan):
 
     def render_cell(_plan, _cell, cell_dir, _overrides, **_kwargs):
         (cell_dir / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
-        for name in ("run.sh", "fpm_env.sh", "collector-runtime-env.sh"):
+        for name in ("run.sh", "collector-runtime-env.sh"):
             (cell_dir / name).write_text("#!/bin/sh\n")
+        (cell_dir / "fpm_env.sh").write_text("export FPM_WAIT_TIMEOUT_SECONDS=20000\n")
 
     class FakeResource:
         def __init__(self, _manifest, cell_dir, **_slurm_settings):
@@ -735,8 +736,11 @@ def _run_cells(monkeypatch, root: Path, plan):
         def prepare_attempt(self, _pods, **keywords):
             seen.attempts[self.cell_id] = keywords
 
-        def execute(self, _pods):
-            pass
+        def execute(self, _pods, *, timeout_seconds=None):
+            if plan.backend == "sglang":
+                assert timeout_seconds > 20000
+            else:
+                assert timeout_seconds is None
 
         def collect(self, _pods, *, require_benchmark=True):
             pass
@@ -1091,7 +1095,7 @@ def _fake_cluster(plan):
             }
             (self.pod / "collector-provenance.json").write_text(json.dumps(provenance))
 
-        def execute(self, _pods):
+        def execute(self, _pods, *, timeout_seconds):
             phase = self.cell.workload_kind
             # What the launcher records of the layout in a pod of a dense cell (sglbench_launcher.py,
             # _start_up_checks and _resolved_settings): SGLang's TP size, one attention-DP rank and no block of
