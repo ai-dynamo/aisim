@@ -211,6 +211,12 @@ SKIPS: list[dict] = [
     # (trtllm/collect_moe.py _serving_moe_layer); Qwen4ExpForConditionalGeneration
     # has none, so every case fails as a block.
     {"backend": "trtllm", "op": "moe", "model": "Qwen4ExpForConditionalGeneration"},
+    # Only SGLang's MoE collector draws Zipf routing (sglang/collect_moe.py
+    # _router_logits). TRT-LLM's and vLLM's raise "Unsupported distributed mode"
+    # inside the token sweep, after the module build and TRT-LLM's autotune
+    # (trtllm/collect_moe.py _run_moe_case, vllm/collect_moe.py run_moe_torch),
+    # so every zipf case would fail as a block after a full build.
+    {"backend": ["trtllm", "vllm"], "op": "moe", "distribution": "zipf"},
     # Large-EP MoE (moe_ep): SGLang's collector drives DeepEPMoE with FP8
     # activations on the DeepGEMM runner, so block-scaled FP8 is the one quant
     # mode it times. This keeps the coverage collected before.

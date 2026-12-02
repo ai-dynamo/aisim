@@ -594,6 +594,26 @@ def test_moe_plan_runs_gpt_oss_w4a16_on_the_runner_sglang_picks_by_ep():
         assert w4a8 == {("flashinfer_mxfp4",)}
 
 
+ZIPF_ENTRY = {"backend": ["trtllm", "vllm"], "op": "moe", "distribution": "zipf"}
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+def test_moe_zipf_cases_stay_out_of_backends_without_a_zipf_generator(monkeypatch, backend):
+    """The zipf entry leaves the cases out even where no model entry drops their model first."""
+    monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
+    assert ZIPF_ENTRY in skips.SKIPS
+    model_entries = [entry for entry in skips.SKIPS if entry.get("op") == "moe" and "model" in entry]
+    monkeypatch.setattr(skips, "SKIPS", [entry for entry in skips.SKIPS if entry not in model_entries])
+
+    op_plan = plan("moe", backend, 100)
+    assert not [case for case in op_plan.cases if case.distribution == "zipf"]
+    removed = sum(region.cases for region in op_plan.removed if region.reason == repr(ZIPF_ENTRY))
+    zipf_cases = [case for case in OP_PLANS["moe"].expand() if case.distribution == "zipf"]
+    assert removed == len(zipf_cases) > 0
+    # SGLang keeps them.
+    assert {case for case in plan("moe", "sglang", 100).cases if case.distribution == "zipf"} == set(zipf_cases)
+
+
 @pytest.mark.parametrize("sm", SMS)
 def test_moe_ep_skips_keep_each_backends_builds(sm):
     sglang, trtllm = plan("moe_ep", "sglang", sm), plan("moe_ep", "trtllm", sm)

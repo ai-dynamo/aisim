@@ -133,3 +133,16 @@ def test_moe_model_sweep_rows_keep_the_shared_grid(monkeypatch):
     shared = get_common_moe_test_cases()
     assert {case.token_expert_distribution for case in shared} == {"balanced", "power_law"}
     assert {case.quantization_modes for case in shared} == {("nvfp4", "fp8_block")}
+
+
+@pytest.mark.parametrize(
+    "distributions",
+    [
+        [{"name": "power_law", "power_law_alpha": 1.2}],
+        [{"name": "zipf", "power_law_alpha": 1.04}, {"name": "balanced", "power_law_alpha": 0.0}],
+    ],
+)
+def test_moe_model_sweep_rejects_a_distribution_the_shared_grid_times(monkeypatch, distributions):
+    sweeps = {"verify": {"token_counts": [1, 2, 4], "token_expert_distributions": distributions}}
+    with pytest.raises(ValueError, match="repeats the shared grid's distributions"):
+        _model_sweep_cases(monkeypatch, [_moe_row()], sweeps)

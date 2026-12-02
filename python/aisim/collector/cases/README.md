@@ -180,8 +180,10 @@ has three fields:
 
 Every layout runs every distribution and token count of the sweep, and the
 cases are never crossed with the shared grid
-(`case_generator.get_model_sweep_moe_test_cases`). An unknown sweep, a mode
-the row does not declare, or a layout that cannot shard the row raises.
+(`case_generator.get_model_sweep_moe_test_cases`). A sweep may not repeat a
+distribution of the shared grid, whose rows would collide with the grid's. An
+unknown sweep, a repeated distribution, a mode the row does not declare, or a
+layout that cannot shard the row raises.
 Qwen3.8-Flash-Next uses this for its MTP target-verify MoE under Zipf routing
 (`zipf_verify`;
 [MoE workload sampling](../../../../docs/perf-model/collector/moe-sampling.md#zipf-routing)).

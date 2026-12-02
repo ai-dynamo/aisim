@@ -899,14 +899,20 @@ def test_zipf_points_draw_five_routings_from_the_points_own_generator():
 
 @pytest.mark.parametrize("distributed", ["uniform", "random", "power_law_1.2", "zipf_1.04"])
 def test_an_unknown_routing_raises_instead_of_timing_another_input(distributed):
-    calls = []
-    router_logits = _router_logits_with_recording_builders(calls)
-    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.04, "device": "cuda:0"}
-    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
-        router_logits(distributed, num_tokens=32, **point)
     with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
         _load_functions()["_persisted_distribution"](distributed, 1.04)
-    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("distributed", "builder", "draws"), [("balanced", "balanced", 1), ("power_law", "power_law", 5)]
+)
+def test_balanced_and_power_law_points_keep_their_router_inputs(distributed, builder, draws):
+    calls = []
+    router_logits = _router_logits_with_recording_builders(calls)
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.2, "device": "cuda:0"}
+    logits = router_logits(distributed, num_tokens=32, **point)
+    assert logits == [(builder, {"device": "cuda:0", "dtype": "float32"})] * draws
+    assert {label for label, _args in calls} == {builder}
 
 
 def test_an_unknown_routing_raises_before_the_layer_is_built():
