@@ -143,8 +143,18 @@ def materialize_aic_num_gpu_blocks(
             # Normalization validates the reference and compares the configuration
             # with the snapshot's saved identity.
             resolved = RustForwardPassPerfModel.normalize_config(request) if snapshot is not None else None
+            warm_decode = (
+                request.get("worker_type") == "decode"
+                and lowered.get("enable_prefix_caching")
+                and (
+                    request.get("fpm_profile") is not None
+                    or lowered.get("kv_cache_groups")
+                    or (resolved is not None and resolved.get("fpm_profile") is not None)
+                )
+            )
             if (
                 resolved is not None
+                and not warm_decode
                 and RustForwardPassPerfModel.inspect_state_snapshot(
                     resolved["estimator_config"]["state_snapshot"]["path"]
                 )["kind"]
@@ -158,6 +168,12 @@ def materialize_aic_num_gpu_blocks(
                 model = RustForwardPassPerfModel.best_available(request)
                 try:
                     diagnostics = model.diagnostics()
+                    if warm_decode and diagnostics.get("readiness") == "ready":
+                        model.validate_warm_decode_timing(
+                            lowered.get("kv_cache_groups") or None,
+                            max_model_len=lowered.get("max_model_len"),
+                            prefix_match_unit=lowered.get("prefix_match_unit"),
+                        )
                 finally:
                     model.close()
             if diagnostics.get("readiness") != "ready":
