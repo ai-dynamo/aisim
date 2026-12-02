@@ -57,3 +57,22 @@ def test_mtp_iteration_table_is_the_script_output(evidence):
         rust[(system, int(tp), int(ep))] = {"parts": parts, "idle": numbers[6], "range": (int(lo), int(hi))}
     assert len(rust) == 8
     assert rust == evidence
+
+
+def test_mtp_iteration_lanes_are_the_served_lanes_of_the_evidence(script):
+    """Each cell's GDN verify lane and state dtype in the Rust key are the ones its traces served with, and every FPM
+    capture the evidence compares against served the same lane and dtype."""
+    names = {"FlashInfer": "flashinfer", "ReplaySsm": "replayssm", "Triton": "triton"}
+    block = RUST.read_text(encoding="utf-8").split("const MTP_ITERATION_LANE", 1)[1].split("];", 1)[0]
+    rust = {
+        (system, int(tp), int(ep)): (names[lane], dtype)
+        for system, tp, ep, lane, dtype in re.findall(
+            r'\(\s*\(\s*"(\w+)",\s*(\d+),\s*(\d+)\s*\),\s*GdnVerifyLane::(\w+),\s*"(\w+)"\s*\)', block
+        )
+    }
+    buckets, fpm = script.load()
+    served = {cell: {(r["gdn_verify_lane"], r["ssm_dtype"]) for r in rows.values()} for cell, rows in buckets.items()}
+    assert rust == {cell: next(iter(lanes)) for cell, lanes in served.items()}
+    for cell, captures in fpm.items():
+        for rows in captures.values():
+            assert {(r["gdn_verify_lane"], r["ssm_dtype"]) for r in rows.values()} == served[cell], cell
