@@ -87,6 +87,13 @@ PREFILL_GRAPH_BACKENDS = frozenset({"breakable", "full", "disabled"})
 PREFILL_GRAPH_DEFAULT = "SGLang v0.5.23 CUDA default (cuda_graph_config.py:119-123)"
 RECV_INTERVAL_DEFAULT = "SGLang default (arg_groups/fields/schedule.py:204-207)"
 PREFILL_DECODE_INTERVAL_DEFAULT = "no recipe flag: the interval is disabled"
+ADMISSION_DEFAULT = "no recipe flag: SGLang defaults, all off (arg_groups/fields/schedule.py:82-85, 232-285)"
+# Recipe flags of SGLang's prefill delayer -> workers.<role>.scheduler.prefill_delayer fields.
+PREFILL_DELAYER_FLAGS = {
+    "prefill-delayer-max-delay-passes": "max_delay_passes",
+    "prefill-delayer-queue-min-ratio": "queue_min_ratio",
+    "prefill-delayer-max-delay-ms": "max_delay_ms",
+}
 VERIFY_BACKEND_DEFAULT = "no recipe flag: the verify lane is unset (SGLang default)"
 KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
 HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
@@ -508,7 +515,9 @@ def prefill_graph_backend(recipe):
     explicit = recipe.get("cuda-graph-backend-prefill")
     if explicit is not None:
         if explicit not in PREFILL_GRAPH_BACKENDS:
-            raise ValueError(f"Unsupported cuda-graph-backend-prefill {explicit!r}: expected one of breakable, full, disabled")
+            raise ValueError(
+                f"Unsupported cuda-graph-backend-prefill {explicit!r}: expected one of breakable, full, disabled"
+            )
         return explicit, "recipe cuda-graph-backend-prefill"
     for flag in ("disable-cuda-graph", "disable-prefill-cuda-graph"):
         if recipe.get(flag) is True:
@@ -542,6 +551,51 @@ def prefill_decode_interval(recipe):
     if type(value) is not int or value < 0:
         raise ValueError(f"Unsupported prefill-decode-interval {value!r}: expected a non-negative integer")
     return value, "recipe prefill-decode-interval"
+
+
+def prefill_admission(recipe):
+    """The SGLang prefill admission controls a recipe sets, as ``workers.aggregated.scheduler`` fields, and the source.
+
+    ``--min-free-slots-delay``, ``--prefill-max-requests`` and ``--enable-prefill-delayer`` with its controls. A recipe
+    without them keeps SGLang's defaults, all off, and adds no field. Delayer controls without
+    ``--enable-prefill-delayer`` have no effect in SGLang and are dropped. The delayer's token-usage low watermark is
+    not modeled, so a recipe that sets it is refused.
+    """
+    fields, flags = {}, []
+    for flag, field, minimum in (
+        ("min-free-slots-delay", "min_free_slots_delay", 0),
+        ("prefill-max-requests", "prefill_max_requests", 1),
+    ):
+        value = recipe.get(flag)
+        if value is None:
+            continue
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"Unsupported {flag} {value!r}: expected an integer of at least {minimum}")
+        fields[field] = value
+        flags.append(flag)
+    enabled = recipe.get("enable-prefill-delayer", False)
+    if type(enabled) is not bool:
+        raise ValueError(f"Unsupported enable-prefill-delayer {enabled!r}: expected a boolean")
+    if enabled:
+        if recipe.get("prefill-delayer-token-usage-low-watermark") is not None:
+            raise ValueError("The prefill delayer's token-usage low watermark is not modeled")
+        delayer = {}
+        for flag, field in PREFILL_DELAYER_FLAGS.items():
+            value = recipe.get(flag)
+            if value is None:
+                continue
+            if field == "max_delay_passes":
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"Unsupported {flag} {value!r}: expected a positive integer")
+            elif type(value) not in (int, float) or not 0 <= value < float("inf"):
+                raise ValueError(f"Unsupported {flag} {value!r}: expected a finite non-negative number")
+            else:
+                value = float(value)
+            delayer[field] = value
+            flags.append(flag)
+        fields["prefill_delayer"] = delayer
+        flags.append("enable-prefill-delayer")
+    return fields, ("recipe " + ", ".join(sorted(flags))) if flags else ADMISSION_DEFAULT
 
 
 def linear_attention_verify_backend(recipe):
@@ -816,6 +870,7 @@ def replay_config(
                 "max_sequences": args["max_running_requests"],
                 "scheduler_recv_interval": scheduler_recv_interval(server["args"])[0],
                 "prefill_decode_interval": prefill_decode_interval(server["args"])[0],
+                **prefill_admission(server["args"])[0],
             },
         }
     }
@@ -1066,6 +1121,9 @@ def run_point(
         "mamba_cache": dict(zip(("value", "sources"), mamba, strict=True))
         if (mamba := mamba_cache_config(point_id, point["workload"]["server"])) is not None
         else None,
+        "prefill_admission": dict(
+            zip(("value", "source"), prefill_admission(point["workload"]["server"]["args"]), strict=True)
+        ),
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},

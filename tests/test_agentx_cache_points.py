@@ -668,7 +668,11 @@ def test_the_recipe_sets_the_track_interval_strategy_path_cap_and_host_slots(tmp
         ({"disable-cuda-graph": True}, "disabled", "recipe disable-cuda-graph"),
         ({"disable-prefill-cuda-graph": True}, "disabled", "recipe disable-prefill-cuda-graph"),
         # An explicit backend wins over a disable flag.
-        ({"cuda-graph-backend-prefill": "full", "disable-cuda-graph": True}, "full", "recipe cuda-graph-backend-prefill"),
+        (
+            {"cuda-graph-backend-prefill": "full", "disable-cuda-graph": True},
+            "full",
+            "recipe cuda-graph-backend-prefill",
+        ),
     ],
 )
 def test_the_prefill_graph_backend_follows_the_recipe_and_names_its_source(tmp_path, recipe, value, source):
@@ -735,6 +739,63 @@ def test_an_invalid_prefill_decode_interval_is_refused(value):
 
 
 @pytest.mark.parametrize(
+    ("recipe", "fields", "source"),
+    [
+        ({}, {}, cache.ADMISSION_DEFAULT),
+        ({"min-free-slots-delay": 2}, {"min_free_slots_delay": 2}, "recipe min-free-slots-delay"),
+        # Delayer controls without the delayer have no effect in SGLang.
+        ({"prefill-delayer-queue-min-ratio": 0.2}, {}, cache.ADMISSION_DEFAULT),
+        (
+            {
+                "enable-prefill-delayer": True,
+                "min-free-slots-delay": 2,
+                "prefill-max-requests": 4,
+                "prefill-delayer-max-delay-ms": 300,
+                "prefill-delayer-queue-min-ratio": 0.1,
+            },
+            {
+                "min_free_slots_delay": 2,
+                "prefill_max_requests": 4,
+                "prefill_delayer": {"queue_min_ratio": 0.1, "max_delay_ms": 300.0},
+            },
+            "recipe enable-prefill-delayer, min-free-slots-delay, prefill-delayer-max-delay-ms, "
+            "prefill-delayer-queue-min-ratio, prefill-max-requests",
+        ),
+    ],
+)
+def test_the_prefill_admission_controls_follow_the_recipe_and_name_their_source(tmp_path, recipe, fields, source):
+    assert cache.prefill_admission(recipe) == (fields, source)
+    point = loaded(tmp_path)
+    args = {k: v for k, v in point["workload"]["server"]["args"].items() if k not in recipe}
+    point["workload"]["server"]["args"] = {**args, **recipe}
+    scheduler = config(point)["engine"]["workers"]["aggregated"]["scheduler"]
+    assert {
+        name: scheduler[name]
+        for name in ("min_free_slots_delay", "prefill_max_requests", "prefill_delayer")
+        if name in scheduler
+    } == fields
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        {"min-free-slots-delay": -1},
+        {"min-free-slots-delay": 2.0},
+        {"prefill-max-requests": 0},
+        {"prefill-max-requests": True},
+        {"enable-prefill-delayer": "yes"},
+        {"enable-prefill-delayer": True, "prefill-delayer-max-delay-passes": 0},
+        {"enable-prefill-delayer": True, "prefill-delayer-queue-min-ratio": -0.1},
+        {"enable-prefill-delayer": True, "prefill-delayer-max-delay-ms": float("nan")},
+        {"enable-prefill-delayer": True, "prefill-delayer-token-usage-low-watermark": 0.5},
+    ],
+)
+def test_an_unsupported_prefill_admission_control_is_refused(recipe):
+    with pytest.raises(ValueError, match="Unsupported|not modeled"):
+        cache.prefill_admission(recipe)
+
+
+@pytest.mark.parametrize(
     ("recipe", "value", "source"),
     [
         ({}, None, cache.VERIFY_BACKEND_DEFAULT),
@@ -756,7 +817,10 @@ def test_an_invalid_gdn_verify_backend_is_refused(value):
         cache.linear_attention_verify_backend({"linear-attn-verify-backend": value})
 
 
-@pytest.mark.parametrize(("resolved", "expected"), [({}, False), ({"enable_linear_replayssm_spec": False}, False), ({"enable_linear_replayssm_spec": True}, True)])
+@pytest.mark.parametrize(
+    ("resolved", "expected"),
+    [({}, False), ({"enable_linear_replayssm_spec": False}, False), ({"enable_linear_replayssm_spec": True}, True)],
+)
 def test_the_replayssm_spec_flag_follows_the_resolved_server_settings(tmp_path, resolved, expected):
     assert cache.linear_attention_replayssm_spec(resolved) is expected
     point = loaded(tmp_path)
