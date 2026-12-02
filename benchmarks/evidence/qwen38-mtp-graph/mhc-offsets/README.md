@@ -33,9 +33,12 @@ kernel path.
 
 nsys and CUPTI split the verify graph's time between kernels and idle differently. On B200 TP1 (CUPTI recapture, job
 3122874, against nsys job 3100201; `../tracer/`) CUPTI reports 95-97 us less idle per verify at batches 2 and 3 and
-correspondingly more kernel time, mostly mHC, while the windows agree within 0.9-1.2 %. On GB300 TP1 (`../cupti/`) the
-idle is 92 us per verify under CUPTI against 188 us under nsys. A graph term derived from one tracer's idle is not
-comparable with the other's, which is why the GB300 TP4/EP4 verify term stays derived.
+correspondingly more kernel time, mostly mHC, while the windows agree within 0.9-1.2 %. Batch 2 rests on 2 nsys passes
+(`nsys3100201_bs.json`, against 25 CUPTI passes); batch 3 has 36 and 78. On GB300 TP1 (`../cupti/`) the idle is 92 us
+per verify under CUPTI against 188 us under nsys, and the windows differ by 8.4 % (6620 against 6105 us at batch 2),
+mostly in QSA attention (973 against 533 us), which differs by context (the nsys capture started quiesced). A graph term
+derived from one tracer's idle is not comparable with the other's, which is why the GB300 TP4/EP4 verify term stays
+derived.
 
 ## Files
 

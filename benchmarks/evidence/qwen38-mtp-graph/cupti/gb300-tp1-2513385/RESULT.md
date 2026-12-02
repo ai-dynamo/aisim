@@ -1,4 +1,4 @@
-# GB300 TP1 CUPTI calibration (job 2513385), rules from spec a6ea0d3
+# GB300 TP1 CUPTI calibration (job 2513385), rules from the spec `../gb300-capture.md`
 
 Rule 1 PASS: attempt 1, no hang; "Stop profiling" 1 s after the start, export 10 s; check.json: 425 graph launches,
 197,084 of 207,173 GPU rows under graph launches, 0 uncorrelated, step spans run_batch 121 / step 121 / draft 119 /

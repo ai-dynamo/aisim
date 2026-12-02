@@ -138,7 +138,11 @@ kernels +15.3 us, idle -10.6 us under CUPTI), and a TP1 calibration cannot
 test waits that occur only at TP>1. The GB300 TP4 draft decode term (123.3 us
 against 69.3 us derived) is framework-kernel time whose mechanism is not
 isolated. On the seed-7 pairs the measured cells move the draft extend MAPE
-from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias +5.65 %):
+from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias +5.65 %;
+a what-if on the earlier build's scored pairs,
+[`cupti/whatif_seed7.txt`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/whatif_seed7.txt);
+scoring the build with the measured cells gives 4.26 and 5.87 %,
+[`seed7/`](../../../benchmarks/evidence/qwen38-mtp-graph/seed7/c3340d4fb_vs_83a068333.md)):
 the derived cells scored better on the draft phase, and the measured cells
 are kept for the draft extend. The capture is in
 [`benchmarks/evidence/qwen38-mtp-graph/cupti/`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/README.md).
@@ -275,8 +279,10 @@ from the forward's:
   `gen x (nextn + 1)` verify tokens. That is an approximation: with MTP, SGLang
   runs the prefill and the verify as separate forwards, each with its own
   switch. When the prefill is at most 1024 tokens but the combined count is
-  above, AISim prices both parts unfused; the error is at most about 0.17 ms
-  per step on B200 TP2.
+  above, AISim prices both parts unfused, so the step carries the gap between
+  the two-GEMM and fused prices at the combined count (the step up at 1025
+  tokens described below). That error has not been measured on a composed
+  step.
 - A prefill-only step of `n` requests from forward-pass metrics is priced at
   `n x floor(tokens / n)` tokens (the per-request mean, as for every model), so
   up to `n - 1` tokens above 1024 still take the fused GEMM. Three requests
@@ -425,6 +431,9 @@ are resident.
     mHC mix as 6 kernels instead of 3 (777 instead of 486 mHC kernels per
     verify), a path the mHC rows do not cover;
   - nsys and CUPTI split the verify graph's time between kernels and idle
-    differently (about 95 us per verify on B200 TP1 and GB300 TP1, with
-    windows within 0.9-1.2 %), so a graph term from one tracer is not
-    comparable with the other's.
+    differently (about 95 us less idle per verify under CUPTI on B200 TP1 and
+    GB300 TP1), so a graph term from one tracer is not comparable with the
+    other's. On B200 TP1 the windows agree within 0.9-1.2 % at batches 2 and
+    3 (nsys has only 2 passes at batch 2). On GB300 TP1 they differ by 8.4 %
+    (6620 against 6105 us at batch 2), mostly in QSA attention, which differs
+    by context (the nsys capture started quiesced).

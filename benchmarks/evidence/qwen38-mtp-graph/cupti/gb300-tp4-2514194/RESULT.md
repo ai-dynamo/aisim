@@ -1,4 +1,4 @@
-# GB300 TP4/EP4 c3 CUPTI capture (job 2514194), per-graph acceptance (spec amendment 33d7f7a)
+# GB300 TP4/EP4 c3 CUPTI capture (job 2514194), per-graph acceptance (amendment of the spec `../gb300-capture.md`)
 Rule 1 PASS (attempt 1, no hang; 360 graph launches, 209,160 of 218,294 rank-0 GPU rows under them, 0 uncorrelated).
 Derivation (rollup, batch-1 passes, 120 / 116 / 116 passes):
 | cell | CUPTI | derived (GB300 TP1 + B300 TP step) | ratio | amendment rule 4 |
