@@ -807,11 +807,18 @@ KV while that batch is formed, but does not run in it:
   or, when nothing else runs, an iteration without a batch; a waiting request
   is admitted one pass later, and the finished request's last token leaves
   without waiting for that prefill.
-- If the next decode does not fit while finished requests hold KV, it is
-  skipped instead of retracting, as in SGLang.
-- SGLang drops only requests whose next token finishes them by length from
-  that decode. A request that ends on a stop token or on a multi-token MTP
-  accept runs there once more; replay does not price that row.
+- If the next decode, sized for every MTP draft token, does not fit while
+  finished requests hold KV, it is skipped instead of retracting.
+- With nothing else to run, the finished requests are freed when their pass
+  ends.
+- Not modeled:
+  - SGLang drops from that decode only requests whose next token finishes them
+    by length. A request that ends on a stop token or on a multi-token MTP
+    accept runs there once more, and SGLang retracts rather than skips if that
+    decode does not fit. Replay neither prices that row nor retracts for it.
+  - After an iteration without a batch, SGLang processes the previous result
+    before it forms the next batch. Replay admits the next batch at once,
+    `decode_result_processing_ms` earlier.
 
 ```yaml
 engine:

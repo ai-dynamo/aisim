@@ -8484,6 +8484,7 @@ mod recv_skipper_passes {
 /// Scenarios are independently authored from that documented behavior; no
 /// SGLang code or test is copied.
 mod overlap_finishing_slots {
+    use super::super::decode::decode_memory_fits;
     use super::*;
     use crate::engine::generalized::SameTimestampRetry;
 
@@ -8578,32 +8579,68 @@ mod overlap_finishing_slots {
     }
 
     #[test]
-    fn finished_requests_alone_leave_the_core_idle_and_free_their_slots_after_idle_time() {
-        for idle_ms in [0.0, 1.0] {
-            let mut core = core(true, 1, 64);
-            let a = core.receive(direct_request(vec![1, 2, 3, 4], 1));
-            let prefill = core.execute_hidden_pass(0.0);
-            assert!(
-                prefill
-                    .output_signals
-                    .iter()
-                    .any(|signal| signal.uuid == a && signal.completed)
+    fn finished_requests_alone_are_freed_at_their_pass_boundary() {
+        // Nothing else to run: the loop's next iteration has no batch and
+        // processes A's result at once, so A frees its slot at once.
+        let mut core = core(true, 1, 64);
+        let a = core.receive(direct_request(vec![1, 2, 3, 4], 1));
+        let prefill = core.execute_hidden_pass(0.0);
+        assert!(
+            prefill
+                .output_signals
+                .iter()
+                .any(|signal| signal.uuid == a && signal.completed)
+        );
+        assert!(core.finishing.is_empty());
+        assert!(core.is_drained());
+        let b = core.receive(direct_request(vec![5, 6, 7, 8], 1));
+        let next = core.execute_hidden_pass(prefill.end_ms);
+        assert_eq!(admitted(&next), vec![b]);
+    }
+
+    #[test]
+    fn finishing_kv_skips_an_mtp_decode_that_does_not_fit_its_draft_tokens() {
+        // MTP verifies `nextn + 1` tokens per request, so the skip check must
+        // size the step as the decode does: one token per request would fit
+        // here, the full burst would not.
+        let mut args = test_args(64, 1, 64);
+        args.max_num_seqs = Some(4);
+        args.aic_nextn = Some(2);
+        args.sglang.as_mut().unwrap().hold_finishing_slots = true;
+        let mut core = SglangCore::new(args);
+        core.receive(direct_request(vec![1, 2], 1));
+        core.receive(direct_request(vec![3, 4], 3));
+        core.receive(direct_request(vec![5, 6], 3));
+        let prefill = core.execute_hidden_pass(0.0);
+        assert_eq!((core.running.len(), core.finishing.len()), (2, 1));
+        let mut held = Vec::new();
+        let mut token = 1_000;
+        while decode_memory_fits(&core.running, &core.kv_manager, &core.config) {
+            held.push(
+                core.kv_manager
+                    .allocate_for_request(&[token])
+                    .unwrap()
+                    .lease,
             );
-            // Nothing else to run: the loop's next iteration has no batch and
-            // processes A's result, so the core waits for the next arrival.
-            assert_eq!(core.finishing.len(), 1);
-            assert!(!core.is_ready() && core.is_drained());
-            let b = core.receive(direct_request(vec![5, 6, 7, 8], 1));
-            let now_ms = prefill.end_ms + idle_ms;
-            let next = core.execute_hidden_pass(now_ms);
-            if idle_ms > 0.0 {
-                assert_eq!(admitted(&next), vec![b], "A was freed while idle");
-                continue;
-            }
-            // B arrived as A's pass ended: A still holds the only slot.
-            assert!(next.admissions.is_empty());
-            assert_eq!(next.same_timestamp_retry, SameTimestampRetry::Retry);
-            assert_eq!(admitted(&core.execute_hidden_pass(now_ms)), vec![b]);
+            token += 1;
+        }
+        let burst = core.config.speculative_max_tokens.take();
+        assert!(decode_memory_fits(
+            &core.running,
+            &core.kv_manager,
+            &core.config
+        ));
+        core.config.speculative_max_tokens = burst;
+        let skipped = core.execute_hidden_pass(prefill.end_ms);
+        assert!(skipped.pressure_events.is_empty(), "no retraction");
+        assert_eq!(skipped.fpm.unwrap().num_decode_requests, 0);
+        assert_eq!(skipped.same_timestamp_retry, SameTimestampRetry::Retry);
+        assert!(core.finishing.is_empty());
+        let resumed = core.execute_hidden_pass(skipped.end_ms);
+        assert!(resumed.pressure_events.is_empty());
+        assert_eq!(resumed.fpm.unwrap().num_decode_requests, 2);
+        for lease in held {
+            core.kv_manager.abort(lease);
         }
     }
 
