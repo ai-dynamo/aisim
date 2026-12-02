@@ -55,6 +55,28 @@ def _restore_root_logger():
     root.setLevel(level)
 
 
+@pytest.fixture(autouse=True)
+def _no_vllm_batch_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test without VLLM_BATCH_INVARIANT in the environment.
+
+    Slurm passes the collector's setting into a vLLM probe. Tests that exercise its integer syntax and
+    runtime effects set the value explicitly.
+    """
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+
+
+@pytest.fixture
+def raw_data_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit perf-data versions outside the queryable slots.
+
+    For tests that pin one collection as a raw data coordinate (a version that
+    ``systems/query_versions.yaml`` no longer lists) through a surface without
+    an ``allow_unlisted_version`` parameter: model configs, the CLI, engine
+    compilation. Request it with ``pytest.mark.usefixtures``.
+    """
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+
+
 @pytest.fixture
 def cli_parser() -> argparse.ArgumentParser:
     """Pre-configured CLI parser for testing."""

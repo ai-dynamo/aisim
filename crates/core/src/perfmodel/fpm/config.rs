@@ -584,6 +584,16 @@ impl ForwardPassPerfModelConfig {
         candidates
     }
 
+    /// The speculative depth a regression prices: an MTP scheme's depth, else
+    /// legacy `nextn`. An MTP draft is `depth` extra target-shaped layers, the
+    /// same identity as `nextn` (`aisim_core.sdk.speculation.mtp`).
+    pub(crate) fn regression_depth(&self) -> Result<u32, AicError> {
+        match &self.speculation {
+            Some(speculation) if speculation.kind == "mtp" => speculation.replay_depth(),
+            _ => Ok(self.nextn),
+        }
+    }
+
     /// Validate profile metadata and pin interpolation without constructing a
     /// graph or opening performance data. This also serves configuration-only
     /// consumers such as memory planning.
@@ -679,7 +689,17 @@ impl ForwardPassPerfModelConfig {
                 self.kvcache_quant_mode = Some(facts.kvcache_quant_mode);
                 self.comm_quant_mode = Some(facts.comm_quant_mode);
                 self.attention_backend = Some(facts.attention_backend);
-                self.fpm_resources()?;
+                // A draft profile still identifies measured timing rows. vLLM PP1 cache
+                // sizing and replay call fpm_resources themselves and require the missing
+                // block. Other configurations never read it: replay sizes capacity with the
+                // analytical estimate and uses the profile for timing only.
+                if self
+                    .fpm_deployment()?
+                    .is_some_and(|deployment| deployment.get("resources").is_some())
+                    || self.validate_fpm_execution()?.is_some()
+                {
+                    self.fpm_resources()?;
+                }
                 Some(facts.registered)
             }
             #[cfg(not(feature = "python"))]
@@ -801,14 +821,26 @@ impl ForwardPassPerfModelConfig {
                     ));
                 }
             }
-            if self.nextn != 0
+            // MTP (`nextn > 0` or an `mtp` scheme) is priced from measured
+            // rounds; construction checks the artifact's recorded depth. The
+            // mixed composition's interpolation fallback cannot price MTP.
+            let speculative = self.nextn != 0
                 || self
                     .speculation
                     .as_ref()
-                    .is_some_and(|speculation| speculation.kind != "none")
+                    .is_some_and(|speculation| speculation.kind != "none");
+            if speculative && self.estimator_config.temporary_mixed_composition.is_some() {
+                return Err(invalid_config(
+                    "temporary_mixed_composition does not support speculative decoding",
+                ));
+            }
+            if self
+                .speculation
+                .as_ref()
+                .is_some_and(|speculation| !matches!(speculation.kind.as_str(), "none" | "mtp"))
             {
                 return Err(invalid_config(
-                    "fpm_learned does not support speculative decoding",
+                    "fpm_learned supports MTP speculative decoding only",
                 ));
             }
         } else if learned.artifact_path.is_some() || learned.checkpoint_path.is_some() {
@@ -1245,7 +1277,13 @@ mod tests {
         }
         let mut speculative = companion;
         speculative.nextn = 1;
-        assert!(speculative.validate().is_err());
+        assert!(
+            speculative
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("temporary_mixed_composition does not support speculative decoding")
+        );
     }
 
     #[test]
@@ -1507,6 +1545,40 @@ mod tests {
     }
 
     #[test]
+    fn learned_configuration_accepts_mtp_and_rejects_other_schemes() {
+        // MTP passes configuration validation; construction then checks the
+        // artifact's recorded training depth.
+        for fields in [
+            serde_json::json!({"nextn": 3}),
+            serde_json::json!({"speculation": {"kind": "mtp", "params": {"depth": 3}}}),
+        ] {
+            let mut value = serde_json::json!({
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": "seed.json", "adaptation": "frozen"}}
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            config(value).validate().unwrap();
+        }
+        let error = config(serde_json::json!({
+            "estimation_mode": "fpm_learned",
+            "backend": "vllm",
+            "speculation": {"kind": "ngram", "params": {"num_speculative_tokens": 2}},
+            "estimator_config": {"fpm_learned": {"artifact_path": "missing-seed.json", "adaptation": "frozen"}}
+        }))
+        .normalize()
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fpm_learned supports MTP speculative decoding only"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn learned_configuration_accepts_disabled_speculation_and_validates_its_parameters() {
         let mut config = config(serde_json::json!({
             "estimation_mode": "fpm_learned",
@@ -1534,7 +1606,7 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("fpm_learned does not support speculative decoding")
+                .contains("fpm_learned supports MTP speculative decoding only")
         );
     }
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import copy
 import functools
-import importlib.resources as pkg_resources
 import json
 import logging
 import os
@@ -25,7 +24,8 @@ from aisim_core.sdk.system_spec import SystemSpec
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
 logger = logging.getLogger(__name__)
 
-_SYSTEMS_PATHS: list[str] = [os.fspath(pkg_resources.files("aisim_core") / "systems")]
+# ``None`` means "the default root", composed lazily from the pinned op-latency dataset on first use.
+_SYSTEMS_PATHS: list[str] | None = None
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
 # factor an element count into ``x * per_token_elements`` with both in range
@@ -91,20 +91,25 @@ _DATABASE_VERSION_METADATA_FILES = {
 }
 
 
+def _default_systems_path() -> str:
+    from aisim_core.data.default_systems import default_systems_path
+
+    return default_systems_path()
+
+
 def _normalize_systems_paths(raw_paths: str | Iterable[str] | None) -> list[str]:
-    default_path = os.fspath(pkg_resources.files("aisim_core") / "systems")
     if raw_paths is None:
-        return [default_path]
+        return [_default_systems_path()]
     if isinstance(raw_paths, str):
         entries = [part.strip() for part in raw_paths.split(",") if part.strip()]
     else:
         entries = [os.fspath(entry) for entry in raw_paths if entry is not None]
     if not entries:
-        return [default_path]
+        return [_default_systems_path()]
     resolved: list[str] = []
     for entry in entries:
         if str(entry).lower() == "default":
-            resolved.append(default_path)
+            resolved.append(_default_systems_path())
         else:
             resolved.append(os.fspath(entry))
     return resolved
@@ -129,6 +134,10 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
             f"Invalid entries: {', '.join(invalid_paths)}"
         )
     _SYSTEMS_PATHS = resolved_paths
+    _drop_systems_caches()
+
+
+def _drop_systems_caches() -> None:
     _load_system_spec_from_paths.cache_clear()
     _cached_configured_database_view.cache_clear()
     from aisim_core.sdk.operations.base import clear_all_op_caches
@@ -136,7 +145,37 @@ def set_systems_paths(raw_paths: str | Iterable[str] | None) -> None:
     clear_all_op_caches()
 
 
+def explicit_systems_paths() -> list[str] | None:
+    """The roots this process holds now (an override or an earlier lookup), or ``None``; never composes the default."""
+    return None if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
+
+
+def restore_systems_paths(previous: list[str] | None) -> None:
+    """Return to a state read earlier with ``explicit_systems_paths()``; ``None`` leaves the default unresolved."""
+    global _SYSTEMS_PATHS
+    if previous is not None:
+        set_systems_paths(previous)
+        return
+    _SYSTEMS_PATHS = None
+    _drop_systems_caches()
+
+
+def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> list[str]:
+    """Resolve explicit, process and environment roots in the same order as the worker."""
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+    entries = (
+        [part.strip() for part in systems_path.split(",") if part.strip()]
+        if isinstance(systems_path, str)
+        else systems_path or []
+    )
+    return _resolve_forward_pass_systems_paths(tuple(entries), require_directories=False)
+
+
 def get_systems_paths() -> list[str]:
+    global _SYSTEMS_PATHS
+    if _SYSTEMS_PATHS is None:
+        _SYSTEMS_PATHS = [_default_systems_path()]
     return list(_SYSTEMS_PATHS)
 
 
@@ -195,6 +234,12 @@ def _version_sort_tuple(version_str: str) -> tuple:
 
 _QUERY_VERSIONS_BASENAME = "query_versions.yaml"
 _SLOT_ALIASES = ("current", "previous", "next")
+# Every process parses all systems-root YAMLs here; use libyaml's parser when PyYAML has it.
+_SLOT_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class StrictProvenanceError(ValueError):
+    """The requested collection failed its strict provenance checks."""
 
 
 class UnlistedQueryVersionError(ValueError):
@@ -212,7 +257,7 @@ def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
         if os.path.isfile(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    return yaml.safe_load(f) or {}
+                    return yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
             except Exception as e:
                 logger.warning(f"failed to parse {path}: {e}; version slots disabled")
                 return None
@@ -251,7 +296,7 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
             continue
         try:
             with open(system_yaml_path) as f:
-                system_spec = yaml.safe_load(f) or {}
+                system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
             data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
             if any(True for _ in _iter_backend_version_dirs(data_dir, backend)):
                 has_any_version_dir = True
@@ -307,7 +352,7 @@ def _derive_fleet_next(
                 continue
             try:
                 with open(os.path.join(systems_root, entry)) as f:
-                    system_spec = yaml.safe_load(f) or {}
+                    system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}
                 data_dir = os.path.join(systems_root, system_spec.get("data_dir", ""))
                 if not os.path.isdir(data_dir):
                     continue
@@ -342,7 +387,9 @@ def resolve_query_version(
     if version in _SLOT_ALIASES:
         resolved = slots.get(version)
         if resolved is None:
-            raise ValueError(f"{backend} on {system} has no {version!r} version; available slots: {slots}")
+            raise UnlistedQueryVersionError(
+                f"{backend} on {system} has no {version!r} version; available slots: {slots}"
+            )
         return resolved
     if version in slots.values() or allow_unlisted:
         return version
@@ -429,8 +476,9 @@ def build_no_databases_message() -> str:
     """Build a concise error message for systems path/db validation failures."""
     resolved_paths = get_systems_paths()
     resolved_display = ", ".join(resolved_paths) if resolved_paths else "<none>"
-    default_path = os.fspath(pkg_resources.files("aisim_core") / "systems")
-    has_default = default_path in resolved_paths
+    from aisim_core.data.default_systems import resolved_default_systems_path
+
+    has_default = resolved_default_systems_path() in resolved_paths
 
     lines = [
         "No loadable performance databases found under --systems-paths.",
@@ -679,7 +727,30 @@ def _parse_reuse_yaml(path: str) -> dict:
     return {"entries": validated}
 
 
-def _load_collection_meta_yaml(path: str) -> dict:
+def _file_revision(path: str | os.PathLike) -> tuple[int, ...]:
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _load_collection_meta_yaml(path: str, *, cache: bool = False) -> dict:
+    if not cache:
+        return _read_collection_meta_yaml(path)
+    # Admission and image qualification on a selected database share sidecars. Bind
+    # the parsed document to this file revision, including atomic replacements.
+    path = os.path.abspath(path)
+    try:
+        signature = _file_revision(path)
+    except OSError:
+        return _read_collection_meta_yaml(path)
+    return copy.deepcopy(_cached_collection_meta_yaml(path, signature))
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_collection_meta_yaml(path: str, signature: tuple[int, ...]) -> dict:
+    return _read_collection_meta_yaml(path)
+
+
+def _read_collection_meta_yaml(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f)
@@ -709,7 +780,7 @@ _COLLECTION_EVENT_REQUIRED_KEYS = (
     "rows",
     "status",
 )
-_COLLECTION_EVENT_OPTIONAL_KEYS = ("source_campaign_rows", "source_campaign_status", "runtime")
+_COLLECTION_EVENT_OPTIONAL_KEYS = ("source_campaign_rows", "source_campaign_status", "classified_failures", "runtime")
 _COLLECTION_STATUSES = frozenset({"complete", "partial"})
 # Mirror the authored collection_meta runtime contract in collector.provenance
 # without making the installed core depend on the GPU collector package.
@@ -769,6 +840,10 @@ def _validate_collection_event(event: object, *, table: str, index: int, path: s
         if not isinstance(event[key], str) or not event[key].strip():
             raise ValueError(f"{path}: {field_path}.{key} must be a non-empty string")
     _validate_non_negative_row_count(event["rows"], field=f"{field_path}.rows", path=path)
+    if event.get("classified_failures") is not None:
+        _validate_non_negative_row_count(
+            event["classified_failures"], field=f"{field_path}.classified_failures", path=path
+        )
     if event["status"] not in _COLLECTION_STATUSES:
         raise ValueError(f"{path}: {field_path}.status must be 'complete' or 'partial'")
 
@@ -833,7 +908,9 @@ def _collection_meta_has_partial_table(meta: dict) -> bool:
     return bool(_collection_meta_partial_tables(meta))
 
 
-def _version_dir_state(version_path: str, *, data_dir: str | None = None) -> dict[str, object]:
+def _version_dir_state(
+    version_path: str, *, data_dir: str | None = None, cache_collection_meta: bool = False
+) -> dict[str, object]:
     """Consolidated per-version-dir marker state, yaml-first with legacy .txt fallback.
 
     - ``declared_reuse``: parsed ``reuse.yaml`` contents (design §6.3) when it has
@@ -868,7 +945,9 @@ def _version_dir_state(version_path: str, *, data_dir: str | None = None) -> dic
     meta_yaml_path = os.path.join(version_path, COLLECTION_META_MARKER)
     legacy_incomplete_path = os.path.join(version_path, INCOMPLETE_MARKER)
     if os.path.isfile(meta_yaml_path):
-        partial_tables = _collection_meta_partial_tables(_load_collection_meta_yaml(meta_yaml_path))
+        partial_tables = _collection_meta_partial_tables(
+            _load_collection_meta_yaml(meta_yaml_path, cache=cache_collection_meta)
+        )
     elif os.path.isfile(legacy_incomplete_path):
         _warn_legacy_marker_once(warn_scope, INCOMPLETE_MARKER, COLLECTION_META_MARKER)
         # INCOMPLETE.txt predates per-table provenance, so there is no safe way
@@ -1199,7 +1278,7 @@ def _check_strict_provenance_coverage(version_path: str, *, strict: bool, only_t
                 "cannot verify sidecar coverage (Collector V3 design §5/§7.4)"
             )
             if strict:
-                raise ValueError(message) from e
+                raise StrictProvenanceError(message) from e
             _warn_strict_provenance_once("unreadable-version-dir", version_path, message)
             return
         if not data_filenames:
@@ -1213,7 +1292,7 @@ def _check_strict_provenance_coverage(version_path: str, *, strict: bool, only_t
             "sidecar (Collector V3 design §5/§7.4)"
         )
         if strict:
-            raise ValueError(message)
+            raise StrictProvenanceError(message)
         _warn_strict_provenance_once("missing-sidecar", version_path, message)
         return
 
@@ -1221,7 +1300,7 @@ def _check_strict_provenance_coverage(version_path: str, *, strict: bool, only_t
         meta = _load_collection_meta_yaml(meta_path)
     except ValueError as e:
         if strict:
-            raise
+            raise StrictProvenanceError(str(e)) from e
         _warn_strict_provenance_once("malformed-sidecar", meta_path, str(e))
         return
 
@@ -1245,7 +1324,7 @@ def _check_strict_provenance_coverage(version_path: str, *, strict: bool, only_t
         "(Collector V3 design §5/§7.4)"
     )
     if strict:
-        raise ValueError(message)
+        raise StrictProvenanceError(message)
     _warn_strict_provenance_once("uncovered-table", meta_path, message)
 
 
@@ -1291,7 +1370,7 @@ def _check_strict_provenance_for_request(paths: list[str], backend: str, data_di
             declared_entries = _parse_reuse_yaml(reuse_path)["entries"]
         except ValueError as e:
             if strict:
-                raise
+                raise StrictProvenanceError(str(e)) from e
             _warn_strict_provenance_once("malformed-reuse", reuse_path, str(e))
             continue
         for entry in declared_entries:
@@ -1301,7 +1380,9 @@ def _check_strict_provenance_for_request(paths: list[str], backend: str, data_di
             _check_strict_provenance_coverage(os.path.dirname(donor_path), strict=strict, only_table=entry["table"])
 
 
-def _version_dir_unusable_for_request(version_path: str, data_dir: str, *, strict: bool) -> bool:
+def _version_dir_unusable_for_request(
+    version_path: str, data_dir: str, *, strict: bool, cache_collection_meta: bool = False
+) -> bool:
     """Return whether a request must reject the whole version directory.
 
     Structured ``collection_meta.yaml`` partial status is intentionally *not*
@@ -1319,10 +1400,12 @@ def _version_dir_unusable_for_request(version_path: str, data_dir: str, *, stric
     ``get_database`` request gate's incomplete-check.
     """
     try:
-        return bool(_version_dir_state(version_path, data_dir=data_dir)["unusable"])
+        return bool(
+            _version_dir_state(version_path, data_dir=data_dir, cache_collection_meta=cache_collection_meta)["unusable"]
+        )
     except ValueError as e:
         if strict:
-            raise
+            raise StrictProvenanceError(str(e)) from e
         _warn_strict_provenance_once("malformed-sidecar", version_path, str(e))
         return False
 
@@ -2346,15 +2429,24 @@ def _contains_quant_mode(data, quant_mode: common.GEMMQuantMode) -> bool:
 
 
 def _gemm_key_names(database) -> list[str]:
-    """Return GEMM modes, deriving static FP8 from dynamic FP8 plus overheads."""
-    names = set(_enum_key_names(getattr(database, "_gemm_data", None)))
+    """Return GEMM modes.
+
+    `fp8_static` comes from its own rows plus `scale_matrix`, or from dynamic FP8 plus both overhead tables.
+    The direct path also asks for `scale_matrix` `fp8` rows, although the Rust engine needs that table only for a
+    GEMM with a low-precision input: nearly every model has such a GEMM, so the listing asks for the table it needs.
+    """
+    gemm_data = getattr(database, "_gemm_data", None)
+    names = set(_enum_key_names(gemm_data))
     fp8_static_name = common.GEMMQuantMode.fp8_static.name
     names.discard(fp8_static_name)
-    if (
-        _contains_quant_mode(getattr(database, "_gemm_data", None), common.GEMMQuantMode.fp8)
+    has_scale_matrix = _contains_quant_mode(getattr(database, "_scale_matrix_data", None), common.GEMMQuantMode.fp8)
+    derived = (
+        _contains_quant_mode(gemm_data, common.GEMMQuantMode.fp8)
         and _contains_quant_mode(getattr(database, "_compute_scale_data", None), common.GEMMQuantMode.fp8)
-        and _contains_quant_mode(getattr(database, "_scale_matrix_data", None), common.GEMMQuantMode.fp8)
-    ):
+        and has_scale_matrix
+    )
+    direct = _contains_quant_mode(gemm_data, common.GEMMQuantMode.fp8_static) and has_scale_matrix
+    if derived or direct:
         names.add(fp8_static_name)
     return sorted(names)
 

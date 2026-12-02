@@ -9,7 +9,7 @@ import json
 from functools import cache
 from pathlib import Path
 
-from aisim_core.fpm_profile import _MUTABLE_REFERENCES
+from aisim_core.fpm_profile import _MUTABLE_REFERENCES, _load_fpm_timing_profile
 from aisim_core.fpm_profile import FpmCacheGroup as FpmCacheGroup
 from aisim_core.fpm_profile import FpmDeploymentProfile as FpmDeploymentProfile
 from aisim_core.fpm_profile import FpmMambaCache as FpmMambaCache
@@ -29,7 +29,7 @@ def _require_forward_pass_profile_memory(config: dict) -> None:
     """
     if config.get("fpm_profile") is None:
         return
-    deployment = load_fpm_profile(config["fpm_profile"]).select(
+    deployment = _load_fpm_timing_profile(config["fpm_profile"]).select(
         model=config["model"],
         system=config["system"],
         backend=config["backend"],
@@ -41,7 +41,7 @@ def _require_forward_pass_profile_memory(config: dict) -> None:
         moe_tp_size=config.get("moe_tp_size"),
         moe_ep_size=config.get("moe_ep_size"),
     )
-    deployment.resources.require_memory()
+    deployment.require_resources().require_memory()
 
 
 def _quantization_from_engine_config(config_json: str) -> dict[str, str]:
@@ -55,7 +55,7 @@ def _quantization_from_engine_config(config_json: str) -> dict[str, str]:
     from aisim_core.sdk.rust_engine_step import _moe_quant_to_dtype, _quant_to_dtype
 
     config = json.loads(config_json)
-    profile = load_fpm_profile(config["extra"]["fpm_profile"])
+    profile = _load_fpm_timing_profile(config["extra"]["fpm_profile"])
     deployment = profile.select(
         model=config["model_name"],
         system=config["system_name"],
@@ -97,7 +97,7 @@ def _load_pinned_checkpoint_config(model: str, revision: str) -> dict | None:
 
 def _validate_checkpoint_architecture(profile: FpmModelProfile) -> None:
     """Verify raw checkpoint metadata without loading weights or remote code."""
-    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem
+    from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
     from aisim_core.sdk.utils import HuggingFaceDownloadError, _load_local_config
 
     checkpoint = Path(profile.model).expanduser()
@@ -118,7 +118,10 @@ def _validate_checkpoint_architecture(profile: FpmModelProfile) -> None:
         raise ValueError(f"FPM profile checkpoint config.json must be a mapping for {identity}")
     # Match the collector's text-model view of checkpoint metadata. A decoder that declares no architectures,
     # absent or null, keeps the wrapper's, as the collector and config intake read it. A decoder key that does not
-    # hold one text decoder is refused, as the collector and config intake refuse it.
+    # hold one text decoder is refused, as the collector and config intake refuse it. A registered wrapper that holds
+    # only the other decoder key is refused too.
+    if (problem := wrapper_key_problem(metadata)) is not None:
+        raise ValueError(f"FPM profile checkpoint config.json for {identity} has no single text decoder: {problem}")
     key = decoder_config_key(metadata)
     decoder = metadata.get(key)
     if key is not None and (problem := decoder_config_problem(key, decoder)) is not None:
@@ -152,7 +155,7 @@ def _validate_forward_pass_profile(config_json: str) -> str:
     Estimator defaults and interpolation selection belong to Rust.
     """
     config = json.loads(config_json)
-    profile = load_fpm_profile(config["fpm_profile"])
+    profile = _load_fpm_timing_profile(config["fpm_profile"])
     version = config.get("backend_version")
     if not isinstance(version, str) or version.lower() in _MUTABLE_REFERENCES | {"previous", "next"}:
         raise ValueError("fpm_profile requires a literal backend_version")

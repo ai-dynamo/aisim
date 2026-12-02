@@ -414,6 +414,30 @@ def test_llama4_confirmed_missing_required_processor_is_a_metadata_error(monkeyp
         utils.get_model_config_from_model_path.cache_clear()
 
 
+@pytest.mark.parametrize("native_bounds", [False, True])
+def test_qwen_null_sidecar_bounds_are_rejected_and_can_be_repaired(tmp_path, native_bounds):
+    config = utils._load_pre_downloaded_hf_config("Qwen/Qwen3-VL-8B-Instruct")
+    config["preprocessor_config"] = {"min_pixels": 131072, "max_pixels": 1048576}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    sidecar = tmp_path / "preprocessor_config.json"
+    sidecar.write_text(
+        json.dumps(
+            {"size": {"shortest_edge": None, "longest_edge": None}}
+            if native_bounds
+            else {"min_pixels": None, "max_pixels": None}
+        )
+    )
+    try:
+        with pytest.raises(ValueError, match="pixel budget must be positive integers"):
+            get_model_config_from_model_path(str(tmp_path))
+        sidecar.write_text(json.dumps({"min_pixels": 262144, "max_pixels": 2097152}))
+        encoder = get_model_config_from_model_path(str(tmp_path))["extra_params"]
+        assert (encoder.min_pixels, encoder.max_pixels) == (262144, 2097152)
+    finally:
+        utils._load_model_config_from_model_path.cache_clear()
+        get_model_config_from_model_path.cache_clear()
+
+
 @pytest.mark.parametrize("native_inline", [False, True])
 @pytest.mark.parametrize(
     "sidecar,expected",
@@ -703,6 +727,94 @@ def test_model_loader_reads_quant_config_at_the_cached_config_commit(monkeypatch
     assert [url for url in requested if "hf_quant_config.json" in url] == [
         f"https://huggingface.co/org/not-bundled/raw/{cached_commit}/hf_quant_config.json"
     ]
+
+
+@pytest.mark.parametrize("entry", ["null", "array", "directory", "dangling", "malformed"])
+def test_invalid_quant_snapshot_entry_fails_as_hub_id_and_local_path(monkeypatch, hf_cache, entry):
+    model = "org/invalid-quant-entry"
+    config = utils._load_pre_downloaded_hf_config("Qwen/Qwen3-32B")
+    _cache_file(hf_cache, model, "config.json", config)
+    snapshot = hf_cache / "models--org--invalid-quant-entry" / "snapshots" / ("c" * 40)
+    path = snapshot / "hf_quant_config.json"
+    if entry == "directory":
+        path.mkdir()
+    elif entry == "dangling":
+        path.symlink_to("missing-quant-blob")
+    else:
+        path.write_text({"null": "null", "array": "[]", "malformed": "{"}[entry])
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    utils._load_model_config_from_model_path.cache_clear()
+    try:
+        for source in (model, str(snapshot)):
+            with pytest.raises(utils._HuggingFaceMetadataError, match="hf_quant_config.json"):
+                utils._load_model_config_documents(source)
+        path.rmdir() if entry == "directory" else path.unlink()
+        path.write_text(json.dumps({"quantization": {"quant_algo": "FP8"}}))
+        for source in (model, str(snapshot)):
+            normalized, checkpoint = utils._load_model_config_documents(source)
+            assert normalized["quantization_config"]["quant_method"] == "fp8"
+            assert checkpoint["hf_quant_config"]["quantization"]["quant_algo"] == "FP8"
+    finally:
+        utils._load_model_config_from_model_path.cache_clear()
+
+
+@pytest.mark.parametrize("source", ["local", "bundled", "hub"])
+def test_checkpoint_documents_preserve_declarations_and_share_snapshot(monkeypatch, tmp_path, hf_cache, source):
+    config = {
+        "architectures": ["LlamaForCausalLM"],
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 8,
+        "hidden_size": 4096,
+        "num_attention_heads": 32,
+        "intermediate_size": 14336,
+        "vocab_size": 128256,
+        "max_position_embeddings": 4096,
+    }
+    sidecar = {"quant_method": "modelopt", "quantization": {"quant_algo": "FP8", "exclude_modules": ["*mlp*"]}}
+    if source == "local":
+        model = str(tmp_path / "checkpoint")
+        Path(model).mkdir()
+        (Path(model) / "config.json").write_text(json.dumps(config))
+        (Path(model) / "hf_quant_config.json").write_text(json.dumps(sidecar))
+    elif source == "bundled":
+        model = "Qwen/Qwen3-32B"
+        monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path))
+        (tmp_path / f"{model.replace('/', '--')}_config.json").write_text(json.dumps(config))
+        (tmp_path / f"{model.replace('/', '--')}_hf_quant_config.json").write_text(json.dumps(sidecar))
+    else:
+        model = "org/checkpoint-documents"
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+        _cache_file(hf_cache, model, "config.json", config)
+        _cache_file(hf_cache, model, "hf_quant_config.json", sidecar)
+
+    utils._load_model_config_from_model_path.cache_clear()
+    try:
+        normalized, checkpoint = utils._load_model_config_documents(model)
+        assert checkpoint == {**config, "hf_quant_config": sidecar}
+        assert "quantization_config" in normalized
+        assert "quantization_config" not in checkpoint
+        if source == "hub":
+            assert utils._config_snapshot_commit(normalized) == "c" * 40
+            # Updating the ref cannot change either view of an already loaded snapshot.
+            _cache_file(hf_cache, model, "config.json", {**config, "hidden_size": 8192}, commit="d" * 40)
+            _cache_file(
+                hf_cache, model, "hf_quant_config.json", {"quantization": {"quant_algo": "NVFP4"}}, commit="d" * 40
+            )
+        parsed = get_model_config_from_model_path(model)
+        assert parsed["hidden_size"] == config["hidden_size"]
+        get_model_config_from_model_path.cache_clear()
+        again, original = utils._load_model_config_documents(model)
+        assert again is normalized
+        assert original is checkpoint
+        utils._load_model_config_documents.cache_clear()
+        refreshed, original = utils._load_model_config_documents(model)
+        assert refreshed is not normalized
+        if source == "hub":
+            assert original["hidden_size"] == 8192
+            assert original["hf_quant_config"]["quantization"]["quant_algo"] == "NVFP4"
+            assert utils._config_snapshot_commit(refreshed) == "d" * 40
+    finally:
+        utils._load_model_config_from_model_path.cache_clear()
 
 
 def test_concurrent_loads_keep_their_own_snapshot_pins(monkeypatch):

@@ -32,9 +32,12 @@ impl HostBlockKey {
         self.0
     }
 
-    /// Slot `slot` (one per Mamba KV cache group) of the recurrent state at
-    /// the block boundary whose sequence hash is `prefix`, chained like a
-    /// child block of that prefix.
+    /// A state at the block boundary whose sequence hash is `prefix`, chained
+    /// like a child block of that prefix so it cannot collide with a token
+    /// block. A recurrent state has one key per `slot` (one per Mamba KV cache
+    /// group). A sliding-window checkpoint has one key, for which `slot` is
+    /// its row count, so ranks whose states differ in size never read each
+    /// other's checkpoints from a shared pool.
     pub(crate) fn state(prefix: SequenceHash, slot: usize) -> Self {
         const STATE_TAG: u64 = 0x5354_4154_455f_4b45; // "STATE_KE"
         Self(compute_next_sequence_hash(prefix, STATE_TAG + slot as u64))
@@ -112,6 +115,23 @@ pub(crate) struct HostBlockMeta {
     pub(crate) session_id: Option<Arc<str>>,
 }
 
+impl HostBlockMeta {
+    /// A `Stored` event of the one block `key` with this identity.
+    pub(crate) fn stored(&self, key: HostBlockKey) -> StoredBlocks {
+        StoredBlocks {
+            cache_salt: self.cache_salt.as_deref().map(str::to_owned),
+            parent_hash: self.parent,
+            start_position: Some(self.position),
+            blocks: vec![KvBlock {
+                block_hash: key.sequence_hash(),
+                tokens_hash: self.tokens_hash,
+                token_ids: None,
+            }],
+            session_id: self.session_id.as_deref().map(str::to_owned),
+        }
+    }
+}
+
 /// Visibility of one logical host block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Lookup {
@@ -125,6 +145,7 @@ pub(crate) enum Lookup {
 pub(crate) enum StoreOutcome {
     Prepared {
         transfer_id: TransferId,
+        /// Unit blocks the cohort stores; its weighted entries are not counted.
         stored_blocks: usize,
     },
     AlreadyPresent,
@@ -152,7 +173,16 @@ impl ExternalPlan {
     pub(crate) fn reserved(&self) -> &[HostBlockKey] {
         &self.reserved
     }
+
+    /// The blocks applying the plan evicts.
+    pub(crate) fn victims(&self) -> &[HostBlockKey] {
+        &self.victims
+    }
 }
+
+/// The last block the searches of [`HostTier::oldest_evictable`] passed.
+#[derive(Default)]
+pub(crate) struct EvictionCursor(Option<NonZeroU32>);
 
 /// Result of scheduling an H2D selected by a framework adapter.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,9 +192,10 @@ pub(crate) enum LoadOutcome {
 }
 
 /// Successful transfer completion returned to the framework adapter.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CompletedTransfer {
     Store {
+        at_ms: f64,
         request_id: Uuid,
         transfer_id: TransferId,
         blocks: Vec<HostBlockKey>,
@@ -188,8 +219,8 @@ pub(crate) struct ReversedTouch {
     absent_from: usize,
     /// The [`Lru`] run the keys' blocks join as they move.
     run: u32,
-    /// The blocks the call left newest, if the first key had one. While
-    /// `run` is whole they move again as one, without lookups.
+    /// The blocks the call left newest, if the first key had one. From the
+    /// place `run` is whole from, they move again as one.
     leading: Option<Leading>,
 }
 
@@ -199,6 +230,13 @@ impl ReversedTouch {
     pub(crate) fn stored(&mut self, blocks: usize, end: usize) {
         self.admitted += blocks as u64;
         self.absent_from = self.absent_from.max(end);
+    }
+
+    /// The caller's key list grew, or blocks entered the tier outside its
+    /// stores: the next call looks up every key after the kept run.
+    pub(crate) fn rescan(&mut self) {
+        self.lru_touches = u64::MAX;
+        self.admitted = u64::MAX;
     }
 }
 
@@ -225,8 +263,21 @@ struct Entry {
     /// This block's [`Lru`] node while it is resident and unpinned, or while
     /// it is present in a [`HostPolicy::Ranked`] tier.
     lru_slot: Option<NonZeroU32>,
-    /// Filled by a KVCR peer fetch rather than a local store.
-    kvcr_origin: bool,
+    /// Filled by KVCR rather than a local store; cleared at the first load.
+    kvcr_origin: Option<KvcrOrigin>,
+    /// Pool blocks the entry occupies: one, or a state checkpoint's rows.
+    /// External reservations and [`HostTier::free_blocks`] count entries;
+    /// they never share a pool with a weighted entry.
+    weight: u32,
+}
+
+/// Where KVCR filled a G2 block from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KvcrOrigin {
+    /// A peer rank.
+    Peer,
+    /// This rank's KVCR-owned memory.
+    LocalG2,
 }
 
 /// Declaration order is the same-timestamp completion order.
@@ -243,8 +294,13 @@ struct Transfer {
     client: u64,
     request_id: Uuid,
     blocks: Vec<HostBlockKey>,
+    /// Pool blocks the transfer moves: the weights of `blocks`.
+    weight: usize,
     /// Fixed completion time of a submitted private-lane transfer.
     deadline: Option<f64>,
+    /// A load whose `LoadQueued` observation waits for
+    /// [`HostTier::retime_load`]: when it was queued.
+    queued_at_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -332,9 +388,14 @@ struct Client {
     pending_transfers: usize,
     /// Physically complete transfers the owner has not consumed yet.
     done: VecDeque<(f64, CompletedTransfer)>,
+    /// End of the last physical copy, retained after delivery.
+    last_completed_ms: Option<f64>,
     seen_epoch: u64,
     /// A completed store stays pinned until its owner hands it to G3.
     holds_completed_sources: bool,
+    /// The owner retimes each load once it knows the engine's copy timing;
+    /// the load's `LoadQueued` observation waits for that.
+    retimes_loads: bool,
     /// Pending `HostPinned` residency events of a subscribed rank.
     events: Option<Vec<KvEventData>>,
 }
@@ -346,11 +407,13 @@ struct Client {
 pub(crate) struct HostTier {
     config: HostTierConfig,
     entries: FxHashMap<HostBlockKey, Entry>,
-    /// Includes pinned residents; pending destinations count only in `entries`.
+    /// Includes pinned residents; pending destinations count only in `used_blocks`.
     resident_blocks: usize,
-    /// Blocks ever admitted, by a store or an external reservation. A key
-    /// the tier lacked is still absent while this count stands.
+    /// Unit blocks ever admitted, by a store or an external reservation. A
+    /// prompt key the tier lacked is still absent while this count stands.
     admitted_blocks: u64,
+    /// Pool blocks that resident and pending entries occupy.
+    used_blocks: usize,
     /// Resident, currently unpinned blocks, or every present block of a
     /// [`HostPolicy::Ranked`] tier. Under [`HostPolicy::CohortLru`], blocks a
     /// framework operation makes evictable together are one cohort because
@@ -365,6 +428,9 @@ pub(crate) struct HostTier {
     completion_epoch: u64,
     /// See [`Self::lookup_epoch`].
     lookup_epoch: u64,
+    /// Loads that released their pins. With [`Self::lookup_epoch`] this covers
+    /// every change that can make room for a store.
+    pin_releases: u64,
     next_transfer_id: u64,
     current_time_ms: f64,
     warned_structurally_unfittable: bool,
@@ -408,6 +474,7 @@ impl HostTier {
             entries: FxHashMap::default(),
             resident_blocks: 0,
             admitted_blocks: 0,
+            used_blocks: 0,
             lru: Lru::default(),
             transfers: FxHashMap::default(),
             transport,
@@ -415,6 +482,7 @@ impl HostTier {
             meta: FxHashMap::default(),
             completion_epoch: 0,
             lookup_epoch: 0,
+            pin_releases: 0,
             next_transfer_id: 0,
             current_time_ms: 0.0,
             warned_structurally_unfittable: false,
@@ -450,8 +518,10 @@ impl HostTier {
                 prepared_stores: VecDeque::new(),
                 pending_transfers: 0,
                 done: VecDeque::new(),
+                last_completed_ms: None,
                 seen_epoch: self.completion_epoch,
                 holds_completed_sources: false,
+                retimes_loads: false,
                 events: None,
             },
         );
@@ -461,6 +531,73 @@ impl HostTier {
     /// Keep completed D2H sources pinned until [`Self::unpin_external`].
     pub(crate) fn hold_completed_sources(&mut self, client: u64) {
         self.client(client).holds_completed_sources = true;
+    }
+
+    /// `client` calls [`Self::retime_load`] for each of its private-lane
+    /// loads; their `LoadQueued` observations wait for it.
+    pub(crate) fn retime_loads(&mut self, client: u64) {
+        self.client(client).retimes_loads = true;
+    }
+
+    /// Set a queued private-lane load's completion to the connector's resolved
+    /// `completes_at_ms`, never before the pool's current time, and report its
+    /// queueing if that was waiting for this call. The owner resolves copy
+    /// ordering and destination fences; this replaces the provisional lane
+    /// deadline, either earlier or later. Returns the completion.
+    pub(crate) fn retime_load(&mut self, transfer_id: TransferId, completes_at_ms: f64) -> f64 {
+        assert_valid_time("host load completion", completes_at_ms);
+        let transfer = &self.transfers[&transfer_id];
+        assert_eq!(transfer.kind, Kind::Load, "only a load is retimed");
+        let lane_ms = transfer
+            .deadline
+            .expect("a retimed load is queued on a private lane");
+        let at_ms = completes_at_ms.max(self.current_time_ms);
+        if at_ms != lane_ms {
+            let Transport::Fifo { deadlines, .. } = &mut self.transport else {
+                unreachable!("a deadline belongs to a private lane")
+            };
+            let deadline = |at_ms| Deadline {
+                at_ms,
+                kind: Kind::Load,
+                transfer_id,
+            };
+            assert!(deadlines.remove(&deadline(lane_ms)));
+            assert!(deadlines.insert(deadline(at_ms)));
+            self.transfers.get_mut(&transfer_id).unwrap().deadline = Some(at_ms);
+        }
+        if let Some(queued_at_ms) = self
+            .transfers
+            .get_mut(&transfer_id)
+            .unwrap()
+            .queued_at_ms
+            .take()
+        {
+            self.observe_load_queued(
+                &self.transfers[&transfer_id],
+                transfer_id,
+                queued_at_ms,
+                at_ms,
+            );
+        }
+        at_ms
+    }
+
+    fn observe_load_queued(
+        &self,
+        transfer: &Transfer,
+        transfer_id: TransferId,
+        at_ms: f64,
+        completes_at_ms: f64,
+    ) {
+        self.observe(HostOffloadObservation {
+            request_id: transfer.request_id,
+            event: HostOffloadObservationData::LoadQueued {
+                at_ms,
+                completes_at_ms,
+                transfer_id,
+                blocks: &transfer.blocks,
+            },
+        });
     }
 
     /// Deliver `HostPinned` residency changes of this pool to `client`,
@@ -535,17 +672,40 @@ impl HostTier {
         meta: Option<&[HostBlockMeta]>,
         now_ms: f64,
     ) -> StoreOutcome {
-        self.reserve_store(client, request_id, blocks, meta, now_ms, Kind::Store)
+        self.prepare_cohort(client, request_id, blocks, meta, &[], 1, now_ms)
+    }
+
+    /// [`Self::prepare_store`] with `weighted` entries in the same cohort.
+    /// Each occupies `weight` pool blocks and carries no router identity,
+    /// such as a state checkpoint. The cohort is admitted whole or not at all.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_cohort(
+        &mut self,
+        client: u64,
+        request_id: Uuid,
+        blocks: &[HostBlockKey],
+        meta: Option<&[HostBlockMeta]>,
+        weighted: &[HostBlockKey],
+        weight: usize,
+        now_ms: f64,
+    ) -> StoreOutcome {
+        let kind = Kind::Store;
+        self.reserve_store(
+            client, request_id, blocks, meta, weighted, weight, now_ms, kind,
+        )
     }
 
     /// Both sources mutate the same physical capacity. Only a GPU source
     /// prepares a native D2H; eviction and capacity observations apply to both.
+    #[allow(clippy::too_many_arguments)]
     fn reserve_store(
         &mut self,
         client: u64,
         request_id: Uuid,
         blocks: &[HostBlockKey],
         meta: Option<&[HostBlockMeta]>,
+        weighted: &[HostBlockKey],
+        weight: usize,
         now_ms: f64,
         kind: Kind,
     ) -> StoreOutcome {
@@ -557,33 +717,64 @@ impl HostTier {
                 missing.push((key, meta.map(|meta| meta[index].clone())));
             }
         }
-        let (missing, missing_meta): (Vec<_>, Vec<_>) = missing.into_iter().unzip();
+        let (mut missing, mut missing_meta): (Vec<_>, Vec<_>) = missing.into_iter().unzip();
+        // Unit blocks first, then the weighted entries.
+        let (stored_blocks, offered_blocks) = (missing.len(), protected.len());
+        for key in weighted.iter().copied() {
+            if protected.insert(key) && !self.entries.contains_key(&key) {
+                missing.push(key);
+                missing_meta.push(None);
+            }
+        }
         if missing.is_empty() {
             return StoreOutcome::AlreadyPresent;
         }
 
-        let free = self.config.capacity_blocks - self.entries.len();
-        let needed_victims = missing.len().saturating_sub(free);
+        let free = self.config.capacity_blocks - self.used_blocks;
+        let missing_blocks = stored_blocks + (missing.len() - stored_blocks) * weight;
+        let needed = missing_blocks.saturating_sub(free);
+        // A cohort larger than the pool never fits, whatever is evicted.
+        let cohort_blocks = offered_blocks + (protected.len() - offered_blocks) * weight;
+        let structurally_unfittable = cohort_blocks > self.config.capacity_blocks;
         let entries = &self.entries;
-        let victims = if self.config.eviction == HostEviction::Caller {
-            Vec::new()
+        // Victims are resident entries, so a need above the resident blocks
+        // fails without the walk, which in a ranked order also passes every
+        // pending and pinned entry.
+        let (victims, covered) = if structurally_unfittable
+            || self.config.eviction == HostEviction::Caller
+            || needed > self.resident_blocks
+        {
+            (Vec::new(), 0)
         } else {
-            self.lru.victims(needed_victims, |key| {
-                !protected.contains(&key)
-                    && entries.get(&key).is_some_and(|entry| {
-                        entry.state == EntryState::Resident && entry.load_pins == 0
+            self.lru.victims_covering(needed, |key| {
+                entries
+                    .get(&key)
+                    .filter(|entry| {
+                        !protected.contains(&key)
+                            && entry.state == EntryState::Resident
+                            && entry.load_pins == 0
                     })
+                    .map(|entry| entry.weight as usize)
             })
         };
-        if victims.len() != needed_victims {
-            let structurally_unfittable = protected.len() > self.config.capacity_blocks;
+        if covered < needed {
             if structurally_unfittable && !self.warned_structurally_unfittable {
-                tracing::warn!(
-                    cohort_blocks = protected.len(),
-                    missing_blocks = missing.len(),
-                    host_capacity_blocks = self.config.capacity_blocks,
-                    "native host-offload store cohort cannot fit; retrying without advancing the store cursor"
-                );
+                let host_capacity_blocks = self.config.capacity_blocks;
+                if weighted.is_empty() {
+                    tracing::warn!(
+                        cohort_blocks,
+                        missing_blocks,
+                        host_capacity_blocks,
+                        "native host-offload store cohort cannot fit; retrying without advancing the store cursor"
+                    );
+                } else {
+                    tracing::warn!(
+                        cohort_blocks,
+                        host_capacity_blocks,
+                        "state checkpoints make a store cohort larger than host_offload.num_host_blocks, \
+                         so it is not stored; set state_cache.retention_interval or raise num_host_blocks"
+                    );
+                }
                 self.warned_structurally_unfittable = true;
             }
             self.observe(HostOffloadObservation {
@@ -598,13 +789,14 @@ impl HostTier {
                 structurally_unfittable,
             };
         }
-        let stored_blocks = missing.len();
+        let weights = (stored_blocks, weight);
         let transfer_id = self.admit(
             client,
             request_id,
             &victims,
             missing,
             missing_meta,
+            weights,
             now_ms,
             kind,
         );
@@ -614,7 +806,8 @@ impl HostTier {
         }
     }
 
-    /// Evict `victims`, then admit `missing` as one pending transfer.
+    /// Evict `victims`, then admit `missing` as one pending transfer. Its
+    /// first `units` entries occupy one pool block each and the rest `weight`.
     #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
@@ -623,6 +816,7 @@ impl HostTier {
         victims: &[HostBlockKey],
         missing: Vec<HostBlockKey>,
         missing_meta: Vec<Option<HostBlockMeta>>,
+        (units, weight): (usize, usize),
         now_ms: f64,
         kind: Kind,
     ) -> TransferId {
@@ -636,14 +830,18 @@ impl HostTier {
         }
 
         let transfer_id = self.allocate_transfer_id();
-        self.admitted_blocks += missing.len() as u64;
+        // A weighted entry is no key of a prompt, so the prompt-touch memo
+        // does not count it.
+        self.admitted_blocks += units as u64;
         self.lookup_epoch += 1;
-        for key in &missing {
+        let weight = u32::try_from(weight).expect("host entry weight overflow");
+        for (index, key) in missing.iter().enumerate() {
             let mut entry = Entry {
                 state: EntryState::PendingStore { transfer_id },
                 load_pins: 0,
                 lru_slot: None,
-                kvcr_origin: false,
+                kvcr_origin: None,
+                weight: if index < units { 1 } else { weight },
             };
             if self.config.policy == HostPolicy::Ranked {
                 self.lru.touch(&mut entry.lru_slot, *key);
@@ -661,6 +859,8 @@ impl HostTier {
             });
             self.client(client).prepared_stores.push_back(transfer_id);
         }
+        let weight = units + (missing.len() - units) * weight as usize;
+        self.used_blocks += weight;
         self.insert_transfer(
             transfer_id,
             Transfer {
@@ -668,10 +868,35 @@ impl HostTier {
                 client,
                 request_id,
                 blocks: missing,
+                weight,
                 deadline: None,
+                queued_at_ms: None,
             },
         );
         transfer_id
+    }
+
+    /// The least recently used resident block that no pin holds and the
+    /// caller does not keep: the one a caller-managed pool evicts next. The
+    /// search resumes after the blocks `passed` records and adds those it
+    /// passes, so start a fresh cursor once `kept` changes or a passed block
+    /// may have been re-ranked.
+    pub(crate) fn oldest_evictable(
+        &self,
+        passed: &mut EvictionCursor,
+        kept: impl Fn(HostBlockKey) -> bool,
+    ) -> Option<HostBlockKey> {
+        for (node, key) in self.lru.oldest_after(passed.0) {
+            let evictable = !kept(key)
+                && self.entries.get(&key).is_some_and(|entry| {
+                    entry.state == EntryState::Resident && entry.load_pins == 0
+                });
+            if evictable {
+                return Some(key);
+            }
+            passed.0 = Some(node);
+        }
+        None
     }
 
     /// Remove an unpinned resident in a caller-managed pool, publishing the same eviction effects
@@ -704,7 +929,8 @@ impl HostTier {
                 .expect("selected host victim disappeared");
             assert_eq!(entry.state, EntryState::Resident);
             assert_eq!(entry.load_pins, 0);
-            self.resident_blocks -= 1;
+            self.resident_blocks -= entry.weight as usize;
+            self.used_blocks -= entry.weight as usize;
             self.lru.remove(&mut entry.lru_slot);
             self.observe(HostOffloadObservation {
                 request_id,
@@ -714,14 +940,28 @@ impl HostTier {
                 },
             });
         }
-        if self.meta_retained() {
+        if self.meta_retained() && !victims.is_empty() {
+            // A block without router identity (a state row) published no
+            // `Stored` event, so it publishes no `Removed` one either.
+            let subscribers = self.clients.values().filter(|c| c.events.is_some());
+            let mut left = subscribers.count();
+            let mut removed = Vec::with_capacity(if left > 0 { victims.len() } else { 0 });
             for victim in victims {
-                self.meta.remove(victim);
+                if self.meta.remove(victim).is_some() && left > 0 {
+                    removed.push(victim.sequence_hash());
+                }
             }
-            if !victims.is_empty() {
-                self.publish(|| KvEventData::Removed {
-                    block_hashes: victims.iter().map(|key| key.sequence_hash()).collect(),
-                });
+            if !removed.is_empty() {
+                // One list per subscriber: the last one takes this one.
+                for events in self.clients.values_mut().filter_map(|c| c.events.as_mut()) {
+                    left -= 1;
+                    let block_hashes = if left == 0 {
+                        std::mem::take(&mut removed)
+                    } else {
+                        removed.clone()
+                    };
+                    events.push(KvEventData::Removed { block_hashes });
+                }
             }
         }
     }
@@ -733,7 +973,7 @@ impl HostTier {
             .iter()
             .filter(|key| !self.entries.contains_key(key))
             .count();
-        let free = self.config.capacity_blocks - self.entries.len();
+        let free = self.config.capacity_blocks - self.used_blocks;
         let needed = missing.saturating_sub(free);
         if self.config.eviction == HostEviction::Caller {
             return needed == 0;
@@ -754,7 +994,7 @@ impl HostTier {
     pub(crate) fn plan_external(&mut self, protected: &[HostBlockKey], now: f64) -> ExternalPlan {
         self.prepare_mutation(now);
         ExternalPlan {
-            free: self.config.capacity_blocks - self.entries.len(),
+            free: self.config.capacity_blocks - self.used_blocks,
             protected: protected.iter().copied().collect(),
             cursor: None,
             victims: Vec::new(),
@@ -775,6 +1015,27 @@ impl HostTier {
     /// Add one key, absent after the plan's victims so far, to `plan`. False,
     /// leaving `plan` unchanged, when neither a free slot nor a victim is left.
     pub(crate) fn plan_reserve(&self, plan: &mut ExternalPlan, key: HostBlockKey) -> bool {
+        self.plan_reserve_unless(plan, key, |_| false)
+    }
+
+    /// Whether one more external key can fit without evicting a protected
+    /// block. Unlike reserving, this leaves the plan unchanged on success too.
+    pub(crate) fn plan_has_room(&self, plan: &ExternalPlan) -> bool {
+        plan.free > 0
+            || (self.config.eviction != HostEviction::Caller
+                && self
+                    .lru
+                    .oldest_after(plan.cursor)
+                    .any(|(_, key)| !plan.protected.contains(&key)))
+    }
+
+    /// [`Self::plan_reserve`] that also never evicts a block `in_use`.
+    pub(crate) fn plan_reserve_unless(
+        &self,
+        plan: &mut ExternalPlan,
+        key: HostBlockKey,
+        in_use: impl Fn(HostBlockKey) -> bool,
+    ) -> bool {
         debug_assert!(self.planned_lookup(Some(plan), key) == Lookup::Miss);
         if let Some(free) = plan.free.checked_sub(1) {
             plan.free = free;
@@ -790,7 +1051,7 @@ impl HostTier {
             let Some((node, victim)) = self
                 .lru
                 .oldest_after(plan.cursor)
-                .find(|(_, key)| !plan.protected.contains(key))
+                .find(|(_, key)| !plan.protected.contains(key) && !in_use(*key))
             else {
                 return false;
             };
@@ -858,15 +1119,63 @@ impl HostTier {
             None => vec![None; plan.reserved.len()],
         };
         assert_eq!(meta.len(), plan.reserved.len());
+        let units = (plan.reserved.len(), 1);
         self.admit(
             client,
             owner,
             &plan.victims,
             plan.reserved,
             meta,
+            units,
             now_ms,
             Kind::External,
         )
+    }
+
+    /// Apply one prompt-ordered plan as two reservations, classified by
+    /// `first`. Both parts share its capacity decision and protected prefix.
+    /// Evict the victims once, before either part is admitted; no consumer
+    /// can observe the intermediate state of this synchronous operation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_planned_partitioned(
+        &mut self,
+        client: u64,
+        owner: Uuid,
+        plan: ExternalPlan,
+        meta: Option<Vec<HostBlockMeta>>,
+        mut first: impl FnMut(HostBlockKey) -> bool,
+        now: f64,
+    ) -> [Option<TransferId>; 2] {
+        let now_ms = self.prepare_mutation(now);
+        let meta = match meta {
+            Some(meta) => meta.into_iter().map(Some).collect::<Vec<_>>(),
+            None => vec![None; plan.reserved.len()],
+        };
+        assert_eq!(meta.len(), plan.reserved.len());
+        let mut keys = [Vec::new(), Vec::new()];
+        let mut metadata = [Vec::new(), Vec::new()];
+        for (key, meta) in plan.reserved.into_iter().zip(meta) {
+            let part = usize::from(!first(key));
+            keys[part].push(key);
+            metadata[part].push(meta);
+        }
+        let mut victims = plan.victims;
+        std::array::from_fn(|part| {
+            if keys[part].is_empty() {
+                return None;
+            }
+            let units = (keys[part].len(), 1);
+            Some(self.admit(
+                client,
+                owner,
+                &std::mem::take(&mut victims),
+                std::mem::take(&mut keys[part]),
+                std::mem::take(&mut metadata[part]),
+                units,
+                now_ms,
+                Kind::External,
+            ))
+        })
     }
 
     /// Record that an external reservation stopped at `key` for lack of space.
@@ -892,19 +1201,19 @@ impl HostTier {
         meta: Option<&[HostBlockMeta]>,
         now: f64,
     ) -> StoreOutcome {
-        self.reserve_store(client, owner, keys, meta, now, Kind::External)
+        self.reserve_store(client, owner, keys, meta, &[], 1, now, Kind::External)
     }
 
     pub(crate) fn complete_external(&mut self, id: TransferId) {
-        self.complete_external_with(id, false);
+        self.complete_external_with(id, None);
     }
 
-    /// Complete a KVCR peer fetch, marking each block as filled by it.
-    pub(crate) fn complete_external_from_kvcr(&mut self, id: TransferId) {
-        self.complete_external_with(id, true);
+    /// Complete a reservation KVCR filled, marking each block with its origin.
+    pub(crate) fn complete_external_from_kvcr(&mut self, id: TransferId, origin: KvcrOrigin) {
+        self.complete_external_with(id, Some(origin));
     }
 
-    fn complete_external_with(&mut self, id: TransferId, kvcr_origin: bool) {
+    fn complete_external_with(&mut self, id: TransferId, kvcr_origin: Option<KvcrOrigin>) {
         let transfer = self
             .remove_transfer(id)
             .filter(|transfer| transfer.kind == Kind::External)
@@ -919,23 +1228,23 @@ impl HostTier {
                 self.lru.touch(&mut entry.lru_slot, *key);
             }
         }
-        self.resident_blocks += transfer.blocks.len();
+        self.resident_blocks += transfer.weight;
         self.mark_resident(&transfer.blocks);
         self.notify_peers(transfer.client);
     }
 
-    /// Count the `keys` a KVCR peer fetch filled and clear their mark, so each
-    /// pulled block counts once, at its first load.
-    pub(crate) fn take_kvcr_origin(&mut self, keys: &[HostBlockKey]) -> usize {
-        let mut count = 0;
+    /// Count the `keys` KVCR filled, as `[peer, local G2]`, and clear their
+    /// marks, so each such block counts once, at its first load.
+    pub(crate) fn take_kvcr_origin(&mut self, keys: &[HostBlockKey]) -> [usize; 2] {
+        let mut counts = [0; 2];
         for key in keys {
             if let Some(entry) = self.entries.get_mut(key)
-                && std::mem::take(&mut entry.kvcr_origin)
+                && let Some(origin) = entry.kvcr_origin.take()
             {
-                count += 1;
+                counts[origin as usize] += 1;
             }
         }
-        count
+        counts
     }
 
     /// Roll back an unsubmitted reservation.
@@ -952,6 +1261,7 @@ impl HostTier {
         for key in transfer.blocks {
             let mut entry = self.entries.remove(&key).unwrap();
             assert_eq!(entry.load_pins, 0);
+            self.used_blocks -= entry.weight as usize;
             self.lru.remove(&mut entry.lru_slot);
             self.meta.remove(&key);
         }
@@ -1033,10 +1343,7 @@ impl HostTier {
         if prepared.is_empty() {
             return 0;
         }
-        let blocks = prepared
-            .iter()
-            .map(|id| self.transfers[id].blocks.len())
-            .sum();
+        let blocks = prepared.iter().map(|id| self.transfers[id].weight).sum();
         let bytes = self.transfer_bytes(blocks);
         let ready = now_ms + self.clients[&client].link.latency_to_first_byte_ms;
         let Transport::Fifo { d2h, deadlines, .. } = &mut self.transport else {
@@ -1070,7 +1377,7 @@ impl HostTier {
     fn submit(&mut self, id: TransferId, now_ms: f64, not_before_ms: f64) -> Option<f64> {
         let transfer = &self.transfers[&id];
         let (kind, link) = (transfer.kind, self.clients[&transfer.client].link);
-        let bytes = self.transfer_bytes(transfer.blocks.len());
+        let bytes = self.transfer_bytes(transfer.weight);
         let ready = not_before_ms + link.latency_to_first_byte_ms;
         match &mut self.transport {
             Transport::Fifo {
@@ -1160,6 +1467,11 @@ impl HostTier {
         }
     }
 
+    /// The router identity retained for `key`, if the pool publishes residency.
+    pub(crate) fn meta(&self, key: HostBlockKey) -> Option<&HostBlockMeta> {
+        self.meta.get(&key)
+    }
+
     /// Moves whenever an entry appears, disappears or becomes resident, the
     /// only changes to a [`Self::lookup`] answer, so answers read at one
     /// epoch hold until it moves.
@@ -1187,53 +1499,66 @@ impl HostTier {
         keys: &[HostBlockKey],
         last: &mut Option<ReversedTouch>,
     ) {
-        let (run, end, kept) = match last {
-            None => (self.lru.new_run(), keys.len(), None),
+        let (run, end, mut kept, whole_from) = match last {
+            None => (self.lru.new_run(), keys.len(), None, 0),
             Some(last) if last.lru_touches == self.lru.touches() => return,
             Some(last) => {
-                let whole = self.lru.resume_run(last.run);
+                let whole_from = self.lru.resume_run(last.run);
                 let end = if last.admitted == self.admitted_blocks {
                     last.absent_from.min(keys.len())
                 } else {
                     keys.len()
                 };
-                (last.run, end, last.leading.filter(|_| whole))
+                let kept = last.leading.filter(|leading| whole_from < leading.len);
+                (last.run, end, kept, whole_from)
             }
         };
         let kept_len = kept.map_or(0, |kept| kept.len);
         debug_assert!(kept_len <= end);
         let mut leading: Option<Leading> = None;
         let mut absent_from = kept_len;
-        let mut index = end;
-        while index > kept_len {
-            index -= 1;
-            let Some(entry) = self.entries.get(&keys[index]) else {
-                leading = None;
-                continue;
+        // The keys after the kept blocks' are walked first.
+        let (mut index, mut floor) = (end, kept_len);
+        loop {
+            while index > floor {
+                index -= 1;
+                let Some(entry) = self.entries.get(&keys[index]) else {
+                    leading = None;
+                    continue;
+                };
+                absent_from = absent_from.max(index + 1);
+                // The linked blocks are the ones a touch moves.
+                let Some(oldest) = entry.lru_slot else {
+                    leading = None;
+                    continue;
+                };
+                let len = index + 1;
+                let (newest, matched) =
+                    self.lru
+                        .touch_matching_span(run, oldest, index, &keys[floor..index]);
+                index -= matched;
+                leading
+                    .get_or_insert(Leading {
+                        len,
+                        oldest,
+                        newest,
+                    })
+                    .newest = newest;
+            }
+            // The kept blocks move next, as one: every leading block from
+            // `whole_from` on. The keys before them are walked last.
+            let Some(kept) = kept.take() else {
+                break;
             };
-            absent_from = absent_from.max(index + 1);
-            // The linked blocks are the ones a touch moves.
-            let Some(oldest) = entry.lru_slot else {
-                leading = None;
-                continue;
+            let newest = match whole_from {
+                0 => kept.newest,
+                _ => (self.entries.get(&keys[whole_from]))
+                    .and_then(|entry| entry.lru_slot)
+                    .expect("a block stays linked while it is in a run"),
             };
-            let len = index + 1;
-            let (newest, matched) =
-                self.lru
-                    .touch_matching_span(run, oldest, &keys[kept_len..index]);
-            index -= matched;
-            leading
-                .get_or_insert(Leading {
-                    len,
-                    oldest,
-                    newest,
-                })
-                .newest = newest;
-        }
-        // The kept blocks are the first keys', so they move last, as one.
-        if let Some(kept) = kept {
-            self.lru.touch_span(kept.oldest, kept.newest);
-            leading.get_or_insert(kept).newest = kept.newest;
+            self.lru.touch_span(kept.oldest, newest);
+            leading.get_or_insert(kept).newest = newest;
+            (index, floor) = (whole_from, 0);
         }
         *last = Some(ReversedTouch {
             lru_touches: self.lru.touches(),
@@ -1286,11 +1611,13 @@ impl HostTier {
             return LoadOutcome::Miss;
         }
 
+        let mut weight = 0;
         for key in blocks {
             let entry = self
                 .entries
                 .get_mut(key)
                 .expect("validated host load source disappeared");
+            weight += entry.weight as usize;
             if entry.load_pins == 0 && self.config.policy != HostPolicy::Ranked {
                 self.lru.remove(&mut entry.lru_slot);
             }
@@ -1301,6 +1628,7 @@ impl HostTier {
         }
 
         let transfer_id = self.allocate_transfer_id();
+        let retimed = self.clients[&client].retimes_loads;
         self.insert_transfer(
             transfer_id,
             Transfer {
@@ -1308,10 +1636,14 @@ impl HostTier {
                 client,
                 request_id,
                 blocks: blocks.to_vec(),
+                weight,
                 deadline: None,
+                queued_at_ms: retimed.then_some(now_ms),
             },
         );
-        if let Some(completes_at_ms) = self.submit(transfer_id, now_ms, now_ms.max(not_before_ms)) {
+        if let Some(completes_at_ms) = self.submit(transfer_id, now_ms, now_ms.max(not_before_ms))
+            && !retimed
+        {
             self.observe(HostOffloadObservation {
                 request_id,
                 event: HostOffloadObservationData::LoadQueued {
@@ -1363,6 +1695,9 @@ impl HostTier {
         self.remove_queued(transfer_id);
         let transfer = self.remove_transfer(transfer_id).unwrap();
         self.release_load_pins(&transfer.blocks);
+        if let (Some(at_ms), Some(completes_at_ms)) = (transfer.queued_at_ms, transfer.deadline) {
+            self.observe_load_queued(&transfer, transfer_id, at_ms, completes_at_ms);
+        }
         self.observe(HostOffloadObservation {
             request_id: transfer.request_id,
             event: HostOffloadObservationData::LoadCancelled {
@@ -1431,15 +1766,21 @@ impl HostTier {
     }
 
     fn finish(&mut self, transfer_id: TransferId, at_ms: f64) {
+        let transfer = self
+            .remove_transfer(transfer_id)
+            .expect("due host transfer disappeared");
+        if let Some(queued_at_ms) = transfer.queued_at_ms {
+            self.observe_load_queued(&transfer, transfer_id, queued_at_ms, at_ms);
+        }
         let Transfer {
             kind,
             client,
             request_id,
             blocks,
+            weight,
             deadline,
-        } = self
-            .remove_transfer(transfer_id)
-            .expect("due host transfer disappeared");
+            queued_at_ms: _,
+        } = transfer;
         assert!(deadline.is_none_or(|deadline| deadline == at_ms));
         self.completion_epoch += 1;
         let completed = if kind == Kind::Store {
@@ -1457,7 +1798,7 @@ impl HostTier {
                 entry.state = EntryState::Resident;
                 entry.load_pins += u32::from(hold);
             }
-            self.resident_blocks += blocks.len();
+            self.resident_blocks += weight;
             if !hold {
                 self.touch_cohort(&mut blocks.clone());
             }
@@ -1471,6 +1812,7 @@ impl HostTier {
                 },
             });
             CompletedTransfer::Store {
+                at_ms,
                 request_id,
                 transfer_id,
                 blocks,
@@ -1492,6 +1834,7 @@ impl HostTier {
             }
         };
         if let Some(state) = self.clients.get_mut(&client) {
+            state.last_completed_ms = Some(at_ms);
             state.done.push_back((at_ms, completed));
         }
     }
@@ -1538,6 +1881,26 @@ impl HostTier {
         self.transfers.get(&transfer_id)?.deadline
     }
 
+    /// A private-lane load's service: the link's first-byte latency, which
+    /// does not hold the lane, then how long its bytes hold the lane. `None`
+    /// for a shared pool.
+    pub(crate) fn load_service_ms(&self, transfer_id: TransferId) -> Option<(f64, f64)> {
+        let transfer = self.transfers.get(&transfer_id)?;
+        let Transport::Fifo { h2d, .. } = &self.transport else {
+            return None;
+        };
+        let bytes = self.transfer_bytes(transfer.weight);
+        let copy_ms = if h2d.bytes_per_ms.is_infinite() {
+            0.0
+        } else {
+            bytes as f64 / h2d.bytes_per_ms
+        };
+        Some((
+            self.clients[&transfer.client].link.latency_to_first_byte_ms,
+            copy_ms,
+        ))
+    }
+
     /// When the last submitted private-lane transfer of `client` completes.
     pub(crate) fn last_deadline(&self, client: u64) -> Option<f64> {
         self.transfers
@@ -1545,6 +1908,13 @@ impl HostTier {
             .filter(|transfer| transfer.client == client)
             .filter_map(|transfer| transfer.deadline)
             .max_by(f64::total_cmp)
+    }
+
+    /// Latest end of this client's submitted copies on a private lane.
+    /// Pending deadlines lie at or after every physical completion.
+    pub(crate) fn last_transfer_end_ms(&self, client: u64) -> Option<f64> {
+        self.last_deadline(client)
+            .or(self.clients[&client].last_completed_ms)
     }
 
     pub(crate) fn has_transfer(&self, transfer_id: TransferId) -> bool {
@@ -1568,20 +1938,36 @@ impl HostTier {
         !state.done.is_empty() || self.has_queued_events(client) || state.pending_transfers > 0
     }
 
+    /// Moves whenever a store could find room it did not find before: a
+    /// [`Self::lookup`] answer changed or a load released its pins. Read
+    /// after the completions due by `now_ms`, which a store offer applies
+    /// before it looks for room.
+    pub(crate) fn room_epoch(&mut self, now_ms: f64) -> u64 {
+        self.prepare_mutation(now_ms);
+        self.lookup_epoch + self.pin_releases
+    }
+
     pub(crate) fn capacity_blocks(&self) -> usize {
         self.config.capacity_blocks
     }
 
+    /// Unit blocks ever admitted. While it stands, no absent key has entered
+    /// the tier.
+    pub(crate) fn admitted_blocks(&self) -> u64 {
+        self.admitted_blocks
+    }
+
     /// Empty physical slots, excluding all resident and pending blocks.
     pub(crate) fn empty_blocks(&self) -> usize {
-        self.config.capacity_blocks - self.entries.len()
+        self.config.capacity_blocks - self.used_blocks
     }
 
     /// Blocks a store can take now: only empty slots under caller eviction;
     /// otherwise empty slots and resident blocks no pin
     /// holds, as vLLM's `BlockPool.get_num_free_blocks` counts them. Not for
     /// a [`HostPolicy::Ranked`] tier, whose order also holds pending and
-    /// pinned blocks.
+    /// pinned blocks, nor for a pool with weighted entries: it counts each
+    /// evictable entry as one block.
     pub(crate) fn free_blocks(&self) -> usize {
         if self.config.eviction == HostEviction::Caller {
             return self.empty_blocks();
@@ -1613,7 +1999,7 @@ impl HostTier {
 
     /// `(resident, used)` blocks; used includes pending destinations.
     pub(crate) fn occupancy(&self) -> (usize, usize) {
-        (self.resident_blocks, self.entries.len())
+        (self.resident_blocks, self.used_blocks)
     }
 
     fn client(&mut self, client: u64) -> &mut Client {
@@ -1665,11 +2051,6 @@ impl HostTier {
             let Some(meta) = self.meta.get(key) else {
                 continue;
             };
-            let block = KvBlock {
-                block_hash: key.sequence_hash(),
-                tokens_hash: meta.tokens_hash,
-                token_ids: None,
-            };
             match events.last_mut() {
                 Some(KvEventData::Stored(stored))
                     if stored.blocks.last().map(|last: &KvBlock| last.block_hash)
@@ -1677,18 +2058,26 @@ impl HostTier {
                         && stored.session_id.as_deref() == meta.session_id.as_deref()
                         && stored.cache_salt.as_deref() == meta.cache_salt.as_deref() =>
                 {
-                    stored.blocks.push(block);
+                    stored.blocks.push(KvBlock {
+                        block_hash: key.sequence_hash(),
+                        tokens_hash: meta.tokens_hash,
+                        token_ids: None,
+                    });
                 }
-                _ => events.push(KvEventData::Stored(StoredBlocks {
-                    cache_salt: meta.cache_salt.as_deref().map(str::to_owned),
-                    parent_hash: meta.parent,
-                    start_position: Some(meta.position),
-                    blocks: vec![block],
-                    session_id: meta.session_id.as_deref().map(str::to_owned),
-                })),
+                _ => events.push(KvEventData::Stored(meta.stored(*key))),
             }
         }
         events
+    }
+
+    /// Publish resident `key` as removed: its owner stopped serving it. Its
+    /// eviction then publishes nothing.
+    pub(crate) fn unpublish(&mut self, key: HostBlockKey) {
+        if self.meta.remove(&key).is_some() {
+            self.publish(|| KvEventData::Removed {
+                block_hashes: vec![key.sequence_hash()],
+            });
+        }
     }
 
     fn publish(&mut self, event: impl Fn() -> KvEventData) {
@@ -1700,6 +2089,7 @@ impl HostTier {
     }
 
     fn release_load_pins(&mut self, blocks: &[HostBlockKey]) {
+        self.pin_releases += 1;
         let mut newly_unpinned = Vec::new();
         for key in blocks {
             let entry = self
@@ -1826,7 +2216,7 @@ pub(crate) mod tests {
         }
 
         fn used_blocks(&self) -> usize {
-            self.entries.len()
+            self.used_blocks
         }
 
         fn needs_engine_boundary(&self) -> bool {
@@ -1958,7 +2348,7 @@ pub(crate) mod tests {
                 };
                 assert_occupancy(&tier, 1, 2);
                 if kvcr {
-                    tier.complete_external_from_kvcr(transfer_id);
+                    tier.complete_external_from_kvcr(transfer_id, KvcrOrigin::Peer);
                 } else {
                     tier.complete_external(transfer_id);
                 }
@@ -2065,10 +2455,10 @@ pub(crate) mod tests {
         else {
             panic!("reservation")
         };
-        tier.complete_external_from_kvcr(transfer_id);
-        assert_eq!(tier.take_kvcr_origin(&[a]), 1);
-        assert_eq!(tier.take_kvcr_origin(&[a, b, c]), 1); // only `b` was left
-        assert_eq!(tier.take_kvcr_origin(&[a, b, c]), 0);
+        tier.complete_external_from_kvcr(transfer_id, KvcrOrigin::Peer);
+        assert_eq!(tier.take_kvcr_origin(&[a]), [1, 0]);
+        assert_eq!(tier.take_kvcr_origin(&[a, b, c]), [1, 0]); // only `b` was left
+        assert_eq!(tier.take_kvcr_origin(&[a, b, c]), [0, 0]);
         assert_eq!(tier.block_bytes(), 1_000_000);
 
         // A completion that is not a KVCR peer fetch never carries the mark.
@@ -2078,7 +2468,7 @@ pub(crate) mod tests {
             panic!("reservation")
         };
         tier.complete_external(transfer_id);
-        assert_eq!(tier.take_kvcr_origin(&[c]), 0);
+        assert_eq!(tier.take_kvcr_origin(&[c]), [0, 0]);
     }
 
     #[test]
@@ -2295,8 +2685,10 @@ pub(crate) mod tests {
         tier.touch_reversed(&prompt, &mut last);
         assert_eq!(tier.lru_order(), [9, 4, 3, 2, 1].map(key));
 
-        // A block touched alone leaves the run, which is found by key again.
-        tier.touch(key(2));
+        // A block touched alone leaves the run and is found by key again.
+        // The blocks after it, 4, 3 and 2, still move as one.
+        tier.touch(key(9));
+        tier.touch(key(1));
         tier.touch_reversed(&prompt, &mut last);
         assert_eq!(tier.lru_order(), [9, 4, 3, 2, 1].map(key));
 
@@ -2309,6 +2701,16 @@ pub(crate) mod tests {
         // And blocks that another caller's touch joins to its own run.
         tier.touch_reversed(&[1, 2, 9].map(key), &mut None);
         assert_eq!(tier.lru_order(), [7, 3, 9, 2, 1].map(key));
+        tier.touch_reversed(&prompt, &mut last);
+        assert_eq!(tier.lru_order(), [7, 9, 3, 2, 1].map(key));
+
+        // A pinned block is out of the LRU: the blocks after it still move as
+        // one, and it leads the run again once released.
+        tier.pin_external(&[key(1)]);
+        tier.touch(key(9));
+        tier.touch_reversed(&prompt, &mut last);
+        assert_eq!(tier.lru_order(), [7, 9, 3, 2].map(key));
+        tier.unpin_external(&[key(1)]);
         tier.touch_reversed(&prompt, &mut last);
         assert_eq!(tier.lru_order(), [7, 9, 3, 2, 1].map(key));
     }
@@ -2422,6 +2824,100 @@ pub(crate) mod tests {
         assert_eq!(tier.next_transfer_id, 0);
     }
 
+    #[rstest::rstest]
+    #[case(HostPolicy::CohortLru)]
+    #[case(HostPolicy::Ranked)]
+    fn weighted_entries_occupy_evict_and_transfer_by_weight(#[case] policy: HostPolicy) {
+        // A 1 MB block at 1 GB/s takes 1 ms.
+        let mut tier = policy_tier(8, policy);
+        make_resident(&mut tier, &[key(1), key(2)], 0.0);
+        let store = |tier: &mut HostTier, entry: u64, at_ms: f64| {
+            let outcome = tier.prepare_cohort(C, request_id(), &[], None, &[key(entry)], 4, at_ms);
+            tier.submit_prepared_stores(C, at_ms);
+            outcome
+        };
+        // A four-block entry takes four blocks and four blocks' time.
+        let (room, admitted) = (tier.room_epoch(100.0), tier.admitted_blocks);
+        let StoreOutcome::Prepared { transfer_id, .. } = store(&mut tier, 10, 100.0) else {
+            panic!("the entry fits")
+        };
+        assert_ne!(tier.room_epoch(100.0), room);
+        // It leaves a caller's prompt-touch memo standing.
+        assert_eq!(tier.admitted_blocks, admitted);
+        assert_eq!(tier.occupancy(), (2, 6));
+        assert_eq!(tier.transfer_deadline(transfer_id), Some(104.0));
+        // A second one lacks two blocks. The first is pending and no victim,
+        // so the two token blocks go; then nothing resident is left.
+        assert!(matches!(
+            store(&mut tier, 11, 100.0),
+            StoreOutcome::Prepared { .. }
+        ));
+        assert_eq!(tier.occupancy(), (0, 8));
+        let retry = |structurally_unfittable| StoreOutcome::RetryCapacity {
+            structurally_unfittable,
+        };
+        // A store that finds no room leaves the room epoch; the completion
+        // that makes an entry evictable moves it.
+        let room = tier.room_epoch(100.0);
+        assert_eq!(store(&mut tier, 12, 100.0), retry(false));
+        assert_eq!(tier.room_epoch(100.0), room);
+        tier.tick(C, 108.0);
+        assert_ne!(tier.room_epoch(108.0), room);
+        assert_eq!(tier.occupancy(), (8, 8));
+        // One resident four-block entry covers the next one.
+        assert!(matches!(
+            store(&mut tier, 12, 200.0),
+            StoreOutcome::Prepared { .. }
+        ));
+        assert_eq!(tier.lookup(key(10)), Lookup::Miss);
+        assert_eq!(tier.occupancy(), (4, 8));
+        tier.tick(C, 204.0);
+        // A load moves the entry's four blocks.
+        let LoadOutcome::Queued(load) =
+            tier.schedule_load(C, request_id(), &[key(11)], 300.0, 300.0)
+        else {
+            panic!("the entry is resident")
+        };
+        assert_eq!(tier.transfer_deadline(load), Some(304.0));
+        // Token blocks and entries offered together are stored whole or not
+        // at all, and none of them is a victim of the rest: entry 12 is
+        // offered and entry 11 is loading, so one more block finds no room.
+        // Five blocks and an entry never fit.
+        let keys = |values: &[u64]| values.iter().copied().map(key).collect::<Vec<_>>();
+        let mut cohort = |blocks: &[u64], entries: &[u64]| {
+            tier.prepare_cohort(
+                C,
+                request_id(),
+                &keys(blocks),
+                None,
+                &keys(entries),
+                4,
+                300.0,
+            )
+        };
+        assert_eq!(cohort(&[20], &[12]), retry(false));
+        assert_eq!(cohort(&[20, 21, 22, 23, 24], &[13]), retry(true));
+        // Once the load is done, one block and one entry replace both
+        // residents: five pool blocks, copied in 5 ms.
+        let room = tier.room_epoch(300.0);
+        tier.tick(C, 304.0);
+        assert_ne!(tier.room_epoch(304.0), room);
+        let outcome = tier.prepare_cohort(C, request_id(), &[key(20)], None, &[key(13)], 4, 400.0);
+        let StoreOutcome::Prepared {
+            transfer_id,
+            stored_blocks: 1,
+        } = outcome
+        else {
+            panic!("the cohort fits")
+        };
+        tier.submit_prepared_stores(C, 400.0);
+        assert_eq!(tier.occupancy(), (0, 5));
+        assert_eq!(tier.transfer_deadline(transfer_id), Some(405.0));
+        // The size is part of a checkpoint's key, and no token block shares it.
+        assert_ne!(HostBlockKey::state(7, 2), HostBlockKey::state(7, 4));
+        assert_ne!(HostBlockKey::state(7, 2), key(7));
+    }
+
     #[test]
     fn pinned_load_source_is_not_an_eviction_victim() {
         let mut tier = tier(2);
@@ -2495,6 +2991,207 @@ pub(crate) mod tests {
         assert_eq!(tier.transfer_deadline(second_store), Some(now + 2.0));
         assert_eq!(tier.transfer_deadline(first_load), Some(now + 1.0));
         assert_eq!(tier.transfer_deadline(second_load), Some(now + 2.0));
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum ObservedLoadEvent {
+        Queued { at_ms: f64, completes_at_ms: f64 },
+        Completed { at_ms: f64 },
+        Cancelled { at_ms: f64 },
+    }
+
+    #[derive(Default)]
+    struct LoadObserver(Mutex<Vec<ObservedLoadEvent>>);
+
+    impl HostOffloadObserver for LoadObserver {
+        fn record(&self, observation: HostOffloadObservation<'_>) {
+            let event = match observation.event {
+                HostOffloadObservationData::LoadQueued {
+                    at_ms,
+                    completes_at_ms,
+                    ..
+                } => ObservedLoadEvent::Queued {
+                    at_ms,
+                    completes_at_ms,
+                },
+                HostOffloadObservationData::LoadCompleted { at_ms, .. } => {
+                    ObservedLoadEvent::Completed { at_ms }
+                }
+                HostOffloadObservationData::LoadCancelled { at_ms, .. } => {
+                    ObservedLoadEvent::Cancelled { at_ms }
+                }
+                _ => return,
+            };
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// One MB at 0.1 GB/s: queued at 10 ms, due at 20 ms, not yet observed.
+    fn deferred_load() -> (HostTier, TransferId, Arc<LoadObserver>) {
+        let mut tier = per_rank(1, 0.0, 0.1);
+        make_resident(&mut tier, &[key(1)], 0.0);
+        let observer = Arc::new(LoadObserver::default());
+        tier.set_observer(observer.clone());
+        tier.retime_loads(C);
+        let LoadOutcome::Queued(load) = tier.schedule_load(C, request_id(), &[key(1)], 10.0, 10.0)
+        else {
+            panic!("resident block should load")
+        };
+        assert_eq!(tier.transfer_deadline(load), Some(20.0));
+        assert!(observer.0.lock().unwrap().is_empty());
+        (tier, load, observer)
+    }
+
+    #[test]
+    fn deferred_load_retime_floors_deadlines_and_observes_queue_once() {
+        for (requested, expected) in [
+            (0.0, 12.0),
+            (12.0, 12.0),
+            (15.0, 15.0),
+            (20.0, 20.0),
+            (30.0, 30.0),
+        ] {
+            let (mut tier, load, observer) = deferred_load();
+            assert!(tier.tick(C, 12.0).0.is_empty());
+            assert!(observer.0.lock().unwrap().is_empty());
+            // Both the per-transfer deadline and the ordered deadline set
+            // must move, with no stale entry at the original lane deadline.
+            assert_eq!(tier.retime_load(load, requested), expected);
+            assert_eq!(tier.transfer_deadline(load), Some(expected));
+            assert_eq!(tier.next_deadline(C), Some(expected));
+            assert_eq!(tier.deadline_count(), 1);
+            assert_eq!(
+                *observer.0.lock().unwrap(),
+                [ObservedLoadEvent::Queued {
+                    at_ms: 10.0,
+                    completes_at_ms: expected,
+                }]
+            );
+            assert_eq!(tier.retime_load(load, requested), expected);
+            if expected > 12.0 {
+                assert!(tier.tick(C, expected - 0.5).0.is_empty());
+                assert_eq!(tier.pins(key(1)), 1);
+            }
+            assert_eq!(
+                tier.tick(C, expected).0,
+                [CompletedTransfer::Load {
+                    request_id: request_id(),
+                    transfer_id: load,
+                    blocks: vec![key(1)],
+                }]
+            );
+            assert_eq!(tier.last_transfer_end_ms(C), Some(expected));
+            assert_eq!(tier.deadline_count(), 0);
+            assert_eq!(tier.next_deadline(C), None);
+            assert_eq!(tier.pins(key(1)), 0);
+            assert!(tier.tick(C, 30.0).0.is_empty());
+            assert_eq!(
+                *observer.0.lock().unwrap(),
+                [
+                    ObservedLoadEvent::Queued {
+                        at_ms: 10.0,
+                        completes_at_ms: expected,
+                    },
+                    ObservedLoadEvent::Completed { at_ms: expected },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_load_queue_is_observed_once_before_cancellation() {
+        // Cancel both before the owner retimes the load and after retiming
+        // shortens or extends the deadline.
+        for (requested, expected) in [(None, 20.0), (Some(15.0), 15.0), (Some(30.0), 30.0)] {
+            let (mut tier, load, observer) = deferred_load();
+            if let Some(requested) = requested {
+                assert_eq!(tier.retime_load(load, requested), expected);
+            }
+            assert!(tier.cancel_load(C, load, 12.0, 13.0));
+            assert!(!tier.cancel_load(C, load, 12.0, 13.0));
+            assert_eq!(tier.transfer_deadline(load), None);
+            // Only the seed store completed. The cancelled load has no end
+            // for a subsequent synchronization to wait for.
+            assert_eq!(tier.last_transfer_end_ms(C), Some(0.0));
+            assert_eq!(tier.deadline_count(), 0);
+            assert_eq!(tier.next_deadline(C), None);
+            assert_eq!(tier.pins(key(1)), 0);
+            assert!(tier.tick(C, 30.0).0.is_empty());
+            assert_eq!(
+                *observer.0.lock().unwrap(),
+                [
+                    ObservedLoadEvent::Queued {
+                        at_ms: 10.0,
+                        completes_at_ms: expected,
+                    },
+                    ObservedLoadEvent::Cancelled { at_ms: 13.0 },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_retimed_load_keeps_sources_pinned_under_store_pressure_until_its_copy_ends() {
+        let (mut tier, load, observer) = deferred_load();
+        tier.retime_load(load, 30.0);
+        // The provisional lane ended at 20, but the connector is still
+        // reading until 30. A competing store cannot reclaim its source.
+        for now in [20.0, 29.5] {
+            assert_eq!(
+                tier.prepare_store(C, Uuid::from_u128(2), &[key(2)], None, now),
+                StoreOutcome::RetryCapacity {
+                    structurally_unfittable: false,
+                }
+            );
+            assert_eq!(tier.lookup(key(1)), Lookup::Hit);
+            assert_eq!(tier.pins(key(1)), 1);
+        }
+        assert_eq!(tier.tick(C, 30.0).0.len(), 1);
+        assert_eq!(tier.pins(key(1)), 0);
+        assert!(matches!(
+            tier.prepare_store(C, Uuid::from_u128(2), &[key(2)], None, 30.0),
+            StoreOutcome::Prepared { .. }
+        ));
+        assert_eq!(tier.lookup(key(1)), Lookup::Miss);
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [
+                ObservedLoadEvent::Queued {
+                    at_ms: 10.0,
+                    completes_at_ms: 30.0,
+                },
+                ObservedLoadEvent::Completed { at_ms: 30.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn deferred_load_queue_is_observed_once_before_completion_without_retime() {
+        let (mut tier, load, observer) = deferred_load();
+        assert!(tier.tick(C, 19.0).0.is_empty());
+        assert!(observer.0.lock().unwrap().is_empty());
+        assert_eq!(
+            tier.tick(C, 25.0).0,
+            [CompletedTransfer::Load {
+                request_id: request_id(),
+                transfer_id: load,
+                blocks: vec![key(1)],
+            }]
+        );
+        assert_eq!(tier.next_deadline(C), None);
+        assert_eq!(tier.pins(key(1)), 0);
+        assert!(tier.tick(C, 30.0).0.is_empty());
+        assert!(!tier.cancel_load(C, load, 30.0, 30.0));
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            [
+                ObservedLoadEvent::Queued {
+                    at_ms: 10.0,
+                    completes_at_ms: 20.0,
+                },
+                ObservedLoadEvent::Completed { at_ms: 20.0 },
+            ]
+        );
     }
 
     #[test]
@@ -2864,12 +3561,30 @@ pub(crate) mod tests {
             Some(&[meta(Some(2), 9, 2)]),
             2.0,
         );
-        assert_eq!(
-            tier.take_events(B),
-            [KvEventData::Removed {
-                block_hashes: vec![1]
-            }]
-        );
+        // Each subscriber gets the whole list.
+        let removed = [KvEventData::Removed {
+            block_hashes: vec![1],
+        }];
+        assert_eq!(tier.take_events(B), removed);
+        assert_eq!(tier.take_events(A), removed);
+    }
+
+    #[test]
+    fn an_evicted_entry_without_router_identity_publishes_no_removal() {
+        // A state row published no `Stored` event either.
+        let mut tier = shared(2, 0.0);
+        tier.subscribe(B);
+        tier.prepare_store(A, request_id(), &[key(1)], Some(&[meta(None, 7, 0)]), 0.0);
+        tier.prepare_store(A, request_id(), &[key(2)], None, 0.0);
+        tier.submit_prepared_stores(A, 0.0);
+        tier.tick(A, 2.0);
+        assert_eq!(tier.take_events(B), [stored(None, 0, &[(1, 7)])]);
+        let blocks = [meta(None, 8, 0), meta(Some(3), 9, 1)];
+        tier.prepare_store(A, request_id(), &[key(3), key(4)], Some(&blocks), 2.0);
+        let removed = [KvEventData::Removed {
+            block_hashes: vec![1],
+        }];
+        assert_eq!(tier.take_events(B), removed);
     }
 
     #[test]
@@ -3031,6 +3746,23 @@ pub(crate) mod tests {
             eviction: HostEviction::Caller,
         });
         assert!(result.err().unwrap().to_string().contains("private pool"));
+    }
+
+    #[test]
+    fn a_victim_search_resumes_after_the_blocks_the_last_one_passed() {
+        let mut tier = tier(4);
+        tier.config.eviction = HostEviction::Caller;
+        let now = make_resident(&mut tier, &[key(1), key(2), key(3), key(4)], 0.0);
+        let (passed, calls) = (&mut EvictionCursor::default(), std::cell::Cell::new(0));
+        let kept = |block| {
+            calls.set(calls.get() + 1);
+            block == key(1) || block == key(2)
+        };
+        // The second search starts at k4, not at the kept k1 and k2 again.
+        assert_eq!(tier.oldest_evictable(passed, kept), Some(key(3)));
+        assert!(tier.evict_resident(request_id(), key(3), now));
+        assert_eq!(tier.oldest_evictable(passed, kept), Some(key(4)));
+        assert_eq!(calls.get(), 4);
     }
 
     #[test]

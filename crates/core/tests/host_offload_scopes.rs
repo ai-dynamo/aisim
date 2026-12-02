@@ -14,7 +14,7 @@ use aisim_core::engine::{
 };
 use aisim_core::replay::{
     G2DomainStats, ReplayCaptureOptions, ReplayDeterminism, ReplayEngineFactory, ReplayReport,
-    ReplaySpec, Replayer,
+    ReplaySpec, ReplayTerminalStatus, Replayer,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -155,14 +155,46 @@ fn attention_dp_ranks_share_g2_only_in_cluster_scope() {
             }],
         ),
     ] {
-        let engine = json!({"dp_size": 2, "rank": rank(host(scope))});
-        let report = run(aggregated(2), engine, requests(4, "dp_rank")).unwrap();
-        assert_eq!(report.request_counts.completed_requests, 4);
-        assert_eq!(host_reuse(&report), reuse.map(Some), "{scope}");
-        assert_eq!(report.g2_domains, domains, "{scope}");
-        let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json.get("g2_domains").is_some(), scope == "cluster_shared");
+        // MTP stores and restores the same prompt blocks on these workers.
+        for mtp in [false, true] {
+            let mut rank = rank(host(scope));
+            if mtp {
+                canonical_mtp(&mut rank, 2);
+            }
+            let engine = json!({"dp_size": 2, "rank": rank});
+            let requests = requests(4, "dp_rank");
+            let report = run_with(&timed_factory(), aggregated(2), engine, requests).unwrap();
+            assert_eq!(report.request_counts.completed_requests, 4);
+            assert_eq!(host_reuse(&report), reuse.map(Some), "{scope} mtp={mtp}");
+            assert_eq!(report.g2_domains, domains, "{scope} mtp={mtp}");
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json.get("g2_domains").is_some(), scope == "cluster_shared");
+        }
     }
+}
+
+#[test]
+fn mtp_on_an_aggregated_shared_pool_completes_when_g1_holds_two_requests() {
+    // Six G1 blocks, MTP depth 1 and a shared pool that stores one block per
+    // second and holds its G1 sources meanwhile. `c` repeats `a`'s prompt, so
+    // it waits at the queue head for `a`'s store, holding no G1, and then
+    // needs more room than the landed loads of `b` and `d` leave. Those two
+    // run first.
+    let pool = json!({
+        "scope": "cluster_shared", "kv_layout_id": "test-tp1", "num_host_blocks": 16,
+        "d2h_bandwidth_gbps": 0.001, "h2d_bandwidth_gbps": 1.0,
+    });
+    let mut rank = small_rank(6, 2, 16, json!({"native_host_offload": pool}));
+    canonical_mtp(&mut rank, 1);
+    let requests = token_ranges(&[
+        ("a", 0.0, 101, 12, 1),
+        ("b", 0.0, 1, 8, 9),
+        ("c", 0.0, 101, 12, 1),
+        ("d", 0.0, 1, 8, 9),
+    ]);
+    let engine = json!({"rank": rank});
+    let report = run_with(&timed_factory(), aggregated(1), engine, requests).unwrap();
+    assert_eq!(report.request_counts.completed_requests, 4);
 }
 
 #[test]
@@ -233,6 +265,177 @@ fn overlapping_mtp_requests_run_on_two_attention_dp_ranks() {
 }
 
 #[test]
+fn sliding_window_state_restores_on_another_prefill_worker_through_the_cluster_pool() {
+    // A sliding-window prompt resumes only where its state checkpoint is, so the
+    // second prefill worker needs the first one's checkpoint, not just its
+    // blocks. Under MTP the checkpoint one block lower is the one it can use;
+    // the drafter group drops a block of the hit, which for a block-aligned
+    // prompt is the one past the logits cap.
+    // A pass stores its prompt blocks and checkpoints whole or not at all:
+    // two blocks and two four-row checkpoints do not fit the eight-block pool.
+    for (mtp, tokens, state_bytes, reuse) in [
+        (false, 9, 1_000_000, 8),
+        (true, 9, 1_000_000, 4),
+        (true, 8, 1_000_000, 4),
+        (false, 9, 4_000_000, 0),
+    ] {
+        let with_state = |mut rank: Value| {
+            rank["state_cache"] = json!({
+                "bytes_per_request": state_bytes,
+                "sliding_window": {"lookahead_tokens": usize::from(mtp)},
+            });
+            if mtp {
+                canonical_mtp(&mut rank, 1);
+            }
+            json!({"dp_size": 2, "rank": rank})
+        };
+        let engine = json!({
+            "rank": rank(Value::Null),
+            "prefill": with_state(rank(host("cluster_shared"))),
+            "decode": with_state(rank(host("cluster_shared"))),
+        });
+        let mut requests = requests(2, "prefill_dp_rank");
+        for request in &mut requests {
+            request["input_tokens"] = json!(tokens);
+            request["input_token_ids"] = json!(PROMPT[..tokens]);
+        }
+        let report = run_with(&timed_factory(), disaggregated(2), engine, requests).unwrap();
+        assert_eq!(report.request_counts.completed_requests, 2);
+        assert_eq!(
+            host_reuse(&report),
+            [Some(0), Some(reuse)],
+            "mtp={mtp} tokens={tokens} state_bytes={state_bytes}"
+        );
+    }
+}
+
+#[test]
+fn launch_polls_recurrent_mtp_and_local_sliding_window_restores() {
+    // The restore is issued beside the busy prefill at 200 ms. Its H2D takes
+    // at most 0.25 ms. Without polling it joins the next pass at 201.
+    // SimpleCPU copies after the 200.25 launch; the 200.5 poll sees it.
+    // Offloading copies after the 201 forward; the 201.25 poll sees it.
+    // Two more decisions put their admissions at 203 and 204 respectively.
+    let requests = trace(&[
+        ("seed", 0.0, 1, 12, 1),
+        ("evict", 20.0, 101, 52, 1),
+        ("busy", 200.0, 201, 8, 24),
+        ("restore", 200.0, 1, 13, 2),
+    ]);
+    let launch = json!({
+        "decode_ms": 0.25, "piecewise_ms": 0.25, "eager_ms": 0.25,
+        "max_cudagraph_capture_size": 64, "eager_queue_fraction": 0.0,
+    });
+    let window = json!({"bytes_per_request": 1_000_000, "sliding_window": {"lookahead_tokens": 0}});
+    let recurrent = json!({"bytes_per_request": 1_000_000});
+    for (connector, state, host_tokens, launch_admit_ms) in [
+        ("offloading_v0_24", &Value::Null, 8, 201.0),
+        ("offloading_v0_24", &window, 12, 204.0),
+        ("offloading_v0_32", &window, 12, 204.0),
+        ("offloading_v0_32", &recurrent, 8, 204.0),
+        ("simple_cpu_v0_32", &recurrent, 8, 203.0),
+    ] {
+        let mut rank = rank(json!({
+            "connector": connector, "num_host_blocks": 64,
+            "d2h_bandwidth_gbps": 0.0, "h2d_bandwidth_gbps": 16.0,
+        }));
+        rank["state_cache"] = state.clone();
+        if state == &recurrent {
+            canonical_mtp(&mut rank, 1);
+            rank["prefix_match_unit"] = json!(4);
+            rank["disable_eagle_block_drop"] = json!(true);
+        }
+        for (setting, admit_ms) in [(&Value::Null, 201.0), (&launch, launch_admit_ms)] {
+            rank["launch"] = setting.clone();
+            let report = run_with(
+                &timed_factory(),
+                aggregated(1),
+                json!({"rank": rank}),
+                requests.clone(),
+            )
+            .unwrap();
+            let restored = report
+                .per_request
+                .iter()
+                .find(|r| r.request_id.as_deref() == Some("restore"))
+                .unwrap();
+            assert_eq!(
+                (
+                    restored.first_admission_host_reused_input_tokens,
+                    restored.first_admit_ms
+                ),
+                (Some(host_tokens), Some(admit_ms)),
+                "{connector} state={state} launch={setting}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_state_restore_is_admitted_with_room_for_both_state_copies() {
+    // After its load a request computes on in the restored checkpoint, and G1
+    // counts a second copy of it: the window it caches at the boundary.
+    let state_rank = |host: Value, gpu_blocks: usize, state_bytes: usize, retention: Value| {
+        let mut rank = rank(host);
+        rank["num_gpu_blocks"] = json!(gpu_blocks);
+        rank["state_cache"] = json!({
+            "bytes_per_request": state_bytes,
+            "sliding_window": {"lookahead_tokens": 0, "retention_interval": retention},
+        });
+        rank
+    };
+    // Two restores arrive at once: three blocks and a two-row checkpoint each,
+    // then one more block and the cached copy. Each is admitted with room for
+    // eight of the twelve G1 blocks, so the second load waits for the first
+    // request.
+    // `evict` fills G1 first, so both prompts survive only in the host tier.
+    // A rank-local pool runs the v0.32 offloading connector under either name.
+    let local = |connector: &str| json!({"num_host_blocks": 64, "connector": connector});
+    for connector in ["offloading_v0_24", "offloading_v0_32"] {
+        let restores = trace(&[
+            ("a0", 0.0, 1, 12, 1),
+            ("b0", 20.0, 201, 12, 1),
+            ("evict", 40.0, 101, 40, 1),
+            ("a1", 200.0, 1, 13, 1),
+            ("b1", 200.0, 201, 13, 1),
+        ]);
+        let engine = json!({"rank": state_rank(local(connector), 12, 2_000_000, Value::Null)});
+        let report = run(aggregated(1), engine, restores).unwrap();
+        assert_eq!(report.request_counts.completed_requests, 5);
+        assert_eq!(
+            host_reuse(&report),
+            [0, 12, 0, 12, 0].map(Some),
+            "{connector}"
+        );
+    }
+    // `short` leaves G1 the first block and its checkpoint; G2 has a deeper
+    // hit for `a1`. The load is admitted for the checkpoint it restores, not
+    // the one G1 holds: four token blocks and two two-row states fill the
+    // eight G1 blocks.
+    let deeper = trace(&[
+        ("a0", 0.0, 1, 13, 1),
+        ("evict", 100.0, 101, 20, 1),
+        ("short", 200.0, 1, 5, 1),
+        ("a1", 300.0, 1, 13, 1),
+    ]);
+    let engine = json!({"rank": state_rank(local("offloading_v0_24"), 8, 2_000_000, Value::Null)});
+    let report = run(aggregated(1), engine, deeper).unwrap();
+    assert_eq!(report.request_counts.completed_requests, 4);
+    assert_eq!(host_reuse(&report), [0, 8, 0, 4].map(Some));
+    // A request that cannot fit beside the four-row checkpoint it would
+    // restore (three blocks and two state copies in eight) is admitted cold.
+    for (gpu_blocks, reuse) in [(12, 8), (8, 0)] {
+        let mut pool = host("cluster_shared");
+        pool["num_host_blocks"] = json!(32);
+        let role = || json!({"rank": state_rank(pool.clone(), gpu_blocks, 4_000_000, json!(0))});
+        let engine = json!({"rank": rank(Value::Null), "prefill": role(), "decode": role()});
+        let report = run(disaggregated(2), engine, requests(2, "prefill_dp_rank")).unwrap();
+        assert_eq!(report.request_counts.completed_requests, 2);
+        assert_eq!(host_reuse(&report), [0, reuse].map(Some), "G1={gpu_blocks}");
+    }
+}
+
+#[test]
 fn an_mtp_restore_keeps_its_loaded_prefix_on_a_prefill_worker_as_on_an_aggregated_one() {
     // vLLM adds a connector hit to the local hit; a uniform cache has no
     // drafter group that would lose a chunk. A restore reuses every stored
@@ -265,6 +468,118 @@ fn an_mtp_restore_keeps_its_loaded_prefix_on_a_prefill_worker_as_on_an_aggregate
         assert_eq!(report.request_counts.completed_requests, 3);
         let reuse = [0, tokens as usize - 1, 0].map(Some);
         assert_eq!(host_reuse(&report), reuse, "{tokens} tokens");
+    }
+}
+
+#[test]
+fn a_prefill_worker_restores_a_window_from_its_own_pool() {
+    // A rank-local pool with a sliding window runs the v0.32 rules on prefill
+    // and decode workers too, under either offloading name: the prompt's
+    // cohort is stored, survives G1's eviction, and restores with its
+    // checkpoint after the worker released the first request.
+    for connector in ["offloading_v0_24", "offloading_v0_32"] {
+        a_prefill_worker_restores(connector);
+    }
+}
+
+fn a_prefill_worker_restores(connector: &str) {
+    let role = || {
+        let mut rank = rank(json!({"num_host_blocks": 64, "connector": connector}));
+        rank["num_gpu_blocks"] = json!(12);
+        rank["state_cache"] = json!({
+            "bytes_per_request": 2_000_000, "sliding_window": {"lookahead_tokens": 0},
+        });
+        json!({"rank": rank})
+    };
+    let engine = json!({"rank": rank(Value::Null), "prefill": role(), "decode": role()});
+    let requests = trace(&[
+        ("a0", 0.0, 1, 12, 1),
+        ("evict", 40.0, 101, 40, 1),
+        ("a1", 200.0, 1, 13, 1),
+    ]);
+    let report = run(disaggregated(1), engine, requests).unwrap();
+    assert_eq!(report.request_counts.completed_requests, 3, "{connector}");
+    assert_eq!(host_reuse(&report), [0, 12, 0].map(Some), "{connector}");
+}
+
+#[test]
+fn concurrent_state_restores_wait_their_turn_and_keep_their_checkpoints() {
+    // Two prompts restore from G2 while G1 has room for one of them. The
+    // second load starts only when G1 can also hold its checkpoint, and a
+    // restored checkpoint is not reclaimed before its request is admitted.
+    let state_rank = |host: Value| {
+        let mut rank = rank(host);
+        rank["num_gpu_blocks"] = json!(6);
+        rank["max_num_seqs"] = json!(2);
+        rank["max_num_batched_tokens"] = json!(16);
+        rank["state_cache"] = json!({
+            "bytes_per_request": 1_000_000, "sliding_window": {"lookahead_tokens": 0},
+        });
+        rank
+    };
+    let mut pool = host("cluster_shared");
+    pool["num_host_blocks"] = json!(16);
+    pool["d2h_bandwidth_gbps"] = json!(0.001);
+    pool["h2d_bandwidth_gbps"] = json!(1.0);
+    pool["shared_d2h_bandwidth_gbps"] = json!(0.0);
+    pool["shared_h2d_bandwidth_gbps"] = json!(0.0);
+    // Prompts A and B, then both again. The first case stalls if a load starts
+    // without room for its checkpoint; the second loses a restored checkpoint
+    // that is not held.
+    for (a, a_out, gap, reuse) in [(12, 1, 0.0, [0, 0, 8, 4]), (8, 6, 1.0, [0, 0, 4, 4])] {
+        let role = || json!({"rank": state_rank(pool.clone())});
+        let engine = json!({
+            "rank": state_rank(Value::Null), "prefill": role(), "decode": role(),
+        });
+        let requests = trace(&[
+            ("r0", 0.0, 101, a, a_out),
+            ("r1", gap, 1, 8, 1),
+            ("r2", 2.0 * gap, 101, a, a_out),
+            ("r3", 3.0 * gap, 1, 8, 1),
+        ]);
+        let report = run(disaggregated(1), engine, requests).unwrap();
+        assert_eq!(report.request_counts.completed_requests, 4);
+        assert_eq!(host_reuse(&report), reuse.map(Some), "A={a}");
+    }
+}
+
+#[test]
+fn a_window_restore_that_waits_for_room_lets_a_landed_load_go_first() {
+    // B's load lands while A, ahead of it in the queue, still waits for room
+    // for its whole restore. B holds part of that room, so it goes first.
+    // Before, A blocked the queue and the replay stopped with an idle pass.
+    let role = || {
+        let mut pool = host("cluster_shared");
+        pool["num_host_blocks"] = json!(16);
+        // A block takes 1 ms each way, so the loads overlap.
+        for link in ["d2h_bandwidth_gbps", "h2d_bandwidth_gbps"] {
+            pool[link] = json!(1.0);
+        }
+        for link in ["shared_d2h_bandwidth_gbps", "shared_h2d_bandwidth_gbps"] {
+            pool[link] = json!(0.0);
+        }
+        let mut rank = rank(pool);
+        rank["num_gpu_blocks"] = json!(8);
+        rank["max_num_seqs"] = json!(2);
+        rank["max_num_batched_tokens"] = json!(16);
+        rank["state_cache"] = json!({
+            "bytes_per_request": 1_000_000, "sliding_window": {"lookahead_tokens": 1},
+        });
+        canonical_mtp(&mut rank, 1);
+        json!({"rank": rank})
+    };
+    // A waits in the restore's footprint check, then in G1's admission.
+    for (a, b, gap, reuse) in [(12, 8, 1.0, [0, 0, 8, 4]), (13, 9, 0.0, [0, 0, 8, 4])] {
+        let engine = json!({"rank": rank(Value::Null), "prefill": role(), "decode": role()});
+        let requests = trace(&[
+            ("r0", 0.0, 101, a, 1),
+            ("r1", gap, 1, b, 1),
+            ("r2", 2.0 * gap, 101, a, 1),
+            ("r3", 3.0 * gap, 1, b, 1),
+        ]);
+        let report = run_with(&timed_factory(), disaggregated(1), engine, requests).unwrap();
+        assert_eq!(report.request_counts.completed_requests, 4, "A={a}");
+        assert_eq!(host_reuse(&report), reuse.map(Some), "A={a}");
     }
 }
 
@@ -308,6 +623,25 @@ fn mtp_growth_waits_for_a_store_that_still_reads_its_block() {
 }
 
 #[test]
+fn a_state_rank_holds_a_store_source_until_its_copy_completes() {
+    // A store copies one block per second. `next` needs a G1 block that the
+    // first request's store still reads. A rank that offloads state
+    // checkpoints holds the source, so `next` waits for the store: the two
+    // prompt blocks and the one-row checkpoint in their cohort.
+    let mut rank = rank(json!({"num_host_blocks": 8, "d2h_bandwidth_gbps": 0.001}));
+    rank["num_gpu_blocks"] = json!(4);
+    rank["max_num_seqs"] = json!(2);
+    rank["max_num_batched_tokens"] = json!(16);
+    rank["state_cache"] = json!({
+        "bytes_per_request": 1_000_000,
+        "sliding_window": {"lookahead_tokens": 0, "retention_interval": 0},
+    });
+    let requests = trace(&[("stored", 0.0, 101, 8, 1), ("next", 10.0, 1, 8, 1)]);
+    let report = run(aggregated(1), json!({"rank": rank}), requests).unwrap();
+    assert_eq!(terminal_ms(&report, "next"), 3_002.0);
+}
+
+#[test]
 fn each_replay_starts_with_a_cold_cluster_pool() {
     // One factory drives two replays of each deployment; the second must not
     // inherit G2 blocks the first stored.
@@ -348,6 +682,11 @@ fn incompatible_shared_roles_and_unsupported_g3_topologies_fail_explicitly() {
     };
     let mut other_layout = host("cluster_shared");
     other_layout["kv_layout_id"] = json!("test-tp2");
+    // An eight-block state checkpoint in an eight-block pool.
+    let mut state_fills_pool = rank(host("dp_rank_local"));
+    state_fills_pool["state_cache"] = json!({
+        "bytes_per_request": 8_000_000, "sliding_window": {"lookahead_tokens": 0},
+    });
     for (topology, engine, expected) in [
         (
             disaggregated(1),
@@ -367,6 +706,11 @@ fn incompatible_shared_roles_and_unsupported_g3_topologies_fail_explicitly() {
             disaggregated(1),
             json!({"rank": with_g3(rank(host("dp_rank_local")))}),
             "g3_offload supports only aggregated replay",
+        ),
+        (
+            aggregated(1),
+            json!({"rank": state_fills_pool}),
+            "must exceed one state checkpoint",
         ),
     ] {
         let error = format!(
@@ -773,4 +1117,63 @@ fn an_engine_joining_a_warm_shared_pool_publishes_its_residency() {
     assert_eq!(host_pinned_blocks, 2);
     assert!(consumer.next_internal_deadline_ms().is_none());
     assert!(consumer.is_drained());
+}
+
+/// vLLM v0.32 schedules a waiter that holds G1 for a load before the others.
+/// The v0.24 rules keep the order of the first skip, and a waiter that must
+/// wait yields to one that holds G1.
+#[rstest::rstest]
+fn a_waiter_that_holds_g1_runs_before_one_that_must_wait(
+    #[values("offloading_v0_32", "offloading_v0_24")] connector: &str,
+) {
+    // Six 4-token G1 blocks and enough G2 to keep every prompt; H2D moves a
+    // 1 MB block in 10 ms.
+    let mut rank = rank(json!({
+        "connector": connector, "num_host_blocks": 16, "h2d_bandwidth_gbps": 0.1,
+    }));
+    rank["num_gpu_blocks"] = json!(6);
+    let requests = trace(&[
+        // G2 keeps a 13-token and a 9-token prompt; the third evicts both
+        // from G1.
+        ("seed", 0.0, 1, 13, 1),
+        ("c_seed", 10.0, 21, 9, 1),
+        ("evict", 20.0, 41, 23, 1),
+        // A loads the 13-token prompt's first two blocks over [100, 120).
+        ("a", 100.0, 1, 9, 1),
+        // B hits the blocks A is loading, so it waits and holds no G1.
+        ("b", 101.0, 1, 13, 1),
+        // C queues behind B and reserves two G1 blocks for its load over
+        // [120, 140). B's four blocks never fit beside them, so in FCFS
+        // order B would hold the queue head forever.
+        ("c", 102.0, 21, 9, 1),
+    ]);
+    let report = run(aggregated(1), json!({"rank": rank}), requests).unwrap();
+    // C runs once its load lands; B then finds A's two blocks in G1 and
+    // loads its third over [141, 151).
+    assert_eq!(terminal_ms(&report, "c"), 141.0);
+    assert_eq!(terminal_ms(&report, "b"), 152.0);
+}
+
+/// Speculative emission takes the next token's blocks when it samples it. A
+/// request that outgrows G1 is rejected, and not resumed without end, also
+/// when a host load restores it each time it is preempted.
+#[test]
+fn a_host_load_does_not_resume_a_speculative_request_that_outgrew_g1() {
+    // 12 prompt tokens and 6 outputs: the 17th token needs a fifth block.
+    let pool = json!({"num_host_blocks": 16, "d2h_bandwidth_gbps": 0.001});
+    let mut rank = small_rank(4, 2, 16, json!({"native_host_offload": pool}));
+    canonical_mtp(&mut rank, 1);
+    let spec = json!({
+        "version": 1, "topology": disaggregated(1), "record_per_request": true,
+        "engine": {"rank": rank, "prefill": {"rank": rank}, "decode": {"rank": rank}},
+        "requests": token_ranges(&[("grows", 0.0, 1, 12, 6)]),
+        // A request that still resumed without end would run into this.
+        "max_sim_time_ms": 8_000.0,
+    });
+    let spec: ReplaySpec = serde_json::from_value(spec).unwrap();
+    let report = (Replayer::new(spec, timed_factory()).unwrap().run()).unwrap();
+    let ended = (report.per_request.iter())
+        .map(|record| record.terminal_status)
+        .collect::<Vec<_>>();
+    assert_eq!(ended, [ReplayTerminalStatus::Rejected]);
 }

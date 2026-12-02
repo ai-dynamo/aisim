@@ -73,10 +73,12 @@ AIC command replacement; see the [onboarding guide](../perf-model/fpm-self-servi
 ## Verified serving examples
 
 These examples use the offline `engine` stack, H200 op-level performance data,
-and vLLM 0.24.0. Run them in one working directory with fresh output directories.
+and the `current` vLLM data version. Run them in one working directory with
+fresh output directories.
 They describe simulated serving traffic, not fixed-batch AIC results.
 [Archived example checks](../../benchmarks/evidence/migration/examples.json) retain the exact source
-revision, environment and commands used at capture time. They are historical
+revision, environment and commands used at capture time, when the examples
+pinned vLLM 0.24.0. They are historical
 execution evidence, not current qualification or silicon-accuracy results.
 
 ### Predict one deployment
@@ -95,7 +97,7 @@ engine:
   model: meta-llama/Meta-Llama-3.1-8B
   hardware: h200_sxm
   backend: vllm
-  backend_version: "0.24.0"
+  backend_version: current
   workers:
     aggregated:
       parallelism: {tensor: 2, replicas: 1}
@@ -124,7 +126,7 @@ engine:
   model: meta-llama/Meta-Llama-3.1-8B
   hardware: h200_sxm
   backend: vllm
-  backend_version: "0.24.0"
+  backend_version: current
   workers:
     aggregated:
       parallelism: {preset: default}
@@ -233,8 +235,8 @@ prefixes likewise describe workload sharing, not guaranteed hits. Enable
 shared input.
 
 `kv_cache.host_offload` adds vLLM host-cache simulation, with no AIC CLI flag
-counterpart. It requires prefix caching and supports aggregated or token-only
-P/D workers, including attention DP. Recommendation keeps host capacity and
+counterpart. It requires prefix caching and supports aggregated or P/D
+workers, including attention DP. Recommendation keeps host capacity and
 bandwidth fixed while searching supported parallelism. Cluster-shared G2 on
 both P/D roles requires identical explicit integer tensor/pipeline values.
 See the [host-offload contract](../replay/engine/kv-cache.md#host-offload-g2)
@@ -669,14 +671,14 @@ explains the retained workload routing and feature mathematics.
   `State`. Serialized groups that omit the field still deserialize, and `None`
   is not serialized. Literals must also supply `prefix_cacheable` and
   `transfer_bytes_per_block`. Use `None` for unknown values. A hand-made
-  `transfer_bytes_per_block` requires a measurement for that specific group;
+  `transfer_bytes_per_block` requires a measurement or other evidence that
+  identifies the bytes of that specific group;
   aggregate transfer sizes for multiple state groups cannot populate it. See
   the [transfer measurement limits](../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets).
   Serialized groups that omit these fields still deserialize, and `None` is
   not serialized.
 - A vLLM 0.33.0 runtime probe import now writes `prefix_cacheable` for each
-  cache group, except a group that holds a `SlidingWindowMLASpec` layer. It
-  writes `transfer_bytes_per_block` for no group. An onboarding session whose
+  cache group, except a group that holds a `SlidingWindowMLASpec` layer. An onboarding session whose
   probe was imported before this change keeps working without the new field,
   also for a memory revision:
   - Before the formal collection, its accepted draft still verifies and stays
@@ -698,9 +700,9 @@ explains the retained workload routing and feature mathematics.
   review and accept the new draft. The new draft has a new request identity, so
   `aisim onboard finalize` refuses the existing collection directory. Plan and
   collect again into a new output directory. That costs a new formal
-  collection. Sizing and cold replay do not read the field, and grouped prefix
-  caching is not modeled for vLLM 0.33.0, so a session does not need this for
-  prediction or recommendation.
+  collection. Sizing and cold replay do not read the field. Grouped prefix
+  caching reads it, so such a session needs the new import to plan prefix
+  caching on. Without it the plan stays cold.
 - A vLLM 0.33.0 runtime probe import now also writes
   `runtime_memory.runtime_framework_version`, the version of the runtime that
   observed the cache groups. A session whose probe was imported before this
@@ -711,6 +713,62 @@ explains the retained workload routing and feature mathematics.
   replay do not read the field, so such a session does not need it. A new
   import of the same observations, as for `prefix_cacheable` above, also
   writes it.
+- A vLLM 0.33.0 runtime probe import now also writes
+  `transfer_bytes_per_block` for each cache group, only from a probe phase
+  with prefix caching and only for the measured cache shape, which
+  [memory accounting](../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
+  describes. For every other record it gives no value. A record without a
+  value never makes an import incomplete, and the result of a complete import
+  names the reason in `transfer_bytes_reason`. A session whose probe was imported
+  before this change keeps working without the field, in the same steps as for
+  `prefix_cacheable` above: its draft verifies, the existing collection
+  finalizes, and the finalized profile has no `transfer_bytes_per_block`. A
+  saved record that states the field must state the value of a fresh import.
+  The checks of the formal collection compare the field with the accepted
+  probe only when the saved probe resources hold it, so such a session is
+  checked without it, as before. Then the check over the whole role compares
+  it, and the check of one bound phase compares it unless that phase ran
+  without prefix caching.
+  Sizing and aggregated replay do not read the field. Reimport the same
+  observations to add the transfer evidence to a fresh draft.
+- Replay now holds grouped prefix-caching rules for vLLM 0.33.0. A new plan
+  of a profile from the runtime probe with the label `0.33.0` sets
+  `prefix_caching: true` when the profile meets the conditions of
+  [grouped caches](../replay/engine/kv-cache.md#other-cache-modes). A plan that was saved for such a profile before
+  holds `prefix_caching: false`. It still verifies, and `aisim onboard
+  collect-fpm`, `aisim onboard finalize` and `aisim onboard validate-fpm` of
+  that session work. `aisim onboard plan --overwrite` writes the new plan,
+  and `aisim onboard finalize` writes the plan of the resolved profile with
+  prefix caching on. A prediction with `prefix_caching: true`,
+  `backend_version` 0.33.0 and `prefill_schedule_interval` above 1 on a
+  grouped profile is refused.
+- A profile imported before these fields existed holds no `prefix_cacheable`
+  marks either, so its plan is cold and a configuration with prefix caching is
+  refused. `aisim onboard plan` and `aisim onboard finalize` record the reason
+  of a cold plan of a grouped profile in `fpm.prefix_caching_reason` of
+  `support-plan.json`, and they print it when the probe ran with prefix
+  caching. When the marks are what the profile lacks, the text names them and
+  says to import the runtime probe again. Follow the steps for
+  `prefix_cacheable` above. Do not set the marks of an imported profile by
+  hand: the onboarding commands refuse a draft from the runtime probe import
+  whose cache groups state a mark that its saved import record does not state.
+  Only a hand-made profile sets the marks itself. If its evidence comes from a
+  probe, it also sets `runtime_memory.runtime_framework_version` to the version
+  that the probe ran on. With the marks and without the version, a label of
+  `0.31.0` or `0.32.0`
+  on vLLM 0.33.0 evidence can plan grouped prefix caching on, which is not
+  modeled.
+- An onboarding plan that an earlier AISim saved for a grouped profile holds
+  `prefix_caching: false`, because that AISim planned every grouped profile
+  cold or had no grouped rules for the vLLM version of the profile. The
+  commands that verify a saved plan still accept it, and it keeps prefix
+  caching off until `aisim onboard plan --overwrite` writes the plan again.
+  Such a plan holds no `fpm.prefix_caching_reason`. It verifies without the
+  key, and `aisim onboard plan --overwrite` adds the key when the plan stays
+  cold. A
+  profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching
+  evidence of that version then plans prefix caching on. `aisim onboard
+  finalize` plans the resolved profile with the current rule.
 - `FpmRuntimeMemoryConfig` literals must supply `enable_prefix_caching`,
   `mamba_cache_mode`, `hash_block_size_tokens` and `runtime_framework_version`
   as `None`. Serialized records that omit these fields still deserialize, and

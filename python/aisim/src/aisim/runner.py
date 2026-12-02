@@ -172,11 +172,13 @@ class EngineReplayRunnerFactory:
             supports_mtp_expected_acceptance=True,
             supports_generic_speculation=True,
             supports_mtp_host_offload=True,
+            supports_kvcr_g3=True,
             supported_engine_model_controls=ENGINE_MODEL_CONTROL_FIELDS,
             supports_state_cache=True,
             supports_grouped_kv_cache=True,
             supports_tokenization=True,
             supports_detokenization=True,
+            supports_telemetry=True,
             supports_scheduler_launch=True,
             supports_sglang_host_loop=True,
             supported_trace_formats=(
@@ -389,6 +391,10 @@ class EngineReplayRunner:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
             execution_spec["tokenization"] = dict(spec.backend_deployment.tokenization)
+        if spec.backend_deployment.extra_cpu_overhead is not None:
+            if "spec" not in execution_spec:
+                execution_spec = {"spec": execution_spec}
+            execution_spec["extra_cpu_overhead"] = dict(spec.backend_deployment.extra_cpu_overhead)
         if spec.backend_deployment.detokenization is not None:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
@@ -961,14 +967,7 @@ def _materialize_engine_execution_spec(
         "requests": requests,
     }
     if use_workload_driver:
-        traffic = {
-            key: value for key, value in spec.workload.items() if key in _RUNTIME_TRAFFIC_FIELDS and value is not None
-        }
-        images = spec.workload.get("images")
-        if images is not None and spec.backend_deployment.encoder is None:
-            traffic.update(_image_traffic_fields(spec.backend_deployment, images))
-        if traffic.get("trace_format") not in {"dynamo", "weka"}:
-            traffic.setdefault("trace_block_size", trace_block_size)
+        traffic = materialize_runtime_traffic(spec, trace_block_size=trace_block_size)
         trace_format = traffic.get("trace_format")
         if trace_format in {"agentic_mooncake", "dynamo", "weka"}:
             requires_agentic_model = trace_format != "dynamo" or traffic.get("agentic_lanes") is not None
@@ -997,6 +996,29 @@ def _materialize_engine_execution_spec(
                 traffic["execution_model"] = execution_model
         return {"spec": execution_spec, "traffic": traffic}
     return execution_spec
+
+
+def materialize_runtime_traffic(spec: ReplaySpec, *, trace_block_size: int) -> dict[str, JSONValue]:
+    """Build the traffic payload the native workload builder deserializes.
+
+    The payload has no ``execution_model``, which agentic input requires. A
+    synthetic concurrency load without its own ``concurrency`` takes
+    ``spec.concurrency``, so the builder makes the closed-loop workload the spec
+    asks for. Rate-driven loads stay open-loop.
+    """
+
+    traffic = {
+        key: value for key, value in spec.workload.items() if key in _RUNTIME_TRAFFIC_FIELDS and value is not None
+    }
+    images = spec.workload.get("images")
+    if images is not None and spec.backend_deployment.encoder is None:
+        traffic.update(_image_traffic_fields(spec.backend_deployment, images))
+    if traffic.get("trace_format") not in {"dynamo", "weka"}:
+        traffic.setdefault("trace_block_size", trace_block_size)
+    closed_loop = traffic.get("source_type") != "trace" and traffic.get("load_type", "concurrency") == "concurrency"
+    if closed_loop and spec.concurrency is not None:
+        traffic.setdefault("concurrency", _positive_int(spec.concurrency, "concurrency"))
+    return traffic
 
 
 def _vision_role_args(deployment: BackendDeploymentSpec) -> Mapping[str, JSONValue] | None:
@@ -1798,14 +1820,17 @@ def _materialize_engine_role(
         and any(rank.get(key) is not None for key in ("aic_nextn", "nextn"))
     ):
         raise ValueError("native_host_offload with speculative decoding requires canonical mtp speculation")
+    state_cache = rank.get("state_cache")
+    recurrent = isinstance(state_cache, Mapping) and state_cache.get("sliding_window") is None
     if kind not in (None, "none"):
         supported = {"vllm"} if kind == "ngram" else {"vllm", "sglang"}
         if backend not in supported:
             raise ValueError(f"{kind} speculation requires a supported backend")
         host_offload = rank.get("native_host_offload")
-        if host_offload is not None and rank.get("state_cache") is not None:
+        if host_offload is not None and recurrent:
             # Replay does not model the EAGLE block drop hiding the last block,
-            # and the state, that a host load restored.
+            # and the recurrent state, that a host load restored. A sliding
+            # window resumes one block lower instead.
             if kind != "mtp" or rank.get("disable_eagle_block_drop") is not True:
                 raise ValueError(
                     f"{kind} speculation with host_offload and state_cache requires mtp and disable_eagle_block_drop"
@@ -1814,21 +1839,17 @@ def _materialize_engine_role(
             kind == "mtp"
             and backend == "vllm"
             and rank.get("enable_prefix_caching", True) is True
-            and (
-                role != "aggregated"
-                or (isinstance(host_offload, Mapping) and host_offload.get("scope", "dp_rank_local") == "dp_rank_local")
-            )
             and rank.get("g3_offload") is None
             and rank.get("prefix_match_unit") is None
             and not rank.get("kv_cache_groups")
         ):
             raise ValueError(
-                f"{kind} speculation with host_offload supports only vllm MTP with prefix caching, "
-                "scope=dp_rank_local on aggregated workers, and uniform G1/G2 without G3"
+                f"{kind} speculation with host_offload supports only vllm MTP with prefix caching "
+                "and uniform G1/G2 without G3"
             )
     if rank.get("async_scheduling") is not None and not isinstance(rank["async_scheduling"], bool):
         raise ValueError(f"engine provider {role} async_scheduling must be a boolean")
-    if kind == "mtp" and rank.get("native_host_offload") is not None and rank.get("state_cache") is None:
+    if kind == "mtp" and rank.get("native_host_offload") is not None and not recurrent:
         if rank.get("async_scheduling") is True:
             raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
         rank["async_scheduling"] = False
@@ -2032,13 +2053,17 @@ def _manual_state_cache(rank: Mapping[str, JSONValue], backend: str, role: str) 
     ):
         raise ValueError("sub-block prefix_match_unit does not support speculative decoding")
     if backend != "vllm" or role not in ("aggregated", "prefill", "decode"):
-        raise ValueError("state_cache requires backend=vllm and an aggregated, prefill or decode G1 worker")
+        raise ValueError("state_cache requires backend=vllm and an aggregated, prefill or decode worker")
     host = rank.get("native_host_offload")
     if isinstance(host, dict):
         # Inferred geometry checks the unit against the resolved block_size.
         block_size = rank.get("block_size") if state_cache.bytes_per_request is not None else None
         _validate_hybrid_host_offload(
-            host.get("connector", "offloading_v0_24"), rank.get("prefix_match_unit"), block_size
+            host.get("connector", "offloading_v0_24"),
+            rank.get("prefix_match_unit"),
+            block_size,
+            window=state_cache.sliding_window is not None,
+            kvcr=rank.get("kvcr") is not None,
         )
     if rank.get("g3_offload") is not None:
         raise ValueError("state_cache does not support g3_offload")

@@ -181,15 +181,13 @@ impl DirectRequest {
             .map_or(self.max_output_tokens, Vec::len)
     }
 
-    pub(crate) fn clone_with_output_limit(&self, limit: usize) -> Self {
-        let max_output_tokens = self.effective_max_output_tokens().min(limit);
-        let mut request = self.clone();
-        request.max_output_tokens = max_output_tokens;
-        request.output_token_ids = self
-            .output_token_ids
-            .as_ref()
-            .map(|ids| ids[..max_output_tokens].to_vec());
-        request
+    pub(crate) fn with_output_limit(mut self, limit: usize) -> Self {
+        self.max_output_tokens = self.effective_max_output_tokens().min(limit);
+        if let Some(ids) = &mut self.output_token_ids {
+            ids.truncate(self.max_output_tokens);
+            ids.shrink_to_fit();
+        }
+        self
     }
 
     pub fn arrival_time_ms(&self) -> Option<f64> {
@@ -240,11 +238,10 @@ mod tests {
         };
 
         assert_eq!(request.effective_max_output_tokens(), 2);
-        let limited = request.clone_with_output_limit(1);
+        let limited = request.with_output_limit(1);
         assert_eq!(limited.max_output_tokens, 1);
         assert_eq!(limited.output_token_ids.as_deref(), Some(&[7][..]));
         assert_eq!(limited.output_token_ids.unwrap().capacity(), 1);
-        assert_eq!(request.output_token_ids.as_deref(), Some(&[7, 8][..]));
 
         let empty_plan = DirectRequest {
             max_output_tokens: 4,
@@ -252,13 +249,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(empty_plan.effective_max_output_tokens(), 0);
-        let limited = empty_plan.clone_with_output_limit(1);
+        let limited = empty_plan.with_output_limit(1);
         assert_eq!(limited.max_output_tokens, 0);
         assert_eq!(limited.output_token_ids.as_deref(), Some(&[][..]));
 
         let unplanned = DirectRequest::default();
         assert_eq!(unplanned.effective_max_output_tokens(), 0);
-        let limited = unplanned.clone_with_output_limit(1);
+        let limited = unplanned.with_output_limit(1);
         assert_eq!(limited.max_output_tokens, 0);
         assert!(limited.output_token_ids.is_none());
     }

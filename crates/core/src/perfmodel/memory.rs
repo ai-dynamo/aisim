@@ -18,7 +18,7 @@
 //! fallback, AND the tolerance margin -- lives in
 //! `aisim.sdk.memory.estimate_kv_cache`. The Rust side:
 //!
-//! 1. crosses into Python once (`with_gil → import → call estimate_kv_cache →
+//! 1. crosses into Python once (`attach → import → call estimate_kv_cache →
 //!    extract dict`), forwarding `tolerance_fraction` through;
 //! 2. rebuilds a [`KvCacheEstimate`] from that dict (including
 //!    `tolerance_adjusted`), with no math of its own.
@@ -243,7 +243,7 @@ pub fn estimate_kv_cache(
 
 /// Cross into Python once to compute the complete estimate.
 ///
-/// Mirrors the `AicEngineBuilder` → `compile_engine` crossing: `with_gil →
+/// Mirrors the `AicEngineBuilder` → `compile_engine` crossing: `attach →
 /// import aisim.sdk.memory → call estimate_kv_cache(...) → extract
 /// the returned dict`. `tolerance_fraction` is forwarded; the Python fn applies
 /// the tolerance and returns `tolerance_adjusted` in the dict.
@@ -256,7 +256,7 @@ fn fetch_python_estimate(
 
     let engine = &req.engine;
 
-    Python::with_gil(|py| -> PyResult<KvCacheEstimate> {
+    Python::attach(|py| -> PyResult<KvCacheEstimate> {
         let engine_mod = py.import("aisim.sdk.memory")?;
         let kwargs = estimate_kwargs(py, req)?;
         if engine.extra.contains_key("fpm_profile") {
@@ -328,6 +328,12 @@ fn estimate_kwargs<'py>(
     kwargs.set_item("moe_tp_size", parallel.moe_tp_size)?;
     kwargs.set_item("moe_ep_size", parallel.moe_ep_size)?;
     kwargs.set_item("cp_size", parallel.cp_size.unwrap_or(1))?;
+    if let Some(dcp_size) = parallel.dcp_size {
+        kwargs.set_item("dcp_size", dcp_size)?;
+    }
+    if let Some(block_size) = engine.kv_block_size {
+        kwargs.set_item("scheduler_block_size", block_size)?;
+    }
     kwargs.set_item(
         "fpm_profile",
         engine.extra.get("fpm_profile").map(String::as_str),
@@ -583,7 +589,7 @@ mod tests {
     fn profile_memory_preserves_exact_quantization_and_rejects_wire_conflicts() {
         use crate::DataType;
 
-        pyo3::prepare_freethreaded_python();
+        pyo3::Python::initialize();
         for (gemm_mode, weight_dtype, moe_mode, moe_dtype) in [
             ("fp8_block", DataType::Fp8Block, "nvfp4", DataType::Nvfp4),
             ("int8_wo", DataType::Int8, "nvfp4", DataType::Nvfp4),
@@ -641,8 +647,8 @@ mod tests {
         use pyo3::prelude::*;
         use pyo3::types::{PyDict, PyDictMethods};
 
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
             let out = PyDict::new(py);
             out.set_item("total_kv_size_tokens", py.None()).unwrap();
             let error = estimate_from_dict(out.as_any()).unwrap_err();
@@ -656,14 +662,16 @@ mod tests {
         use pyo3::prelude::*;
         use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
 
-        pyo3::prepare_freethreaded_python();
+        pyo3::Python::initialize();
         let mut req = python_forwarding_request();
         req.engine.extra.insert(
             "fpm_profile".into(),
             serde_json::json!({"model": "test-model"}).to_string(),
         );
-        Python::with_gil(|py| -> PyResult<()> {
+        Python::attach(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
+            assert!(!kwargs.contains("dcp_size")?);
+            assert!(!kwargs.contains("scheduler_block_size")?);
             assert_eq!(
                 kwargs
                     .get_item("fpm_profile")?
@@ -677,6 +685,19 @@ mod tests {
                     .expect("reservation kwarg must be present")
                     .extract::<u64>()?,
                 req.cuda_graph_reserved_bytes
+            );
+
+            req.engine.parallel.tp_size = 4;
+            req.engine.parallel.dcp_size = Some(2);
+            req.engine.kv_block_size = Some(64);
+            let explicit = estimate_kwargs(py, &req)?;
+            assert_eq!(explicit.get_item("dcp_size")?.unwrap().extract::<u32>()?, 2);
+            assert_eq!(
+                explicit
+                    .get_item("scheduler_block_size")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                64
             );
 
             let breakdown = PyDict::new(py);

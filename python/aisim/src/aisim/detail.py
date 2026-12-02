@@ -47,15 +47,17 @@ def parse_detail_sections(value: str) -> tuple[str, ...]:
     return tuple(section for section in DETAIL_SECTIONS if section in tokens or "all" in tokens)
 
 
+# Diagnostics and details have their own sections; per-request rows and telemetry have their own files.
+_NOT_SUMMARY = frozenset(
+    {"memory_diagnostics", "power_diagnostics", "performance_diagnostics", "details", "telemetry", "per_request"}
+)
+
+
 def prediction_summary(native: dict[str, Any]) -> dict[str, Any]:
     summary = native.get("summary", native)
     if not isinstance(summary, dict):
         raise ValueError("prediction summary must be a mapping")
-    return {
-        key: value
-        for key, value in summary.items()
-        if key not in {"memory_diagnostics", "power_diagnostics", "performance_diagnostics", "details", "telemetry"}
-    }
+    return {key: value for key, value in summary.items() if key not in _NOT_SUMMARY}
 
 
 def _normalize_energy_publication(diagnostics: dict[str, Any]) -> dict[str, Any]:
@@ -193,7 +195,10 @@ def _validate_performance_diagnostics(record: dict[str, Any]) -> None:
         for i, rank in enumerate(value["ranks"]):
             rp = f"{path}.ranks[{i}]"
             durations = {"prefill_ms", "decode_ms", "decode_baseline_ms", "marginal_decode_ms"}
-            fields(rank, rp, {"rank", "latency_ms", "queries"} | durations)
+            energies = {"prefill_energy_wms", "decode_energy_wms"}
+            fields(rank, rp, {"rank", "latency_ms", "queries"} | durations, energies)
+            for key in energies & rank.keys():
+                number(rank[key], f"{rp}.{key}")
             require(type(rank["rank"]) is int and rank["rank"] >= 0, f"{rp}.rank", "a nonnegative integer")
             number(rank["latency_ms"], f"{rp}.latency_ms")
             for key in durations:

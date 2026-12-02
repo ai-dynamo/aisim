@@ -737,6 +737,10 @@ def test_nightly_accuracy_is_independent_from_release_staging_and_keeps_preview_
     assert shards["strategy"] == {"fail-fast": "false", "max-parallel": "4", "matrix": {"shard": ["0", "1", "2", "3"]}}
     assert "continue-on-error" not in shards
     predictor = next(step for step in shards["steps"] if step.get("name") == "Run both predictors for this shard")
+    prepare_op_data = next(step for step in shards["steps"] if step.get("id") == "op_latency")
+    assert shards["steps"].index(prepare_op_data) < shards["steps"].index(predictor)
+    assert prepare_op_data["env"]["AISIM_DATA_OFFLINE"] == "1"
+    assert predictor["env"]["AISIM_E2E_SYSTEMS_ROOT"] == "${{ steps.op_latency.outputs.systems_root }}"
     assert '--shard-index "${SHARD_INDEX}" --shard-count 4' in predictor["run"]
     assert "--workers 2" in predictor["run"]
     assert any(step.get("run", "").startswith("test -s ") for step in shards["steps"])
@@ -1334,17 +1338,73 @@ def test_predictor_layout_rejects_multiple_baseline_apis(adapters):
         campaign.predictor_module_names(files)
 
 
+@pytest.mark.parametrize("systems_root", [None, "", "composed"])
+def test_point_mode_applies_systems_root_before_prediction(tmp_path, monkeypatch, systems_root):
+    pytest.importorskip("aisim._runtime")
+    pytest.importorskip("aisim_core.sdk.perf_database")
+    original_root = tmp_path / "original"
+    original_root.mkdir()
+    composed_root = tmp_path / "composed"
+    composed_root.mkdir()
+    if systems_root is None:
+        monkeypatch.delenv("AISIM_E2E_SYSTEMS_ROOT", raising=False)
+    else:
+        monkeypatch.setenv("AISIM_E2E_SYSTEMS_ROOT", str(composed_root) if systems_root else "")
+
+    # Point mode redirects native stdout/stderr descriptors. Isolate that in a
+    # child process while exercising the installed database's real path setter.
+    program = """
+import os
+import sys
+from aisim_core.sdk import perf_database
+from scripts.e2e_accuracy import run_e2e_accuracy as campaign
+
+original_root = sys.argv[1]
+systems_root = os.environ.get("AISIM_E2E_SYSTEMS_ROOT")
+perf_database.set_systems_paths([original_root])
+set_paths = perf_database.set_systems_paths
+calls = []
+
+def record_paths(paths):
+    calls.append(paths)
+    set_paths(paths)
+
+def predict(point):
+    assert point == {"id": "test-point"}
+    assert calls == ([[systems_root]] if systems_root else [])
+    assert perf_database.get_systems_paths() == [systems_root or original_root]
+    print("private predictor diagnostics")
+    return {"id": point["id"], "outcome": "success"}
+
+perf_database.set_systems_paths = record_paths
+campaign.predict_point = predict
+sys.argv = ["run_e2e_accuracy.py", "point"]
+campaign.main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(original_root)],
+        cwd=ROOT,
+        input=json.dumps({"id": "test-point"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == campaign.encoded({"id": "test-point", "outcome": "success"}).decode()
+    assert result.stderr == ""
+
+
 @pytest.mark.parametrize(
     "api,adapter_name",
     [
         ("aisim.legacy_cli.api", "aisim.sdk.config_adapter"),
+        ("aisimulate.legacy_cli.api", "aisimulate.sdk.config_adapter"),
         ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter"),
     ],
 )
 def test_predict_point_calls_selected_api_and_adapter(monkeypatch, api, adapter_name):
     files = [api.replace(".", "/") + ".py", adapter_name.replace(".", "/") + "/__init__.py"]
     monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    monkeypatch.setitem(sys.modules, "aisim.runner", SimpleNamespace(EngineReplayRunnerFactory=object))
+    application = "aisim" if api.startswith("aisim.") else "aisimulate"
     calls = []
     request = SimpleNamespace(
         topology=SimpleNamespace(kind="agg", worker=SimpleNamespace(replicas=1, gpus_per_replica=0))
@@ -1363,12 +1423,20 @@ def test_predict_point_calls_selected_api_and_adapter(monkeypatch, api, adapter_
         raise ValueError("test baseline failure")
 
     modules = {
+        application + ".runner": SimpleNamespace(EngineReplayRunnerFactory=object),
         api: SimpleNamespace(cli_estimate=estimate),
         adapter_name: SimpleNamespace(
             InferenceXSource=lambda **values: values, adapt_config=adapt, to_cli_estimate_kwargs=kwargs
         ),
     }
-    monkeypatch.setattr(campaign.importlib, "import_module", modules.__getitem__)
+    original_import = campaign.importlib.import_module
+
+    def import_evaluated_wheel(name, *args, **kwargs):
+        if application == "aisimulate" and name == "aisim.runner":
+            raise ModuleNotFoundError("canonical namespace absent from historical wheel", name="aisim")
+        return modules[name] if name in modules else original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(campaign.importlib, "import_module", import_evaluated_wheel)
     result = campaign.predict_point({"id": "point", "config": {}, "benchmark": {}})
     assert result["outcome"] == "baseline_failed"
     assert calls == [("adapt", {"config": {}, "benchmark": {}}), ("estimate", {"test_input": 42})]
@@ -1423,7 +1491,12 @@ def test_campaign_does_not_infer_measured_output_from_total(monkeypatch, output)
             to_cli_estimate_kwargs=lambda _: {},
         ),
     }
-    monkeypatch.setattr(campaign.importlib, "import_module", modules.__getitem__)
+    original_import = campaign.importlib.import_module
+    monkeypatch.setattr(
+        campaign.importlib,
+        "import_module",
+        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
+    )
     monkeypatch.setattr(campaign, "replay_spec", lambda *_: None)
     config = dict(
         id=1,
@@ -1530,7 +1603,7 @@ def source_config_adapter(monkeypatch):
     # Pages installs only its pinned Python dependencies, not an AISim wheel.
     # The adapter/replay contracts are pure Python; the runner is stubbed below.
     existing_modules = set(sys.modules)
-    monkeypatch.syspath_prepend(str(ROOT / "python" / "aisimulate" / "src"))
+    monkeypatch.syspath_prepend(str(ROOT / "python" / "aisim" / "src"))
     try:
         from aisim.sdk import config_adapter
 
@@ -1539,7 +1612,7 @@ def source_config_adapter(monkeypatch):
         # Do not make later Pages tests mistake source imports for an installed
         # wheel with a native runtime, after monkeypatch restores sys.path.
         for name in set(sys.modules) - existing_modules:
-            if name.split(".")[0] in {"aisimulate", "aisim_core"}:
+            if name.split(".")[0] in {"aisim", "aisimulate", "aisim_core", "aisimulate_core"}:
                 sys.modules.pop(name, None)
 
 
@@ -1600,7 +1673,12 @@ def test_ep_prediction_preserves_physical_gpus_through_publication(
     }
     files = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
     monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    monkeypatch.setattr(campaign.importlib, "import_module", modules.__getitem__)
+    original_import = campaign.importlib.import_module
+    monkeypatch.setattr(
+        campaign.importlib,
+        "import_module",
+        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
+    )
     result = campaign.predict_point(point)
     row = result["row"]
     assert row["silicon_github_run_id"] == "28196140241"
@@ -1686,7 +1764,12 @@ def test_old_wheel_incorrect_topology_cannot_publish(monkeypatch, dp_attention):
     }
     files = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
     monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    monkeypatch.setattr(campaign.importlib, "import_module", modules.__getitem__)
+    original_import = campaign.importlib.import_module
+    monkeypatch.setattr(
+        campaign.importlib,
+        "import_module",
+        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
+    )
     monkeypatch.setitem(sys.modules, "aisim.runner", SimpleNamespace(EngineReplayRunnerFactory=object))
     assert campaign.predict_point(point) == {
         "id": "ep-point",

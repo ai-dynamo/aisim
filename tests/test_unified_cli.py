@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import csv
-import io
 import json
 import math
+import os
+import threading
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,6 @@ from aisim.output import (
     format_prediction_stdout,
     prepare_output_directory,
     write_prediction_report,
-    write_prediction_stdout,
     write_telemetry,
 )
 from aisim.output_adapter import OUTPUT_ADAPTER_API_VERSION, resolve_output_adapters
@@ -205,7 +205,9 @@ class _Factory:
         self.runner = runner
 
     def capabilities(self):
-        return RunnerCapabilities(supported_backend_topologies=(("vllm", "agg"), ("trtllm", "agg")))
+        return RunnerCapabilities(
+            supported_backend_topologies=(("vllm", "agg"), ("trtllm", "agg")), supports_telemetry=True
+        )
 
     def create(self, worker_id: int):
         del worker_id
@@ -547,23 +549,45 @@ def test_predict_telemetry_custom_interval_and_sdk_retention():
     assert result.native["telemetry"] == _telemetry_payload()
 
 
-def test_flat_native_telemetry_stays_out_of_summary_and_stdout():
+def test_flat_native_telemetry_and_rows_stay_out_of_summary_and_stdout():
     class FlatTelemetryRunner(_Runner):
         def run(self, *args, **kwargs):
             report = super().run(*args, **kwargs)
-            report.metadata["native_report"] = {**report.metrics, "telemetry": _telemetry_payload()}
+            native = {**report.metrics, "telemetry": _telemetry_payload(), "per_request": [{"request_id": "r0"}]}
+            report.metadata["native_report"] = native
             return report
 
     result = run_prediction(
         _prediction_config(),
         stack="engine",
         runner_factory=_Factory(FlatTelemetryRunner()),
-        output_requirements=ReplayOutputRequirements(capture_telemetry=True),
+        output_requirements=ReplayOutputRequirements(capture_telemetry=True, capture_per_request=True),
     )
     assert result.native["telemetry"] == _telemetry_payload()
+    assert result.native["per_request"] == [{"request_id": "r0"}]
     assert "telemetry" not in result.summary
+    assert "per_request" not in result.summary
     assert "summary" not in result.native  # Flat native reports remain flat.
     assert "telemetry" not in json.loads(format_prediction_stdout(result.summary, "json"))
+
+
+def test_run_prediction_refuses_telemetry_before_creating_a_runner_without_it():
+    class NoTelemetryFactory(_Factory):
+        def capabilities(self):
+            return RunnerCapabilities(supported_backend_topologies=(("vllm", "agg"), ("trtllm", "agg")))
+
+        def create(self, worker_id: int):
+            raise AssertionError("the runner must not be created")
+
+    factory = NoTelemetryFactory(_Runner())
+    with pytest.raises(ValueError, match="runner does not support replay telemetry"):
+        run_prediction(
+            _prediction_config(),
+            stack="engine",
+            runner_factory=factory,
+            output_requirements=ReplayOutputRequirements(capture_telemetry=True),
+        )
+    assert run_prediction(_prediction_config(), stack="engine", runner_factory=_Factory(_Runner())).summary
 
 
 @pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
@@ -1459,13 +1483,17 @@ def test_engine_stack_rejects_explicit_unavailable_component(tmp_path, monkeypat
     assert "engine.router" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("sla_field", "bound"), [("ttft_ms", 800.0), ("itl_ms", 30.0)])
+@pytest.mark.parametrize("input_suffix", [".yaml", ".json"])
+@pytest.mark.parametrize(
+    ("sla_field", "bound"), [("ttft_ms", 800.0), ("itl_ms", 30.0), ("ttft_ms", 1e-7), ("e2e_ms", 1e21)]
+)
 def test_partial_sla_recommendation_yaml_round_trips_into_predict(
-    tmp_path, monkeypatch, capsys, sla_field: str, bound: float
+    tmp_path, monkeypatch, capsys, sla_field: str, bound: float, input_suffix: str
 ) -> None:
-    config_path = tmp_path / "recommendation.yaml"
+    config_path = tmp_path / f"recommendation{input_suffix}"
+    serialize = json.dumps if input_suffix == ".json" else yaml.safe_dump
     config_path.write_text(
-        yaml.safe_dump(
+        serialize(
             {
                 "engine": {
                     "mode": "aggregated",
@@ -2094,6 +2122,316 @@ def test_overwrite_only_removes_known_outputs(tmp_path) -> None:
     assert not list(root.glob("telemetry-*.jsonl"))
     assert (root / "telemetry-notes.txt").read_text() == "keep"
     assert not (recommendations / "0001.yaml").exists()
+
+
+def _runtime_report(root, status, **extra):
+    (root / "resource-runtime.json").write_text(json.dumps({"schema_version": 1, "status": status, **extra}))
+
+
+def test_prepare_output_directory_accepts_missing_and_empty_directories(tmp_path) -> None:
+    missing = tmp_path / "missing"
+    assert prepare_output_directory(missing, overwrite=False) == missing
+    assert missing.is_dir()
+    assert prepare_output_directory(missing, overwrite=False) == missing
+
+
+@pytest.mark.parametrize("status", ["failed", "resource_limited", "timed_out", "cancelled"])
+def test_failed_run_leftovers_are_reused_without_overwrite(tmp_path, capsys, status) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "fpm-coverage.json").write_text("{}")
+    (root / "resource-plan.json").write_text("{}")
+    (root / "execution-events.jsonl").write_text("{}\n")
+    (root / "recommendations").mkdir()
+    _runtime_report(root, status)
+
+    assert prepare_output_directory(root, overwrite=False) == root
+
+    assert root.is_dir()
+    assert not any(root.iterdir())
+    assert "removed diagnostics left by a failed run" in capsys.readouterr().err
+
+
+def test_lone_events_file_is_never_removed(tmp_path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "execution-events.jsonl").write_text("user data\n")
+
+    with pytest.raises(ValueError, match="without a runtime report that records a failed run"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert (root / "execution-events.jsonl").read_text() == "user data\n"
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        json.dumps({"status": "failed"}),
+        json.dumps({"schema_version": 2, "status": "failed"}),
+        json.dumps({"schema_version": 1}),
+        json.dumps({"schema_version": 1, "status": "running"}),
+        json.dumps({"schema_version": 1, "status": "exploded"}),
+        json.dumps({"schema_version": 1, "status": None}),
+        json.dumps({"schema_version": True, "status": "failed"}),
+        json.dumps({"schema_version": 1.0, "status": "failed"}),
+        json.dumps({"schema_version": 1, "status": []}),
+        json.dumps({"schema_version": 1, "status": {}}),
+    ],
+    ids=[
+        "empty",
+        "unparsable",
+        "not-object",
+        "no-fields",
+        "no-schema",
+        "other-schema",
+        "missing-status",
+        "running",
+        "unknown",
+        "null-status",
+        "bool-schema",
+        "float-schema",
+        "list-status",
+        "dict-status",
+    ],
+)
+def test_ambiguous_runtime_reports_preserve_the_directory(tmp_path, report) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "execution-events.jsonl").write_text("{}\n")
+    (root / "resource-runtime.json").write_text(report)
+
+    with pytest.raises(ValueError, match="not empty"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert (root / "execution-events.jsonl").exists()
+    assert (root / "resource-runtime.json").read_text() == report
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+@pytest.mark.timeout(30)
+def test_fifo_runtime_report_is_refused_without_blocking(tmp_path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "execution-events.jsonl").write_text("{}\n")
+    os.mkfifo(root / "resource-runtime.json")
+    result: dict[str, object] = {}
+
+    def prepare() -> None:
+        try:
+            prepare_output_directory(root, overwrite=False)
+        except ValueError as exc:
+            result["error"] = str(exc)
+
+    worker = threading.Thread(target=prepare, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive(), "preparation blocked on a FIFO runtime report"
+    assert "not empty" in str(result.get("error"))
+    assert sorted(entry.name for entry in root.iterdir()) == ["execution-events.jsonl", "resource-runtime.json"]
+
+
+def test_prediction_rollback_keeps_a_file_another_writer_put_in_place(tmp_path, monkeypatch) -> None:
+    from aisim import output as output_module
+
+    root = tmp_path / "out"
+    root.mkdir()
+
+    def replace_then_fail(output, value, newline):
+        # Another writer swaps in its own report while this call is serializing.
+        (root / "prediction.json").unlink()
+        (root / "prediction.json").write_text("replacement\n")
+        raise RuntimeError("serialization failed")
+
+    monkeypatch.setattr(output_module, "_write_with_compact_rows", replace_then_fail)
+    with pytest.raises(RuntimeError, match="serialization failed"):
+        output_module.write_prediction_report(root, {"a": 1}, exclusive=True)
+    assert (root / "prediction.json").read_text() == "replacement\n"
+
+
+def test_symlinked_diagnostic_is_named_as_the_refusal_reason(tmp_path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "resource-runtime.json").write_text(json.dumps({"schema_version": 1, "status": "failed"}))
+    (tmp_path / "elsewhere.jsonl").write_text("{}\n")
+    (root / "execution-events.jsonl").symlink_to(tmp_path / "elsewhere.jsonl")
+
+    with pytest.raises(ValueError, match=r"not regular files \(execution-events.jsonl\)"):
+        prepare_output_directory(root, overwrite=False)
+    assert (root / "execution-events.jsonl").is_symlink()
+    assert (root / "resource-runtime.json").exists()
+
+
+def test_recommendation_yaml_failure_keeps_the_existing_file(tmp_path) -> None:
+    from aisim import output as output_module
+
+    root = tmp_path / "out"
+    (root / "recommendations").mkdir(parents=True)
+    existing = root / "recommendations" / "0001.yaml"
+    existing.write_text("previous: true\n")
+
+    with pytest.raises(yaml.representer.RepresenterError):
+        output_module.write_recommendations(root, [{"bad": object()}])
+    assert existing.read_text() == "previous: true\n"
+
+
+def test_telemetry_rollback_keeps_a_file_another_writer_put_in_place(tmp_path, monkeypatch) -> None:
+    from aisim import output as output_module
+
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "telemetry-samples.jsonl").write_text("theirs\n")
+    real_open = output_module._open_result
+
+    def open_then_replace(path, *, exclusive):
+        handle = real_open(path, exclusive=exclusive)
+        if path.name == "telemetry-requests.jsonl":
+            # Another writer swaps in its own requests file after this call created one.
+            path.unlink()
+            path.write_text("replacement\n")
+        return handle
+
+    monkeypatch.setattr(output_module, "_open_result", open_then_replace)
+    telemetry = {"requests": [{"a": 1}], "samples": [{"b": 2}], "lifecycle": []}
+    with pytest.raises(ValueError, match="appeared after the output directory was prepared"):
+        output_module.write_telemetry(root, telemetry, exclusive=True)
+    assert (root / "telemetry-requests.jsonl").read_text() == "replacement\n"
+    assert (root / "telemetry-samples.jsonl").read_text() == "theirs\n"
+
+
+@pytest.mark.parametrize("link", ["resource-runtime.json", "execution-events.jsonl", "recommendations"])
+def test_symlinked_leftovers_preserve_the_directory(tmp_path, link) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "execution-events.jsonl").write_text("{}\n")
+    _runtime_report(root, "failed")
+    target = outside / link
+    if link == "recommendations":
+        target.mkdir()
+    else:
+        (root / link).replace(target)
+    (root / link).symlink_to(target, target_is_directory=link == "recommendations")
+
+    with pytest.raises(ValueError, match="not empty"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert (root / link).is_symlink()
+    assert target.exists()
+
+
+@pytest.mark.parametrize(
+    "result",
+    ["prediction.json", "recommendation.json", "recommendation.csv", "report.html", "requests.jsonl"],
+)
+def test_finished_run_results_are_refused_without_overwrite(tmp_path, result) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    _runtime_report(root, "failed")
+    (root / result).write_text("old")
+
+    with pytest.raises(ValueError, match="results from an earlier AISim run that ended with status 'failed'"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert (root / result).read_text() == "old"
+    assert (root / "resource-runtime.json").exists()
+
+
+def test_completed_runtime_or_numbered_recommendations_are_refused(tmp_path) -> None:
+    completed = tmp_path / "completed"
+    completed.mkdir()
+    _runtime_report(completed, "completed")
+    (completed / "resource-plan.json").write_text("{}")
+    with pytest.raises(ValueError, match="results from a finished AISim run"):
+        prepare_output_directory(completed, overwrite=False)
+    assert (completed / "resource-plan.json").exists()
+
+    numbered = tmp_path / "numbered"
+    (numbered / "recommendations").mkdir(parents=True)
+    (numbered / "recommendations" / "0001.yaml").write_text("old")
+    _runtime_report(numbered, "failed")
+    with pytest.raises(ValueError, match="results from an earlier AISim run"):
+        prepare_output_directory(numbered, overwrite=False)
+    assert (numbered / "recommendations" / "0001.yaml").exists()
+
+
+def test_unknown_files_are_refused_and_named(tmp_path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    _runtime_report(root, "failed")
+    (root / "notes.txt").write_text("keep")
+
+    with pytest.raises(ValueError, match=r"files AISim did not write \(notes\.txt\)"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert (root / "notes.txt").read_text() == "keep"
+    assert (root / "resource-runtime.json").exists()
+
+
+def test_change_between_inspection_and_cleanup_stops_removal(tmp_path, monkeypatch) -> None:
+    import aisim.output as output_module
+
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "execution-events.jsonl").write_text("{}\n")
+    _runtime_report(root, "failed")
+    inspect = output_module._unfinished_run_leftovers
+
+    def inspect_then_finish_elsewhere(directory):
+        leftovers = inspect(directory)
+        # Another process completes a run in the same directory before cleanup starts.
+        _runtime_report(directory, "completed", padding="x" * 64)
+        (directory / "execution-events.jsonl").write_text("{}\n{}\n")
+        return leftovers
+
+    monkeypatch.setattr(output_module, "_unfinished_run_leftovers", inspect_then_finish_elsewhere)
+
+    with pytest.raises(ValueError, match="changed while AISim was preparing it"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert json.loads((root / "resource-runtime.json").read_text())["status"] == "completed"
+    assert (root / "execution-events.jsonl").read_text() == "{}\n{}\n"
+
+
+def test_result_appearing_after_cleanup_is_refused(tmp_path, monkeypatch) -> None:
+    import aisim.output as output_module
+
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "execution-events.jsonl").write_text("{}\n")
+    _runtime_report(root, "failed")
+    clear = output_module._clear_unfinished_run
+
+    def clear_then_publish(directory, leftovers):
+        (directory / "prediction.json").write_text("someone else's result")
+        clear(directory, leftovers)
+
+    monkeypatch.setattr(output_module, "_clear_unfinished_run", clear_then_publish)
+
+    with pytest.raises(ValueError, match="changed while AISim was preparing it"):
+        prepare_output_directory(root, overwrite=False)
+
+    assert (root / "prediction.json").read_text() == "someone else's result"
+
+
+def test_result_writers_refuse_to_replace_files_that_appeared(tmp_path) -> None:
+    from aisim.output import write_prediction_report, write_requests
+
+    root = prepare_output_directory(tmp_path / "out", overwrite=False)
+    (root / "prediction.json").write_text("someone else's result")
+    (root / "requests.jsonl").write_text("theirs\n")
+
+    with pytest.raises(ValueError, match="appeared after the output directory was prepared"):
+        write_prediction_report(root, {"summary": {}}, exclusive=True)
+    with pytest.raises(ValueError, match="appeared after the output directory was prepared"):
+        write_requests(root, [{"id": 1}], exclusive=True)
+
+    assert (root / "prediction.json").read_text() == "someone else's result"
+    assert (root / "requests.jsonl").read_text() == "theirs\n"
 
 
 @pytest.mark.parametrize("resource_limited", [0, 1])
@@ -2827,6 +3165,7 @@ def test_invalid_analytical_epd_table_includes_banner():
     assert "AISim analytical EPD" in output
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_recommend_emits_explicit_hybrid_pin_with_native_capacity(tmp_path):
     shape = {"replicas": 1, "tensor": 2, "pipeline": 1, "attention_data": 4, "moe_tensor": 1, "moe_expert": 8}
     config = {
@@ -2981,16 +3320,49 @@ def test_streamed_prediction_outputs_match_one_shot_json(tmp_path, with_details)
     details = {"sections": {"summary": {"metrics": summary}}} if with_details else None
     power = {"energy_j": 3.5}
 
-    # stdout: old path was json.dumps of the payload, compact with sorted keys.
-    stdout = io.StringIO()
-    write_prediction_stdout(stdout, summary, "json", details=details, power_diagnostics=power)
-    payload = {"summary": summary, "power_diagnostics": power, **({"details": details} if details else {})}
-    assert stdout.getvalue() == json.dumps(payload, sort_keys=True, separators=(",", ":"))
-
-    # prediction.json: old path was json.dumps(indent=2, sort_keys=True) + "\n".
+    # prediction.json: the document json.dumps(indent=2, sort_keys=True) wrote; only a row's whitespace differs.
     native = {**summary, "power_diagnostics": power, **({"details": details} if details else {})}
     path = write_prediction_report(tmp_path, native)
-    assert path.read_bytes() == (json.dumps(native, indent=2, sort_keys=True) + "\n").encode()
+    one_shot = json.dumps(native, indent=2, sort_keys=True)
+    assert json.dumps(json.loads(path.read_text()), indent=2, sort_keys=True) == one_shot
+
+
+def test_prediction_report_writes_each_request_row_on_one_compact_line(tmp_path) -> None:
+    rows = [{"uuid": "a\nb", "routing_history": [{"pool": "agg", "queue_wait_ms": 0.0}]}, {"b": math.inf, "a": "é"}]
+    details = {"sections": {"summary": {"metrics": {"per_request": rows[:1]}}}, "empty": {}}
+    path = write_prediction_report(tmp_path, {"z": [{"y": "\n"}], "per_request": rows, "details": details})
+    assert path.read_text() == (
+        "{\n"
+        '  "details": {\n'
+        '    "empty": {},\n'
+        '    "sections": {\n'
+        '      "summary": {\n'
+        '        "metrics": {\n'
+        '          "per_request": [\n'
+        '            {"routing_history":[{"pool":"agg","queue_wait_ms":0.0}],"uuid":"a\\nb"}\n'
+        "          ]\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  },\n"
+        '  "per_request": [\n'
+        '    {"routing_history":[{"pool":"agg","queue_wait_ms":0.0}],"uuid":"a\\nb"},\n'
+        '    {"a":"\\u00e9","b":Infinity}\n'
+        "  ],\n"
+        '  "z": [\n'
+        "    {\n"
+        '      "y": "\\n"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+    )
+
+
+def test_prediction_report_without_request_rows_matches_one_shot_json(tmp_path) -> None:
+    nested = {"per_request": {"not": "rows"}, "y": [1, {"x": "\n"}], "empty": {}, "numbered": {2: "b", 1: "a"}}
+    report = {"completed_requests": 0, "per_request": [], "z": nested}
+    path = write_prediction_report(tmp_path, report)
+    assert path.read_bytes() == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
 
 
 def test_failed_prediction_report_leaves_no_file(tmp_path):
@@ -3004,6 +3376,11 @@ def test_empty_telemetry_streams_are_written_with_zero_counts(tmp_path):
     manifest = write_telemetry(tmp_path, payload)
     assert manifest["record_counts"] == {"requests": 0, "samples": 0, "lifecycle": 0}
     assert all((tmp_path / name).read_text() == "" for name in manifest["artifacts"].values())
+
+
+def test_telemetry_rows_are_compact_json_lines_with_sorted_keys(tmp_path):
+    write_telemetry(tmp_path, {**_telemetry_payload(), "lifecycle": [{"b": 1.5, "a": "x"}, {"c": None}]})
+    assert (tmp_path / "telemetry-lifecycle.jsonl").read_bytes() == b'{"a":"x","b":1.5}\n{"c":null}\n'
 
 
 @pytest.mark.parametrize("invalid", [None, {}, [1], ["bad"]])
@@ -3021,6 +3398,7 @@ def test_failed_telemetry_serialization_removes_partial_artifacts(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("detail", ["memory", "all"])
 @pytest.mark.parametrize("afd_roles", [("aggregated",), ("prefill",), ("decode",), ("prefill", "decode")])
 def test_native_afd_detail_reaches_final_cli_consumer(tmp_path, capsys, detail, afd_roles):

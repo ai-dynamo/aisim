@@ -92,6 +92,12 @@ def _assert_concrete(value: Any, *, path: str = "config") -> None:
             _assert_concrete(child, path=f"{path}[{index}]")
 
 
+def _current_version(hardware: str, backend: str) -> str:
+    from aisim_core.sdk import perf_database
+
+    return perf_database.get_version_slots(hardware, backend)["current"]
+
+
 def _check_documented_candidate_renderer(recommendation_output: Path, tmp_path: Path) -> None:
     guide = (_REPO_ROOT / "docs/sweeper/deployment-generation.md").read_text()
     script = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
@@ -336,6 +342,48 @@ def test_engine_predict_cli_cases(config_path: Path, tmp_path: Path) -> None:
         assert "requested='auto', resolved='absolute'" in result.stderr
 
 
+@pytest.mark.parametrize("suffix", [".yaml", ".json"])
+def test_config_formats_reach_native_recommend_and_predict(tmp_path: Path, suffix: str) -> None:
+    raw = yaml.safe_load((_REPO_ROOT / _CONFIG_ROOT / "recommend/engine/03-preset-off-ttft.yaml").read_text())
+    raw["evaluation"] = {"sla": {"ttft_ms": 1e-7, "itl_ms": 1e-6}}
+    raw["optimization"]["target"] = "throughput"
+    serialize = json.dumps if suffix == ".json" else yaml.safe_dump
+    config = tmp_path / f"input{suffix}"
+    config.write_text(serialize(raw))
+    output = tmp_path / "recommend"
+    result = _run_cli(
+        "recommend",
+        "--config",
+        str(config),
+        "--set",
+        "optimizer.max_trials=1",
+        "--output-dir",
+        str(output),
+        "--format",
+        "json",
+    )
+    assert len(json.loads(result.stdout)) == 1
+    report = json.loads((output / "recommendation.json").read_text())
+    assert len(report["candidates"]) == 1
+    generated = yaml.safe_load((output / "recommendations/0001.yaml").read_text())
+    assert generated["evaluation"]["sla"] == raw["evaluation"]["sla"]
+
+    prediction = tmp_path / f"prediction{suffix}"
+    prediction.write_text(serialize(generated))
+    result = _run_cli(
+        "predict",
+        "--config",
+        str(prediction),
+        "--set",
+        "traffic.stop.requests=2",
+        "--output-dir",
+        str(tmp_path / "predict"),
+        "--format",
+        "json",
+    )
+    assert json.loads(result.stdout)["completed_requests"] == 2
+
+
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
 @pytest.mark.parametrize("trace", ["weka-two-plays.jsonl", "weka-relative.json"])
 def test_agentx_replay_cli_matches_public_python(backend: str, trace: str, tmp_path: Path) -> None:
@@ -359,15 +407,13 @@ def test_agentx_replay_cli_matches_public_python(backend: str, trace: str, tmp_p
     )
     cli_report = json.loads(result.stdout)
     saved = json.loads((output / "prediction.json").read_text())
-    assert cli_report == {key: value for key, value in saved.items() if key != "power_diagnostics"}
+    assert cli_report == {key: value for key, value in saved.items() if key not in {"power_diagnostics", "per_request"}}
     assert saved["power_diagnostics"]["publication_status"] == "unsupported"
     assert cli_report["agentic_qualification"] == "functional_only"
     assert cli_report["agentic_lanes"] == 1
     assert cli_report["completed_requests"] == cli_report["agentic_graph"]["node_count"]
     assert all(row["status"] == "completed" for row in cli_report["agentic_play_outcomes"])
-    assert [json.loads(line) for line in (output / "requests.jsonl").read_text().splitlines()] == cli_report[
-        "per_request"
-    ]
+    assert [json.loads(line) for line in (output / "requests.jsonl").read_text().splitlines()] == saved["per_request"]
 
     runner = EngineReplayRunnerFactory().create(0)
     try:
@@ -384,7 +430,7 @@ def test_agentx_replay_cli_matches_public_python(backend: str, trace: str, tmp_p
         "agentic_play_outcomes",
         "per_request",
     ):
-        assert cli_report[key] == python_report[key], key
+        assert saved[key] == python_report[key], key
 
 
 def test_agentx_replay_cli_table_and_help_identify_qualification(tmp_path: Path) -> None:
@@ -457,7 +503,9 @@ def test_engine_recommend_cli_cases_round_trip(config_path: Path, tmp_path: Path
         if config_path.name == "dynamo-deployment-recommend.yaml":
             assert json.loads(prediction.stdout)["completed_requests"] == 40
             assert raw["engine"]["model"] == "Qwen/Qwen3-32B-FP8"
-            assert raw["engine"]["backend_version"] == "0.24.0"
+            # The example asks for `current`; the recommendation records the version it resolved to.
+            assert requested.engine.backend_version == "current"
+            assert raw["engine"]["backend_version"] == _current_version("h200_sxm", "vllm")
         if config_path.name == "08-heterogeneous-pd.yaml":
             candidate = SweepResult.from_json((output / "recommendation.json").read_text()).selected_candidates[index]
             deployment = prediction_to_replay_spec(concrete).backend_deployment
@@ -479,7 +527,8 @@ def test_engine_recommend_cli_cases_round_trip(config_path: Path, tmp_path: Path
                 assert metrics[key] == pytest.approx(candidate.metrics[key])
         if config_path.name == "07-afd-plus-pd.yaml":
             assert concrete.engine.model == requested.engine.model == "Qwen/Qwen3-30B-A3B"
-            assert concrete.engine.backend_version == requested.engine.backend_version == "0.5.14"
+            assert requested.engine.backend_version == "current"
+            assert concrete.engine.backend_version == _current_version("h200_sxm", "sglang")
             for role in ("prefill", "decode"):
                 assert getattr(concrete.engine.workers, role).type == getattr(requested.engine.workers, role).type
             _assert_native_afd_prediction(
@@ -538,12 +587,15 @@ def test_min_gpus_real_engine_ranks_and_round_trips(load_type: str, tmp_path: Pa
     result = SweepResult.from_json((output / "recommendation.json").read_text())
     counts = [candidate.used_gpus for candidate in result.selected_candidates]
     assert counts == sorted(counts)
-    assert set(counts) == {1, 2}
+    assert set(counts) <= {1, 2}
     candidate = result.selected_candidates[0]
     assert candidate.used_gpus == 1
     assert candidate.score == -1
     assert all(c.metrics["mean_e2e_latency_ms"] <= 100 for c in result.selected_candidates)
-    assert {row.used_gpus for row in result.candidates} == {1, 2}
+    # min_gpus tries the smallest shapes first and stops suggesting larger ones once
+    # 1 GPU qualifies, so 2-GPU shapes run only if suggested in the same round.
+    assert 1 in {row.used_gpus for row in result.candidates}
+    assert {row.used_gpus for row in result.candidates} <= {1, 2}
     if load_type != "concurrency":
         assert all(c.metrics["goodput_request_throughput_rps"] >= 5 for c in result.selected_candidates)
     selected_path = sorted((output / "recommendations").glob("*.yaml"))[0]

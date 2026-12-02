@@ -76,7 +76,10 @@ pub struct Request {
     pub tokens: Vec<u32>,
     /// Requested output length.
     pub max_output_tokens: usize,
-    /// Optional exact output IDs. Its length overrides `max_output_tokens`.
+    /// Optional exact output IDs. Generation stops at its length, which
+    /// overrides `max_output_tokens`. The SGLang scheduler still budgets
+    /// admission and retraction from a larger `max_output_tokens`, as SGLang
+    /// reserves room for the requested `max_new_tokens`.
     /// When absent, each output token is derived from `request_id` and its
     /// output position, so reusing a request ID reproduces the same stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,14 +239,39 @@ pub enum KvEventTier {
     /// Device (G1) KV cache. Omitted from serialized events.
     #[default]
     Device,
-    /// The native G2 host cache reachable by the publishing rank: its private
-    /// `dp_rank_local` cache or a `cluster_shared` pool.
+    /// Host memory. In the worker domain, the native G2 host cache reachable
+    /// by the publishing rank: its private `dp_rank_local` cache or a
+    /// `cluster_shared` pool. In the cache-owner domain, the rank's
+    /// KVCR-owned memory (`kvcr.local_g2`).
     HostPinned,
+    /// The rank's KVCR-owned disk cache (`kvcr.g3`), in the cache-owner domain.
+    Disk,
 }
 
 impl KvEventTier {
     fn is_device(&self) -> bool {
         *self == Self::Device
+    }
+}
+
+/// Who owns the cache whose residency a [`KvEvent`] describes, apart from
+/// its [`KvEventTier`]: Dynamo's `ResidencyDomain`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvEventDomain {
+    /// The engine worker's own cache: G1 or its G2. Omitted from serialized
+    /// events.
+    #[default]
+    Worker,
+    /// A cache owner beside the worker, which serves the publishing rank and
+    /// its peers on its own: the rank's KVCR store (`kvcr.local_g2`,
+    /// `kvcr.g3`).
+    CacheOwner,
+}
+
+impl KvEventDomain {
+    fn is_worker(&self) -> bool {
+        *self == Self::Worker
     }
 }
 
@@ -259,6 +287,9 @@ pub struct KvEvent {
     /// Residency tier; absent means [`KvEventTier::Device`].
     #[serde(default, skip_serializing_if = "KvEventTier::is_device")]
     pub tier: KvEventTier,
+    /// Residency domain; absent means [`KvEventDomain::Worker`].
+    #[serde(default, skip_serializing_if = "KvEventDomain::is_worker")]
+    pub domain: KvEventDomain,
 }
 
 /// First-admission provenance for prompt tokens reused across cache tiers.
@@ -363,6 +394,9 @@ pub struct Metrics {
     pub kv_cache_used_bytes: Option<u64>,
     /// Physical grouped-cache capacity; absent for the legacy linear pool.
     pub kv_cache_capacity_bytes: Option<u64>,
+    /// Cached grouped-cache bytes that no request holds; present only with
+    /// grouped prefix caching.
+    pub kv_cache_cached_bytes: Option<u64>,
     /// Byte occupancy for grouped caches; otherwise `active_blocks / total_blocks`.
     pub cache_usage: f64,
     /// Physical resident fraction. This includes inactive reusable vLLM blocks
@@ -378,6 +412,13 @@ pub struct Metrics {
     /// Total SGLang prefill tokens considered by the most recently completed
     /// pass. Backends without an equivalent pass-local metric report zero.
     pub sglang_cache_total_tokens: u64,
+    /// SGLang full-pool token usage,
+    /// `(total - (available + evictable)) / total`, in tokens and unrounded.
+    /// This is the full-pool term of SGLang's `sglang:token_usage` and equals
+    /// `sglang:full_token_usage`. Unlike `cache_usage`, evictable radix-cache
+    /// tokens count as free. SWA and Mamba pools are not included. Other
+    /// backends report zero.
+    pub sglang_token_usage: f64,
 }
 
 /// Per-pass scheduling statistics.
@@ -527,6 +568,7 @@ pub struct PassCompletionEffects {
 #[doc(hidden)]
 pub struct PendingPass {
     pub(crate) started_at_ms: f64,
+    pub(crate) end_without_selection_ms: Option<f64>,
     pub(crate) effects: PassCompletionEffects,
 }
 

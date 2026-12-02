@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub(crate) fn systems_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/aisim/src/aisim_core/systems")
+    crate::test_systems::path("")
 }
 
 pub(crate) const TEST_MODEL: &str = "MiniMaxAI/MiniMax-M2.5";
@@ -2443,6 +2443,46 @@ fn canonical_detailed_estimate_reports_operation_graph_ranks() {
 }
 
 #[test]
+fn rank_energy_evidence_serde_round_trip() {
+    let legacy = serde_json::json!({
+        "rank": 0, "latency_ms": 1.0, "prefill_ms": 1.0, "decode_ms": null,
+        "decode_baseline_ms": null, "marginal_decode_ms": null, "queries": [],
+    });
+    let restored: crate::FpmRankEstimate = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(restored.prefill_energy_wms, None);
+    assert_eq!(restored.decode_energy_wms, None);
+    assert_eq!(serde_json::to_value(&restored).unwrap(), legacy);
+
+    for (prefill, decode) in [
+        (None, None),
+        (Some(0.0), None),
+        (None, Some(0.0)),
+        (Some(1250.5), Some(62.5)),
+    ] {
+        let rank = crate::FpmRankEstimate {
+            prefill_energy_wms: prefill,
+            decode_energy_wms: decode,
+            ..restored.clone()
+        };
+        let mut expected = legacy.clone();
+        for (field, energy) in [
+            ("prefill_energy_wms", prefill),
+            ("decode_energy_wms", decode),
+        ] {
+            if let Some(energy) = energy {
+                expected[field] = serde_json::json!(energy);
+            }
+        }
+        let serialized = serde_json::to_value(&rank).unwrap();
+        assert_eq!(serialized, expected);
+        assert_eq!(
+            serde_json::from_value::<crate::FpmRankEstimate>(serialized).unwrap(),
+            rank
+        );
+    }
+}
+
+#[test]
 fn canonical_static_phase_diagnostics_are_available_only_for_native_models() {
     let model = native_model(ForwardPassPerfOptions::default());
     let engine = model.native_engine().unwrap();
@@ -2558,6 +2598,28 @@ fn learned_model_predicts_from_artifact_json() {
         ForwardPassRegressionWorkloadKind::PureDecode
     );
     assert!(stores[0].ready);
+}
+
+#[test]
+fn directly_loaded_mtp_learned_artifact_rejects_draft_length_scaling() {
+    // `from_learned` carries no configuration, so the guard must read the
+    // artifact's recorded depth: an MTP forest already measures the round.
+    let mut value: serde_json::Value =
+        serde_json::from_str(&learned_decode_artifact_json()).unwrap();
+    value["metadata"]["nextn"] = 3.into();
+    let model = ForwardPassPerfModel::from_learned(&value.to_string(), Default::default()).unwrap();
+    let query = [decode_fpm(2, 1000, 0.0)];
+    assert!(
+        model
+            .estimate_forward_pass_time_ms(&query)
+            .unwrap()
+            .is_some()
+    );
+    let error = model
+        .estimate_speculative_forward_pass_time_ms(&query, 3)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("requires an ordinary STP FPM"), "{error}");
 }
 
 #[test]
@@ -3258,6 +3320,62 @@ fn canonical_learned_fixture(path: &std::path::Path) -> crate::ForwardPassPerfMo
     config.estimator_config.fpm_learned.artifact_path = Some(path.to_owned());
     config.estimator_config.fpm_learned.adaptation = crate::LearnedAdaptation::Frozen;
     config
+}
+
+#[test]
+fn canonical_learned_requires_the_artifact_trained_mtp_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = |nextn: Option<serde_json::Value>| {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&learned_decode_artifact_json()).unwrap();
+        if let Some(nextn) = nextn {
+            value["metadata"]["nextn"] = nextn;
+        }
+        let path = dir
+            .path()
+            .join(format!("forest-{}.json", value["metadata"]["nextn"]));
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    };
+    let plain = artifact(None);
+    let mtp = artifact(Some(3.into()));
+    let build = |path: &std::path::Path, nextn: u32| {
+        let mut config = canonical_learned_fixture(path);
+        config.nextn = nextn;
+        ForwardPassPerfModel::best_available(config)
+    };
+    // Matching depths construct; an MTP artifact prices a verify-width decode.
+    build(&plain, 0).unwrap();
+    let model = build(&mtp, 3).unwrap();
+    assert_eq!(model.provenance().unwrap().config.nextn, 3);
+    let mut verify = decode_fpm(2, 1000, 0.0);
+    verify.scheduled_requests.extend_lengths = Some(vec![4, 4]);
+    verify.scheduled_requests.past_kv_lengths = Some(vec![496, 496]);
+    assert!(
+        model
+            .estimate_forward_pass_time_ms(&[verify])
+            .unwrap()
+            .is_some()
+    );
+    // An artifact trained without MTP never prices MTP replay, and an MTP
+    // artifact never prices another depth or plain decode.
+    for (path, nextn, trained) in [(&plain, 3, 0), (&mtp, 0, 3), (&mtp, 2, 3)] {
+        let error = build(path, nextn).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "trained on steps with MTP depth {trained} (metadata.nextn), but the \
+                 configuration's speculative depth is {nextn}"
+            )),
+            "{error}"
+        );
+    }
+    // A malformed recorded depth is rejected when the artifact loads.
+    let bad = artifact(Some((-1).into()));
+    let error = build(&bad, 0).unwrap_err().to_string();
+    assert!(
+        error.contains("metadata.nextn -1 is not a non-negative integer"),
+        "{error}"
+    );
 }
 
 #[test]

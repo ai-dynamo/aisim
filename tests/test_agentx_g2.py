@@ -74,7 +74,7 @@ def _evidence(report: dict) -> dict:
 
 
 @pytest.mark.parametrize("name", ["agentx-g2-local.yaml", "agentx-g2-shared-pd.yaml"])
-def test_weka_g2_cli_python_and_native_agree(name, tmp_path, capsys) -> None:
+def test_weka_g2_cli_python_and_native_agree(name, tmp_path) -> None:
     config = _config(name)
     python_report = _run(config)
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
@@ -99,7 +99,7 @@ def test_weka_g2_cli_python_and_native_agree(name, tmp_path, capsys) -> None:
         )
         == 0
     )
-    cli_report = json.loads(capsys.readouterr().out)
+    cli_report = json.loads((tmp_path / "out/prediction.json").read_text())
     assert _evidence(cli_report) == _evidence(python_report) == _evidence(native_report)
     restored = _restored(python_report)
     assert restored["first_admission_g1_reused_input_tokens"] == 0
@@ -423,19 +423,29 @@ def _mtp_with_drop_off(engine: dict, depth: int) -> dict:
     return worker
 
 
-def test_agentic_g2_accepts_mtp_for_a_hybrid_model_with_the_drop_off() -> None:
-    """Both API boundaries accept MTP with G2 for a state cache with disable_eagle_block_drop."""
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("window,scope", [(False, "dp_rank_local"), (True, "dp_rank_local"), (True, "cluster_shared")])
+def test_agentic_g2_accepts_mtp_for_a_state_cache(window: bool, scope: str) -> None:
+    """Both API boundaries accept MTP with G2: a recurrent state with the block drop off, a sliding window with it."""
     config = _config("agentx-g2-local.yaml")
     kv_cache = _mtp_with_drop_off(config["engine"], 1)["kv_cache"]
-    kv_cache.update(state_cache={"bytes_per_request": 1_000_000}, prefix_match_unit=4)
     kv_cache["capacity"]["blocks"] = 16
-    kv_cache["host_offload"]["connector"] = "simple_cpu_v0_32"
+    kv_cache["host_offload"]["scope"] = scope
+    if window:
+        del config["engine"]["speculation"]["disable_eagle_block_drop"]
+        kv_cache["state_cache"] = {"bytes_per_request": 1_000_000, "sliding_window_lookahead_tokens": 0}
+    else:
+        kv_cache.update(state_cache={"bytes_per_request": 1_000_000}, prefix_match_unit=4)
+        kv_cache["host_offload"]["connector"] = "simple_cpu_v0_32"
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
     payload = _materialize_engine_execution_spec(spec, trace_block_size=4, record_per_request=True)
+    # A sliding window runs MTP with G2 synchronously, as a token cache does.
+    assert payload["spec"]["engine"]["rank"].get("async_scheduling") == (False if window else None)
     EngineReplayRunnerFactory().capabilities().require_compatible(spec)
     _runtime.run_replay_json(json.dumps(payload))
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_hybrid_g2_forward_waits_for_stores_of_a_draft_slot_preemption() -> None:
     """A request preempted for MTP draft slots makes the forward wait for its slow stores.
 
@@ -492,6 +502,7 @@ def test_hybrid_g2_forward_waits_for_stores_of_a_draft_slot_preemption() -> None
     assert report["num_requests"] == len(turns)
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_agentic_g2_runs_multi_worker_attention_dp_pd_with_mtp_on_one_shared_pool(tmp_path) -> None:
     """Two DP2 prefill workers and one DP2 decode worker share one G2 pool under MTP.
 
@@ -537,6 +548,48 @@ def test_agentic_g2_runs_on_several_aggregated_workers_with_private_pools() -> N
     assert report["agentic_qualification"] == "functional_only"
     workers = {entry["logical_worker_id"] for row in report["per_request"] for entry in row["routing_history"]}
     assert workers == {0, 1}
+
+
+@pytest.mark.parametrize("scope", ["cluster_shared", "dp_rank_local"])
+@pytest.mark.parametrize("prefill,decode", [(1, 3), (3, 1), (2, 3)])
+def test_agentic_g2_runs_on_several_prefill_and_decode_workers(scope, prefill, decode) -> None:
+    """P/D accepts several workers per role; a private pool restores only on the worker that stored the prefix."""
+    config = _config("agentx-g2-shared-pd.yaml")
+    workers = config["engine"]["workers"]
+    workers["decode"] = copy.deepcopy(workers["prefill"])
+    for role, replicas in (("prefill", prefill), ("decode", decode)):
+        workers[role]["parallelism"]["replicas"] = replicas
+        host = workers[role]["kv_cache"]["host_offload"]
+        host["scope"] = scope
+        if scope == "dp_rank_local":
+            del host["shared_d2h_bandwidth_gbps"], host["shared_h2d_bandwidth_gbps"]
+    single = copy.deepcopy(config)
+    for role in ("prefill", "decode"):
+        single["engine"]["workers"][role]["parallelism"]["replicas"] = 1
+    report, baseline = _run(config), _run(single)
+    assert report["completed_requests"] == baseline["completed_requests"] == 4
+    assert report["agentic_qualification"] == "functional_only"
+    for role, replicas in (("prefill", prefill), ("decode", decode)):
+        used = {
+            entry["logical_worker_id"]
+            for row in report["per_request"]
+            for entry in row["routing_history"]
+            if entry["pool"] == role
+        }
+        assert used == set(range(replicas))
+    restored = _restored(report)["first_admission_host_reused_input_tokens"]
+    if prefill == 2:
+        # The child runs on the other prefill worker, so the parent's prefix stays in GPU memory.
+        assert restored == 0
+        assert _restored(report)["first_admission_g1_reused_input_tokens"] == 8
+    elif scope == "cluster_shared" or prefill == 1:
+        # One pool, or one prefill worker: the parent finds its prefix as with 1P1D.
+        assert restored == _restored(baseline)["first_admission_host_reused_input_tokens"] == 8
+        assert report["committed_prefill_tokens"] == baseline["committed_prefill_tokens"]
+    else:
+        # Round robin sends the resumed parent to a prefill worker that never stored it.
+        assert restored == 0
+        assert report["committed_prefill_tokens"] > baseline["committed_prefill_tokens"]
 
 
 def _planner_pass(prefills: int, prefill_tokens: int, decodes: int, kv: int) -> list[dict]:
@@ -632,6 +685,7 @@ def _canonical_mtp(config: dict) -> dict:
     return config
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_agentic_canonical_mtp_executes_with_local_g2() -> None:
     config = _canonical_mtp(_config("agentx-g2-local.yaml"))
     config["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"]["blocks"] = 4
@@ -642,8 +696,12 @@ def test_agentic_canonical_mtp_executes_with_local_g2() -> None:
     assert _restored(report)["first_admission_host_reused_input_tokens"] > 0
 
 
-@pytest.mark.parametrize("replicas,attention_dp", [(1, 2), (2, 1), (2, 2)])
-def test_agentic_canonical_mtp_executes_on_static_local_g2_fleets(replicas, attention_dp, tmp_path) -> None:
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize(
+    "replicas,attention_dp,scope",
+    [(1, 2, "dp_rank_local"), (2, 1, "dp_rank_local"), (2, 2, "dp_rank_local"), (2, 2, "cluster_shared")],
+)
+def test_agentic_canonical_mtp_executes_on_static_g2_fleets(replicas, attention_dp, scope, tmp_path) -> None:
     config = _canonical_mtp(_config("agentx-g2-local.yaml"))
     source = config["traffic"]["source"]
     trace = tmp_path / "trace.jsonl"
@@ -653,6 +711,7 @@ def test_agentic_canonical_mtp_executes_on_static_local_g2_fleets(replicas, atte
     # The last draft burst reserves 9 prompt + 5 emitted + 3 lookahead tokens:
     # ceil(17 / 4) = 5 blocks, even though only one output token remains.
     worker["kv_cache"]["capacity"]["blocks"] = 5
+    worker["kv_cache"]["host_offload"]["scope"] = scope
     worker["parallelism"].update(replicas=replicas, attention_data=attention_dp)
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
     lowered = _materialize_engine_execution_spec(spec, trace_block_size=4, record_per_request=True)["spec"]
@@ -663,3 +722,54 @@ def test_agentic_canonical_mtp_executes_on_static_local_g2_fleets(replicas, atte
     assert report["completed_requests"] == 4
     assert report["total_output_tokens"] == 24
     assert report["agentic_qualification"] == "functional_only"
+
+
+def test_weka_sglang_hicache_restores_a_parent_evicted_by_its_subagent(tmp_path) -> None:
+    def request(t, first):
+        return {
+            "t": t,
+            "type": "s",
+            "model": "synthetic-model",
+            "in": 64,
+            "out": 1,
+            "hash_ids": list(range(first, first + 16)),
+            "api_time": 0.002,
+        }
+
+    subagent = {
+        "t": 1.0,
+        "type": "subagent",
+        "agent_id": "pressure",
+        "subagent_type": "Explore",
+        "duration_ms": 2,
+        "status": "completed",
+        "models": ["synthetic-model"],
+        "requests": [request(1.0, 101)],
+    }
+    play = {
+        "id": "hicache-parent-resume",
+        "models": ["synthetic-model"],
+        "block_size": 4,
+        "hash_id_scope": "local",
+        "requests": [request(0.0, 1), subagent, request(2.0, 1)],
+    }
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(json.dumps(play) + "\n")
+    config = _config("agentx-g2-local.yaml")
+    config["traffic"]["source"]["paths"] = [str(trace)]
+    config["engine"]["backend"] = "sglang"
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["scheduler"]["max_batched_tokens"] = 256
+    cache = worker["kv_cache"]
+    # 24 blocks hold one 16-block prompt, so the subagent evicts the parent's tail.
+    cache["capacity"] = {"type": "fixed", "blocks": 24}
+    del cache["host_offload"]
+    hbm = _run(copy.deepcopy(config))
+    cache["hicache"] = {"num_host_blocks": 128}
+    hicache = _run(config)
+    restored = _restored(hicache)
+    # The host returns every block but the last, which prefill always recomputes.
+    assert restored["first_admission_host_reused_input_tokens"] == 60
+    assert restored["reused_input_tokens"] > _restored(hbm)["reused_input_tokens"] > 0
+    assert hicache["completed_requests"] == hbm["completed_requests"] == 3
+    assert hicache["agentic_qualification"] == "functional_only"
