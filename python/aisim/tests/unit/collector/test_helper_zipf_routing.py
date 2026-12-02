@@ -8,7 +8,8 @@ torch, so these tests run where CI has no torch. They feed it numpy draws;
 ``test_helper_moe_distribution.py`` checks, with real torch, that
 ``zipf_topk_ids`` hands it the draws of the point's torch generator. The
 golden tests at the end pin the routing of the draws behind the published
-``zipf_1.04`` rows, rebuilt from torch's CPU generator without torch.
+``zipf_1.04`` rows (up to 64 tokens) and of one point past them (128 tokens),
+rebuilt from torch's CPU generator without torch.
 """
 
 import hashlib
@@ -86,7 +87,7 @@ def test_zipf_routing_rejects_layouts_it_cannot_shard(num_experts, topk, ep):
         _draw(np.random.default_rng(0), 4, ep, num_experts=num_experts, topk=topk)
 
 
-# --- The draws behind the published zipf_1.04 rows --------------------------------------
+# --- The draws behind the published zipf_1.04 rows, and one pinned past them ------------
 #
 # aisim-data 110914c6 (H200) and 257447fc (B200, B300, GB300) hold zipf_1.04 MoE rows the
 # collector at a7974eb85 measured. Each token point times five draws from
@@ -169,13 +170,12 @@ def _golden_routing(num_tokens: int, ep: int):
 
 
 # (tokens, ep): sha256 of the five draws' [5, tokens, 10] int64 ids (little-endian, C order)
-# and each draw's distinct experts per EP rank after the busiest-rank swap. At 28 tokens and
-# EP4, draw 2 breaks a tie in distinct experts by token slots (rank 3 onto rank 0); at 4
-# tokens and EP4, draws 1 and 3 break ties in both by the lowest rank (ranks 1 and 0). 128
-# tokens (32 verify requests) pins the sweep's extension past 64 tokens, which has no
-# published rows yet; a7974eb85's top-k gives the same ids there too, and at EP4 draw 3
-# breaks a tie in distinct experts by token slots (rank 3 onto rank 0).
-ZIPF_GOLDEN = {
+# and each draw's distinct experts per EP rank after the busiest-rank swap.
+#
+# ZIPF_PUBLISHED: token points of the published rows (the sweep to 64 tokens). At 28 tokens
+# and EP4, draw 2 breaks a tie in distinct experts by token slots (rank 3 onto rank 0); at
+# 4 tokens and EP4, draws 1 and 3 break ties in both by the lowest rank (ranks 1 and 0).
+ZIPF_PUBLISHED = {
     (32, 2): (
         "3fea688f179ee9f59c9cb3ea9b7d8918afb8bd09cc80c663f7691400451cd28d",
         [[80, 61], [73, 71], [77, 65], [70, 68], [74, 61]],
@@ -192,6 +192,12 @@ ZIPF_GOLDEN = {
         "9aef52e817601cd4a52966efb61c4f353a1e0d74e1b2651ccdf8cc2c8d2db2e0",
         [[11, 7, 6, 7], [10, 3, 7, 10], [11, 5, 4, 8], [8, 8, 6, 6], [10, 9, 8, 7]],
     ),
+}
+# ZIPF_PINNED: 128 tokens (32 verify requests), a point of the sweep's extension past 64
+# tokens. No rows are published there; these values pin the draw the collector would time.
+# The top-k of the collector that produced the published rows gives the same ids, and at
+# EP4 draw 3 breaks a tie in distinct experts by token slots (rank 3 onto rank 0).
+ZIPF_PINNED = {
     (128, 2): (
         "e27cb39aa832b0b915b6d8974f66c747d7ebed88364504eacb75ed230a72b859",
         [[161, 154], [162, 153], [153, 139], [156, 143], [145, 137]],
@@ -222,12 +228,22 @@ def test_the_rebuilt_draws_are_the_split_runs_torch_draws():
     assert slots == [186, 148, 174, 169, 206]
 
 
-@pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_GOLDEN))
-def test_zipf_routing_reproduces_the_draws_behind_the_published_rows(num_tokens, ep):
-    digest, distinct = ZIPF_GOLDEN[(num_tokens, ep)]
+def _assert_golden(golden, num_tokens, ep):
+    digest, distinct = golden[(num_tokens, ep)]
     ids = _golden_routing(num_tokens, ep)
     assert [_distinct_per_rank(draw, 512, ep) for draw in ids] == distinct
     assert _ids_sha256(ids) == digest
+
+
+@pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_PUBLISHED))
+def test_zipf_routing_reproduces_the_draws_behind_the_published_rows(num_tokens, ep):
+    _assert_golden(ZIPF_PUBLISHED, num_tokens, ep)
+
+
+@pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_PINNED))
+def test_zipf_routing_reproduces_the_pinned_draws_past_64_tokens(num_tokens, ep):
+    """128 tokens has no published row: this pins the draw the extended sweep would time."""
+    _assert_golden(ZIPF_PINNED, num_tokens, ep)
 
 
 def test_tied_keys_go_to_the_lower_expert_index():
@@ -240,7 +256,7 @@ def test_tied_keys_go_to_the_lower_expert_index():
     assert topk_ids.tolist() == [np.flatnonzero(row == 0.8)[:10].tolist() for row in uniform]
 
 
-@pytest.mark.parametrize(("num_tokens", "ep"), sorted(ZIPF_GOLDEN))
+@pytest.mark.parametrize(("num_tokens", "ep"), sorted({**ZIPF_PUBLISHED, **ZIPF_PINNED}))
 def test_zipf_topk_ids_reproduces_the_golden_draws(num_tokens, ep):
     """With torch (the collector image), the entry path the collector calls gives the same ids;
     without it this test skips and the rebuilt stream stands in."""
@@ -249,4 +265,4 @@ def test_zipf_topk_ids_reproduces_the_golden_draws(num_tokens, ep):
 
         generator = zipf_routing_generator(num_tokens)
         ids = np.stack([zipf_topk_ids(num_tokens, 512, 10, ep, 1.04, generator).numpy() for _ in range(5)])
-    assert _ids_sha256(ids) == ZIPF_GOLDEN[(num_tokens, ep)][0]
+    assert _ids_sha256(ids) == {**ZIPF_PUBLISHED, **ZIPF_PINNED}[(num_tokens, ep)][0]
