@@ -1,0 +1,79 @@
+{
+  "status": "valid",
+  "label_unit": "seconds",
+  "counts": {
+    "raw": 391425,
+    "valid_records": 391425,
+    "busy": 390422,
+    "idle": 1003,
+    "prefill": 0,
+    "decode": 390422,
+    "mixed": 0
+  },
+  "workers": [
+    {
+      "identity": {
+        "namespace": "trt-agentx-6762900",
+        "component": "backend",
+        "producer_id": "1923326113686882989",
+        "worker_id": "1923326113686882989",
+        "dp_rank": 0
+      },
+      "declared_role": "decode",
+      "counts": {
+        "idle": 1003,
+        "raw": 391425,
+        "decode": 390422,
+        "busy": 390422
+      },
+      "last_counter": 391425
+    }
+  ],
+  "files": [
+    {
+      "path": "scoring/selfservice-iterlatency/6762900/traces/decode/fpm.1923326113686882989.000000.jsonl.gz",
+      "bytes": 5627962,
+      "sha256": "3e9bf771bc73bf33bd06b399afd10ba34b4f1e460a2447a069e5a5b098f73a85",
+      "complete_read": true,
+      "raw": 188308
+    },
+    {
+      "path": "scoring/selfservice-iterlatency/6762900/traces/decode/fpm.1923326113686882989.000001.jsonl.gz",
+      "bytes": 5745536,
+      "sha256": "e05a47139a84359b000d399ec1c1f6dca2f56933a47e192ef0ee554859e43549",
+      "complete_read": true,
+      "raw": 187823
+    },
+    {
+      "path": "scoring/selfservice-iterlatency/6762900/traces/decode/fpm.1923326113686882989.000002.jsonl.gz",
+      "bytes": 448604,
+      "sha256": "c4e7bede4b9a683b61e9bc24a412ae4bf5e79fc3b7e68ffa26f606d575304a0b",
+      "complete_read": true,
+      "raw": 15294
+    }
+  ],
+  "issues": {},
+  "severity_counts": {},
+  "issue_examples": [],
+  "expected_workers": [
+    {
+      "identity": {
+        "namespace": "trt-agentx-6762900",
+        "component": "backend",
+        "producer_id": "1923326113686882989",
+        "worker_id": "1923326113686882989",
+        "dp_rank": 0
+      },
+      "declared_role": "decode"
+    }
+  ],
+  "publisher_losslessness": "not_proven",
+  "model_readiness": "not_assessed",
+  "limitations": [
+    "Source bytes are unchanged; counts include duplicates and no rows are relabeled or exported.",
+    "Roles are supplied by the caller; native worker_type is checked only when present.",
+    "File integrity does not prove writer shutdown, workload completion, timing alignment or publisher losslessness.",
+    "Counter gaps may include idle heartbeats; repeated/backward counters require session/order review.",
+    "No training coverage, model readiness or prediction accuracy is qualified."
+  ]
+}

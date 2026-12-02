@@ -1,0 +1,81 @@
+{
+  "role": "aggregated",
+  "seed": "scoring/selfservice/6418389/bc/models/aggregated.online-seed",
+  "feedback": "scoring/selfservice/6418389/bc/selected/aggregated.online.jsonl",
+  "feedback_sha256": "2593433f020cbc8301c970e8a3d73b1e9529b893d6a5867211fcbd66de89ed1f",
+  "admitted_observations": 387,
+  "last_admitted_observation_index": 124593,
+  "flushed_updates": false,
+  "restored_prediction_ms": 8.520914335585884,
+  "restore_check": "last observation prediction only; not an accuracy qualification",
+  "scored_observations": 124929,
+  "admission": {
+    "rule": "planner-tick",
+    "tick_seconds": 5.0,
+    "heartbeat_seconds": 1.0,
+    "admitted_by_store": {
+      "contains_locally_mixed": 58,
+      "pure_decode": 328,
+      "pure_prefill": 1
+    },
+    "idle_ticks": 12
+  },
+  "predictions": {
+    "file": "predictions.jsonl",
+    "sha256": "9a84b56fa062bf30c43427ac71c27048452fe679c4ba36d530b60f8a74b9ab1e"
+  },
+  "scores": {
+    "frozen": {
+      "_all": {
+        "n": 124929.0,
+        "mape_pct": 6.218717356453461,
+        "median_ape_pct": 3.3905424105667277,
+        "p95_ape_pct": 18.987482927893094
+      },
+      "contains_locally_mixed": {
+        "n": 2523.0,
+        "mape_pct": 4.057527960703004,
+        "median_ape_pct": 1.58365571656433,
+        "p95_ape_pct": 10.946509745910724
+      },
+      "pure_decode": {
+        "n": 122267.0,
+        "mape_pct": 6.258943369970093,
+        "median_ape_pct": 3.411720734894772,
+        "p95_ape_pct": 19.02084571192253
+      },
+      "pure_prefill": {
+        "n": 139.0,
+        "mape_pct": 10.063083189837213,
+        "median_ape_pct": 1.098120992729921,
+        "p95_ape_pct": 52.900744001355505
+      }
+    },
+    "adaptive": {
+      "_all": {
+        "n": 124929.0,
+        "mape_pct": 6.376343986105493,
+        "median_ape_pct": 2.934913382046282,
+        "p95_ape_pct": 22.555212168210755
+      },
+      "contains_locally_mixed": {
+        "n": 2523.0,
+        "mape_pct": 3.309562244931624,
+        "median_ape_pct": 1.3471476222770813,
+        "p95_ape_pct": 9.031491421484752
+      },
+      "pure_decode": {
+        "n": 122267.0,
+        "mape_pct": 6.435437067071007,
+        "median_ape_pct": 2.9853910667876833,
+        "p95_ape_pct": 22.658052391174223
+      },
+      "pure_prefill": {
+        "n": 139.0,
+        "mape_pct": 10.062362709638515,
+        "median_ape_pct": 1.0942886354523504,
+        "p95_ape_pct": 52.900744001355505
+      }
+    }
+  }
+}

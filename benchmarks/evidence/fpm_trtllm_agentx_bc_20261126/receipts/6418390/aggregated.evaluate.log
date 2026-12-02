@@ -1,0 +1,5 @@
+store                             n    MAPE%  median%     p95%
+contains_locally_mixed         1617     1.75     1.04     4.64
+pure_decode                  134556     5.05     3.39    16.78
+pure_prefill                    305     4.71     0.72    17.45
+_all                         136478     5.01     3.38    16.71

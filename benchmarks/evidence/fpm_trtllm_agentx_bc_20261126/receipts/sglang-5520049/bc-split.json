@@ -1,0 +1,36 @@
+{
+  "prefill": {
+    "seed": 10127,
+    "feedback": 10127,
+    "boundary_ms": 1793568538048,
+    "seed_by_tier": [
+      772,
+      2295,
+      4864,
+      2196
+    ],
+    "feedback_by_tier": [
+      0,
+      0,
+      0,
+      10127
+    ]
+  },
+  "decode": {
+    "seed": 305795,
+    "feedback": 305795,
+    "boundary_ms": 1793566931629,
+    "seed_by_tier": [
+      134844,
+      128320,
+      42631,
+      0
+    ],
+    "feedback_by_tier": [
+      0,
+      0,
+      115670,
+      190125
+    ]
+  }
+}

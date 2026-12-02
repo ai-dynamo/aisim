@@ -1,0 +1,56 @@
+{
+  "role": "decode",
+  "seed": "scoring/selfservice/6418391/bc/models/decode.online-seed",
+  "feedback": "scoring/selfservice/6418391/bc/selected/decode.online.jsonl",
+  "feedback_sha256": "b69b1945f96c6847c8999d31b93c4ecc0c8a8d3ca14845e97ab2c999e542e031",
+  "scored_observations": 196463,
+  "admission": {
+    "rule": "first pass at or after each tick of one fixed grid anchored at the first pass (the FPM Gym's rule)",
+    "admit_every_seconds": 5.0,
+    "admitted_observations": 636,
+    "admitted_by_store": {
+      "pure_decode": 636
+    },
+    "last_admitted_observation_index": 196163
+  },
+  "scores": {
+    "frozen": {
+      "pure_decode": {
+        "n": 196463.0,
+        "mape_pct": 4.755942193226905,
+        "median_ape_pct": 3.453279253620794,
+        "p95_ape_pct": 15.584478226716513
+      },
+      "_all": {
+        "n": 196463.0,
+        "mape_pct": 4.755942193226905,
+        "median_ape_pct": 3.453279253620794,
+        "p95_ape_pct": 15.584478226716513
+      }
+    },
+    "adaptive": {
+      "pure_decode": {
+        "n": 196463.0,
+        "mape_pct": 6.827158697612264,
+        "median_ape_pct": 4.211763452716799,
+        "p95_ape_pct": 22.059441259948827
+      },
+      "_all": {
+        "n": 196463.0,
+        "mape_pct": 6.827158697612264,
+        "median_ape_pct": 4.211763452716799,
+        "p95_ape_pct": 22.059441259948827
+      }
+    }
+  },
+  "restored_prediction_ms": 8.520702817648486,
+  "restore_check": "last observation prediction only; not an accuracy qualification",
+  "predictions": {
+    "file": "predictions.jsonl",
+    "sha256": "16937d7b80339661493bc52f8981baef4881eb1f865d5b420d5d07a26cd61212"
+  },
+  "runtime_library": {
+    "path": "runtime-release/aisim/_runtime.abi3.so",
+    "sha256": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+  }
+}

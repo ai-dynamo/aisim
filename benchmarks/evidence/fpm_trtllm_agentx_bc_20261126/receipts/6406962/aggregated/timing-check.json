@@ -1,0 +1,12 @@
+{
+  "role": "aggregated",
+  "engine_rows": 326,
+  "engine_idle": 1,
+  "busy_passes_with_distinct_host_timer": 325,
+  "trace_idle": 20,
+  "matched_busy": 325,
+  "matched_prefill": 54,
+  "matched_decode": 198,
+  "matched_prefill_with_prior_context": 117,
+  "matched_mixed": 73
+}

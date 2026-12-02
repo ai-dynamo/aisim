@@ -1,0 +1,20 @@
+[
+  {
+    "path": "traces/decode/fpm.6570399565509123574.000000.jsonl.gz",
+    "sha256": "52b5121d5051782b2c061c39d1053164a3e7d690d866236809b9bbf29bd74f29",
+    "first_line": 69,
+    "last_line": 188334
+  },
+  {
+    "path": "traces/decode/fpm.6570399565509123574.000001.jsonl.gz",
+    "sha256": "8931069e3bd0fa431e6fbca8e98f2e5c0fcf7de889bf1ce57d9035c9e13e679a",
+    "first_line": 1,
+    "last_line": 187914
+  },
+  {
+    "path": "traces/decode/fpm.6570399565509123574.000002.jsonl.gz",
+    "sha256": "ea0a9fe671d9fba298d407ca26feca19f727fed5c2a12f103658cdbe1b44e67a",
+    "first_line": 1,
+    "last_line": 53994
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "selection_sha256": "2eaa60d054accbb5cef694235c71a35923671660bcadf015a746f5b947abf261",
+  "capture_report_sha256": "8c52dc269d35365e0e8d0cada4de4269c2cbb8a6f893105bf701a175eff3b883",
+  "role": "prefill",
+  "split": "chronological_feedback",
+  "counts": {
+    "online:prefill": 54704
+  },
+  "excluded": {
+    "outside_selected_ranges": 15,
+    "idle_in_selected_ranges": 2077
+  },
+  "outputs": {
+    "online": {
+      "path": "selected/prefill.online.jsonl",
+      "sha256": "983e0c4db1d97b9f77a41f022ccecae2f402be793de66431f51a0e8781d3c25f"
+    }
+  },
+  "offline_selection_receipt_sha256": "2c1809a6b6ca47123269f5e127367b2d2c46ab792079fd30ffd6bd971195513a",
+  "offline_latest_observed_at_unix_ms": 1795635994607
+}

@@ -1,0 +1,12 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "object": "model",
+      "created": 1796205240,
+      "owned_by": "nvidia",
+      "context_window": 262144
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "statuses": {
+    "smoke": 0,
+    "agentx": 0,
+    "decode": 0,
+    "prefill": 0,
+    "frontend": 0
+  },
+  "shutdown_errors": []
+}

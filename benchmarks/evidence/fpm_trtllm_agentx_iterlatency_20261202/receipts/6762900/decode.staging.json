@@ -1,0 +1,31 @@
+{
+  "seed": {
+    "source": "evidence/6762900/seed",
+    "job": "6762900",
+    "label": "iterLatencyMS / 1000",
+    "client_seed": 42,
+    "tiers": [
+      16,
+      32,
+      64,
+      128
+    ],
+    "tier_seconds": 1200,
+    "client_capture_status": "client_exports_clean_fpm_pending",
+    "cutoff_unix_ms": 1796205318297,
+    "busy_rows_excluded_as_smoke": 60,
+    "worker": [
+      "trt-agentx-6762900",
+      "backend",
+      "1923326113686882989",
+      "1923326113686882989"
+    ],
+    "dp_rank": 0,
+    "selected_rows_by_class": {
+      "idle": 995,
+      "prefill": 0,
+      "decode": 390362,
+      "mixed": 0
+    }
+  }
+}

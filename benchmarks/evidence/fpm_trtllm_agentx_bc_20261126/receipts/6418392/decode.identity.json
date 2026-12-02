@@ -1,0 +1,12 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "system": "b200_sxm",
+  "backend": "trtllm",
+  "backend_version": "1.4.0rc2",
+  "tp": 4,
+  "pp": 1,
+  "attention_dp": 1,
+  "moe_tp_size": 1,
+  "moe_ep_size": 4,
+  "worker_type": "decode"
+}

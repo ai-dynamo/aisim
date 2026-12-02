@@ -1,0 +1,156 @@
+{
+  "file": "scoring/selfservice/6418390/bc/models/aggregated.control-gym-rule/predictions.jsonl",
+  "gap_ms": 50.0,
+  "passes": 136479,
+  "kinds": {
+    "contains_locally_mixed": {
+      "passes": 1607,
+      "admitted": 43,
+      "mean_ms_all": 133.3594020328391,
+      "mean_ms_admitted": 135.60614350784658,
+      "all_slower_than_frozen_predicts_pct": -2.4389241012825003,
+      "admitted_slower_than_frozen_predicts_pct": -2.632644191288552,
+      "label_bias_pct": -0.19372009000605192,
+      "passes_before_a_publication_gap": 78,
+      "admitted_before_a_publication_gap": 0,
+      "mean_ms_before_a_publication_gap": 132.2075443756886,
+      "frozen": {
+        "signed_mean_error_pct": 2.4389241012825003,
+        "mean_error_pct": 3.8212036363928217,
+        "off_by_more_than_half": 32
+      },
+      "adaptive": {
+        "signed_mean_error_pct": 0.501782442411026,
+        "mean_error_pct": 2.1324606194731413,
+        "off_by_more_than_half": 5
+      }
+    },
+    "pure_decode": {
+      "passes": 134723,
+      "admitted": 292,
+      "mean_ms_all": 9.17647476550511,
+      "mean_ms_admitted": 9.993059661290417,
+      "all_slower_than_frozen_predicts_pct": 0.03317199451707242,
+      "admitted_slower_than_frozen_predicts_pct": 6.581532580709447,
+      "label_bias_pct": 6.548360586192374,
+      "passes_before_a_publication_gap": 755,
+      "admitted_before_a_publication_gap": 17,
+      "mean_ms_before_a_publication_gap": 10.358089584704267,
+      "frozen": {
+        "signed_mean_error_pct": -0.03317199451707242,
+        "mean_error_pct": 4.874021247873525,
+        "off_by_more_than_half": 14
+      },
+      "adaptive": {
+        "signed_mean_error_pct": 4.249084779894199,
+        "mean_error_pct": 8.60764842163768,
+        "off_by_more_than_half": 1134
+      }
+    },
+    "pure_prefill": {
+      "passes": 149,
+      "admitted": 16,
+      "mean_ms_all": 108.06848881868707,
+      "mean_ms_admitted": 118.51906967163087,
+      "all_slower_than_frozen_predicts_pct": -5.251694916395876,
+      "admitted_slower_than_frozen_predicts_pct": -9.084640264583603,
+      "label_bias_pct": -3.8329453481877267,
+      "passes_before_a_publication_gap": 2,
+      "admitted_before_a_publication_gap": 0,
+      "mean_ms_before_a_publication_gap": 134.70342254638672,
+      "frozen": {
+        "signed_mean_error_pct": 5.251694916395876,
+        "mean_error_pct": 7.892746071796661,
+        "off_by_more_than_half": 4
+      },
+      "adaptive": {
+        "signed_mean_error_pct": 5.676281858267996,
+        "mean_error_pct": 8.15946779452237,
+        "off_by_more_than_half": 5
+      }
+    }
+  },
+  "mean_error_pct_by_tenth": [
+    {
+      "tenth": 1,
+      "passes": 13647,
+      "frozen": 4.997317098698395,
+      "adaptive": 7.361474370419263
+    },
+    {
+      "tenth": 2,
+      "passes": 13648,
+      "frozen": 5.460645274285643,
+      "adaptive": 8.793815574363055
+    },
+    {
+      "tenth": 3,
+      "passes": 13648,
+      "frozen": 5.220087174130517,
+      "adaptive": 8.3824404716635
+    },
+    {
+      "tenth": 4,
+      "passes": 13648,
+      "frozen": 5.273914205939256,
+      "adaptive": 8.947475052156996
+    },
+    {
+      "tenth": 5,
+      "passes": 13648,
+      "frozen": 4.7650178029072645,
+      "adaptive": 8.769632104003223
+    },
+    {
+      "tenth": 6,
+      "passes": 13648,
+      "frozen": 4.635028545983597,
+      "adaptive": 8.836552423131797
+    },
+    {
+      "tenth": 7,
+      "passes": 13648,
+      "frozen": 4.218935477143434,
+      "adaptive": 10.314710138136574
+    },
+    {
+      "tenth": 8,
+      "passes": 13648,
+      "frozen": 4.76004452401091,
+      "adaptive": 6.942391659873638
+    },
+    {
+      "tenth": 9,
+      "passes": 13648,
+      "frozen": 4.841870800519377,
+      "adaptive": 8.00498550053205
+    },
+    {
+      "tenth": 10,
+      "passes": 13648,
+      "frozen": 4.476351823722213,
+      "adaptive": 8.955593976202076
+    }
+  ],
+  "publication_gaps": {
+    "count": 835,
+    "median_gap_ms": 116,
+    "mean_records_arriving_together": 6.8,
+    "mean_pass_time_of_those_records_ms": 101.5919158341642,
+    "share_of_replay_time_pct": 12.391139343321038,
+    "under_one_second": {
+      "count": 811,
+      "median_gap_ms": 115,
+      "mean_records_arriving_together": 6.869297163995068,
+      "mean_pass_time_of_those_records_ms": 99.93419037500233,
+      "share_of_replay_time_pct": 6.55933945591378
+    },
+    "one_second_or_more": {
+      "count": 24,
+      "median_gap_ms": 2543,
+      "mean_records_arriving_together": 4.458333333333333,
+      "mean_pass_time_of_those_records_ms": 157.60922197500864,
+      "share_of_replay_time_pct": 5.831799887407258
+    }
+  }
+}

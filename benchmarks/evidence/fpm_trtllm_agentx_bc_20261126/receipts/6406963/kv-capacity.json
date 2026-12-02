@@ -1,0 +1,8 @@
+{
+  "prefill": [
+    "total_kv_blocks=336460, kv_cache_block_size=128, max_kv_tokens=43066880"
+  ],
+  "decode": [
+    "total_kv_blocks=336460, kv_cache_block_size=128, max_kv_tokens=43066880"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "statuses": {
+    "smoke": 0,
+    "aggregated": 0,
+    "frontend": 0
+  },
+  "shutdown_errors": []
+}

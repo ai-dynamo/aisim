@@ -1,0 +1,149 @@
+{
+  "role": "aggregated",
+  "capture": "evidence/6418390/feedback",
+  "client_seed": 11,
+  "b_only": {
+    "split": "alternating_per_work_kind",
+    "train": {
+      "passes": 136479,
+      "by_kind": {
+        "decode": 134556,
+        "mixed": 1618,
+        "prefill": 305
+      },
+      "first_observed_at_unix_ms": 1795639573025,
+      "last_observed_at_unix_ms": 1795643251263
+    },
+    "test": {
+      "passes": 136478,
+      "by_kind": {
+        "decode": 134556,
+        "mixed": 1617,
+        "prefill": 305
+      },
+      "first_observed_at_unix_ms": 1795639573146,
+      "last_observed_at_unix_ms": 1795643251263
+    },
+    "scores": {
+      "pure_prefill": {
+        "n": 305.0,
+        "mape_pct": 4.712165639100611,
+        "median_ape_pct": 0.7202321365943851,
+        "p95_ape_pct": 17.445568142269064
+      },
+      "_all": {
+        "n": 136478.0,
+        "mape_pct": 5.008249693108855,
+        "median_ape_pct": 3.380402686435323,
+        "p95_ape_pct": 16.712766011972214
+      },
+      "pure_decode": {
+        "n": 134556.0,
+        "mape_pct": 5.048053352102146,
+        "median_ape_pct": 3.3943290076016206,
+        "p95_ape_pct": 16.777807009637925
+      },
+      "contains_locally_mixed": {
+        "n": 1617.0,
+        "mape_pct": 1.7519012063872483,
+        "median_ape_pct": 1.042218751210341,
+        "p95_ape_pct": 4.640050268327507
+      }
+    }
+  },
+  "b_plus_c": {
+    "train_percent": 50,
+    "seed": {
+      "passes": 136478,
+      "by_kind": {
+        "decode": 134389,
+        "mixed": 1628,
+        "prefill": 461
+      },
+      "first_observed_at_unix_ms": 1795639573025,
+      "last_observed_at_unix_ms": 1795641466054
+    },
+    "replay": {
+      "passes": 136479,
+      "by_kind": {
+        "decode": 134723,
+        "mixed": 1607,
+        "prefill": 149
+      },
+      "first_observed_at_unix_ms": 1795641466068,
+      "last_observed_at_unix_ms": 1795643251263
+    },
+    "feedback_sha256": "3b2478a8657d5661ccc4c64355cf5ab16051a2fa7ee58dd274a5a4aef6dbc0bb",
+    "scored_observations": 136479,
+    "admitted_observations": 342,
+    "admission": {
+      "rule": "planner-tick",
+      "tick_seconds": 5.0,
+      "heartbeat_seconds": 1.0,
+      "admitted_by_store": {
+        "contains_locally_mixed": 37,
+        "pure_decode": 300,
+        "pure_prefill": 5
+      },
+      "idle_ticks": 15
+    },
+    "scores": {
+      "frozen": {
+        "_all": {
+          "n": 136479.0,
+          "mape_pct": 4.864920302652026,
+          "median_ape_pct": 3.134132655613237,
+          "p95_ape_pct": 17.424157404598457
+        },
+        "contains_locally_mixed": {
+          "n": 1607.0,
+          "mape_pct": 3.8212036363928217,
+          "median_ape_pct": 1.5095973074149072,
+          "p95_ape_pct": 7.0862607162888
+        },
+        "pure_decode": {
+          "n": 134723.0,
+          "mape_pct": 4.874021247873525,
+          "median_ape_pct": 3.1463084943952064,
+          "p95_ape_pct": 17.46904567639057
+        },
+        "pure_prefill": {
+          "n": 149.0,
+          "mape_pct": 7.892746071796661,
+          "median_ape_pct": 0.7590075755441501,
+          "p95_ape_pct": 13.38037192440426
+        }
+      },
+      "adaptive": {
+        "_all": {
+          "n": 136479.0,
+          "mape_pct": 7.439251246638216,
+          "median_ape_pct": 3.4407589319067866,
+          "p95_ape_pct": 26.51475181739351
+        },
+        "contains_locally_mixed": {
+          "n": 1607.0,
+          "mape_pct": 3.7594337080128435,
+          "median_ape_pct": 1.4129128265943425,
+          "p95_ape_pct": 7.141548259713211
+        },
+        "pure_decode": {
+          "n": 134723.0,
+          "mape_pct": 7.482432102028521,
+          "median_ape_pct": 3.475013965542079,
+          "p95_ape_pct": 26.57792716264225
+        },
+        "pure_prefill": {
+          "n": 149.0,
+          "mape_pct": 8.083629795785344,
+          "median_ape_pct": 0.7818915304768704,
+          "p95_ape_pct": 13.960176439470514
+        }
+      }
+    },
+    "predictions": {
+      "file": "predictions.jsonl",
+      "sha256": "1f5454ec475870500b68cb5763fe8d8f7bba82c7dccad5505174464d175acac7"
+    }
+  }
+}

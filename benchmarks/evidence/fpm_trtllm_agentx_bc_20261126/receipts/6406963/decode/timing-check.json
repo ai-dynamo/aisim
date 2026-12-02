@@ -1,0 +1,9 @@
+{
+  "role": "decode",
+  "engine_rows": 773,
+  "engine_idle": 1,
+  "busy_passes_with_distinct_host_timer": 772,
+  "trace_idle": 31,
+  "matched_busy": 772,
+  "matched_decode": 772
+}

@@ -1,0 +1,35 @@
+{
+  "role": "decode",
+  "source": "scoring/sglang-check-gym",
+  "split": "alternating_per_work_kind",
+  "train": {
+    "passes": 305795,
+    "by_kind": {
+      "decode": 305795
+    },
+    "first_observed_at_unix_ms": 1793563384201,
+    "last_observed_at_unix_ms": 1793570866861
+  },
+  "test": {
+    "passes": 305795,
+    "by_kind": {
+      "decode": 305795
+    },
+    "first_observed_at_unix_ms": 1793563384210,
+    "last_observed_at_unix_ms": 1793570866869
+  },
+  "scores": {
+    "pure_decode": {
+      "n": 305795.0,
+      "mape_pct": 3.131140434300727,
+      "median_ape_pct": 2.580907096776916,
+      "p95_ape_pct": 7.575835770508446
+    },
+    "_all": {
+      "n": 305795.0,
+      "mape_pct": 3.131140434300727,
+      "median_ape_pct": 2.580907096776916,
+      "p95_ape_pct": 7.575835770508446
+    }
+  }
+}

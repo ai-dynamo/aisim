@@ -1,0 +1,82 @@
+{
+  "role": "aggregated",
+  "seed": "scoring/selfservice/6418389/bc/models/aggregated.online-seed",
+  "feedback": "scoring/selfservice/6418389/bc/selected/aggregated.online.jsonl",
+  "feedback_sha256": "2593433f020cbc8301c970e8a3d73b1e9529b893d6a5867211fcbd66de89ed1f",
+  "scored_observations": 124929,
+  "admission": {
+    "rule": "first pass at or after each tick of one fixed grid anchored at the first pass (the FPM Gym's rule)",
+    "admit_every_seconds": 5.0,
+    "admitted_observations": 394,
+    "admitted_by_store": {
+      "contains_locally_mixed": 63,
+      "pure_decode": 310,
+      "pure_prefill": 21
+    },
+    "last_admitted_observation_index": 124594
+  },
+  "scores": {
+    "frozen": {
+      "pure_decode": {
+        "n": 122267.0,
+        "mape_pct": 6.258943369970093,
+        "median_ape_pct": 3.411720734894772,
+        "p95_ape_pct": 19.02084571192253
+      },
+      "_all": {
+        "n": 124929.0,
+        "mape_pct": 6.218717356453461,
+        "median_ape_pct": 3.3905424105667277,
+        "p95_ape_pct": 18.987482927893094
+      },
+      "contains_locally_mixed": {
+        "n": 2523.0,
+        "mape_pct": 4.057527960703004,
+        "median_ape_pct": 1.58365571656433,
+        "p95_ape_pct": 10.946509745910724
+      },
+      "pure_prefill": {
+        "n": 139.0,
+        "mape_pct": 10.063083189837213,
+        "median_ape_pct": 1.098120992729921,
+        "p95_ape_pct": 52.900744001355505
+      }
+    },
+    "adaptive": {
+      "pure_decode": {
+        "n": 122267.0,
+        "mape_pct": 7.263768595670288,
+        "median_ape_pct": 3.407687878941586,
+        "p95_ape_pct": 24.872445275059
+      },
+      "_all": {
+        "n": 124929.0,
+        "mape_pct": 7.1927119402726,
+        "median_ape_pct": 3.3463917991356693,
+        "p95_ape_pct": 24.793255817638165
+      },
+      "contains_locally_mixed": {
+        "n": 2523.0,
+        "mape_pct": 3.520315040705027,
+        "median_ape_pct": 1.3679299070987976,
+        "p95_ape_pct": 10.31288270901404
+      },
+      "pure_prefill": {
+        "n": 139.0,
+        "mape_pct": 11.347915480559285,
+        "median_ape_pct": 1.0964798515088887,
+        "p95_ape_pct": 54.68026768698678
+      }
+    }
+  },
+  "restored_prediction_ms": 8.705515842321212,
+  "restore_check": "last observation prediction only; not an accuracy qualification",
+  "predictions": {
+    "file": "predictions.jsonl",
+    "sha256": "31eee28948aee701df1963d51cd9ed1868fd8120873857a13bdb5521fcf6280b"
+  },
+  "runtime_library": {
+    "path": "runtime-release/aisim/_runtime.abi3.so",
+    "sha256": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+  }
+}

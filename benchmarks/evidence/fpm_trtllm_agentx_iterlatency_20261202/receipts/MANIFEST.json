@@ -1,0 +1,815 @@
+{
+ "files": [
+  {
+   "path": "receipts/6762899/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6762899/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/runtime.json",
+   "source": "rerun-agentx/evidence/6762899/runtime.json",
+   "bytes": 547,
+   "sha256": "961812a474b610fb1fa47086cf20cc31b15f2fd3bd1e7d9525ad5687ced5cf96",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/image.sha256",
+   "source": "rerun-agentx/evidence/6762899/image.sha256",
+   "bytes": 112,
+   "sha256": "caef84104ced0086c6dc2aa89001b0422ff069ffdfc5cee5f1baf3c8c7bc5697",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/source.json",
+   "source": "rerun-agentx/evidence/6762899/source.json",
+   "bytes": 1189,
+   "sha256": "f646e4341799599037dac630b1210f239c61cc1f398fedcabc3c1e1111353f74",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/window.json",
+   "source": "rerun-agentx/evidence/6762899/seed/window.json",
+   "bytes": 2234,
+   "sha256": "df77b564b209975a714e8ec137aee0296cf7df7fa02f13a8bbed25304f7fc693",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/exit.json",
+   "source": "rerun-agentx/evidence/6762899/seed/exit.json",
+   "bytes": 121,
+   "sha256": "142b35228993c8cfe9891ed0d8d497a06b9b8a622f7dbce154a9002ba718e270",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/kv-capacity.json",
+   "source": "rerun-agentx/evidence/6762899/seed/kv-capacity.json",
+   "bytes": 104,
+   "sha256": "bad8af17468736e9f7bd821a36478c6a7974ebbbd412d8086d3837ce7c73c26c",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/registered-models.json",
+   "source": "rerun-agentx/evidence/6762899/seed/registered-models.json",
+   "bytes": 212,
+   "sha256": "babdd7abab840d2c89dde288cadd67ed327f4db58f36b3123ba5beeb240e2700",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/smoke.jsonl",
+   "source": "rerun-agentx/evidence/6762899/seed/smoke.jsonl",
+   "bytes": 2102,
+   "sha256": "0d4f051fdc25a899db44e55aff6723014f15088707167868fb90ee374b11fee0",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/gpu-memory-after-load.csv",
+   "source": "rerun-agentx/evidence/6762899/seed/gpu-memory-after-load.csv",
+   "bytes": 149,
+   "sha256": "3d2511e8eefc2a58bcc28d684b292c2189c00b3b4393aea7c7f876d9bb0525d9",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/capture/aggregated/worker-log-excerpt.log",
+   "source": "rerun-agentx/evidence/6762899/seed/aggregated.log",
+   "bytes": 120974,
+   "sha256": "8a17e1544379ad60d2d4ac5f60af4e0f4a1d844aa3b13525fa64fc32b62365a0",
+   "edited": true,
+   "source_sha256": "7a336c8572ec0d13c8147ac2628bfbfe24551dff83a76ad05c94b2bfb09b778d",
+   "what_changed": "kept only the lines with a marker string"
+  },
+  {
+   "path": "receipts/6762899/aggregated.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.selfservice.json",
+   "bytes": 4552,
+   "sha256": "3f63ecf95f4adb831d822fad0e2a2c0b808b36ef19af4b746969df0aa3475427",
+   "edited": true,
+   "source_sha256": "497e4f46827b536fc16ea336874481e52850005873c61a8819dd836885950679",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.after-idle.json",
+   "bytes": 11847,
+   "sha256": "328ab4e9560328d037568bc4542c70fbbe21c99a4e7f8c2487b9a6bcb08fda9b",
+   "edited": true,
+   "source_sha256": "afb7b424077542822d6229cffe5a649cb36417d9e2465d1a8aad44d204207707",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.after-idle-by-tier.json",
+   "bytes": 1115,
+   "sha256": "d9a8b72fad16b9d497359c5f7a3c47e29ac9834c5fb0f4d523712dfc2d8beedd",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.bc-label-bias.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.bc-label-bias.json",
+   "bytes": 4908,
+   "sha256": "4f88c04c2718719915c2b129eee24287414c44cfb0262c822bae08daf299f4bc",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.evaluate.log",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.evaluate.log",
+   "bytes": 315,
+   "sha256": "ab999b7c5f2e6508fb7a2a147423ebc6c42f1397655189230692e5c01a506b0b",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.selection.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.selection.json",
+   "bytes": 841,
+   "sha256": "5195b6ffab44f0da5c2ecb85b8427aea3f9b6fc44627d8e65d9c93edac92e35c",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.capture.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/receipts/aggregated.capture.json",
+   "bytes": 2237,
+   "sha256": "96b2c79a2a4ebb6d009d4e2d21ea11a83d30f7f424ea6b8aac105dc45e717791",
+   "edited": true,
+   "source_sha256": "d61a037825355f86f6843beb1fa3ca66ab0f4d2909df8ac9102e1c8a4a4893f9",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.identity.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/aggregated.identity.json",
+   "bytes": 243,
+   "sha256": "4b2b190b934da153db3da1f66db67591f0eeaa4d03fed3b130420dbfc239332f",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.capture-selection.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/aggregated.selection.json",
+   "bytes": 421,
+   "sha256": "f008eebb67c942d1214efed8d81a37419b48bc008f308da366d8896493d2d904",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762899/aggregated.staging.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/aggregated.staging.json",
+   "bytes": 605,
+   "sha256": "e7351685519e5f30bba553ebe141838bfe99b8226635c3ef8c87d61b73920dac",
+   "edited": true,
+   "source_sha256": "bd0570aa1fa56d3f48b19e87fd515aea3f4c61ba78010b43412bce302ec1838b",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762899/aggregated.bc-planner-rule.adaptation.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762899/bc/models/aggregated.adapted/adaptation.json",
+   "bytes": 2464,
+   "sha256": "354d786ffa328b9dc1d330828052714f8d92a8dcf8ef8aa4b897ea70ae9e64ba",
+   "edited": true,
+   "source_sha256": "aab6a968715d995d27f1d4244dd621a126d21b7a654af21da9a3aa329d7eb2e6",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6762900/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/runtime.json",
+   "source": "rerun-agentx/evidence/6762900/runtime.json",
+   "bytes": 931,
+   "sha256": "c4028b6ee5d9c2aeb156229ced0f3e7feeeb4ff2a77d345f3ad2a07cb5980360",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/image.sha256",
+   "source": "rerun-agentx/evidence/6762900/image.sha256",
+   "bytes": 112,
+   "sha256": "caef84104ced0086c6dc2aa89001b0422ff069ffdfc5cee5f1baf3c8c7bc5697",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/source.json",
+   "source": "rerun-agentx/evidence/6762900/source.json",
+   "bytes": 1189,
+   "sha256": "f646e4341799599037dac630b1210f239c61cc1f398fedcabc3c1e1111353f74",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/window.json",
+   "source": "rerun-agentx/evidence/6762900/seed/window.json",
+   "bytes": 5968,
+   "sha256": "2a3c178829ab7306d897aca840e4157e64f39e8c424c156df6fbd80d1767b68c",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/exit.json",
+   "source": "rerun-agentx/evidence/6762900/seed/exit.json",
+   "bytes": 135,
+   "sha256": "87d982f88368b5e03cf25d85f9921177e3b26154970e7fa3b89bf0445676d338",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/kv-capacity.json",
+   "source": "rerun-agentx/evidence/6762900/seed/kv-capacity.json",
+   "bytes": 198,
+   "sha256": "d298597f0cb1a24be7f6843bde125e867b8d2b6881ad4b268081b6ece8718481",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/registered-models.json",
+   "source": "rerun-agentx/evidence/6762900/seed/registered-models.json",
+   "bytes": 212,
+   "sha256": "a42609867aa2689e6dc32efcd6d830dbca66915acda664f6db8d7974a7585411",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/smoke.jsonl",
+   "source": "rerun-agentx/evidence/6762900/seed/smoke.jsonl",
+   "bytes": 2102,
+   "sha256": "947c4503f1eb9a8c53e1d4e1b0d1650edd84c32931236fc80745f36f1b60ce98",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/gpu-memory-after-load.csv",
+   "source": "rerun-agentx/evidence/6762900/seed/gpu-memory-after-load.csv",
+   "bytes": 253,
+   "sha256": "5540d1f69ea0ea470d35ce17908f23e4a766fe500e0b33f5d4c57d9e33de1535",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/capture/prefill/worker-log-excerpt.log",
+   "source": "rerun-agentx/evidence/6762900/seed/prefill.log",
+   "bytes": 547114,
+   "sha256": "3b270d6b903ea0df41f781a095046116d625e6468135d8e043ee99f1518cbe8f",
+   "edited": true,
+   "source_sha256": "512b6be3a40899db1e6f4cc40e488be4a21c39c13b4017c4ea7c8103576d2381",
+   "what_changed": "kept only the lines with a marker string"
+  },
+  {
+   "path": "receipts/6762900/prefill.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.selfservice.json",
+   "bytes": 3132,
+   "sha256": "7d5fb47a1243833234cc1b85afba0d5de544e209de2a549e16ee659e3161e453",
+   "edited": true,
+   "source_sha256": "ab864ba95f0fcd54242cbd7d0ac4fd5169cca4364eadf0bda79200b5a49bada7",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.after-idle.json",
+   "bytes": 8947,
+   "sha256": "91a3d251ae30dc469c324ef157ef7099c3109abcd632ac78158a2d9dc13d8b8d",
+   "edited": true,
+   "source_sha256": "5d574c039f626dffae319b23e926837afc10d6f6f5cb7bbf3c1d7a360f3f7b16",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.after-idle-by-tier.json",
+   "bytes": 3193,
+   "sha256": "5541d109fcd48829b810e247d3b6523216c03e2e8dba34dda68e41ac2302aa64",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.first-chunk-example.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.first-chunk-example.json",
+   "bytes": 1102,
+   "sha256": "5f89466da919dc461118d1edf55d7e7af5c1635cb2c07df9f240d78afcba88e0",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.bc-label-bias.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.bc-label-bias.json",
+   "bytes": 3225,
+   "sha256": "d616286f50cf86c00e9a17a8166689ae76461221a91899f42ceef75d9dc7972b",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.evaluate.log",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.evaluate.log",
+   "bytes": 189,
+   "sha256": "f66c5f49cf1111b26ff8cd667935d29c38a02d0968cc4c29061678b49bd8d9c6",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.selection.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.selection.json",
+   "bytes": 733,
+   "sha256": "fb97bc9762d62ec142a76803d8c5d0118e3fa362ddc200546ab017fd39e3b14c",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.capture.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/prefill.capture.json",
+   "bytes": 1881,
+   "sha256": "a82aa83a0dae6223fbc96ade6da3a5de1cf2fd3f9271b7d9104c1cf36e81b3d3",
+   "edited": true,
+   "source_sha256": "c4335eb10d246dd2bff67abcad48c43167dad1b3b054dfef608a8efc74eca3a0",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.identity.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/prefill.identity.json",
+   "bytes": 240,
+   "sha256": "43ea5648a3437774484dda6499fe93ea4d740a5610057c03404baaa118df704b",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.capture-selection.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/prefill.selection.json",
+   "bytes": 208,
+   "sha256": "ca269f0b3547dfe7583fb7b2ce6728d84b605cb15e09842c0981222bc1fc786b",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/prefill.staging.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/prefill.staging.json",
+   "bytes": 628,
+   "sha256": "2d1a614fc8b90b398913e9b0e66f6469e3ff95f31df70ea279d480552331cc98",
+   "edited": true,
+   "source_sha256": "5a4f69c9a72dcc9e30531de5e3942aa4f426486f9a8c77d77430055e30c8e649",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/prefill.bc-planner-rule.adaptation.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/bc/models/prefill.adapted/adaptation.json",
+   "bytes": 1655,
+   "sha256": "e33b49cf5465812819d449817fe922a5efef544c8ef78c95c022417847dba9fe",
+   "edited": true,
+   "source_sha256": "8a46a3d861b1713da2a1dc5dc23b0a8258d530047e424e461713a6fc7ccdaf5c",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/capture/decode/worker-log-excerpt.log",
+   "source": "rerun-agentx/evidence/6762900/seed/decode.log",
+   "bytes": 547115,
+   "sha256": "d61877b78abdf09cfd43df5d6257686698feb7f5ad44acfb813acaa36d56c1a7",
+   "edited": true,
+   "source_sha256": "b5e870c5cebd8db1b2be6c4339681309d225ce179ce29998d1951d67d5996c9e",
+   "what_changed": "kept only the lines with a marker string"
+  },
+  {
+   "path": "receipts/6762900/decode.selfservice.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.selfservice.json",
+   "bytes": 3134,
+   "sha256": "84aa3bfe99cfac93d8d54bc50f4c87031c4f827601981b52df3b4e007da8d977",
+   "edited": true,
+   "source_sha256": "78dc22fc2e8a30a1cf6be073a67cee3d25d9bac561bbb76da0c9fdec1a680380",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/decode.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.after-idle.json",
+   "bytes": 8972,
+   "sha256": "53ff900c3cbf92cabbfee19ce682cb7d2771bec9cbf1c2c78add0e98f24a041c",
+   "edited": true,
+   "source_sha256": "88813dcfdeac30a2b2a501f3ab572ff0234424fd798f7d2b1012a402498ba937",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/decode.after-idle-by-tier.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.after-idle-by-tier.json",
+   "bytes": 3262,
+   "sha256": "de09b0b3c590dcd20c893556d6250aa5e1af973b354264fc513f49eebb35e4d7",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.bc-label-bias.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.bc-label-bias.json",
+   "bytes": 3285,
+   "sha256": "c6ddf3f5a62f1c87e76115a37c9b427edf833adaca235e3ec6390cd2d9037748",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.evaluate.log",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.evaluate.log",
+   "bytes": 189,
+   "sha256": "cb24e2892a250b6246badc78198f67ef6e79f58a3baced88b7bd70832263b0a7",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.selection.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.selection.json",
+   "bytes": 729,
+   "sha256": "36df47c81d381a171bd7b094037709a9538b89accf9f163b2482131fed88bdb6",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.capture.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/receipts/decode.capture.json",
+   "bytes": 2451,
+   "sha256": "f47681ac03147553f1e0eb93efb49aedd8a163a7ee8f76874132b5388c483beb",
+   "edited": true,
+   "source_sha256": "5b149c6b8aa72472fecd7dd5310ee7d24faea9ff6582940436d4f22c0b2a6e6d",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/decode.identity.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/decode.identity.json",
+   "bytes": 239,
+   "sha256": "01add7503b9d901332d8d544385472a3d39f1bd2f1a9e9d7eff24226824a894f",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.capture-selection.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/decode.selection.json",
+   "bytes": 618,
+   "sha256": "b058511893c0960659ec9c314fb6ad8b3768f82860affc502eae7b7f1e39047f",
+   "edited": false
+  },
+  {
+   "path": "receipts/6762900/decode.staging.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/decode.staging.json",
+   "bytes": 631,
+   "sha256": "12bbd8adbd7a8a8a285645d57f7391db9b37507c2897f5295e33d4f66d3b7ba3",
+   "edited": true,
+   "source_sha256": "20cc6713ce2dd68097143911a216dbf0b0d9cdc7ca88a75658884ee6bad3a610",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/6762900/decode.bc-planner-rule.adaptation.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/6762900/bc/models/decode.adapted/adaptation.json",
+   "bytes": 1649,
+   "sha256": "43c8ea2a4d25db77b37bb633c6eb67161228fb48c70423cddb04446b754d2936",
+   "edited": true,
+   "source_sha256": "0d351782fffa801e6abd6a2dd6126e32c528f937a110f4aad45cb9cf25c6d5f0",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/gpu-label-control/6418388.aggregated.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/gpu-label-control/6418388.aggregated.after-idle.json",
+   "bytes": 11883,
+   "sha256": "494a74ccbb78bef439409e328d2f2d237c3903c30a2397cfa578b6f1937bd77b",
+   "edited": true,
+   "source_sha256": "e7ab1150872e6c01db680f4f5bf185b98a94ed67768dff4dd9d359da7ae7b6e3",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/gpu-label-control/6418391.decode.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/gpu-label-control/6418391.decode.after-idle.json",
+   "bytes": 8824,
+   "sha256": "d0c543df7fb0939c0b7e259f487eed8cd8d8cb081e80037fda69e81f14967b70",
+   "edited": true,
+   "source_sha256": "85e6185994fb9b62caa33d32368801a50077df2fab6fe3751ee27ab60d1c01a7",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "receipts/gpu-label-control/6418391.prefill.after-idle.json",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/gpu-label-control/6418391.prefill.after-idle.json",
+   "bytes": 8928,
+   "sha256": "97c871f32b160b8b024d5796b93824b6a987d910a4be70c7e14b73646f3ea174",
+   "edited": true,
+   "source_sha256": "a1b81b2105b43e2223e73251a7ae7e5fb1b3d4444e5153d304c6a3e905c0a909",
+   "what_changed": "removed the local workspace path prefix"
+  },
+  {
+   "path": "tables.md",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/tables.md",
+   "bytes": 6366,
+   "sha256": "977e8f7ee26707f0606e7d898b21350ca7f860bec5b4b59fd6aaa36876f18905",
+   "edited": false
+  },
+  {
+   "path": "label-comparison.md",
+   "source": "rerun-agentx/scoring/selfservice-iterlatency/label-comparison.md",
+   "bytes": 3599,
+   "sha256": "81e4c1d73519139715a956585c14e6a5d5023b514c26cc0fb745be58c52cec69",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6751332/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/runtime.json",
+   "source": "rerun-agentx/evidence/6751332/runtime.json",
+   "bytes": 547,
+   "sha256": "961812a474b610fb1fa47086cf20cc31b15f2fd3bd1e7d9525ad5687ced5cf96",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/image.sha256",
+   "source": "rerun-agentx/evidence/6751332/image.sha256",
+   "bytes": 112,
+   "sha256": "caef84104ced0086c6dc2aa89001b0422ff069ffdfc5cee5f1baf3c8c7bc5697",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/source.json",
+   "source": "rerun-agentx/evidence/6751332/source.json",
+   "bytes": 1189,
+   "sha256": "f646e4341799599037dac630b1210f239c61cc1f398fedcabc3c1e1111353f74",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/client.jsonl",
+   "source": "rerun-agentx/evidence/6751332/pilot/client.jsonl",
+   "bytes": 23509,
+   "sha256": "27cfd76e19f976a62fb47adaa336b1732050f5282f3c6487fca084d9ba7488b4",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/smoke.log",
+   "source": "rerun-agentx/evidence/6751332/pilot/smoke.log",
+   "bytes": 64,
+   "sha256": "bca0f9ff294756b777c33e6d5cce3fa9c82ce3e9a53118c93886574de691df49",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/exit.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/exit.json",
+   "bytes": 104,
+   "sha256": "3feec6cf052c94bdd67946d1fc79bf6d6abe293565deccb88b1056065d7e90ea",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/registered-models.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/registered-models.json",
+   "bytes": 212,
+   "sha256": "ad5b86ab77b7028a74fdb03dc99a3c5f3f8fb3d053aaab5929202a6989b87585",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/kv-capacity.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/kv-capacity.json",
+   "bytes": 104,
+   "sha256": "841eef4dfba11d84581f107f11647841e63dbd3f3580d89046f7d7185d3254b7",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/gpu-memory-after-load.csv",
+   "source": "rerun-agentx/evidence/6751332/pilot/gpu-memory-after-load.csv",
+   "bytes": 149,
+   "sha256": "cf9b1237c096f088252ae3c5be2ba41add299ffebd5b8a95cdb198f3f1a29e2a",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/timing-check.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/timing-check.json",
+   "bytes": 474,
+   "sha256": "a13bbdd726d60b855f4f008bea97dfb5b83eac3f4fab0703da096e38465247ee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/engine-pilot.jsonl",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/engine-pilot.jsonl",
+   "bytes": 170363,
+   "sha256": "9849b24cbd229409b277aecf0ac602463240de28cee4f30004d998b9e6a58030",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/reuse-check.json",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/reuse-check.json",
+   "bytes": 612,
+   "sha256": "5644273ecdbd476ef8a8164aeb2527f78a61044bdf05cfed3d611814a405cea2",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/traces/fpm.12933483712933763196.000000.jsonl.gz",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated/traces/fpm.12933483712933763196.000000.jsonl.gz",
+   "bytes": 25024,
+   "sha256": "b8064ad54f4675703fe0c9647fba18f892a2cf6410afa17e6e43631387594803",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751332/aggregated/worker-log-excerpt.log",
+   "source": "rerun-agentx/evidence/6751332/pilot/aggregated.log",
+   "bytes": 12369,
+   "sha256": "9af0c829dd94b6c35b5a52a2a5fb36bb2616dc8c67a0b03f1e6a98b208a0b4cd",
+   "edited": true,
+   "source_sha256": "7a2dd9fe7aa515326d06c4bbd0ea9a53afa48ff31a773f9a47b07cf8ca413ab8",
+   "what_changed": "kept only the lines with a marker string"
+  },
+  {
+   "path": "receipts/6751333/dynamo-release.json",
+   "source": "rerun-agentx/evidence/6751333/dynamo-release.json",
+   "bytes": 937,
+   "sha256": "236eca7f81b21692d9c77755727078956c926a3f14f0ce9a0bff671c048aaa03",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/runtime.json",
+   "source": "rerun-agentx/evidence/6751333/runtime.json",
+   "bytes": 931,
+   "sha256": "c4028b6ee5d9c2aeb156229ced0f3e7feeeb4ff2a77d345f3ad2a07cb5980360",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/image.sha256",
+   "source": "rerun-agentx/evidence/6751333/image.sha256",
+   "bytes": 112,
+   "sha256": "caef84104ced0086c6dc2aa89001b0422ff069ffdfc5cee5f1baf3c8c7bc5697",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/source.json",
+   "source": "rerun-agentx/evidence/6751333/source.json",
+   "bytes": 1189,
+   "sha256": "f646e4341799599037dac630b1210f239c61cc1f398fedcabc3c1e1111353f74",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/client.jsonl",
+   "source": "rerun-agentx/evidence/6751333/pilot/client.jsonl",
+   "bytes": 23477,
+   "sha256": "922495c2bae8b6c848bc1b79633cc8d9d8e06582d49d151c55e38da6354225f6",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/smoke.log",
+   "source": "rerun-agentx/evidence/6751333/pilot/smoke.log",
+   "bytes": 64,
+   "sha256": "bca0f9ff294756b777c33e6d5cce3fa9c82ce3e9a53118c93886574de691df49",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/exit.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/exit.json",
+   "bytes": 118,
+   "sha256": "e9d4964022061120a5deeed80c354e76cf8870ad3686f8e1e8bbd2458076c5ee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/registered-models.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/registered-models.json",
+   "bytes": 212,
+   "sha256": "f02782d8e59fb5e34bb23d84b5126c395697f75f0521cd214cd41330c358cb73",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/kv-capacity.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/kv-capacity.json",
+   "bytes": 198,
+   "sha256": "d298597f0cb1a24be7f6843bde125e867b8d2b6881ad4b268081b6ece8718481",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/gpu-memory-after-load.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/gpu-memory-after-load.csv",
+   "bytes": 253,
+   "sha256": "853e7053d895c287e55ec4135a4e8bb335e6f7f2bf92341c75a6d649cc954ed3",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/handoff.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/handoff.json",
+   "bytes": 7444,
+   "sha256": "8d9a47648d7eee97546292d0d2ca20ac2d182ea3a06dcc50a10b405b23df93a0",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/timing-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/timing-check.json",
+   "bytes": 423,
+   "sha256": "2508cc20d0ca4b19c298cf24717e9acbb47eb57cf0b599501d1665500266b8bd",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/engine-pilot.jsonl",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/engine-pilot.jsonl",
+   "bytes": 88596,
+   "sha256": "e806c04a64cabfcad287ee124a848e065d3360545246dbbbe4f44f1e65a24538",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/reuse-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/reuse-check.json",
+   "bytes": 609,
+   "sha256": "de98b40fa067f82f33b4ec1701b829a0aeb7975ada21f441390a11fcb780ccee",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/traces/fpm.5111270567321208584.000000.jsonl.gz",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/traces/fpm.5111270567321208584.000000.jsonl.gz",
+   "bytes": 40728,
+   "sha256": "fffc831a822828b433cf87ebb67a8ea56067d1bbe3fd36a11ca5c34bde96be40",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_0.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_0.csv",
+   "bytes": 4923,
+   "sha256": "8232ffbf3cdab312f48c696598969f1f0884f63cc6dcc02bd2e7d38d1f3ac932",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_1.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_1.csv",
+   "bytes": 4926,
+   "sha256": "cc3e9dc8eab421efaeb428a122a8768ab289d64a5b25445525ebc64084c34b7e",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_2.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_2.csv",
+   "bytes": 4930,
+   "sha256": "0034b92e879916e52748a9a7fc237adaabcb884b085be6bbfa33f21c1bbf1b8d",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_3.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill/transfers/d0244c19-ee62-4099-b97d-dc8c290aee46_3.csv",
+   "bytes": 4930,
+   "sha256": "7b6a7078887d489f9878550e0ccd956881166dbcbaafce5dd9250aa684027146",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/prefill/worker-log-excerpt.log",
+   "source": "rerun-agentx/evidence/6751333/pilot/prefill.log",
+   "bytes": 11593,
+   "sha256": "9ee793903118f4b21f790ba947c193182f4ca776b3c18dcd500b3dc7cb14b215",
+   "edited": true,
+   "source_sha256": "edf81ad38ca1aec27094c82cb0368a22f2d1d3d346f5ac131b6defb2da98f91f",
+   "what_changed": "kept only the lines with a marker string"
+  },
+  {
+   "path": "receipts/6751333/decode/timing-check.json",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/timing-check.json",
+   "bytes": 375,
+   "sha256": "17bf012e4b5e04d0e94aa3504ae8dfb4d22477597fa870006c5c7cc1b71b7cfe",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/engine-pilot.jsonl",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/engine-pilot.jsonl",
+   "bytes": 385382,
+   "sha256": "f4275fc07ac13fd63a8a686559ebfbc7a429044f2d5ff86812939dc80eac0d1e",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/traces/fpm.1207421386938227252.000000.jsonl.gz",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/traces/fpm.1207421386938227252.000000.jsonl.gz",
+   "bytes": 32788,
+   "sha256": "4ce3c225f9a10332ced4a054b42fb11c47c3d8555187e645856edbc808cfa832",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_0.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_0.csv",
+   "bytes": 2907,
+   "sha256": "0a580061bb737d661355c16f16d695fef35a3036d1186d450a2455ec838c76b4",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_0_gen_transfer_summary.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_0_gen_transfer_summary.csv",
+   "bytes": 2326,
+   "sha256": "c4394caec4f1720270084c0a84e37936178860f9dd69cb7ace555e20dfb6db7e",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_1.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_1.csv",
+   "bytes": 2909,
+   "sha256": "1475c6d45348da7bf0371d8e8cffab8a41f1e2e9ac5d67074b15b437866966d9",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_1_gen_transfer_summary.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_1_gen_transfer_summary.csv",
+   "bytes": 2326,
+   "sha256": "be167b474e5703653adf3948dd9c09920d1590b245fb71db8a4db65f06967326",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_2.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_2.csv",
+   "bytes": 2909,
+   "sha256": "8ef775686493fb93cb8a413105d93d4025ecaaf13a9ffaf5fe720c8e07afac28",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_2_gen_transfer_summary.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_2_gen_transfer_summary.csv",
+   "bytes": 2326,
+   "sha256": "2aa6aadda57704337402f0bcc738c70f1d3aa91a618ca924b167502b4dc5416e",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_3.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_3.csv",
+   "bytes": 2908,
+   "sha256": "24e511bf6dbcd409cd29326ec24f280d353c2f3b29725152886fde491a80a83b",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_3_gen_transfer_summary.csv",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode/transfers/9f26a148-3e45-4903-977f-1246097df744_3_gen_transfer_summary.csv",
+   "bytes": 2326,
+   "sha256": "a2f6ad9f56068d803a282dfaf4c22c16046118c67425a32a8aac6580e380ff00",
+   "edited": false
+  },
+  {
+   "path": "receipts/6751333/decode/worker-log-excerpt.log",
+   "source": "rerun-agentx/evidence/6751333/pilot/decode.log",
+   "bytes": 11592,
+   "sha256": "04dbf9188927a64f32f2abc7f71d71443725225366eff15fc760a1209df79e58",
+   "edited": true,
+   "source_sha256": "69f01cc4c52fcbf5a550cf767580324240672e0d91078f59ffe1281ffc23bcd7",
+   "what_changed": "kept only the lines with a marker string"
+  }
+ ]
+}

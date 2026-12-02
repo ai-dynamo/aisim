@@ -1,0 +1,59 @@
+{
+  "role": "decode",
+  "seed": "scoring/selfservice/6418391/bc/models/decode.online-seed",
+  "feedback": "scoring/selfservice/6418391/bc/selected/decode.online.jsonl",
+  "feedback_sha256": "b69b1945f96c6847c8999d31b93c4ecc0c8a8d3ca14845e97ab2c999e542e031",
+  "scored_observations": 196463,
+  "admission": {
+    "rule": "the worker's last pass to complete before each tick, unless it had been idle long enough for a heartbeat",
+    "admit_every_seconds": 5.0,
+    "admitted_observations": 586,
+    "admitted_by_store": {
+      "pure_decode": 586
+    },
+    "last_admitted_observation_index": 196399,
+    "idle_ticks": 59,
+    "heartbeat_seconds": 1.0,
+    "tick_offset_seconds": 2.5
+  },
+  "scores": {
+    "frozen": {
+      "pure_decode": {
+        "n": 196463.0,
+        "mape_pct": 4.755942193226905,
+        "median_ape_pct": 3.453279253620794,
+        "p95_ape_pct": 15.584478226716513
+      },
+      "_all": {
+        "n": 196463.0,
+        "mape_pct": 4.755942193226905,
+        "median_ape_pct": 3.453279253620794,
+        "p95_ape_pct": 15.584478226716513
+      }
+    },
+    "adaptive": {
+      "pure_decode": {
+        "n": 196463.0,
+        "mape_pct": 6.594621621840844,
+        "median_ape_pct": 4.111231430089909,
+        "p95_ape_pct": 21.806547354118766
+      },
+      "_all": {
+        "n": 196463.0,
+        "mape_pct": 6.594621621840844,
+        "median_ape_pct": 4.111231430089909,
+        "p95_ape_pct": 21.806547354118766
+      }
+    }
+  },
+  "restored_prediction_ms": 8.729361967844563,
+  "restore_check": "last observation prediction only; not an accuracy qualification",
+  "predictions": {
+    "file": "predictions.jsonl",
+    "sha256": "d8c0370349780cff6f9fed8e05f6cac94677c60f56b2a4d64030da463b20ee97"
+  },
+  "runtime_library": {
+    "path": "runtime-release/aisim/_runtime.abi3.so",
+    "sha256": "2c793012ecdced0317ecbe805c59f07df4a6eec09951a8b7e1d5e7a9d86ad003"
+  }
+}

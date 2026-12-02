@@ -1,0 +1,24 @@
+{
+  "selection_sha256": "787ab0b1cc563ece1a1a8748da5797b45a444f6bd00d284d1fb6ffb64099443b",
+  "capture_report_sha256": "ab6a194e0b6b49cccd7ee0cc687f99ccf2ac4c3b5f0c5d7669856cf28a1e5ff9",
+  "role": "decode",
+  "split": "alternating_per_work_kind",
+  "counts": {
+    "train:decode": 214602,
+    "test:decode": 214602
+  },
+  "excluded": {
+    "outside_selected_ranges": 68,
+    "idle_in_selected_ranges": 970
+  },
+  "outputs": {
+    "train": {
+      "path": "selected/decode.train.jsonl",
+      "sha256": "2ce384f1e422d98daba9a16be9b361e704ceb5327ef5c526c45ed7f11d6182a8"
+    },
+    "test": {
+      "path": "selected/decode.test.jsonl",
+      "sha256": "e5d36aa54fcc1aca80fefad6d39c4863b41570b7f644af9040f0a793b58d699b"
+    }
+  }
+}
