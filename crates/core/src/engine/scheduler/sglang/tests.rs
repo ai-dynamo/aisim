@@ -7986,3 +7986,45 @@ mod requested_max_budget {
         assert_eq!(reserve_destination(&mut core, 2, 8, 2, 2), reserved);
     }
 }
+
+mod token_usage_metric {
+    use super::*;
+
+    const PAGE_SIZE: usize = 4;
+    const NUM_PAGES: usize = 16;
+    const TOTAL_TOKENS: f64 = (NUM_PAGES * PAGE_SIZE) as f64;
+
+    #[test]
+    fn token_usage_counts_evictable_radix_tokens_as_free() {
+        let mut core = SglangCore::new(test_args(NUM_PAGES, PAGE_SIZE, 64));
+        let tokens = vec![7; 8];
+
+        let held = core.kv_manager.allocate_for_request(&tokens).unwrap();
+        let running = core.mocker_metrics();
+        assert_eq!(running.sglang_token_usage, 8.0 / TOTAL_TOKENS);
+        assert_eq!(running.gpu_cache_usage_perc, running.sglang_token_usage);
+
+        core.kv_manager.finish(&tokens, held.lease);
+        assert_eq!(core.kv_manager.cache().evictable_size, 8);
+        let finished = core.mocker_metrics();
+        assert_eq!(finished.sglang_token_usage, 0.0);
+        assert_eq!(finished.gpu_cache_usage_perc, 8.0 / TOTAL_TOKENS);
+    }
+
+    #[test]
+    fn token_usage_matches_sglang_formula_with_held_and_evictable_tokens() {
+        let mut core = SglangCore::new(test_args(NUM_PAGES, PAGE_SIZE, 64));
+        let cached = vec![3; 12];
+        let lease = core.kv_manager.allocate_for_request(&cached).unwrap().lease;
+        core.kv_manager.finish(&cached, lease);
+        let _held = core.kv_manager.allocate_for_request(&[5; 20]).unwrap();
+
+        let cache = core.kv_manager.cache();
+        let used = cache.total_tokens() - (cache.available_tokens() + cache.evictable_size);
+        assert_eq!(used, 20);
+        assert_eq!(
+            core.mocker_metrics().sglang_token_usage,
+            used as f64 / cache.total_tokens() as f64
+        );
+    }
+}

@@ -1995,6 +1995,59 @@ def test_recovered_glm_cell_gets_a_producer_receipt(monkeypatch, tmp_path):
         assert receipt == _expected_producer_receipt(plan, cell, attempt_id)
 
 
+def _stage_glm_smoke_artifact(tmp_path, monkeypatch, plan, payload):
+    from . import test_fpm_glm53flash_native_collection as nc
+
+    _, _, checkpoint = _staged_run(monkeypatch, tmp_path, plan, smoke=True)
+    (cell,) = plan.cells
+    attempt = checkpoint["cells"][cell.cell_id]["attempt_id"]
+    cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
+    pod = cell_dir / "raw/pod-0"
+    provenance = pod / COLLECTOR_PROVENANCE_FILENAME
+    _write_provenance(provenance, cell_id=cell.cell_id, plan_sha256=plan.sha256, attempt_id=attempt)
+    record = json.loads(provenance.read_bytes())
+    record["runtime"]["backend_version"] = "0.33.0"
+    provenance.write_text(json.dumps(record))
+    nc._glm_producer_shape(tmp_path)(cell.workload_kind, payload)
+    artifact = nc.write_glm_rank(pod, payload)
+    assert _runtime_collection_summary(cell, cell_dir / "raw", plan=plan)["measured_point_count"] == 2
+    checkpoint_path = tmp_path / "checkpoints/fpm_forward_smoke.json"
+    assert _rerun_smoke(tmp_path, plan, retry_failed=False, publish_database=True) == []
+    passed = json.loads(checkpoint_path.read_bytes())
+    return artifact, passed
+
+
+@pytest.mark.parametrize("bad_hash", [False, True])
+@pytest.mark.parametrize(
+    ("phase", "field"), [("prefill", "wall_time"), ("prefill", "end_monotonic"), ("decode", "end_monotonic")]
+)
+def test_passed_glm_cell_with_oversized_warmup_can_start_a_new_attempt(tmp_path, monkeypatch, phase, field, bad_hash):
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
+
+    from . import test_fpm_glm53flash_native_collection as nc
+    from .test_fpm_runtime_memory import _glm_plan
+
+    plan = _glm_plan(tmp_path, worker_type=phase)
+    (cell,) = plan.cells
+    points = [nc.PREFILL_COLD, nc.PREFILL_CACHED] if phase == "prefill" else nc.DECODE_POINTS
+    payload = nc.glm_native_payload(phase, points=points)
+    payload["execution_identity"] = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
+    artifact, passed = _stage_glm_smoke_artifact(tmp_path, monkeypatch, plan, payload)
+    assert passed["smoke"]["status"] == "passed"
+    record = json.loads(artifact.read_bytes())
+    if bad_hash:
+        record["serving_config"].update(block_size=1088, hash_block_size=1088)
+        nc.write_glm_rank(artifact.parent, record)
+    nc._oversize_first_warmup_time(record, artifact, field)
+    artifact.write_text(json.dumps(record))
+    diagnostic = "missing or invalid forward for warmup 0"
+    if field == "end_monotonic":
+        diagnostic = "benchmark_sample contradicts its local timing interval"
+        if bad_hash:
+            diagnostic = f"expected 2176, found 1088: {artifact}. {diagnostic}"
+    _check_glm_smoke_retry(tmp_path, monkeypatch, plan, passed, diagnostic)
+
+
 def _glm_cell_to_recover(tmp_path: Path, *, status: str, attempt_id: str = "attempt-1", legacy_plan: bool = False):
     """A smoke campaign with one complete GLM-5.3-Flash prefill cell that the checkpoint does not list as passed.
 
@@ -2145,24 +2198,10 @@ def test_passed_glm_cell_with_invalid_measurement_can_start_a_new_attempt(
     from .test_fpm_runtime_memory import _glm_plan
 
     plan = _glm_plan(tmp_path, worker_type="prefill")
-    _, _, checkpoint = _staged_run(monkeypatch, tmp_path, plan, smoke=True)
     (cell,) = plan.cells
-    attempt = checkpoint["cells"][cell.cell_id]["attempt_id"]
-    cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
-    pod = cell_dir / "raw/pod-0"
-    provenance = pod / COLLECTOR_PROVENANCE_FILENAME
-    _write_provenance(provenance, cell_id=cell.cell_id, plan_sha256=plan.sha256, attempt_id=attempt)
-    record = json.loads(provenance.read_bytes())
-    record["runtime"]["backend_version"] = "0.33.0"
-    provenance.write_text(json.dumps(record))
     payload = nc.glm_native_payload("prefill", points=[nc.PREFILL_COLD, nc.PREFILL_CACHED])
     payload["execution_identity"] = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
-    nc._glm_producer_shape(tmp_path)("prefill", payload)
-    artifact = nc.write_glm_rank(pod, payload)
-    assert _runtime_collection_summary(cell, cell_dir / "raw", plan=plan)["measured_point_count"] == 2
-    checkpoint_path = tmp_path / "checkpoints/fpm_forward_smoke.json"
-    assert _rerun_smoke(tmp_path, plan, retry_failed=False, publish_database=True) == []
-    passed = json.loads(checkpoint_path.read_bytes())
+    artifact, passed = _stage_glm_smoke_artifact(tmp_path, monkeypatch, plan, payload)
     assert passed["smoke"]["status"] == "passed"
     record = json.loads(artifact.read_bytes())
     if fault == "samples":
@@ -2173,6 +2212,13 @@ def test_passed_glm_cell_with_invalid_measurement_can_start_a_new_attempt(
         record["serving_config"].update(block_size=1088, hash_block_size=1088)
     artifact.write_text(json.dumps(record))
 
+    _check_glm_smoke_retry(tmp_path, monkeypatch, plan, passed, diagnostic)
+
+
+def _check_glm_smoke_retry(tmp_path, monkeypatch, plan, passed, diagnostic):
+    (cell,) = plan.cells
+    attempt = passed["cells"][cell.cell_id]["attempt_id"]
+    checkpoint_path = tmp_path / "checkpoints/fpm_forward_smoke.json"
     with monkeypatch.context() as retained:
         retained.setattr(fpm_runner, "_runtime_collection_summary", _runtime_collection_summary)
         errors = _rerun_smoke(tmp_path, plan, retry_failed=False, publish_database=True)
