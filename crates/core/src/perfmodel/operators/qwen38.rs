@@ -681,11 +681,16 @@ pub struct Qwen38PrefillHostOp {
     pub moe_ep_size: u32,
 }
 
-/// Share of the shorter of host and GPU time that does not overlap the longer:
-/// `step = max(G, H) + PREFILL_HOST_OVERLAP * min(G, H)`. Fit pooled over the
-/// prefill steps of the AgentX seed-42 step captures (calibration seed, not the
-/// scored seed 7) of the seven cells below; per cell the fit is 0.17-0.25.
-pub const PREFILL_HOST_OVERLAP: f64 = 0.19;
+/// Share of the host floor that stays exposed when the GPU work is longer:
+/// `step = max(G + PREFILL_HOST_EXPOSED * H, H)`. Measured on the launch-cost
+/// benchmark (idle server, FPM wall `W`, nsys GPU busy `G`, `H` = launches x
+/// host us per launch below): the only GPU-bound shapes, 512 new tokens x 4
+/// requests, give `(W - G) / H` = 0.164 on B200 TP1 (job 3113698) and 0.160
+/// on B300 TP1 (job 1766473); 0.162 is their mean. It rests on these 2 shapes
+/// of 2 SKUs. Host-bound shapes hide the GPU work entirely (`W = H` within
+/// 1 % RMS on GB300 TP1 and TP4/EP4, jobs 2501126 and 2501128), hence no GPU
+/// term below `H`.
+pub const PREFILL_HOST_EXPOSED: f64 = 0.162;
 
 /// Per-request new tokens from which a forward runs the long launch count.
 const PREFILL_LONG_TOKENS: u32 = 128;
@@ -742,7 +747,7 @@ impl Qwen38PrefillHostOp {
 
 /// A prefill forward's time from its GPU time `gpu_ms` and host floor `host_ms`.
 pub fn floored_prefill_ms(gpu_ms: f64, host_ms: f64) -> f64 {
-    gpu_ms.max(host_ms) + PREFILL_HOST_OVERLAP * gpu_ms.min(host_ms)
+    (gpu_ms + PREFILL_HOST_EXPOSED * host_ms).max(host_ms)
 }
 
 #[cfg(test)]
@@ -942,9 +947,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn floored_prefill_adds_the_unoverlapped_share_of_the_shorter_time() {
-        assert!((floored_prefill_ms(10.0, 35.0) - (35.0 + 0.19 * 10.0)).abs() < 1e-12);
-        assert!((floored_prefill_ms(50.0, 35.0) - (50.0 + 0.19 * 35.0)).abs() < 1e-12);
+    fn floored_prefill_exposes_part_of_the_host_time_only_when_gpu_bound() {
+        // Host-bound: the GPU work hides behind the launches.
+        assert_eq!(floored_prefill_ms(10.0, 35.0), 35.0);
+        // GPU-bound: a measured share of the host time stays exposed.
+        assert!((floored_prefill_ms(50.0, 35.0) - (50.0 + 0.162 * 35.0)).abs() < 1e-12);
+        // The crossover is continuous.
+        assert!((floored_prefill_ms(35.0 * (1.0 - 0.162), 35.0) - 35.0).abs() < 1e-12);
         // No floor leaves the GPU time unchanged.
         assert_eq!(floored_prefill_ms(50.0, 0.0), 50.0);
     }

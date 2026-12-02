@@ -105,10 +105,13 @@ launch. Both were measured on SGLang v0.5.23 for each system and TP/EP size
 (on B200, B300 and GB300 a forward below 128 new tokens per request makes
 about 180 fewer launches; the H200 count does not change). The H200 host
 times are upper bounds: there the GPU is busy about half of the wall.
-The engine prices the prefill as `max(G, H) + 0.19 min(G, H)`, where `G` is
-the GPU time of the other prefill ops; the floor op reports the difference
-from `G`. The 0.19 is the share that does not overlap, fitted on the AgentX
-seed-42 step captures (0.17-0.25 per deployment).
+The engine prices the prefill as `max(G + 0.162 H, H)`, where `G` is the GPU
+time of the other prefill ops; the floor op reports the difference from `G`.
+A host-bound prefill hides its GPU work behind the launches. A GPU-bound one
+leaves 0.162 of the host time exposed: measured as `(W - G) / H` (FPM wall,
+nsys GPU busy) on the only GPU-bound benchmark shapes, 512 new tokens x 4
+requests on B200 and B300 TP1 (0.164 and 0.160). The value rests on those 2
+shapes of 2 GPUs; per-GPU values follow from more GPU-bound shapes.
 
 | System | TP / EP | Launches (< 128 / >= 128 tokens) | Host us per launch |
 | --- | --- | --- | --- |
