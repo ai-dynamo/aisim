@@ -616,6 +616,14 @@ are resident.
   across `nextn` or TP/EP sizes, as a Sweeper ranking makes, favours the
   unmeasured configuration: B200 TP1 at 8 requests adds about 980 us per
   decode iteration at `nextn` 3 and nothing at `nextn` 2.
+- A decode iteration cell is looked up by system, TP/EP size and `nextn`
+  only; the lookup does not check the GDN verify lane, the SSM state dtype
+  or the KV dtype its captures ran with (H200 TP2/EP2 ReplaySSM, H200
+  TP4/EP4 FlashInfer, H200 FP32 state, Blackwell BF16 state, B300 TP1 FP8
+  KV), and the state-commit part depends on the lane. A deployment on
+  another lane or dtype reads the cell's terms with only the cell's range
+  note. Keying the cell on its lane waits until the scored configurations
+  carry serving's lane flags.
 - At one request the forward passes already price above SGLang's timers
   (verify +2.6..+4.3 %, draft +0.9..+5.5 % on the held-out seed), which the
   missing work between the timers used to hide. With the decode iteration
@@ -625,7 +633,8 @@ are resident.
 - End to end, on 26 InferenceX AgentX serving points of SGLang 0.5.23, the
   decode iteration terms bring TPOT within its gate at 15 points by the
   end-to-end check (13 without them) and at 19 by the quantile check (16
-  without them).
+  without them); records: aisim-infx-cache
+  `87155e82e05ca640e28b800b4966375a2f59c675`.
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
   - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us
