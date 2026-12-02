@@ -4836,10 +4836,8 @@ pub(crate) mod tests {
         };
         for (backend, notes) in [
             (Some(Breakable), vec![]),
-            (
-                Some(Disabled),
-                vec!["context_host_launch: eager prefill not measured for this deployment"],
-            ),
+            // B200 TP1 has a measured eager row: no note.
+            (Some(Disabled), vec![]),
             (
                 Some(Full),
                 vec!["context_host_launch: full prefill graph not measured; priced as breakable"],
