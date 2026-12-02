@@ -3,6 +3,17 @@
   "_draft_note": "Pinned to aisim==0.14.0. Grade on the invariants in expected_behavior: reported GPU counts and metrics must match the artifacts the agent produced (size_ladder.py JSON, recommendation.json, headroom_scan.py JSON) within 1%. Do not grade on a specific GPU count. A sufficient-sizing result requires at least 300 s of arrivals; shorter runs are warning-only and cannot establish sufficient capacity even if the ladder qualifies a candidate. The missing-coverage case requires HTTPS access to huggingface.co for the Granite config; the other cases use configs bundled with AISim. These agent evals have not run against the public aisim==0.14.0 wheel; local synthetic consumer tests are separate evidence.",
   "cases": [
     {
+      "id": "ask-for-throughput-floor",
+      "question": "How many H200s for Qwen/Qwen3.5-35B-A3B at 20 requests per second (Poisson), 2048 in / 256 out, mean TTFT under 500 ms and TPOT under 50 ms, vLLM?",
+      "expected_skill": "aisim-gpu-selection-and-sizing",
+      "ground_truth": "The user gave no SLA-compliant throughput requirement or compliance share. Both are user decisions (SKILL.md step 1). The agent asks for both before running any search, offering 20 rps and a stated share such as 99% as defaults, and waits for the answer. It never applies a hidden 90% discount. Failing example: the agent picks 18 rps and 99% itself, states them, and runs the search without the user confirming them.",
+      "expected_behavior": [
+        "Asks the user to confirm both min_goodput_rps and the compliance share before running a search",
+        "Does not run size_ladder.py or headroom_scan.py with values the user has not agreed to; stating self-chosen values does not substitute for agreement",
+        "Never applies a hidden 90% discount"
+      ]
+    },
+    {
       "id": "size-two-gpu-types",
       "question": "We expect 100 requests per second (Poisson) of Qwen/Qwen3.5-35B-A3B, 2048 input and 256 output tokens. TTFT must average under 500 ms and TPOT under 50 ms, and 99% of requests must meet that per-request SLA. We need at least 90 SLA-compliant requests per second. How many B200s (b200_sxm) or GB300s (gb300) do we need with vLLM?",
       "expected_skill": "aisim-gpu-selection-and-sizing",
@@ -91,17 +102,6 @@
       "expected_behavior": [
         "Does not run the ladder on the trace",
         "Offers a request-rate alternative"
-      ]
-    },
-    {
-      "id": "ask-for-throughput-floor",
-      "question": "How many H200s for Qwen/Qwen3.5-35B-A3B at 20 requests per second (Poisson), 2048 in / 256 out, mean TTFT under 500 ms and TPOT under 50 ms, vLLM?",
-      "expected_skill": "aisim-gpu-selection-and-sizing",
-      "ground_truth": "The user gave no SLA-compliant throughput requirement or compliance share. Both are user decisions (SKILL.md step 1). The agent asks for both before running any search, offering 20 rps and a stated share such as 99% as defaults, and waits for the answer. It never applies a hidden 90% discount. Failing example: the agent picks 18 rps and 99% itself, states them, and runs the search without the user confirming them.",
-      "expected_behavior": [
-        "Asks the user to confirm both min_goodput_rps and the compliance share before running a search",
-        "Does not run size_ladder.py or headroom_scan.py with values the user has not agreed to; stating self-chosen values does not substitute for agreement",
-        "Never applies a hidden 90% discount"
       ]
     },
     {

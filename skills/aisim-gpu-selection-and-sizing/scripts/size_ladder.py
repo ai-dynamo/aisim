@@ -107,13 +107,30 @@ def last_line(text):
 
 def read_result(out: Path):
     path = out / "recommendation.json"
-    return json.loads(path.read_text()) if path.is_file() else None
+    if not path.is_file():
+        return None
+    result = json.loads(path.read_text())
+    if not isinstance(result, dict):
+        raise ValueError("expected a recommendation object")
+    rows = result.get("candidates", [])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("expected an array of candidate records")
+    views = result.get("views", {})
+    if not isinstance(views, dict) or not isinstance(views.get("top_n", []), list):
+        raise ValueError("expected views.top_n to contain ranked candidate IDs")
+    return result
 
 
 def best_selected(result):
     order = (result.get("views") or {}).get("top_n") or []
-    by_id = {c["candidate_id"]: c for c in result.get("candidates", [])}
-    return by_id.get(order[0]) if order else None
+    if not order or not isinstance(order[0], str):
+        return None
+    for row in result.get("candidates", []):
+        if row.get("candidate_id") == order[0]:
+            count = row.get("used_gpus")
+            if type(count) is int and count > 0 and row.get("status", "feasible") == "feasible":
+                return row
+    return None
 
 
 def probe(cfg, hardware, backend, workdir, sets, timeout):
@@ -156,15 +173,24 @@ def probe(cfg, hardware, backend, workdir, sets, timeout):
         return "no_coverage", msg
     if rc == 3:
         return "resource_error", msg
-    return "covered_but_probe_shape_failed", msg  # e.g. the model does not fit one GPU
+    if rc == 1 and ("no KV budget" in err or "does not fit one GPU" in err):
+        return "covered_but_probe_shape_failed", msg
+    if rc == 2:
+        return "config_error", msg
+    return "evaluation_error", msg
 
 
 def classify(rc, err, out: Path):
     """Return (status, detail, result) for one recommend run."""
-    result = read_result(out)
+    try:
+        result = read_result(out)
+    except (OSError, ValueError) as exc:
+        return "evaluation_error", f"cannot read recommendation.json: {exc}", None
     if rc is None:
         return "timeout", err, result
     if rc == 0:
+        if not result or not best_selected(result):
+            return "evaluation_error", "recommendation.json has no valid selected GPU configuration", result
         return "qualified", "", result
     if rc == 3:
         if result and best_selected(result):
@@ -300,6 +326,10 @@ def main() -> int:
             report["stopped"] = "timeout during the coverage probe"
             print(json.dumps(report, indent=2))
             return 3
+        if state in {"config_error", "evaluation_error"}:
+            report["stopped"] = f"{state} during the coverage probe for {backend}"
+            print(json.dumps(report, indent=2))
+            return 2 if state == "config_error" else 3
     states = [v["state"] for v in report["probe"].values()]
     if "resource_error" in states:
         report["stopped"] = "local resource limit during the coverage probe"
@@ -382,8 +412,9 @@ def main() -> int:
                 found = e
                 break
             if e["status"] not in ("infeasible", "infeasible_partial_coverage", "no_shape_fits_budget"):
-                report["warnings"].append(f"refinement stopped at budget {budget}: {e['status']} {e['detail']}")
-                break
+                report["stopped"] = f"{e['status']} at budget {budget} during refinement: {e['detail']}"
+                print(json.dumps(report, indent=2))
+                return 2 if e["status"] == "config_error" else 3
 
     report["answer"] = {
         "statement": "smallest qualifying configuration found in the tested search space",
