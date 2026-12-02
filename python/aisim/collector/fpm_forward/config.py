@@ -497,6 +497,25 @@ def collection_phases(worker_type: str | None) -> tuple[str, ...]:
     raise ValueError("worker_type must be prefill, decode or aggregated")
 
 
+def model_requires_eager(architecture: str | None, collection) -> bool:
+    """Resolve automatic execution from the checkpoint architecture and requested graph settings."""
+    if architecture != "DeepseekV41ForCausalLM":
+        return False
+    if (
+        collection.cudagraph_mode not in (None, "NONE")
+        or collection.cudagraph_capture_sizes is not None
+        or collection.max_cudagraph_capture_size is not None
+        or collection.max_prefill_cudagraph_size is not None
+        or collection.prefill_cudagraph_policy != "runtime"
+    ):
+        raise ValueError(
+            "DeepSeek V4.1 requires eager execution; pass --fpm-enforce-eager, or use "
+            "--fpm-prefill-cudagraph-policy runtime without CUDA graph capture flags "
+            "(cudagraph_mode=NONE)"
+        )
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class FPMCollectionOptions:
     """Resolved FPM case-space controls.
@@ -564,20 +583,8 @@ class FPMCollectionOptions:
     slurm_cpu_bind: str | None = None
 
     def resolve_model_execution(self, architecture: str | None) -> FPMCollectionOptions:
-        if architecture != "DeepseekV41ForCausalLM" or self.enforce_eager:
+        if self.enforce_eager or not model_requires_eager(architecture, self):
             return self
-        if (
-            self.cudagraph_mode not in (None, "NONE")
-            or self.cudagraph_capture_sizes is not None
-            or self.max_cudagraph_capture_size is not None
-            or self.max_prefill_cudagraph_size is not None
-            or self.prefill_cudagraph_policy != "runtime"
-        ):
-            raise ValueError(
-                "DeepSeek V4.1 requires eager execution; pass --fpm-enforce-eager, or use "
-                "--fpm-prefill-cudagraph-policy runtime without CUDA graph capture flags "
-                "(cudagraph_mode=NONE)"
-            )
         return replace(self, enforce_eager=True)
 
     def __post_init__(self) -> None:

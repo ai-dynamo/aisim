@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import stat
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -118,6 +119,7 @@ def checkpoint_launch(
     private_environment: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Resolve stage-2 facts; configuration names never determine topology."""
+    from collector.fpm_forward.config import model_requires_eager
     from collector.fpm_forward.runtime_probe import normalize_probe_launch
 
     config = state.configurations[name]
@@ -256,6 +258,7 @@ def checkpoint_launch(
                 "max_num_seqs": max_sequences,
                 "gpu_memory_utilization": collection.memory_fraction,
                 "prefill_cudagraph_policy": collection.prefill_cudagraph_policy,
+                "enforce_eager": model_requires_eager(model_config.suggestions.get("architecture"), collection),
                 "max_prefill_cudagraph_size": collection.max_prefill_cudagraph_size,
                 **{
                     field: getattr(collection, field)
@@ -1609,11 +1612,18 @@ def _publish_staged_probe_reports(state, output):
             staged = output.parent / f".{path.name}.pending"
             if not staged.exists():
                 continue
-            output.mkdir(parents=True, exist_ok=True)
-            descriptor = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            # Keep one lock inode for this output, outside its fresh-directory check.
+            key = hashlib.sha256(os.fsencode(output.name)).hexdigest()
+            lock = output.parent / f".onboarding-probe-reports-{key}.lock"
+            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ValueError(f"runtime probe report lock must be a regular file: {lock}")
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
                 if staged.exists():
+                    if output.is_symlink():
+                        raise ValueError("runtime output must not be a symlink")
+                    output.mkdir(parents=True, exist_ok=True)
                     _publish_probe_report(path, staged, event["sha256"])
             finally:
                 os.close(descriptor)

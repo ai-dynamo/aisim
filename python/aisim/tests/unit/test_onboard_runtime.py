@@ -4414,6 +4414,91 @@ def test_collection_inputs_without_probe_do_not_reverify_finalized_quality(monke
     assert runtime.runtime_collection_inputs(None, None) == ([], None)
 
 
+@pytest.mark.parametrize("change", [None, "image", "model_digest"])
+def test_deepseek_v41_completed_probe_resumes_with_resolved_eager_policy(tmp_path, monkeypatch, change):
+    from collector.fpm_forward import runner
+
+    from aisim.support import runtime, versioning
+    from aisim_core.sdk.utils import _get_model_config_path
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, index, launch = _campaign(tmp_path)
+    model = Path(launch["model_config"]["path"])
+    config = json.loads((Path(_get_model_config_path()) / "deepseek-ai--DeepSeek-V4.1-Flash_config.json").read_text())
+    _write(model, config)
+    _write(Path(launch["identity"]["model"]) / "config.json", config)
+    state = _load(checkpoint)
+    save_checkpoint(
+        checkpoint,
+        patch={
+            "configurations": {
+                "tp2": {
+                    "draft_request": {"identity": {"model_kind": "moe"}, "search": {"moe_tensor_parallel": 2}},
+                    "inputs": {
+                        "precision": {
+                            "gemm_quant_mode": "fp8_block",
+                            "moe_quant_mode": "w4a8_mxfp4_mxfp8",
+                            "kv_cache_dtype": "fp8",
+                            "fmha_quant_mode": "fp8",
+                        }
+                    },
+                }
+            }
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    original_draft = _load(checkpoint).configurations["tp2"].draft_request
+    assert original_draft["collection"]["prefill_cudagraph_policy"] == "runtime"
+    assert "enforce_eager" not in original_draft["collection"]
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda _: {"backend_version": launch["identity"]["framework_version"]}
+    )
+    output = tmp_path / "deepseek-probe"
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(output),
+        "--instrumentation",
+        str(index.parent / "manifest.yaml"),
+        "--execute",
+    ]
+    assert cli.main(command) == 0
+    observations = output / "observations.json"
+    original = observations.read_bytes()
+    recorded = json.loads(original)["configurations"]["tp2"]
+    assert recorded["launch"]["collection"]["enforce_eager"] is True
+    assert len(recorded["attempts"]) == 1
+    assert executions == [("tp2", "prefill"), ("tp2", "decode")]
+    if change == "image":
+        command.extend(["--image", "fixture:changed-image"])
+    elif change == "model_digest":
+        _write(model, {**config, "revision_marker": "changed"})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _: pytest.fail("resume must not detect again"))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: pytest.fail("resume must not launch a worker"))
+    assert cli.main([*command, "--resume"]) == int(change is not None)
+    state = _load(checkpoint).configurations["tp2"]
+    result = state.history[-1]["result"]
+    if change is None:
+        assert result["resumed"] is True
+        assert result["attempt_id"] == recorded["active_attempt_id"]
+        # Import and checkpoint verification use these same reviewed launch facts.
+        _, reviewed, _ = runtime.checkpoint_launch(_load(checkpoint), "tp2", checkpoint)
+        assert reviewed == recorded["launch"]
+    else:
+        assert result["diagnostics"] == ["launch settings changed; use a fresh probe output directory"]
+    assert state.draft_request == original_draft
+    assert observations.read_bytes() == original
+
+
 @pytest.mark.parametrize("changed_context", [False, True])
 def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_path, monkeypatch, changed_context):
     from collector.fpm_forward import runner
@@ -5673,6 +5758,7 @@ def test_preplan_report_checkpoint_failure_allows_retry_without_adopting_unrelat
 
 
 def test_concurrent_probe_report_replay_reuses_single_publication(tmp_path, monkeypatch):
+    import stat
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from types import SimpleNamespace
@@ -5695,17 +5781,15 @@ def test_concurrent_probe_report_replay_reuses_single_publication(tmp_path, monk
         if target == path:
             writing.set()
             assert competing.wait(5)
-            # An independent publication lock on this directory must still be held.
-            descriptor = runtime.os.open(output, runtime.os.O_RDONLY)
-            try:
-                with pytest.raises(BlockingIOError):
-                    flock(descriptor, runtime.fcntl.LOCK_EX | runtime.fcntl.LOCK_NB)
-            finally:
-                runtime.os.close(descriptor)
         return replace(source, target)
 
     def take_lock(descriptor, flags):
+        # Linux NFS requires an exclusive lock's descriptor to be open for writing.
+        assert stat.S_ISREG(runtime.os.fstat(descriptor).st_mode)
+        assert runtime.fcntl.fcntl(descriptor, runtime.fcntl.F_GETFL) & runtime.os.O_ACCMODE != runtime.os.O_RDONLY
         if writing.is_set():
+            with pytest.raises(BlockingIOError):
+                flock(descriptor, runtime.fcntl.LOCK_EX | runtime.fcntl.LOCK_NB)
             competing.set()
         return flock(descriptor, flags)
 
