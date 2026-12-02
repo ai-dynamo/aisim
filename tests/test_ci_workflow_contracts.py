@@ -5463,6 +5463,12 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
             .replace(f'version = "{current_version}"', f'version = "{base_version}"')
         )
     core_manifest = tmp_path / "crates/core/Cargo.toml"
+    if base_version != current_version:
+        # Release branches through 0.14.0 declare the cdylib that main dropped, and
+        # nightly builds them with main's tools.
+        text = re.sub(r"(?m)^crate-type = .*\n", "", core_manifest.read_text())
+        core_manifest.write_text(text.replace("[lib]\n", '[lib]\ncrate-type = ["rlib", "cdylib"]\n', 1))
+        assert tomllib.loads(core_manifest.read_text())["lib"]["crate-type"] == ["rlib", "cdylib"]
     if not inherit_version:
         core_manifest.write_text(
             core_manifest.read_text().replace("version.workspace = true", f'version = "{base_version}"')
@@ -6015,6 +6021,15 @@ def test_release_manifest_discovery_rejects_unknown_tool_only_manifests(tmp_path
     target.write_text("[dependency-groups]\nci = []\n")
     with pytest.raises(AssertionError, match="missing project name"):
         release_artifacts.check_manifests()
+
+
+def test_core_crate_builds_only_as_an_rlib():
+    # Any other crate type makes Cargo finish this crate's whole compile before it
+    # starts a dependent such as Dynamo. maturin adds the wheel's cdylib on its own
+    # command line. The release validator also builds release branches, which keep
+    # their cdylib, so this rule lives here and not in check_manifests.
+    lib = tomllib.loads((REPOSITORY_ROOT / "crates/core/Cargo.toml").read_text()).get("lib", {})
+    assert set(lib.get("crate-type", ["lib"])) <= {"lib", "rlib"}
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])
