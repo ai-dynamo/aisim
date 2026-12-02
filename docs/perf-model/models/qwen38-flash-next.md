@@ -53,7 +53,9 @@ it.
 
 Past the switch the kernel's time follows the batch's longest request rather
 than its mean context. Optional `qsa_indexer` rows (phase `generation`, role
-`target`, the `qsa` key) time the kernel alone, per call and layer:
+`target`) time the kernel alone, per call and layer. They are keyed like the
+`qsa` rows but without the attention heads (`num_heads`, `num_kv_heads`,
+`head_dim`), which the kernel does not read and the rows record as 0:
 
 | Column | Meaning |
 | --- | --- |
@@ -74,9 +76,13 @@ read at and `L_max` the longest decode request's. `idx` is piecewise linear in
 the boundary value outside them. The term is 0 without these rows, below the
 switch and without per-request lengths. Those come from the
 `ForwardPassMetrics` lists `extend_lengths` and `past_kv_lengths` of a rank
-without prefill tokens. Replay's iteration pricing passes them for every
-decode-only rank when the table has the rows; its per-phase decode pricing
-passes only the mean and gets no term.
+without prefill tokens, one entry per query row like the operation-level
+counters: a verify request's `nextn + 1` rows each at its length, one token
+each. Replay's iteration pricing passes them for every decode-only rank when
+the table has the rows; its per-phase decode pricing passes only the mean and
+gets no term. The AgentX step scorer's operation-level query
+(`scripts/e2e_accuracy/agentx_learned.py`) packs a recorded decode step's
+lists the same way.
 
 SGLang offloads the PLE table to pinned host memory for a BF16 model on CUDA
 and prefetches the next PLE layer's rows on a side stream during the previous
