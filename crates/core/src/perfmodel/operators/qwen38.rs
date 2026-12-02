@@ -418,8 +418,9 @@ pub struct Qwen38MtpGraphOp {
 /// use batch-1 passes (B300 TP4/EP4, rank skew under nsys inflates the rest);
 /// H200 TP2/EP2 and TP4/EP4 have none and use all passes. Passes whose window
 /// exceeds 1.5x the median of their batch are left out. Jobs as for
-/// [`DRAFT_QSA_ATTENTION_US`]. Only the measured system and TP read a cell;
-/// another TP counts its kernels.
+/// [`DRAFT_QSA_ATTENTION_US`]. Only the measured system and TP read a cell; a
+/// TP listed in [`MTP_GRAPH_BORROWED`] reads another TP's cell, and any other TP
+/// counts its kernels (unmeasured).
 const MTP_GRAPH_US: [(&str, u32, f64, f64); 6] = [
     ("b200_sxm", 1, 67.7, 94.9),
     ("b300_sxm", 1, 78.2, 105.1),
@@ -428,6 +429,13 @@ const MTP_GRAPH_US: [(&str, u32, f64, f64); 6] = [
     ("h200_sxm", 2, 92.7, 128.0),
     ("h200_sxm", 4, 99.8, 138.3),
 ];
+
+/// `(system, tp_size, measured_tp_size)`: borrowed from another TP, unmeasured.
+/// B200 TP2/EP1 has no capture yet and reads the B200 TP1 cell; counting its
+/// kernels instead would drop the graph's idle time (draft step about 8 % low on
+/// AgentX seed 7). B300 TP1 and TP4/EP4 differ by 3.6 us (draft decode graph)
+/// and 7.3 us (draft extend graph).
+const MTP_GRAPH_BORROWED: [(&str, u32, u32); 1] = [("b200_sxm", 2, 1)];
 
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
@@ -445,9 +453,13 @@ impl Qwen38MtpGraphOp {
         if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
             return None;
         }
+        let tp = MTP_GRAPH_BORROWED
+            .iter()
+            .find(|(system, tp, _)| *system == db.system && *tp == self.tp_size)
+            .map_or(self.tp_size, |&(_, _, measured)| measured);
         MTP_GRAPH_US
             .iter()
-            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
+            .find(|(system, cell_tp, ..)| *system == db.system && *cell_tp == tp)
             .map(|&(_, _, extend, decode)| {
                 if self.graph == "draft_extend" {
                     extend
@@ -1077,8 +1089,10 @@ pub(crate) mod tests {
         let us = |op: Qwen38MtpGraphOp| op.query(&db).unwrap().latency_ms * 1000.0;
         assert!((us(mtp_graph("draft_extend", 1, 3)) - 67.7).abs() < 1e-9);
         assert!((us(mtp_graph("draft_decode", 1, 3)) - 94.9).abs() < 1e-9);
-        // B200 TP2 has no cell: it counts its kernels at 3 us.
-        assert!((us(mtp_graph("draft_extend", 2, 3)) - 26.0 * 3.0).abs() < 1e-9);
+        // B200 TP2 borrows the TP1 cell (unmeasured); TP4 has neither and counts its kernels.
+        assert!((us(mtp_graph("draft_extend", 2, 3)) - 67.7).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_decode", 2, 3)) - 94.9).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_extend", 4, 3)) - 26.0 * 3.0).abs() < 1e-9);
         // Measured at nextn 3 only: other depths keep the kernel count at 3 us.
         assert!((us(mtp_graph("draft_extend", 1, 1)) - 26.0 * 3.0).abs() < 1e-9);
         let (_other, v24) = b200_db("0.5.24");
