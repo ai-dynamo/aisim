@@ -34,6 +34,45 @@ workflow reference to the same immutable commit instead of `main`, and by
 disabling default token permissions while retaining the request job's explicit
 read scopes.
 
+## SGLang Kimi K3.1 native module contract
+
+`collector/sglang/collect_kimi_k31_dsa_v1.py` adapts the native batch/request
+lifecycle from `python/sglang/benchmark/one_batch.py` and the attention
+observation boundary from `python/sglang/srt/models/kimi_k3.py`. Decode history
+continuation also follows `python/sglang/srt/managers/schedule_batch.py`,
+`python/sglang/srt/mem_cache/common.py`, and
+`python/sglang/srt/mem_cache/allocation.py` at the same revision. The image
+identifies the upstream repository as `radixark/sglang-k31`, commit
+`afcd7d6b487a9cbe73e25941971b4cc107e6f9ae`; that GitHub repository is not
+publicly accessible. The immutable source is embedded in the official
+[`lmsysorg/sglang` image](https://hub.docker.com/r/lmsysorg/sglang/tags?name=dev-kimi-k31-pro) index
+`sha256:67fc77d1cbe67de27ca54d874c82757a4844743fea899ea7d0df547e30c2c391`,
+whose `.k31-source-commit` records that revision. The aarch64 model implementation
+is byte-identical to the public SGLang file at
+https://github.com/sgl-project/sglang/blob/e086da8aa1b675a61e08cc09c9aa940a7f66f490/python/sglang/srt/models/kimi_k3.py.
+
+Copyright 2023-2024 SGLang Team; Copyright 2023-2026 SGLang Team and
+contributors (runtime overrides). Apache-2.0; the license text is included
+at repository root as `LICENSE`. No applicable upstream
+NOTICE file was present in the inspected source. Modified by NVIDIA: retain
+the native model/batch builders, reduce the untimed model to one layer,
+observe gated attention with CUDA events, and emit AISimulate DSA rows.
+Complete decode history is built through bounded native request continuations;
+the timed decode boundary remains unchanged.
+The serving implementation is imported from the runtime, not vendored.
+
+The gated-module and physical KV-layout accounting in
+`src/aisimulate_core/sdk/models/kimi_k3.py`, repository-root
+`crates/core/src/perfmodel/operators/dsa.rs`,
+`crates/core/src/perfmodel/perf_database/dsa.rs`,
+`docs/perf-model/configuration.md`, and `docs/perf-model/models/kimi-k31.md`
+describes and independently models the same native attention boundary and
+`python/sglang/srt/mem_cache/memory_pool.py` layout and
+`python/sglang/srt/arg_groups/overrides.py` runtime restrictions at that revision.
+The analytical equations and hand-derived regression vectors are original
+AISimulate work. No Kimi K3.1 checkpoint config, weights, or checkpoint Python
+source is redistributed by this change.
+
 ## SGLang v0.5.22 HiCache residency and merged backups
 
 The merged backup submission in repository-root
@@ -3012,6 +3051,25 @@ The contribution was submitted by xinjun.jiang. Licensed under Apache-2.0;
 the license text is included in the repository and Python distribution.
 Upstream license:
 https://github.com/ai-dynamo/aiconfigurator/blob/d1fe4661bca3af24daab50300f196f6d9ff75d1f/LICENSE
+
+Modified for AISim's current layout and contracts; source links are
+preserved beside the adapted content.
+
+## AIConfigurator PR #1611 migration
+
+The following repository-root paths contain modified adaptations of the
+AIConfigurator contribution at immutable commit `7ce66d6c01f77365e2592956f99be4ff0ae6eecc`:
+
+- `python/aisim/collector/sglang/collect_dsv4_attn.py` from
+  https://github.com/ai-dynamo/aiconfigurator/blob/7ce66d6c01f77365e2592956f99be4ff0ae6eecc/collector/sglang/collect_dsv4_attn.py
+- `python/aisim/tests/unit/collector/sglang/test_collect_dsv4_attn_contract.py` from
+  https://github.com/ai-dynamo/aiconfigurator/blob/7ce66d6c01f77365e2592956f99be4ff0ae6eecc/tests/unit/collector/sglang/test_collect_dsv4_attn_contract.py
+
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+The contribution was submitted by xinjun.jiang. Licensed under Apache-2.0;
+the license text is included in the repository and Python distribution.
+Upstream license:
+https://github.com/ai-dynamo/aiconfigurator/blob/7ce66d6c01f77365e2592956f99be4ff0ae6eecc/LICENSE
 
 Modified for AISim's current layout and contracts; source links are
 preserved beside the adapted content.
