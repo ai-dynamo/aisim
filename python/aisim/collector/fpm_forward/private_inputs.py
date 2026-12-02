@@ -57,36 +57,62 @@ def diagnostic_value_forms(value):
         # Its outer quotes may surround a longer argument containing the value.
         escaped = value.replace("'", r"'\''")
         forms.update((escaped, "'" + escaped + "'"))
-    if not value.isascii() or not value.isprintable():
-        # In ANSI-C quotes Bash uses octal UTF-8 bytes in the C locale, and
-        # preserves printable multibyte characters in a UTF-8 locale.
-        escapes = dict(
-            zip(
-                "\a\b\t\n\v\f\r\x1b\\'",
-                (r"\a", r"\b", r"\t", r"\n", r"\v", r"\f", r"\r", r"\E", r"\\", r"\'"),
-                strict=True,
-            )
-        )
-        octal = []
-        unicode_text = []
-        for char in value:
-            encoded = escapes.get(char)
-            if encoded is None:
-                encoded = (
-                    char
-                    if char.isascii() and char.isprintable()
-                    else "".join(f"\\{byte:03o}" for byte in char.encode("utf-8", errors="surrogatepass"))
-                )
-            octal.append(encoded)
-            unicode_text.append(char if not char.isascii() and char.isprintable() else encoded)
-        forms.update(("$'" + "".join(octal) + "'", "$'" + "".join(unicode_text) + "'"))
     return forms
+
+
+def _ansi_c_interiors(value):
+    if value.isascii() and value.isprintable() and "'" not in value and "\\" not in value:
+        return ()
+    # In ANSI-C quotes Bash uses octal UTF-8 bytes in the C locale, and
+    # preserves printable multibyte characters in a UTF-8 locale.
+    escapes = dict(
+        zip(
+            "\a\b\t\n\v\f\r\x1b\\'",
+            (r"\a", r"\b", r"\t", r"\n", r"\v", r"\f", r"\r", r"\E", r"\\", r"\'"),
+            strict=True,
+        )
+    )
+    octal = []
+    unicode_text = []
+    for char in value:
+        encoded = escapes.get(char)
+        if encoded is None:
+            encoded = (
+                char
+                if char.isascii() and char.isprintable()
+                else "".join(f"\\{byte:03o}" for byte in char.encode("utf-8", errors="surrogatepass"))
+            )
+        octal.append(encoded)
+        unicode_text.append(char if not char.isascii() and char.isprintable() else encoded)
+    return {"".join(octal), "".join(unicode_text)}
+
+
+def redact_ansi_c_words(text, values):
+    """Mask private substrings inside Bash's ANSI-C quotes without treating ordinary backslashes as escapes."""
+    if "$'" not in text:
+        return text
+    forms = {form for value in values if value for form in _ansi_c_interiors(value)}
+    if not forms:
+        return text
+    longest_first = sorted(forms, key=len, reverse=True)
+
+    def replace(match):
+        interior, closing_quote = match.groups()
+        if interior in forms:
+            return "<redacted>"
+        for form in longest_first:
+            interior = interior.replace(form, "<redacted>")
+        return "$'" + interior + closing_quote
+
+    return re.sub(r"\$'((?:\\.|[^'\\])*)('|\Z)", replace, text, flags=re.DOTALL)
 
 
 def redact(text, values):
     flags = _offline_flags(values)
     if isinstance(values, dict):
         values = [value for name, value in values.items() if name not in flags]
+    values = set(values)
+    text = redact_ansi_c_words(text, values)
     forms = {form for value in values if value for form in diagnostic_value_forms(value)}
     for form in sorted(forms, key=len, reverse=True):
         text = text.replace(form, "<redacted>")

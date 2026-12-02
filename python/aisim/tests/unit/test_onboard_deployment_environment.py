@@ -6,6 +6,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import traceback
 
@@ -213,6 +214,41 @@ def test_bash_trace_redacts_private_arguments_and_embedded_values(value, locale)
     for sanitized in (_redact_diagnostic(trace, (value,), ("SAMPLE_LABEL",)), redact(trace, {"SAMPLE_LABEL": value})):
         assert sanitized.count("<redacted>") == 2
         assert "before <redacted> after" in sanitized
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+@pytest.mark.parametrize("value", ["\x1b", "é\x01", "sample'quote", r"sample\path"])
+def test_bash_ansi_c_argument_redacts_its_escaped_private_value(locale, value):
+    from aisimulate.support.versioning import _redact_diagnostic
+    from collector.fpm_forward.private_inputs import redact
+
+    def quote(word):
+        return subprocess.run(
+            ["bash", "-c", 'printf %q "$SAMPLE_WORD"'],
+            env={"LC_ALL": locale, "SAMPLE_WORD": word},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    whole = quote(value)
+    # Another control byte forces one ANSI-C word even when the private
+    # substring itself is printable. No separate argument or quoting segment.
+    embedded = quote("before" + value + "after" + "\x1b")
+    assert re.fullmatch(r"\$'before(?:\\.|[^'\\])*after\\E'", embedded)
+    standalone_ansi = value in {"\x1b", "é\x01"}
+    if standalone_ansi:
+        assert re.fullmatch(r"\$'(?:\\.|[^'\\])*'", whole)
+    for sanitize in (
+        lambda text: _redact_diagnostic(text, (value,), ("LABEL",)),
+        lambda text: redact(text, {"LABEL": value}),
+    ):
+        if standalone_ansi:
+            assert sanitize(whole) == "<redacted>"
+        expected_tail = "<redacted>" if value == "\x1b" else r"\E"
+        assert sanitize(embedded) == f"$'before<redacted>after{expected_tail}'"
+        if value == "\x1b":
+            assert sanitize(r"unquoted example: \Example") == r"unquoted example: \Example"
 
 
 @pytest.mark.parametrize("separator", [":", ": ", ":  "])
