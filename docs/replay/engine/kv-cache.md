@@ -942,6 +942,15 @@ This gives eight 1024-byte blocks. Each request's state takes two blocks
 
 `state_cache: {}` infers Kimi K3 geometry from the model. `block_size` is then
 a requested page size (default 64) that is enlarged to fit one state per layer.
+An MTP depth recommendation resolves this geometry separately for each topology
+before excluding shapes for insufficient capacity. With a fixed block count,
+the token capacity is the remaining block count after reserving one request's
+state and any explicit speculative scratch copies, multiplied by the resolved
+page size. A topology remains
+eligible when at least one searched depth and page size holds the requested
+context length; Replay still checks each selected candidate's exact geometry.
+Inferred logarithmic page-size domains defer capacity pruning to that candidate
+check, because resolving just the endpoints could exclude a valid interior size.
 For example, TP8 with FP8 KV and `block_size: 128` resolves to 1536-token blocks
 of 13824 bytes per token. The same estimate is available in the SDK:
 

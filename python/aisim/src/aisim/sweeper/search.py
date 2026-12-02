@@ -51,6 +51,7 @@ from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key
 from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
+from .model_hw import FixedCapacityResolver
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -1251,6 +1252,7 @@ class Sweeper:
         show_progress: bool = True,
         prediction_config_factory: Callable[[dict[str, Any], ReplaySpec], dict[str, Any]] | None = None,
         output_requirements: ReplayOutputRequirements | None = None,
+        fixed_capacity_resolver: FixedCapacityResolver | None = None,
     ) -> None:
         self._runner_factory = runner_factory
         self._output_requirements = output_requirements
@@ -1258,6 +1260,7 @@ class Sweeper:
         self._sampler_factory = sampler_factory
         self._show_progress = show_progress
         self._prediction_config_factory = prediction_config_factory
+        self._fixed_capacity_resolver = fixed_capacity_resolver
 
     def run(
         self,
@@ -1336,6 +1339,7 @@ class Sweeper:
             config,
             max_seq_len=config.search_space.context_length,
             runner_capabilities=capabilities,
+            **({"fixed_capacity_resolver": self._fixed_capacity_resolver} if self._fixed_capacity_resolver else {}),
         )
         if encoder_catalog is not None:
             branches = add_encoder_choices(branches, encoder_catalog)

@@ -41,6 +41,7 @@ from ..config.common import (
     requested_backend_version,
 )
 from ..config.engine import (
+    PREFILL_INTERVAL_FIELDS,
     MtpDepthSearch,
     NgramSpeculationConfig,
     PositiveInt,
@@ -839,6 +840,12 @@ class SearchSpace(BaseModel):
             for v in values:
                 if v not in allowed:
                     raise ValueError(f"{field_name} has invalid choice {v!r}; allowed: {list(allowed)}")
+        if self.agg_prefill_intervals is not None:
+            if "agg" not in self.deployment_mode:
+                raise ValueError("agg_prefill_intervals requires deployment_mode to include agg")
+            for backend, field_name in PREFILL_INTERVAL_FIELDS.items():
+                if getattr(self.agg_prefill_intervals, field_name) is not None and backend not in self.backend:
+                    raise ValueError(f"agg_prefill_intervals.{field_name} requires backend={backend}")
         for field_name in (
             "prefill_max_num_batched_tokens",
             "prefill_max_num_seqs",

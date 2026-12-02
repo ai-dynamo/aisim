@@ -363,6 +363,17 @@ KV-feasible, supported by at least one selected backend, and accepted by the con
 runner. If every selected backend/topology pair is runner-incompatible, preflight raises
 `aisim.sweeper.RunnerIncompatibleError` with the rejected mode and backend names.
 
+## SDK: Prefill Intervals
+
+| SDK field | Default | Behavior |
+|---|---|---|
+| `search_space.agg_prefill_intervals` | Unset | Backend-specific interval domains for aggregated attention DP > 1. Requires `agg` in `deployment_mode` and a matching selected backend for every populated field. |
+
+`prefill_schedule_interval` requires vLLM in `search_space.backend`;
+`prefill_decode_interval` requires SGLang. Mixed-backend searches may specify
+either or both fields. Other backends and attention DP1 candidates keep their
+defaults. A setting that no selected backend or mode consumes is rejected.
+
 <a id="sampler-algorithm-override"></a>
 
 ## SDK: Sampler Algorithm Override
