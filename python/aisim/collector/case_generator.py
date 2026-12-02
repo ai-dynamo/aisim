@@ -1153,6 +1153,11 @@ def _moe_token_expert_distributions(moe_sweep: dict[str, object]) -> list[tuple[
     return distributions
 
 
+def _persisted_moe_label(name: str, alpha: Optional[float]) -> str:
+    """The ``distribution`` label a case's rows persist: ``balanced`` drops its alpha, the others keep it."""
+    return name if name == "balanced" else f"{name}_{alpha}"
+
+
 def _moe_backend_values(backend: str) -> dict[str, object]:
     return get_base_common_case_values(f"moe_{backend}")
 
@@ -1757,7 +1762,7 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
     sweeps = moe_values.get("model_sweeps") or {}
     if not isinstance(sweeps, dict):
         raise TypeError("common_case_values.moe.model_sweeps must be a mapping")
-    shared_distributions = set(_moe_token_expert_distributions(moe_values))
+    shared_distributions = {_persisted_moe_label(*item) for item in _moe_token_expert_distributions(moe_values)}
     test_cases: list[MoeCommonTestCase] = []
     for model_config in _model_case_values("moe"):
         raw_entries = model_config.get("model_sweeps")
@@ -1781,7 +1786,7 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
                 sweep.get("token_counts"), field_name=f"moe.model_sweeps.{sweep_name}.token_counts"
             )
             distributions = _moe_token_expert_distributions(sweep)
-            repeated = sorted(f"{dist}_{alpha}" for dist, alpha in set(distributions) & shared_distributions)
+            repeated = sorted({_persisted_moe_label(*item) for item in distributions} & shared_distributions)
             if repeated:
                 raise ValueError(
                     f"moe.model_sweeps.{sweep_name} repeats the shared grid's distributions {repeated}; "
