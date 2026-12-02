@@ -2154,7 +2154,9 @@ class Qwen38ModuleCase(NamedTuple):
 
     ``component`` is qsa, ple or ple_gather; ``role`` target. QSA context: each of
     ``batch_size`` requests extends ``x`` new tokens over ``prefix`` cached ones; QSA
-    generation: one decode token per request at absolute KV length ``x`` (prefix 0).
+    generation: one decode token per request at absolute KV length ``x`` (prefix 0);
+    QSA verify (MTP target verify): each request verifies ``x - prefix`` draft tokens
+    over ``prefix`` cached ones, so its last query token attends ``x`` KV entries.
     PLE rows are token-major: context is one request of ``x`` tokens (batch 1,
     prefix 0), generation is ``batch_size`` decode tokens (x 1, prefix 0).
     """
@@ -2198,6 +2200,16 @@ def _qwen38_qsa_points(phase: str, sweep: dict, max_position: int) -> list[tuple
             and batch * (x + prefix) <= int(sweep["qsa_context_max_kv_tokens"])
             and prefix + x <= max_position
         ]
+    if phase == "verify":
+        # The draft width rides in the point as x - prefix, so the context and decode
+        # cases keep their identity.
+        return [
+            (int(batch), int(x) - int(q_len), int(x))
+            for q_len in sweep["qsa_verify_query_lengths"]
+            for batch in sweep["qsa_verify_batch_sizes"]
+            for x in sweep["qsa_verify_kv_lengths"]
+            if int(q_len) < int(x) <= max_position
+        ]
     return [
         (batch, 0, x)
         for batch in sweep["qsa_generation_batch_sizes"]
@@ -2212,7 +2224,8 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     A row declares the checkpoint (its aliases share the module: attention and PLE
     projections are BF16 and the PLE table FP8 in every declared artifact), its
     attention TP shards and its PLE table dtype; the base sweep gives the points.
-    QSA runs every TP shard, KV dtype and indexer dtype. ``ple`` runs every TP shard:
+    QSA runs every phase (prefill, decode and MTP target verify) on every TP shard, KV
+    dtype and indexer dtype. ``ple`` runs every TP shard:
     the rank's PLE compute is replicated across attention TP, so each row times the
     same module, and the vocabulary-shard all-reduce stays out of the local-compute
     scope. ``ple_gather`` runs TP 1 only: a TP>1 rank gathers from a vocabulary
@@ -2228,7 +2241,7 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
         max_position = int(row["max_position_embeddings"])
         shards = [int(tp) for tp in row["tensor_parallel_sizes"]]
         ple_dtypes = [str(dtype) for dtype in row["ple_table_dtypes"]]
-        for phase in ("context", "generation"):
+        for phase in ("context", "generation", "verify"):
             points = _qwen38_qsa_points(phase, sweep, max_position)
             for tp in shards:
                 for kv_dtype in sweep["kv_cache_dtypes"]:
@@ -2266,20 +2279,26 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
 
 
 def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -> list[tuple[list, tuple]]:
-    """One run_qwen38_module_worker task per module build: a QSA prefill batch, or every
-    point of a QSA decode or PLE group.
+    """One run_qwen38_module_worker task per module build: a QSA prefill batch, every
+    point of one QSA verify draft width, or every point of a QSA decode or PLE group.
 
-    A row keeps the module key, then the [batch, prefix, x] points, shortest prefix
-    and fewest tokens first, so a fault at a long point leaves the shorter ones
-    measured.
+    A verify build sizes its CUDA-graph state by its draft width (q_len tokens per
+    request), so a row holds one width. A row keeps the module key, then the
+    [batch, prefix, x] points, shortest prefix and fewest tokens first, so a fault at
+    a long point leaves the shorter ones measured.
     """
     tasks: dict[tuple, list[Qwen38ModuleCase]] = {}
     for case in cases:
-        batch = case.batch_size if (case.component, case.phase) == ("qsa", "context") else 0
+        if (case.component, case.phase) == ("qsa", "context"):
+            split = case.batch_size
+        elif case.phase == "verify":
+            split = case.x - case.prefix
+        else:
+            split = 0
         key = tuple(getattr(case, field) for field in _QWEN38_GROUP)
-        tasks.setdefault((*key, batch), []).append(case)
+        tasks.setdefault((*key, split), []).append(case)
     rows = []
-    for (model, component, phase, role, tp, kv, indexer, ple, _batch), members in tasks.items():
+    for (model, component, phase, role, tp, kv, indexer, ple, _split), members in tasks.items():
         points = sorted(([case.batch_size, case.prefix, case.x] for case in members), key=lambda p: (p[1], p[0] * p[2]))
         rows.append(([component, phase, role, tp, kv, indexer, ple, model, points], tuple(members)))
     return rows
