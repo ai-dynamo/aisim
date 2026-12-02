@@ -79,6 +79,12 @@ CONSUMED_ARGS = frozenset(
         "enable_linear_replayssm_spec",
         "mamba_radix_cache_strategy",
         "max_mamba_cache_size",
+        "min_free_slots_delay",
+        "prefill_max_requests",
+        "enable_prefill_delayer",
+        "prefill_delayer_max_delay_passes",
+        "prefill_delayer_queue_min_ratio",
+        "prefill_delayer_max_delay_ms",
     }
 )
 # The dtype the worker allocated its KV pools with (torch name) -> the engine's KV precision. Only these are mapped.
@@ -88,6 +94,16 @@ PREFILL_GRAPH_DEFAULT = "SGLang v0.5.23 CUDA default (cuda_graph_config.py:119-1
 RECV_INTERVAL_DEFAULT = "SGLang default (arg_groups/fields/schedule.py:204-207)"
 PREFILL_DECODE_INTERVAL_DEFAULT = "no recipe flag: the interval is disabled"
 ADMISSION_DEFAULT = "no recipe flag: SGLang defaults, all off (arg_groups/fields/schedule.py:82-85, 232-285)"
+# SGLang environment variables that turn on or tune the prefill delayer (v0.5.23 environ.py:656-683, applied by
+# serving_hook.py:733 handle_prefill_delayer_env_compat); the mapping reads recipe flags only, so these are refused.
+PREFILL_DELAYER_ENV = frozenset(
+    {
+        "SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE",
+        "SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES",
+        "SGLANG_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK",
+        "SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE",
+    }
+)
 # Recipe flags of SGLang's prefill delayer -> workers.<role>.scheduler.prefill_delayer fields.
 PREFILL_DELAYER_FLAGS = {
     "prefill-delayer-max-delay-passes": "max_delay_passes",
@@ -553,14 +569,17 @@ def prefill_decode_interval(recipe):
     return value, "recipe prefill-decode-interval"
 
 
-def prefill_admission(recipe):
+def prefill_admission(recipe, env=None):
     """The SGLang prefill admission controls a recipe sets, as ``workers.aggregated.scheduler`` fields, and the source.
 
     ``--min-free-slots-delay``, ``--prefill-max-requests`` and ``--enable-prefill-delayer`` with its controls. A recipe
     without them keeps SGLang's defaults, all off, and adds no field. Delayer controls without
     ``--enable-prefill-delayer`` have no effect in SGLang and are dropped. The delayer's token-usage low watermark is
-    not modeled, so a recipe that sets it is refused.
+    not modeled, so a recipe that sets it is refused, as is ``env``, the recipe's SGLang environment, when it sets a
+    variable that turns on or tunes the delayer.
     """
+    if tuned := sorted(PREFILL_DELAYER_ENV & set(env or {})):
+        raise ValueError(f"The prefill delayer environment {', '.join(tuned)} is not modeled")
     fields, flags = {}, []
     for flag, field, minimum in (
         ("min-free-slots-delay", "min_free_slots_delay", 0),
@@ -870,7 +889,7 @@ def replay_config(
                 "max_sequences": args["max_running_requests"],
                 "scheduler_recv_interval": scheduler_recv_interval(server["args"])[0],
                 "prefill_decode_interval": prefill_decode_interval(server["args"])[0],
-                **prefill_admission(server["args"])[0],
+                **prefill_admission(server["args"], server.get("env_sglang"))[0],
             },
         }
     }
@@ -1122,7 +1141,11 @@ def run_point(
         if (mamba := mamba_cache_config(point_id, point["workload"]["server"])) is not None
         else None,
         "prefill_admission": dict(
-            zip(("value", "source"), prefill_admission(point["workload"]["server"]["args"]), strict=True)
+            zip(
+                ("value", "source"),
+                prefill_admission(point["workload"]["server"]["args"], point["workload"]["server"].get("env_sglang")),
+                strict=True,
+            )
         ),
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),

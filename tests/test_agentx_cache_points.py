@@ -795,6 +795,13 @@ def test_an_unsupported_prefill_admission_control_is_refused(recipe):
         cache.prefill_admission(recipe)
 
 
+@pytest.mark.parametrize("name", sorted(cache.PREFILL_DELAYER_ENV))
+def test_a_prefill_delayer_environment_variable_is_refused(name):
+    assert cache.prefill_admission({}, {"SGLANG_TIMEOUT_KEEP_ALIVE": "1800"}) == ({}, cache.ADMISSION_DEFAULT)
+    with pytest.raises(ValueError, match=f"{name} is not modeled"):
+        cache.prefill_admission({}, {name: "1"})
+
+
 @pytest.mark.parametrize(
     ("recipe", "value", "source"),
     [
