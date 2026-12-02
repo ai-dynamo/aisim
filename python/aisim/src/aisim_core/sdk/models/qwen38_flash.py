@@ -48,8 +48,10 @@ from aisim_core.sdk.utils import _get_language_quantization_config
 # which no power-law exponent of the collector reaches
 # (benchmarks/evidence/qwen38-moe-zipf-routing/). Like the power-law rows, its
 # rows time the busiest EP rank (rank 0), the rank that bounds the layer, so no
-# imbalance factor applies on top. Prefill, plain decode and the MTP layer's
-# own MoE keep the power law; serving's recorder did not cover the MTP layer.
+# imbalance factor applies on top. Prefill and plain decode keep the power
+# law. The MTP layer's MoE reads these rows in the draft extend on the FP8
+# checkpoint and keeps the power law otherwise
+# (``Qwen38FlashModel._mtp_extend_reads_verify_routing``).
 VERIFY_MOE_DISTRIBUTION = "zipf_1.04"
 
 # Framework kernels of one draft extend that no priced module covers. SGLang
@@ -257,12 +259,13 @@ class Qwen38FlashModel(Qwen35Model):
 
         The draft extend runs ``nextn + 1`` tokens per request, as the target verify
         does, and its MoE follows the zipf_1.04 rows the target verify reads: on
-        H200 (FP8 block experts, TP2/EP2 and TP4/EP4) nsys of SGLang v0.5.23 serving
-        puts the MTP-layer MoE in the draft extend 10 % below to 4 % above those rows
-        across batches 7-14, against 2-27 % above the power_law_1.2 rows. Routing
-        that several tokens of one request share is what the zipf fit reproduces;
-        the single-token draft decodes match power_law_1.2 instead (10 % below to
-        11 % above, zipf_1.04 11-23 % below), so they keep it. Checked where the
+        H200 (FP8 block experts, TP2/EP2 and TP4/EP4, batches 7-14) those rows are
+        10 % below to 4 % above the nsys time of the MTP-layer MoE in the draft
+        extend of SGLang v0.5.23 serving, and the power_law_1.2 rows 2-27 % above
+        (benchmarks/evidence/qwen38-moe-zipf-routing/mtp-layer/). Routing that
+        several tokens of one request share is what the zipf fit reproduces; for
+        the single-token draft decodes the power_law_1.2 rows are 10 % below to
+        11 % above nsys and zipf_1.04 11-23 % below, so they keep the power law. Checked where the
         MTP experts have zipf_1.04 rows of their own quantization: the FP8
         checkpoint, whose target experts are FP8 block like its MTP experts. The
         NVFP4 checkpoints keep power_law_1.2 for the MTP layer, unchecked: their

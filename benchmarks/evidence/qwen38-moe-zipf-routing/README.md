@@ -32,10 +32,31 @@ covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
   the 13,354 verify forwards above and 238 target prefill forwards of 143 to 8,192 tokens, as many as the draft
   prefills. Neither kind is a verify forward.
 - **Coverage:** batch 1 to 14, which is 4 to 56 tokens. There are no forwards of batch 15 or 16.
-- **Not covered:** the MTP layer. Its graph draft and draft_extend passes are not recorded, so the MTP layer keeps
-  `power_law_1.2`.
+- **Not covered:** the MTP layer. Its graph draft and draft_extend passes are not recorded; the
+  [MTP-layer check](#mtp-layer-check-h200-nsys) compares that layer's MoE with the rows under nsys instead.
 - **Rank layout:** at EP2, rank 0 holds experts 0..255. The EP4 figures re-partition the same routing into 128-expert
   quarters, which is the collector's expert-to-rank map; the served run was EP2.
+
+### MTP-layer check (H200, nsys)
+
+The recorder above has no MTP-layer passes, so the MTP layer's MoE was checked against the rows directly:
+`mtp-layer/mtp_moe_check.py` takes each draft-extend and draft-decode graph pass of the seed-42 AgentX nsys captures
+(H200 TP2/EP2: jobs 6671089 and 6676519; H200 TP4/EP4: job 6727601), sums the exclusive time of its MoE-family kernels,
+and compares the median per batch with the `fp8_block` rows of `ai-dynamo/aisim-data` `257447fc` at the same layout
+(draft extend: the row at 4 tokens per request; draft decode graph: two single-token decodes). Error is row / nsys − 1:
+
+| Pass | Batches | `power_law_1.2` | `zipf_1.04` |
+| --- | --- | --- | --- |
+| Draft extend, TP2/EP2 | 7-14 | +2.0 to +27.1 % | −10.0 to +2.0 % |
+| Draft extend, TP4/EP4 | 7-10 | +6.1 to +18.0 % | −6.3 to +3.7 % |
+| Draft decode graph, TP2/EP2 | 7-14 | −9.3 to +10.7 % | −22.8 to −10.7 % |
+| Draft decode graph, TP4/EP4 | 7-10 | −10.2 to +0.5 % | −15.8 to −10.9 % |
+
+The draft extend runs `nextn + 1` tokens per request, as the verify does, and follows the `zipf_1.04` rows; the
+single-token draft decodes follow `power_law_1.2`. So on the FP8 checkpoint `draft_mtp_extend_moe` reads `zipf_1.04`
+and `draft_mtp_decode_moe` keeps `power_law_1.2`. The NVFP4 checkpoints' MTP experts are FP8 or BF16, with no
+`zipf_1.04` rows in those quantizations: their MTP layer keeps `power_law_1.2`, unchecked. Outputs:
+`mtp-layer/h200-tp2-ep2.txt`, `mtp-layer/h200-tp4-ep4.txt`.
 
 ### Why the routing matters
 
@@ -329,3 +350,4 @@ timeout 170m python3 $AISIM/collector/collect.py --backend sglang --model-path n
 | `swap/analyze_serving.py`, `swap/serving_analysis/` | Serving draws from the recorder dump: the script, its summary (`serving_routing.json`) and the 28, 32 and 36-token draws the swap test used |
 | `swap/perdraw_fused_moe.py` | Per-draw fused_moe kernel time from the nsys exports (writes `perdraw_fused_moe.json`) |
 | `serving-span/serving_moe_span.py`, `serving-span/serving_moe_span_bs8.txt` | Serving's per-layer MoE span at batch 8 (nsys 6671089, rank 0): script and output; the script reads passes with the D1 nsys tools (aisim-data-internal `639a3075`) |
+| `mtp-layer/mtp_moe_check.py`, `mtp-layer/h200-tp*-ep*.txt` | MTP-layer MoE per draft pass against the `power_law_1.2` and `zipf_1.04` rows (H200 nsys 6671089, 6676519, 6727601): script and outputs; it reads passes with the D1 nsys tools in [`../qwen38-mtp-graph/d1/`](../qwen38-mtp-graph/d1/) |

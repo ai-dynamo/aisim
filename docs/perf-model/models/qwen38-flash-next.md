@@ -151,11 +151,12 @@ SGLang 0.5.23 at `nextn` 3 only; elsewhere the verify forward has no such term.
 With `nextn > 0` every decode forward is a target verify, and the routed-expert
 MoE of the 48 decoder layers (`generation_gdn_moe` and `generation_full_moe`,
 inside the `generation_*_moe_overlap` operations) reads the `moe_perf` rows of
-distribution `zipf_1.04`. Every other MoE keeps the collector's default
-`power_law_1.2`: the prefill (`context_*_moe`), decode without MTP, and the MTP
-layer's own MoE (`draft_mtp_prefill_moe`, `draft_mtp_extend_moe`,
-`draft_mtp_decode_moe`). A non-default `workload_distribution` on the model
-configuration is kept.
+distribution `zipf_1.04`. On the FP8 checkpoint the MTP layer's MoE in the
+draft extend (`draft_mtp_extend_moe`) reads them too. Every other MoE keeps the
+collector's default `power_law_1.2`: the prefill (`context_*_moe`), decode
+without MTP, the MTP draft prefill and draft decodes (`draft_mtp_prefill_moe`,
+`draft_mtp_decode_moe`), and the MTP draft extend on the NVFP4 checkpoints. A
+non-default `workload_distribution` on the model configuration is kept.
 
 At 1 to 64 tokens the Triton and FlashInfer TRT-LLM MoE kernels are bound by
 expert-weight reads, so their time follows the distinct experts each EP rank
@@ -163,9 +164,19 @@ holds. Serving's counts follow Zipf routing with `s = 1.04` at every verify
 batch (RMS error 1.9 experts); no power-law exponent of the collector reaches
 them. At H200 TP2/EP2, batch 8 (32 tokens), the published `zipf_1.04` row is
 148.5 us per layer, the `power_law_1.2` row 176.5 us and serving's full MoE
-span 147.4 us (mean). Serving's expert recorder did not record the MTP layer's
-draft passes, so that layer keeps the power law. The fit, the swap test and the
-H200 measurements are in
+span 147.4 us (mean).
+
+Serving's expert recorder did not record the MTP layer's draft passes, so the
+MTP layer is checked against nsys instead. On H200 (FP8 block experts, TP2/EP2
+and TP4/EP4, batches 7-14) the `zipf_1.04` rows price the MTP layer's MoE in
+the draft extend, which runs `nextn + 1` tokens per request as the verify does,
+from 10 % below to 4 % above its nsys time; the `power_law_1.2` rows are 2-27 %
+above. For the single-token draft decodes the `power_law_1.2` rows are 10 %
+below to 11 % above nsys and the `zipf_1.04` rows 11-23 % below, so the draft
+decodes keep the power law. The NVFP4 checkpoints keep
+`power_law_1.2` for the MTP layer, unchecked: their MTP experts are FP8 or BF16,
+and no `zipf_1.04` rows exist in those quantizations. The fit, the swap test,
+the MTP-layer check and the H200 measurements are in
 [`benchmarks/evidence/qwen38-moe-zipf-routing/`](../../../benchmarks/evidence/qwen38-moe-zipf-routing/README.md);
 [MoE workload sampling](../collector/moe-sampling.md#zipf-routing) describes the
 draw.
@@ -202,7 +213,9 @@ distribution or shape, no estimate. Under `SILICON` and `HYBRID` a missing
 slice is an error that names the distribution and the layout, and the
 forward-pass model reports a decode or aggregated worker not ready at
 construction. That applies to every layout outside the table above, for
-example B200 TP4 or the FP8 checkpoint on Blackwell. `SOL` is unchanged: the
+example B200 TP4 or the FP8 checkpoint on Blackwell. To price such a layout,
+set `workload_distribution` on the model configuration explicitly (for
+example `power_law_1.2`), which every MoE then reads. `SOL` is unchanged: the
 distribution does not enter the MoE roofline. `EMPIRICAL` estimates from the
 utilization of the `zipf_1.04` rows.
 
