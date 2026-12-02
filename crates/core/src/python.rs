@@ -3600,7 +3600,7 @@ fn check_afd_memory_fit_and_kv_budget_py(
         ForwardPassWorkerType::Aggregated => "both",
     };
     Python::attach(|py| {
-        let module = py.import("aisim.sdk.afd_memory")?;
+        let module = py.import("aisim.afd_memory")?;
         let common = PyDict::new(py);
         common.set_item("model_path", &config.model)?;
         common.set_item("backend_name", config.backend.as_str())?;
