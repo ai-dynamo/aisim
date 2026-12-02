@@ -1282,6 +1282,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn qwen_msa_fields_round_trip_through_bincode() {
+        // The Qwen QSA row is why `architecture`, `output_gate_dim` and
+        // `indexer_k_dim` exist on MsaModuleOp. Exercise non-default values so
+        // a dropped or reordered positional field cannot pass on the
+        // MiniMax-M3 fixture, which keeps all three at their defaults.
+        let mut context = msa_module();
+        context.architecture = "Qwen4ExpForConditionalGeneration".into();
+        context.output_gate_dim = 96;
+        context.indexer_k_dim = 128;
+        let mut generation = context.clone();
+        generation.name = "generation_attention".into();
+        let spec = EngineSpec::new(
+            sample_engine_config(),
+            vec![OpSpec::MsaContext(context)],
+            vec![OpSpec::MsaGeneration(generation)],
+        );
+        assert_eq!(spec.schema_version, ENGINE_SPEC_SCHEMA_VERSION);
+
+        let bytes = spec.to_bincode().expect("to_bincode");
+        let decoded = EngineSpec::from_bincode(&bytes).expect("from_bincode");
+        assert_eq!(spec, decoded);
+    }
+
+    #[test]
     fn moe_and_fpm_fields_round_trip_and_reject_concurrent_schema20() {
         // These independent positional fields were both introduced as schema20
         // on separate branches. The merged wire layout needs its own version.
