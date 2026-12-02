@@ -38,6 +38,7 @@ from scripts.e2e_accuracy.agentx_metrics import (
     request_metrics,
     scored_pairs,
 )
+from scripts.e2e_accuracy.agentx_predict import probe_path
 
 CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 BASE = "data/e2e/inferencex-agentic"
@@ -62,6 +63,7 @@ CONSUMED_ARGS = frozenset(
         "chunked_prefill_size",
         "max_running_requests",
         "context_length",
+        "model_path",
         "disable_radix_cache",
         "enable_hierarchical_cache",
         "kv_cache_dtype",
@@ -308,8 +310,11 @@ def validate_workload(workload, document, point_id):
         startup["chunked_prefill_size"] != args["chunked_prefill_size"]
         or startup["max_running_requests"] != args["max_running_requests"]
         or startup["max_total_num_tokens_per_rank"] != kv["pool_tokens_per_rank"]
+        or (args.get("context_length") is not None and args["context_length"] != startup["context_len"])
     ):
         raise ValueError("Resolved server settings disagree with the worker startup record")
+    if type(args["disable_radix_cache"]) is not bool:
+        raise ValueError("Resolved disable_radix_cache must be a Boolean")
     validate_kv_dtype(args, effective.get("kv_cache"))
     validate_hicache(args, effective.get("hicache"))
     validate_provenance(workload)
@@ -477,8 +482,8 @@ def same_number(recorded, expected):
 def hicache_config(args, pools, block):
     """``(kv_cache.hicache, kv_cache.bytes_per_token)`` from the host pools the worker allocated.
 
-    The capacity is the KV pool's token count, not a recomputed size; the page byte size is the measured bytes per token
-    of the KV and indexer pools that move with a page.
+    The capacity is the KV pool's token count, not a recomputed size; the page byte size estimates bytes per token
+    from the logged sizes of the KV and indexer pools that move with a page.
     """
     policy = args.get("hicache_write_policy")
     if (
@@ -499,10 +504,10 @@ def hicache_config(args, pools, block):
         # The bytes per token below divide the indexer pool by the KV pool's tokens, which holds only when both pools
         # cover the same pages (they do on every recorded point: the worker pages the indexer one to one with the KV).
         raise ValueError("The HiCache indexer pool does not cover the same pages as the host KV pool")
-    # The worker's host pool holds the packed target and draft layers; its bytes per token is the transferred page
+    # The worker's host pool holds the packed target and draft layers; its bytes per token estimates transferred page
     # geometry (the model-derived value would count other layers and a precision the worker did not use).
     # A page moves the KV and the QSA indexer key pools together (the Mamba-state pool is separate). The sizes are
-    # logged in GB to two decimals, which resolves bytes per token to within one byte at these pool sizes.
+    # logged in GB to two decimals; smaller pools therefore have greater bytes-per-token uncertainty.
     bytes_per_token = round((pools["host_kv_pool_gb"] + pools["host_indexer_gb"]) * 1e9 / tokens)
     if bytes_per_token < 1:
         raise ValueError("The HiCache host KV pool holds less than one byte per token")
@@ -546,13 +551,15 @@ def replay_config(
     block = args["page_size"]
     if not positive_int(block):
         raise ValueError("Invalid KV page size")
-    model = model or server.get("model_repo") or server["args"].get("served-model-name")
+    model = model or args.get("model_path") or server.get("model_repo") or server["args"].get("served-model-name")
     if not model:
         raise ValueError("The served model identity is not recorded; pass it explicitly")
     hicache = bytes_per_token = None
     if args["enable_hierarchical_cache"]:
         hicache, bytes_per_token = hicache_config(args, server["effective"].get("hicache"), block)
     context_length = server["effective"]["startup"]["context_len"]
+    if args.get("context_length") is not None and args["context_length"] != context_length:
+        raise ValueError("Resolved context_length disagrees with the worker startup record")
     algorithm = args["speculative_algorithm"]
     engine = {
         "mode": "aggregated",
@@ -625,6 +632,8 @@ def replay_config(
         if name in engine:
             raise ValueError(f"The engine override {name!r} would replace a setting the point's manifest sets")
         engine[name] = value
+    if op_data_probe is not None:
+        probe_path(op_data_probe, database_version, engine["hardware"])
     host = {} if serving_host_cpu is None else {"serving_host_cpu": serving_host_cpu}
     return {
         **host,

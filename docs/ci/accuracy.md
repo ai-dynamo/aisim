@@ -243,7 +243,9 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   `server.effective.hicache`): `num_host_blocks` is `N / page_size`, the write policy is
   the resolved `hicache_write_policy` (`write_through`, `write_through_selective` or
   `write_back`) and `kv_cache.bytes_per_token` is the KV plus indexer pool bytes per token
-  (`(X + indexer GB) / N`), the measured page geometry. The recorded KV, Mamba-state and
+  (rounded `(X + indexer GB) * 1e9 / N`). This estimates page geometry: the worker logs
+  each pool in GB to two decimal places, so uncertainty increases for smaller pools.
+  The recorded KV, Mamba-state and
   indexer pools must add up to `hicache_size` within 2%. Only one rank without external
   storage and with the radix cache is mapped. The Mamba-state host pool (its slots may cap
   host prefix reuse) and the transfer path
@@ -251,8 +253,8 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
 - A point with a setting the replay cannot represent fails before any process starts:
   data or pipeline parallelism, attention data parallelism, HiCache on several ranks or with
   external storage, and speculation other than a top-1 NEXTN/EAGLE chain. Every other
-  resolved setting that no mapping reads, such as `kv_cache_dtype`,
-  `quantization` or the hybrid-state settings like `mamba_ssm_dtype`, is listed under
+  resolved setting that no mapping reads, such as `quantization` or the hybrid-state
+  settings like `mamba_ssm_dtype`, is listed under
   `not_modeled` in the result.
 - A point may carry `runtime_caveat` (the measured build ran fast paths the reference
   runtime lacks) and an `acceptance` block (the simulated-acceptance mechanism, the golden

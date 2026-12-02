@@ -187,6 +187,12 @@ def apply_output_overrides(source, target, changes):
     by_play = {}
     identities = set()
     for change in changes:
+        if (
+            type(change["outer"]) is not int
+            or change["outer"] < 0
+            or (change["inner"] is not None and (type(change["inner"]) is not int or change["inner"] < 0))
+        ):
+            raise ValueError("Observed request indices must be nonnegative integers")
         key = (change["play"], change["outer"], change["inner"])
         if key in identities:
             raise ValueError("Duplicate observed output substitution")

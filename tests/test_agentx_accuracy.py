@@ -427,6 +427,126 @@ def test_a_caller_set_tokenization_wins_over_the_lookup_and_is_not_reported_as_l
     assert result["outcome"] == "completed" and result["host_cost"]["from_lookup"] == []
 
 
+@pytest.fixture
+def synthetic_host_cost(tmp_path, monkeypatch):
+    """A local SGLang host-cost dataset with synthetic, exactly linear timings; no serving measurements."""
+    pytest.importorskip("aisim._runtime")
+    from aisim_core.data import DatasetIndex, Manifest
+    from aisim_core.data.host_cost import register_entries, write_entry, write_unqueued_entry
+
+    cpu, model = "fixture CPU", "Qwen/Qwen3-0.6B"
+    root, run = tmp_path / "host-cost", tmp_path / "host-run"
+    (root / "catalog").mkdir(parents=True)
+    (root / "catalog/dataset.json").write_text(
+        DatasetIndex(
+            schema_version="aisim-dataset-index/v1", dataset_id="test/host-cost", categories={}
+        ).model_dump_json(by_alias=True)
+    )
+    run.mkdir()
+    (run / "environment.json").write_text(
+        json.dumps(
+            {
+                "framework": "sglang",
+                "framework_version": "0.5.23",
+                "tokenizer_key": "qwen3",
+                "model": model,
+                "tokenizer_class": "Tokenizer",
+                "tokenizer_is_fast": True,
+                "tokenizer_workers": 6,
+                "host": {"cpu_model": cpu, "cpu_threads": 24},
+            }
+        )
+    )
+    (run / "rows.jsonl").write_text(
+        "".join(
+            json.dumps(
+                {
+                    "request": i,
+                    "tokens": i * 1000,
+                    "body_kb": 1.0,
+                    "json_ms": 0.0,
+                    "validate_ms": 0.0,
+                    "template_ms": 0.0,
+                    "encode_ms": i * 1.4,
+                }
+            )
+            + "\n"
+            for i in range(1, 61)
+        )
+    )
+    tokenizer = write_entry(root, run, system="b300_sxm", model=model, gpu_time=None)
+    unqueued = write_unqueued_entry(
+        root,
+        framework="sglang",
+        version="0.5.23",
+        system="b300_sxm",
+        endpoint="chat",
+        model=model,
+        runs=[{"run": "synthetic", "base_ms": 6.2, "total_per_input_token_us": 1.6}],
+        tokenizer_manifest=Manifest.model_validate_json((root / tokenizer).read_bytes()),
+        method={"measure": "synthetic test fixture"},
+    )
+    register_entries(root, [tokenizer, unqueued])
+    monkeypatch.setenv("AISIM_HOST_COST_LOCAL", str(root))
+    return cpu, model
+
+
+@pytest.mark.parametrize("case", ["matched", "unmatched_cpu", "explicit"])
+def test_predict_compiles_and_reports_real_sglang_host_cost(tmp_path, monkeypatch, synthetic_host_cost, case):
+    import aisim
+    from aisim.replay import dashboard
+
+    cpu, model = synthetic_host_cost
+    engine = {
+        "model": model,
+        "hardware": "b300_sxm",
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "workers": {"aggregated": {"timing": {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}}},
+    }
+    if case == "explicit":
+        engine["tokenization"] = {"workers": 2, "base_ms": 3, "per_input_token_us": 4}
+    if case == "unmatched_cpu":
+        cpu = "another CPU"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {"engine": engine, "serving_host_cpu": cpu, "prediction_database_version": "0.5.23", "op_data_probe": None}
+        )
+    )
+    native = {"telemetry": {"requests": []}}
+    runner = SimpleNamespace(
+        run=lambda spec, output_requirements: SimpleNamespace(metadata={"native_report": native}), close=lambda: None
+    )
+    monkeypatch.setattr(
+        aisim,
+        "EngineReplayRunnerFactory",
+        lambda: SimpleNamespace(
+            capabilities=lambda: SimpleNamespace(require_compatible=lambda _: None), create=lambda worker_id: runner
+        ),
+    )
+    monkeypatch.setattr(dashboard, "build_replay_dashboard_data", lambda *a, **k: {})
+    result = agentx_predict.predict(config, tmp_path)
+    compiled = json.loads((tmp_path / "compiled-replay.json").read_text())["backend_deployment"]
+    if case == "unmatched_cpu":
+        assert (result["outcome"], result["reason"]) == ("unsupported", "host_cost_unavailable")
+        assert compiled["tokenization"] is None and compiled["extra_cpu_overhead"] is None
+        assert "host_cost" not in result
+    else:
+        expected_tokenization = (
+            TOKENIZATION if case == "matched" else {"workers": 2, "base_ms": 3, "per_input_token_ms": 0.004}
+        )
+        assert result["outcome"] == "completed"
+        assert compiled["tokenization"] == pytest.approx(expected_tokenization)
+        assert compiled["extra_cpu_overhead"] == pytest.approx(EXTRA)
+        assert result["host_cost"] == {
+            "serving_host_cpu": cpu,
+            "from_lookup": ["tokenization", "extra_cpu_overhead"] if case == "matched" else ["extra_cpu_overhead"],
+            "tokenization": compiled["tokenization"],
+            "extra_cpu_overhead": compiled["extra_cpu_overhead"],
+        }
+
+
 @pytest.mark.parametrize("missing", ["utils", "common", "lookup"])
 def test_optional_wheel_feature_capabilities_report_unsupported(tmp_path, monkeypatch, missing):
     parsed = SimpleNamespace(engine=SimpleNamespace(model="test/model"), model_dump=lambda **_: {})

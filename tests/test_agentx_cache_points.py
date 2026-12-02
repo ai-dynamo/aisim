@@ -9,6 +9,7 @@ import json
 import sys
 from pathlib import Path
 
+import blake3
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -342,7 +343,7 @@ def test_cache_point_nested_play_uses_agentx_spawn_and_join_timing(tmp_path, cli
         return {
             "t": t,
             "type": "s",
-            "model": "example/model",
+            "model": "Qwen/Qwen3-0.6B",
             "in": 64 * len(hashes),
             "out": output,
             "api_time": api_time,
@@ -384,7 +385,7 @@ def test_cache_point_nested_play_uses_agentx_spawn_and_join_timing(tmp_path, cli
     }
     manifest["corpus_cursor"] = 1
     root = fetched(tmp_path, point=manifest, corpus=corpus, pins=manifest["corpus"], requests=[])
-    raw = config(cache.load_point(root, "900001"), corpus_path=root / cache.CORPUS_FILE, model="example/model")
+    raw = config(cache.load_point(root, "900001"), corpus_path=root / cache.CORPUS_FILE, model="Qwen/Qwen3-0.6B")
     # Isolate the traffic consumer from performance data and model downloads.
     raw["engine"]["workers"]["aggregated"]["timing"] = {"type": "fixed", "prefill_ms": 100, "decode_ms": 100}
     for field in ("estimation_mode", "estimator_config", "kvcache_quant_mode", "systems_paths"):
@@ -417,6 +418,34 @@ def test_cache_point_nested_play_uses_agentx_spawn_and_join_timing(tmp_path, cli
     assert joined["arrival_time_ms"] - (child["arrival_time_ms"] + child["e2e_latency_ms"]) == pytest.approx(
         expected_gap_ms
     )
+    # Synthetic silicon identities must match the real consumer's main and nested
+    # request IDs through the same normalization and scorer used by run_point.
+    from scripts.e2e_accuracy.run_agentx_accuracy import normalize_native
+
+    observations = cache.silicon_observations(
+        {
+            "workload": manifest,
+            "timeline": [
+                {
+                    "srcTrace": "nested",
+                    "srcOuter": outer,
+                    "srcInner": inner,
+                    "phase": "profiling",
+                    "isl": tokens,
+                    "osl": output,
+                    "ttftMs": 100.0,
+                    "tpotMs": 100.0,
+                    "start": 0,
+                    "end": 3_000_000_000,
+                }
+                for outer, inner, tokens, output in ((0, None, 128, 2), (1, 0, 128, 20), (2, None, 192, 2))
+            ],
+        }
+    )
+    predicted = normalize_native({"per_request": list(first.values())}, observations, "official")
+    scores = score(observations, predicted, "successful_profile_span")
+    assert scores["coverage"]["matched"] == 3
+    assert all(pair["input_length_matches"] for pair in scores["pairs"])
 
 
 def test_replay_config_without_speculation_has_no_acceptance(tmp_path):
@@ -655,6 +684,55 @@ def test_replay_config_accepts_an_explicit_model_identity(tmp_path):
     point = loaded(tmp_path)
     point["workload"]["server"]["args"] = {}
     assert config(point, model="Qwen/Qwen3.8-Flash-Next-FP8")["engine"]["model"] == "Qwen/Qwen3.8-Flash-Next-FP8"
+
+
+def test_resolved_model_identity_precedes_endpoint_alias_and_recipe(tmp_path):
+    point = loaded(tmp_path, **{"server.effective.server_args.model_path": "Qwen/Qwen3-0.6B"})
+    point["workload"]["server"].update(model_repo="recipe/model", args={"served-model-name": "endpoint-alias"})
+    assert config(point)["engine"]["model"] == "Qwen/Qwen3-0.6B"
+    assert config(point, model="explicit/model")["engine"]["model"] == "explicit/model"
+    assert "model_path" not in cache.not_modeled(point["workload"])
+
+
+@pytest.mark.parametrize("declared", [None, 262144])
+def test_declared_context_length_agrees_with_startup(tmp_path, declared):
+    point = loaded(tmp_path, **{"server.effective.server_args.context_length": declared})
+    assert config(point)["engine"]["context_length"] == 262144
+
+
+def test_context_length_disagreement_is_rejected_at_load_and_config(tmp_path):
+    with pytest.raises(ValueError, match="startup record"):
+        loaded(tmp_path, **{"server.effective.server_args.context_length": 4096})
+    point = loaded(tmp_path / "valid")
+    point["workload"]["server"]["effective"]["server_args"]["context_length"] = 4096
+    with pytest.raises(ValueError, match="context_length"):
+        config(point)
+
+
+@pytest.mark.parametrize("disabled", [None, "false", 0, 1])
+def test_radix_cache_flag_requires_a_boolean(tmp_path, disabled):
+    with pytest.raises(ValueError, match="disable_radix_cache"):
+        loaded(tmp_path, **{"server.effective.server_args.disable_radix_cache": disabled})
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_boolean_radix_cache_flag_maps_to_prefix_caching(tmp_path, disabled):
+    point = loaded(tmp_path, **{"server.effective.server_args.disable_radix_cache": disabled})
+    assert config(point)["engine"]["workers"]["aggregated"]["kv_cache"]["prefix_caching"] is (not disabled)
+
+
+@pytest.mark.parametrize("probe", ["/absolute", "../escape", "tables\\file", "{unknown}", "{", 42])
+def test_invalid_op_data_probe_fails_before_starting_replay(tmp_path, monkeypatch, probe):
+    root = fetched(tmp_path / "fetched")
+    monkeypatch.setattr(cache.subprocess, "run", lambda *a, **k: pytest.fail("replay must not start"))
+    with pytest.raises(ValueError, match="op_data_probe"):
+        cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5, op_data_probe=probe)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("probe", [None, "{hardware}/attention/sglang/{version}/context_attention_perf.parquet"])
+def test_valid_op_data_probe_is_preserved(tmp_path, probe):
+    assert config(loaded(tmp_path), op_data_probe=probe)["op_data_probe"] == probe
 
 
 def test_every_resolved_setting_no_mapping_consumes_is_reported_not_modeled(tmp_path):
@@ -1046,6 +1124,38 @@ def test_a_substitution_that_cannot_apply_leaves_no_run_directory_so_the_run_can
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize(
+    "outer,inner", [(-1, None), (0, -1), (None, None), ("0", None), (False, None), (0, "0"), (0, False)]
+)
+def test_output_substitution_rejects_invalid_indices_before_writing(tmp_path, outer, inner):
+    from scripts.e2e_accuracy.run_agentx_accuracy import apply_output_overrides
+
+    source = tmp_path / "source.jsonl"
+    target = tmp_path / "target.jsonl"
+    source.write_text(json.dumps({"id": "play", "requests": [{"out": 2, "requests": [{"out": 3}]}]}) + "\n")
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        apply_output_overrides(source, target, [{"play": "play", "outer": outer, "inner": inner, "output": 9}])
+    assert not target.exists()
+
+
+def test_output_substitution_accepts_zero_indices_and_null_inner(tmp_path):
+    from scripts.e2e_accuracy.run_agentx_accuracy import apply_output_overrides
+
+    source = tmp_path / "source.jsonl"
+    target = tmp_path / "target.jsonl"
+    source.write_text(json.dumps({"id": "play", "requests": [{"out": 2, "requests": [{"out": 3}]}]}) + "\n")
+    apply_output_overrides(
+        source,
+        target,
+        [
+            {"play": "play", "outer": 0, "inner": None, "output": 8},
+            {"play": "play", "outer": 0, "inner": 0, "output": 9},
+        ],
+    )
+    assert json.loads(target.read_text())["requests"] == [{"out": 8, "requests": [{"out": 9}]}]
+    assert json.loads(source.read_text())["requests"] == [{"out": 2, "requests": [{"out": 3}]}]
+
+
 @pytest.mark.parametrize("failure", [OSError("disk"), KeyboardInterrupt()])
 def test_the_corpus_copy_is_removed_when_the_replay_process_fails_unexpectedly(tmp_path, monkeypatch, failure):
     root = fetched(tmp_path / "fetched")
@@ -1252,8 +1362,6 @@ def test_replay_config_carries_the_operation_data_probe(tmp_path):
 
 
 def test_manifest_namespaces_follow_the_replay_hash_of_file_name_and_line():
-    blake3 = pytest.importorskip("blake3")
-
     real = json.loads(FIXTURE.read_text())
     for play in real["plays"].values():
         expected = "weka:" + blake3.blake3(f"traces.jsonl#{play['corpus_index']:06}".encode()).hexdigest()[:16]
