@@ -270,6 +270,12 @@ initialized cache allocation:
 }
 ```
 
+The optional `model_dtype` records the initialized model dtype. Accepted names are
+`float16`, `half`, `fp16`, `bfloat16`, `bf16`, `float32`, `float`, `fp32`,
+`float64`, `double`, and `fp64`. Names are case-insensitive and may use the
+`torch.` prefix. Omit the field if the dtype is unavailable. An empty string,
+`auto`, and `unknown` fail validation.
+
 The byte count is a positive integer no greater than `2**53`; utilization is
 finite and in `(0, 1]`; context and provenance are required. Runtime memory
 cannot coexist with any of the four legacy non-KV fields. Python exposes

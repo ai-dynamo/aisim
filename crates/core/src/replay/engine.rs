@@ -358,7 +358,11 @@ impl ReplayRoleConfig {
         if let (Some(memory), Some(resources)) =
             (memory, deployment.and_then(|d| d.get("resources")))
         {
-            if let Some(limit) = memory["max_model_len"].as_u64() {
+            if let Some(value) = memory.get("max_model_len") {
+                let limit = value
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .context("runtime memory max_model_len must be a positive integer")?;
                 ensure!(
                     self.rank
                         .max_model_len
@@ -412,7 +416,7 @@ impl ReplayRoleConfig {
             )?,
         )?;
         let labels = NixlIdentity {
-            model: model.map(str::to_owned),
+            model: model.filter(known).map(str::to_owned),
             kv_cache_dtype: source(
                 "kv_cache_dtype",
                 timing_alias(config, "kvcache_quant_mode", "kv_cache_dtype")?

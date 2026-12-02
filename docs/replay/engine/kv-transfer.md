@@ -26,8 +26,8 @@ YAML above always resolves the bytes. A rank with `kv_cache_groups` is the
 exception. It takes the bytes from its groups, and it refuses
 `kv_transfer_bytes_per_token`. The YAML leaves that field out for such a rank.
 A native ReplaySpec with grouped caches needs identical `kv_cache_groups`,
-the same `vllm_version`, and equal resolved `tensor_parallel_size` on its
-prefill and decode roles. Grouped handoffs do not reshard KV between TP sizes;
+the same `vllm_version`, equal resolved `tensor_parallel_size`, and
+`prefill_context_parallel_size: 1` on both roles. Grouped handoffs do not reshard KV between TP sizes;
 linear pairs may still use different TP sizes.
 
 ## Transfer fields
@@ -103,8 +103,11 @@ The two workers must agree on their model, KV dtype, attention backend and
 observed model dtype when those facts are available.
 An optional `runtime_memory.model_dtype` names vLLM's concrete initialized `ModelConfig.dtype`. Omit it when the archive lacks a resolved dtype.
 Older observation and finalization records can retain it in their runtime settings.
-For a measured deployment, the literal `ModelConfig.model` and
-`CacheConfig.cache_dtype` enter the handshake. The installed vLLM version must match the modeled release. The handshake
+When compatibility checking is enabled, the handshake compares the literal
+`ModelConfig.model` and `CacheConfig.cache_dtype`. The physical KV dtypes
+must agree for every transfer. A checkpoint repository revision alone cannot
+identify changed weights, since two revisions may reference the same weight files.
+The installed vLLM version must match the modeled release. The handshake
 compares the full installed version strings, including any local build suffix.
 Grouped prefix caching also requires the full recorded version to match its profile row.
 The probe records each TP worker's attention backend names. Its sorted list of
@@ -169,6 +172,11 @@ Replay checks the saved fields and rank coverage offline, including cells whose
 workers have no recorded backend or layout. Reordering the workers preserves
 their receipt. Older archives support the structural checks their recorded
 coordinates and counts permit.
+
+A vLLM 0.33.0 worker that receives PP1 MLA cache pages as whole packed rows
+checks each member layer's byte offset and page width against its peer. Replay
+applies that check when the saved layouts and GPU views identify the registered
+pages. Older captures can lack those measurements.
 
 On vLLM 0.33.0, indexed import checks that Mamba state tensors occupy
 consecutive bytes in the order recorded by the cache spec. Moving the second
@@ -280,13 +288,12 @@ unlimited, so only the prefill ranks' sending links are shared.
 
 ## Request flow
 
-1. SGLang reserves the decode destination before prefill starts. The prefill worker runs the prompt. A grouped profile with recurrent state
-   layers stops the prefill one token short, as vLLM does. The prefill of a
-   one-token prompt computes that token, and the decode worker computes it
-   again.
-2. On vLLM and TensorRT-LLM the decode worker attempts to reserve its destination pages at source handoff. Transfer starts once prefill finishes and the destination is reserved. The prefill worker holds its pages through the wait and transfer.
+1. SGLang reserves the decode destination before prefill starts. The prefill worker runs the prompt.
+2. On vLLM and TensorRT-LLM the decode worker attempts to reserve its destination pages at source handoff. Transfer starts once prefill finishes and the destination is reserved. The prefill worker holds its pages through the wait and transfer. On vLLM, a grouped profile with a prefix-cacheable state group ends prefill one token short for prompts longer than one token. Both workers compute a one-token prompt.
 3. After activation, the decode worker schedules any remaining prompt work.
    A grouped worker can take several passes to reach the final prompt token.
+   After a local cache hit, the decode worker prices each unsampled prompt
+   chunk with its prefill timing model.
    The first sampling step produces the first output token. On vLLM that step
    processes the last prompt token. Later steps produce the remaining outputs.
 

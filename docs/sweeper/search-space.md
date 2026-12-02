@@ -206,8 +206,10 @@ records as `"unknown"` must be one explicit value, and its recorded `deployment_
 role's KV capacity and cap its scheduler domains.
 
 Grouped FPM scheduler domains stay attached to each selected topology through
-sampling and deployment. Measured memory requires the recorded token/sequence
-tuple; declared resources permit choices within their bounds. Rust's cache-budget
+sampling and deployment. Measured memory requires the recorded token and sequence
+limits. An explicit GPU memory fraction domain must include the recorded
+`gpu_memory_utilization`, which the selected topology uses. Declared resources
+permit choices within their bounds. Rust's cache-budget
 check removes chunks that exceed startup capacity while retaining smaller fitting
 choices. An unpinned P/D pair missing transfer evidence can be skipped while a
 valid aggregated branch remains available. Conflicting or corrupt evidence still

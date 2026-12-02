@@ -1513,6 +1513,15 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             }
             if name == "decode" {
                 match case {
+                    "unknown_model" => config["model"] = "unknown".into(),
+                    "different_model" => config["model"] = "org/Other".into(),
+                    "string_max_model_len" | "zero_max_model_len" | "null_max_model_len" => {
+                        row["resources"]["runtime_memory"]["max_model_len"] = match case {
+                            "string_max_model_len" => json!("128"),
+                            "zero_max_model_len" => json!(0),
+                            _ => Value::Null,
+                        };
+                    }
                     "sparse" => {
                         config["tp"] = Value::Null;
                         config["attention_dp"] = Value::Null;
@@ -1552,7 +1561,7 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                     _ => {}
                 }
             }
-            if case != "single_dcp" {
+            if !matches!(case, "single_dcp" | "unknown_model" | "different_model") {
                 config["fpm_profile"] = json!({"model":"org/Model", "deployments":[other, row]});
             }
             let mut role = rank.clone();
@@ -1574,6 +1583,7 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             "sparse",
             "dtype_alias",
             "single_dcp",
+            "unknown_model",
             "absent_backend",
         ] {
             assert_eq!(
@@ -1583,6 +1593,22 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                     .completed_requests,
                 1,
                 "{provider}/{case}"
+            );
+        }
+        for case in [
+            "string_max_model_len",
+            "zero_max_model_len",
+            "null_max_model_len",
+            "different_model",
+        ] {
+            let error = run(provider, case).unwrap_err().to_string();
+            assert!(
+                error.contains(if case == "different_model" {
+                    "model"
+                } else {
+                    "max_model_len must be a positive integer"
+                }),
+                "{provider}/{case}: {error}"
             );
         }
         for case in ["numeric_backend", "null_backend"] {
@@ -2047,6 +2073,64 @@ fn small_grouped_pd_spec(
 }
 
 #[test]
+fn grouped_no_read_charges_decode_rank_prefill_until_the_sampling_pass() {
+    for version in ["0.31.0", "0.32.0", "0.33.0"] {
+        for state_at in [32, 64] {
+            let requests = [
+                ("seed", 0.0, state_at + 1, 1),
+                ("long", 100.0, 97, 1),
+                ("query", 200.0, 65, 2),
+            ]
+            .into_iter()
+            .map(|(id, arrival, length, outputs)| {
+                let mut row = request(id, arrival, length, outputs);
+                row.input_token_ids = Some((0..length as u32).collect());
+                row
+            })
+            .collect();
+            let mut spec = small_grouped_pd_spec(requests, 160, Some(128));
+            let rank = &mut spec.engine["rank"];
+            rank["block_size"] = 16.into();
+            rank["max_num_batched_tokens"] = 128.into();
+            rank["vllm_version"] = version.into();
+            if version != "0.31.0" {
+                rank["kv_cache_groups"][1]["prefill_checkpoint_blocks"] = 0.into();
+            }
+            rank["kv_transfer_bandwidth"] = 1.0.into();
+            rank["kv_transfer_timing_mode"] = "destination_missing".into();
+            let mut decode = rank.clone();
+            decode["timing_model"] =
+                serde_json::json!({"type":"fixed", "prefill_ms":7.0, "decode_ms":2.0});
+            spec.engine["decode"] = serde_json::json!({"rank":decode});
+            let report = Replayer::new(spec, ReplayEngineFactory::new())
+                .unwrap()
+                .run()
+                .unwrap();
+            let row = record(&report, "query");
+            // The attention blocks are warm through 64. With state only through 32,
+            // one intermediate forward precedes the final-token sampling query.
+            assert_eq!(row.decode_reused_input_tokens, Some(state_at));
+            assert_eq!(row.destination_activated_ms, row.destination_reserved_ms);
+            let first = row.first_token_ms.unwrap();
+            assert_eq!(
+                first - row.destination_activated_ms.unwrap(),
+                if state_at == 32 { 9.0 } else { 2.0 }
+            );
+            assert_eq!(row.ttft_ms, Some(first - row.arrival_time_ms));
+            assert_eq!(row.terminal_time_ms - first, 2.0);
+            assert_eq!(report.request_counts.total_output_tokens, 4);
+            let prompt_tokens = match (version, state_at) {
+                ("0.31.0", 32) => 195,
+                ("0.31.0", _) => 227,
+                (_, 32) => 179,
+                _ => 131,
+            };
+            assert_eq!(report.committed_prefill_tokens, prompt_tokens);
+        }
+    }
+}
+
+#[test]
 fn grouped_prompt_work_counts_the_final_prompt_token_only_after_the_destination_pass() {
     for mamba in [true, false] {
         let mut spec = small_grouped_pd_spec(vec![request("cold", 0.0, 1000, 4)], 300, None);
@@ -2063,6 +2147,7 @@ fn grouped_prompt_work_counts_the_final_prompt_token_only_after_the_destination_
         for (cutoff, expected_work, outputs) in [
             (Some(79.99), 896, 0),
             (Some(80.01), source, 0),
+            (Some(81.5), source, 0),
             (None, source + 1, 4),
         ] {
             spec.max_sim_time_ms = cutoff;
@@ -3594,6 +3679,12 @@ fn grouped_pd_replay_on_vllm_0330_equals_the_replay_on_vllm_0320_in_every_field(
         (
             serde_json::to_value(&report).unwrap(),
             serde_json::to_value(&report.per_request).unwrap(),
+            serde_json::to_value(aisim_core::replay::CanonicalReplayCoverage::from_report(
+                &report,
+                canonical_options(),
+            ))
+            .unwrap(),
+            serde_json::to_value(&report.runtime_evidence).unwrap(),
         )
     };
     for block_mode in [false, true] {

@@ -338,6 +338,113 @@ _PD_REPLAY_WINDOW = (
 )
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_packed_mla_handoff_compares_observed_member_pages(compact):
+    from aisim import _runtime
+
+    def role(
+        phase,
+        offset,
+        version="0.33.0",
+        pp=1,
+        size=64,
+        incomplete=False,
+        layout="BLHNC",
+        compression=1,
+        names=("a", "b"),
+        connector="NixlConnector",
+    ):
+        spec = {
+            "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
+            "num_kv_heads": 1,
+            "tokens_per_state": compression,
+            "page_size_bytes": 64,
+        }
+        group = {
+            **spec,
+            "kind": "attention",
+            "block_size_tokens": 16,
+            "layer_names": list(names),
+            "layer_specs": {
+                name: {**spec, "page_size_bytes": size if index else 64} for index, name in enumerate(names)
+            },
+        }
+        views = {
+            name: [
+                {
+                    "storage_id": "s0",
+                    "storage_offset_bytes": start,
+                    "stride_bytes": [256, 4 * compression, 1],
+                    "shape": [4, 16 // compression, 4 * compression],
+                    "element_size_bytes": 1,
+                    "block_axis": 0,
+                    "kernel_block_stride": 0,
+                    "kernel_block_size_tokens": 16,
+                }
+            ]
+            for name, start in zip(names, (0, offset), strict=False)
+        }
+        if incomplete:
+            del views["b"][0]["kernel_block_stride"]
+        rank = {
+            "kind": "worker",
+            "phase": phase,
+            "tp_rank": 0,
+            "dp_rank": 0,
+            "runtime": {"version": version},
+            "resolved_config": {
+                "model_config": {"use_mla": True},
+                "parallel_config": {"pipeline_parallel_size": pp},
+                "kv_transfer_config": {"kv_connector": connector, "kv_buffer_device": "cuda"},
+            },
+            "cache": {
+                "groups": [group],
+                "num_blocks": 4,
+                "model_runner": {"kernel_block_sizes": [16]},
+                "storages": [{"storage_id": "s0", "size_bytes": 1024, "device": "cuda:0"}],
+                "layer_tensors": views,
+            },
+        }
+        if layout is not None:
+            rank["cache"]["kv_cache_layout"] = layout
+        evidence = {"artifacts": [{"evidence": rank}]}
+        if compact:
+            workers = json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))
+            if not incomplete and pp == 1 and version == "0.33.0" and layout in ("BLHNC", None):
+                assert workers[0]["packed_mla_members"] == dict(zip(names, ([0, 64], [offset, size]), strict=False))
+            elif pp == 1 and version == "0.33.0" and layout == "LBNHC":
+                assert workers[0]["packed_mla_members"] == {}
+            else:
+                assert "packed_mla_members" not in workers[0]
+            evidence = {"worker_observations": workers}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
+
+    sender = role("prefill", 64)
+    assert sender.requirement(role("decode", 64)) is None
+    compressed = role("prefill", 64, compression=4)
+    assert compressed.requirement(role("decode", 64, compression=4)) is None
+    assert "packed MLA member pages" in compressed.requirement(role("decode", 128, compression=4))
+    assert "packed MLA member pages" in sender.requirement(role("decode", 128))
+    assert "packed MLA member pages" in sender.requirement(role("decode", 64, size=48))
+    assert sender.requirement(role("decode", 128, incomplete=True)) is None
+    for uncertain in (None, "LBNHC"):
+        assert role("prefill", 64, layout=uncertain).requirement(role("decode", 128, layout=uncertain)) is None
+    assert "packed MLA member pages" in role("prefill", 64, names=("a",)).requirement(role("decode", 64, names=("b",)))
+    assert "packed MLA member pages" in role("prefill", 64, layout="LBNHC").requirement(role("decode", 64))
+    assert sender.requirement(role("decode", 64, layout="LBNHC")) is None
+    for prefill_layout, decode_layout in (("LBNHC", "BLHNC"), ("BLHNC", "LBNHC")):
+        prefill = role("prefill", 64, layout=prefill_layout, connector="NixlPushConnector")
+        decode = role("decode", 64, layout=decode_layout, connector="NixlPushConnector")
+        assert prefill.requirement(decode)
+    assert role("prefill", 64, layout=None).requirement(role("decode", 64)) is None
+    ambiguous = role("prefill", 64, layout=None, names=("a", "c"))
+    assert "packed MLA member pages" in ambiguous.requirement(role("decode", 64))
+    assert ambiguous.requirement(role("decode", 64, layout=None)) is None
+    for older in ("0.31.0", "0.32.0"):
+        assert role("prefill", 64, older).requirement(role("decode", 128, older)) is None
+    assert role("prefill", 64, pp=2).requirement(role("decode", 128, pp=2)) is None
+
+
 def _with_transfer_markers(profile, *, version="0.31.0"):
     """The P/D markers of a hand-made profile on every grouped deployment, with the page as the transfer bytes."""
     profile = deepcopy(profile)
@@ -7292,6 +7399,87 @@ def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
     )
     (continuous,) = enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload))
     assert continuous.knob_choices["prefill_max_num_batched_tokens"] == [64, 128]
+
+
+def test_aggregate_scheduler_uses_the_selected_context_for_grouped_admission(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.kv_estimate import NoGroupedKVCapacity, estimate_grouped_cache_budget, grouped_request_fits
+    from aisim.sweeper.parallel_enum import ParallelShape
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(original, version="0.33.0")
+    deployment = profile["deployments"][0]
+    deployment.update(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    resources = deployment["resources"]
+    resources.update(
+        weights_bytes=4096 - 5 * 64,
+        activations_bytes=0,
+        runtime_overhead_bytes=0,
+        comm_overhead_bytes=0,
+        max_num_tokens=256,
+        max_batch_size=4,
+        cache_groups=[
+            {
+                "name": "window",
+                "kind": "attention",
+                "num_layers": 1,
+                "block_size_tokens": 64,
+                "page_size_bytes": 64,
+                "sliding_window": 128,
+                "prefix_cacheable": True,
+                "transfer_bytes_per_block": 64,
+            }
+        ],
+    )
+    profile.update(context_length=1024, deployments=[deployment])
+    _write_timings(root, profile, version="0.33.0", prefill_tokens=(64, 256))
+    raw = {
+        "model_name": profile["model"],
+        "hardware_sku": "h200_sxm",
+        "systems_paths": [str(root)],
+        "backend": ["vllm"],
+        "backend_version": "0.33.0",
+        "deployment_mode": ["agg"],
+        "fpm_profile": profile,
+        "gpu_budget": 1,
+        "agg_max_num_batched_tokens": [64, 256],
+        "agg_max_num_seqs": [4],
+        "agg_gpu_memory_utilization": [1.0],
+        "agg_enable_prefix_caching": False,
+    }
+    workload = Workload(isl=32, osl=3, concurrency=1, request_count=2)
+    for context, override, expected in [
+        (256, None, [64, 256]),
+        (1024, 256, [64, 256]),
+        (256, 1024, [64]),
+        (None, None, [64]),
+    ]:
+        config = SmartSearchConfig(search_space={**raw, "context_length": context}, workload=workload)
+        (branch,) = enumerate_branches(config, max_seq_len=override)
+        assert branch.knob_choices["agg_max_num_batched_tokens"] == expected
+
+    shape = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    settings = dict(
+        model_name=profile["model"],
+        hardware_sku="h200_sxm",
+        backend="vllm",
+        backend_version="0.33.0",
+        fpm_profile=profile,
+        context_length=256,
+        max_num_tokens=64,
+        max_batch_size=4,
+        systems_paths=[str(root)],
+        memory_fraction=0.5,
+    )
+    with pytest.raises(NoGroupedKVCapacity, match="no KV budget"):
+        estimate_grouped_cache_budget(shape, **settings)
+    assert not grouped_request_fits(shape, **settings)
+    with pytest.raises(ValueError, match="FPM profile model identity mismatch") as mismatch:
+        grouped_request_fits(shape, **{**settings, "model_name": "org/no KV budget"})
+    assert not isinstance(mismatch.value, NoGroupedKVCapacity)
+    with pytest.raises(ValueError, match="resource envelope"):
+        grouped_request_fits(shape, **{**settings, "max_num_tokens": 512})
 
 
 def test_cold_scheduler_domain_keeps_the_smaller_fitting_chunk(grouped_case):

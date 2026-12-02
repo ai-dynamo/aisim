@@ -618,9 +618,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
                         backend_version=deployment.backend_version,
                         fpm_profile=space.fpm_profile,
                         worker_type=deployment.worker_type or ("aggregated" if role == "agg" else role),
-                        context_length=(
-                            space.context_length if role == "agg" else getattr(space, f"{role}_context_length")
-                        )
+                        context_length=(None if role == "agg" else getattr(space, f"{role}_context_length"))
                         or max_seq_len
                         or space.context_length
                         or profile.context_length,
@@ -708,7 +706,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
 
 
 def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
-    if deployment_mode == "disagg" and max_seq_len is None:
+    if max_seq_len is None:
         max_seq_len = search_space.context_length
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")

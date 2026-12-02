@@ -358,7 +358,7 @@ def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
             first = re.split(r"[,\s]", label[1].lstrip(), maxsplit=1)[0]
             if first and first[0] not in '"[{}':
                 try:
-                    json.loads(first, parse_int=str, parse_float=str, parse_constant=_invalid_json_constant)
+                    json.loads(first, parse_int=str, parse_float=str, parse_constant=str)
                 except ValueError:
                     return None
         raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
@@ -434,6 +434,7 @@ _LATER_WORKER_FIELDS = (
     "backend_selected_names",
     "packed_backend_names_complete",
     "transfer_widths",
+    "packed_mla_members",
     "backend_name_source",
 )
 
@@ -467,6 +468,7 @@ def _worker_observations(
     include_selected_names: bool = True,
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
+    include_packed_members: bool = True,
 ) -> list:
     from aisim import _runtime
 
@@ -502,6 +504,9 @@ def _worker_observations(
             worker.pop("backend_name_source", None)
             if classes := worker.get("backend_class_count"):
                 classes.pop("upper_bound", None)
+    if not include_packed_members:
+        for worker in workers:
+            worker.pop("packed_mla_members", None)
     if not include_transfer_widths:
         for worker in workers:
             worker.pop("transfer_widths", None)
@@ -573,6 +578,7 @@ def _observed_transfer_settings(
     include_selected_names: bool = True,
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
+    include_packed_members: bool = True,
 ) -> dict[str, Any]:
     """Retain the initialized NIXL fields when an import replaces raw rank records with source hashes."""
     settings = evidence["runtime_settings"]
@@ -604,6 +610,7 @@ def _observed_transfer_settings(
             include_selected_names=include_selected_names,
             include_class_bounds=include_class_bounds,
             include_transfer_widths=include_transfer_widths,
+            include_packed_members=include_packed_members,
         )
         if version := evidence.get("runtime", {}).get("version"):
             snapshot["runtime"] = {"version": version}
@@ -900,6 +907,7 @@ def verify_runtime_profile(request: SupportRequest) -> dict[str, Any] | None:
                 include_selected_names=not _old_worker_projection(workers, ("backend_selected_names",)),
                 include_class_bounds=_has_selected_class_bounds(workers),
                 include_transfer_widths=not _old_worker_projection(workers, ("transfer_widths",)),
+                include_packed_members=not _old_worker_projection(workers, ("packed_mla_members",)),
             )
             if "worker_observations" in fresh:
                 fresh["worker_observations"].sort(key=_json)

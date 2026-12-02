@@ -492,7 +492,8 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
         return subprocess.run(["git", "-C", checkout, *args], check=True, capture_output=True, **kwargs)
 
     git("init", "-q")
-    git("add", "python/aisim/src/aisim/diagnostic.bin")
+    (checkout / ".gitignore").write_text("__pycache__/\n")
+    git("add", ".gitignore", "python/aisim/src/aisim")
     git(
         "-c",
         "user.name=Test",
@@ -525,14 +526,24 @@ def test_diagnostic_run_receipt_reconstructs_staged_and_unstaged_sources(tmp_pat
             check=True,
             capture_output=True,
         )
-        return json.loads((out / "receipt.json").read_bytes())["source_changes"]
+        return json.loads((out / "receipt.json").read_bytes())
 
-    assert run("clean") == ""
+    clean = run("clean")
+    assert clean["source_changes"] == "" and clean["untracked_sha256"] == {}
+    untracked = package / "plugin.py"
+    untracked.write_bytes(b"setting = 3\n")
+    source_link = package / "plugin_alias.py"
+    source_link.symlink_to(untracked.name)
     extra = package / "control.py"
     extra.write_bytes(b"setting = 1\r\n")
     git("add", str(extra))
     payload.write_bytes(b"\x00changed\xfe\r\n")
-    patch = run("diagnostic").encode("utf-8", "surrogateescape")
+    diagnostic = run("diagnostic")
+    assert diagnostic["untracked_sha256"] == {
+        path.relative_to(checkout).as_posix(): hashlib.sha256(untracked.read_bytes()).hexdigest()
+        for path in (untracked, source_link)
+    }
+    patch = diagnostic["source_changes"].encode("utf-8", "surrogateescape")
     git("apply", "--reverse", "-", input=patch)
     assert not extra.exists() and payload.read_bytes() == b"\x00original\r\n"
     git("apply", "-", input=patch)

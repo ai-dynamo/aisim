@@ -1715,7 +1715,8 @@ sub-block matching without an explicit full-state scratch count.
   a request. For example, two distinct 161-token prompts with 40 output
   tokens each finish prefill together. The decode worker has 16-token
   blocks, a 33-token window, one full-attention group, one state group, a
-  240-token model limit and a 32-token batch budget. With prefix caching
+  240-token model limit and a 32-token batch budget. Both roles use
+  `async_scheduling: false` and the handoff takes 50 ms. With prefix caching
   off, both requests finish with 26 usable pages, stall with 27 and finish
   after one preemption with 28.
   With prefix caching on, the same three outcomes occur at 27, 28 and 29

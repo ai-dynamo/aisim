@@ -202,6 +202,7 @@ def _merge_resources(
     include_selected_names: bool = True,
     include_class_bounds: bool = True,
     include_transfer_widths: bool = True,
+    include_packed_members: bool = True,
 ) -> dict[str, Any]:
     if not observations:
         raise ValueError("collection has no runtime memory observations")
@@ -297,6 +298,7 @@ def _merge_resources(
                     include_selected_names=include_selected_names,
                     include_class_bounds=include_class_bounds,
                     include_transfer_widths=include_transfer_widths,
+                    include_packed_members=include_packed_members,
                 )
             evidence["artifacts"] = [
                 {
@@ -380,6 +382,8 @@ def _finalized_resources(
         include_selected_names=not saved_workers
         or not all(_old_worker_projection(rows, ("backend_selected_names",)) for rows in saved_workers),
         include_class_bounds=not saved_workers or any(_has_selected_class_bounds(rows) for rows in saved_workers),
+        include_packed_members=not saved_workers
+        or not all(_old_worker_projection(rows, ("packed_mla_members",)) for rows in saved_workers),
         include_transfer_widths=not saved_workers
         or not all(_old_worker_projection(rows, ("transfer_widths",)) for rows in saved_workers),
     )

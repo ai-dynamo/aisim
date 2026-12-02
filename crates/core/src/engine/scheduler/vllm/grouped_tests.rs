@@ -2115,6 +2115,41 @@ fn grouped_destination_reserves_every_group_and_releases_on_cancel() {
 }
 
 #[test]
+fn cancelling_activated_window_load_only_releases_held_bytes() {
+    let mut window = group("window", 4, 100, Some(4));
+    window.prefix_cacheable = Some(true);
+    window.transfer_bytes_per_block = Some(100);
+    let mut core = pd_core(vec![window], 300, 16, WorkerType::Decode, None);
+    let loading = HandoffId::new(Uuid::from_u128(601));
+    let running = HandoffId::new(Uuid::from_u128(602));
+    assert!(reserve_grouped(&mut core, running, pd_request(502, 4, 8)).is_some());
+    activate(&mut core, running);
+    let mut trace = TraceCollector::default();
+    core.execute_pass(&mut trace, 0.0);
+    assert_eq!(grouped_pool(&core).used_bytes(), 100);
+    assert!(reserve_grouped(&mut core, loading, pd_request(501, 7, 1)).is_some());
+    assert_eq!(grouped_pool(&core).used_bytes(), 200);
+    // The already-running decode crosses a page boundary while the other load is in flight.
+    core.execute_pass(&mut trace, 1.0);
+    assert_eq!(grouped_pool(&core).used_bytes(), 300);
+    activate(&mut core, loading);
+    assert_eq!(
+        core.state.requests[&Uuid::from_u128(501)].num_computed_tokens,
+        6
+    );
+    core.apply_command(SchedulerCommand::CancelRequest {
+        request_id: Uuid::from_u128(501),
+    })
+    .unwrap();
+    assert_eq!(grouped_pool(&core).used_bytes(), 200);
+    core.apply_command(SchedulerCommand::CancelRequest {
+        request_id: Uuid::from_u128(502),
+    })
+    .unwrap();
+    assert_eq!(grouped_pool(&core).used_bytes(), 0);
+}
+
+#[test]
 fn grouped_hybrid_destination_recomputes_the_last_prompt_token() {
     // N, the blocks after the first step and the blocks after activation.
     // 1,000 tokens fit one attention block. The last token of 2,177 opens a
@@ -2144,7 +2179,7 @@ fn grouped_hybrid_destination_recomputes_the_last_prompt_token() {
         let mut step = 0;
         // The first pass computes the last prompt token and emits the first
         // output token. It is priced as one decode query of the prompt
-        // length: the decode rank prices no prefill.
+        // length; this sampling pass needs no separate prefill query.
         let pass = core.execute_pass(&mut trace, step as f64);
         step += 1;
         assert_eq!(pass.output_signals.len(), 1, "N {prompt}");
@@ -7565,11 +7600,15 @@ fn aggregated_grouped_request_fits_the_startup_count_with_both_hash_sizes() {
                 let mut core = VllmCore::new(args);
                 submit_tokens(&mut core, 1, (44_000_000..44_012_000).collect(), 4);
                 let mut now = 0.0;
-                drain_async(
-                    &mut core,
-                    &mut now,
-                    "aggregated request at startup capacity",
+                let passes = drain_async_passes(&mut core, &mut now);
+                let outputs: Vec<_> = passes.iter().flat_map(|p| &p.output_signals).collect();
+                assert_eq!(outputs.iter().filter(|s| s.token_id.is_some()).count(), 4);
+                assert!(
+                    outputs
+                        .iter()
+                        .all(|s| s.uuid == Uuid::from_u128(1) && !s.rejected)
                 );
+                assert_eq!(outputs.iter().filter(|s| s.completed).count(), 1);
                 assert_eq!(
                     core.mocker_metrics().vllm_preemptions_total,
                     0,

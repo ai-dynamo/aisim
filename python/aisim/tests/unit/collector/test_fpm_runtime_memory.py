@@ -1197,6 +1197,18 @@ def test_sparse_formal_finalization_still_binds_its_installed_version_and_rank_r
     _merge_resources([resources], legacy, source_references=True, observation_format="source_references")
     memory_copy = legacy["cell_observations"][0]["runtime_memory"]
     archived = json.loads(memory_copy["provenance"])
+    for absent in (False, True):
+        record = dict(archived, runtime_settings=None)
+        if absent:
+            del record["runtime_settings"]
+        memory_copy["provenance"] = json.dumps(record)
+        captured_legacy = (json.dumps(legacy), None, "auto")
+        assert _runtime.grouped_observation_requirement(captured_legacy, captured_legacy, recorded, recorded, 2) is None
+    for settings in ("invalid", {"cache_config": "invalid"}):
+        memory_copy["provenance"] = json.dumps({**archived, "runtime_settings": settings})
+        malformed = (json.dumps(legacy), None, "auto")
+        with pytest.raises(ValueError, match="runtime_settings"):
+            _runtime.grouped_observation_requirement(malformed, malformed, recorded, recorded, 2)
     runtime_model = archived["runtime_settings"]["model_config"]
     assert runtime_model["model"] == archived["resolved_config"]["model_config"]["model"]
     del runtime_model["model"]

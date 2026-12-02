@@ -538,13 +538,16 @@ class RandomBranchSampler:
             projection=None if self._parallel_pinned else self._projector.for_config(parallel),
         )
 
+    def _retry_before_fresh(self, count: int) -> bool:
+        return count > 1 or self._retry_turn or not self._arms
+
     def suggest(self, count: int) -> list[Suggestion]:
         if count <= 0:
             return []
         suggestions = []
         # Reserve retry capacity even when fresh arms never exhaust. For one
         # slot, alternate so a persistent failure cannot starve exploration.
-        if self._retries and (count > 1 or self._retry_turn or not self._arms):
+        if self._retries and self._retry_before_fresh(count):
             suggestions.append(self._retries.popleft())
             self._retry_turn = False
         else:
@@ -604,6 +607,12 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
     def __init__(self, branch: BranchSpace, *, seed: int, bound: _QualifyingBound | None = None) -> None:
         super().__init__(replace(branch, prefer_smallest=True), seed=seed)
         self._bound = bound if bound is not None else _QualifyingBound()
+        self._selectors = tuple(dict.fromkeys(condition.selector for condition in branch.conditional_dimensions))
+        self._unvisited = (
+            {canonical_json(values) for values in product(*(branch.knob_choices[name] for name in self._selectors))}
+            if self._selectors
+            else set()
+        )
 
     def _make_arms(self, branch: BranchSpace, seed: int) -> deque:
         if not (branch.scheduler_domains or branch.conditional_dimensions):
@@ -629,9 +638,15 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
         self._prune()
         return super().exhausted
 
+    def _retry_before_fresh(self, count: int) -> bool:
+        return not self._unvisited and super()._retry_before_fresh(count)
+
     def suggest(self, count: int) -> list[Suggestion]:
         self._prune()
-        return super().suggest(count)
+        suggestions = super().suggest(count)
+        for suggestion in suggestions:
+            self._unvisited.discard(canonical_json([suggestion.selection[name] for name in self._selectors]))
+        return suggestions
 
     def retry(self, suggestion: Suggestion) -> None:
         if self._within_bound(suggestion.parallel_config):
@@ -866,6 +881,9 @@ def _expand_conditional_arms(branch: BranchSpace) -> list[tuple[str, BranchSpace
             scoped = replace(
                 branch,
                 parallel_configs=topologies,
+                # A scheduler-specific pool can correlate independently authored role choices.
+                # Let the optimizer select only complete topologies belonging to this envelope.
+                flat_parallel_choices=branch.flat_parallel_choices or len(topologies) < len(branch.parallel_configs),
                 supported_backends=supported,
                 knob_choices=choices,
                 float_ranges=floats,

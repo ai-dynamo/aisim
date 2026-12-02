@@ -329,7 +329,8 @@ def test_detached_v033_raw_writer_requires_the_adapter_digest():
     module = "instrumentation.vllm_033"
     # The stock class and its imported hooks, observer and normalizer all remain in the receipt.
     binding["files"]["instrumentation/vllm_033.py"] = binding["imports"][module]["sha256"] = "1" * 64
-    assert _runtime.nixl_worker_observations(json.dumps([worker]))
+    (detached,) = json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+    assert (detached["phase"], detached["tp_rank"]) == (worker["phase"], worker["tp_rank"])
 
 
 @pytest.mark.parametrize("mode", ["unbound", "staged_only", "imported_utility", "replacement_adapter"])

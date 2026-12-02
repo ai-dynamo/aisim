@@ -815,11 +815,17 @@ def test_min_gpus_visits_every_measured_domain_in_order_across_batches():
     sampler = make_branch_sampler(branch, study_id="ordered", seed=3)
     proposals = sampler.suggest(1) + sampler.suggest(2) + sampler.suggest(5)
     assert [row.parallel_config.total_gpus for row in proposals] == [1, 2, 3, 4] * 2
+    for gpus, allowed in [(1, {64, 128}), (2, {128, 256}), (3, {64, 128}), (4, {128, 256})]:
+        assert {
+            row.selection["agg_max_num_seqs"] for row in proposals if row.parallel_config.total_gpus == gpus
+        } == allowed
     assert sampler.exhausted
     sampler.retry(proposals[0])
     sampler.retry(proposals[3])
     sampler.observe(proposals[1], {"objective": -2})
-    assert [row.parallel_config.total_gpus for row in sampler.suggest(2)] == [1]
+    (retry,) = sampler.suggest(2)
+    assert retry.parallel_config == proposals[0].parallel_config
+    assert retry.selection == proposals[0].selection
 
 
 def test_smallest_first_drops_larger_shapes_after_a_qualifying_one():
@@ -864,6 +870,62 @@ def test_smallest_first_does_not_retry_shapes_above_the_bound():
     sampler.observe(one, {"objective": -1.0})
     sampler.retry(four)  # e.g. a timeout reported after the 1-GPU success
     assert all(suggestion.parallel_config.total_gpus <= 1 for suggestion in sampler.suggest(4))
+
+
+def test_conditional_min_gpus_timeout_leaves_second_trial_for_new_selector():
+    from dataclasses import replace
+
+    sampler = make_branch_sampler(replace(_conditional_branch(), prefer_smallest=True), study_id="two-trials")
+    (first,) = sampler.suggest(1)
+    sampler.retry(first)  # The evaluator timed out on the first of two trials.
+    (second,) = sampler.suggest(1)
+    assert second.selection["adapter::router::mode"] != first.selection["adapter::router::mode"]
+    (retry,) = sampler.suggest(1)
+    assert retry.selection == first.selection
+
+
+@pytest.mark.parametrize("values", [({"v": 1}, {"v": 2}), (["a"], ["b"]), (1, True)])
+def test_min_gpus_retries_preserve_json_selector_identities(values):
+    from dataclasses import replace
+
+    from aisim.sweeper.sampler import canonical_json
+
+    branch = _conditional_branch()
+    selector = branch.conditional_dimensions[0].selector
+    branch = replace(branch, knob_choices={**branch.knob_choices, selector: list(values)}, prefer_smallest=True)
+    sampler = make_branch_sampler(branch, study_id="structured-selector", seed=3)
+    (first,) = sampler.suggest(1)
+    sampler.retry(first)
+    (second,) = sampler.suggest(1)
+    assert canonical_json(first.selection[selector]) != canonical_json(second.selection[selector])
+    (retry,) = sampler.suggest(1)
+    assert canonical_json(retry.selection) == canonical_json(first.selection)
+
+
+def test_scheduler_arms_only_propose_their_own_independent_topologies():
+    from aisim.sweeper.search_space import _parallel_leaf_values
+
+    roles = [ReplicaParallelConfig(ParallelShape(tp=tp, dp=1, moe_tp=1, moe_ep=1), replicas=1) for tp in (1, 2)]
+    pairs = tuple(DisaggParallelConfig(prefill=role, decode=role) for role in roles)
+    independent = {
+        name: (value,) for name, value in _parallel_leaf_values(pairs[0]).items() if name.startswith("prefill_")
+    }
+    independent["prefill_tp"] = (1, 2)
+    branch = BranchSpace(
+        deployment_mode="disagg",
+        parallel_configs=pairs,
+        supported_backends={p: frozenset({"vllm"}) for p in pairs},
+        knob_choices={"backend": ["vllm"]},
+        parallel_independent_choices=independent,
+        parallel_custom_choices={"decode": tuple(roles)},
+        scheduler_domains=tuple(((p,), {"prefill_max_num_batched_tokens": (128 * p.prefill.shape.tp,)}) for p in pairs),
+    )
+    sampler = make_branch_sampler(branch, study_id="two-envelopes", algorithm="bayesian")
+    draws = [sampler.suggest(1)[0] for _ in range(2)]
+    assert {draw.parallel_config for draw in draws} == set(pairs)
+    for draw in draws:
+        assert draw.infeasible_reason is None
+        assert draw.selection["prefill_max_num_batched_tokens"] == 128 * draw.parallel_config.prefill.shape.tp
 
 
 def test_conditional_min_gpus_arms_share_the_qualifying_bound():

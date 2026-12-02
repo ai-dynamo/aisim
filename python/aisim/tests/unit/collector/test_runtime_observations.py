@@ -3808,6 +3808,14 @@ def test_import_refuses_a_kernel_block_stride_below_the_blocks_of_one_block(tmp_
     assert _import_diagnostics(path, launches) == [f"tp2: {error}"]
 
 
+def test_compressed_layer_kernel_cannot_exceed_its_group_kernel(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    # The observed runner picked 64. Its compressed indexer normally uses the supported divisor 32.
+    assert validate_observations(path, launches)["tp2"]["status"] == "complete"
+    _edit_view(path, "indexer.0", kernel_block_size_tokens=128)
+    assert _import_diagnostics(path, launches) == ["tp2: layer view kernel block contradicts its cache spec: indexer.0"]
+
+
 def test_import_refuses_a_kernel_block_of_a_layer_that_stores_one_state_per_token(tmp_path):
     path, launches = observation_fixture(tmp_path, layout="kernel_view")
     # vLLM maps only a cache with more than one token per state (v1/worker/utils.py:404-411).

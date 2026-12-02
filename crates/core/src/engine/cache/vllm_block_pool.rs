@@ -2069,6 +2069,28 @@ impl VllmBlockPool {
                     );
                 }
             }
+            let mut offsets = FxHashMap::<_, usize>::default();
+            for (id, &(group, primary)) in &index.by_copy {
+                let aliases = index
+                    .aliases
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, at)| *at);
+                for at in primary.into_iter().chain(aliases) {
+                    *offsets.entry((group, at.first, at.offset)).or_default() += 1;
+                }
+            }
+            for (&(group, first), positions) in &index.in_block {
+                for &(offset, count) in positions {
+                    assert_eq!(
+                        offsets.remove(&(group, first, offset)),
+                        Some(count),
+                        "stale grouped offset"
+                    );
+                }
+            }
+            assert!(offsets.is_empty(), "missing grouped offsets");
             assert_eq!(
                 index.fingerprint,
                 index

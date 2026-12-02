@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import ENGINE_MODEL_CONTROL_FIELDS, Workload
 from .forward_pass_estimator import resolve_systems_paths
-from .kv_estimate import DEFAULT_MEMORY_FRACTION, estimate_grouped_cache_budget, estimate_kv_tokens
+from .kv_estimate import DEFAULT_MEMORY_FRACTION, NoGroupedKVCapacity, estimate_grouped_cache_budget, estimate_kv_tokens
 from .parallel_enum import DisaggParallelConfig, ParallelShape, ReplicaParallelConfig
 from .sample import sample_systems_paths
 
@@ -244,10 +244,8 @@ def _role_grouped_budget(
             model_controls=controls,
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
         )
-    except ValueError as exc:
-        if "no KV budget" in str(exc):
-            raise InfeasibleKVCapacity(str(exc)) from exc
-        raise
+    except NoGroupedKVCapacity as exc:
+        raise InfeasibleKVCapacity(str(exc)) from exc
     return budget
 
 

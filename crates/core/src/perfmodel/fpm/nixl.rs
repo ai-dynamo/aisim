@@ -101,6 +101,7 @@ fn bracketed_note(text: &str) -> bool {
         .unwrap_or_default();
     !first.is_empty()
         && !first.starts_with(['"', '[', '{', '}'])
+        && !matches!(first, "NaN" | "Infinity" | "-Infinity")
         && !label.contains(['\r', '\n'])
         && label.chars().any(char::is_alphanumeric)
         && serde_json::from_str::<serde::de::IgnoredAny>(first).is_err()
@@ -592,6 +593,8 @@ pub(crate) struct Worker {
     metadata: TransferMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_widths: Option<transfer_widths::Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
     tp_rank: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dp_rank: Option<u64>,
@@ -1046,6 +1049,16 @@ impl Worker {
     fn combine(&mut self, other: &Self) -> Result<(), AicError> {
         self.metadata.merge(&other.metadata)?;
         self.combine_backend_names(other)?;
+        if let Some(members) = &other.packed_mla_members {
+            if self
+                .packed_mla_members
+                .as_ref()
+                .is_some_and(|ours| ours != members)
+            {
+                return Err(conflict("packed MLA member pages"));
+            }
+            self.packed_mla_members = Some(members.clone());
+        }
         if let Some(widths) = &other.transfer_widths {
             self.transfer_widths = Some(match &self.transfer_widths {
                 Some(ours) if ours != widths => transfer_widths::Evidence::Contradictory,
@@ -1737,6 +1750,10 @@ impl NixlIdentity {
                 }
                 if !previous_layouts {
                     worker.kv_cache_layout = worker.registration_layout();
+                    if worker.single_head_mla {
+                        worker.packed_mla_members =
+                            layout::packed_mla_members(row, layout::possible_gpu(&worker));
+                    }
                 }
                 worker
             })
@@ -1923,6 +1940,15 @@ impl NixlIdentity {
                 .is_some_and(|files| files.iter().any(|file| file.get("evidence").is_some()))
         {
             return Err(roster::invalid());
+        }
+        let settings = &entry["runtime_settings"];
+        if !settings.is_null()
+            && (!settings.is_object()
+                || ["model_config", "cache_config", "kv_transfer_config"]
+                    .iter()
+                    .any(|section| !settings[section].is_null() && !settings[section].is_object()))
+        {
+            return Err(conflict("runtime_settings"));
         }
         self.common_settings(&entry["runtime_settings"], entry)?;
         let formal = entry["source"] == "vllm_initialized_cache";
@@ -3370,11 +3396,6 @@ impl NixlIdentity {
                 &decode.physical_kv_dtype,
             ),
             (
-                "kv_cache_dtype",
-                &self.kv_cache_dtype,
-                &decode.kv_cache_dtype,
-            ),
-            (
                 "attention_backend",
                 &self.attention_backend,
                 &decode.attention_backend,
@@ -3485,6 +3506,15 @@ impl NixlIdentity {
                 || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
         };
         let push = mode == Some(TransferMode::Push);
+        if (self.workers.iter().any(|w| w.packed_mla_members.is_some())
+            || decode
+                .workers
+                .iter()
+                .any(|w| w.packed_mla_members.is_some()))
+            && incompatible(&|p, d| layout::packed_members_conflict(p, d, layouts, push))
+        {
+            return Some(("packed MLA member pages", "prefill".into(), "decode".into()));
+        }
         // Push receives on prefill and also handshakes on decode before sending
         // its registration. Pull receives on decode and always hashes the first backend.
         let checked = mode.filter(|m| match m {
@@ -3494,12 +3524,25 @@ impl NixlIdentity {
             }
             TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
         });
-        if checked.is_some()
-            && let (Some(local), Some(remote)) =
-                (&self.initialized_model, &decode.initialized_model)
-            && local != remote
-        {
-            return Some(("initialized model", local.clone(), remote.clone()));
+        if checked.is_some() {
+            for (field, left, right) in [
+                (
+                    "initialized model",
+                    &self.initialized_model,
+                    &decode.initialized_model,
+                ),
+                (
+                    "kv_cache_dtype",
+                    &self.kv_cache_dtype,
+                    &decode.kv_cache_dtype,
+                ),
+            ] {
+                if let (Some(left), Some(right)) = (left, right)
+                    && left != right
+                {
+                    return Some((field, left.clone(), right.clone()));
+                }
+            }
         }
         let rule = match self
             .version
@@ -3812,6 +3855,9 @@ mod tests {
             r#"{"schema_version":"aisimulate-onboarding-runtime-probe/v2","#,
             " [ ",
             r#"[{"schema_version":"aisimulate-onboarding-runtime-probe/v2"}]"#,
+            "[NaN, null]",
+            "[Infinity, null]",
+            "[-Infinity, null]",
         ] {
             assert!(
                 NixlIdentity::observed(None, text, None, None, None)
@@ -3821,6 +3867,86 @@ mod tests {
                     .contains("structured")
             );
         }
+    }
+
+    #[test]
+    fn distinct_model_repository_revisions_do_not_establish_a_weight_conflict() {
+        let role = |phase, name, revision: char| {
+            let commit = revision.to_string().repeat(40);
+            observe(
+                json!({
+                    "launch":{"identity":{"model":name,"model_revision":commit}},
+                    "runtime_settings":{"model_config":{"model":name,"revision":commit,"loaded_config_commit_hash":commit}},
+                }),
+                phase,
+            )
+        };
+        let prefill = role("prefill", "org/Model", 'a');
+        assert!(
+            prefill
+                .mismatch(&role("decode", "org/Model", 'b'))
+                .is_none()
+        );
+        assert_eq!(
+            prefill
+                .mismatch(&role("decode", "org/Other", 'b'))
+                .unwrap()
+                .0,
+            "model"
+        );
+    }
+
+    #[test]
+    fn raw_cache_dtype_is_a_checked_handshake_factor() {
+        let role = |phase, connector, check, dtype| {
+            observe(
+                json!({"runtime_settings":{
+                    "model_config":{"model":"org/M","dtype":"bfloat16"}, "cache_config":{"cache_dtype":dtype},
+                    "kv_transfer_config":{"kv_connector":connector,"kv_connector_extra_config":{"enforce_handshake_compat":check}},
+                }}),
+                phase,
+            )
+        };
+        for (connector, push) in [("NixlConnector", false), ("NixlPushConnector", true)] {
+            for pc in [false, true] {
+                for dc in [false, true] {
+                    let p = role("prefill", connector, pc, "auto");
+                    let d = role("decode", connector, dc, "bfloat16");
+                    assert_eq!(
+                        p.mismatch(&d).map(|v| v.0),
+                        (dc || push && pc).then_some("kv_cache_dtype")
+                    );
+                    assert_eq!(
+                        p.mismatch(&role("decode", connector, dc, "fp8")).unwrap().0,
+                        "kv_cache_dtype"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_falcon_query_heads_must_shard_while_independent_kv_heads_may_replicate() {
+        let geometry = |multi_query, queries, tp| {
+            let config = json!({"model_config":{"hf_config":{"architectures":["FalconForCausalLM"],
+                "model_type":"falcon","num_attention_heads":queries,"hidden_size":512,
+                "new_decoder_architecture":false, "multi_query":multi_query}}});
+            let metadata = TransferMetadata::configured(
+                &config,
+                Some(false),
+                Some("FalconForCausalLM"),
+                &Value::Null,
+            )
+            .unwrap();
+            metadata
+                .uniform_attention
+                .unwrap()
+                .rank_heads(tp, Some("FalconForCausalLM"))
+                .unwrap()
+        };
+        assert!(geometry(false, 8, 16).possible_heads.unwrap().is_empty());
+        assert_eq!(geometry(false, 8, 8).num_kv_heads, Some(1));
+        assert_eq!(geometry(true, 16, 16).num_kv_heads, Some(1));
     }
 
     #[test]

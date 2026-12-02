@@ -926,6 +926,124 @@ fn gpu_region_owners(rank: &Value) -> Option<BTreeSet<String>> {
         .then(|| owners.into_values().map(str::to_owned).collect())
 }
 
+/// PP1 NIXL 0.33 compares offsets and member page widths for whole packed MLA rows.
+/// Use only unsplit GPU manager views with the full logical kernel on every group.
+pub(super) fn packed_mla_members(
+    rank: &Value,
+    layouts: u8,
+) -> Option<BTreeMap<String, (u64, u64)>> {
+    let config = &rank["resolved_config"];
+    let cache = &rank["cache"];
+    if rank["runtime"]["version"].as_str()?.split('+').next()? != "0.33.0"
+        || config["parallel_config"]["pipeline_parallel_size"] != 1
+        || config["kv_transfer_config"]["kv_buffer_device"] != "cuda"
+    {
+        return None;
+    }
+    // A layer-outer worker registers no whole packed rows, independent of its page geometry.
+    if layouts & BLOCK_FIRST == 0 {
+        return Some(BTreeMap::new());
+    }
+    let groups = cache["groups"].as_array()?;
+    let kernels = cache["model_runner"]["kernel_block_sizes"].as_array()?;
+    let block = groups.first()?["block_size_tokens"]
+        .as_u64()
+        .filter(|n| *n > 0)?;
+    let [storage] = cache["storages"].as_array()?.as_slice() else {
+        return None;
+    };
+    let device = storage["device"].as_str()?;
+    if !(device == "cuda" || device.starts_with("cuda:")) || groups.len() != kernels.len() {
+        return None;
+    }
+    let size = storage["size_bytes"].as_u64()?;
+    let blocks = cache["num_blocks"].as_u64().filter(|n| *n > 0)?;
+    let views = cache["layer_tensors"].as_object()?;
+    let mut members = BTreeMap::new();
+    let mut row_stride = None;
+    for (group, kernel) in groups.iter().zip(kernels) {
+        if group["kind"] != "attention"
+            || !single_head_mla(group)
+            || group["block_size_tokens"] != block
+            || kernel.as_u64()? != block
+        {
+            return None;
+        }
+        for name in group["layer_names"].as_array()? {
+            let name = name.as_str()?;
+            let spec = &group["layer_specs"][name];
+            let [view] = views.get(name)?.as_array()?.as_slice() else {
+                return None;
+            };
+            let stride = view["stride_bytes"][0].as_u64().filter(|v| *v > 0)?;
+            let offset = view["storage_offset_bytes"].as_u64()?;
+            let width = spec["page_size_bytes"].as_u64().filter(|v| *v > 0)?;
+            if storage["storage_id"].as_str()? != view["storage_id"].as_str()?
+                || view["block_axis"] != 0
+                || view["shape"][0] != blocks
+                || view["kernel_block_stride"] != 0
+                || view["kernel_block_size_tokens"] != block
+                || size / stride != blocks
+                || row_stride
+                    .replace(stride)
+                    .is_some_and(|other| other != stride)
+                || offset.checked_add(width)? > stride
+                || members.insert(name.to_owned(), (offset, width)).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    (!members.is_empty() && members.len() == views.len()).then_some(members)
+}
+
+/// Test both physical row orders when a capture retains member coordinates without recording the layout.
+pub(super) fn packed_members_conflict(
+    prefill: &Worker,
+    decode: &Worker,
+    layouts: u8,
+    push: bool,
+) -> bool {
+    let (Some(packed_p), Some(packed_d)) =
+        (&prefill.packed_mla_members, &decode.packed_mla_members)
+    else {
+        return false;
+    };
+    let (p, d) = (
+        possible_gpu(prefill) & layouts,
+        possible_gpu(decode) & layouts,
+    );
+    if p == 0 || d == 0 {
+        return false; // The layout admission check reports this conflict.
+    }
+    let empty = BTreeMap::new();
+    for class in [LAYER_FIRST, BLOCK_FIRST]
+        .into_iter()
+        .filter(|class| p & class != 0)
+    {
+        let p = if class == LAYER_FIRST {
+            &empty
+        } else {
+            packed_p
+        };
+        for class in [LAYER_FIRST, BLOCK_FIRST]
+            .into_iter()
+            .filter(|class| d & class != 0)
+        {
+            let d = if class == LAYER_FIRST {
+                &empty
+            } else {
+                packed_d
+            };
+            // Pull receives on decode. Push checks both roles.
+            if p == d || d.is_empty() && (!push || p.is_empty()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn registered_layers(rank: &Value) -> Option<BTreeSet<String>> {
     disjoint_layers(rank).or_else(|| {
         if rank

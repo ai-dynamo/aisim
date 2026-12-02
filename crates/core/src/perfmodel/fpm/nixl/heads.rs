@@ -1239,8 +1239,9 @@ impl Decoder {
                 )
             })
             .flatten();
-        let query_head_candidates =
-            possible_heads.is_some() && config.flag("new_decoder_architecture") == Some(false);
+        let query_head_candidates = self == Self::Falcon
+            && config.flag("new_decoder_architecture") == Some(false)
+            && config.flag("multi_query") == Some(false);
         let heads = HeadGeometry {
             num_kv_heads,
             possible_heads,
@@ -1327,7 +1328,11 @@ impl UniformAttention {
                 None
             }
         };
-        let num_kv_heads = self.heads.num_kv_heads.and_then(local);
+        let num_kv_heads = self
+            .heads
+            .num_kv_heads
+            .filter(|n| !self.query_head_candidates || n.is_multiple_of(tp))
+            .and_then(local);
         if self.heads.num_kv_heads.is_some() && num_kv_heads.is_none() {
             // This exact count can neither shard nor replicate on these ranks.
             return Some(HeadGeometry {

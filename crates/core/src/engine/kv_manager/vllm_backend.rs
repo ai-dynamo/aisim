@@ -2841,24 +2841,11 @@ impl VllmKvManager {
                     debug_assert!(released, "a release takes no fresh block");
                 }
             }
-            None if lease.grouped.is_some() => {
-                // `allocate` replaces the lease with one that has no
-                // first-pass need. A load that ends before its first pass
-                // still has that need, and its free takes it off the loads in
-                // flight, so the release keeps it.
-                let first_pass_need = lease
-                    .grouped
-                    .as_ref()
-                    .map_or(0, |grouped| grouped.first_pass_need);
-                let released = grouped.allocate(&mut lease.grouped, computed, computed);
-                debug_assert!(released, "a release takes no fresh bytes");
-                lease
-                    .grouped
-                    .as_mut()
-                    .expect("a release keeps the grouped lease")
-                    .first_pass_need = first_pass_need;
+            None => {
+                if let Some(lease) = &mut lease.grouped {
+                    grouped.release_skipped(lease, computed);
+                }
             }
-            None => {}
         }
     }
 

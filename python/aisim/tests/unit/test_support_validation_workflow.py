@@ -1073,6 +1073,16 @@ def test_replay_accepts_verified_memory_finalization_and_rejects_changed_capacit
         original, root = build_completed_collection(tmp_path)
         finalize(original, root, target)
     request = SupportRequest.from_yaml(target / "request.yaml")
+    if receipt in ("scheduler", "historical-scheduler"):
+        manifest = json.loads(request.profile_deployment().resources.runtime_memory.provenance)
+        cells = manifest["cell_observations"]
+        assert cells
+        for cell in cells:
+            workers = json.loads(cell["runtime_memory"]["provenance"])["worker_observations"]
+            assert workers and all(
+                row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] == (None if historical else "LBHNC")
+                for row in workers
+            )
     if receipt == "embedded":
         # Reproduce the previous embedded observation format, keeping its exact
         # profile/request identity through subsequent replay reassessment.

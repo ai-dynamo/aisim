@@ -219,7 +219,13 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
     runtime_framework_version: Annotated[str, Field(json_schema_extra={"minLength": 1, "pattern": r"\S"})] | None = None
 
     # The initialized vLLM ModelConfig.dtype, separate from the KV cache and FMHA precision.
-    model_dtype: _Nonempty | None = None
+    model_dtype: _Nonempty | None = Field(
+        default=None,
+        description=(
+            "The loader validates the initialized model dtype as float16, half, fp16, bfloat16, bf16, "
+            "float32, float, fp32, float64, double or fp64, case-insensitively with an optional torch. prefix."
+        ),
+    )
 
     @field_validator("model_dtype")
     @classmethod

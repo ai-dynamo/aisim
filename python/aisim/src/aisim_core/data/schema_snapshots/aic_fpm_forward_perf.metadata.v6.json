@@ -627,6 +627,7 @@
             }
           ],
           "default": null,
+          "description": "The loader validates the initialized model dtype as float16, half, fp16, bfloat16, bf16, float32, float, fp32, float64, double or fp64, case-insensitively with an optional torch. prefix.",
           "title": "Model Dtype"
         },
         "provenance": {

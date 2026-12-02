@@ -722,7 +722,12 @@ def _layer_views(
     tokens = spec.get("tokens_per_state")
     if spec.get("spec_type") == _MAMBA_SPEC:
         expected = (block, 0) if group_kernel == block else None
-    elif kernel == (group_kernel, 0) or runtime_memory._kernel_state_count(tokens, 1) == 0:
+    elif kernel == (group_kernel, 0) or (
+        runtime_memory._kernel_state_count(tokens, 1) == 0
+        and type(kernel[0]) is int
+        and kernel[0] > 0
+        and group_kernel % kernel[0] == 0
+    ):
         expected = kernel
     else:
         expected = (group_kernel, 0)

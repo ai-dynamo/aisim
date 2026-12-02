@@ -149,7 +149,16 @@ def run(args):
     expected = read(HERE / "predictions.json.gz")[args.suite][args.expect] if args.expect else None
     summaries = {}
     native = Path(_runtime.__file__).resolve()
+    untracked = subprocess.check_output(["git", "-C", checkout, "ls-files", "--others", "--exclude-standard", "-z"])
+    untracked_hashes = {}
+    for path in filter(None, os.fsdecode(untracked).split("\0")):
+        entry = checkout / path
+        if not entry.is_file():
+            raise ValueError(f"cannot hash untracked checkout input {path!r}")
+        with entry.open("rb") as handle:
+            untracked_hashes[path] = hashlib.file_digest(handle, "sha256").hexdigest()
     receipt = {
+        "untracked_sha256": untracked_hashes,
         "checkout": subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip(),
         "tree": subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD^{tree}"], text=True).strip(),
         "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),

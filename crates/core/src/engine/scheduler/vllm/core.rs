@@ -234,6 +234,8 @@ struct ScheduledWork {
     terminal_after_schedule: bool,
     // Used by both FPM reporting and the decode timing query for a sampled output.
     decode_query: bool,
+    /// Whether this request contributes a row to the timing provider’s prefill query.
+    price_prefill: bool,
     /// Full prompt length, captured at schedule time for FPM variance calculation.
     prompt_len: usize,
     /// Total sequence length (prompt + generated) at schedule time, used for
@@ -4137,12 +4139,7 @@ impl VllmCore {
             self.store_pass_blocks(&scheduled, now_ms);
         }
 
-        let prefill = priced_prefill(
-            batch_count,
-            batch_total_isl,
-            batch_total_prefix,
-            self.args.worker_type,
-        );
+        let prefill = priced_prefill(batch_count, batch_total_isl, batch_total_prefix);
         if let Some(oracle) = &self.belady_oracle
             && !admissions.is_empty()
         {
@@ -4283,7 +4280,7 @@ impl VllmCore {
                 totals,
                 requests: scheduled
                     .values()
-                    .filter(|work| work.prompt_tokens > 0)
+                    .filter(|work| work.price_prefill)
                     // Native MTP computes its whole query, padding included,
                     // as the batch totals and compute_fpm count it.
                     .map(|work| {
@@ -5030,7 +5027,7 @@ impl VllmCore {
             *preempted_any = true;
             if let Some(undone) = scheduled.remove(&preempted.uuid) {
                 *token_budget += undone.total_tokens;
-                if undone.prompt_tokens > 0 && self.args.worker_type != WorkerType::Decode {
+                if undone.price_prefill {
                     *batch_count = batch_count.saturating_sub(1);
                     *batch_total_isl = batch_total_isl.saturating_sub(
                         undone.prefix_tokens
@@ -5102,6 +5099,18 @@ impl VllmCore {
         let terminal_after_schedule = self.state.requests.get(&uuid).is_some_and(|request| {
             policy::generation_complete(&request.sequence, self.args.max_model_len)
         });
+        // A grouped decode rank can sample its first output on its last prompt token.
+        let grouped_decode = self.args.worker_type == WorkerType::Decode
+            && self.kv_manager.grouped_transfer().is_some();
+        let decode_query = !terminal_after_schedule
+            && (prompt_tokens == 0 || grouped_decode && actual_computed_after == sequence_len);
+        let price_prefill = prompt_tokens > 0
+            && (self.args.worker_type != WorkerType::Decode
+                || grouped_decode
+                    && !decode_query
+                    && self.state.requests.get(&uuid).is_some_and(|request| {
+                        request.is_decode_handoff && request.num_preemptions == 0
+                    }));
         scheduled.insert(
             uuid,
             ScheduledWork {
@@ -5112,12 +5121,8 @@ impl VllmCore {
                 prompt_tokens,
                 prefix_tokens: prompt_before,
                 terminal_after_schedule,
-                // A grouped decode rank can sample its first output on its last prompt token.
-                decode_query: !terminal_after_schedule
-                    && (prompt_tokens == 0
-                        || self.args.worker_type == WorkerType::Decode
-                            && self.kv_manager.grouped_transfer().is_some()
-                            && actual_computed_after == sequence_len),
+                decode_query,
+                price_prefill,
                 prompt_len,
                 sequence_len,
             },
@@ -5126,16 +5131,14 @@ impl VllmCore {
         // joins when its chunk ends before its known tokens and leaves when a
         // chunk reaches them (V31 `sched:1322-1324`, `:1607-1609`, V32
         // `sched:1376-1378`, `:1640-1642`).
-        if self.args.worker_type == WorkerType::Decode
-            && self.kv_manager.grouped_transfer().is_some()
-        {
+        if grouped_decode {
             if actual_computed_after < sequence_len {
                 self.grouped_local_prefills.insert(uuid);
             } else {
                 self.grouped_local_prefills.remove(&uuid);
             }
         }
-        if prompt_tokens > 0 && self.args.worker_type != WorkerType::Decode {
+        if price_prefill {
             *batch_count += 1;
             *batch_total_isl += prompt_before
                 + if mtp.is_some() {
@@ -5728,16 +5731,13 @@ fn priced_prefill(
     batch_count: usize,
     batch_total_isl: usize,
     batch_total_prefix: usize,
-    worker_type: WorkerType,
 ) -> Option<PrefillTotals> {
     let new_tokens = batch_total_isl - batch_total_prefix;
-    (batch_count > 0 && new_tokens > 0 && worker_type != WorkerType::Decode).then_some(
-        PrefillTotals {
-            batch_size: batch_count,
-            new_tokens,
-            prefix_tokens: batch_total_prefix,
-        },
-    )
+    (batch_count > 0 && new_tokens > 0).then_some(PrefillTotals {
+        batch_size: batch_count,
+        new_tokens,
+        prefix_tokens: batch_total_prefix,
+    })
 }
 
 fn predict_prefill_duration(

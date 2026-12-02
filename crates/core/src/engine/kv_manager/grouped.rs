@@ -483,6 +483,22 @@ impl GroupedKvPool {
         true
     }
 
+    /// Drop expired pages before a source handoff or terminal cleanup. Activation
+    /// can back off into an earlier window whose pages the loaded request never held.
+    pub(crate) fn release_skipped(&mut self, lease: &mut GroupedLease, computed: usize) {
+        self.debug_assert_byte_mode();
+        let Some(projected) = self.project(computed, computed) else {
+            return;
+        };
+        let bytes = lease.bytes.saturating_sub(projected.bytes);
+        let blocks = lease.blocks.saturating_sub(projected.blocks);
+        lease.bytes -= bytes;
+        lease.blocks -= blocks;
+        self.used_bytes -= bytes;
+        self.active_blocks -= blocks;
+        self.retry_epoch += u64::from(bytes > 0);
+    }
+
     pub(crate) fn release(&mut self, lease: &mut Option<GroupedLease>) {
         self.debug_assert_byte_mode();
         if let Some(lease) = lease.take() {
