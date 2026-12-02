@@ -124,6 +124,8 @@ def workload(**changes):
                     "speculative_eagle_topk": 1,
                     "speculative_num_draft_tokens": 4,
                     "mamba_ssm_dtype": "float32",
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                    "max_mamba_cache_size": 456,
                 },
                 "kv_cache": {"allocated_dtype": "bfloat16"},
                 "startup": {
@@ -310,6 +312,12 @@ def test_replay_config_maps_the_resolved_settings(tmp_path):
         "block_size": 64,
         "prefix_caching": True,
         "capacity": {"type": "fixed", "blocks": 100},
+        "mamba_cache": {
+            "max_states": 456,
+            "prefill_checkpoint_interval": 64,
+            "decode_checkpoint_interval": 256,
+            "strategy": "extra_buffer",
+        },
     }
     assert worker["scheduler"] == {
         "max_batched_tokens": 8192,
@@ -479,6 +487,8 @@ def test_replay_config_follows_the_reviewed_glm_policy_for_the_same_facts(tmp_pa
     server = point["workload"]["server"]
     args = server["effective"]["server_args"]
     args.update(tp_size=8, ep_size=1, chunked_prefill_size=512, max_running_requests=32)
+    # GLM-5.3 has no recurrent state, so the worker records no Mamba radix-cache strategy.
+    del args["mamba_radix_cache_strategy"], args["max_mamba_cache_size"]
     server["effective"]["startup"].update(chunked_prefill_size=512, max_running_requests=32, context_len=8192)
     server["effective"]["startup"]["max_total_num_tokens_per_rank"] = 8192 // 8
     point["workload"]["kv"]["pool_tokens_per_rank"] = 8192 // 8
@@ -568,6 +578,83 @@ def hicache_changes():
             "host_indexer_gb": 7.47,
         },
     }
+
+
+def mamba_point(tmp_path, point_id="900001", **changes):
+    point = loaded(tmp_path, **changes)
+    point["workload"]["point"]["id"] = point_id
+    point["workload"]["server"]["effective"]["source"] = "server_logs.zip:logs.tar.gz:./logs/w0.out"
+    return point
+
+
+def test_the_state_pool_is_the_logged_allocation_and_names_its_source(tmp_path):
+    point = mamba_point(tmp_path, "447675", **{"server.effective.server_args.max_mamba_cache_size": None})
+    mamba, sources = cache.mamba_cache_config("447675", point["workload"]["server"])
+    assert mamba == {
+        "max_states": 289,
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        "strategy": "extra_buffer",
+    }
+    assert sources["max_states"] == "server_logs.zip:logs.tar.gz:./logs/w0.out:289 (Mamba Cache is allocated)"
+    assert sources["decode_checkpoint_interval"] == cache.MAMBA_TRACK_DEFAULT
+    assert sources["max_states_per_path"] == cache.MAMBA_PER_PATH_DEFAULT
+    # A point that sets the pool size must have logged the same allocation.
+    point = mamba_point(tmp_path / "set", "447672", **{"server.effective.server_args.max_mamba_cache_size": 320})
+    assert cache.mamba_cache_config("447672", point["workload"]["server"])[0]["max_states"] == 320
+    point["workload"]["server"]["effective"]["server_args"]["max_mamba_cache_size"] = 321
+    with pytest.raises(ValueError, match="disagrees with the state pool the worker logged"):
+        cache.mamba_cache_config("447672", point["workload"]["server"])
+
+
+def test_a_model_without_recurrent_state_has_no_state_cache(tmp_path):
+    point = loaded(tmp_path)
+    args = point["workload"]["server"]["effective"]["server_args"]
+    del args["mamba_radix_cache_strategy"], args["max_mamba_cache_size"]
+    assert "mamba_cache" not in config(point)["engine"]["workers"]["aggregated"]["kv_cache"]
+    assert cache.mamba_cache_config("900001", point["workload"]["server"]) is None
+
+
+def test_every_logged_point_maps_a_valid_state_pool():
+    assert len(cache.LOGGED_MAMBA_STATES) == 26
+    assert all(slots > 3 and line > 0 for slots, line in cache.LOGGED_MAMBA_STATES.values())
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        ({"server.effective.server_args.max_mamba_cache_size": None}, "not recorded"),
+        ({"server.effective.server_args.max_mamba_cache_size": 0}, "positive integer"),
+        ({"server.effective.server_args.mamba_radix_cache_strategy": "no_buffer"}, "extra state buffer"),
+        ({"server.args.mamba-track-interval": 0}, "mamba-track-interval"),
+        ({"server.args.mamba-max-states-per-path": 0}, "mamba-max-states-per-path"),
+    ],
+)
+def test_a_state_pool_the_replay_cannot_map_is_refused(tmp_path, changes, message):
+    point = mamba_point(tmp_path, **changes)
+    with pytest.raises(ValueError, match=message):
+        config(point)
+
+
+def test_the_recipe_sets_the_track_interval_strategy_path_cap_and_host_slots(tmp_path):
+    changes = {
+        **hicache_changes(),
+        "server.effective.server_args.mamba_radix_cache_strategy": "extra_buffer_lazy",
+        "server.args.mamba-track-interval": 262144,
+        "server.args.mamba-max-states-per-path": 2,
+    }
+    point = mamba_point(tmp_path, **changes)
+    mamba = config(point)["engine"]["workers"]["aggregated"]["kv_cache"]["mamba_cache"]
+    assert mamba == {
+        "max_states": 456,
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 262144,
+        "strategy": "extra_buffer_lazy",
+        "max_states_per_path": 2,
+        "max_host_states": 1227,
+    }
+    point["workload"]["server"]["args"]["mamba-max-states-per-path"] = -1
+    assert "max_states_per_path" not in cache.mamba_cache_config("900001", point["workload"]["server"])[0]
 
 
 @pytest.mark.parametrize(
@@ -691,18 +778,14 @@ def test_a_hicache_point_maps_the_host_kv_pool_the_worker_allocated(tmp_path):
     assert engine["capacity"] == {"type": "fixed", "blocks": 100}
     # (119.51 + 7.47) GB over 8,977,536 tokens: 13 layers of FP8 K and V (13,312 B) plus the indexer key (832 B).
     assert engine["bytes_per_token"] == 14144
+    # The host Mamba state slots the worker allocated cap the host states.
+    assert engine["mamba_cache"]["max_host_states"] == 1227
     modeled = cache.not_modeled(point["workload"])
-    assert modeled["hicache_host_mamba_state_slots"] == {
-        "slots": 1227,
-        "host_kv_tokens_per_slot": 7317,
-        "note": "not modeled; may cap host prefix reuse below the host KV pool",
-    }
     assert modeled["hicache_host_indexer_pages"] == 140274
     assert "page bytes = measured host KV and indexer bytes per token" in modeled["hicache_transfer"]
     assert "without the Mamba-state bytes" in modeled["hicache_transfer"]
     assert set(modeled) == {
         "hicache_io_backend",
-        "hicache_host_mamba_state_slots",
         "hicache_host_indexer_pages",
         "hicache_transfer",
         "mamba_ssm_dtype",
@@ -1040,8 +1123,16 @@ def test_the_real_manifest_satisfies_the_contract_and_maps_to_a_config():
     assert result["traffic"]["load"]["agentic_snapshot"]["initial_selections"][0]["source_play_id"] == (
         "weka:fffc8b0f1578cbcf:play:002001296e8a8c38ad9d7cc436d691afc602"
     )
+    # The point leaves max_mamba_cache_size unset; the state pool is the one its worker logged.
+    assert engine["workers"]["aggregated"]["kv_cache"]["mamba_cache"] == {
+        "max_states": 253,
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        "strategy": "extra_buffer",
+    }
     # Hybrid-state settings the replay cannot represent yet stay visible instead of being dropped.
     assert {"mamba_ssm_dtype", "mem_fraction_static"} <= set(cache.not_modeled(real))
+    assert not {"mamba_radix_cache_strategy", "max_mamba_cache_size"} & set(cache.not_modeled(real))
     # The KV precision is the dtype the worker allocated (``auto`` resolved to bfloat16 here), not a dropped setting.
     assert engine["kvcache_quant_mode"] == "bfloat16" and "kv_cache_dtype" not in cache.not_modeled(real)
 
@@ -1099,6 +1190,8 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
     assert result["prefill_graph_backend"] == {"value": "breakable", "source": cache.PREFILL_GRAPH_DEFAULT}
     assert result["scheduler_recv_interval"] == {"value": 1, "source": cache.RECV_INTERVAL_DEFAULT}
     assert result["prefill_decode_interval"] == {"value": 0, "source": cache.PREFILL_DECODE_INTERVAL_DEFAULT}
+    assert result["mamba_cache"]["value"]["max_states"] == 456
+    assert result["mamba_cache"]["sources"]["max_states"] == "resolved max_mamba_cache_size"
     assert result["linear_attention_replayssm_spec"] is False
     assert result["linear_attention_verify_backend"] == {"value": None, "source": cache.VERIFY_BACKEND_DEFAULT}
     assert result["pins"]["cache"] == {
@@ -1613,6 +1706,7 @@ def test_a_real_nightly_point_carries_its_caveat_and_acceptance_provenance():
     engine = cache.replay_config({"workload": real}, corpus_path="traces.jsonl", database_version="0.5.23")["engine"]
     assert engine["model"] == "nvidia/Qwen3.8-Flash-Next-NVFP4" and engine["hardware"] == "b300_sxm"
     assert engine["nextn"] == 3 and engine["nextn_accepted"] == pytest.approx(1.32)
+    assert engine["workers"]["aggregated"]["kv_cache"]["mamba_cache"]["max_states"] == 1316
 
 
 def test_a_logged_accept_length_within_tolerance_is_accepted(tmp_path):

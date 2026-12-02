@@ -77,6 +77,8 @@ CONSUMED_ARGS = frozenset(
         "speculative_eagle_topk",
         "speculative_num_draft_tokens",
         "enable_linear_replayssm_spec",
+        "mamba_radix_cache_strategy",
+        "max_mamba_cache_size",
     }
 )
 # The dtype the worker allocated its KV pools with (torch name) -> the engine's KV precision. Only these are mapped.
@@ -92,6 +94,46 @@ HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", 
 HICACHE_SIZE_TOLERANCE = 0.02
 HICACHE_POOL_FIELDS = ("host_kv_pool_tokens", "host_mamba_state_slots", "host_indexer_pages")
 HICACHE_POOL_GB_FIELDS = ("host_kv_pool_gb", "host_mamba_gb", "host_indexer_gb")
+# Recurrent-state pool each point's worker allocated, per rank, and the line of the worker log that reports it
+# ("Mamba Cache is allocated. max_mamba_cache_size: N"; the log is the one ``server.effective.source`` names). The v1
+# manifests record only the requested max_mamba_cache_size, which most points leave unset; a requested value must equal
+# the logged one.
+LOGGED_MAMBA_STATES = {
+    "447134": (1316, 80),
+    "447135": (1316, 78),
+    "447136": (960, 80),
+    "447137": (1316, 79),
+    "447138": (720, 83),
+    "447139": (640, 85),
+    "447140": (7357, 170),
+    "447141": (7356, 171),
+    "447618": (1413, 74),
+    "447619": (720, 78),
+    "447620": (720, 78),
+    "447621": (448, 79),
+    "447622": (1414, 72),
+    "447623": (7216, 164),
+    "447672": (320, 293),
+    "447673": (320, 292),
+    "447674": (320, 291),
+    "447675": (289, 289),
+    "447676": (949, 318),
+    "447790": (456, 188),
+    "447791": (456, 183),
+    "447792": (455, 190),
+    "447793": (253, 188),
+    "447794": (458, 186),
+    "447795": (817, 205),
+    "447796": (817, 206),
+}
+MAMBA_STRATEGIES = frozenset({"extra_buffer", "extra_buffer_lazy"})
+# SGLang v0.5.23 `mamba_cache_chunk_size` (arg_groups/overrides.py:1897-1920): the FLA chunk of 64, as the model sets
+# no mamba_chunk_size. The prefill checkpoint grid is its lcm with the page (runtime_context.py:1966-1971).
+MAMBA_CHUNK_SIZE = 64
+MAMBA_TRACK_DEFAULT = "SGLang v0.5.23 default mamba_track_interval (arg_groups/fields/exec_.py:530-533)"
+MAMBA_PER_PATH_DEFAULT = (
+    "SGLang v0.5.23 default mamba_max_states_per_path -1, unlimited (arg_groups/fields/exec_.py:497-503)"
+)
 FETCH_RECORD = "fetch-record.json"
 FETCH_SCHEMA = "aisim.inferencex-agentic-fetch/v1"
 SHA40 = re.compile(r"[0-9a-f]{40}")
@@ -525,20 +567,86 @@ def linear_attention_replayssm_spec(args):
     return value
 
 
+def mamba_track_interval(recipe):
+    """The SGLang ``--mamba-track-interval`` a recipe sets, and where the value comes from (default 256)."""
+    value = recipe.get("mamba-track-interval")
+    if value is None:
+        return 256, MAMBA_TRACK_DEFAULT
+    if type(value) is not int or value < 1:
+        raise ValueError(f"Unsupported mamba-track-interval {value!r}: expected a positive integer")
+    return value, "recipe mamba-track-interval"
+
+
+def mamba_max_states_per_path(recipe):
+    """The SGLang ``--mamba-max-states-per-path`` a recipe sets (``None`` for unlimited), and its source."""
+    value = recipe.get("mamba-max-states-per-path")
+    if value is None or value == -1:
+        return None, MAMBA_PER_PATH_DEFAULT if value is None else "recipe mamba-max-states-per-path (unlimited)"
+    if type(value) is not int or value < 1:
+        raise ValueError(f"Unsupported mamba-max-states-per-path {value!r}: expected -1 or a positive integer")
+    return value, "recipe mamba-max-states-per-path"
+
+
+def mamba_cache_config(point_id, server):
+    """``(kv_cache.mamba_cache, sources)`` from the recurrent-state pools the worker allocated, or ``None`` for a
+    model without recurrent state (the resolved settings then record no Mamba radix-cache strategy).
+
+    The state pool is the logged allocation (a requested ``max_mamba_cache_size`` must agree with it); the host state
+    slots are the HiCache pool the worker allocated. The checkpoint grids are SGLang v0.5.23's: the prefill grid is
+    lcm(64, page) and the decode grid lcm(prefill grid, ``mamba-track-interval``) (runtime_context.py:1966-1979).
+    """
+    effective = server["effective"]
+    args = effective["server_args"]
+    if "mamba_radix_cache_strategy" not in args:
+        return None
+    strategy = args["mamba_radix_cache_strategy"]
+    if strategy not in MAMBA_STRATEGIES:
+        raise ValueError(f"Unsupported mamba_radix_cache_strategy {strategy!r}: only an extra state buffer is mapped")
+    requested = args.get("max_mamba_cache_size")
+    if requested is not None and not positive_int(requested):
+        raise ValueError("The resolved max_mamba_cache_size must be a positive integer")
+    logged = LOGGED_MAMBA_STATES.get(str(point_id))
+    if logged is not None:
+        states, line = logged
+        if requested is not None and requested != states:
+            raise ValueError("The requested max_mamba_cache_size disagrees with the state pool the worker logged")
+        source = f"{effective['source']}:{line} (Mamba Cache is allocated)"
+    elif requested is not None:
+        states, source = requested, "resolved max_mamba_cache_size"
+    else:
+        raise ValueError("The Mamba state pool the worker allocated is not recorded")
+    prefill = math.lcm(MAMBA_CHUNK_SIZE, args["page_size"])
+    track, track_source = mamba_track_interval(server["args"])
+    per_path, per_path_source = mamba_max_states_per_path(server["args"])
+    config = {
+        "max_states": states,
+        "prefill_checkpoint_interval": prefill,
+        "decode_checkpoint_interval": math.lcm(prefill, track),
+        "strategy": strategy,
+    }
+    sources = {
+        "max_states": source,
+        "prefill_checkpoint_interval": "SGLang v0.5.23 lcm(FLA chunk 64, page) (runtime_context.py:1966-1971)",
+        "decode_checkpoint_interval": track_source,
+        "strategy": "resolved mamba_radix_cache_strategy",
+    }
+    if per_path is not None:
+        config["max_states_per_path"] = per_path
+    sources["max_states_per_path"] = per_path_source
+    if args["enable_hierarchical_cache"]:
+        config["max_host_states"] = effective["hicache"]["host_mamba_state_slots"]
+        sources["max_host_states"] = "worker host_mamba_state_slots (hierarchical Mamba cache)"
+    return config, sources
+
+
 def not_modeled(workload):
     """Resolved server settings no mapping consumes, with their values, for the report."""
     effective = workload["server"]["effective"]
     result = {name: value for name, value in sorted(effective["server_args"].items()) if name not in CONSUMED_ARGS}
     pools = effective.get("hicache")
     if pools is not None:
-        # The replay models the host KV pool only; the other pools and the transfer path use replay defaults.
-        # A host prefix is restorable only up to a node that still has a Mamba state, so the slots can cap host reuse
-        # below the KV pool's capacity.
-        result["hicache_host_mamba_state_slots"] = {
-            "slots": pools["host_mamba_state_slots"],
-            "host_kv_tokens_per_slot": round(pools["host_kv_pool_tokens"] / pools["host_mamba_state_slots"]),
-            "note": "not modeled; may cap host prefix reuse below the host KV pool",
-        }
+        # The replay models the host KV pool and the host Mamba state slots (``kv_cache.mamba_cache``); the indexer
+        # pool and the transfer path use replay defaults.
         result["hicache_host_indexer_pages"] = pools["host_indexer_pages"]
         result["hicache_transfer"] = (
             "replay default bandwidth and latency (page bytes = measured host KV and indexer bytes per token, "
@@ -691,6 +799,10 @@ def replay_config(
         "prefix_caching": not args["disable_radix_cache"],
         "capacity": {"type": "fixed", "blocks": workload["kv"]["pool_tokens_per_rank"] // block},
     }
+    mamba = mamba_cache_config(identity["id"], server)
+    if mamba is not None:
+        # A hybrid prefix hit ends at a recurrent-state checkpoint, within the state pool the worker allocated.
+        kv_cache["mamba_cache"] = mamba[0]
     if hicache is not None:
         kv_cache.update(hicache=hicache, bytes_per_token=bytes_per_token)
     engine["workers"] = {
@@ -950,6 +1062,9 @@ def run_point(
         "prefill_decode_interval": dict(
             zip(("value", "source"), prefill_decode_interval(point["workload"]["server"]["args"]), strict=True)
         ),
+        "mamba_cache": dict(zip(("value", "sources"), mamba, strict=True))
+        if (mamba := mamba_cache_config(point_id, point["workload"]["server"])) is not None
+        else None,
         # What the prediction process used: the config's or the lookup's tokenization and extra CPU overhead.
         "host_cost": outcome.get("host_cost"),
         **{key: outcome.get(key) for key in ("outcome", "reason", "prediction_backend_version")},
