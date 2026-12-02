@@ -208,19 +208,15 @@ class ModelConfig:
         can only be ``1x1`` and resolving it invents no choice.
         """
 
-        def _validate_positive(name: str, value: int) -> None:
-            if value <= 0:
-                raise ValueError(f"{name} must be positive, got {value}.")
-
-        _validate_positive("tp_size", self.tp_size)
-        _validate_positive("attention_dp_size", self.attention_dp_size)
-        _validate_positive("cp_size", self.cp_size)
+        tp_size = validate_parallel_size("tp_size", self.tp_size)
+        attention_dp_size = validate_parallel_size("attention_dp_size", self.attention_dp_size)
+        cp_size = validate_parallel_size("cp_size", self.cp_size)
         # Context parallelism is an INDEPENDENT attention dimension: it splits
         # tokens (sequence), orthogonal to tp_size (which splits heads). It
         # contributes to the total width that the MoE must match:
         # tp_size * attention_dp_size * cp_size == moe_tp * moe_ep.
 
-        attn_width = self.tp_size * self.attention_dp_size * self.cp_size
+        attn_width = tp_size * attention_dp_size * cp_size
         moe_tp_size = self.moe_tp_size
         moe_ep_size = self.moe_ep_size
         if moe_tp_size is None and moe_ep_size is None:
@@ -234,7 +230,7 @@ class ModelConfig:
             else:
                 raise ValueError("At least one of moe_tp_size or moe_ep_size must be set for MoE models.")
         elif moe_tp_size is None:
-            _validate_positive("moe_ep_size", moe_ep_size)
+            moe_ep_size = validate_parallel_size("moe_ep_size", moe_ep_size)
             if attn_width % moe_ep_size != 0:
                 raise ValueError(
                     f"Cannot infer moe_tp_size: tp_size({self.tp_size}) * "
@@ -243,7 +239,7 @@ class ModelConfig:
                 )
             moe_tp_size = attn_width // moe_ep_size
         elif moe_ep_size is None:
-            _validate_positive("moe_tp_size", moe_tp_size)
+            moe_tp_size = validate_parallel_size("moe_tp_size", moe_tp_size)
             if attn_width % moe_tp_size != 0:
                 raise ValueError(
                     f"Cannot infer moe_ep_size: tp_size({self.tp_size}) * "
@@ -252,8 +248,8 @@ class ModelConfig:
                 )
             moe_ep_size = attn_width // moe_tp_size
 
-        _validate_positive("moe_tp_size", moe_tp_size)
-        _validate_positive("moe_ep_size", moe_ep_size)
+        moe_tp_size = validate_parallel_size("moe_tp_size", moe_tp_size)
+        moe_ep_size = validate_parallel_size("moe_ep_size", moe_ep_size)
 
         moe_width = moe_tp_size * moe_ep_size
         if attn_width != moe_width:

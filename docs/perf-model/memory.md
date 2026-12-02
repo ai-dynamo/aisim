@@ -80,8 +80,11 @@ Replay and sweeper metadata producers record an unsharded route as
 `moe_tp_size: null, moe_ep_size: null`
 ([FPM identity guidance](fpm-self-service/e2e-gbdt.md#before-you-start)),
 so the estimator resolves those to `1x1` instead of failing single-GPU routed
-capacity estimation. Dense checkpoints never read these widths, so they keep the
+capacity estimation. Dense checkpoints never use these widths, so they keep the
 caller's explicit value and `1` for an omitted one, as direct construction does.
+The one exception is a dense Gemma 4 checkpoint, which reads only
+`moe_ep_size`, and only to reject a value greater than `1`
+(`validate_dense_gemma4_moe_ep`); omit it or pass `1` there.
 
 With `allow_naive_fallback=True`, `estimate_kv_cache` still re-raises every
 `InvalidEngineConfigurationError` instead of pricing the request with the naive

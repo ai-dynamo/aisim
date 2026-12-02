@@ -25,8 +25,9 @@ both is an error (see
 [GPU memory and cache capacity](memory.md#kv-cache-capacity-reservation)). At
 attention width one the pair is necessarily `1x1`, and an unsharded canonical
 identity records it as unset, so the config and the SDK estimator resolve it. Dense topologies
-never read these widths, so an explicit value is kept and an omitted one stays
-`1`.
+never use these widths, so an explicit value is kept and an omitted one stays
+`1`; the exception is a dense Gemma 4 topology, where `moe_ep_size` must be
+omitted or `1` (expert parallelism is rejected).
 
 ```python
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel

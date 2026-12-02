@@ -1341,6 +1341,22 @@ def _apply_tolerance(estimate: dict[str, Any], tolerance_fraction: float | None)
     return estimate
 
 
+def _raw_decoder_expert_count(decoder: dict) -> int | None:
+    """Expert count the naive fallback reads from a raw decoder config.
+
+    Explicit keys win; otherwise a decoder whose constructor omits its count
+    falls back to that constructor's default, as the naive geometry read does
+    after ``_apply_decoder_geometry_defaults``. ``gpt_oss`` is the case that
+    matters here: it declares no ``num_local_experts`` and means 128.
+    """
+    explicit = NaiveKVCacheEstimator._raw_dimension(decoder, "n_routed_experts", "num_local_experts", "num_experts")
+    if explicit is not None:
+        return explicit
+    model_type = decoder.get("model_type")
+    defaults = _DECODER_EXPERT_DEFAULTS.get(model_type) if isinstance(model_type, str) else None
+    return defaults[2] if defaults is not None else None
+
+
 def _raw_config_declares_routed_experts(model_path: str) -> bool:
     """Whether the checkpoint's own config declares routed experts.
 
@@ -1350,8 +1366,9 @@ def _raw_config_declares_routed_experts(model_path: str) -> bool:
     (``NaiveKVCacheEstimator`` reads the same keys). Unreadable metadata returns
     ``False``, preserving the historical fallback path.
 
-    The key set and positive-integer rule mirror the fallback's geometry read so
-    the width gate classifies a checkpoint exactly as the pricing code would.
+    The key set, positive-integer rule and per-constructor expert default mirror
+    the fallback's geometry read so the width gate classifies a checkpoint
+    exactly as the pricing code would.
     """
     try:
         raw_config = _load_model_config_from_model_path(model_path)
@@ -1363,10 +1380,7 @@ def _raw_config_declares_routed_experts(model_path: str) -> bool:
     decoder = raw_config.get(nested) if nested is not None else None
     if not isinstance(decoder, dict):
         decoder = raw_config
-    return (
-        NaiveKVCacheEstimator._raw_dimension(decoder, "n_routed_experts", "num_local_experts", "num_experts")
-        is not None
-    )
+    return _raw_decoder_expert_count(decoder) is not None
 
 
 def _classify_checkpoint_moe(model_path: str) -> tuple[bool, bool]:
@@ -4467,6 +4481,21 @@ def estimate_kv_cache(
                 raise ValueError(
                     f"{experts} experts cannot partition uniformly over moe_ep_size {naive.moe_ep_size}"
                 ) from exc
+        else:
+            # Both widths omitted, or a dense checkpoint (which ignores them).
+            # The loaded config is authoritative: an earlier classification read
+            # that failed transiently must not make an omitted routed pair look
+            # dense and price it unsharded. A dense checkpoint keeps the caller's
+            # explicit value and 1 for an omitted one, as direct construction
+            # does, and a routed one at attention width one resolves `1x1`.
+            naive.moe_tp_size, naive.moe_ep_size = _resolve_moe_dimensions(
+                is_moe=bool(experts),
+                tp_size=int(tp_size),
+                attention_dp_size=int(attention_dp_size),
+                cp_size=int(cp_size),
+                moe_tp_size=moe_tp_size,
+                moe_ep_size=moe_ep_size,
+            )
         raw = naive._selected_decoder
         expert_tp = naive.moe_tp_size
         if backend in ("sglang", "vllm") and moe_tp_size is None and moe_ep_size is None:

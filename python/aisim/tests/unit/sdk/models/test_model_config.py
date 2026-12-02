@@ -374,6 +374,16 @@ class TestMOEParallelismResolution:
         assert model_config.resolve_moe_parallelism() == (1, 1)
         assert (model_config.moe_tp_size, model_config.moe_ep_size) == (1, 1)
 
+    @pytest.mark.parametrize("field", ["tp_size", "attention_dp_size"])
+    def test_fractional_attention_width_is_rejected_before_pair_resolution(self, field):
+        # A fractional attention dimension used to pass the positivity check
+        # and could resolve `1x1`; it is not a valid parallel size.
+        values = {"tp_size": 1, "attention_dp_size": 1}
+        values[field] = 0.5
+        model_config = config.ModelConfig(moe_tp_size=None, moe_ep_size=None, **values)
+        with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
+            model_config.resolve_moe_parallelism()
+
     @pytest.mark.parametrize(
         "tp_size,attention_dp_size,moe_tp_size,moe_ep_size,expected_moe_tp_size,expected_moe_ep_size",
         [

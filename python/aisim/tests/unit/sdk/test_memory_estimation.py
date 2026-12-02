@@ -7487,6 +7487,89 @@ def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_arch
         )
 
 
+def test_raw_routed_probe_applies_the_gpt_oss_expert_default(tmp_path):
+    # A wrapper whose decoder is gpt_oss omits `num_local_experts`; the naive
+    # geometry read applies the constructor default of 128. The raw probe must
+    # apply the same default, or the checkpoint looks dense and an omitted pair
+    # at TP2 prices 128 experts unsharded.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    checkpoint = tmp_path / "gpt-oss-wrapper"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps({"architectures": ["MysteryGptOssWrapper"], "text_config": {"model_type": "gpt_oss"}})
+    )
+    assert kv_cache_module._raw_config_declares_routed_experts(str(checkpoint)) is True
+
+
+def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_gpt_oss_wrapper(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _unknown_architecture(*args, **kwargs):
+        raise ValueError("Unknown architecture or model family: MysteryGptOssWrapper")
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("an omitted MoE pair must be rejected before the database lookup")
+
+    checkpoint = tmp_path / "gpt-oss-wrapper"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps({"architectures": ["MysteryGptOssWrapper"], "text_config": {"model_type": "gpt_oss"}})
+    )
+    monkeypatch.setattr(kv_cache_module, "check_is_moe", _unknown_architecture)
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an omitted MoE pair")),
+    )
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            str(checkpoint),
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=2,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rejects_an_omitted_routed_pair_when_classification_fails(monkeypatch):
+    # Both classification reads can fail transiently while the pricing load
+    # succeeds. The loaded geometry still routes experts, so the fallback must
+    # not price the omitted pair as a dense 1x1 layout.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _transient(*args, **kwargs):
+        raise RuntimeError("transient metadata read")
+
+    monkeypatch.setattr(kv_cache_module, "check_is_moe", _transient)
+    monkeypatch.setattr(kv_cache_module, "_raw_config_declares_routed_experts", lambda *args, **kwargs: False)
+    _fallback_without_database(monkeypatch)
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=4,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
 def test_estimate_kv_cache_resolves_an_omitted_moe_pair_at_attention_width_one():
     # An unsharded deployment has exactly one possible layout, and the Replay and
     # sweeper metadata producers omit the pair to mean it. Resolving `1x1` there
