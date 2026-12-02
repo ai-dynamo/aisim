@@ -94,37 +94,38 @@ HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", 
 HICACHE_SIZE_TOLERANCE = 0.02
 HICACHE_POOL_FIELDS = ("host_kv_pool_tokens", "host_mamba_state_slots", "host_indexer_pages")
 HICACHE_POOL_GB_FIELDS = ("host_kv_pool_gb", "host_mamba_gb", "host_indexer_gb")
-# Recurrent-state pool each point's worker allocated, per rank, and the line of the worker log that reports it
-# ("Mamba Cache is allocated. max_mamba_cache_size: N"; the log is the one ``server.effective.source`` names). The v1
+# Recurrent-state pool each point's worker allocated, per rank, and the line of the worker log that reports it, as
+# ``grep -n`` numbers it ("Mamba Cache is allocated. max_mamba_cache_size: N"; the log is the one
+# ``server.effective.source`` names). The v1
 # manifests record only the requested max_mamba_cache_size, which most points leave unset; a requested value must equal
 # the logged one.
 LOGGED_MAMBA_STATES = {
-    "447134": (1316, 80),
-    "447135": (1316, 78),
-    "447136": (960, 80),
-    "447137": (1316, 79),
-    "447138": (720, 83),
-    "447139": (640, 85),
-    "447140": (7357, 170),
-    "447141": (7356, 171),
-    "447618": (1413, 74),
-    "447619": (720, 78),
-    "447620": (720, 78),
-    "447621": (448, 79),
-    "447622": (1414, 72),
-    "447623": (7216, 164),
-    "447672": (320, 293),
-    "447673": (320, 292),
-    "447674": (320, 291),
-    "447675": (289, 289),
-    "447676": (949, 318),
-    "447790": (456, 188),
-    "447791": (456, 183),
-    "447792": (455, 190),
-    "447793": (253, 188),
-    "447794": (458, 186),
-    "447795": (817, 205),
-    "447796": (817, 206),
+    "447134": (1316, 59),
+    "447135": (1316, 57),
+    "447136": (960, 59),
+    "447137": (1316, 57),
+    "447138": (720, 62),
+    "447139": (640, 62),
+    "447140": (7357, 150),
+    "447141": (7356, 150),
+    "447618": (1413, 52),
+    "447619": (720, 56),
+    "447620": (720, 56),
+    "447621": (448, 56),
+    "447622": (1414, 50),
+    "447623": (7216, 142),
+    "447672": (320, 49),
+    "447673": (320, 49),
+    "447674": (320, 49),
+    "447675": (289, 47),
+    "447676": (949, 76),
+    "447790": (456, 51),
+    "447791": (456, 51),
+    "447792": (455, 51),
+    "447793": (253, 51),
+    "447794": (458, 51),
+    "447795": (817, 81),
+    "447796": (817, 81),
 }
 MAMBA_STRATEGIES = frozenset({"extra_buffer", "extra_buffer_lazy"})
 # SGLang v0.5.23 `mamba_cache_chunk_size` (arg_groups/overrides.py:1897-1920): the FLA chunk of 64, as the model sets

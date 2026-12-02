@@ -596,7 +596,7 @@ def test_the_state_pool_is_the_logged_allocation_and_names_its_source(tmp_path):
         "decode_checkpoint_interval": 256,
         "strategy": "extra_buffer",
     }
-    assert sources["max_states"] == "server_logs.zip:logs.tar.gz:./logs/w0.out:289 (Mamba Cache is allocated)"
+    assert sources["max_states"] == "server_logs.zip:logs.tar.gz:./logs/w0.out:47 (Mamba Cache is allocated)"
     assert sources["decode_checkpoint_interval"] == cache.MAMBA_TRACK_DEFAULT
     assert sources["max_states_per_path"] == cache.MAMBA_PER_PATH_DEFAULT
     # A point that sets the pool size must have logged the same allocation.
