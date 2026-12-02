@@ -516,6 +516,8 @@ already removed by then.
 
 `--format table` prints a concise human-readable summary. `--format json` prints the same summary as
 one JSON value for shell automation. Durable artifact formats do not change with this option.
+The summary, on standard output and in the `summary` detail section, does not repeat the
+`per_request` rows of `--capture-per-request`; read them from `requests.jsonl` or `prediction.json`.
 
 Prediction JSON without `--detail` on standard output is a summary object. SGLang workers with
 `host_loop` add the mean time to first token split by stage: `mean_frontend_ms`,

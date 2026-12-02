@@ -19,7 +19,8 @@ use crate::engine::{
 use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
 use crate::perfmodel::engine::runtime::{
-    FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RankDetail, RankPricing,
+    FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
+    RankPricing,
 };
 use crate::perfmodel::engine::{Engine as PerfEngine, RuntimeConfig};
 use crate::replay::{
@@ -672,7 +673,7 @@ struct IterationPricing {
 
 /// One working rank's operation evidence before correction, each part with
 /// whether it is prefill: one part for a pure rank, up to two for a mixed one.
-/// The rank's memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
+/// A memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
 type RankEvidence = Vec<(Arc<ValidatedTimingPhase>, bool)>;
 
 /// The prefill and decode parts of a mixed operation-graph rank with the
@@ -768,6 +769,13 @@ impl IterationPricing {
         if !enabled {
             return Ok(None);
         }
+        // A single-rank operation graph (attention DP 1) is priced without the
+        // engine's rank memo, so this memo keeps as many workloads as that one.
+        let (_, attention_dp, ..) = native.parallelism();
+        let capacity = match dispatch {
+            IterationDispatch::Operations { .. } if attention_dp == 1 => RANK_MEMO_CAPACITY,
+            _ => 256,
+        };
         Ok(Some(Self {
             model: Arc::clone(model),
             dispatch,
@@ -775,7 +783,7 @@ impl IterationPricing {
             memo: model
                 .fpm_query_coverage()?
                 .is_none()
-                .then(|| Memo::clock(256)),
+                .then(|| Memo::clock(capacity)),
             mixed_splits: Mutex::default(),
         }))
     }
@@ -1661,7 +1669,7 @@ impl AicTimingModel {
     /// under name lists that every rank with the same operations shares, a
     /// pure rank's or each part of a mixed rank's. A rank's evidence before
     /// correction depends only on its pricing and query, so it is built once
-    /// per rank-memo entry and returned with every hit.
+    /// per pricing, and a rank-memo entry returns it with every hit.
     fn native_rank_evidence(
         &self,
         pricing: &IterationPricing,
@@ -1862,7 +1870,7 @@ impl AicTimingModel {
             .iter()
             .zip(fractions)
             .filter(|(_, fraction)| *fraction > 0.0);
-        // A rank-memo entry keeps this list: size it once, to what it holds.
+        // A memo entry keeps this list: size it once, to what it holds.
         let mut operations = Vec::with_capacity(entries.clone().count());
         for (entry, fraction) in entries {
             let mut operation = TimingOperationEvidence::new(
@@ -10723,12 +10731,13 @@ mod tests {
             // One part per pure rank, in rank order; each rank's memo entry
             // keeps the part its pricing recorded.
             assert_eq!(evidence.len(), ranks.len());
-            for (query, (phase, _)) in queries.iter().zip(&evidence) {
-                let entry = model
-                    .estimate_native_iteration(&[rank_metrics(query)], detail)
-                    .unwrap()
-                    .unwrap();
-                let parts = entry.ranks[0]
+            let metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
+            let entries = model
+                .estimate_native_iteration(&metrics, detail)
+                .unwrap()
+                .unwrap();
+            for (entry, (phase, _)) in entries.ranks.iter().zip(&evidence) {
+                let parts = entry
                     .derived(|_| -> Result<RankEvidence> { bail!("the entry keeps no evidence") })
                     .unwrap();
                 assert!(Arc::ptr_eq(&parts[0].0, phase));
@@ -10742,6 +10751,22 @@ mod tests {
         }
         // Values and diagnostics are kept on separate entries.
         assert!(!Arc::ptr_eq(&kept[0], &kept[1]));
+    }
+
+    #[test]
+    fn single_rank_iteration_memo_keeps_rank_memo_capacity() {
+        pyo3::Python::initialize();
+        let Some(timing) =
+            packaged_op_level_timing("single_rank_iteration_memo_keeps_rank_memo_capacity", false)
+        else {
+            return;
+        };
+        // More than the 256 a multi-rank iteration memo keeps.
+        for tokens in 0..512 {
+            iteration_ms(&timing, &[decode_work(0, 4, 4 * (1025 + tokens), 1 << 20)]);
+        }
+        let memo = timing.iteration.as_ref().unwrap().memo.as_ref().unwrap();
+        assert_eq!(memo.len(), 512);
     }
 
     #[test]
