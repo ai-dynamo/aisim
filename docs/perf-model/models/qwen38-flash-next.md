@@ -223,12 +223,16 @@ the token counts 1, 2 and 4 to 64 in steps of 4:
 | `b200_sxm` | NVFP4 | 1 / 1, 2 / 1 | TP1, TP2 | FlashInfer TRT-LLM |
 | `b300_sxm`, `gb300` | NVFP4 | 1 / 1, 1 / 4 | TP1, TP4/EP4 | FlashInfer TRT-LLM |
 
-Above 64 tokens (batch 17 and more at `nextn` 3) the table holds the 64-token
-utilization and scales with the roofline, as for every MoE curve. That roofline
-is bound by the weight reads and barely grows, so the verify MoE stays near its
-64-token value (H200 TP2/EP2: 202.6 us at 64 tokens, 202.9 us at 128, where the
-`power_law_1.2` rows rise from 261.8 to 298.7 us). Larger verify batches need
-`zipf_1.04` rows beyond 64 tokens.
+Above the largest collected token count (64 tokens: batch 17 and more at
+`nextn` 3) the verify MoE is not priced. Holding the 64-token utilization and
+scaling with the roofline, as other MoE curves do, would keep the verify MoE
+near its 64-token value, because that roofline is bound by the weight reads and
+barely grows (H200 TP2/EP2: 202.6 us at 64 tokens, 202.9 us at 128, where the
+`power_law_1.2` rows rise from 261.8 to 298.7 us); it under-priced the layer by
+25-45 % there. Under `SILICON` and `HYBRID` such a query is an error at query
+time (see **Missing rows**). Between collected token counts the rows are
+interpolated as before. Larger verify batches need `zipf_1.04` rows beyond 64
+tokens.
 
 **Busiest rank.** Like a power-law row, each `zipf_1.04` row times EP rank 0
 after the collector swaps the busiest rank onto it (for Zipf the rank with the
@@ -248,8 +252,17 @@ and `HYBRID` the forward-pass model reports such a worker not ready at
 construction, with an error that names the missing slice (precision,
 distribution, shape and layout) and says the layout is unsupported until those
 rows are collected. A prefill worker and a decode without MTP do not read
-these rows. `SOL` is unchanged: the distribution does not enter the MoE
-roofline. `EMPIRICAL` estimates from the utilization of the `zipf_1.04` rows.
+these rows.
+
+A layout that has rows can still be queried above its largest collected
+token count, which readiness cannot know at construction. Under `SILICON` and
+`HYBRID` that query raises an error naming the distribution, the layout, the
+queried tokens and the largest collected tokens; the step is unsupported until
+rows above that count are collected. No utilization is held flat beyond the
+rows and no other distribution stands in. `SOL` is unchanged: the distribution
+does not enter the MoE roofline. `EMPIRICAL` estimates from the utilization of
+the `zipf_1.04` rows; above the largest collected token count it holds that
+count's utilization and scales with the roofline, reported as `empirical`.
 
 ## GDN input projections
 
