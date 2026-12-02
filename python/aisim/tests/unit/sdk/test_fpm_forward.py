@@ -1821,37 +1821,47 @@ def test_schema8_fpm_sdk_agg_power(schema8_fpm_database, osl, energy_wms, covera
     ],
 )
 def test_schema8_fpm_legacy_estimate_power(schema8_fpm_database, mode, osl, power_w, coverage):
-    from aisim.legacy_cli.api import cli_estimate
+    from .estimate_support import core_worker
 
-    result = cli_estimate(
-        model_path="Qwen/Qwen3-0.6B",
-        system_name=SYSTEM,
-        backend_name=BACKEND,
-        backend_version=VERSION,
+    # The worker is configured by name, so the pair is found through the systems roots of the fixture.
+    model, database, backend = core_worker(
+        "Qwen/Qwen3-0.6B",
+        SYSTEM,
+        BACKEND,
+        VERSION,
         forward_model="fpm",
         gemm_quant_mode="bfloat16",
         kvcache_quant_mode="bfloat16",
-        isl=512,
-        osl=osl,
-        batch_size=1,
-        mode=mode,
-        prefill_batch_size=1,
-        prefill_num_workers=1,
-        decode_batch_size=1,
-        decode_num_workers=1,
     )
-    assert result.mode == mode
-    assert result.power_coverage == pytest.approx(coverage)
-    assert result.raw["power_coverage"] == pytest.approx(coverage)
-    assert result.get()["power_coverage"] == pytest.approx(coverage)
-    if power_w is None:
-        assert result.power_w is None
-        assert result.raw["power_w"] is None
-        assert result.get()["power_w"] is None
+    runtime = sdk_config.RuntimeConfig(batch_size=1, isl=512, osl=osl)
+    if mode == "static":
+        summary = backend.run_static(model, database, runtime, mode)
+    elif mode == "agg":
+        summary = backend.run_agg(model, database, runtime, ctx_tokens=512)
     else:
-        assert result.power_w == pytest.approx(power_w)
-        assert result.raw["power_w"] == pytest.approx(power_w)
-        assert result.get()["power_w"] == pytest.approx(power_w)
+        from aisim.sdk.inference_session import DisaggInferenceSession
+
+        # Only the AIC SDK composes a prefill and a decode worker analytically. 1.1 and 1.08
+        # are its default prefill and decode latency corrections, as in the expected coverage.
+        session = DisaggInferenceSession(database, backend, database, backend)
+        session.set_latency_correction_scales(1.1, 1.08)
+        summary = session.run_disagg(
+            "Qwen/Qwen3-0.6B",
+            runtime,
+            _model_config(forward_model="fpm"),
+            1,
+            1,
+            _model_config(forward_model="fpm"),
+            1,
+            1,
+        )
+    assert summary.get_power_data_coverage() == pytest.approx(coverage)
+    assert bool(summary.has_sufficient_power_data()) is (power_w is not None)
+    published = summary.get_result_dict()["power_w"]
+    if power_w is None:
+        assert published is None
+    else:
+        assert published == pytest.approx(power_w)
 
 
 def test_powered_fpm_pair_publishes_replay_and_prediction_power(schema8_fpm_config, tmp_path, capsys):
@@ -2366,7 +2376,6 @@ class TestFPMPowerPublication:
         assert summary.get_power_data_coverage() > 0.9
 
     def test_aggregate_run_gates_watts_on_coverage(self, fpm_power_root):
-        from aisim.legacy_cli.estimate_detail_report import _format_aggregate_energy_section
         from aisim.sdk.config import RuntimeConfig
         from aisim.sdk.inference_session import InferenceSession
 
@@ -2387,10 +2396,11 @@ class TestFPMPowerPublication:
         assert expected > 0
         assert result["power_w"] == pytest.approx(expected)
         assert summary.get_e2e_power_avg() == pytest.approx(expected)
-        # Both groups have measured energy.
-        detail = "\n".join(_format_aggregate_energy_section(summary, bar_width=20, top_n=3))
-        assert "Decode-only steps energy" in detail and "coverage = 100.0%" in detail
-        assert "Mixed steps energy" in detail and "avg P = unavailable" not in detail
+        # Both groups have measured energy, over all of their latency.
+        for name in ("mix_step", "genonly_step"):
+            group = summary.get_aggregate_energy_breakdown()[name]
+            assert group.latency_ms > 0 and group.energy_wms > 0
+            assert group.covered_latency_ms == pytest.approx(group.latency_ms)
         latency_only = run(None, osl=512).get_result_dict()
         assert (result["ttft"], result["tpot"]) == (latency_only["ttft"], latency_only["tpot"])
 
@@ -2431,42 +2441,39 @@ class TestFPMPowerPublication:
         assert summary.get_result_dict()["power_w"] is None
 
     @pytest.mark.parametrize("forward_model", ["fpm", "op_level"])
-    def test_epd_disagg_estimate_withholds_watts(self, fpm_power_root, cli_parser, monkeypatch, capfd, forward_model):
-        import aisim.legacy_cli.main as cli_main
+    def test_epd_disagg_estimate_withholds_watts(self, fpm_power_root, monkeypatch, forward_model):
         from aisim.sdk.task_v2 import Task
 
         database, model = _epd_database(fpm_power_root)
         monkeypatch.setattr(Task, "_load_database", lambda self, *_args: database)
-        monkeypatch.setattr(cli_main.perf_database, "set_systems_paths", lambda _paths: None)
-        rows = []
-        run_single_disagg = Task.run_single_disagg
-
-        def capture(self, **kwargs):
-            rows.append(run_single_disagg(self, **kwargs))
-            return rows[-1]
-
-        monkeypatch.setattr(Task, "run_single_disagg", capture)
-        args = cli_parser.parse_args(
-            ["estimate", "--model-path", _EPD_MODEL, "--system", SYSTEM, "--backend", BACKEND]
-            + ["--backend-version", _POWER_VERSION, "--forward-model", forward_model, "--estimate-mode", "disagg"]
-            + ["--enable-epd", "--image-height", "448", "--image-width", "448", "--isl", "512", "--osl", "2"]
-            + ["--prefill-batch-size", "2", "--decode-batch-size", "2", "--encoder-tp", "1"]
-            + ["--prefill-num-workers", "1", "--decode-num-workers", "1"]
+        # Only the AIC SDK composes an encode pool with one prefill and one decode worker into a row.
+        worker = {
+            "model_path": _EPD_MODEL,
+            "system_name": SYSTEM,
+            "backend_name": BACKEND,
+            "backend_version": _POWER_VERSION,
+        }
+        task = Task(
+            serving_mode="disagg",
+            **{f"{role}_{name}": value for role in ("prefill", "decode") for name, value in worker.items()},
+            enable_epd=True,
+            forward_model=forward_model,
+            isl=512,
+            osl=2,
+            **_EPD_IMAGE,
         )
-        cli_main.main(args)
-        (row,) = rows
+        row = task.run_single_disagg(prefill_tp=1, prefill_batch_size=2, decode_tp=1, decode_batch_size=2, encoder_tp=1)
         assert row["encoder_latency"] > 0
         if forward_model == "op_level":
             # Scope guard: the SDK row keeps op-level EPD's raw blended watts
-            # (the CLI's 0.9 gate alone decides what it prints).
+            # (a caller's 0.9 gate alone decides what it publishes).
             assert row["power_w"] > 0
             return
         # Decision P3: the row would mix op-level encoder watts with FPM
         # watts, so it publishes none, although its true coverage (kept on
-        # the row) passes the CLI's 0.9 gate.
+        # the row) passes the 0.9 gate.
         assert row["power_w"] is None
         assert row["power_coverage"] > 0.9
-        assert "power_w          unavailable" in capfd.readouterr().out
         # Each language worker keeps its FPM energy and coverage internally.
         summary = _run_static(model, database, **_EPD_IMAGE)
         _assert_power_withheld(summary)
@@ -2619,17 +2626,14 @@ class TestFPMStaticPowerCoverage:
         assert (summary.get_result_dict()["power_w"] is None) is (watts is None)
 
     def test_static_coverage_includes_the_unpowered_decode_share(self, fpm_power_root):
-        from aisim.legacy_cli.api import _apply_power_coverage_gate
-
         steps = [(513, 6.0, None), (545, 6.0, 450.0)]
         summary = self._run(fpm_power_root, steps, osl=65, mode="static")
         # 40 ms powered prefill, 192 ms unpowered and 192 ms powered decode.
         assert summary.get_power_data_coverage() == pytest.approx((40.0 + 192.0) / (40.0 + 384.0))
         _assert_power_withheld(summary)
-        assert _apply_power_coverage_gate(summary, summary.get_result_dict())["power_w"] is None
+        assert not summary.has_sufficient_power_data()
 
     def test_disagg_coverage_includes_the_unpowered_decode_share(self, fpm_power_root):
-        from aisim.legacy_cli.api import _apply_power_coverage_gate
         from aisim.sdk.config import RuntimeConfig
         from aisim.sdk.inference_session import DisaggInferenceSession
 
@@ -2657,7 +2661,8 @@ class TestFPMStaticPowerCoverage:
         prefill = disagg.get_context_latency_dict()["fpm_forward_prefill"]
         decode = disagg.get_generation_latency_dict()["fpm_forward_decode"]
         assert disagg.get_power_data_coverage() == pytest.approx((prefill + decode / 2) / (prefill + decode))
-        assert _apply_power_coverage_gate(disagg, disagg.get_result_dict())["power_w"] is None
+        assert disagg.get_result_dict()["power_w"] is None
+        assert not disagg.has_sufficient_power_data()
 
 
 def _agg_rows(model) -> list[dict]:
