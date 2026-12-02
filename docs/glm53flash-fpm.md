@@ -90,8 +90,10 @@ included, before the scheduler loads.
   The collector matches chunks to these lengths and counts, including mixed
   prefill/decode steps in a discarded attempt. A missing graph receipt leaves
   its runtime mode and padding unknown. Each cold prefill slot uses its own
-  token rotation and cache salt for each attempt. Every positive preparation
-  output consumes a forward index, including in discarded decode attempts.
+  token rotation and cache salt for each attempt. Each decode slot reuses its
+  fixed token rotation across attempts, including slots with no seed. Every
+  positive preparation output consumes a forward index, including in
+  discarded decode attempts.
 - Each point runs 5 warmups and 10 measurements. The table stores the median
   of measurements 2 to 10, which is Dynamo's `adjacent_upper_median` estimate.
   Measurement 1 is a valid measured repetition that this estimate leaves out.
@@ -210,11 +212,41 @@ this producer. The cell selects these rules, not the artifact:
   preparation.
   Scheduled prefill variance uses the requests' complete prompt lengths.
   Scheduled decode variance uses their KV context lengths at that step.
-  The collector checks discarded forwards against those lengths, including
-  the possible pairs in a partial batch. Larger anonymous subsets can leave
-  multiple assignments consistent with the recorded totals. Queue snapshots
-  are optional. Every reported variance must be finite and nonnegative,
-  and an empty or one-request population has zero variance.
+  For discarded prefill forwards, terminal chunks and their earlier
+  continuations constrain which full prompts contributed to each variance.
+  When later forwards schedule the next chunks of requests from the same
+  earlier forward, the combined count of those chunks for each prompt
+  length cannot exceed the number of requests of that length in the earlier
+  forward. An unfinished request can continue again from its new offset. See
+  [test_discarded_prefill_uses_distinct_requests_from_the_same_earlier_forward](https://github.com/ai-dynamo/aisimulate/blob/4a52ec730be091a6634f98202afb153ab85df821/python/aisim/tests/unit/collector/test_fpm_glm53flash_native_collection.py#L1301).
+  At any offset the chunks covering that token need distinct requests.
+  The reader uses each whole forward's variance to constrain the lengths of
+  those requests, including when other chunks in the forward cover different
+  offsets. It checks small combinations of possible length multisets and
+  traces each request across forwards from its completed prompt back to its
+  available prefix. When the search exceeds 496 alternatives (the number of
+  pairs in a 32-request batch), it matches arrivals at each offset to later
+  chunks or completed prompts. Each alternative arrival or departure outside
+  a measured forward can account for only one request. The remaining requests
+  must fit the lengths measured across all chunks in that forward.
+  Requests waiting for a continuation and requests in the same forward must
+  fit distinct copies of the permitted prompt lengths whenever their lifetimes
+  overlap. The reader also tracks up to 496 sets of measured partial forwards
+  that no request could have visited twice. Each set draws on distinct prompt
+  copies. For example, each zero-variance pair needs two requests with the
+  same prompt length. A later forward that can reuse a request can measure
+  its length again. Larger anonymous histories that satisfy these checks and
+  variance bounds can remain ambiguous.
+  The variance must also be compatible with integer token lengths and their
+  common spacing, within the producer's floating-point tolerance.
+  A request can decode after its prompt completes and advances by one token
+  between its two decode steps. When all decode reads appear in pure forwards,
+  their combined context sum and sum of squares must account for both reads
+  of every prompt. The reader also checks that each first read precedes its
+  second read across small unbalanced batches. For larger anonymous subsets the eligible lengths bound
+  the variance even when multiple assignments remain possible.
+  Queue snapshots are optional. Every reported variance must be finite and
+  nonnegative, and an empty or one-request population has zero variance.
   Each repetition has its own index and an increasing attempt number. Prefill
   records one forward. Decode records two forwards for the full batch, with
   one fewer KV token per request in the first. The reader verifies each

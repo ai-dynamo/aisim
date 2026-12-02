@@ -626,31 +626,6 @@ def format_prediction_stdout(
     return table
 
 
-def write_prediction_stdout(
-    output: TextIO,
-    summary: dict[str, Any],
-    output_format: str,
-    *,
-    details: dict[str, Any] | None = None,
-    power_diagnostics: dict[str, Any] | None = None,
-    diagnostics_top_n: int = 12,
-) -> None:
-    """Write format_prediction_stdout's text without building JSON output as one string."""
-
-    if output_format == "json":
-        _write_compact_json(output, _prediction_json_payload(summary, details, power_diagnostics))
-        return
-    output.write(
-        format_prediction_stdout(
-            summary,
-            output_format,
-            details=details,
-            power_diagnostics=power_diagnostics,
-            diagnostics_top_n=diagnostics_top_n,
-        )
-    )
-
-
 def _prediction_json_payload(
     summary: dict[str, Any],
     details: dict[str, Any] | None,
@@ -663,37 +638,6 @@ def _prediction_json_payload(
             **({"details": details} if details is not None else {}),
         }
     return summary if details is None else {"summary": summary, "details": details}
-
-
-def _write_compact_json(output: TextIO, value: Any, _enclosing: frozenset[int] = frozenset()) -> None:
-    """Write _COMPACT_JSON.encode(value) piecewise.
-
-    Objects are walked key by key and lists element by element, so a large
-    per-request list is never one string. Every leaf and list element goes
-    through the same encoder, keeping the bytes identical.
-    """
-
-    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
-        if id(value) in _enclosing:
-            raise ValueError("Circular reference detected")
-        enclosing = _enclosing | {id(value)}
-        output.write("{")
-        for index, key in enumerate(sorted(value)):
-            if index:
-                output.write(",")
-            output.write(_COMPACT_JSON.encode(key))
-            output.write(":")
-            _write_compact_json(output, value[key], enclosing)
-        output.write("}")
-    elif isinstance(value, list):
-        output.write("[")
-        for index, item in enumerate(value):
-            if index:
-                output.write(",")
-            output.write(_COMPACT_JSON.encode(item))
-        output.write("]")
-    else:
-        output.write(_COMPACT_JSON.encode(value))
 
 
 def format_recommendation_stdout(rows: list[dict[str, Any]], output_format: str) -> str:

@@ -407,15 +407,13 @@ def test_agentx_replay_cli_matches_public_python(backend: str, trace: str, tmp_p
     )
     cli_report = json.loads(result.stdout)
     saved = json.loads((output / "prediction.json").read_text())
-    assert cli_report == {key: value for key, value in saved.items() if key != "power_diagnostics"}
+    assert cli_report == {key: value for key, value in saved.items() if key not in {"power_diagnostics", "per_request"}}
     assert saved["power_diagnostics"]["publication_status"] == "unsupported"
     assert cli_report["agentic_qualification"] == "functional_only"
     assert cli_report["agentic_lanes"] == 1
     assert cli_report["completed_requests"] == cli_report["agentic_graph"]["node_count"]
     assert all(row["status"] == "completed" for row in cli_report["agentic_play_outcomes"])
-    assert [json.loads(line) for line in (output / "requests.jsonl").read_text().splitlines()] == cli_report[
-        "per_request"
-    ]
+    assert [json.loads(line) for line in (output / "requests.jsonl").read_text().splitlines()] == saved["per_request"]
 
     runner = EngineReplayRunnerFactory().create(0)
     try:
@@ -432,7 +430,7 @@ def test_agentx_replay_cli_matches_public_python(backend: str, trace: str, tmp_p
         "agentic_play_outcomes",
         "per_request",
     ):
-        assert cli_report[key] == python_report[key], key
+        assert saved[key] == python_report[key], key
 
 
 def test_agentx_replay_cli_table_and_help_identify_qualification(tmp_path: Path) -> None:

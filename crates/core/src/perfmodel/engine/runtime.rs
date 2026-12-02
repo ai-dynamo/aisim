@@ -613,7 +613,7 @@ impl RankKey {
 
 /// Distinct rank workloads a memo keeps. A rank's pricing is a pure
 /// function of its key, so a hit returns exactly what the dispatch would.
-const RANK_MEMO_CAPACITY: usize = 4096;
+pub(crate) const RANK_MEMO_CAPACITY: usize = 4096;
 
 /// Single-field op results an [`OpMemo`] keeps: one entry per op
 /// and token count (or batch size) its rank walks reached. A vLLM DP32 replay
@@ -3879,6 +3879,8 @@ impl Engine {
     /// that runs the same walk, or the diagnostics the detailed estimate
     /// reports. Whole-model FPM ranks report their phase terms as values;
     /// their direct-lookup evidence needs [`Self::forward_pass_estimate`].
+    /// A lone operation-graph rank is priced without the rank memo: its key
+    /// is the whole iteration's, which the caller memoizes.
     pub(crate) fn forward_pass_ranks(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -3886,10 +3888,15 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
         for metrics in metrics_by_rank {
-            let rank = self.rank_pricing(metrics, Some(detail), coverage.as_deref_mut())?;
+            let rank = if lone {
+                Arc::new(self.price_rank(metrics, Some(detail), coverage.as_deref_mut())?)
+            } else {
+                self.rank_pricing(metrics, Some(detail), coverage.as_deref_mut())?
+            };
             if rank.latency_ms > latency_ms {
                 latency_ms = rank.latency_ms;
             }
@@ -6214,6 +6221,16 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(engine.rank_memo.get().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn lone_operation_rank_skips_the_rank_memo() {
+        let engine = build_engine(None);
+        engine
+            .forward_pass_ranks(&[rank_fpm(1, 256, 0, 4, 4 * 513)], RankDetail::Values, None)
+            .unwrap();
+        // Its key is the whole iteration's, which the caller memoizes.
+        assert!(engine.rank_memo.get().is_none());
     }
 
     #[test]

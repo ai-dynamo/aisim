@@ -36,11 +36,11 @@ from .output import (
     OutputDirectoryOwnership,
     adopt_inherited_output_lock,
     discard_inherited_output_lock,
+    format_prediction_stdout,
     format_recommendation_stdout,
     prepare_output_directory,
     write_fpm_coverage,
     write_prediction_report,
-    write_prediction_stdout,
     write_recommendation_csv,
     write_recommendation_result,
     write_recommendations,
@@ -248,13 +248,14 @@ def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
             raise RuntimeError(f"HTML dashboard rendering failed; native outputs saved to {root}: {exc}") from exc
     if preparation_aborted:
         return 1
-    write_prediction_stdout(
-        sys.stdout,
-        summary,
-        args.format,
-        details=details,
-        power_diagnostics=power_diagnostics,
-        diagnostics_top_n=args.diagnostics_top_n,
+    sys.stdout.write(
+        format_prediction_stdout(
+            summary,
+            args.format,
+            details=details,
+            power_diagnostics=power_diagnostics,
+            diagnostics_top_n=args.diagnostics_top_n,
+        )
     )
     sys.stdout.write("\n")
     if args.format == "table":

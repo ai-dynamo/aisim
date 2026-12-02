@@ -412,6 +412,13 @@ pub struct Metrics {
     /// Total SGLang prefill tokens considered by the most recently completed
     /// pass. Backends without an equivalent pass-local metric report zero.
     pub sglang_cache_total_tokens: u64,
+    /// SGLang full-pool token usage,
+    /// `(total - (available + evictable)) / total`, in tokens and unrounded.
+    /// This is the full-pool term of SGLang's `sglang:token_usage` and equals
+    /// `sglang:full_token_usage`. Unlike `cache_usage`, evictable radix-cache
+    /// tokens count as free. SWA and Mamba pools are not included. Other
+    /// backends report zero.
+    pub sglang_token_usage: f64,
 }
 
 /// Per-pass scheduling statistics.
