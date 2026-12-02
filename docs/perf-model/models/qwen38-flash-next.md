@@ -128,6 +128,24 @@ Cells not in the table are unmeasured, and each is labelled in the code:
 
 Both are reported with source `estimated`.
 
+The **target-verify CUDA graph** has the same kind of term, once per verify
+forward (`generation_verify_graph`): the exclusive time of the framework
+kernels no module op covers plus the idle time inside the graph window, minus
+the model's own small ops of that kind (embedding, norms; about 150 us), from
+the same captures. It is nearly flat in batch within each measured range. On
+SGLang 0.5.23 at `nextn` 3 only; elsewhere the verify forward has no such term.
+
+| System | TP | Verify graph (us per replay) | Batch range |
+| --- | --- | --- | --- |
+| `b200_sxm` | 1 | 291.3 | 3-9 (407-430 at 7-9 in one capture; open) |
+| `b200_sxm` | 2 | 290.3 | 2-4 |
+| `b300_sxm` | 1 | 453.8 | 9-12 |
+| `b300_sxm` | 4 | 258.9 | 1 |
+| `gb300` | 1 | 267.1 | 2 |
+| `gb300` | 4 | 267.1 | unmeasured: the GB300 TP1 value |
+| `h200_sxm` | 2 | 926.9 | 7-14 |
+| `h200_sxm` | 4 | 1008.2 | 7-10 |
+
 ### MoE routing of the verify forward
 
 With `nextn > 0` every decode forward is a target verify, and the routed-expert

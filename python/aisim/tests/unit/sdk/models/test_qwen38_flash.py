@@ -393,6 +393,14 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
     expected = [8 * (nextn - 1)] if nextn > 1 else []
     assert [s["fallback_kernels"] for s in decode_glue] == expected
     assert all(s["graph"] == "draft_decode" for s in decode_glue)
+    (verify_graph,) = [s for s in _kinds(model.generation_ops, "Qwen38MtpGraph") if s["graph"] == "verify"]
+    assert verify_graph == {
+        "name": "generation_verify_graph",
+        "graph": "verify",
+        "tp_size": 1,
+        "nextn": nextn,
+        "fallback_kernels": 0,
+    }
     assert not any("glue" in op._name for op in model.context_ops)
     assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=1, nextn=0).generation_ops)
     if database_mode == "SOL":
@@ -431,6 +439,9 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             latency = {o["name"]: o["latency_ms"] for o in operations}
             assert latency["draft_mtp_extend_glue"] == pytest.approx(extend_ms)
             assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_ms)
+            # One target-verify graph replay per verify forward: measured at nextn 3 only.
+            verify_ms = 291.3e-3 if nextn == 3 and database_mode != "SOL" else 0.0
+            assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
     finally:
         estimator.close()
 
