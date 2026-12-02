@@ -8,8 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 AISim predicts LLM serving behavior and searches for deployment
 configurations offline, without bringing up a GPU serving cluster. The Python
 package includes the simulation engine, performance estimator and profiles,
-Replay, Sweeper, and deployment generation through the compatibility CLI and
-generator SDK.
+Replay, Sweeper, and deployment generation through the generator API.
 
 [Website](https://ai-dynamo.org/aisim/) ·
 [Repository](https://github.com/ai-dynamo/aisim) ·
@@ -117,8 +116,7 @@ Inspect `recommendation/recommendation.json` for search results and
 `recommendation/recommendations/` for concrete prediction YAML files to replay.
 The [CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/reference/cli.md)
 covers workload inputs, latency constraints, and detailed output. To create
-deployment manifests and launch scripts, use the bundled compatibility CLI or
-generator SDK; see the
+deployment manifests and launch scripts, use the generator API; see the
 [deployment generation guide](https://github.com/ai-dynamo/aisim/blob/main/docs/sweeper/deployment-generation.md).
 
 ## Documentation and coverage
