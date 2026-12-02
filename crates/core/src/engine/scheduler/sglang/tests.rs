@@ -7,6 +7,7 @@
 // Admission and ratio lifecycle follow SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 // Modified behavioral adaptation of SGLang v0.5.20; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 use super::request::WaitingQueue;
 
@@ -96,6 +97,9 @@ mod mamba_tests {
             prefill_checkpoint_interval: 256,
             decode_checkpoint_interval: 256,
             max_states,
+            strategy: Default::default(),
+            max_states_per_path: None,
+            max_host_states: None,
         });
         SglangCore::new_with_kv_capture(args, 0)
     }
@@ -252,26 +256,73 @@ mod mamba_tests {
     }
 
     #[rstest::rstest]
-    fn mamba_state_pressure_returns_an_error_instead_of_an_idle_pass(
+    fn mamba_mtp_decode_tracks_the_checkpoint_a_burst_crosses(
         #[values(false, true)] host_loop: bool,
     ) {
-        let mut core = core(host_loop, 1024, 4);
-        core.receive(direct_request((0..300).collect(), 3));
-        core.receive(direct_request((1000..1300).collect(), 3));
+        let mut args = test_args(4096, 1, 1024);
+        args.aic_nextn = Some(2);
+        args.aic_nextn_accept_rates = Some("1,1".into());
+        let sglang = args.sglang.as_mut().unwrap();
+        sglang.host_loop = host_loop;
+        sglang.mamba_cache = Some(SglangMambaCacheConfig {
+            prefill_checkpoint_interval: 64,
+            decode_checkpoint_interval: 256,
+            max_states: 16,
+            strategy: Default::default(),
+            max_states_per_path: None,
+            max_host_states: None,
+        });
+        let mut core = SglangCore::new_with_kv_capture(args, 0);
+        // Decode materializes 194, 197, ...: no burst ends on 256.
+        let mut sequence: Vec<u32> = (0..191).collect();
+        let outputs: Vec<u32> = (1000..1080).collect();
+        core.receive(DirectRequest {
+            output_token_ids: Some(outputs.clone()),
+            ..direct_request(sequence.clone(), outputs.len())
+        });
         let mut now = 0.0;
-        for _ in 0..4 {
-            match core.try_execute_hidden_pass(now) {
-                Ok(pass) => now = pass.end_ms,
-                Err(error) => {
-                    assert!(
-                        error.to_string().contains("Mamba state pressure"),
-                        "{error}"
-                    );
-                    return;
-                }
+        for _ in 0..64 {
+            if core.is_drained() {
+                break;
+            }
+            now = core.try_execute_hidden_pass(now).unwrap().end_ms;
+        }
+        assert!(core.is_drained());
+        // The state is still tracked at the boundary a burst crosses, and donated at finish
+        // beside the prefill state at 128.
+        sequence.extend(outputs);
+        assert_eq!(checkpoint(&core, &sequence[..200]), 128);
+        assert_eq!(checkpoint(&core, &sequence), 256);
+        assert_eq!(core.kv_manager.cache().mamba_checkpoint_count(), 2);
+        core.receive(direct_request(sequence, 1));
+        assert_eq!(
+            core.try_execute_hidden_pass(now).unwrap().admissions[0].reused_input_tokens,
+            256
+        );
+    }
+
+    #[rstest::rstest]
+    fn mamba_state_pressure_evicts_the_least_recent_state_and_drains(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        // Four slots fit one running request and one cached state: the second request waits
+        // for the first, then its checkpoint takes the first one's cached state.
+        let mut core = core(host_loop, 1024, 4);
+        let first: Vec<u32> = (0..300).collect();
+        let second: Vec<u32> = (1000..1300).collect();
+        core.receive(direct_request(first.clone(), 3));
+        core.receive(direct_request(second.clone(), 3));
+        let mut now = 0.0;
+        for _ in 0..32 {
+            now = core.try_execute_hidden_pass(now).unwrap().end_ms;
+            assert!(core.kv_manager.cache().mamba_checkpoint_count() <= 1);
+            if core.is_drained() {
+                break;
             }
         }
-        panic!("unsupported state pressure must not leave queued work without a wakeup");
+        assert!(core.is_drained());
+        assert_eq!(checkpoint(&core, &first), 0);
+        assert_eq!(checkpoint(&core, &second), 256);
     }
 }
 
