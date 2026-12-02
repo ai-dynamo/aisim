@@ -3680,7 +3680,20 @@ impl NixlIdentity {
                 p.excludes_layout(d, version, no_repack)
             }
         };
-        if incompatible(&excludes) {
+        if incompatible(&excludes)
+            || bound_tp.is_some_and(|tp| {
+                tp > 1
+                    && !layout::partial_receivers_fit(
+                        [
+                            (&remote.workers, remote.phase_width == Some(tp)),
+                            (&local.workers, local.phase_width == Some(tp)),
+                        ],
+                        version,
+                        no_repack,
+                        layouts,
+                    )
+            })
+        {
             return Some((
                 "kv_cache_layout",
                 "prefill workers".into(),

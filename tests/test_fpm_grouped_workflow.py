@@ -608,17 +608,17 @@ def test_partial_tp_backends_require_a_conflict_on_every_possible_rank():
 def test_partial_tp_transfer_layouts_check_only_guaranteed_peers():
     from aisim import _runtime
 
-    def role(phase, observations):
+    def role(phase, observations, gpu="LBNHC"):
         rows = []
         for rank, host in observations:
-            row = _packed_mla_archive(phase, [(rank, "FLASH_ATTN", "LBNHC", 64)])["worker_observations"][0]
+            row = _packed_mla_archive(phase, [(rank, "FLASH_ATTN", gpu, 64)])["worker_observations"][0]
             del row["packed_mla_members"]
             row.update(
                 use_mla=False,
                 single_head_mla=False,
                 host_buffer=host,
                 permit_permute=host,
-                kv_cache_layout="LBHNC" if host else "LBNHC",
+                kv_cache_layout="LBHNC" if host and gpu == "LBNHC" else gpu,
             )
             rows.append(row)
         return _runtime.GroupedPdObservation(
@@ -632,6 +632,13 @@ def test_partial_tp_transfer_layouts_check_only_guaranteed_peers():
     assert role("prefill", [(None, True)]).requirement(role("decode", [(0, False)])) is None
     assert role("prefill", [(0, True)]).requirement(role("decode", [(1, False)])) is None
     assert "kv_cache_layout" in role("prefill", [(0, True)]).requirement(role("decode", [(0, False)]))
+
+    # An unmeasured sender can advertise LBHNC from a physical LBNHC order using
+    # the host permutation. A physical BLHNC sender cannot advertise LBHNC.
+    for rank in (None, 0):
+        receiver = role("decode", [(rank, False)], "LBHNC")
+        assert role("prefill", [(None, False)], "LBNHC").requirement(receiver) is None
+        assert "kv_cache_layout" in role("prefill", [(None, False)], "BLHNC").requirement(receiver)
 
 
 @pytest.mark.parametrize(("dp", "tp"), [(0, 0), (0, None), (None, 0), (None, None)])
@@ -662,6 +669,20 @@ def test_supplemental_packed_mla_observations_share_a_single_placement(compact):
     assert not matches([block, (1, None, "LBHNC")])
     assert matches([block, (0, None, "LBHNC")])
     assert matches([block, (1, 0, "BLHNC")])
+
+
+def test_engine_layout_markers_can_share_equivalent_tp_slots():
+    tp, dp = 8, 8
+    source = _packed_mla_worker_role("prefill", [(rank, "A", "BLHNC", 64) for rank in range(tp)], tp=tp)
+    # Seven decode engines require layer-first. Every rank must find a block-first
+    # witness in the remaining engine, which can serve the sender only with its map.
+    markers = [(engine, None, "LBHNC") for engine in range(1, dp)] + [(None, rank, "BLHNC") for rank in range(tp)]
+    for first, compatible in ((64, True), (128, False)):
+        rows = [(rank, "A", None, first if engine == 0 else 128) for engine in range(dp) for rank in range(tp)]
+        dest = _packed_mla_worker_role(
+            "decode", rows, tp=tp, dp_ranks=[i // tp for i in range(tp * dp)], markers=markers
+        )
+        assert (source.requirement(dest) is None) == compatible
 
 
 @pytest.mark.parametrize("second_offset", [64, 128])
