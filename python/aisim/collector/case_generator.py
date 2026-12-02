@@ -1738,6 +1738,90 @@ def get_common_moe_test_cases(
     return test_cases
 
 
+def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
+    """Return the MoE cases model rows add with ``model_sweeps``, never crossed with the shared grid.
+
+    A sweep (``common_case_values.moe.model_sweeps.<name>``) gives token counts
+    and routing distributions. A row opting into it names the (TP, EP) layouts
+    its serving runs (``parallel_sizes``, ``[tp, ep]`` pairs) and, optionally,
+    the subset of its ``quantization_modes`` to time them in. Every layout runs
+    every distribution and token count of the sweep. A declaration that does
+    not resolve (an unknown sweep, a mode the row does not declare, a layout
+    that cannot shard the row) raises.
+    """
+    sweeps = _required_base_common_case_values("moe").get("model_sweeps") or {}
+    if not isinstance(sweeps, dict):
+        raise TypeError("common_case_values.moe.model_sweeps must be a mapping")
+    test_cases: list[MoeCommonTestCase] = []
+    for model_config in _model_case_values("moe"):
+        raw_entries = model_config.get("model_sweeps")
+        if raw_entries is None:
+            continue
+        name = model_config.get("model_path")
+        field = f"model_case_values.moe[{name}].model_sweeps"
+        if not isinstance(raw_entries, list):
+            raise TypeError(f"{field} must be a list")
+        row_modes = _declared_moe_modes(model_config)
+        inter_size = int(model_config["inter_size"])
+        num_experts = int(model_config["num_experts"])
+        max_tp_exclusive = model_config.get("max_tp_exclusive")
+        for index, entry in enumerate(raw_entries):
+            if not isinstance(entry, dict):
+                raise TypeError(f"{field}[{index}] must be a mapping")
+            sweep_name = entry.get("sweep")
+            sweep = sweeps.get(sweep_name)
+            if not isinstance(sweep, dict):
+                raise ValueError(
+                    f"{field}[{index}] names sweep {sweep_name!r}, not in common_case_values.moe.model_sweeps"
+                )
+            token_counts = _as_int_list(
+                sweep.get("token_counts"), field_name=f"moe.model_sweeps.{sweep_name}.token_counts"
+            )
+            distributions = _moe_token_expert_distributions(sweep)
+            modes = row_modes
+            if entry.get("quantization_modes") is not None:
+                modes = tuple(
+                    _as_str_list(entry["quantization_modes"], field_name=f"{field}[{index}].quantization_modes")
+                )
+                if not modes or row_modes is None or not set(modes) <= set(row_modes):
+                    raise ValueError(
+                        f"{field}[{index}].quantization_modes {list(modes)} must be a non-empty subset of the "
+                        f"row's quantization_modes {None if row_modes is None else list(row_modes)}"
+                    )
+            raw_layouts = entry.get("parallel_sizes")
+            if not isinstance(raw_layouts, list) or not raw_layouts:
+                raise TypeError(f"{field}[{index}].parallel_sizes must be a non-empty list of [tp, ep] pairs")
+            for layout in raw_layouts:
+                pair = _as_int_list(layout, field_name=f"{field}[{index}].parallel_sizes entry")
+                if len(pair) != 2:
+                    raise ValueError(f"{field}[{index}].parallel_sizes entry {pair} is not a [tp, ep] pair")
+                tp, ep = pair
+                if (
+                    tp <= 0
+                    or ep <= 0
+                    or inter_size % tp
+                    or num_experts % ep
+                    or (max_tp_exclusive is not None and tp >= int(max_tp_exclusive))
+                ):
+                    raise ValueError(
+                        f"{field}[{index}].parallel_sizes entry {[tp, ep]} cannot shard inter_size {inter_size} "
+                        f"and {num_experts} experts"
+                    )
+                for token_distribution, power_law_alpha in distributions:
+                    test_cases.append(
+                        _moe_common_case(
+                            model_config,
+                            modes,
+                            num_tokens_list=token_counts,
+                            tp=tp,
+                            ep=ep,
+                            token_expert_distribution=token_distribution,
+                            power_law_alpha=power_law_alpha,
+                        )
+                    )
+    return test_cases
+
+
 @dataclasses.dataclass
 class GemmCommonTestCase:
     x: int

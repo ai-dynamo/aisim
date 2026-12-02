@@ -10,6 +10,18 @@ builds expert-load quotas and token assignments for synthetic MoE measurements.
 Persist the selected workload distribution with the table identity; it changes
 kernel efficiency and must not be inferred from a precision label.
 
+The `distribution` column of `moe_perf` takes these values:
+
+| Value | Router input | Declared by |
+|---|---|---|
+| `balanced` | One deterministic routing that spreads the slots evenly | The shared MoE grid |
+| `power_law_<alpha>` | Five draws of [power-law quotas](#parameters-and-quota-generation) | The shared MoE grid (`1.01`, `1.2`) |
+| `zipf_<s>` | Five draws of [Zipf routing](#zipf-routing) | A model row's `model_sweeps` (`1.04` for Qwen3.8-Flash-Next) |
+
+The SGLang MoE collector raises on any other routing name, before it builds the
+layer. The vLLM and TRT-LLM MoE collectors raise on `zipf`; no model row they
+plan declares it.
+
 ## Parameters and quota generation
 
 Let `T` be source tokens, `E` experts, `K` selected experts per token, and `EP`
@@ -55,6 +67,60 @@ semantics but intentionally uses randomized exact-quota assignments to model
 source/destination endpoint contention. Do not substitute the deterministic
 compute assignment for that Monte Carlo routing or assume identical seeds
 produce identical streams across Rust and PyTorch.
+
+## Zipf routing
+
+`zipf_topk_ids` draws routing whose distinct experts per rank match serving,
+where the power-law quotas overstate them. Each draw gives the `E` experts the
+popularity `rank**-s` in a fresh random order. Every token selects `K` distinct
+experts by sampling without replacement in proportion to popularity
+(Plackett-Luce, computed as a Gumbel top-k), independently of the other tokens.
+No quota is fixed in advance, so the number of distinct experts a rank holds
+varies from draw to draw. At 1 to 64 tokens the Triton and FlashInfer TRT-LLM
+MoE kernels are bound by expert-weight reads, so their time follows that count.
+The router logits are the softmax over the one-hot top-k map, as for
+`power_law_logits_v3`. The case carries `s` in its `power_law_alpha` field.
+
+The busiest contiguous rank is swapped with rank zero, as for power-law quotas,
+so that single-rank measurements exercise the bottleneck. The busiest rank holds
+the most distinct experts; ties go to the most token slots, then to the lowest
+rank. At 32 tokens, 512 experts, top-10 and `s = 1.04`, rank zero then holds
+75.0 distinct experts at EP2, against 71.0 on a typical rank. At EP4 it holds
+40.8, against 35.5.
+
+All draws of one token point come from one CPU `torch.Generator`, seeded with
+`ZIPF_ROUTING_SEED` plus the token count (`zipf_routing_generator`). The timed
+draws of a point take that generator's stream in order, so a row's routing
+depends only on its case and token count. The seed is neither a row column nor
+a case field: it is a constant of the collector source, which `collector_hash`
+in `collection_meta.yaml` covers.
+
+`s = 1.04` was fitted to SGLang 0.5.23 serving's expert-distribution recorder
+for Qwen3.8-Flash-Next. The data came from the MTP target-verify forwards on
+H200 TP2/EP2 at batch 1 to 14 (4 to 56 tokens), in an AgentX calibration run.
+At EP2, the typical-rank count is within 1.9 experts RMS of serving's rank zero
+at every batch. At EP4 it is within 1.4 experts at 4 to 40 tokens, without a
+refit. No `power_law` exponent reaches serving's count at 32 tokens.
+
+The draw is Qwen3.8-Flash-Next's verify fit, not a property of other models. A
+model row opts into it through `model_sweeps`
+([`cases/README.md`](../../../python/aisim/collector/cases/README.md)).
+
+### Consumer lookup
+
+The MoE table ([`moe.rs`](../../../crates/core/src/perfmodel/perf_database/moe.rs))
+keys `distribution` by its exact string; Python reaches it through the same
+Rust table. The fallback depends on what the table holds for the quant mode:
+
+- **No rows of the requested distribution:** the lookup silently uses
+  `uniform` instead. That value exists only in legacy tables, since the
+  collector writes `balanced`. With no `uniform` rows, the slice is missing.
+- **Rows of the distribution, but not for the queried shape:** the slice is
+  missing, with no fallback to another distribution.
+
+A missing slice raises under SILICON; HYBRID prices it empirically. The
+[DeepEP-LL communication model](../methods/deepep-ll.md#9-monte-carlo-routing-model)
+does not sample `zipf_<s>` and treats it as an unknown name.
 
 ## Validation
 

@@ -82,6 +82,8 @@ from collector.helper import (
     get_sm_version,
     log_perf,
     power_law_logits_v3,
+    zipf_logits,
+    zipf_routing_generator,
 )
 from collector.op_plans import SGLANG_GEMMA4_ROUTING_ARCHITECTURES, plan_cases
 from collector.sglang.moe_config_observation import append_record as append_triton_config_record
@@ -466,6 +468,60 @@ def _gemma4_routing_function(num_experts: int, device: str) -> Callable:
     return routing_function
 
 
+def _persisted_distribution(distributed: str, power_law_alpha: float) -> str:
+    """The ``distribution`` a case's rows persist: ``balanced``, ``power_law_<alpha>`` or ``zipf_<exponent>``.
+
+    Any other routing raises: the collector has no generator for it, and a
+    row labeled with its name would time some other router input.
+    """
+    if distributed == "balanced":
+        return distributed
+    if distributed in ("power_law", "zipf"):
+        return f"{distributed}_{power_law_alpha}"
+    raise ValueError(
+        f"Unsupported SGLang MoE routing distribution {distributed!r}: expected balanced, power_law or zipf"
+    )
+
+
+def _router_logits(
+    distributed: str,
+    *,
+    num_tokens: int,
+    num_experts: int,
+    topk: int,
+    moe_ep_size: int,
+    power_law_alpha: float,
+    device: str,
+) -> list:
+    """The router inputs one token point is timed over.
+
+    The vLLM and TRT-LLM MoE collectors' protocol: balanced routing is one
+    deterministic router input timed after 3 warm-ups over 6 runs; a random
+    routing averages 5 draws in one run after one warm-up. The zipf draws of a
+    point come from that point's fixed generator (helper.zipf_routing_generator).
+    """
+    if distributed == "balanced":
+        return [balanced_logits(num_tokens, num_experts, topk).to(device=device, dtype=torch.float32)]
+    if distributed == "power_law":
+        return [
+            power_law_logits_v3(num_tokens, num_experts, topk, moe_ep_size, power_law_alpha).to(
+                device=device, dtype=torch.float32
+            )
+            for _ in range(5)
+        ]
+    if distributed == "zipf":
+        generator = zipf_routing_generator(num_tokens)
+        return [
+            zipf_logits(num_tokens, num_experts, topk, moe_ep_size, power_law_alpha, generator).to(
+                device=device, dtype=torch.float32
+            )
+            for _ in range(5)
+        ]
+    raise ValueError(
+        f"Unsupported SGLang MoE routing distribution {distributed!r}: expected balanced, power_law or zipf"
+    )
+
+
 def _benchmark_moe_layer(
     *,
     moe_type: str,
@@ -624,22 +680,15 @@ def _benchmark_moe_layer(
             for point, num_tokens in enumerate(num_tokens_list):
                 print(f"num_tokens {num_tokens} ({kernel_source})")
                 hidden_states = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
-                # The vLLM and TRT-LLM MoE collectors' protocol: balanced routing is one
-                # deterministic router input timed after 3 warm-ups over 6 runs; a random
-                # routing averages 5 draws in one run after one warm-up.
-                if distributed == "balanced":
-                    logits = [balanced_logits(num_tokens, num_experts, topk).to(device=device, dtype=torch.float32)]
-                elif distributed == "power_law":
-                    logits = [
-                        power_law_logits_v3(num_tokens, num_experts, topk, moe_ep_size, power_law_alpha).to(
-                            device=device, dtype=torch.float32
-                        )
-                        for _ in range(5)
-                    ]
-                else:
-                    logits = [
-                        torch.randn(num_tokens, num_experts, dtype=torch.float32, device=device) for _ in range(5)
-                    ]
+                logits = _router_logits(
+                    distributed,
+                    num_tokens=num_tokens,
+                    num_experts=num_experts,
+                    topk=topk,
+                    moe_ep_size=moe_ep_size,
+                    power_law_alpha=power_law_alpha,
+                    device=device,
+                )
 
                 def kernel_func(hidden_states=hidden_states, logits=logits):
                     # One forward per router input: TopK, then FusedMoE (dispatch,
@@ -918,7 +967,8 @@ def run_moe_torch(
             f"got hidden_size={hidden_size}, local_inter_size={local_inter_size}"
         )
 
-    distribution = "power_law_" + str(power_law_alpha) if distributed == "power_law" else distributed
+    # Before the layer build: an unknown routing raises here.
+    distribution = _persisted_distribution(distributed, power_law_alpha)
 
     # Record (never choose) whether each timed Triton call used a tuned JSON or
     # SGLang's default config. One task times a whole num_tokens series, so the

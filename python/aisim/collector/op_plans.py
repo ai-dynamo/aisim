@@ -69,6 +69,7 @@ from collector.case_generator import (
     get_mla_module_model_specs,
     get_mla_module_precision_specs,
     get_mla_module_sweep_spec,
+    get_model_sweep_moe_test_cases,
     get_moe_quantization_module_config,
     get_sglang_moe_backend,
     get_shared_base_op_case_specs,
@@ -454,23 +455,26 @@ def _moe_layer_identity(layer: MoeCommonTestCase, moe_type: str) -> tuple:
 
 
 def _expand_moe() -> list[MoeCase]:
-    """Each model row's checkpoint quant modes times the shared TP, EP and distribution grid.
+    """Each model row's checkpoint quant modes times the shared TP, EP and distribution grid, then its model sweeps.
 
     A row plans its ``quantization_modes``, or every mode of the shared axis
-    when it declares none (:func:`case_generator.moe_planned_modes`). Rows
-    that time the same layer share one case, owned by the first row. Two rows
-    that would time different layers under one consumer key raise: the
-    moe_perf consumer cannot tell them apart.
+    when it declares none (:func:`case_generator.moe_planned_modes`); a model
+    sweep's cases plan the modes the sweep names
+    (:func:`case_generator.get_model_sweep_moe_test_cases`). Rows that time
+    the same layer share one case, owned by the first row. Two rows that would
+    time different layers under one consumer key raise: the moe_perf consumer
+    cannot tell them apart.
     """
     modes: dict[tuple, list[str]] = {}
     identities: dict[tuple, tuple] = {}
     owners: dict[MoeCase, tuple[tuple, str]] = {}
     cases = []
-    for layer in get_common_moe_test_cases():
+    for layer in [*get_common_moe_test_cases(), *get_model_sweep_moe_test_cases()]:
         row = (layer.model_name, layer.hidden_size, layer.inter_size, layer.topk, layer.num_experts)
-        if row not in modes:
-            modes[row] = moe_planned_modes(layer.model_name, layer.quantization_modes)
-        for moe_type in modes[row]:
+        planned = (row, layer.quantization_modes)
+        if planned not in modes:
+            modes[planned] = moe_planned_modes(layer.model_name, layer.quantization_modes)
+        for moe_type in modes[planned]:
             case = MoeCase(
                 moe_type,
                 tuple(layer.num_tokens_list),
@@ -497,7 +501,7 @@ def _expand_moe() -> list[MoeCase]:
                     f"MoE rows {owner[1]!r} and {layer.model_name!r} time different layers under one "
                     f"consumer key {consumer_key}; moe_perf cannot represent both"
                 )
-    empty = sorted({row[0] for row, row_modes in modes.items() if not row_modes})
+    empty = sorted({row[0] for (row, _declared), row_modes in modes.items() if not row_modes})
     if empty:
         logger.info("moe: %d model row(s) plan no case (quantization_modes: []): %s", len(empty), ", ".join(empty))
     return cases

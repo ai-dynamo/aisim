@@ -33,7 +33,9 @@ MOE_RUNTIME_DEFAULTS = {
 
 def _load_functions(*names: str, namespace: dict | None = None) -> dict:
     tree = ast.parse(SOURCE_PATH.read_text(), filename=str(SOURCE_PATH))
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    # run_moe_torch names its rows' distribution through _persisted_distribution (pure).
+    wanted = {*names, "_persisted_distribution"}
+    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
     from collector.helper import WORKER_RESTART
     from collector.sglang.moe_config_observation import observe_triton_config_selection
 
@@ -109,6 +111,7 @@ def _populate_gptoss_cases(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(op_plans, "get_common_moe_test_cases", lambda: layers)
+        patch.setattr(op_plans, "get_model_sweep_moe_test_cases", lambda: [])
         patch.setattr(op_plans, "moe_planned_modes", lambda _model, _declared: sorted(allowed_modes))
         patch.setattr(op_plans, "get_moe_quantization_module_config", lambda *_args, **_kwargs: module_config or {})
         patch.setattr(op_plans, "get_sglang_moe_backend", runner)
@@ -839,12 +842,103 @@ def test_framework_moe_router_logits_are_explicitly_float32():
         next(
             node
             for node in ast.parse(SOURCE_PATH.read_text()).body
-            if isinstance(node, ast.FunctionDef) and node.name == "_benchmark_moe_layer"
+            if isinstance(node, ast.FunctionDef) and node.name == "_router_logits"
         ),
     )
 
     assert "balanced_logits(num_tokens, num_experts, topk).to(device=device, dtype=torch.float32)" in source
     assert "device=device, dtype=torch.float32" in source.split("power_law_logits_v3", maxsplit=1)[1]
+    assert "device=device, dtype=torch.float32" in source.split("zipf_logits", maxsplit=1)[1]
+
+
+@pytest.mark.parametrize(
+    ("distributed", "alpha", "persisted"),
+    [("balanced", 0.0, "balanced"), ("power_law", 1.2, "power_law_1.2"), ("zipf", 1.04, "zipf_1.04")],
+)
+def test_rows_persist_the_routing_and_its_exponent(distributed, alpha, persisted):
+    assert _load_functions()["_persisted_distribution"](distributed, alpha) == persisted
+
+
+class _Logits:
+    def __init__(self, label):
+        self.label = label
+
+    def to(self, **kwargs):
+        return (self.label, kwargs)
+
+
+def _router_logits_with_recording_builders(calls):
+    def builder(label):
+        def build(*args):
+            calls.append((label, args))
+            return _Logits(label)
+
+        return build
+
+    return _load_functions(
+        "_router_logits",
+        namespace={
+            "torch": SimpleNamespace(float32="float32"),
+            "balanced_logits": builder("balanced"),
+            "power_law_logits_v3": builder("power_law"),
+            "zipf_logits": builder("zipf"),
+            "zipf_routing_generator": lambda num_tokens: calls.append(("generator", num_tokens)) or f"gen{num_tokens}",
+        },
+    )["_router_logits"]
+
+
+def test_zipf_points_draw_five_routings_from_the_points_own_generator():
+    calls = []
+    router_logits = _router_logits_with_recording_builders(calls)
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.04, "device": "cuda:0"}
+    logits = router_logits("zipf", num_tokens=32, **point)
+
+    assert logits == [("zipf", {"device": "cuda:0", "dtype": "float32"})] * 5
+    assert calls == [("generator", 32)] + [("zipf", (32, 512, 10, 2, 1.04, "gen32"))] * 5
+
+
+@pytest.mark.parametrize("distributed", ["uniform", "random", "power_law_1.2", "zipf_1.04"])
+def test_an_unknown_routing_raises_instead_of_timing_another_input(distributed):
+    calls = []
+    router_logits = _router_logits_with_recording_builders(calls)
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 2, "power_law_alpha": 1.04, "device": "cuda:0"}
+    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
+        router_logits(distributed, num_tokens=32, **point)
+    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
+        _load_functions()["_persisted_distribution"](distributed, 1.04)
+    assert calls == []
+
+
+def test_an_unknown_routing_raises_before_the_layer_is_built():
+    layer_calls = []
+    fake_torch = SimpleNamespace(
+        set_default_device=lambda _device: None,
+        cuda=SimpleNamespace(set_device=lambda _device: None),
+    )
+    run = _load_functions(
+        "run_moe_torch",
+        namespace={
+            "torch": fake_torch,
+            "get_sm_version": lambda: 90,
+            "_benchmark_moe_layer": lambda **kwargs: layer_calls.append(kwargs),
+        },
+    )["run_moe_torch"]
+
+    with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution 'uniform'"):
+        run(
+            "fp8_block",
+            [32],
+            2560,
+            640,
+            10,
+            512,
+            1,
+            2,
+            "Qwen/Qwen3.8-Flash-Next-FP8",
+            distributed="uniform",
+            perf_filename="moe.csv",
+        )
+    assert layer_calls == []
 
 
 def test_framework_int4_builds_grouped_compressed_tensors_config():

@@ -39,6 +39,12 @@ model_case_values:
     # run (routed experts and MTP experts): two rows of one checkpoint and
     # geometry would be one row to the MoE plan (op_plans._expand_moe keys a
     # row by checkpoint and geometry).
+    #
+    # model_sweeps: the routed experts of the MTP target-verify forward under
+    # the Zipf routing fitted to serving (base_ops/moe.yaml zipf_verify), at the
+    # MoE layouts of the serving cells: H200 FP8 at TP2/EP2 and TP4/EP4 (moe_tp
+    # 1, moe_ep 2 and 4); NVFP4 on B200/B300/GB300 at TP1, B200 TP2 (moe_tp 2,
+    # moe_ep 1) and TP4/EP4.
     - model_path: Qwen/Qwen3.8-Flash-Next-FP8
       hidden_size: 2560
       inter_size: 640
@@ -48,6 +54,10 @@ model_case_values:
       sglang_moe_backends:
         fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
       quantization_modes: [fp8_block]
+      model_sweeps:
+        - sweep: zipf_verify
+          quantization_modes: [fp8_block]
+          parallel_sizes: [[1, 2], [1, 4]]  # [tp, ep]
     # Routed experts NVFP4; mtp.* is excluded from quantization (BF16 MTP experts).
     - model_path: RadixArk/Qwen3.8-Flash-Next-NVFP4
       hidden_size: 2560
@@ -71,6 +81,12 @@ model_case_values:
         nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
         fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
       quantization_modes: [nvfp4, fp8_block]
+      # The Blackwell cells serve this checkpoint; its MTP experts (fp8_block)
+      # keep the shared grid's power-law routing.
+      model_sweeps:
+        - sweep: zipf_verify
+          quantization_modes: [nvfp4]
+          parallel_sizes: [[1, 1], [2, 1], [1, 4]]  # [tp, ep]
   gemm:
     # Exact widths absent from the base feature grid (32 .. 65536): the scalar
     # shared-expert gate (hidden -> 1), GDN in_proj_ba (2 * num_v_heads / tp for
