@@ -3798,7 +3798,7 @@ impl NixlIdentity {
             }
         }
         if let Some(tp) = tp
-            && !layout::anonymous_packed_routable(
+            && let Some(field) = layout::anonymous_layout_mismatch(
                 [self, decode],
                 tp as usize,
                 layouts,
@@ -3808,11 +3808,7 @@ impl NixlIdentity {
                 &|a, b| !excludes_backend(a, b),
             )
         {
-            return Some((
-                "packed MLA member pages",
-                "prefill workers".into(),
-                "decode workers".into(),
-            ));
+            return Some((field, "prefill workers".into(), "decode workers".into()));
         }
         for p in &self.rosters {
             for d in &decode.rosters {

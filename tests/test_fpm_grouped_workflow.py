@@ -607,6 +607,48 @@ def test_packed_mla_keeps_distinct_workers_in_each_complete_capture():
     assert source.requirement(decode(first, cell("TRITON_MLA", 64, complete=False))) is None
 
 
+def test_complete_captures_keep_ordinary_kv_registrations_with_their_backends():
+    from aisim import _runtime
+
+    def role(phase, *captures):
+        cells = []
+        for rows in captures:
+            artifacts = []
+            for backend, host in rows:
+                transfer = {"kv_connector": "NixlConnector"}
+                if host is not None:
+                    transfer.update(kv_buffer_device="cpu" if host else "cuda", enable_permute_local_kv=host)
+                worker = {
+                    "kind": "worker",
+                    "phase": phase,
+                    "dp_rank": 0,
+                    "attention_backend": backend,
+                    "runtime": {"name": "vllm", "version": "0.33.0"},
+                    "raw_cache_config": {"kv_cache_layout": "NHD"},
+                    "resolved_config": {"model_config": {"use_mla": False}, "kv_transfer_config": transfer},
+                }
+                artifacts.append({"evidence": worker})
+            capture = {
+                "source": "runtime_observations",
+                "rank_capacities": [{"phase": phase}] * 2,
+                "artifacts": artifacts,
+            }
+            cells.append({"runtime_memory": {"provenance": json.dumps(capture)}})
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps({"cell_observations": cells}), None, "auto"), ("bfloat16", "0.33.0", None, 2), 2
+        )
+
+    cuda, host = (None, False), (None, True)
+    source = role("prefill", [cuda, host])
+    first, second = [("FLASH_ATTN", None), host], [("FLASHINFER", None), host]
+    # The two host workers register LBHNC. Each distinct backend in the
+    # decoder captures would have to occupy the only remaining LBNHC rank.
+    assert "kv_cache_layout" in source.requirement(role("decode", first, second))
+    assert source.requirement(role("decode", first, first)) is None
+    assert source.requirement(role("decode", first, [("FLASHINFER", None), cuda])) is None
+    assert role("prefill", [host, host]).requirement(role("decode", first, second)) is None
+
+
 @pytest.mark.parametrize(
     ("p_rank", "d_rank", "compatible"), [(None, None, True), (None, 0, True), (0, 1, True), (0, 0, False)]
 )

@@ -105,6 +105,35 @@ fn announced(received: &[u8; 6]) -> u8 {
         .fold(0, |bits, (i, &v)| bits | (u8::from(v != 0) << i))
 }
 
+fn registration_options(
+    worker: &Worker,
+    orders: u8,
+    version: Option<&str>,
+    no_repack: bool,
+) -> [u8; 6] {
+    let choices = std::array::from_fn(|gpu| {
+        if orders & (1 << gpu) != 0 {
+            transfer(worker, gpu, version, no_repack)
+        } else {
+            [0; 6]
+        }
+    });
+    receive_options(&choices, orders)
+}
+
+fn worker_pair_routable(
+    sender: &Worker,
+    receiver: &Worker,
+    orders: (u8, u8),
+    version: Option<&str>,
+    no_repack: bool,
+) -> bool {
+    let send = announced(&registration_options(sender, orders.0, version, no_repack));
+    registration_options(receiver, orders.1, version, no_repack)
+        .iter()
+        .any(|receive| receive & send != 0)
+}
+
 // A partially observed worker may have a TP rank without a DP engine identifier.
 pub(super) fn routable(
     prefill: &[&Worker],
@@ -113,20 +142,10 @@ pub(super) fn routable(
     no_repack: bool,
     layouts: u8,
 ) -> bool {
-    let allowed = |w: &Worker| {
-        let choices = std::array::from_fn(|gpu| {
-            if layouts & (1 << gpu) != 0 {
-                transfer(w, gpu, version, no_repack)
-            } else {
-                [0; 6]
-            }
-        });
-        receive_options(&choices, layouts)
-    };
     if let ([sender], [receiver]) = (prefill, decode) {
-        let send = announced(&allowed(sender));
-        return allowed(receiver).iter().any(|receive| receive & send != 0);
+        return worker_pair_routable(sender, receiver, (layouts, layouts), version, no_repack);
     }
+    let allowed = |w: &Worker| registration_options(w, layouts, version, no_repack);
     let senders = prefill
         .iter()
         .map(|w| announced(&allowed(w)))
@@ -445,7 +464,7 @@ pub(super) fn engines_routable(
 
 /// A complete captured roster occupies each physical slot exactly once. Known TP or
 /// DP coordinates and the engine's shared physical order restrict each placement.
-struct PackedRoster<'a> {
+struct RosterPlacement<'a> {
     workers: &'a [Worker],
     observations: &'a [Worker],
     slots: Vec<Option<usize>>,
@@ -453,7 +472,7 @@ struct PackedRoster<'a> {
     orders: Vec<u8>,
 }
 
-impl<'a> PackedRoster<'a> {
+impl<'a> RosterPlacement<'a> {
     fn new(workers: &'a [Worker], observations: &'a [Worker], tp: usize, layouts: u8) -> Self {
         let engines = workers.len() / tp;
         let mut orders = vec![layouts; engines];
@@ -589,8 +608,8 @@ fn place_observations(
 }
 
 /// Every DP replica of rank i must route to every peer replica at that rank.
-fn packed_counts_fit(
-    roles: &[PackedRoster; 2],
+fn roster_counts_fit(
+    roles: &[RosterPlacement; 2],
     compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
 ) -> bool {
     let (p, d) = (roles[0].workers, roles[1].workers);
@@ -649,9 +668,9 @@ fn packed_counts_fit(
     true
 }
 
-/// Check packed PP1 handoffs whose complete rosters lost some coordinates. A rank in
+/// Check PP1 handoffs whose complete rosters lost some coordinates. A rank in
 /// each DP engine must route to that TP rank in every peer engine under one GPU order.
-pub(super) fn anonymous_packed_routable(
+pub(super) fn anonymous_layout_mismatch(
     roles: [&super::NixlIdentity; 2],
     tp: usize,
     layouts: u8,
@@ -659,7 +678,7 @@ pub(super) fn anonymous_packed_routable(
     version: Option<&str>,
     no_repack: bool,
     backend: &impl Fn(&Worker, &Worker) -> bool,
-) -> bool {
+) -> Option<&'static str> {
     if tp == 0
         || roles.iter().any(|role| {
             role.rosters.is_empty()
@@ -667,10 +686,19 @@ pub(super) fn anonymous_packed_routable(
                     .rosters
                     .iter()
                     .any(|r| r.is_empty() || !r.len().is_multiple_of(tp))
-                || !role.workers.iter().any(has_packed_evidence)
         })
     {
-        return true;
+        return None;
+    }
+    let packed = roles
+        .iter()
+        .all(|role| role.workers.iter().any(has_packed_evidence));
+    if !packed
+        && !roles
+            .iter()
+            .any(|role| role.workers.iter().any(Worker::has_layout))
+    {
+        return None;
     }
     let mut supplemental = Vec::new();
     for (side, role) in roles.iter().enumerate() {
@@ -691,15 +719,18 @@ pub(super) fn anonymous_packed_routable(
             .flat_map(|role| role.rosters.iter().flatten())
             .all(|w| w.tp_rank.is_some() && w.dp_rank.is_some())
     {
-        return true;
+        return None;
     }
     supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
     let compatible = |p: &Worker, d: &Worker, a: u8, b: u8| {
+        let (sender, receiver, orders) = if push { (d, p, (b, a)) } else { (p, d, (a, b)) };
         (p.tp_rank.is_none() || d.tp_rank.is_none() || p.tp_rank == d.tp_rank)
             && backend(p, d)
             && !packed_members_conflict(p, d, (a, b), push)
+            && (receiver.use_mla == Some(true)
+                || worker_pair_routable(sender, receiver, orders, version, no_repack))
     };
-    let assignment_fits = |roles: &[PackedRoster; 2]| {
+    let assignment_fits = |roles: &[RosterPlacement; 2]| {
         let Some(p) = roles[0].assigned(tp) else {
             return false;
         };
@@ -723,26 +754,31 @@ pub(super) fn anonymous_packed_routable(
         })
     };
     let [prefill, decode] = roles;
-    super::roster::handoff_workers_fit(&prefill.rosters, &|p| {
+    let fits = super::roster::handoff_workers_fit(&prefill.rosters, &|p| {
         super::roster::handoff_workers_fit(&decode.rosters, &|d| {
-            place_packed_rosters(
+            place_rosters(
                 [
-                    PackedRoster::new(p, &prefill.workers, tp, layouts),
-                    PackedRoster::new(d, &decode.workers, tp, layouts),
+                    RosterPlacement::new(p, &prefill.workers, tp, layouts),
+                    RosterPlacement::new(d, &decode.workers, tp, layouts),
                 ],
                 tp,
                 &compatible,
                 &assignment_fits,
             )
         })
+    });
+    (!fits).then_some(if packed {
+        "packed MLA member pages"
+    } else {
+        "kv_cache_layout"
     })
 }
 
-fn place_packed_rosters(
-    mut roles: [PackedRoster; 2],
+fn place_rosters(
+    mut roles: [RosterPlacement; 2],
     tp: usize,
     compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
-    assignment_fits: &impl Fn(&[PackedRoster; 2]) -> bool,
+    assignment_fits: &impl Fn(&[RosterPlacement; 2]) -> bool,
 ) -> bool {
     if roles.iter().any(|r| r.orders.contains(&0)) {
         return false;
@@ -765,7 +801,7 @@ fn place_packed_rosters(
         }
         return assignment_fits(&roles);
     }
-    if !packed_counts_fit(&roles, compatible) {
+    if !roster_counts_fit(&roles, compatible) {
         return false;
     }
 
