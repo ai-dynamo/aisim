@@ -8133,9 +8133,14 @@ def test_the_qwen38_module_cli_collects_through_collect_py_with_its_record(tmp_p
     assert command[1].endswith("collector/collect.py")
     assert command[2:7] == ["--backend", "sglang", "--model-cases-full", "--ops", "qwen38_module"]
 
-    # collect.py as the CLI runs it, in-process and sequential (--profile) for the test.
+    # collect.py as the CLI runs it, in-process and sequential (--profile) for the test. A
+    # fresh collect.py process logs into a new directory under its output root; in-process,
+    # logging may already be set up, so the test names that directory.
     checkpoint_dir = tmp_path / "checkpoint"
     monkeypatch.chdir(output_root)
+    (output_root / "logs").mkdir()
+    monkeypatch.setenv("COLLECTOR_LOG_DIR", str(output_root / "logs"))
+    monkeypatch.setattr(collect_mod, "_LOGGER_CONFIGURED", True)
     monkeypatch.setattr(collect_mod.resource, "setrlimit", lambda *_args: None)
     monkeypatch.setattr(
         sys, "argv", ["collect.py", *command[2:], "--checkpoint-dir", str(checkpoint_dir), "--sm", "100", "--profile"]
@@ -8160,3 +8165,5 @@ def test_the_qwen38_module_cli_collects_through_collect_py_with_its_record(tmp_p
     errors = errors.get("errors", errors) if isinstance(errors, dict) else errors
     (error,) = [e for e in errors if e.get("task_id") == case_id]
     assert "b=8, prefix=0, x=4096: RuntimeError: stubbed kernel failure" in error["error_message"]
+    # collect.py exited 0, but the CLI reports the failed row.
+    assert qmod._collection_shortfall(str(output_root)).startswith("1 failure record(s)")

@@ -75,18 +75,22 @@ Usage (inside the pinned SGLang image, collector/framework_manifest.yaml):
 The CLI selects plan rows (main, _cli_rows), so it runs no case collector/skips.py
 leaves out, the verify cases included. Without --points it is a collection, and
 collector/collect.py runs it (_collect_command): the one executor plans the
-selected rows, runs them through run_qwen38_module_worker on the visible GPUs and
-writes every table's record into --output-path (errors_*.json, the finalized
-parquet and collection_meta.yaml with the collector hash, the runtime and the
-case-plan hash), with its resume. With --points it is a smoke or diagnosis on one
-plan row's build: explicit points are not plan cases, so, like a collect.py
-failure replay (--cases-from), it keeps its rows as CSV staging in an output path
-without collector results, never finalizes them, and writes a diagnosis record,
+selected rows, runs them through run_qwen38_module_worker on the GPUs
+CUDA_VISIBLE_DEVICES exposes and writes every table's record into --output-path
+(errors_*.json, the finalized parquet and collection_meta.yaml with the collector
+hash, the runtime and the case-plan hash). The path must hold no earlier results,
+and the CLI exits non-zero unless every selected row was collected; it does not
+resume (run the collect.py command it prints with --resume for that). With
+--points it is a smoke or diagnosis on one plan row's build: explicit points are
+not plan cases, so, like a collect.py failure replay (--cases-from), it needs an
+output path without earlier results, keeps its rows in qwen38_module_points.csv
+(a name collect.py never finalizes), and writes a diagnosis record,
 collector_points.json (_run_points), instead of a collection record.
 """
 
 import argparse
 import gc
+import glob
 import json
 import os
 import subprocess
@@ -112,6 +116,7 @@ from collector.helper import (
     log_perf,
     render_phase_totals,
     run_measurement_subprocess,
+    stale_output_artifacts,
 )
 from collector.op_plans import plan, plan_cases
 from collector.sglang.qwen38_checkpoints import (
@@ -1600,6 +1605,8 @@ def run_qwen38_module(
     points,
     gpu_id: int,
     output_path: str | None = None,
+    *,
+    perf_basename: str = PERF_BASENAME,
 ):
     """Run one plan row's points on one module build — called inside a subprocess.
 
@@ -1702,7 +1709,7 @@ def run_qwen38_module(
             raise RuntimeError(refusal_summary({(b, x, p): r for (b, p, x), r in refused.items()}, len(shapes)))
 
         device_name = torch.cuda.get_device_name(device)
-        perf_filename = _resolve_perf_path(output_path)
+        perf_filename = _resolve_perf_path(output_path, perf_basename)
         graph_state: dict = {}
         for i, (b, p, x) in enumerate(runnable):
             label = f"b={b}, prefix={p}, x={x}"
@@ -1782,15 +1789,28 @@ def run_qwen38_module(
         gc.collect()
 
 
-def _resolve_perf_path(output_path: str | None) -> str:
+def _resolve_perf_path(output_path: str | None, basename: str = PERF_BASENAME) -> str:
     if output_path is not None:
-        return os.path.join(output_path, PERF_BASENAME)
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), PERF_BASENAME)
+        return os.path.join(output_path, basename)
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), basename)
 
 
 # ═══════════════════════════════════════════════════════════════════════
 # Worker (collect.py entry point)
 # ═══════════════════════════════════════════════════════════════════════
+
+
+def _child_visible_device(gpu_id: int, inherited: str | None) -> str:
+    """The measurement subprocess's CUDA_VISIBLE_DEVICES: the device ``gpu_id`` names among the
+    GPUs this process sees. collect.py numbers its workers' devices from 0 over the visible
+    GPUs, so under a restricted CUDA_VISIBLE_DEVICES ("3,5") device 1 is the entry "5", not
+    physical GPU 1."""
+    if inherited is None:
+        return str(gpu_id)
+    visible = [entry.strip() for entry in inherited.split(",") if entry.strip()]
+    if not 0 <= gpu_id < len(visible):
+        raise RuntimeError(f"device index {gpu_id} is not among CUDA_VISIBLE_DEVICES={inherited!r}")
+    return visible[gpu_id]
 
 
 def run_qwen38_module_worker(
@@ -1810,12 +1830,12 @@ def run_qwen38_module_worker(
     """Worker-compatible wrapper used by collector/collect.py: one plan row
     (op_plans._sglang_qwen38_rows) in a CUDA_VISIBLE_DEVICES-isolated subprocess, as
     collect_msa_module does (SGLang's ModelRunner/NCCL state cannot be re-initialized
-    in-process)."""
+    in-process). The subprocess sees the worker's device only (_child_visible_device)."""
     device_str = str(device)
     gpu_id = int(device_str.split(":")[-1]) if ":" in device_str else 0
     output_path = os.path.dirname(perf_filename) or os.getcwd()
     env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    env["CUDA_VISIBLE_DEVICES"] = _child_visible_device(gpu_id, os.environ.get("CUDA_VISIBLE_DEVICES"))
     args = (
         component,
         phase,
@@ -1899,8 +1919,10 @@ def _cli_rows(rows, args) -> list:
     return [[*selected[0][:8], _parse_points(args.points)]]
 
 
-# The diagnosis record of a --points run, beside its CSV staging (module docstring).
+# A --points run's diagnosis record and its rows, never named *_perf.txt, so collect.py's
+# finalization (helper.find_perf_csv_outputs) never takes them for a table's staging.
 POINTS_RECORD = "collector_points.json"
+POINTS_ROWS = "qwen38_module_points.csv"
 
 
 def _collect_command(rows) -> list[str]:
@@ -1923,41 +1945,94 @@ def _collect_command(rows) -> list[str]:
     return command
 
 
+def _earlier_results(output_root: str) -> list[str]:
+    """What an earlier run left in ``output_root``: a collection's staging, tables, record or
+    errors (helper.stale_output_artifacts), any other table's staging or parquet, or a
+    --points diagnosis. A run in a directory holding them would append to them, and a
+    collection would finalize them under its own record."""
+    names = set(stale_output_artifacts(output_root, PERF_BASENAME))
+    names.update(name for name in os.listdir(output_root) if name.endswith(("_perf.txt", ".parquet")))
+    names.update(name for name in (POINTS_RECORD, POINTS_ROWS) if os.path.exists(os.path.join(output_root, name)))
+    return sorted(names)
+
+
+def _collection_shortfall(output_root: str) -> str | None:
+    """Why a collect.py run that exited 0 did not collect every selected row, or None.
+
+    collect.py records a failed row and still exits 0 (the failure is data), and it
+    finalizes nothing when no row produced one. The output root held no earlier results
+    (_earlier_results), so its run summary and record are this run's."""
+    import yaml
+
+    root = os.path.abspath(output_root)
+    summaries = sorted(glob.glob(os.path.join(root, "*", "collection_summary_sglang.json")))
+    if not summaries:
+        return "collect.py wrote no collection summary"
+    failures = 0
+    for path in summaries:
+        with open(path) as handle:
+            failures += int(json.load(handle)["summary"]["total_errors"])
+    if failures:
+        return f"{failures} failure record(s); see {', '.join(summaries)}"
+    meta = os.path.join(root, "collection_meta.yaml")
+    if not os.path.exists(os.path.join(root, "qwen38_module_perf.parquet")) or not os.path.exists(meta):
+        return "collect.py finalized no qwen38_module_perf table"
+    with open(meta) as handle:
+        tables = (yaml.safe_load(handle) or {}).get("tables", {})
+    if "qwen38_module_perf" not in tables:
+        return "collection_meta.yaml records no qwen38_module_perf table"
+    return None
+
+
 def _collect_rows(rows, output_path: str | None) -> int:
     """Collect the selected plan rows through collect.py in ``output_path`` (the working
-    directory by default); returns its exit code."""
+    directory by default); returns non-zero unless every selected row was collected.
+
+    The path must hold no earlier results. Resume is not supported here: to resume an
+    interrupted collection, run the printed collect.py command with --resume in that path."""
     output_root = output_path or os.getcwd()
     os.makedirs(output_root, exist_ok=True)
-    return subprocess.run(_collect_command(rows), cwd=output_root, check=False).returncode
-
-
-def _holds_collector_results(output_root: str) -> bool:
-    root = os.path.abspath(output_root)
-    return os.path.exists(os.path.join(root, "collection_meta.yaml")) or any(
-        name.endswith((".parquet", "_perf.txt")) for name in os.listdir(root)
-    )
+    earlier = _earlier_results(output_root)
+    if earlier:
+        raise SystemExit(
+            f"{output_root} holds an earlier run's results ({', '.join(earlier)}); collect into a directory "
+            "without them, or resume an interrupted collection with collect.py --resume"
+        )
+    command = _collect_command(rows)
+    print(f"[qwen38] collect.py in {output_root}: {' '.join(command)}")
+    returncode = subprocess.run(command, cwd=output_root, check=False).returncode
+    if returncode:
+        return returncode
+    shortfall = _collection_shortfall(output_root)
+    if shortfall:
+        print(f"[qwen38] collection incomplete: {shortfall}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _run_points(row, gpu_id: int, output_path: str | None) -> None:
     """Time a row's explicit points on its build as a diagnosis, never a dataset.
 
     Explicit points are not plan cases, so collect.py cannot run them. As collect.py does for
-    a failure replay, the run needs an output path without collector results, keeps its rows
-    as CSV staging and finalizes nothing; it writes POINTS_RECORD (the collector hash and
-    reference, the runtime, the row and its points, and the outcome with the failure)."""
-    from collector.provenance import collector_hash
+    a failure replay, the run needs an output path without earlier results, finalizes
+    nothing and keeps its rows in POINTS_ROWS, a name collect.py's finalization never
+    takes for staging; it writes POINTS_RECORD (the collector hash and reference, the
+    runtime, the row and its points, and the outcome with the failure)."""
+    from collector.provenance import collector_hash, collector_ref
 
     output_root = output_path or os.getcwd()
     os.makedirs(output_root, exist_ok=True)
-    if _holds_collector_results(output_root):
+    earlier = _earlier_results(output_root)
+    if earlier:
         raise SystemExit(
-            f"--points: {output_root} already holds collector results; run a diagnosis in a directory "
-            "without them, so its rows can never replace or extend a table"
+            f"--points: {output_root} holds an earlier run's results ({', '.join(earlier)}); run a diagnosis "
+            "in a directory without them, so its rows can never replace or extend a table"
         )
     record = {
-        "diagnosis": "explicit --points run on one plan row's build; its rows stay CSV staging, never a table",
+        "diagnosis": "explicit --points run on one plan row's build; its rows are a diagnosis, never a table",
+        "rows": POINTS_ROWS,
         "collector_hash": collector_hash(_REPO_ROOT),
-        "collector_ref": (os.environ.get("AISIM_COLLECTOR_REF") or "").strip() or "unknown",
+        "collector_ref": collector_ref(_REPO_ROOT),
         "framework": "SGLang",
         "version": get_version("sglang"),
         "row": list(row[:8]),
@@ -1966,7 +2041,7 @@ def _run_points(row, gpu_id: int, output_path: str | None) -> None:
         "error": None,
     }
     try:
-        run_qwen38_module(*row, gpu_id, output_root)
+        run_qwen38_module(*row, gpu_id, output_root, perf_basename=POINTS_ROWS)
     except BaseException as error:
         record.update(result="failed", error=str(error))
         raise
@@ -2000,14 +2075,21 @@ def main():
     )
     parser.add_argument("--output-path", default=None)
     parser.add_argument(
-        "--device", default="cuda:0", help="--points runs only; a collection runs on the visible GPUs (collect.py)"
+        "--device",
+        default=None,
+        help="--points runs only (default cuda:0); a collection runs on the GPUs CUDA_VISIBLE_DEVICES exposes",
     )
     args = parser.parse_args()
+    if args.points is None and args.device is not None:
+        parser.error(
+            "--device applies to --points runs; a collection runs on the GPUs CUDA_VISIBLE_DEVICES exposes (collect.py)"
+        )
     rows = _cli_rows(plan("qwen38_module", "sglang", get_sm_version()).rows, args)
     if args.points is None:
         # A collection: collect.py runs the selected rows and writes their record.
         sys.exit(_collect_rows(rows, args.output_path))
-    gpu_id = int(args.device.split(":")[-1]) if ":" in args.device else 0
+    device = args.device or "cuda:0"
+    gpu_id = int(device.split(":")[-1]) if ":" in device else 0
     (row,) = rows
     _run_points(row, gpu_id, args.output_path)
 
