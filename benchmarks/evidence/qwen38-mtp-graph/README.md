@@ -1,6 +1,7 @@
 # Qwen3.8-Flash-Next MTP and target-verify graph terms: derivation (2026-12-02)
 
-This is the evidence behind the nsys-measured per-SKU op constants of `crates/core/src/perfmodel/operators/qwen38.rs`:
+This is the evidence behind the per-SKU op constants of `crates/core/src/perfmodel/operators/qwen38.rs`, measured per SKU
+(nsys; the GB300 TP4/EP4 MTP cells CUPTI):
 `MTP_GRAPH_US` (draft extend and draft decode graphs), `VERIFY_GRAPH_US` (target-verify graph) and
 `DRAFT_QSA_ATTENTION_US` (the draft decode's QSA call apart from its projection GEMMs). It covers SGLang v0.5.23 with
 MTP (NEXTN, 3 steps, 4 draft tokens) serving the AgentX workload at seed 42.
@@ -95,6 +96,8 @@ fused BF16 GEMM up to 1024 tokens. The table above predates that change. The ins
 | `term_whatif.py`, `term_whatif.txt` | Seed-7 verify with and without the term |
 | `cupti/` | GB300 TP4/EP4 draft cells from an nsys-free CUPTI capture, with the GB300 TP1 calibration |
 | `gdn-in-proj-fusion/` | nsys GEMM kernel counts per verify pass and the fused `in_proj` what-if |
+| `mhc-offsets/` | Known verify offsets: AISim mHC price against serving per cell, the B200 TP1 six-kernel mix |
+| `tracer/` | B200 TP1 CUPTI against nsys per batch (`tracer_bs.py`, `cupti_bs.json`, `nsys3100201_bs.json`) |
 
 Point IDs: 447675 B200 TP1, 447676 B200 TP2/EP1, 447622 GB300 TP1, 447134 B300 TP1, 447141 B300 TP4/EP4, 447790 H200
 TP2/EP2, 447796 H200 TP4/EP4.

@@ -76,7 +76,7 @@ VERIFY_MOE_DISTRIBUTION = "zipf_1.04"
 # 639a307567bb5e1b35693815f83b8425c25cbf98,
 # evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys). On SGLang 0.5.23 at
 # ``nextn`` 3 the Rust ``Qwen38MtpGraphOp`` prices them, with the graph's idle gaps,
-# at an nsys-measured per-SKU time per replay; elsewhere it falls back to this
+# at a measured per-SKU time per replay (nsys; GB300 TP4 CUPTI); elsewhere it falls back to this
 # count at the system's ``mem_empirical_constant_latency``.
 _DRAFT_EXTEND_GLUE_KERNELS = 26
 _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
