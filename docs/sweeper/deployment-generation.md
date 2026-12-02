@@ -12,9 +12,10 @@ steps from an AISim source checkout using the
 The GPU deployment steps run on a separate serving host.
 
 The unified `recommend` command writes concrete **prediction configurations**.
-Its numbered YAML files are not Kubernetes manifests. The current generator API is `aisim.generator`; the same wheel also
-provides the `aiconfigurator` compatibility command. No separate standalone
-AIConfigurator installation is required.
+Its numbered YAML files are not Kubernetes manifests. Deployment files come from
+the generator API, `aisim.generator`, in the same wheel. No separate standalone
+AIConfigurator installation is required. The legacy `aiconfigurator cli generate`
+command is going away and is not part of this workflow.
 
 ## 1. Pin the example
 
@@ -162,10 +163,6 @@ artifacts and verify the emitted flags against the runtime in the serving image.
 Inspect the returned filenames and generated scripts. For this vLLM example,
 `run_0.sh` launches the frontend and worker processes; `bench_run.sh` runs an
 AIPerf sweep. Run `bash -n` on both before copying them to the serving host.
-If you deliberately use the compatibility CLI's `generate` command instead,
-it creates a starting configuration without replay/SLA optimization; it does
-not recreate the selected recommendation. See the
-[legacy CLI guide](../aic-backward-compatibility/cli.md).
 
 ### TRT-LLM prefill/decode KV transfer
 
@@ -340,8 +337,7 @@ image settings belong to generator overrides.
 The candidate bridge preserves evaluated worker counts, GPU use, backend/data
 identity, scheduler limits and supported adapter state. It rejects unknown
 adapter mappings and GPU-count mismatches. Canonical result views remain
-unchanged by artifact rendering. Compatibility CLI generation flags are in
-[the AIC CLI reference](../aic-backward-compatibility/cli.md#deployment-target-selection).
+unchanged by artifact rendering.
 
 ## llm-d kustomize layouts
 
@@ -657,23 +653,19 @@ bash submit.sh benchmark
 # Alternative for a persistent service: bash submit.sh serve
 ```
 
-The same `SlurmConfig` section is accepted through `--generator-config`, dotted
-`--generator-set SlurmConfig.*` overrides, SDK bridges and typed requests. Existing
+`render-artifacts` renders the worker topology and engine settings given in the
+generator input. It does not size the deployment or search for an SLA.
+`SlurmConfig` values can also be set with dotted `--set SlurmConfig.*` overrides
+or through typed requests. Existing
 Dynamo Kubernetes, llm-d, FPM and sflow outputs are unaffected by choosing those
 targets. Slurm does not emit Kubernetes resources or require nv-sflow.
 
-The AISim package also exposes generation through its compatibility CLI:
+To generate the bundle for a selected recommendation instead, pass
+`deployment_target="slurm"` and the `SlurmConfig` section in
+`generator_overrides` to `from_sweeper_candidate`, as in
+[step 3](#3-render-the-selected-candidate).
 
-```bash
-aiconfigurator cli generate \
-  --model-path Qwen/Qwen3-8B --system b200_sxm --backend vllm --total-gpus 2 \
-  --dynamo-version 1.2.0 --config-template-version 0.20.1 \
-  --deployment-target slurm --generator-config slurm.yaml --save-dir ./results
-```
-
-Copy the generated model directory containing `submit.sh` to the cluster.
-This command uses naive sizing plus explicit overrides; it does not perform an
-SLA optimization search. Set `rule: benchmark` in the generator input to preserve
+Set `rule: benchmark` in the generator input to preserve
 the benchmark batch-size rules. Executable lookup and child processes both use
 `SlurmConfig.env.PATH`, so an independently installed AIPerf client can be mounted
 read-only and added to that path without changing the backend Python environment.
