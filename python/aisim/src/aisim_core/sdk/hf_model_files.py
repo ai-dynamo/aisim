@@ -34,7 +34,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC
 from pathlib import Path
@@ -198,9 +199,9 @@ class UrllibTransport:
         try:
             return self._get(url, f"{repo}'s {filename}")
         except HuggingFaceHTTPError as exc:
-            # Only a missing entry means "the commit has no such file". Another 404 (an unknown revision or
-            # repository) must not be recorded as absent metadata.
-            if exc.status == 404 and exc.error_code in (None, "EntryNotFound"):
+            # Only the Hub's missing-entry answer means "the commit has no such file". Any other 404 (an unknown
+            # repository, or one from an intermediary without the Hub's header) must not be recorded as absent.
+            if exc.status == 404 and exc.error_code == "EntryNotFound":
                 return None
             raise
 
@@ -280,6 +281,24 @@ def check_filename(filename: str) -> None:
         raise HuggingFaceDownloadError(f"{filename!r} is not a model metadata JSON file name")
 
 
+@contextmanager
+def _ref_lock(path: Path) -> Iterator[None]:
+    """An exclusive advisory lock for one pin (``<ref>.lock``), shared by threads and processes."""
+    lock = path.with_name(f".{path.name}.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a+b") as handle:
+        try:
+            import fcntl
+        except ImportError:  # no flock (Windows): each write is still atomic
+            yield
+            return
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
@@ -339,25 +358,18 @@ class ModelFileCache:
     def pin(self, repo: str, revision: str, sha: str, *, replace: bool = True) -> str:
         """Record ``revision`` -> ``sha`` and return the pin now in effect.
 
-        ``replace=False`` publishes only when no pin exists, atomically across processes, so an ordinary run never
-        overwrites a pin that another run (such as a refresh) published after this one resolved the revision.
+        ``replace=False`` publishes only when no pin exists, so an ordinary run never overwrites a pin that another
+        run (such as a refresh) published after this one resolved the revision. Both modes hold one lock per ref,
+        so the check and the atomic write cannot interleave with another writer; the file system needs no hard links.
         """
         path = self.repo_dir(repo) / "refs" / quote(revision, safe="")
-        if replace:
+        with _ref_lock(path):
+            if not replace:
+                current = self.pinned(repo, revision)
+                if current is not None:
+                    return current
             _atomic_write(path, sha.encode())
-            return sha
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
-        try:
-            with os.fdopen(fd, "wb") as out:
-                out.write(sha.encode())
-            try:
-                os.link(tmp_name, path)  # fails if another run published first
-            except FileExistsError:
-                return self.pinned(repo, revision) or sha
-            return sha
-        finally:
-            Path(tmp_name).unlink(missing_ok=True)
+        return sha
 
     def read(self, repo: str, sha: str, filename: str) -> tuple[str, Any]:
         """``("hit", parsed)``, ``("absent", None)`` (the commit has no such file) or ``("miss", None)``."""

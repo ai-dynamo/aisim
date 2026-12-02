@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import copy
 import email.utils
+import errno
 import io
 import json
+import os
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -633,10 +635,12 @@ class Sleeps(list):
         self.append(seconds)
 
 
-def http_error(status, retry_after=None, url="https://huggingface.co/x"):
+def http_error(status, retry_after=None, url="https://huggingface.co/x", error_code=None):
     headers = Message()
     if retry_after is not None:
         headers["Retry-After"] = str(retry_after)
+    if error_code is not None:
+        headers["X-Error-Code"] = error_code
     return urllib.error.HTTPError(url, status, "Too Many Requests" if status == 429 else "Error", headers, io.BytesIO())
 
 
@@ -732,7 +736,7 @@ def test_a_gated_model_error_explains_how_to_get_access():
 
 
 def test_a_missing_file_is_none_but_a_missing_repository_is_an_error():
-    network = FakeNetwork(http_error(404), http_error(404))
+    network = FakeNetwork(http_error(404, error_code="EntryNotFound"), http_error(404))
     transport = http(network)
     assert transport.read_file(MODEL, SHA_A, "hf_quant_config.json") is None
     with pytest.raises(hf.HuggingFaceHTTPError) as caught:
@@ -859,13 +863,21 @@ def test_a_failed_refresh_prefetch_keeps_the_previous_complete_pin(cache):
     assert cache.pinned(MODEL, "main") == SHA_B
 
 
-@pytest.mark.parametrize("error_code", ["RevisionNotFound", "RepoNotFound"])
+@pytest.mark.parametrize("error_code", ["RevisionNotFound", "RepoNotFound", None])
 def test_only_a_missing_entry_404_counts_as_an_absent_file(error_code):
-    error = http_error(404)
-    error.headers["X-Error-Code"] = error_code
+    # A 404 without the Hub's header (an intermediary, an unexpected answer) is an error, never absent metadata.
     with pytest.raises(hf.HuggingFaceHTTPError) as caught:
-        http(FakeNetwork(error)).read_file(MODEL, SHA_A, "hf_quant_config.json")
+        http(FakeNetwork(http_error(404, error_code=error_code))).read_file(MODEL, SHA_A, "hf_quant_config.json")
     assert caught.value.status == 404 and caught.value.error_code == error_code
-    missing = http_error(404)
-    missing.headers["X-Error-Code"] = "EntryNotFound"
+    missing = http_error(404, error_code="EntryNotFound")
     assert http(FakeNetwork(missing)).read_file(MODEL, SHA_A, "hf_quant_config.json") is None
+
+
+def test_pinning_works_on_a_file_system_without_hard_links(cache, monkeypatch):
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EPERM, "hard links not supported")
+
+    monkeypatch.setattr(os, "link", no_links)
+    files = hf.ModelFiles(MODEL, transport=FakeTransport(), cache=cache)
+    assert files.get("config.json")[0] == CONFIG
+    assert cache.pinned(MODEL, "main") == SHA_A
