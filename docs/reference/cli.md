@@ -252,9 +252,9 @@ precedence over the environment variable.
 
 The compiled timing model of a prediction (`timing_model.config.systems_paths` in the replay specification)
 keeps the request roots when a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, so
-construction applies the selection rules above. Unset roots become `[]` (or the `AICONFIGURATOR_SYSTEMS_PATH`
-root), a literal `default` stays `default`, and a relative root such as `./systems` is written as an absolute
-path, so a moved specification still names the original directory. A `default` written this way still selects
+construction applies the selection rules above. Unset roots become `[]` (or the roots set with
+`set_systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH`), a literal `default` stays `default`, and a relative root
+such as `./systems` is written as an absolute path, so a moved specification still names the original directory. A `default` written this way still selects
 the default operation data, not a source saved by `aisim init`. Without a pin, every root is expanded to a
 directory when the prediction is compiled, as before.
 
@@ -997,7 +997,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | Symptom | What to check | Example fix |
 |---|---|---|
 | `aisim: command not found` | The environment containing AISim must be active. | From the tutorial directory, run `source .venv/bin/activate`, then `python -m pip show aisim`. |
-| Installation reports an unsupported Python version | AISim requires Python 3.11–3.13. | Check `python3 --version` and create the environment with a supported interpreter. |
+| Installation reports an unsupported Python version | AISim requires Python 3.11–3.14. | Check `python3 --version` and create the environment with a supported interpreter. |
 | Configuration or trace file cannot be found | Check the path and the directory where you ran the command. | Run from the directory containing `prediction.yaml`, or use absolute paths. |
 | Output directory is not empty | The directory holds results, files AISim did not write, or diagnostics without a failed-run report. Leftovers from a failed run are reused automatically. | Add `--output-dir ./another-prediction`, or `--overwrite` to replace known outputs. |
 | Stack or config adapter is unavailable | Use the Python environment containing the selected integration. `router` and `planner` are Dynamo-owned sections. | Install a matched pair from the [installation guide](../getting-started/installation.md#optional-dynamo-integration) and use `--stack dynamo`. |

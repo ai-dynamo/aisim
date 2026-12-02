@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -168,13 +169,21 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
     assert seen == {64_000: True, 128_000: True}
 
 
+@pytest.mark.parametrize("environment_root", [False, True])
 @pytest.mark.parametrize("roots", [None, ["default"]])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_compiled_timing_keeps_request_roots_only_when_a_dataset_is_pinned(monkeypatch, roots, pinned):
+def test_compiled_timing_keeps_request_roots_only_when_a_dataset_is_pinned(
+    monkeypatch, tmp_path, roots, pinned, environment_root
+):
     import aisim_core.data.ensure as ensure
-    from aisim.sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
+    from aisim_core.sdk import perf_database
 
     monkeypatch.setattr(ensure, "pin_from_environment", lambda: object() if pinned else None)
+    monkeypatch.setattr(perf_database, "explicit_systems_paths", lambda: None)  # no set_systems_paths override
+    if environment_root:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    else:
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     engine = EnginePredictionConfig(
         model="Qwen/Qwen3-32B",
         hardware="h200_sxm",
@@ -184,10 +193,11 @@ def test_compiled_timing_keeps_request_roots_only_when_a_dataset_is_pinned(monke
     )
 
     payload = _worker_engine_args(engine, engine.workers.aggregated, "agg", transfer_bytes_per_token=None)
+    compiled = payload["timing_model"]["config"]["systems_paths"]
 
-    # A pinned dataset is resolved at construction, so compilation must not freeze the packaged default root.
-    # Without a pin both forms name the same data; consumers such as Dynamo replay keep reading expanded roots.
-    expected = list((request_systems_paths if pinned else resolve_systems_paths)(roots))
-    assert not pinned or (roots is None) == ("default" not in expected)  # the token survives only when pinned
-    assert payload["timing_model"]["config"]["systems_paths"] == expected
-    assert pinned or expected  # unpinned roots are never empty
+    if pinned:
+        # A pinned dataset is resolved at construction, so compilation keeps the request roots as literal values.
+        assert compiled == (["default"] if roots else [str(tmp_path)] if environment_root else [])
+    else:
+        # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
+        assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)
