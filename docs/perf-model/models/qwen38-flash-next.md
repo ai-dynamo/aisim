@@ -482,9 +482,12 @@ are resident.
 - `--linear-attn-verify-backend` and `--enable-linear-replayssm-spec` map to
   `linear_attention_verify_backend` and `linear_attention_replayssm_spec`,
   which select the [GDN verification](#gdn-verification) lane.
-- `--cuda-graph-backend-prefill` maps to `cuda_graph_backend_prefill`. Only
-  the breakable prefill graph is measured; `full` and `disabled` are priced
-  as breakable and labelled (see [Prefill host floor](#prefill-host-floor)).
+- `--cuda-graph-backend-prefill` maps to `cuda_graph_backend_prefill`. The
+  breakable prefill graph is measured, and the eager prefill (`disabled`) on
+  B200 TP1 only: B200 TP1 with `disabled` reads its eager row, and every other
+  deployment with `disabled` reads the breakable row, labelled. `full` is not
+  measured and reads the breakable row, labelled (see
+  [Prefill host floor](#prefill-host-floor)).
 - QSA verification is priced as `nextn + 1` decode tokens per request; its
   shared-KV verify kernel has no width channel.
 - Accuracy has not been measured.

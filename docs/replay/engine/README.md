@@ -356,7 +356,7 @@ prefill forward, as its `--cuda-graph-backend-prefill` server argument says:
 |---|---|---|
 | `breakable` | Graph segments replayed between eager kernels | The measured launch table |
 | `full` | One captured graph per token bucket | Not measured: priced as `breakable`, labelled |
-| `disabled` | Every kernel launched eagerly | A measured eager row; until one exists, priced as `breakable`, labelled |
+| `disabled` | Every kernel launched eagerly | The measured eager row (B200 TP1); any other deployment priced as `breakable`, labelled |
 | unset | Unknown | Priced as `breakable`, labelled |
 
 ```yaml
