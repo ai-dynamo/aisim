@@ -38,6 +38,7 @@ from .afd_parallel import (
 from .config import ENGINE_MODEL_CONTROL_FIELDS, SmartSearchConfig
 from .kv_estimate import NoPerfDatabase, resolve_backend_version
 from .model_hw import (
+    FixedCapacityResolver,
     NoViableParallelConfig,
     _profile_parallel_configs,
     parallel_configs_for,
@@ -421,6 +422,7 @@ def _heterogeneous_disagg_configs(
     backend: str,
     max_seq_len: int | None,
     candidate_configs: list[DisaggParallelConfig] | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[DisaggParallelConfig]:
     """Enumerate each P/D role against its own hardware, then apply the shared budget."""
     role_hardware = {role: search_space.hardware_sku_for(role) for role in ("prefill", "decode")}
@@ -447,6 +449,7 @@ def _heterogeneous_disagg_configs(
                 gpu_budget=search_space.gpu_budget,
                 deployment_mode="agg",
                 worker_type=role,
+                **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
                 backend=backend,
                 backend_version=backend_version,
                 min_gpu_budget=None,
@@ -486,7 +489,9 @@ def _heterogeneous_disagg_configs(
     return configs
 
 
-def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len, candidate_configs):
+def _legal_parallel_configs(
+    search_space, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver=None
+):
     if deployment_mode == "disagg" and (
         search_space.hardware_sku_for("prefill") != search_space.hardware_sku_for("decode")
         or search_space.systems_paths_for("prefill") != search_space.systems_paths_for("decode")
@@ -496,6 +501,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
             backend=backend,
             max_seq_len=max_seq_len,
             candidate_configs=candidate_configs,
+            fixed_capacity_resolver=fixed_capacity_resolver,
         )
     role = "agg" if deployment_mode == "agg" else "prefill"
     return parallel_configs_for(
@@ -509,6 +515,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        **({"fixed_capacity_resolver": fixed_capacity_resolver} if fixed_capacity_resolver else {}),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role),
         **({"fpm_profile": search_space.fpm_profile} if search_space.fpm_profile is not None else {}),
@@ -750,6 +757,7 @@ def enumerate_branches(
     *,
     max_seq_len: int | None = None,
     runner_capabilities: RunnerCapabilities | None = None,
+    fixed_capacity_resolver: FixedCapacityResolver | None = None,
 ) -> list[BranchSpace]:
     """One :class:`BranchSpace` per ``deployment_mode``. Within each, ``backend`` is a
     searched knob: the parallel-config domain is the **union** of every configured
@@ -837,7 +845,9 @@ def enumerate_branches(
             ):
                 continue
             try:
-                legal = _legal_parallel_configs(ss, deployment_mode, backend, max_seq_len, candidate_configs)
+                legal = _legal_parallel_configs(
+                    ss, deployment_mode, backend, max_seq_len, candidate_configs, fixed_capacity_resolver
+                )
             except (NoPerfDatabase, NoViableParallelConfig):
                 continue  # backend unusable for this mode -> drop it from the search
             legal = [
@@ -872,7 +882,9 @@ def enumerate_branches(
                         if not candidates:
                             continue
                         probe_space = ss.model_copy(update={"gpu_budget": max(c.total_gpus for c in candidates)})
-                        legal = _legal_parallel_configs(probe_space, deployment_mode, backend, max_seq_len, candidates)
+                        legal = _legal_parallel_configs(
+                            probe_space, deployment_mode, backend, max_seq_len, candidates, fixed_capacity_resolver
+                        )
                     except (NoPerfDatabase, NoViableParallelConfig):
                         continue
                     over_budget.extend(

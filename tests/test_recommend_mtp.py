@@ -10,10 +10,127 @@ from aisim import EngineReplayRunnerFactory
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.engine import MtpDepthSearch
 from aisim.predict import run_prediction
-from aisim.recommend import run_recommendation
+from aisim.recommend import _state_capacity_resolver, recommendation_to_sweeper, run_recommendation
+from aisim.sweeper.model_hw import NoViableParallelConfig
+from aisim.sweeper.parallel_enum import ParallelShape
 from aisim.sweeper.result import CandidateStatus
+from aisim.sweeper.search_space import enumerate_branches
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
+
+
+def _kimi_recommendation(*, mode="aggregated", blocks=64, context=8192):
+    worker = {
+        "parallelism": {
+            "preset": [
+                {"replicas": 1, "tensor": tp, "pipeline": 1, "attention_data": 1, "moe_tensor": tp, "moe_expert": 1}
+                for tp in (4, 8)
+            ]
+        },
+        "scheduler": {"max_batched_tokens": 128, "max_sequences": 1},
+        "kv_cache": {"block_size": 64, "capacity": {"type": "fixed", "blocks": blocks}, "state_cache": {}},
+    }
+    return CoreRecommendationConfig.model_validate(
+        {
+            "engine": {
+                "model": "moonshotai/Kimi-K3",
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.32.0",
+                "mode": mode,
+                "context_length": context,
+                "estimation_mode": "op_level",
+                "database_mode": "SOL",
+                "speculation": {"kind": "mtp", "depth": {"choices": [0, 1]}, "acceptance_rates": [1.0]},
+                "workers": dict.fromkeys(("aggregated",) if mode == "aggregated" else ("prefill", "decode"), worker),
+                **(
+                    {"kv_transfer": {"bytes_per_token": "auto", "bandwidth_gb_per_second": 50}}
+                    if mode != "aggregated"
+                    else {}
+                ),
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 8, "output_tokens": 4},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 2},
+            },
+            "optimization": {"target": "throughput", "constraints": {"max_candidate_gpus": 16}},
+            "optimizer": {"algorithm": "random", "max_trials": 8, "parallelism": 1, "seed": 42},
+        }
+    )
+
+
+def test_inferred_state_pages_survive_recommendation_pruning_and_replay():
+    # Requested geometry holds only 4096 tokens. Prediction resolves TP4/TP8
+    # pages to 1472/768 tokens, with three state pages reserved on each rank.
+    config = CoreRecommendationConfig.model_validate_json(_kimi_recommendation().model_dump_json())
+    factory = EngineReplayRunnerFactory(determinism="canonical_v1")
+    result = run_recommendation(config, stack="engine", runner_factory=factory, show_progress=False)
+    pairs = set()
+    for candidate in result.candidates:
+        depth = candidate.config["mtp_depth"]
+        tp = candidate.config["tp"]
+        pairs.add((depth, tp))
+        if depth:
+            # K3's DSPARK graph intentionally rejects explicit MTP. Retaining
+            # topology candidates must preserve that separate native failure.
+            assert candidate.status == CandidateStatus.FAILED
+            assert "Explicit MTP modeling is unsupported for KimiK3" in candidate.reason
+            continue
+        assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+        saved = CorePredictionConfig.model_validate(candidate.prediction_config)
+        assert saved.engine.workers.aggregated.parallelism.tensor == tp
+        direct = run_prediction(saved, stack="engine", runner_factory=factory)
+        assert direct.summary["total_output_tokens"] == 8
+        for key in ("total_output_tokens", "output_throughput_tok_s", "mean_output_token_throughput_per_user"):
+            assert candidate.metrics[key] == direct.summary[key]
+    assert pairs == {(depth, tp) for depth in (0, 1) for tp in (4, 8)}
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_inferred_state_capacity_is_rank_local_and_rejects_insufficient_pools(mode):
+    config = _kimi_recommendation(mode=mode, blocks=8)
+    smart = recommendation_to_sweeper(config)
+    resolver = _state_capacity_resolver(config, smart)
+    roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+    for role in roles:
+        # Independent expected geometry from K3's TP8 sizing contract: five
+        # remaining 768-token pages, rather than eight requested 64-token pages.
+        assert resolver("vllm", role, ParallelShape(tp=8, dp=1, moe_tp=8, moe_ep=1)) == 5 * 768
+    # Even the larger TP4 pages have only 5*1472=7360 tokens, below 8192.
+    with pytest.raises(NoViableParallelConfig):
+        enumerate_branches(smart, max_seq_len=8192, fixed_capacity_resolver=resolver)
+
+
+@pytest.mark.parametrize("heterogeneous", [False, True])
+def test_inferred_state_capacity_reaches_both_disaggregated_roles(heterogeneous):
+    raw = _kimi_recommendation(mode="disaggregated").model_dump(mode="json")
+    if heterogeneous:
+        raw["engine"]["workers"]["prefill"]["hardware"] = "gb200"
+    config = CoreRecommendationConfig.model_validate(raw)
+    smart = recommendation_to_sweeper(config)
+    branches = enumerate_branches(
+        smart, max_seq_len=8192, fixed_capacity_resolver=_state_capacity_resolver(config, smart)
+    )
+    assert len(branches) == 1
+    assert {(c.prefill.shape.tp, c.decode.shape.tp) for c in branches[0].parallel_configs} == {
+        (p, d) for p in (4, 8) for d in (4, 8)
+    }
+
+
+@pytest.mark.parametrize("depths, expected_tokens", [([0, 1], 3584), ([1], 3072)])
+def test_explicit_state_capacity_reserves_working_and_speculative_pages(depths, expected_tokens):
+    raw = _kimi_recommendation().model_dump(mode="json")
+    raw["engine"]["speculation"]["depth"]["choices"] = depths
+    raw["engine"]["workers"]["aggregated"]["kv_cache"].update(
+        bytes_per_token=8, state_cache={"bytes_per_request": 4096}
+    )
+    config = CoreRecommendationConfig.model_validate(raw)
+    smart = recommendation_to_sweeper(config)
+    resolver = _state_capacity_resolver(config, smart)
+    # 4096 state bytes take eight 64-token pages. Depth one reserves another
+    # eight scratch pages; the mixed search must retain depth zero's capacity.
+    assert resolver("vllm", "aggregated", ParallelShape(tp=8, dp=1, moe_tp=8, moe_ep=1)) == expected_tokens
 
 
 def test_depth_curve_is_conditional_and_excludes_bonus():
@@ -35,7 +152,7 @@ def test_mtp_search_replays_each_saved_depth_and_topology(hybrid, tmp_path):
             "model": "Qwen/Qwen3-8B",
             "hardware": "h200_sxm",
             "backend": "vllm",
-            "backend_version": "0.24.0",
+            "backend_version": "0.32.0",
             "mode": "aggregated",
             "context_length": 128,
             "estimation_mode": "op_level",

@@ -8,6 +8,7 @@ from aisim import EngineReplayRunnerFactory
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.predict import run_prediction
 from aisim.recommend import run_recommendation
+from aisim.sweeper.forward_pass_estimator import resolve_systems_paths
 from aisim.sweeper.result import CandidateStatus
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
@@ -19,6 +20,7 @@ def config():
         "engine": {
             "model": "Qwen/Qwen3-30B-A3B",
             "hardware": "h200_sxm",
+            "systems_paths": list(resolve_systems_paths(None)),
             "backend": {"choices": ["vllm", "sglang"]},
             "context_length": 256,
             "mode": "aggregated",
@@ -91,7 +93,7 @@ def test_interval_candidates_replay_only_on_matching_aggregate_dp(config, algori
 
 def test_mtp_depth_and_interval_are_independent_on_dp2(config):
     engine = config["engine"]
-    engine.update(backend="vllm", backend_version="0.24.0", database_mode="SOL", estimation_mode="op_level")
+    engine.update(backend="vllm", backend_version="0.32.0", database_mode="SOL", estimation_mode="op_level")
     engine["speculation"] = {"kind": "mtp", "depth": {"choices": [0, 1]}, "acceptance_rates": [0.75]}
     worker = engine["workers"]["aggregated"]
     worker["parallelism"] = {
