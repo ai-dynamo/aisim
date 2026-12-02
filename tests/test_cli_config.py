@@ -828,6 +828,21 @@ def test_prediction_accepts_sglang_admission_controls_on_prefill_but_not_decode(
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+@pytest.mark.parametrize("field", list(_ADMISSION_CONTROLS))
+def test_prediction_rejects_sglang_admission_delays_with_pipeline_parallelism(field) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {
+        "prefill": {"parallelism": {"pipeline": 2}, "scheduler": {field: _ADMISSION_CONTROLS[field]}},
+        "decode": {},
+    }
+    if field == "prefill_max_requests":
+        CorePredictionConfig.model_validate({"engine": engine})
+        return
+    with pytest.raises(ValidationError, match=f"workers.prefill.scheduler.{field} is not supported with pipeline"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_sglang_prefill_delayer_requires_one_attention_dp_rank() -> None:
     engine = _engine()
     engine["backend"] = "sglang"

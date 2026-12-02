@@ -2341,6 +2341,15 @@ impl EngineConfig {
                     ),
                 "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are unsupported for AFD"
             );
+            // SGLang refuses `--min-free-slots-delay` with pipeline parallelism
+            // (`validation_hook.py:165-169`), and pipeline parallelism turns
+            // off the overlap schedule the delayer asserts (`prefill_delayer.py:140-142`).
+            ensure!(
+                self.pipeline_fill_passes == 0.0
+                    || (self.sglang.min_free_slots_delay.is_none()
+                        && self.sglang.prefill_delayer.is_none()),
+                "sglang.min_free_slots_delay and sglang.prefill_delayer are not supported with pipeline parallelism"
+            );
         }
         if self.sglang.overlap_output_release.is_some() {
             ensure!(
@@ -4922,6 +4931,20 @@ mod tests {
                 ..EngineConfig::for_backend(Backend::Sglang)
             };
             prefill.validate().unwrap();
+            // Only `prefill_max_requests` runs with pipeline parallelism.
+            let pipelined = EngineConfig {
+                pipeline_fill_passes: 1.0,
+                ..prefill
+            };
+            if controls.prefill_max_requests.is_some() {
+                pipelined.validate().unwrap();
+            } else {
+                let error = pipelined.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains("are not supported with pipeline parallelism"),
+                    "{error}"
+                );
+            }
         }
     }
 
