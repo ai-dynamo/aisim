@@ -979,6 +979,9 @@ class ConditionalBranchSampler:
             arm_order.append(index)
             if index not in self._fixed_arms:
                 active.append(index)
+        # If a random arm finds only duplicates, try each other eligible arm once
+        # before returning an empty batch to the search driver.
+        fallback_order = list(dict.fromkeys(index for index in active if index not in arm_order))
         if arm_order:
             self._cursor = (arm_order[-1] + 1) % size
         counts = [arm_order.count(index) for index in range(len(self._samplers))]
@@ -987,7 +990,12 @@ class ConditionalBranchSampler:
             for index, sampler in enumerate(self._samplers)
         ]
         suggestions: list[Suggestion] = []
-        for arm_index in arm_order:
+        for position, arm_index in enumerate(arm_order + fallback_order):
+            if position >= len(arm_order):
+                if suggestions:
+                    break
+                self._cursor = (arm_index + 1) % size
+                batches[arm_index] = iter(self._samplers[arm_index].suggest(1))
             inner = next(batches[arm_index], None)
             if inner is None:
                 continue

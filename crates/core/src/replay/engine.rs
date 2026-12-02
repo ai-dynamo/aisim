@@ -609,6 +609,13 @@ impl ReplayEngineConfig {
                     };
                     let prefill_identity = identity(&prefill_role)?;
                     let decode_identity = identity(&decode_role)?;
+                    for (labels, peer) in [
+                        (&prefill_identity[0], &decode_identity[1]),
+                        (&decode_identity[0], &prefill_identity[1]),
+                    ] {
+                        peer.check_declared_model(labels.model.as_deref())
+                            .map_err(|error| ReplayError::InvalidSpec(error.to_string()))?;
+                    }
                     for (prefill, decode) in prefill_identity.iter().zip(&decode_identity) {
                         if let Some((field, p, d)) = prefill.mismatch(decode) {
                             return Err(ReplayError::InvalidSpec(format!(

@@ -1441,12 +1441,27 @@ def test_runtime_memory_records_the_vllm_version_of_its_evidence(runtime_profile
 
 
 def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
+    from jsonschema import Draft202012Validator
+
     from aisim import _runtime
+    from aisim_core.fpm_profile import FpmRuntimeMemoryProfile
 
     assert "model_dtype" not in _saved_runtime_memory(runtime_profile)
-    observed = _with_evidence(runtime_profile, model_dtype="torch.bfloat16")
-    assert _saved_runtime_memory(observed)["model_dtype"] == "torch.bfloat16"
-    for profile, expected in ((runtime_profile, None), (observed, "torch.bfloat16")):
+    schema = Draft202012Validator(FpmRuntimeMemoryProfile.model_json_schema())
+    raw_memory = _saved_runtime_memory(runtime_profile)
+    assert schema.is_valid(raw_memory)
+    for value in (None, " TORCH.BF16 ", "\u0085fp64\u202f", "double", "torch.bfloat16"):
+        assert schema.is_valid({**raw_memory, "model_dtype": value})
+    for value in ("auto", "unknown", "float7", "\x1cBF16\x1c"):
+        assert not schema.is_valid({**raw_memory, "model_dtype": value})
+    control = _with_evidence(runtime_profile, model_dtype="\x1cBF16\x1c")
+    with pytest.raises(ValueError, match="unsupported initialized model_dtype"):
+        load_fpm_profile(control)
+    with pytest.raises(ValueError, match="unsupported initialized model_dtype"):
+        _normalize(_request(control))
+    observed = _with_evidence(runtime_profile, model_dtype=" TORCH.BF16 ")
+    assert _saved_runtime_memory(observed)["model_dtype"] == " TORCH.BF16 "
+    for profile, expected in ((runtime_profile, None), (observed, " TORCH.BF16 ")):
         normalized = _normalize(_request(profile))["fpm_profile"]
         memory = normalized["deployments"][0]["resources"]["runtime_memory"]
         assert ("model_dtype" in memory, memory.get("model_dtype")) == (expected is not None, expected)

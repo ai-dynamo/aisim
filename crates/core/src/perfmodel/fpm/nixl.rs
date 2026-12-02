@@ -99,7 +99,16 @@ fn bracketed_note(text: &str) -> bool {
         .split(|c: char| c == ',' || c.is_whitespace())
         .next()
         .unwrap_or_default();
+    let (mantissa, exponent) = first.split_once(['e', 'E']).unwrap_or((first, ""));
+    let numeric = mantissa.bytes().any(|c| c.is_ascii_digit())
+        && mantissa.parse::<f64>().is_ok()
+        && exponent
+            .strip_prefix(['+', '-'])
+            .unwrap_or(exponent)
+            .bytes()
+            .all(|c| c.is_ascii_digit());
     !first.is_empty()
+        && !numeric
         && !first.starts_with(['"', '[', '{', '}'])
         && !matches!(first, "NaN" | "Infinity" | "-Infinity")
         && !label.contains(['\r', '\n'])
@@ -346,6 +355,7 @@ impl TransferMetadata {
         } else {
             registered.and_then(registry::Registration::decoder)
         };
+        top.validate_text_config(model)?;
         let text = top.text_config(
             model,
             source["launch"]["model_config"].is_object(),
@@ -448,7 +458,11 @@ impl TransferMetadata {
         Ok(facts)
     }
 
-    fn possible_mismatch(&self, other: &Self) -> Option<(&'static str, String, String)> {
+    fn possible_mismatch(
+        &self,
+        other: &Self,
+        check_head_size: bool,
+    ) -> Option<(&'static str, String, String)> {
         let fields = |m: &Self| {
             [
                 (
@@ -472,7 +486,8 @@ impl TransferMetadata {
             .into_iter()
             .zip(fields(other))
             .find_map(|((name, a, left), (_, b, right))| {
-                if left.is_none() && right.is_none() {
+                if (left.is_none() && right.is_none()) || (name == "head_size" && !check_head_size)
+                {
                     return None;
                 }
                 let left = a.map(|n| BTreeSet::from([n])).or(left)?;
@@ -1323,6 +1338,7 @@ impl Worker {
         };
         // An unidentified historical peer could use a layer-outer layout and hash its first backend.
         if !self.unphased_backend_sets.is_empty()
+            && self.backend_name_source != Some(BackendNameSource::Declared)
             && layout::possible_gpu(self) & layout::LAYER_FIRST != 0
         {
             if let Some(first) = &self.first_backend_names {
@@ -2048,7 +2064,10 @@ impl NixlIdentity {
                 }
             }
         }
-        if let Some(workers) = entry["worker_observations"].as_array() {
+        if let Some(workers) = entry.get("worker_observations") {
+            let workers = workers.as_array().ok_or_else(|| {
+                AicError::InvalidEngineConfig("grouped worker_observations must be an array".into())
+            })?;
             for worker in workers {
                 // New snapshots spell unavailable optional fields as null or an empty name list.
                 // A missing key means a stored observation was lost.
@@ -3296,8 +3315,28 @@ impl NixlIdentity {
         Ok(())
     }
 
+    fn checks_handshake(&self, decode: &Self, mode: TransferMode) -> bool {
+        match mode {
+            TransferMode::Push => {
+                self.metadata.enforce_handshake_compat != Some(false)
+                    || decode.metadata.enforce_handshake_compat != Some(false)
+            }
+            TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
+        }
+    }
+
     pub fn mismatch(&self, decode: &Self) -> Option<(&'static str, String, String)> {
-        if let Some(field) = self.metadata.possible_mismatch(&decode.metadata) {
+        let mode = self
+            .metadata
+            .transfer_mode
+            .or(decode.metadata.transfer_mode);
+        // The converter's global head size is a hash field. The actual registered rank
+        // dimensions can differ from it and are checked below even with the hash disabled.
+        let check_head_size = mode.is_none_or(|m| self.checks_handshake(decode, m));
+        if let Some(field) = self
+            .metadata
+            .possible_mismatch(&decode.metadata, check_head_size)
+        {
             return Some(field);
         }
         if let (Some(a), Some(b)) = (self.metadata.transfer_mode, decode.metadata.transfer_mode)
@@ -3316,6 +3355,7 @@ impl NixlIdentity {
             .metadata
             .model_heads
             .mismatch(&decode.metadata.model_heads)
+            .filter(|(field, _, _)| *field != "head_size" || check_head_size)
         {
             return Some(difference);
         }
@@ -3428,10 +3468,6 @@ impl NixlIdentity {
                 return Some((field, a.clone(), b.clone()));
             }
         }
-        let mode = self
-            .metadata
-            .transfer_mode
-            .or(decode.metadata.transfer_mode);
         if mode != Some(TransferMode::Push) {
             return self.worker_mismatch(decode, mode, layout::ALL);
         }
@@ -3578,13 +3614,7 @@ impl NixlIdentity {
         }
         // Push receives on prefill and also handshakes on decode before sending
         // its registration. Pull receives on decode and always hashes the first backend.
-        let checked = mode.filter(|m| match m {
-            TransferMode::Push => {
-                self.metadata.enforce_handshake_compat != Some(false)
-                    || decode.metadata.enforce_handshake_compat != Some(false)
-            }
-            TransferMode::Pull => decode.metadata.enforce_handshake_compat != Some(false),
-        });
+        let checked = mode.filter(|&m| self.checks_handshake(decode, m));
         if checked.is_some() {
             for (field, left, right) in [
                 (
@@ -4151,6 +4181,74 @@ mod tests {
                 .0,
             "attention_backend"
         );
+    }
+
+    #[test]
+    fn declared_backends_on_an_anonymous_packed_push_worker_preserve_the_full_set() {
+        let identity = |phase, names: Value, layout: Option<&str>, compact| {
+            let mut row = json!({"kind":"worker","phase":phase,"runtime":{"version":"0.33.0"},"attention_backend":names,
+                "resolved_config":{"kv_transfer_config":{"kv_connector":"NixlPushConnector","kv_buffer_device":"cuda"}}});
+            if let Some(name) = layout {
+                row["cache"]["kv_cache_layout"] = json!(name);
+            }
+            let doc = if compact {
+                json!({"worker_observations":NixlIdentity::compact_workers(&[row],None).unwrap()})
+            } else {
+                json!({"artifacts":[{"evidence":row}]})
+            };
+            let mut identity =
+                NixlIdentity::observed(None, &doc.to_string(), None, Some(1), None).unwrap();
+            identity
+                .select(phase, None, None, Some("0.33.0"), None, false)
+                .unwrap();
+            identity
+        };
+        for compact in [false, true] {
+            let peer = identity("decode", json!(["A", "B"]), None, compact);
+            for (layout, conflict) in [(Some("BLHNC"), true), (Some("LBNHC"), false), (None, false)]
+            {
+                let sender = identity("prefill", json!(["A"]), layout, compact);
+                assert_eq!(
+                    sender.mismatch(&peer).is_some(),
+                    conflict,
+                    "{layout:?} {compact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_pull_hash_uses_the_registered_qwen2_width() {
+        let identity = |phase, head_size, enforce| {
+            let config = json!({"model_config":{"model":"org/Q","model_impl":"vllm","use_mla":false,
+                "hf_config":{"architectures":["Qwen2ForCausalLM"],"model_type":"qwen2","hidden_size":512,"num_attention_heads":8,"num_key_value_heads":8},
+                "model_arch_config":{"head_size":head_size,"total_num_kv_heads":8}},
+                "kv_transfer_config":{"kv_connector":"NixlConnector","kv_connector_extra_config":{"enforce_handshake_compat":enforce}}});
+            let row = json!({"kind":"worker","phase":phase,"runtime":{"version":"0.33.0"},"resolved_config":config});
+            let mut identity = NixlIdentity::observed(
+                None,
+                &json!({"artifacts":[{"evidence":row}]}).to_string(),
+                None,
+                Some(1),
+                Some("Qwen2ForCausalLM"),
+            )
+            .unwrap();
+            identity
+                .select(phase, None, None, Some("0.33.0"), None, false)
+                .unwrap();
+            identity
+        };
+        let sender = identity("prefill", 64, true);
+        for (width, enforce, conflict) in
+            [(64, true, false), (128, true, true), (128, false, false)]
+        {
+            assert_eq!(
+                sender
+                    .mismatch(&identity("decode", width, enforce))
+                    .is_some(),
+                conflict
+            );
+        }
     }
 
     #[test]
@@ -5815,6 +5913,45 @@ mod tests {
                 .head_size,
             Some(64)
         );
+    }
+
+    #[test]
+    fn checkpoint_requires_an_unambiguous_text_child_or_the_recorded_selection() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let child = json!({"model_type":"qwen2", "hidden_size":512, "num_attention_heads":8});
+        for keys in [
+            vec!["decoder"],
+            vec!["text_config"],
+            vec!["text_config", "decoder"],
+        ] {
+            let mut config = json!({"model_type":"qwen2"});
+            for key in &keys {
+                config[*key] = child.clone();
+            }
+            let bytes = config.to_string();
+            std::fs::write(&path, &bytes).unwrap();
+            let source = json!({"launch":{"model_config":{"path":path,"sha256":format!("{:x}",Sha256::digest(bytes.as_bytes()))}}});
+            for capture in [true, false] {
+                let mut settings =
+                    json!({"model_config":{"hf_overrides":{},"trust_remote_code":false}});
+                if capture {
+                    settings["model_config"]["hf_text_config"] = child.clone();
+                }
+                let result = TransferMetadata::configured(
+                    &settings,
+                    Some(false),
+                    Some("Qwen2ForCausalLM"),
+                    &source,
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    capture || keys.len() == 1,
+                    "{keys:?} {capture}"
+                );
+            }
+        }
     }
 
     #[test]

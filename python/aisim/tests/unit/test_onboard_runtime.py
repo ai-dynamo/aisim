@@ -2126,6 +2126,9 @@ def test_structured_provenance_rejects_duplicates_before_dispatch(bad):
         "[true]",
         "[1] trailing",
         "[1,] operator",
+        "[01, null]",
+        "[-01, null]",
+        '{"schema_version":"aisimulate-onboarding-runtime-probe/v2","extra":1e400}',
         "[true, interrupted] notes",
         "[NaN, null]",
         "[Infinity, null]",
@@ -2138,6 +2141,12 @@ def test_structured_provenance_rejects_duplicates_before_dispatch(bad):
             _parse_runtime_provenance(text)
         with pytest.raises(ValueError):
             _runtime.GroupedPdObservation("prefill", (text, None, "auto"))
+
+
+def test_structured_receipt_accepts_representable_json_float():
+    from aisim.support.runtime import _parse_runtime_provenance
+
+    assert _parse_runtime_provenance('{"extra":1e300}') == {"extra": 1e300}
 
 
 def test_checkpoint_preserves_and_replaces_a_bracketed_operator_note(tmp_path, capsys):

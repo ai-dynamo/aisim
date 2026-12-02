@@ -1796,6 +1796,23 @@ pub(super) fn packed_members_conflict(
             ) else {
                 return false;
             };
+            if source == LAYER_FIRST
+                && dest == LAYER_FIRST
+                && let (Some(remote), Some(local)) = (p_pages, d_pages)
+                && let (Some(remote_tokens), Some(local_tokens)) =
+                    (remote.block_tokens, local.block_tokens)
+                && (remote_tokens == 0
+                    || local_tokens == 0
+                    || !local_tokens.is_multiple_of(remote_tokens)
+                    || local.region_widths.iter().any(|(name, width)| {
+                        remote
+                            .region_widths
+                            .get(name)
+                            .is_some_and(|&sent| width / (local_tokens / remote_tokens) != sent)
+                    }))
+            {
+                continue;
+            }
             if sender == receiver {
                 return false;
             }
@@ -2146,6 +2163,31 @@ pub(super) fn from_strides(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn layer_first_mla_compares_matching_registered_regions_by_name() {
+        let worker = |a, b| Worker {
+            host_buffer: Some(false),
+            use_mla: Some(true),
+            gpu_cache_layout: Layouts::named("LBNHC"),
+            gpu_mla_pages: Some(MlaPages {
+                block_tokens: Some(16),
+                region_widths: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sender = worker(64, 32);
+        for push in [false, true] {
+            assert!(!packed_members_conflict(&sender, &sender, (ALL, ALL), push));
+            assert!(packed_members_conflict(
+                &sender,
+                &worker(32, 64),
+                (ALL, ALL),
+                push
+            ));
+        }
+    }
 
     #[test]
     fn split_mla_regions_use_the_receiver_to_sender_physical_block_ratio() {

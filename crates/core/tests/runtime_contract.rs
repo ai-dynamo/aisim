@@ -1293,6 +1293,36 @@ fn grouped_prefill_and_destination_report_their_byte_footprints_through_the_publ
 }
 
 #[test]
+fn grouped_transfer_rejects_an_unrepresentable_receiving_duration() {
+    for (source, receiver, valid) in [
+        (1.0, Some(1e-310), false),
+        (1.0, Some(1.0), true),
+        (1.0, Some(0.0), true),
+        (1.0, None, true),
+        (0.0, Some(1e-310), true),
+    ] {
+        let mut spec = disaggregated_grouped_spec(vec![request("one-token", 0.0, 1, 1)]);
+        let mut decode = spec.engine["rank"].clone();
+        decode["kv_transfer_bandwidth"] = receiver.into();
+        spec.engine["decode"] = serde_json::json!({"rank":decode});
+        spec.engine["rank"]["kv_transfer_bandwidth"] = source.into();
+        let result = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .run();
+        if valid {
+            assert_eq!(result.unwrap().request_counts.completed_requests, 1);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unrepresentable transfer duration")
+            );
+        }
+    }
+}
+
+#[test]
 fn grouped_pd_rejects_unequal_tensor_parallel_sizes() {
     // Each role can inherit the shared TP size or supply its own descriptor.
     for role in ["prefill", "decode"] {
@@ -1501,6 +1531,19 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             if name == "decode" {
                 match case {
                     "unknown_model" => config["model"] = "unknown".into(),
+                    "peer_observed_model" | "peer_observed_match" => {
+                        config["model"] = "unknown".into();
+                        let model = if case == "peer_observed_match" {
+                            "org/Model"
+                        } else {
+                            "org/Other"
+                        };
+                        row["resources"]["runtime_memory"]["provenance"] = json!({
+                            "runtime_settings":{"model_config":{"model":model}}
+                        })
+                        .to_string()
+                        .into();
+                    }
                     "different_model" => config["model"] = "org/Other".into(),
                     "string_max_model_len" | "zero_max_model_len" | "null_max_model_len" => {
                         row["resources"]["runtime_memory"]["max_model_len"] = match case {
@@ -1549,7 +1592,8 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                 }
             }
             if !matches!(case, "single_dcp" | "unknown_model" | "different_model") {
-                config["fpm_profile"] = json!({"model":"org/Model", "deployments":[other, row]});
+                config["fpm_profile"] =
+                    json!({"model":config["model"], "deployments":[other, row]});
             }
             if name == "decode" {
                 config = match case {
@@ -1588,6 +1632,7 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             "dtype_alias",
             "single_dcp",
             "unknown_model",
+            "peer_observed_match",
             "absent_backend",
             "empty_config",
             "omitted_config",
@@ -1601,6 +1646,15 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
                 "{provider}/{case}"
             );
         }
+        let peer_error = run(provider, "peer_observed_model")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            peer_error.contains(
+                "grouped timing model (org/Model) must match the observed model (org/Other)"
+            ),
+            "{peer_error}"
+        );
         for case in [
             "array_config",
             "string_config",
@@ -1623,7 +1677,7 @@ fn injected_grouped_replay_checks_the_selected_canonical_timing_identity() {
             let error = run(provider, case).unwrap_err().to_string();
             assert!(
                 error.contains(if case == "different_model" {
-                    "model"
+                    "require matching model (org/Model and org/Other)"
                 } else {
                     "max_model_len must be a positive integer"
                 }),

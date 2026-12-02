@@ -373,7 +373,7 @@ def _profile_parallel_configs(
     validate_transfer: bool = True,
     require_pinned_pairs: bool = False,
     filter_warm_aggregate: bool = False,
-    skip_missing_transfer=False,
+    skip_transfer_errors: tuple[type[ValueError], ...] = (),
     validate_grouped_role=None,
     replica_counts: Callable[[str, ParallelShape, int, int | None], Sequence[int]] | None = None,
 ):
@@ -554,7 +554,7 @@ def _profile_parallel_configs(
                     # SearchSpace already validated as a skippable P/D pair.
                     grouped_pd_transfer_geometry(prefill, backend_version=backend_version)
             except GroupedTransferUnsupported as error:
-                if require_pinned_pairs or not skip_missing_transfer:
+                if require_pinned_pairs or not isinstance(error, skip_transfer_errors):
                     raise
                 transfer_error = transfer_error or error
                 requirements[str(error)] = None

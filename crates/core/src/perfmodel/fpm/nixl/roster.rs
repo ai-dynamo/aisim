@@ -906,7 +906,16 @@ fn check_tensor_blocks(
                 let states = super::positive(states).ok_or_else(capacity_conflict)?;
                 let kernel = super::positive(&view["kernel_block_size_tokens"])
                     .ok_or_else(capacity_conflict)?;
-                if !kernel_states_match(&spec["tokens_per_state"], kernel, states) {
+                if !kernel_states_match(&spec["tokens_per_state"], kernel, states)
+                    || (heads == 1
+                        && view["kernel_block_stride"]
+                            .as_u64()
+                            .is_some_and(|stride| stride > 0)
+                        && view["stride_bytes"][1]
+                            .as_u64()
+                            .and_then(|stride| stride.checked_mul(states))
+                            != view["stride_bytes"][0].as_u64())
+                {
                     return Err(capacity_conflict());
                 }
             }
@@ -2593,6 +2602,12 @@ pub(super) fn validate_source(
         ))
     };
     let worker_pools: BTreeSet<_> = workers.iter().map(|r| pool(r)).collect::<Result<_, _>>()?;
+    // Every full captured pool must have all TP ranks, even when the total DP width
+    // was omitted. validate() already proves every coordinate is distinct and in range.
+    if tp.is_some_and(|tp| tp.checked_mul(worker_pools.len() as u64) != Some(workers.len() as u64))
+    {
+        return Err(invalid());
+    }
     let mut schedulers = BTreeSet::new();
     for row in files
         .iter()

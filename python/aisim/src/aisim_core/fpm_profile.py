@@ -11,6 +11,7 @@ bytes or a runtime cache allocation. Provenance records how values were obtained
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -21,6 +22,21 @@ from . import quantization
 _PositiveInt = Annotated[int, Field(gt=0)]
 _Bytes = Annotated[int, Field(ge=0, le=2**53)]
 _Nonempty = Annotated[str, Field(min_length=1, pattern=r"\S")]
+# Unicode White_Space used by Rust str::trim (Python str.strip also accepts U+001C through U+001F).
+_DTYPE_SPACE = "\t\n\v\f\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
+_DTYPE_NAMES = ("float16", "half", "fp16", "bfloat16", "bf16", "float32", "float", "fp32", "float64", "double", "fp64")
+
+
+def _dtype_schema_pattern() -> str:
+    # JSON Schema patterns must express the case alternatives without Python's inline regex flags.
+    def ascii_name(name: str) -> str:
+        return "".join(f"[{c}{c.upper()}]" if c.isalpha() else re.escape(c) for c in name)
+
+    padding = "[" + "".join(rf"\u{ord(c):04x}" for c in _DTYPE_SPACE) + "]*"
+    names = "|".join(map(ascii_name, _DTYPE_NAMES))
+    return f"^{padding}(?:{ascii_name('torch.')})?(?:{names}){padding}$"
+
+
 _MUTABLE_REFERENCES = {"main", "master", "head", "latest", "current", "unknown", "tbd", "unpinned"}
 
 
@@ -219,36 +235,26 @@ class FpmRuntimeMemoryProfile(_ProfileModel):
     runtime_framework_version: Annotated[str, Field(json_schema_extra={"minLength": 1, "pattern": r"\S"})] | None = None
 
     # The initialized vLLM ModelConfig.dtype, separate from the KV cache and FMHA precision.
-    model_dtype: _Nonempty | None = Field(
-        default=None,
-        description=(
-            "The loader validates the initialized model dtype as float16, half, fp16, bfloat16, bf16, "
-            "float32, float, fp32, float64, double or fp64, case-insensitively with an optional torch. prefix."
-        ),
+    model_dtype: Annotated[str, Field(min_length=1, json_schema_extra={"pattern": _dtype_schema_pattern()})] | None = (
+        Field(
+            default=None,
+            description=(
+                "The loader validates the initialized model dtype as float16, half, fp16, bfloat16, bf16, "
+                "float32, float, fp32, float64, double or fp64, case-insensitively with an optional torch. prefix."
+            ),
+        )
     )
 
     @field_validator("model_dtype")
     @classmethod
     def _model_dtype(cls, value: str | None) -> str | None:
         if value is not None:
-            dtype = value.strip().lower().removeprefix("torch.")
+            dtype = value.strip(_DTYPE_SPACE).lower().removeprefix("torch.")
             if not dtype:
                 raise ValueError("model_dtype must be nonempty")
             if dtype in ("auto", "unknown"):
                 raise ValueError("initialized model_dtype must be a concrete dtype")
-            if dtype not in (
-                "float16",
-                "half",
-                "fp16",
-                "bfloat16",
-                "bf16",
-                "float32",
-                "float",
-                "fp32",
-                "float64",
-                "double",
-                "fp64",
-            ):
+            if dtype not in _DTYPE_NAMES:
                 raise ValueError("unsupported initialized model_dtype")
         return value
 

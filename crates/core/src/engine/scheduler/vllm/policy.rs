@@ -279,8 +279,8 @@ pub(super) enum DestinationAdmissionDecision {
 }
 
 /// `state_blocks` is the transferred recurrent state reserved with the prompt.
-/// A grouped cache passes the bytes of every group for the loaded tokens as
-/// `grouped_required_bytes` and its pool as `grouped_capacity_bytes`. Groups
+/// A grouped cache passes the bytes required for destination admission, including the first
+/// forward in byte mode, as `grouped_required_bytes` and its pool as `grouped_capacity_bytes`. Groups
 /// require vLLM, so the TRT-LLM arm does not read them.
 pub(super) fn destination_capacity_error<S: PolicySequence>(
     policy: SchedulingPolicy,

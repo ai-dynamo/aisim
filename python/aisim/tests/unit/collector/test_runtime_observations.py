@@ -3931,6 +3931,14 @@ def test_import_refuses_a_kernel_block_of_a_layer_that_stores_one_state_per_toke
     assert _import_diagnostics(path, launches) == ["tp2: layer view kernel block contradicts its cache spec: latent.0"]
 
 
+def test_split_sparse_mla_kernel_pages_must_use_the_state_axis_stride(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    _edit_view(path, "indexer.0", shape=[226, 8, 8], stride_bytes=[128, 15, 1])
+    assert _import_diagnostics(path, launches) == [
+        "tp2: layer view stride contradicts its sparse MLA kernel states: indexer.0"
+    ]
+
+
 def test_import_refuses_a_hybrid_view_without_a_kernel_block_stride(tmp_path):
     # A record of the removed 0.31.0 bundle has no such key.
     path, launches = observation_fixture(tmp_path, layout="kernel_view")

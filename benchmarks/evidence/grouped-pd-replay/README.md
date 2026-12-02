@@ -139,9 +139,11 @@ The local source build at `4c830ee59` passed the 557-test vLLM scheduler suite, 
 
 ```bash
 git -C "$repo" diff --exit-code 4c830ee5919714658a2127b02e70ba136e3adacd 47e305740ac40a14fb559785736b1276ac1638ec -- . ':(exclude)benchmarks/evidence/grouped-pd-replay/**'
-cargo test --manifest-path "$scratch/current/Cargo.toml" -p aisim-core --locked --lib engine::scheduler::vllm
-cargo test --manifest-path "$scratch/current/Cargo.toml" -p aisim-core --locked --lib perfmodel::fpm::nixl
-uv run --project "$scratch/current/python/aisim" --extra dev python -m pytest -q \
-    "$scratch/current/python/aisim/tests/unit/sdk/test_fpm_profile.py" \
+git -C "$repo" worktree add --detach "$scratch/source-tests" 4c830ee5919714658a2127b02e70ba136e3adacd
+build "$scratch/source-tests"
+cargo test --manifest-path "$scratch/source-tests/Cargo.toml" -p aisim-core --locked --lib engine::scheduler::vllm
+cargo test --manifest-path "$scratch/source-tests/Cargo.toml" -p aisim-core --locked --lib perfmodel::fpm::nixl
+uv run --project "$scratch/source-tests/python/aisim" --extra dev python -m pytest -q \
+    "$scratch/source-tests/python/aisim/tests/unit/sdk/test_fpm_profile.py" \
     -k 'grouped_profile_memory_keeps_byte_budget_and_context_bound or runtime_grouped_memory_keeps_layout_and_transient_pages or grouped_budget_canonical_identity_and_bounds'
 ```

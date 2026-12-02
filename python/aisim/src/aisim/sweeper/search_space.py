@@ -281,7 +281,7 @@ def _parse_parallel_entry(entry: dict[str, Any], deployment_mode: str):
 
 def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_grouped_role=None):
     """Apply declared topology domains before grouped compatibility or resource checks."""
-    from aisim.config.engine import KvTransferConfig
+    from aisim.config.engine import GroupedTransferEvidenceError, GroupedTransferUnsupported, KvTransferConfig
     from aisim.fpm_profile import load_fpm_profile
 
     profile = load_fpm_profile(search_space.fpm_profile)
@@ -335,7 +335,15 @@ def _fpm_parallel_configs(search_space, deployment_mode: str, *, validate_groupe
         if raw_pinned
         else None,
         require_pinned_pairs=bool(raw_pinned),
-        skip_missing_transfer=len(set(search_space.deployment_mode)) > 1 and not (raw_pinned or custom),
+        skip_transfer_errors=(
+            ()
+            if raw_pinned or custom
+            else (
+                GroupedTransferUnsupported
+                if len(set(search_space.deployment_mode)) > 1
+                else GroupedTransferEvidenceError,
+            )
+        ),
         filter_warm_aggregate=(
             deployment_mode == "agg"
             and search_space.agg_enable_prefix_caching

@@ -49,10 +49,10 @@ impl From<HandoffId> for Uuid {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferTimingMode {
-    /// Transfer time is based on every prompt token.
+    /// Price the full source footprint in prompt tokens for linear KV or transfer bytes for grouped KV.
     #[default]
     FullPrompt,
-    /// Transfer time is based only on prompt tokens missing at the destination.
+    /// Price the missing destination footprint in prompt tokens for linear KV or transfer bytes for grouped KV.
     DestinationMissing,
 }
 
@@ -90,7 +90,8 @@ pub struct HandoffTransferTiming {
 }
 
 impl HandoffTransferTiming {
-    /// Calculate transfer delay in milliseconds.
+    /// Calculate transfer delay in milliseconds. The destination reports missing prompt tokens
+    /// for linear KV and missing transfer bytes for grouped KV.
     ///
     /// Returns `None` when the source did not provide a complete timing model
     /// or when bandwidth is non-positive. In that case the Replayer may apply

@@ -157,12 +157,13 @@ impl GroupedPrefixRules {
         let (Some(unit), Some(version)) = (unit, version.and_then(VllmRuleVersion::parse)) else {
             return false;
         };
-        if groups.is_empty() || max_model_len.is_some_and(|limit| limit <= unit) {
+        let max_prompt = max_model_len.map(|limit| limit.saturating_sub(1));
+        if groups.is_empty() || max_prompt.is_some_and(|tokens| tokens <= unit) {
             return false;
         }
         // EngineConfig validates the grouped geometry independently of the timing provider.
         Self::new(groups, unit, version).is_ok_and(|rules| {
-            max_model_len.is_none_or(|limit| limit > rules.alignment)
+            max_prompt.is_none_or(|tokens| tokens > rules.alignment)
                 && rules
                     .specs
                     .first()

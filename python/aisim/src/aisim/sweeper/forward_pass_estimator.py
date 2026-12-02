@@ -240,7 +240,9 @@ class ForwardPassEstimatorResolver:
                 and request_payload.get("fpm_profile") is not None
                 and diagnostics.get("readiness") == "ready"
             ):
-                model.validate_warm_decode_timing(max_model_len=max_model_len)
+                model.validate_warm_decode_timing(
+                    max_model_len=max_model_len or request_payload["fpm_profile"]["context_length"]
+                )
         except Exception as exc:
             raise ForwardPassEstimatorResolutionError(
                 "Core cannot construct the exact forward-pass estimator for "

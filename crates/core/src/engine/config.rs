@@ -3834,7 +3834,11 @@ mod tests {
         let byte_geometry = "kv_cache_groups cannot use linear cache or KV transfer byte geometry";
         let replay_window = "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off";
         type Refusal = (fn(&mut serde_json::Value), &'static str);
-        let refusals: [Refusal; 17] = [
+        let refusals: [Refusal; 18] = [
+            (
+                |wire| wire["kv_cache_groups"][1]["prefill_checkpoint_blocks"] = 1.into(),
+                "prefill checkpoint block on a state group with prefix_cacheable=false",
+            ),
             (
                 |wire| {
                     wire.as_object_mut().unwrap().remove("vllm_version");

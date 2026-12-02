@@ -192,11 +192,12 @@ fn apply_geometry(base: &mut Value, overrides: &Value) {
     }
 }
 
-fn text_field(config: &Value) -> Option<&'static str> {
-    // The tagged vLLM loader calls PreTrainedConfig.get_text_config().
-    ["text_config", "decoder", "generator", "text_encoder"]
+const TEXT_FIELDS: [&str; 4] = ["text_config", "decoder", "generator", "text_encoder"];
+
+fn text_fields(config: &Value) -> impl Iterator<Item = &'static str> + '_ {
+    TEXT_FIELDS
         .into_iter()
-        .find(|&key| config[key].is_object())
+        .filter(move |&key| config[key].is_object())
 }
 
 fn qwen2_vl_text_type(config: &Value, stock_only: bool) -> Option<&'static str> {
@@ -495,8 +496,10 @@ fn checkpoint_geometry(config: &Value, stock_only: bool) -> Value {
                 && (stock_only || config["auto_map"].get("AutoConfig").is_none()))
     {
         top.insert("text_config".into(), wrapper_text_geometry(config, decoder));
-    } else if let Some(key) = text_field(config) {
-        top.insert(key.into(), Value::Object(geometry_config(&config[key])));
+    }
+    for key in text_fields(config) {
+        top.entry(key)
+            .or_insert_with(|| Value::Object(geometry_config(&config[key])));
     }
     Value::Object(top)
 }
@@ -720,7 +723,7 @@ pub(super) fn checkpoint(
         return None;
     }
     let mut effective = (*saved).clone();
-    if let Some(key) = text_field(&saved).or_else(|| text_field(overrides)) {
+    for key in text_fields(overrides) {
         if effective[key].is_null() {
             effective[key] = serde_json::json!({});
         }
@@ -799,6 +802,20 @@ impl<'a> HfConfig<'a> {
         self.fields["model_type"].as_str()
     }
 
+    pub(super) fn validate_text_config(self, model: &Value) -> Result<(), AicError> {
+        // A saved initialized text config identifies the selected child. In its absence
+        // Transformers' get_text_config() rejects more than one decoder/encoder sub-config.
+        if !model["hf_text_config"].is_object()
+            && (self.verified || model["hf_config"].is_object())
+            && text_fields(self.fields).nth(1).is_some()
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "multiple checkpoint text configurations require a captured hf_text_config".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn text_config(
         self,
         model: &'a Value,
@@ -814,7 +831,7 @@ impl<'a> HfConfig<'a> {
                     .text_class
                     .or_else(|| {
                         (self.stock_qwen_vl.is_some()
-                            && text_field(self.fields).is_none()
+                            && text_fields(self.fields).next().is_none()
                             && (self.verified || fields == self.fields))
                             .then_some(self.class)
                             .flatten()
@@ -828,7 +845,9 @@ impl<'a> HfConfig<'a> {
                 || !self.complete && registered == Some(registry::Registration::Qwen2Vl)
         });
         // A post-load model_type override selects a converter but cannot create a text child.
-        let nested = text_field(self.fields).or_else(|| qwen_vl.then_some("text_config"));
+        let nested = text_fields(self.fields)
+            .next()
+            .or_else(|| qwen_vl.then_some("text_config"));
         if let Some(key) = nested {
             Self {
                 fields: &self.fields[key],

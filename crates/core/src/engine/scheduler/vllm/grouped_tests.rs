@@ -2954,9 +2954,21 @@ fn grouped_full_window_load_holds_the_pages_pulled_before_recomputing_the_last_t
             for capacity in [2_000, pages * 100] {
                 args.kv_cache_capacity_bytes = Some(capacity as u64);
                 let mut core = VllmCore::new(args.clone());
-                assert_eq!(
-                    reserve_grouped(&mut core, handoff, pd_request(id.as_u128(), prompt, 1)),
-                    Some(0),
+                let effects = core
+                    .apply_command_effects(
+                        SchedulerCommand::ReserveDestination {
+                            handoff_id: handoff,
+                            request: pd_request(id.as_u128(), prompt, 1),
+                        },
+                        true,
+                    )
+                    .unwrap();
+                assert!(
+                    effects.lifecycle_events.iter().any(|event| matches!(event,
+                        SchedulerLifecycleEvent::DestinationReserved {
+                            handoff_id, transferable_prompt_tokens, ..
+                        } if *handoff_id == handoff && *transferable_prompt_tokens == pages * 100
+                    )),
                     "{version} {prompt} {capacity}"
                 );
                 assert_eq!(

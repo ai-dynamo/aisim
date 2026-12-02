@@ -1959,14 +1959,15 @@ def grouped_pd_pair_requirement(
     prefill, decode = prefill_deployment.resources, decode_deployment.resources
     if prefill.cache_layout != "grouped" and decode.cache_layout != "grouped":
         return None
+    # A candidate can be incompatible with its peer while its own capture is malformed.
+    sender = observe("prefill", prefill_deployment) if prefill.cache_layout == "grouped" else None
+    receiver = observe("decode", decode_deployment) if decode.cache_layout == "grouped" else None
     if (
         prefill.cache_layout != decode.cache_layout
         or prefill_deployment.tp != decode_deployment.tp
         or prefill.cache_groups != decode.cache_groups
     ):
         return "equal tensor parallelism and identical cache groups"
-    sender = observe("prefill", prefill_deployment)
-    receiver = observe("decode", decode_deployment)
     if requirement := sender.requirement(receiver):
         return requirement
     try:
@@ -2039,6 +2040,14 @@ def grouped_pd_transfer_evidence(groups) -> None:
 
     if any(group.kind == "state" and group.blocks_per_request != 1 for group in groups):
         raise GroupedTransferUnsupported("grouped FPM cache P/D requires blocks_per_request=1 for every state group")
+    if any(
+        group.kind == "state" and group.prefix_cacheable is False and group.prefill_checkpoint_blocks
+        for group in groups
+    ):
+        raise ValueError(
+            "grouped FPM cache P/D cannot transfer a prefill checkpoint block "
+            "on a state group with prefix_cacheable=false"
+        )
     full_blocks = {
         group.block_size_tokens for group in groups if group.kind == "attention" and group.sliding_window is None
     }

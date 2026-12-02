@@ -189,6 +189,11 @@ impl GroupedTransferRules {
                         group.blocks_per_request == Some(1),
                         "grouped FPM cache P/D requires blocks_per_request=1 for every state group"
                     );
+                    ensure!(
+                        group.prefix_cacheable != Some(false)
+                            || group.prefill_checkpoint_blocks.unwrap_or(0) == 0,
+                        "grouped FPM cache P/D cannot transfer a prefill checkpoint block on a state group with prefix_cacheable=false"
+                    );
                     TransferKind::State
                 }
                 (FpmCacheKind::Attention | FpmCacheKind::Convolution, Some(window)) => {

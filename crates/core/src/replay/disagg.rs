@@ -859,6 +859,18 @@ impl DisaggFlowState {
         now_ms: f64,
         collector: &mut TraceCollector,
     ) -> Result<TransferStart> {
+        // A PP prefill releases its KV after its later pipeline stages finish.
+        let ready_ms = now_ms + self.state(uuid)?.coordinator.pipeline_fill_ms();
+        if delay_ms > 0.0 {
+            let rate = self
+                .links
+                .as_ref()
+                .map_or(1.0, |links| links.destination_rate.min(1.0));
+            anyhow::ensure!(
+                (ready_ms + delay_ms / rate).is_finite(),
+                "kv_transfer_bandwidth produces an unrepresentable transfer duration"
+            );
+        }
         self.acknowledge_action(
             uuid,
             action,
@@ -870,9 +882,6 @@ impl DisaggFlowState {
         let state = self.state(uuid)?;
         let handoff_id = state.handoff_id;
         let ranks = (state.prefill_worker_idx(), state.decode_worker_idx());
-        // A PP prefill's later stages are compute, not link work: the KV
-        // occupies the shared links only once they finish.
-        let ready_ms = now_ms + state.coordinator.pipeline_fill_ms();
         if delay_ms > 0.0 || ready_ms > now_ms {
             let Some(links) = &mut self.links else {
                 return Ok(TransferStart::Scheduled(ScheduledTransfer {

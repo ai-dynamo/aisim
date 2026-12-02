@@ -925,6 +925,13 @@ def _pd_prediction(profile, root, *, bandwidth=None):
         (True, 256, "mamba", True),
         (False, 256, "mamba", False),
         (True, 64, "mamba", False),
+        (
+            True,
+            65,
+            "mamba",
+            False,
+        ),  # Admission leaves one position and lookup excludes the last prompt token.
+        (True, 66, "mamba", True),
         (True, 256, "ring", False),
         (True, 256, None, False),
     ],
@@ -1010,6 +1017,23 @@ def test_grouped_decode_destination_prefill_timing(grouped_case, tmp_path, warm,
             model.close()
         with pytest.raises(ForwardPassEstimatorResolutionError, match=message):
             resolver.resolve_candidate(sample)
+
+        # Standalone sweeps can omit both context overrides. Deployment then uses
+        # the profile context, which can be shorter than its measured memory envelope.
+        from aisim.sweeper.config import SmartSearchConfig
+
+        standalone = search.model_dump(mode="json")
+        space = standalone["search_space"]
+        for field in (
+            "context_length",
+            "prefill_context_length",
+            "decode_context_length",
+        ):
+            space.pop(field, None)
+        space["fpm_profile"]["context_length"] = 64
+        cfg = SmartSearchConfig.model_validate(standalone)
+        candidate = {k: v for k, v in sample.items() if k not in ("context_length", "decode_context_length")}
+        assert "decode" in ForwardPassEstimatorResolver(cfg.search_space).resolve_candidate(candidate)
     else:
         assert json.loads(_runtime.run_replay_json(json.dumps(materialize())))["completed_requests"] == 2
 
@@ -3083,6 +3107,86 @@ def test_unpinned_search_keeps_aggregate_without_grouped_transfer_sizes(grouped_
     raw["deployment_mode"] = ["disagg"]
     with pytest.raises(ValueError, match="transfer_bytes_per_block"):
         enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload), max_seq_len=2048)
+
+
+def test_mixed_search_rejects_a_malformed_reachable_worker_even_with_unequal_tp(
+    grouped_case,
+):
+    from aisim.sweeper.config import SmartSearchConfig
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    prefill, decode = profile["deployments"]
+    aggregate = {**deepcopy(prefill), "worker_type": "aggregated"}
+    profile["deployments"] = [
+        {**prefill, "worker_type": "prefill"},
+        {**decode, "worker_type": "decode"},
+        aggregate,
+    ]
+    prefill["resources"]["runtime_memory"].update(
+        model_dtype="half",
+        provenance=json.dumps({"runtime_settings": {"model_config": {"dtype": "bfloat16"}}}),
+    )
+    raw = {
+        **_pd_search(profile, root),
+        "deployment_mode": ["agg", "disagg"],
+        "agg_max_num_batched_tokens": [128],
+        "agg_max_num_seqs": [4],
+        "agg_enable_prefix_caching": False,
+        "decode_enable_prefix_caching": False,
+        "context_length": 128,
+    }
+    with pytest.raises(ValueError, match="model_dtype"):
+        SmartSearchConfig(search_space=raw, workload=Workload(isl=32, osl=1, concurrency=1, request_count=1))
+
+
+def test_full_worker_roster_requires_every_tp_rank_of_an_observed_dp_pool():
+    from aisim import _runtime
+
+    config = {"parallel_config": {"tensor_parallel_size": 2}}
+    entry = {
+        "source": "vllm_initialized_cache",
+        "plan_sha256": "plan",
+        "runtime_settings": config,
+        "artifacts": [],
+    }
+    for kind, rank in [("scheduler", 0), ("worker", 0), ("worker", 1)]:
+        row = {"kind": kind, "phase": "prefill", "dp_rank": 0, "resolved_config": config}
+        if kind == "worker":
+            row["tp_rank"] = rank
+        entry["artifacts"].append({"evidence": row})
+    assert len(json.loads(_runtime.nixl_worker_observations(json.dumps(entry)))) == 2
+    entry["artifacts"].pop()
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.nixl_worker_observations(json.dumps(entry))
+
+
+def test_grouped_worker_observations_accepts_omission_and_requires_an_array_when_present():
+    from aisim import _runtime
+
+    def read(doc):
+        return _runtime.GroupedPdObservation("prefill", (json.dumps(doc), None, "auto"))
+
+    assert read({}) and read({"worker_observations": []})
+    for invalid in ({}, 3, None):
+        with pytest.raises(ValueError, match="worker_observations must be an array"):
+            read({"worker_observations": invalid})
+
+
+def test_unpinned_pd_search_keeps_pairs_with_observed_transfer_sizes(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    profile, root = grouped_case
+    profile = _with_transfer_markers(profile)
+    for row in profile["deployments"]:
+        if row["tp"] == 1:
+            del row["resources"]["cache_groups"][0]["transfer_bytes_per_block"]
+    config = SmartSearchConfig(
+        search_space=_pd_search(profile, root), workload=Workload(isl=32, osl=1, concurrency=1, request_count=1)
+    )
+    pairs = [p for branch in enumerate_branches(config) for p in branch.parallel_configs]
+    assert {(p.prefill.shape.tp, p.decode.shape.tp) for p in pairs} == {(2, 2)}
 
 
 def test_grouped_pd_recommendation_enumerates_equal_tp_pairs(grouped_case):
@@ -5396,9 +5500,9 @@ def test_grouped_sweeper_pd_candidate_ranks_take_the_vllm_version(grouped_case, 
 
 @reads_saved_config
 @pytest.mark.parametrize("version", ["0.31.0", "0.33.0"])
-@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("prefill_cache,decode_cache", [(False, False), (True, True), (True, False)])
 def test_grouped_pd_recommendation_replays_every_candidate(
-    grouped_case, tmp_path, monkeypatch, prefix_caching, version
+    grouped_case, tmp_path, monkeypatch, prefill_cache, decode_cache, version
 ):
     from aisim.recommend import _run_recommendation
     from aisim.sweeper import SweepResult
@@ -5406,18 +5510,18 @@ def test_grouped_pd_recommendation_replays_every_candidate(
 
     monkeypatch.setattr("aisim.recommend.run_recommendation", _run_recommendation)
     profile, root = grouped_case
-    if prefix_caching:
+    if prefill_cache or decode_cache:
         profile = _with_prefix_evidence(_with_state_group(profile), version=version)
     profile = _with_transfer_markers(profile, version=version)
     _write_timings(root, profile, version=version)
     raw = _pd_prediction(profile, root, bandwidth=1.0)
-    if prefix_caching:
+    if prefill_cache or decode_cache:
         aggregated = _prefix_caching_prediction(profile, root, version)
         raw["engine"]["context_length"] = aggregated["engine"]["context_length"]
         raw["traffic"] = aggregated["traffic"]
-    for worker in raw["engine"]["workers"].values():
+    for name, worker in raw["engine"]["workers"].items():
         worker["parallelism"] = {"preset": "default"}
-        worker["kv_cache"]["prefix_caching"] = prefix_caching
+        worker["kv_cache"]["prefix_caching"] = prefill_cache if name == "prefill" else decode_cache
     raw["optimization"] = {"constraints": {"max_candidate_gpus": 4}}
     raw["optimizer"] = {"algorithm": "random", "max_trials": 2, "parallelism": 1}
     path = tmp_path / "recommend.yaml"
@@ -5427,9 +5531,33 @@ def test_grouped_pd_recommendation_replays_every_candidate(
     result = SweepResult.from_json((output / "recommendation.json").read_text())
     assert sorted((c.config["prefill_tp"], c.config["decode_tp"]) for c in result.candidates) == [(1, 1), (2, 2)]
     assert all(candidate.status is CandidateStatus.FEASIBLE for candidate in result.candidates)
-    exported = CorePredictionConfig.from_yaml(output / "recommendations/0001.yaml")
+    exported_path = output / "recommendations/0001.yaml"
+    exported = CorePredictionConfig.from_yaml(exported_path)
     assert exported.engine.kv_transfer.bandwidth_gb_per_second == 1.0
-    assert exported.engine.workers.prefill.kv_cache.prefix_caching is prefix_caching
+    assert exported.engine.workers.prefill.kv_cache.prefix_caching is prefill_cache
+    assert exported.engine.workers.decode.kv_cache.prefix_caching is decode_cache
+    if prefill_cache and not decode_cache:
+        trial = tmp_path / "prediction"
+        assert (
+            cli.main(
+                [
+                    "predict",
+                    "-c",
+                    str(exported_path),
+                    "--capture-per-request",
+                    "--output-dir",
+                    str(trial),
+                ]
+            )
+            == 0
+        )
+        prediction = json.loads((trial / "prediction.json").read_text())
+        assert prediction["completed_requests"] == 2
+        assert [r["reused_input_tokens"] for r in prediction["per_request"]] == [0, 512]
+        assert [r["decode_reused_input_tokens"] for r in prediction["per_request"]] == [
+            0,
+            0,
+        ]
 
 
 @reads_saved_config

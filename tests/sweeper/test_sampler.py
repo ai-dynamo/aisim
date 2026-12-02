@@ -4,6 +4,7 @@
 """Vizier-backed sampler using the pinned Vizier/JAX stack."""
 
 import json
+import math
 import uuid
 from dataclasses import replace
 
@@ -720,6 +721,27 @@ def test_random_large_log_domain_is_lazy_and_honors_gpu_budget():
     assert all(item.parallel_config.total_gpus == 4 for item in suggestions)
     assert all(1 <= item.selection["agg_max_num_seqs"] <= 10**12 for item in suggestions)
     assert not sampler.exhausted
+
+
+def test_conditional_random_tries_other_scheduler_domains_before_returning_empty():
+    branch = _branch()
+    first, second = branch.parallel_configs[:2]
+    knob = "agg_max_num_batched_tokens"
+    branch = replace(
+        branch,
+        parallel_configs=(first, second),
+        knob_choices={"backend": ["trtllm"]},
+        integer_ranges={knob: (32, 35)},
+        float_ranges={"kv_load_ratio": (0.5, math.nextafter(0.5, 1.0))},
+        scheduler_domains=(
+            ((first,), {knob: range(32, 33)}),
+            ((second,), {knob: range(33, 36)}),
+        ),
+    )
+    sampler = make_branch_sampler(branch, study_id="bounded-614673", algorithm="random", seed=17)
+    suggestions = [sampler.suggest(1) for _ in range(6)]
+    assert all(len(batch) == 1 for batch in suggestions)
+    assert len({canonical_json(batch[0].selection) for batch in suggestions}) == 6
 
 
 def test_conditional_random_skips_exhausted_arms():

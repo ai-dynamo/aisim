@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import uuid
 from copy import deepcopy
@@ -341,12 +342,24 @@ def _invalid_json_constant(value: str) -> None:
     raise ValueError(f"{value} is not a JSON value")
 
 
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"JSON number out of range: {value}")
+    return number
+
+
 def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
     if not isinstance(provenance, str):
         return None
     text = provenance.lstrip(" \t\r\n").removeprefix("\ufeff")
     try:
-        value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_invalid_json_constant)
+        value = json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_json_constant,
+            parse_float=_finite_json_float,
+        )
     except ValueError as error:
         start = re.sub(r"^[\s\ufeff]+", "", provenance)
         if not start.startswith(("{", "[")):
@@ -360,7 +373,8 @@ def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
                 try:
                     json.loads(first, parse_int=str, parse_float=str, parse_constant=str)
                 except ValueError:
-                    return None
+                    if not re.fullmatch(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]*)?", first):
+                        return None
         raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
     if not isinstance(value, (dict, list)):
         return None

@@ -744,11 +744,12 @@ def _layer_views(
         ratio = block // kernel
         layer = group.get("layer_classes", {}).get(name)
         # Stock indexers squeeze the head axis in [B, H, N, C] only when H is one.
-        if (layer, spec.get("cache_role")) in {
+        sparse_mla = (layer, spec.get("cache_role")) in {
             ("vllm.model_executor.layers.attention.mla_attention.MLAAttention", "SPARSE"),
             ("vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache", "INDEXER"),
             ("vllm.models.glm5next.common.attention.Glm5NextIndexerCache", "INDEXER"),
-        } and spec.get("spec_type") == _MLA_SPEC:
+        } and spec.get("spec_type") == _MLA_SPEC
+        if sparse_mla:
             if len(entries) != 1 or len(shape) != 3 or shape[1] != runtime_memory._kernel_state_count(tokens, kernel):
                 raise ValueError(f"layer view shape contradicts its sparse MLA kernel states: {name}")
         elif (
@@ -782,6 +783,8 @@ def _layer_views(
             not isinstance(spec.get("dtype"), str) or _INDEXER_DTYPE_BYTES.get(spec["dtype"]) != item_size
         ):
             raise ValueError("tensor element size contradicts cache dtype")
+        if sparse_mla and stride and strides[0] != shape[1] * strides[1]:
+            raise ValueError(f"layer view stride contradicts its sparse MLA kernel states: {name}")
         intervals.append((start, start + within))
         dense += ratio * math.prod(shape[1:]) * item_size
         views.append((view, ratio, pages))
