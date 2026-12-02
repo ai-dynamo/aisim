@@ -469,6 +469,18 @@ fn a_supplied_scheduler_rejects_what_it_does_not_own() {
         })
         .is_err()
     );
+    let host_offload = serde_json::json!({ "num_host_blocks": 8 });
+    let error = build(EngineConfig {
+        native_host_offload: Some(serde_json::from_value(host_offload).unwrap()),
+        kv_cache_bytes_per_token: Some(1024),
+        ..engine_config()
+    })
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}").contains("unset host_offload"),
+        "{error:#}"
+    );
     // SGLang frontend stages run inside the SGLang scheduler.
     let mut with_frontend = EngineConfig {
         backend: Backend::Sglang,
