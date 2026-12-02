@@ -57,6 +57,7 @@ ROW_COLUMNS = [
     "batch_size",
     "prefix",
     "x",
+    "seq_len",
     "used_cuda_graph",
     "measurement_scope",
     "latency",
@@ -134,8 +135,19 @@ def test_a_checkpoint_disagreeing_with_its_declared_row_fails_loudly(monkeypatch
     assert mod._checked_text_config(FP8)["indexer_budget"] == 2048
 
 
-@pytest.mark.parametrize("component", ["qsa", "ple", "ple_gather"])
-def test_rows_carry_the_contract_columns(monkeypatch, component):
+@pytest.mark.parametrize(
+    ("component", "phase", "prefix", "x", "seq_len"),
+    [
+        # seq_len is the query tokens per request: x new ones in prefill, one in decode,
+        # the draft width x - prefix in MTP verify (as gdn_perf and kda_perf verify rows).
+        ("qsa", "context", 4096, 1024, 1024),
+        ("qsa", "generation", 0, 4096, 1),
+        ("qsa", "verify", 16380, 16384, 4),
+        ("ple", "generation", 0, 1, 1),
+        ("ple_gather", "context", 0, 16, 16),
+    ],
+)
+def test_rows_carry_the_contract_columns(monkeypatch, component, phase, prefix, x, seq_len):
     mod = _import_module(monkeypatch)
     logged = []
     monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
@@ -146,15 +158,15 @@ def test_rows_carry_the_contract_columns(monkeypatch, component):
         model_path=FP8,
         config=CONFIG,
         component=component,
-        phase="generation",
+        phase=phase,
         role="target",
         tp_size=2,
         kv_cache_dtype="fp8" if qsa else "none",
         indexer_dtype="fp8_e4m3" if qsa else "none",
         ple_table_dtype="none" if qsa else "float8_e4m3fn",
         batch_size=8,
-        prefix=0,
-        x=4096 if qsa else 1,
+        prefix=prefix,
+        x=x,
         used_cuda_graph=True,
         latency_ms=0.5,
         kernel_source="k",
@@ -167,12 +179,84 @@ def test_rows_carry_the_contract_columns(monkeypatch, component):
     assert call["op_name"] == "qwen38_module"
     assert row["architecture"] == "Qwen4ExpForConditionalGeneration"
     assert row["measurement_scope"] == "local_compute"
+    assert (row["phase"], row["prefix"], row["x"], row["seq_len"]) == (phase, prefix, x, seq_len)
     attention = [row[key] for key in ROW_COLUMNS[7:14]]
     if qsa:
         # Global head counts, not the rank's.
         assert attention == [24, 2, 256, 4, 128, 2048, 4]
     else:
         assert attention == [0] * 7
+
+
+def test_an_unknown_phase_has_no_query_width(monkeypatch):
+    mod = _import_module(monkeypatch)
+    with pytest.raises(ValueError, match="unknown qwen38_module phase"):
+        mod._query_tokens_per_request("draft_extend", 0, 4)
+
+
+@pytest.mark.parametrize(
+    ("levels", "label"),
+    [([256], "ctas256"), ([16, 16], "ctas16"), ([1], "ctas1"), ([256, 16], "ctas256+ctas16")],
+)
+def test_the_cta_label_names_each_level_the_mqa_kernel_ran(monkeypatch, levels, label):
+    mod = _import_module(monkeypatch)
+    assert mod._ctas_label(levels) == label
+
+
+def test_a_verify_probe_without_the_tilelang_mqa_kernel_has_no_cta_label(monkeypatch):
+    mod = _import_module(monkeypatch)
+    with pytest.raises(RuntimeError, match="no TileLang decode MQA kernel"):
+        mod._ctas_label([])
+
+
+def _fake_qsa_modules(monkeypatch, choose_ctas):
+    """Stand-ins for the SGLang modules _QsaKernelSpy wraps (no SGLang in unit tests)."""
+    names = (
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.layers",
+        "sglang.srt.layers.attention",
+        "sglang.srt.layers.attention.qsa",
+    )
+    for name in names:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    backend_module = types.ModuleType("sglang.srt.layers.attention.qwen_sparse_attn_backend")
+    backend_module._resolve_flash_attn_varlen_func = lambda: (lambda *args, **kwargs: None)
+    mqa = types.ModuleType("sglang.srt.layers.attention.qsa.mqa")
+    mqa._decode_ctas_per_row = choose_ctas
+    monkeypatch.setitem(sys.modules, backend_module.__name__, backend_module)
+    monkeypatch.setitem(sys.modules, mqa.__name__, mqa)
+
+    class SparseBackend:
+        def _forward_trtllm_sparse(self, *args, **kwargs):
+            return None
+
+    return mqa, SparseBackend()
+
+
+def test_the_spy_records_the_cta_level_the_mqa_kernel_receives(monkeypatch):
+    mod = _import_module(monkeypatch)
+
+    def choose_ctas(rows, device):
+        # SGLang's selection on a 148-SM device (qsa/mqa.py _decode_ctas_per_row).
+        wanted = -(-4 * 148 // rows)
+        return next((level for level in (1, 16, 256) if level >= wanted), 256)
+
+    mqa, backend = _fake_qsa_modules(monkeypatch, choose_ctas)
+    with mod._QsaKernelSpy(backend, record_ctas=True) as spy:
+        assert mqa._decode_ctas_per_row(40, None) == 16
+        backend._forward_trtllm_sparse(new_kv=("k", "v", "loc", 4))
+    assert spy.ctas_label() == "ctas16"
+    assert spy.label() == "trtllm_sparse_fused_kv"
+    assert mqa._decode_ctas_per_row is choose_ctas
+    with mod._QsaKernelSpy(backend, record_ctas=True) as spy:
+        assert mqa._decode_ctas_per_row(36, None) == 256
+    assert spy.ctas_label() == "ctas256"
+    # The prefill and decode probes leave the MQA kernel unwrapped and their labels unchanged.
+    with mod._QsaKernelSpy(backend) as spy:
+        assert mqa._decode_ctas_per_row is choose_ctas
+        backend._forward_trtllm_sparse()
+    assert spy.label() == "trtllm_sparse" and spy.ctas == []
 
 
 def _runner(monkeypatch, *, device_chunk=8192):
@@ -218,6 +302,102 @@ def test_prefills_beyond_the_serving_chunk_are_refused_with_a_classified_reason(
     args, _kwargs = timed["load"]
     # The QSA build: TP-2 rank of the first QSA layer, the row's KV and indexer dtypes.
     assert args[1]["num_attention_heads"] == 12 and args[3:5] == ("bfloat16", "bfloat16")
+
+
+def test_verify_points_beyond_the_kv_pool_are_refused_with_a_classified_reason(monkeypatch):
+    mod, timed = _runner(monkeypatch)
+    # One QSA layer's pool for 16 requests at 256k (4 Mi KV slots) does not fit; 16k does.
+    monkeypatch.setattr(mod, "kv_pool_capacity_tokens", lambda _runner: 1 << 20)
+    monkeypatch.setattr(
+        mod,
+        "_run_qsa_verify_point",
+        lambda _runner, _layer, _config, b, p, x, tp, _state, **_kw: timed["points"].append((b, p, x, tp))
+        or (1.0, None, "k", True),
+    )
+    with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): 1/2 point\(s\) refused.*does not fit"):
+        mod.run_qwen38_module(
+            "qsa",
+            "verify",
+            "target",
+            2,
+            "bfloat16",
+            "bfloat16",
+            "none",
+            FP8,
+            [[16, 262140, 262144], [16, 16380, 16384]],
+            0,
+        )
+    assert timed["points"] == [(16, 16380, 16384, 2)]
+    assert [(row["phase"], row["batch_size"], row["prefix"], row["x"]) for row in timed["rows"]] == [
+        ("verify", 16, 16380, 16384)
+    ]
+    args, _kwargs = timed["load"]
+    # The pool is sized for x slots per request (x - q_len cached plus q_len drafts), whole
+    # 64-token pages, plus 5 % slack; at most 16 running requests.
+    assert args[5] == 16 * 262144 + 16 * 262144 // 20 and args[6] == 16
+
+
+@pytest.mark.parametrize(
+    ("component", "phase", "points", "message"),
+    [
+        ("ple", "verify", [[1, 12, 16]], "only the QSA module has a verify phase"),
+        ("qsa", "verify", [[1, 0, 4]], "at least one cached and one draft token"),
+        ("qsa", "verify", [[1, 16, 16]], "at least one cached and one draft token"),
+        ("qsa", "verify", [[1, 16380, 16384], [1, 16381, 16384]], r"one draft width, got q_len \[3, 4\]"),
+        ("qsa", "generation", [[32, 123900, 123904]], "prefix 0"),
+        ("qsa", "draft_extend", [[1, 0, 4]], "unknown qwen38_module phase"),
+    ],
+)
+def test_malformed_points_are_rejected_before_the_build(monkeypatch, component, phase, points, message):
+    mod, timed = _runner(monkeypatch)
+    dtypes = ("bfloat16", "bfloat16", "none") if component == "qsa" else ("none", "none", "float8_e4m3fn")
+    with pytest.raises(ValueError, match=message):
+        mod.run_qwen38_module(component, phase, "target", 1, *dtypes, FP8, points, 0)
+    assert "load" not in timed
+
+
+def _cli_args(**overrides):
+    args = {
+        "component": "qsa",
+        "phase": "verify",
+        "model": FP8,
+        "tp_size": None,
+        "kv_cache_dtype": None,
+        "indexer_dtype": None,
+        "points": None,
+    }
+    return types.SimpleNamespace(**{**args, **overrides})
+
+
+def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
+    from collector.op_plans import plan
+
+    mod = _import_module(monkeypatch)
+    rows = plan("qwen38_module", "sglang", 103).rows
+    # An alias of the declared checkpoint selects the declared module rows.
+    selected = mod._cli_rows(
+        rows,
+        _cli_args(
+            model="nvidia/Qwen3.8-Flash-Next-NVFP4",
+            tp_size=1,
+            kv_cache_dtype="bfloat16",
+            indexer_dtype="bfloat16",
+            points=["8,118780,118784", "10,81916,81920"],
+        ),
+    )
+    assert selected == [
+        ["qsa", "verify", "target", 1, "bfloat16", "bfloat16", "none", FP8, [[8, 118780, 118784], [10, 81916, 81920]]]
+    ]
+    # Without --points the rows run their planned points: one verify row per dtype pair.
+    planned = mod._cli_rows(rows, _cli_args(tp_size=1))
+    assert {(row[4], row[5]) for row in planned} == {
+        (kv, indexer) for kv in ("bfloat16", "fp8") for indexer in ("bfloat16", "fp8_e4m3")
+    }
+    assert all(len(row[8]) == 16 * 7 for row in planned)
+    with pytest.raises(ValueError, match="4 rows match"):
+        mod._cli_rows(rows, _cli_args(tp_size=1, points=["8,118780,118784"]))
+    with pytest.raises(ValueError, match="BATCH,PREFIX,X"):
+        mod._parse_points(["8:118784"])
 
 
 def test_the_mtp_draft_role_has_no_native_path(monkeypatch):
