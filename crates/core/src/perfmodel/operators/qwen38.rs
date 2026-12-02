@@ -374,15 +374,17 @@ impl Qwen38QsaOp {
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
 /// 3100201 + 3102470 (rows 3-9), GB300 TP1 2484192 (rows 2), B300 TP1 1744000 +
 /// 1746959 (rows 9-12), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
-/// 6676519 (rows 7-14), H200 TP4/EP4 6727601 (rows 7-10). The collector cannot
+/// 6676519 (rows 7-14), H200 TP4/EP4 6727601 (rows 7-10), B200 TP2/EP1 3119225
+/// (rows 2-4). The collector cannot
 /// time this call on its own: it runs only inside the draft worker, on the
 /// selection the draft extend captured. A system and TP without a cell reads the
 /// target decode rows at the indexer budget instead.
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
 type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
 
-const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 6] = [
+const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 7] = [
     ("b200_sxm", 1, 3, 9, 14.02, 1.268),
+    ("b200_sxm", 2, 2, 4, 15.73, 0.192),
     ("b300_sxm", 1, 9, 12, 8.14, 1.809),
     ("b300_sxm", 4, 1, 1, 12.86, 0.0),
     ("gb300", 1, 2, 2, 16.47, 0.0),
@@ -437,8 +439,9 @@ pub struct Qwen38MtpGraphOp {
 /// `(system, tp_size, draft_extend_us, draft_decode_us)`.
 type MtpGraphCell = (&'static str, u32, f64, f64);
 
-const MTP_GRAPH_US: [MtpGraphCell; 6] = [
+const MTP_GRAPH_US: [MtpGraphCell; 7] = [
     ("b200_sxm", 1, 67.7, 94.9),
+    ("b200_sxm", 2, 64.1, 86.2),
     ("b300_sxm", 1, 78.2, 105.1),
     ("b300_sxm", 4, 85.5, 101.5),
     ("gb300", 1, 63.8, 72.9),
@@ -448,19 +451,13 @@ const MTP_GRAPH_US: [MtpGraphCell; 6] = [
 
 /// Graph cells without a capture, `((system, tp_size, draft_extend_us,
 /// draft_decode_us), label)`, derived from measured cells (a test keeps them in step):
-/// - B200 TP2/EP1 (capture pending) reads the B200 TP1 cell; counting its kernels
-///   instead would drop the graph's idle time (draft step about 8 % low on AgentX
-///   seed 7).
 /// - GB300 TP4/EP4 (nsys capture hangs on this system) is the GB300 TP1 cell plus the
 ///   TP>1 increment measured on B300 (TP4/EP4 minus TP1: +7.3 us per draft extend
 ///   graph, -3.6 us per draft decode graph).
-const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 2] = [
-    (("b200_sxm", 2, 67.7, 94.9), "borrowed from TP1, unmeasured"),
-    (
-        ("gb300", 4, 71.1, 69.3),
-        "unmeasured: GB300 TP1 + B300 TP>1 delta",
-    ),
-];
+const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 1] = [(
+    ("gb300", 4, 71.1, 69.3),
+    "unmeasured: GB300 TP1 + B300 TP>1 delta",
+)];
 
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
@@ -991,15 +988,15 @@ pub(crate) mod tests {
         use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
         use crate::perf_database::qwen38::tests::write_rows;
 
-        // A systems root with the b200_sxm spec, QSA decode rows and the q/k/v
+        // A systems root with the b300_sxm spec, QSA decode rows and the q/k/v
         // projection GEMM of the TP2 test geometry ((2*12 + 2*1) * 256 wide).
         let root = tempfile::tempdir().unwrap();
         std::fs::copy(
-            crate::test_systems::path("b200_sxm.yaml"),
-            root.path().join("b200_sxm.yaml"),
+            crate::test_systems::path("b300_sxm.yaml"),
+            root.path().join("b300_sxm.yaml"),
         )
         .unwrap();
-        let data = root.path().join("data/b200_sxm");
+        let data = root.path().join("data/b300_sxm");
         let qwen38 = data.join("qwen38/sglang/0.5.23");
         std::fs::create_dir_all(&qwen38).unwrap();
         write_rows(
@@ -1023,7 +1020,7 @@ pub(crate) mod tests {
                 Col::F64("latency", vec![0.010, 0.040]),
             ],
         );
-        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+        let db = PerfDatabase::load(root.path(), "b300_sxm", "sglang", "0.5.23").unwrap();
         let mut draft = qsa(false);
         draft.role = "mtp_draft".into();
         draft.scale_factor = 2.0;
@@ -1035,7 +1032,7 @@ pub(crate) mod tests {
             };
             draft.query(&db, &ctx).unwrap()
         };
-        // B200 TP2 has no measured draft cell: the target rows at the budget.
+        // B300 TP2 has no measured draft cell: the target rows at the budget.
         let one = at(1, 65536);
         assert_eq!(one.source, Source::Estimated);
         assert!((one.latency_ms - 2.0 * 0.040).abs() < 1e-9);
@@ -1111,9 +1108,9 @@ pub(crate) mod tests {
         let us = |op: Qwen38MtpGraphOp| op.query(&db).unwrap().latency_ms * 1000.0;
         assert!((us(mtp_graph("draft_extend", 1, 3)) - 67.7).abs() < 1e-9);
         assert!((us(mtp_graph("draft_decode", 1, 3)) - 94.9).abs() < 1e-9);
-        // B200 TP2 borrows the TP1 cell (unmeasured); TP4 has neither and counts its kernels.
-        assert!((us(mtp_graph("draft_extend", 2, 3)) - 67.7).abs() < 1e-9);
-        assert!((us(mtp_graph("draft_decode", 2, 3)) - 94.9).abs() < 1e-9);
+        // B200 TP2 has its own measured cell; TP4 has none and counts its kernels.
+        assert!((us(mtp_graph("draft_extend", 2, 3)) - 64.1).abs() < 1e-9);
+        assert!((us(mtp_graph("draft_decode", 2, 3)) - 86.2).abs() < 1e-9);
         assert!((us(mtp_graph("draft_extend", 4, 3)) - 26.0 * 3.0).abs() < 1e-9);
         // Measured at nextn 3 only: other depths keep the kernel count at 3 us.
         assert!((us(mtp_graph("draft_extend", 1, 1)) - 26.0 * 3.0).abs() < 1e-9);
@@ -1158,7 +1155,6 @@ pub(crate) mod tests {
         };
         let close =
             |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.051 && (a.1 - b.1).abs() < 0.051;
-        assert!(close(derived("b200_sxm", 2), cell("b200_sxm", 1)));
         let (g1, b1, b4) = (cell("gb300", 1), cell("b300_sxm", 1), cell("b300_sxm", 4));
         assert!(close(
             derived("gb300", 4),
