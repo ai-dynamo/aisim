@@ -108,8 +108,8 @@ one launch is the FPM wall divided by the launches, median over the
 single-request benchmark shapes (32, 128 and 512 new tokens) that are
 host-bound, with the GPU busy under half the forward in at least half of
 their forwards. Single-request shapes are used because serving prefills
-are 92 % single-request (AgentX seed 7: 92.2 % one request, 6.8 % two, of
-12,768 prefill forwards). B300 TP4/EP4 has no host-bound shape, as rank 0's
+are 92 % single-request (AgentX seed 7, 18 serving points: 91.9 % one
+request, 7.0 % two, of 12,308 prefill forwards). B300 TP4/EP4 has no host-bound shape, as rank 0's
 GPU spins in collectives on every shape, so it takes the median of all its
 shapes. The H200 values rest on one 128-token shape per cell whose GPU is
 busy for about half of the wall, so they are upper bounds.
