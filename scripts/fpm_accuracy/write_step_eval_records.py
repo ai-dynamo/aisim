@@ -28,8 +28,10 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -65,7 +67,8 @@ def _digest(value):
 
 NAME_ONLY = "systems_paths (name only)"
 # an aisim-data cache directory is a whole path component: ``[<owner>__]aisim-data-<40 hex>[-<12 hex>]``
-OP_REVISION_IN_PATH = re.compile(r"(?:^|/)(?:[A-Za-z0-9_.-]+__)?aisim-data-([0-9a-f]{40})(?:-[0-9a-f]{12})?(?:/|$)")
+# the separator after it is only looked at, so an adjacent ``/aisim-data-<A>/aisim-data-<B>`` finds both
+OP_REVISION_IN_PATH = re.compile(r"(?:^|/)(?:[A-Za-z0-9_.-]+__)?aisim-data-([0-9a-f]{40})(?:-[0-9a-f]{12})?(?=/|$)")
 
 
 def is_local_model(model, model_local=None):
@@ -361,14 +364,26 @@ def per_case_table(per_case, path):
 
 def build_record(rows, result, manifest, *, work, **kwargs):
     """``(EvalRecord, sidecars)``; see ``_build_record``. The Parquet files are built in a directory of their own under
-    ``work`` that is removed afterwards, so exports that share a ``work`` directory cannot read each other's files."""
+    ``work`` that is removed afterwards, so exports that share a ``work`` directory cannot read each other's files.
+
+    A directory that cannot be removed is reported with its path: as a warning when the record was built (the record is
+    complete, only scratch files remain), as a note on the error that is propagating when it was not.
+    """
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="step-record-", dir=work))
     try:
         return _build_record(rows, result, manifest, work=scratch, **kwargs)
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        active = sys.exc_info()[1]  # the construction error that is propagating, if any (not the handler's own)
+        try:
+            shutil.rmtree(scratch)
+        except OSError as error:
+            note = f"the scratch directory {scratch} could not be removed ({error}); remove it by hand"
+            if active is None:
+                warnings.warn(f"The record was built, but {note}", RuntimeWarning, stacklevel=2)
+            else:
+                active.add_note(note[0].upper() + note[1:])  # the construction error stays the error
 
 
 def _build_record(
@@ -628,8 +643,6 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     started = time.monotonic()
-    import tempfile
-
     result = check_result(json.loads(args.result.read_text(encoding="utf-8")))  # refused before the pairs are read
     pairs_bytes = args.pairs.read_bytes()  # one read: the exported rows are the bytes that were hashed
     spec, spec_digest = read_system_spec(

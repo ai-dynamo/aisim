@@ -347,7 +347,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   scoring host) can only be read by its name: the writer still refuses a name that contradicts the pin, but records
   `systems_paths (name only)` with status `estimated`, because a link of that name could have pointed at other data when
   the scorer ran, and the scorer does not record the resolved roots. A root that exists is read where it points
-  (`systems_paths`, verified). A directory is named by a whole `[<owner>__]aisim-data-<40 hex>[-<12 hex>]` component. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
+  (`systems_paths`, verified). A directory is named by a whole `[<owner>__]aisim-data-<40 hex>[-<12 hex>]` component, and a root with two components that name different revisions is refused as ambiguous. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
   otherwise `evaluator_revision_check` is a producer assertion, and `code_version_check` always records `--code-version`
   as asserted beside the distribution the result evaluated (a result scored before this evidence existed asserts both;
   score it again to verify). A result that names a model but has no `inputs.model_local` (it was scored before the scorer recorded it) must be scored again
@@ -367,7 +367,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - The writer takes only the per-cell result of `score` (schema `aisim.sglang-step-accuracy/v2` with `inputs`, `outputs`, `gates_percent`); the output of `merge` (it has `pooled_from`) pools several cells and is refused with a clear `ValueError`.
 - Writer options: `--pairs`, `--result`, `--manifest`, `--dataset-revision`, `--code-version`, `--op-latency-pin`,
   `--system-spec`, `--evaluator-revision`, `--root` and `--producer-name` are required; `--work` (default: a temporary
-  directory) holds the Parquet files while they are built, each export in a subdirectory of its own that is removed afterwards; `--assumption NAME=TEXT` (repeatable, estimated calibration
+  directory) holds the Parquet files while they are built, each export in a subdirectory of its own that is removed afterwards (one that cannot be removed is named in a warning once the record is built, or in a note on the error that stopped the export); `--assumption NAME=TEXT` (repeatable, estimated calibration
   note; a value that is not `NAME=TEXT` stops the command); `--allow-diagnostic` writes a calibration-seed or warm-up
   record; `--assert-system-spec` exports a result whose scorer recorded no system spec digest (a data pin replaced the roots,
   or the roots were not explicit) with `--system-spec` as the producer's assertion, which the record's `system_spec_check`

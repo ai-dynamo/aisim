@@ -1039,12 +1039,40 @@ def test_exports_that_share_a_work_directory_do_not_read_each_others_parquet_fil
     assert list(work.iterdir()) == []
 
 
+def test_a_scratch_directory_that_cannot_be_removed_is_reported_with_its_path(tmp_path, monkeypatch):
+    work = tmp_path / "shared"
+    kwargs = {**KWARGS, "work": work}
+
+    def refuses(path, ignore_errors=False, **kwds):
+        if ignore_errors:
+            return None  # as shutil does: the failure would pass unseen
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(writer.shutil, "rmtree", refuses)
+    with pytest.warns(
+        RuntimeWarning, match=r"The record was built, but the scratch directory .*step-record-.*busy"
+    ) as warned:
+        record, sidecars = writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # the record itself is complete
+    assert record.results.n_scored == 3 and len(sidecars) == 2
+    (retained,) = work.iterdir()
+    assert str(retained) in str(warned[0].message)  # the warning names the directory that remains
+    with pytest.raises(ValueError, match="Rows are not all from") as raised:  # construction fails and so does cleanup
+        writer.build_record([], RESULT, MANIFEST, **kwargs)
+    assert any("scratch directory" in note and "could not be removed" in note for note in raised.value.__notes__)
+    monkeypatch.undo()
+    writer.build_record(ROWS, RESULT, MANIFEST, **kwargs)  # the next export is not affected by the retained directories
+
+
 def test_a_revision_is_named_only_by_a_whole_aisim_data_path_component():
     def named(path):
         return writer.check_op_revision({"systems_paths": [path]}, SHA)
 
     assert named(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [writer.NAME_ONLY]
     assert named(f"/cache/aisim-data-{SHA}/systems") == [writer.NAME_ONLY]
+    other = "cd" * 20  # two adjacent components: the separator after the first is not consumed, so the second is found
+    with pytest.raises(ValueError, match="several operation-data revisions"):
+        named(f"/cache/aisim-data-{SHA}/aisim-data-{other}/systems")
+    assert named(f"/cache/aisim-data-{SHA}/systems/aisim-data-{SHA}") == [writer.NAME_ONLY]  # the same revision twice
     for path in (
         f"/cache/experiments-aisim-data-{SHA}-notes/systems",  # a suffix after the revision
         f"/cache/aisim-data-{SHA}extra",
