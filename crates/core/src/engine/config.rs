@@ -3581,6 +3581,60 @@ mod tests {
     }
 
     #[test]
+    fn shortest_prefill_first_round_trips_and_needs_a_prefix_cached_sglang_prefill_worker() {
+        let spf = || EngineConfig {
+            backend: Backend::Sglang,
+            block_size: 4,
+            sglang: SglangConfig {
+                schedule_policy: SglangSchedulePolicy::ShortestPrefillFirst,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for worker_type in [WorkerType::Aggregated, WorkerType::Prefill] {
+            let config = EngineConfig {
+                worker_type,
+                ..spf()
+            };
+            config.validate().unwrap();
+            let value = serde_json::to_value(&config).unwrap();
+            assert_eq!(value["sglang"]["schedule_policy"], "shortest_prefill_first");
+            let decoded: EngineConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, config);
+        }
+        // The default stays FIFO in the serialized form.
+        assert_eq!(
+            serde_json::to_value(EngineConfig::default()).unwrap()["sglang"]["schedule_policy"],
+            "fifo"
+        );
+
+        let cases: [(fn(&mut EngineConfig), &str); 4] = [
+            (
+                |c| c.enable_prefix_caching = false,
+                "requires enable_prefix_caching=true",
+            ),
+            (
+                |c| c.worker_type = WorkerType::Decode,
+                "not modeled on a decode worker",
+            ),
+            (|c| c.backend = Backend::Vllm, "requires backend=sglang"),
+            (
+                |c| {
+                    c.block_size = 1;
+                    c.afd = Some(std::sync::Arc::new(sample_afd_config()));
+                },
+                "requires backend=sglang without AFD",
+            ),
+        ];
+        for (mutate, message) in cases {
+            let mut config = spf();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{message}: {error}");
+        }
+    }
+
+    #[test]
     fn hicache_round_trip_preserves_transfer_controls_and_rejects_bad_geometry() {
         let mut config = hicache_config();
         let host = config.sglang.hicache.as_mut().unwrap();
