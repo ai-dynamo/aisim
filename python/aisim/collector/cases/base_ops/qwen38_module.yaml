@@ -5,8 +5,8 @@ schema_version: 1
 op: qwen38_module
 description: >
   Shared sweeps of the Qwen3.8-Flash-Next module op (qwen38_module_perf): the QSA
-  attention module (component qsa) and the per-layer embedding (components ple and
-  ple_gather). Model geometry, TP shards and the PLE table dtype come from the
+  attention module (component qsa: prefill, decode and MTP target verify) and the
+  per-layer embedding (components ple and ple_gather). Model geometry, TP shards and the PLE table dtype come from the
   model row (cases/models/Qwen4ExpForConditionalGeneration_cases.yaml,
   model_case_values.qwen38_module); collector/op_plans.py expands them.
 common_case_values:
@@ -52,6 +52,17 @@ common_case_values:
     - 262144
     # Budget: batch * x KV tokens per decode forward.
     qsa_generation_max_kv_tokens: 4194304
+    # QSA target verify (MTP): each of batch requests holds x - q_len cached tokens
+    # and verifies q_len draft tokens in one TARGET_VERIFY forward, so its last query
+    # token attends x KV entries, as a decode row's one token does. q_len is
+    # --speculative-num-draft-tokens (NEXTN with --speculative-num-steps 3: 4). The
+    # query rows (batch * q_len) cross the indexer's 256 -> 16 CTA switch above
+    # between batches 8 and 9 on H200 (32 -> 36 rows) and 9 and 10 on
+    # B200/B300/GB300 (36 -> 40 rows). Every batch to 16 is timed, so the padded
+    # verify graph batch of any deployment is a measured row.
+    qsa_verify_batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    qsa_verify_kv_lengths: [16384, 32768, 65536, 98304, 131072, 196608, 262144]
+    qsa_verify_query_lengths: [4]
     # PLE is priced token-major: a context row is one request of x new tokens,
     # a generation row is batch_size decode tokens.
     ple_context_tokens: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]

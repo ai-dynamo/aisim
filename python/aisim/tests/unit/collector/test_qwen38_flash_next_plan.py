@@ -348,6 +348,90 @@ def test_qsa_decode_points_bracket_the_indexer_budget():
     assert all(case.batch_size * case.x <= 4194304 for case in decode)
 
 
+VERIFY_BATCHES = tuple(range(1, 17))
+VERIFY_KV_LENGTHS = (16384, 32768, 65536, 98304, 131072, 196608, 262144)
+
+
+@pytest.mark.parametrize("sm", [90, 100, 103])
+def test_qsa_verify_cases_time_every_request_count_to_16_at_each_context(sm):
+    verify = [case for case in _module_cases(sm) if case.phase == "verify"]
+    assert {case.component for case in verify} == {"qsa"}
+    assert {case.role for case in verify} == {"target"}
+    by_key = Counter((case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in verify)
+    # Every TP shard, KV dtype and indexer dtype the decode rows declare, 16 x 7 points each.
+    decode_keys = {
+        (case.tp_size, case.kv_cache_dtype, case.indexer_dtype)
+        for case in _module_cases(sm)
+        if (case.component, case.phase) == ("qsa", "generation")
+    }
+    assert set(by_key) == decode_keys
+    assert {tp for tp, _kv, _indexer in by_key} == {1, 2, 4}
+    assert set(by_key.values()) == {16 * 7}
+    for key in by_key:
+        points = {
+            (case.batch_size, case.prefix, case.x)
+            for case in verify
+            if (case.tp_size, case.kv_cache_dtype, case.indexer_dtype) == key
+        }
+        # q_len 4 (NEXTN, 3 draft steps): x - 4 cached tokens, the last draft token attends x.
+        assert points == {(batch, x - 4, x) for batch in VERIFY_BATCHES for x in VERIFY_KV_LENGTHS}
+
+
+def test_qsa_verify_cases_are_distinct_from_decode_cases_and_unique():
+    cases = _module_cases()
+    assert len(cases) == len(set(cases)) == len({str(case) for case in cases})
+    # The persisted key of a verify row: (tp, dtypes, requests, q_len, x), one case each.
+    verify_keys = Counter(
+        (case.tp_size, case.kv_cache_dtype, case.indexer_dtype, case.batch_size, case.x - case.prefix, case.x)
+        for case in cases
+        if case.phase == "verify"
+    )
+    assert set(verify_keys.values()) == {1}
+
+
+def _without_verify(sweep):
+    return {
+        **sweep,
+        "qsa_verify_batch_sizes": [],
+        "qsa_verify_kv_lengths": [],
+        "qsa_verify_query_lengths": [],
+    }
+
+
+@pytest.mark.parametrize("sm", [90, 100, 103])
+def test_verify_declarations_leave_the_prefill_decode_and_ple_plan_unchanged(monkeypatch, sm):
+    import collector.op_plans as op_plans
+
+    with_verify = plan("qwen38_module", "sglang", sm)
+    declared = op_plans.get_base_common_case_values
+    monkeypatch.setattr(op_plans, "get_base_common_case_values", lambda op: _without_verify(declared(op)))
+    without_verify = plan("qwen38_module", "sglang", sm)
+
+    assert not [case for case in without_verify.cases if case.phase == "verify"]
+    assert [case for case in with_verify.cases if case.phase != "verify"] == without_verify.cases
+    assert [row for row in with_verify.rows if row[1] != "verify"] == without_verify.rows
+
+
+def test_sglang_verify_rows_hold_one_draft_width_each(monkeypatch):
+    import collector.op_plans as op_plans
+
+    rows = [row for row in plan("qwen38_module", "sglang", 100).rows if row[1] == "verify"]
+    assert len(rows) == 3 * 2 * 2
+    for row in rows:
+        assert {x - prefix for _batch, prefix, x in row[8]} == {4}
+        assert len(row[8]) == 16 * 7
+    # A second declared draft width (3: --speculative-num-steps 2) builds its own row.
+    declared = op_plans.get_base_common_case_values
+    monkeypatch.setattr(
+        op_plans,
+        "get_base_common_case_values",
+        lambda op: {**declared(op), "qsa_verify_query_lengths": [3, 4]},
+    )
+    rows = [row for row in plan("qwen38_module", "sglang", 100).rows if row[1] == "verify"]
+    assert len(rows) == 2 * 3 * 2 * 2
+    assert sorted(len({x - prefix for _batch, prefix, x in row[8]}) for row in rows) == [1] * len(rows)
+
+
 def test_ple_rows_are_token_major():
     ple = [case for case in _module_cases() if case.component in ("ple", "ple_gather")]
     for case in ple:
@@ -379,10 +463,13 @@ def test_sglang_rows_time_every_case_once_on_one_build_per_key():
             points[(component, phase, role, tp, kv, indexer, ple, batch, prefix, x, model)] += 1
     assert set(points.values()) == {1}
     assert len(points) == len(op_plan.cases)
-    # A QSA prefill row holds one batch size; decode and PLE rows hold their whole group.
+    # A QSA prefill row holds one batch size, a verify row one draft width; decode and
+    # PLE rows hold their whole group.
     for component, phase, *_rest, row_points in rows:
         if (component, phase) == ("qsa", "context"):
             assert len({batch for batch, _p, _x in row_points}) == 1
+        if phase == "verify":
+            assert len({x - prefix for _b, prefix, x in row_points}) == 1
 
 
 @pytest.mark.parametrize(
