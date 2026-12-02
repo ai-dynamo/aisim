@@ -1141,9 +1141,10 @@ def _worker_engine_args(
         ):
             payload.pop(name, None)
     if worker.timing.type == "default" and engine.workers.encoder is None:
+        from aisim_core.data.ensure import pin_from_environment
         from aisim_core.sdk import ForwardPassPerfModelConfig
 
-        from .sweeper.forward_pass_estimator import request_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
         from .sweeper.state_snapshot import saved_snapshot_config, snapshot_pinned_controls, spell_as_saved
 
         timing = worker.timing
@@ -1154,6 +1155,11 @@ def _worker_engine_args(
         # packed data from the snapshot wherever the configuration places it.
         saved = saved_snapshot_config(estimator_config)
         snapshot = snapshot_pinned_controls(saved)
+        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), keep the request roots so
+        # construction resolves them against that dataset; expanding them here would freeze the packaged default.
+        # Without a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        dataset_pinned = pin_from_environment() is not None
+        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1187,13 +1193,11 @@ def _worker_engine_args(
             estimator_config=estimator_config,
             database_mode=timing.database_mode or engine.database_mode,
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=request_systems_paths(
-                timing.systems_paths or engine.systems_paths, require_directories=not snapshot
-            ),
+            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=False))
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.

@@ -168,10 +168,13 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
     assert seen == {64_000: True, 128_000: True}
 
 
-@pytest.mark.parametrize(("roots", "expected"), [(None, []), (["default"], ["default"])])
-def test_compiled_timing_keeps_request_roots_for_dataset_selection_at_construction(roots, expected):
-    # Unset roots stay unset and an explicit "default" stays a token: construction resolves them against the
-    # dataset pinned by `aisim init` or AISIM_DATASET, so compilation must not freeze the packaged default root.
+@pytest.mark.parametrize("roots", [None, ["default"]])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_compiled_timing_keeps_request_roots_only_when_a_dataset_is_pinned(monkeypatch, roots, pinned):
+    import aisim_core.data.ensure as ensure
+    from aisim.sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
+
+    monkeypatch.setattr(ensure, "pin_from_environment", lambda: object() if pinned else None)
     engine = EnginePredictionConfig(
         model="Qwen/Qwen3-32B",
         hardware="h200_sxm",
@@ -182,4 +185,9 @@ def test_compiled_timing_keeps_request_roots_for_dataset_selection_at_constructi
 
     payload = _worker_engine_args(engine, engine.workers.aggregated, "agg", transfer_bytes_per_token=None)
 
+    # A pinned dataset is resolved at construction, so compilation must not freeze the packaged default root.
+    # Without a pin both forms name the same data; consumers such as Dynamo replay keep reading expanded roots.
+    expected = list((request_systems_paths if pinned else resolve_systems_paths)(roots))
+    assert not pinned or (roots is None) == ("default" not in expected)  # the token survives only when pinned
     assert payload["timing_model"]["config"]["systems_paths"] == expected
+    assert pinned or expected  # unpinned roots are never empty
