@@ -612,6 +612,75 @@ def test_cli_runs_no_qsa_verify_case_while_skips_leave_them_out(monkeypatch):
             )
 
 
+@pytest.mark.parametrize(
+    ("selection", "rows"),
+    [
+        ({"phase": "generation", "tp_size": 2, "kv_cache_dtype": "fp8", "indexer_dtype": "bfloat16"}, 1),
+        # A QSA prefill key is one row per batch size: the filter keeps all of them.
+        ({"phase": "context", "tp_size": 1, "kv_cache_dtype": "bfloat16", "indexer_dtype": "bfloat16"}, 4),
+        ({"phase": "generation", "tp_size": 1}, 4),
+        ({"component": "ple", "phase": "context"}, 3),
+    ],
+)
+def test_a_cli_collection_hands_exactly_its_plan_rows_to_collect_py(monkeypatch, selection, rows):
+    """Without --points the CLI is a collection: collect.py runs it, keeping the plan rows its
+    --case-filter fragments match (any fragment in the row's string), which are the rows the
+    CLI selected, and writes their record in the output path."""
+    from collector.op_plans import plan
+
+    mod = _import_module(monkeypatch)
+    planned = plan("qwen38_module", "sglang", 100).rows
+    selected = mod._cli_rows(planned, _cli_args(**selection))
+    assert len(selected) == rows
+    command = mod._collect_command(selected)
+    assert command[0] == sys.executable and command[1] == str(MODULE_PATH.parents[1] / "collect.py")
+    assert command[2:7] == ["--backend", "sglang", "--model-cases-full", "--ops", "qwen38_module"]
+    fragments = command[8::2]
+    assert command[7::2] == ["--case-filter"] * len(fragments)
+    assert [row for row in planned if any(fragment in str(row) for fragment in fragments)] == selected
+
+    calls = []
+    monkeypatch.setattr(
+        mod.subprocess, "run", lambda cmd, **kwargs: calls.append((cmd, kwargs)) or types.SimpleNamespace(returncode=3)
+    )
+    assert mod._collect_rows(selected, "/tmp/qwen38-collection") == 3
+    ((cmd, kwargs),) = calls
+    assert cmd == command and kwargs["cwd"] == "/tmp/qwen38-collection"
+
+
+def test_a_points_run_is_a_diagnosis_with_its_own_record(monkeypatch, tmp_path):
+    """--points times explicit points, which are not plan cases: like a collect.py failure
+    replay it keeps CSV staging in a directory without collector results, finalizes nothing,
+    and records the collector, the runtime, the row, the points and the outcome."""
+    mod, _timed = _runner(monkeypatch)
+    monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
+    monkeypatch.setattr(mod, "log_perf", lambda **_kwargs: True)
+    monkeypatch.setattr(mod, "_log_row", _timed["log_row"])
+    monkeypatch.setenv("AISIM_COLLECTOR_REF", "abc123")
+    monkeypatch.setattr(
+        mod,
+        "_run_qsa_decode_point",
+        lambda _runner, _layer, _config, b, x, *_args, **_kw: (1.0, None, "k", True)
+        if b == 1
+        else (_ for _ in ()).throw(RuntimeError("stubbed kernel failure")),
+    )
+    row = ["qsa", "generation", "target", 2, "bfloat16", "bfloat16", "none", FP8, [[1, 0, 4096], [8, 0, 4096]]]
+    out = tmp_path / "points"
+    with pytest.raises(RuntimeError, match="failed strict completeness"):
+        mod._run_points(row, 0, str(out))
+    record = json.loads((out / mod.POINTS_RECORD).read_text())
+    assert record["collector_hash"].startswith("sha256:") and record["collector_ref"] == "abc123"
+    assert (record["framework"], record["version"]) == ("SGLang", "0.5.23")
+    assert (record["row"], record["points"]) == (row[:8], row[8])
+    assert record["result"] == "failed"
+    assert "b=8, prefix=0, x=4096: RuntimeError: stubbed kernel failure" in record["error"]
+    assert not list(out.glob("*.parquet")) and not (out / "collection_meta.yaml").exists()
+    # A directory that holds collector results is refused before anything runs.
+    (out / "qwen38_module_perf.txt").write_text("header\n")
+    with pytest.raises(SystemExit, match="already holds collector results"):
+        mod._run_points(row, 0, str(out))
+
+
 def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
     from collector import skips
     from collector.op_plans import plan

@@ -72,10 +72,17 @@ ModelRunner cannot reach it without fabricating that state.
 Usage (inside the pinned SGLang image, collector/framework_manifest.yaml):
     python3 -m collector.sglang.collect_qwen38_module --component qsa --phase generation
 
-A smoke or diagnosis runs explicit points on one plan row's module build (main,
---points): a run-time selection, never a collection (collector/collect.py runs the
-plan's own rows). It selects from the plan, so it runs no case collector/skips.py
-leaves out, the verify cases included.
+The CLI selects plan rows (main, _cli_rows), so it runs no case collector/skips.py
+leaves out, the verify cases included. Without --points it is a collection, and
+collector/collect.py runs it (_collect_command): the one executor plans the
+selected rows, runs them through run_qwen38_module_worker on the visible GPUs and
+writes every table's record into --output-path (errors_*.json, the finalized
+parquet and collection_meta.yaml with the collector hash, the runtime and the
+case-plan hash), with its resume. With --points it is a smoke or diagnosis on one
+plan row's build: explicit points are not plan cases, so, like a collect.py
+failure replay (--cases-from), it keeps its rows as CSV staging in an output path
+without collector results, never finalizes them, and writes a diagnosis record,
+collector_points.json (_run_points), instead of a collection record.
 """
 
 import argparse
@@ -1892,6 +1899,83 @@ def _cli_rows(rows, args) -> list:
     return [[*selected[0][:8], _parse_points(args.points)]]
 
 
+# The diagnosis record of a --points run, beside its CSV staging (module docstring).
+POINTS_RECORD = "collector_points.json"
+
+
+def _collect_command(rows) -> list[str]:
+    """The collect.py command that collects these plan rows. collect.py plans qwen38_module
+    with the full model-case plan and keeps the rows each --case-filter names: the row's
+    string form up to its points, a prefix only the rows of that module key share
+    (case_authoring.md, "Running subsets"). It runs them through run_qwen38_module_worker and
+    writes the collection record into its working directory."""
+    command = [
+        sys.executable,
+        os.path.join(_REPO_ROOT, "collector", "collect.py"),
+        "--backend",
+        "sglang",
+        "--model-cases-full",
+        "--ops",
+        "qwen38_module",
+    ]
+    for fragment in sorted({str(list(row[:8]))[:-1] + ", [" for row in rows}):
+        command += ["--case-filter", fragment]
+    return command
+
+
+def _collect_rows(rows, output_path: str | None) -> int:
+    """Collect the selected plan rows through collect.py in ``output_path`` (the working
+    directory by default); returns its exit code."""
+    output_root = output_path or os.getcwd()
+    os.makedirs(output_root, exist_ok=True)
+    return subprocess.run(_collect_command(rows), cwd=output_root, check=False).returncode
+
+
+def _holds_collector_results(output_root: str) -> bool:
+    root = os.path.abspath(output_root)
+    return os.path.exists(os.path.join(root, "collection_meta.yaml")) or any(
+        name.endswith((".parquet", "_perf.txt")) for name in os.listdir(root)
+    )
+
+
+def _run_points(row, gpu_id: int, output_path: str | None) -> None:
+    """Time a row's explicit points on its build as a diagnosis, never a dataset.
+
+    Explicit points are not plan cases, so collect.py cannot run them. As collect.py does for
+    a failure replay, the run needs an output path without collector results, keeps its rows
+    as CSV staging and finalizes nothing; it writes POINTS_RECORD (the collector hash and
+    reference, the runtime, the row and its points, and the outcome with the failure)."""
+    from collector.provenance import collector_hash
+
+    output_root = output_path or os.getcwd()
+    os.makedirs(output_root, exist_ok=True)
+    if _holds_collector_results(output_root):
+        raise SystemExit(
+            f"--points: {output_root} already holds collector results; run a diagnosis in a directory "
+            "without them, so its rows can never replace or extend a table"
+        )
+    record = {
+        "diagnosis": "explicit --points run on one plan row's build; its rows stay CSV staging, never a table",
+        "collector_hash": collector_hash(_REPO_ROOT),
+        "collector_ref": (os.environ.get("AISIM_COLLECTOR_REF") or "").strip() or "unknown",
+        "framework": "SGLang",
+        "version": get_version("sglang"),
+        "row": list(row[:8]),
+        "points": [list(point) for point in row[8]],
+        "result": "ok",
+        "error": None,
+    }
+    try:
+        run_qwen38_module(*row, gpu_id, output_root)
+    except BaseException as error:
+        record.update(result="failed", error=str(error))
+        raise
+    finally:
+        with open(os.path.join(output_root, POINTS_RECORD), "w") as handle:
+            json.dump(record, handle, indent=1)
+            handle.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Qwen3.8-Flash-Next QSA/PLE module collector for SGLang")
     parser.add_argument("--component", choices=["qsa", "ple", "ple_gather"], required=True)
@@ -1915,14 +1999,17 @@ def main():
         ),
     )
     parser.add_argument("--output-path", default=None)
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--device", default="cuda:0", help="--points runs only; a collection runs on the visible GPUs (collect.py)"
+    )
     args = parser.parse_args()
+    rows = _cli_rows(plan("qwen38_module", "sglang", get_sm_version()).rows, args)
+    if args.points is None:
+        # A collection: collect.py runs the selected rows and writes their record.
+        sys.exit(_collect_rows(rows, args.output_path))
     gpu_id = int(args.device.split(":")[-1]) if ":" in args.device else 0
-    # A CLI reproduction runs the plan's own rows; --points replaces one row's points.
-    for component, phase, role, tp, kv, indexer, ple, model, points in _cli_rows(
-        plan("qwen38_module", "sglang", get_sm_version()).rows, args
-    ):
-        run_qwen38_module(component, phase, role, tp, kv, indexer, ple, model, points, gpu_id, args.output_path)
+    (row,) = rows
+    _run_points(row, gpu_id, args.output_path)
 
 
 if __name__ == "__main__":
