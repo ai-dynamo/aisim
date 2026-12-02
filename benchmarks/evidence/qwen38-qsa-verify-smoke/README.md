@@ -3,8 +3,12 @@
 This is the GPU smoke of the collector's QSA verify mode
 (`collector/sglang/collect_qwen38_module.py`, `--phase verify`): the MTP target-verify QSA call with the
 `indexer_latency` and `topk_latency` sub-times. The `collector/skips.py` entry for `qwen38_module` phase `verify`
-leaves the verify cases out of every collection. A future smoke re-enables them by removing that entry, under a new
-approval; the collector's CLI selects from the plan, so it cannot time them while the entry stands.
+leaves the verify cases out of every collection, and the collector's CLI selects from the plan, so no run on a
+branch that keeps the entry can time them. A future smoke runs from a branch commit that drops the entry. Merging
+that removal needs both a passing smoke and a consumer that reads verify rows (today's Rust loader skips them).
+
+The runs below used collector commit `dcb7af4e1`. Its collector tree is identical to `734319fea` on pull request
+1073, which this README cites.
 
 **Option B** is the design these runs test: each verify row carries the call's indexer and top-k kernel times, and a
 consumer prices the call as rest + indexer + top-k, each part at the context it follows. Its **committed rule** is
@@ -35,12 +39,13 @@ Each point is one module build's verify call, as `_run_qsa_verify_point` times i
 
 ### Run
 
-- **Job:** Slurm job 6745023 on 2026-12-02, one H200 (driver 615.71.10). Its 0.092 GPU-h (332 s) covered the whole
-  job, which also ran unrelated MoE and mHC nsys checks. The verify steps took 62 s (main run), 32 s (rule-0 rerun)
-  and 34 s (the same command under nsys, below), about 0.036 GPU-h.
+- **Job:** Slurm job 6745023 on 2026-12-02, one H200 (driver 615.71.10). GPU time, declared (the job's notes; no
+  Slurm record was kept): 332 s, 0.092 GPU-h, for the whole job, which also ran unrelated MoE and mHC nsys checks.
+  The verify steps, measured (the job script's step timestamps): 62 s (main run), 32 s (rule-0 rerun) and 34 s (the
+  same command under nsys, below), about 0.036 GPU-h.
 - **Image:** `lmsysorg/sglang:v0.5.23`, amd64 manifest `sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5`.
 - **Software:** SGLang 0.5.23, torch 2.14.1+cu130, FlashInfer 0.7.2.
-- **Collector:** `dcb7af4e1adef2ff378387a3215308f72b4eb48b`.
+- **Collector:** `734319fea5d6fb48d6e70f71126ce894ebc71948` (pull request 1073; see above).
 - **Configuration:** `Qwen/Qwen3.8-Flash-Next-FP8` at TP2, KV cache and indexer BF16, verify width 4 (NEXTN 3).
 - **Command** (plain run, no nsys), from `python/aisim`:
 
@@ -54,9 +59,9 @@ Each point is one module build's verify call, as `_run_qsa_verify_point` times i
   A second process ran `--points 10,249996,250000` alone (rule 0).
 - **Points:** `(batch, x - 4, x)` at the seed-42 FPM medians of each batch's per-request mean and max context
   (batch 8: mean 120,682, max 194,634; batch 10: mean 86,267, max 155,433), plus 160,000 and 250,000 for the slope.
-- **Raw output (sha256):** main run `qwen38_module_perf.txt`
-  `838758a6d08d6c20a7532f099d73b299cc354f97ac1f11f6bdac932125a262ca`; rerun
-  `d32cfa0ecf4eb7bccd1d0be532f9cc45f07280b2692c50d6c2bf29245f0048c3`.
+- **Raw output:** each run's `qwen38_module_perf.txt`, committed here as [`h200-tp2-main.csv`](h200-tp2-main.csv)
+  (sha256 `838758a6d08d6c20a7532f099d73b299cc354f97ac1f11f6bdac932125a262ca`) and
+  [`h200-tp2-rerun.csv`](h200-tp2-rerun.csv) (`d32cfa0ecf4eb7bccd1d0be532f9cc45f07280b2692c50d6c2bf29245f0048c3`).
 
 ### Rows
 
@@ -122,12 +127,12 @@ CUDA kernel". The nsys trace of the whole call is still written.
 
 ### Run
 
-- **Job:** Slurm job 1781175 on 2026-12-02, one B300 (NVIDIA B300 SXM6 AC, driver 580.126.09), 110 s, 0.03 GPU-h.
-  A first try, job 1780852 (2 min 1 s on one GPU, about 0.03 GPU-h), wrote no rows: its job script did not create
-  the output directory. The collector was not changed between the two.
+- **Job:** Slurm job 1781175 on 2026-12-02, one B300 (NVIDIA B300 SXM6 AC, driver 580.126.09). GPU time, measured
+  (sacct): 110 s, 0.03 GPU-h. A first try, job 1780852 (measured (sacct): 121 s on one GPU, 0.03 GPU-h), wrote no
+  rows: its job script did not create the output directory. The collector was not changed between the two.
 - **Image:** `lmsysorg/sglang:v0.5.23`, amd64 manifest `sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5`.
 - **Software:** SGLang 0.5.23, torch 2.14.1+cu130, FlashInfer 0.7.2.
-- **Collector:** `dcb7af4e1adef2ff378387a3215308f72b4eb48b`.
+- **Collector:** `734319fea5d6fb48d6e70f71126ce894ebc71948` (pull request 1073; see the top of this page).
 - **Configuration:** `nvidia/Qwen3.8-Flash-Next-NVFP4` at TP1, KV cache FP8 and indexer BF16, verify width 4. The
   QSA layer is BF16 in every declared checkpoint, so the collector builds it from the declared row,
   `Qwen/Qwen3.8-Flash-Next-FP8`, which the rows name.
@@ -144,9 +149,9 @@ CUDA kernel". The nsys trace of the whole call is still written.
 - **Points:** `(batch, x - 4, x)` at the seed-42 FPM medians of each batch's per-request mean and max context
   (batch 9: mean 84,834, max 155,137; batch 10: mean 80,158, max 154,228), plus 160,000 and 250,000 for the slope.
   Batch 9 (36 query rows) is below the indexer's CTA switch on 148 SMs and batch 10 (40 rows) above it.
-- **Raw output (sha256):** main run `qwen38_module_perf.txt`
-  `9da74e4b71a52d1c8283fe39fdc29cbb5f8337b6b57227012685c74624391b2a`; rerun
-  `680c5b634901103915802c6c534fe5b38363009954bcafae8576afe8b2644c68`.
+- **Raw output:** each run's `qwen38_module_perf.txt`, committed here as [`b300-tp1-main.csv`](b300-tp1-main.csv)
+  (sha256 `9da74e4b71a52d1c8283fe39fdc29cbb5f8337b6b57227012685c74624391b2a`) and
+  [`b300-tp1-rerun.csv`](b300-tp1-rerun.csv) (`680c5b634901103915802c6c534fe5b38363009954bcafae8576afe8b2644c68`).
 
 ### Rows
 
@@ -188,7 +193,7 @@ rows were seen, replaces the nsys batch-10 parts of rules 2 and 3:
 | 3 | batch 9 consumer formula | 165.7 | nsys span 190.8 | 0.868 | FAIL |
 | 4 | slope 160k -> 250k | 1.187 µs/k | FPM 1.331 ± 0.034 | 0.892 | PASS |
 | batch-10 FPM | [180k, 220k) 12 dP vs dT | 944.0 | 1079.8 | diff 136 <= 162 | PASS |
-| batch-10 FPM | [220k, 262k) 12 dP vs dT | 1009.4 | 1064.3 | diff 55 <= 60 | PASS |
+| batch-10 FPM | [220k, 262k) 12 dP vs dT | 1009.4 | 1064.3 | diff 55 <= 160 | PASS |
 
 Batch-10 FPM bins (µs; rest, indexer, top-k and P per QSA call from the rows):
 
@@ -214,7 +219,10 @@ against the nsys per-layer references, whose pass contexts are not known, reads 
 
 ## GPU time
 
-From the collector logs, per point (history fill, inputs, whole-call bench and sub-time profile), in seconds:
+Job-level GPU time is in each cell's Run section: measured (sacct) for both B300 jobs, declared for the H200 job and
+its verify steps, which have no Slurm record. The figures below are not from a job record; they are declared, read
+from the collector logs' timestamps, per point (history fill, inputs, whole-call bench and sub-time profile), in
+seconds:
 
 | Cell | First point | Later points | Six points | Rerun (one point, fresh process) | Process overhead |
 |---|---:|---:|---:|---:|---:|
@@ -226,7 +234,7 @@ later. The history fill (one-layer prefill of batch x context tokens) dominates 
 batch and the context. The process overhead is the step's wall time minus its points' time: start-up and the
 module build.
 
-At these per-point times the full verify plan of one SM (1,344 points in 12 module builds: TP 1, 2, 4 x 2 KV x 2
-indexer dtypes) would take about 1.2 GPU-h on H200 (1,344 x 2.9 s plus 12 x about 45 s of build and first-point
-overhead) and about 0.8 GPU-h on B300 (1,344 x 1.8 s plus the same overhead). Its points span batch 1 to 16 and
-context 16k to 256k, against the smoke's batch 8 to 10 and 80k to 250k, so this is an estimate.
+Estimated, not measured: at these per-point times the full verify plan of one SM (1,344 points in 12 module builds:
+TP 1, 2, 4 x 2 KV x 2 indexer dtypes) would take about 1.2 GPU-h on H200 (1,344 x 2.9 s plus 12 x about 45 s of
+build and first-point overhead) and about 0.8 GPU-h on B300 (1,344 x 1.8 s plus the same overhead). Its points span
+batch 1 to 16 and context 16k to 256k, against the smoke's batch 8 to 10 and 80k to 250k.
