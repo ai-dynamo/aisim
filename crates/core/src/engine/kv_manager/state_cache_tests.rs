@@ -1042,7 +1042,7 @@ fn active_state_source_is_not_charged_twice_during_restore_admission() {
     let cost = manager.get_lease_prefill_cost(&query, &reader);
     assert_eq!(cost.cached_tokens, 8);
     assert_eq!(
-        manager.admission_requirement(&reader, 12, &cost, 0),
+        manager.admission_requirement(&reader, &query, &cost, 0, usize::MAX.into()),
         AllocationRequirement::Blocks(3)
     );
     allocated(manager.allocate_lease(reader.owner(), &mut reader, 12, 2));
@@ -1982,7 +1982,7 @@ fn whole_prompt_state_admission_and_chunk_allocation_charge_physical_width() {
         let cost = manager.get_lease_prefill_cost(&request, &lease);
         assert_eq!(cost.cached_tokens, 4);
         assert_eq!(
-            manager.admission_requirement(&lease, 13, &cost, 0),
+            manager.admission_requirement(&lease, &request, &cost, 0, usize::MAX.into()),
             AllocationRequirement::Blocks(12)
         );
         assert_eq!(manager.num_active_blocks(), 0);

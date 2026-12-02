@@ -8624,6 +8624,7 @@ mod tests {
             worker,
             None,
             false,
+            false,
             &mut Vec::new(),
             &mut serde_json::Map::new(),
         )
@@ -8685,6 +8686,7 @@ mod tests {
                 ForwardPassWorkerType::Decode,
                 None,
                 false,
+                false,
                 &mut Vec::new(),
                 &mut serde_json::Map::new(),
             )
@@ -8708,6 +8710,7 @@ mod tests {
                 true,
                 ForwardPassWorkerType::Decode,
                 None,
+                false,
                 false,
                 &mut Vec::new(),
                 &mut serde_json::Map::new(),
