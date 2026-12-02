@@ -114,10 +114,14 @@ Rust table. The fallback depends on what the table holds for the quant mode:
 - **No rows of the requested distribution:** the lookup silently uses
   `uniform` instead. That value exists only in legacy tables, since the
   collector writes `balanced`. With no `uniform` rows, the slice is missing.
+  A `zipf_<s>` distribution never falls back: its slice is missing.
 - **Rows of the distribution, but not for the queried shape:** the slice is
   missing, with no fallback to another distribution.
 
-A missing slice raises under SILICON; HYBRID prices it empirically. The
+A missing slice raises under SILICON; HYBRID prices it empirically, except a
+`zipf_<s>` slice, which raises under HYBRID too and makes the forward-pass
+model not ready at construction
+([Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#moe-routing-of-the-verify-forward)). The
 [DeepEP-LL communication model](../methods/deepep-ll.md#9-monte-carlo-routing-model)
 does not sample `zipf_<s>` and treats it as an unknown name.
 

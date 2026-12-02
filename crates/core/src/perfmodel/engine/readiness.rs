@@ -3,6 +3,10 @@
 
 //! Construction-time table availability. Shape, slice and interpolation-domain
 //! coverage remains a query-time check; no synthetic workload is queried here.
+//! Exceptions are keys that have no estimate to fall back on: the
+//! Qwen3.8-Flash-Next module keys under SILICON, and a MoE slice whose
+//! distribution is read only from its own rows (`zipf_<s>`) under SILICON and
+//! HYBRID.
 
 use std::collections::HashMap;
 
@@ -14,7 +18,7 @@ use crate::common::enums::{
 use crate::config::PerfSource;
 use crate::operators::Op;
 use crate::operators::fpm_forward::{FpmForwardOp, FpmInterpolation, FpmPhase};
-use crate::perf_database::moe::MoeKernel;
+use crate::perf_database::moe::{MoeKernel, requires_own_rows};
 use crate::perf_database::{PerfDatabase, kernel_source_ok, parquet_loader::PerfReader};
 
 pub(super) fn validate<'a>(
@@ -880,15 +884,46 @@ impl Availability<'_> {
                                 && self.db.moe.low_latency_available()?)
                     }
                 };
-                if found {
-                    Ok(())
-                } else {
-                    Err(AicError::PerfDatabase(format!(
+                if !found {
+                    return Err(AicError::PerfDatabase(format!(
                         "required MoE data unavailable for kernel_source={:?} at {}",
                         moe.moe_kernel_source,
                         self.db.data_root.display()
-                    )))
+                    )));
                 }
+                // A distribution read only from its own rows has no estimate
+                // for a missing slice in SILICON or HYBRID, so its slice is
+                // required here rather than failing on the first step.
+                if requires_own_rows(&moe.workload_distribution)
+                    && matches!(
+                        self.db.database_mode,
+                        DatabaseMode::Silicon | DatabaseMode::Hybrid
+                    )
+                    && !self.db.moe.covers_slice(
+                        moe.moe_kernel_source.as_deref(),
+                        moe.hidden_size,
+                        moe.inter_size,
+                        moe.topk,
+                        moe.num_experts,
+                        moe.moe_tp_size,
+                        moe.moe_ep_size,
+                        moe.quant_mode,
+                        &moe.workload_distribution,
+                    )?
+                {
+                    return Err(self.db.moe.missing_slice(
+                        moe.moe_kernel_source.as_deref(),
+                        moe.hidden_size,
+                        moe.inter_size,
+                        moe.topk,
+                        moe.num_experts,
+                        moe.moe_tp_size,
+                        moe.moe_ep_size,
+                        moe.quant_mode,
+                        &moe.workload_distribution,
+                    ));
+                }
+                Ok(())
             }
             // State-space kernels keep their analytic SOL on a miss in every mode but SILICON,
             // where a missing table, an empty table, or a table without the kernel is a typed miss.
@@ -2432,6 +2467,77 @@ mod tests {
                 op.moe_kernel_source = source.map(str::to_owned);
                 let expected = source.is_some() || eligibility != Some(false);
                 assert_eq!(engine_readiness(db, Op::Moe(op)).is_ok(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn zipf_moe_readiness_requires_the_slice_in_silicon_and_hybrid() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+
+        // zipf_1.04 rows at moe_ep 2 only; power_law_1.2 at moe_ep 4.
+        let root = systems();
+        write_parquet(
+            &root
+                .path()
+                .join("data/b200_sxm/vllm/0.24.0/moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["fp8_block"; 2]),
+                Col::I64("num_tokens", vec![32; 2]),
+                Col::I64("hidden_size", vec![2560; 2]),
+                Col::I64("inter_size", vec![640; 2]),
+                Col::I64("topk", vec![10; 2]),
+                Col::I64("num_experts", vec![512; 2]),
+                Col::I64("moe_tp_size", vec![1; 2]),
+                Col::I64("moe_ep_size", vec![2, 4]),
+                Col::Str("distribution", vec!["zipf_1.04", "power_law_1.2"]),
+                Col::F64("latency", vec![0.14, 0.12]),
+            ],
+        );
+        let op = |distribution: &str, ep: u32| {
+            Op::Moe(MoeOp::new(
+                "generation_gdn_moe",
+                2560,
+                640,
+                10,
+                512,
+                1,
+                ep,
+                MoeQuantMode::Fp8Block,
+                distribution,
+            ))
+        };
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+            DatabaseMode::Sol,
+        ] {
+            let db = || {
+                PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::ALL)
+            };
+            assert!(
+                engine_readiness(db(), op("zipf_1.04", 2)).is_ok(),
+                "{mode:?}"
+            );
+            // Table presence is all other distributions need.
+            assert!(
+                engine_readiness(db(), op("power_law_1.2", 8)).is_ok(),
+                "{mode:?}"
+            );
+            let missing = engine_readiness(db(), op("zipf_1.04", 4));
+            if matches!(mode, DatabaseMode::Silicon | DatabaseMode::Hybrid) {
+                let message = missing.expect_err("no zipf rows at moe_ep 4").to_string();
+                assert!(
+                    message.contains("routing distribution zipf_1.04")
+                        && message.contains("moe_ep_size: 4"),
+                    "{mode:?}: {message}"
+                );
+            } else {
+                assert!(missing.is_ok(), "{mode:?}: {missing:?}");
             }
         }
     }
