@@ -5941,7 +5941,7 @@ mod state_cache_tests {
     #[rstest::rstest]
     #[case::cannot_fit(6, true)]
     #[case::state_headroom(8, false)]
-    fn speculative_resume_counts_state_checkpoint_blocks(
+    fn speculative_emission_counts_state_checkpoint_blocks(
         #[case] capacity: usize,
         #[case] rejected: bool,
     ) {
@@ -5976,10 +5976,10 @@ mod state_cache_tests {
             }
         }
         // Four token blocks, a working state and an internal checkpoint fill
-        // six blocks. Emitting the first token needs another block. The
-        // six-block case preempts once, then must reject rather than wait
-        // forever; eight blocks also cover checkpoint preservation at emission.
-        assert_eq!(core.state.preemptions_total, u64::from(rejected));
+        // six blocks. Emitting the first token needs another token block
+        // and a state preservation copy. The running-capacity guard rejects
+        // the six-block case before preemption; eight blocks complete it.
+        assert_eq!(core.state.preemptions_total, 0);
         assert_eq!(terminal.len(), 1);
         assert_eq!(terminal[0].uuid, id);
         assert_eq!(terminal[0].rejected, rejected);
@@ -6051,8 +6051,9 @@ mod state_cache_tests {
         // blocks. The full-budget plan reserves eight and peaks at ten.
         // With seven blocks free, only the actual admission footprint fits.
         let mut completed = std::collections::HashSet::new();
+        let mut now_ms = 0.0;
         for index in 0..8 {
-            let pass = step(&mut core);
+            let pass = core.try_execute_hidden_pass(now_ms).unwrap();
             if index == 0 {
                 assert!(
                     pass.admissions
@@ -6061,7 +6062,8 @@ mod state_cache_tests {
                 );
                 assert_eq!(core.state.requests[&resumed].num_computed_tokens, 64);
             }
-            core.complete_engine_boundary(pass.end_ms);
+            now_ms = pass.end_ms;
+            core.complete_engine_boundary(now_ms);
             for signal in pass.output_signals {
                 assert!(!signal.rejected);
                 if signal.completed {
@@ -6072,7 +6074,8 @@ mod state_cache_tests {
                 break;
             }
             if let Some(deadline) = core.next_internal_deadline_ms() {
-                core.process_internal_work(deadline);
+                now_ms = now_ms.max(deadline);
+                core.process_internal_work(now_ms);
             }
         }
         assert_eq!(completed, [first, resumed].into_iter().collect());
