@@ -94,6 +94,9 @@ pub(crate) enum DisaggPhase {
 
 pub(crate) struct DisaggRequestState {
     original: Option<ReplayRequestPayload>,
+    order: HandoffOrder,
+    pub(crate) input_tokens: usize,
+    pub(crate) output_tokens: usize,
     session_id: Option<String>,
     #[cfg(test)]
     arrival_ms: f64,
@@ -141,8 +144,13 @@ impl DisaggRequestState {
             .metadata()
             .preferred_prefill_dp_rank
             .or(decode_dp_rank);
+        let input_tokens = request.input_length();
+        let output_tokens = request.metadata().effective_max_output_tokens();
         Self {
             original: Some(request),
+            order,
+            input_tokens,
+            output_tokens,
             session_id,
             #[cfg(test)]
             arrival_ms,
@@ -172,17 +180,6 @@ impl DisaggRequestState {
         }
     }
 
-    pub(crate) fn original_request(&self) -> Result<&DirectRequest> {
-        self.original
-            .as_ref()
-            .ok_or_else(|| anyhow!("offline disagg replay request payload was already released"))
-            .and_then(|request| {
-                request.materialized_request().ok_or_else(|| {
-                    anyhow!("offline disagg replay request payload is not materialized")
-                })
-            })
-    }
-
     pub(crate) fn request_payload(&self) -> Result<&ReplayRequestPayload> {
         self.original
             .as_ref()
@@ -209,13 +206,6 @@ impl DisaggRequestState {
         Ok(())
     }
 
-    pub(crate) fn input_length(&self) -> Result<usize> {
-        self.original
-            .as_ref()
-            .map(ReplayRequestPayload::input_length)
-            .ok_or_else(|| anyhow!("offline disagg replay request payload was already released"))
-    }
-
     #[cfg(test)]
     pub(crate) fn materialized_tokens(&self) -> Result<Option<&[u32]>> {
         self.original
@@ -236,10 +226,28 @@ impl DisaggRequestState {
         self.session_id.as_deref()
     }
 
+    /// The engine that is submitted to second takes the stored request: nothing
+    /// reads its prompt afterwards, so only the first submission copies it.
+    fn take_original_request(&mut self) -> Result<DirectRequest> {
+        self.original
+            .take()
+            .map(ReplayRequestPayload::into_direct_request)
+            .ok_or_else(|| anyhow!("offline disagg replay request payload was already released"))
+    }
+
     pub(crate) fn build_prefill_request(&mut self) -> Result<DirectRequest> {
-        Ok(self
-            .materialize_original_request()?
-            .clone_with_output_limit(1))
+        let request = match self.order {
+            HandoffOrder::SourceFirst => self.materialize_original_request()?.clone(),
+            HandoffOrder::DestinationFirst => self.take_original_request()?,
+        };
+        Ok(request.with_output_limit(1))
+    }
+
+    pub(crate) fn build_destination_request(&mut self) -> Result<DirectRequest> {
+        match self.order {
+            HandoffOrder::SourceFirst => self.take_original_request(),
+            HandoffOrder::DestinationFirst => Ok(self.materialize_original_request()?.clone()),
+        }
     }
 
     pub(crate) fn take_replay_hashes(&mut self) -> Option<ReplayRequestHashes> {

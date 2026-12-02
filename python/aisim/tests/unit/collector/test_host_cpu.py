@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import sys
+import types
+from pathlib import Path
 
 import pytest
 from collector.host_cpu import adapters
@@ -127,6 +130,202 @@ def test_ledger_entry_costs_plus_remainder_equal_the_allocation(tmp_path):
 
 def test_every_campaign_framework_has_an_adapter():
     assert set(adapters.ADAPTERS) == {"vllm", "sglang", "trtllm"}
+
+
+class _FakeTokenizer:
+    """Records every call so a test can see which request-path steps an adapter ran."""
+
+    chat_template = "{{ messages }}"
+    is_fast = True
+
+    def __init__(self, lossy=False):
+        self.calls = []
+        self._lossy = lossy
+
+    def apply_chat_template(self, messages, tokenize=False, **kwargs):
+        self.calls.append("template_ids" if tokenize else "template_text")
+        if tokenize:
+            return [1, 2, 3] + ([9] if self._lossy else [])
+        return "x" * 12
+
+    def encode(self, text, **kwargs):
+        self.calls.append("encode")
+        return [1, 2, 3] if text else []
+
+    def decode(self, ids):
+        self.calls.append("decode")
+        return "x" * len(ids)
+
+
+def _install_fake_sglang(monkeypatch, tmp_path, *, architectures, tokenizer, config=None, reuses_prompt_ids=True):
+    """A minimal ``sglang`` and ``orjson`` for the adapter, with a model directory holding ``config.json``."""
+    monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)  # the adapter sets it for a multimodal model
+    modules = {}
+
+    def module(name, **attributes):
+        value = types.ModuleType(name)
+        value.__dict__.update(attributes)
+        modules[name] = value
+
+    class Request:
+        @classmethod
+        def model_validate(cls, value):
+            return value
+
+    module("sglang", __version__="0.5.23")
+    module("sglang.srt")
+    module("sglang.srt.entrypoints")
+    module("sglang.srt.entrypoints.openai")
+    module("sglang.srt.entrypoints.openai.protocol", ChatCompletionRequest=Request)
+    chat = type(
+        "OpenAIServingChat", (), {"_can_reuse_text_only_prompt_ids": lambda self: True} if reuses_prompt_ids else {}
+    )
+    module("sglang.srt.entrypoints.openai.serving_chat", OpenAIServingChat=chat)
+    module("sglang.srt.configs")
+    module("sglang.srt.configs.model_config", multimodal_model_archs=["Qwen4ExpForConditionalGeneration"])
+    module("sglang.srt.utils")
+    loaded = []
+    module(
+        "sglang.srt.utils.hf_transformers",
+        get_processor=lambda model, trust_remote_code=False: loaded.append("processor") or "processor",
+        get_tokenizer_from_processor=lambda processor: loaded.append("from_processor") or tokenizer,
+    )
+    module("sglang.srt.utils.hf_transformers_utils", get_tokenizer=lambda model, trust_remote_code=False: tokenizer)
+    module("orjson", dumps=lambda value: loaded.append("key") or json.dumps(value, default=str).encode())
+    module("transformers", __version__="5")
+    for name, value in modules.items():
+        monkeypatch.setitem(sys.modules, name, value)
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"architectures": architectures, **(config or {})}))
+    return str(model), loaded
+
+
+_BODY = {"messages": [{"role": "user", "content": "hello"}]}
+
+
+def test_sglang_adapter_times_the_multimodal_cache_key_and_decode_and_loads_the_processor_tokenizer(
+    monkeypatch, tmp_path
+):
+    tokenizer = _FakeTokenizer()
+    model, loaded = _install_fake_sglang(
+        monkeypatch, tmp_path, architectures=["Qwen4ExpForConditionalGeneration"], tokenizer=tokenizer
+    )
+    monkeypatch.setenv("HOST_COST_TOKENIZER_WORKERS", "6")
+    adapter = adapters.SglangAdapter(model)
+    tokenizer.calls.clear()
+    loaded.clear()
+    row = adapter.time_request(_BODY)
+    # The key is built before the template; the decode follows the encode.
+    assert loaded == ["key"] and tokenizer.calls == ["template_text", "encode", "decode"]
+    assert row["tokens"] == 3 and {"json", "validate", "template", "encode"} <= set(row)
+    environment = adapter.environment()
+    assert environment["multimodal_prompt_cache"] is True and environment["tokenizer_workers"] == 6
+    assert environment["tokenizer_loader"].startswith("sglang get_processor")
+
+
+def test_sglang_adapter_records_the_key_inside_template_and_the_decode_inside_encode(monkeypatch, tmp_path):
+    tokenizer = _FakeTokenizer()
+    model, _ = _install_fake_sglang(
+        monkeypatch, tmp_path, architectures=["Qwen4ExpForConditionalGeneration"], tokenizer=tokenizer
+    )
+    adapter = adapters.SglangAdapter(model)
+    durations = iter([1.0, 2.0, 30.0, 400.0, 5000.0, 60000.0])  # json, validate, key, template, encode, decode
+
+    def timed(fn):
+        return fn(), next(durations)
+
+    monkeypatch.setattr(adapters, "_timed", timed)
+    row = adapter.time_request(_BODY)
+    assert row["json"] == 1.0 and row["validate"] == 2.0
+    assert row["template"] == 30.0 + 400.0 and row["encode"] == 5000.0 + 60000.0
+
+
+def test_sglang_adapter_runs_only_template_and_encode_for_a_text_model(monkeypatch, tmp_path):
+    tokenizer = _FakeTokenizer()
+    model, loaded = _install_fake_sglang(monkeypatch, tmp_path, architectures=["LlamaForCausalLM"], tokenizer=tokenizer)
+    monkeypatch.delenv("HOST_COST_TOKENIZER_WORKERS", raising=False)
+    adapter = adapters.SglangAdapter(model)
+    tokenizer.calls.clear()
+    adapter.time_request(_BODY)
+    assert tokenizer.calls == ["template_text", "encode"] and "processor" not in loaded
+    assert adapter.environment()["multimodal_prompt_cache"] is False
+    assert adapter.environment()["tokenizer_workers"] == 1
+
+
+def test_sglang_adapter_refuses_a_tokenizer_whose_text_round_trip_is_lossy(monkeypatch, tmp_path):
+    model, _ = _install_fake_sglang(
+        monkeypatch, tmp_path, architectures=["LlamaForCausalLM"], tokenizer=_FakeTokenizer(lossy=True)
+    )
+    with pytest.raises(NotImplementedError, match="lossy"):
+        adapters.SglangAdapter(model)
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        ({"reuses_prompt_ids": False}, "second time"),
+        ({"config": {"language_model_only": True}}, "server flags"),
+        ({"architectures": ["Gemma3ForConditionalGeneration"]}, "server flags"),
+        ({"architectures": ["SomeNewForCausalLM"], "config": {"vision_config": {"x": 1}}}, "vision config"),
+        ({"architectures": []}, "no architecture"),
+    ],
+)
+def test_sglang_adapter_refuses_a_multimodal_decision_it_cannot_reproduce(monkeypatch, tmp_path, kwargs, message):
+    arguments = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "tokenizer": _FakeTokenizer(),
+        **kwargs,
+    }
+    model, _ = _install_fake_sglang(monkeypatch, tmp_path, **arguments)
+    with pytest.raises((NotImplementedError, ValueError), match=message):
+        adapters.SglangAdapter(model)
+
+
+def test_sglang_adapter_refuses_a_multimodal_model_whose_tokenizer_adds_specials(monkeypatch, tmp_path):
+    class AutoSpecials(_FakeTokenizer):
+        def encode(self, text, **kwargs):
+            self.calls.append("encode")
+            return [0, 1, 2, 3] if text else [0]  # an empty text still yields a special token
+
+    model, _ = _install_fake_sglang(
+        monkeypatch, tmp_path, architectures=["Qwen4ExpForConditionalGeneration"], tokenizer=AutoSpecials()
+    )
+    with pytest.raises(NotImplementedError, match="auto-adds special tokens"):
+        adapters.SglangAdapter(model)
+
+
+def test_sglang_adapter_does_not_fall_back_to_another_tokenizer_loader(monkeypatch, tmp_path):
+    model, _ = _install_fake_sglang(
+        monkeypatch, tmp_path, architectures=["LlamaForCausalLM"], tokenizer=_FakeTokenizer()
+    )
+
+    def failing(model, trust_remote_code=False):
+        raise RuntimeError("loader failed")
+
+    monkeypatch.setattr(sys.modules["sglang.srt.utils.hf_transformers_utils"], "get_tokenizer", failing)
+    with pytest.raises(RuntimeError, match="loader failed"):
+        adapters.SglangAdapter(model)
+
+
+def test_sglang_adapter_refuses_a_non_positive_worker_count(monkeypatch, tmp_path):
+    model, _ = _install_fake_sglang(
+        monkeypatch, tmp_path, architectures=["LlamaForCausalLM"], tokenizer=_FakeTokenizer()
+    )
+    monkeypatch.setenv("HOST_COST_TOKENIZER_WORKERS", "0")
+    with pytest.raises(ValueError, match="positive integer"):
+        adapters.SglangAdapter(model)
+
+
+def test_the_campaign_covers_the_qwen38_tokenizer_and_the_gb300_system():
+    from collector.host_cpu import config, prefetch, stage
+
+    assert config.TOKENIZER_MODELS["qwen38"] == "Qwen/Qwen3.8-Flash-Next-FP8"
+    assert "gb300" in config.SYSTEMS and stage.GPU_TYPES["gb300"] == "GB300"
+    assert set(config.SYSTEMS) == set(stage.GPU_TYPES)
+    clusters = json.loads((Path(config.__file__).parent / "slurm" / "clusters.json").read_text())
+    assert clusters["gb300"]["images"]["sglang"].startswith("sglang-0523-arm64")
+    assert {"*preprocessor_config.json", "processor_config.json"} <= set(prefetch.TOKENIZER_PATTERNS)
 
 
 def test_internal_evidence_lists_the_host_record_and_job_records(tmp_path):

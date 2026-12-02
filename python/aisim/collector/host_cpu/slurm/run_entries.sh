@@ -7,6 +7,12 @@
 set -uo pipefail
 framework=$1 out=$2 code=$3 tok=$4 payloads=$5 count=$6 repeats=$7
 shift 7
+# SGLang's tokenizer worker count is part of an entry's identity and HOST_COST_TOKENIZER_WORKERS names one deployment's
+# count, so it may not be stamped on several keys at once.
+if [ "$framework" = sglang ] && [ -n "${HOST_COST_TOKENIZER_WORKERS:-}" ] && [ "$#" -gt 1 ]; then
+    echo "HOST_COST_TOKENIZER_WORKERS applies to every key of a job: run one SGLang key per job" >&2
+    exit 2
+fi
 export PYTHONPATH="$code/python/aisim" TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
 for key in "$@"; do
     start=$(date +%s)

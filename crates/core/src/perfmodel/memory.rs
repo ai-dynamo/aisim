@@ -328,6 +328,12 @@ fn estimate_kwargs<'py>(
     kwargs.set_item("moe_tp_size", parallel.moe_tp_size)?;
     kwargs.set_item("moe_ep_size", parallel.moe_ep_size)?;
     kwargs.set_item("cp_size", parallel.cp_size.unwrap_or(1))?;
+    if let Some(dcp_size) = parallel.dcp_size {
+        kwargs.set_item("dcp_size", dcp_size)?;
+    }
+    if let Some(block_size) = engine.kv_block_size {
+        kwargs.set_item("scheduler_block_size", block_size)?;
+    }
     kwargs.set_item(
         "fpm_profile",
         engine.extra.get("fpm_profile").map(String::as_str),
@@ -664,6 +670,8 @@ mod tests {
         );
         Python::attach(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
+            assert!(!kwargs.contains("dcp_size")?);
+            assert!(!kwargs.contains("scheduler_block_size")?);
             assert_eq!(
                 kwargs
                     .get_item("fpm_profile")?
@@ -677,6 +685,19 @@ mod tests {
                     .expect("reservation kwarg must be present")
                     .extract::<u64>()?,
                 req.cuda_graph_reserved_bytes
+            );
+
+            req.engine.parallel.tp_size = 4;
+            req.engine.parallel.dcp_size = Some(2);
+            req.engine.kv_block_size = Some(64);
+            let explicit = estimate_kwargs(py, &req)?;
+            assert_eq!(explicit.get_item("dcp_size")?.unwrap().extract::<u32>()?, 2);
+            assert_eq!(
+                explicit
+                    .get_item("scheduler_block_size")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                64
             );
 
             let breakdown = PyDict::new(py);

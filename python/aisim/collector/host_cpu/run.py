@@ -78,7 +78,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--framework", choices=sorted(ADAPTERS), required=True)
     parser.add_argument("--tokenizer", required=True, help="tokenizer family key, e.g. qwen2")
-    parser.add_argument("--model", required=True, help="HF id or local path holding the tokenizer files")
+    parser.add_argument(
+        "--model",
+        required=True,
+        help="local directory with the tokenizer files (SGLang also reads config.json), or an HF id (vLLM, TRT-LLM)",
+    )
     parser.add_argument("--payloads", type=Path, required=True, help="AgentX raw.jsonl with request payloads")
     parser.add_argument("--count", type=int, default=60)
     parser.add_argument("--warmup", type=int, default=3)
