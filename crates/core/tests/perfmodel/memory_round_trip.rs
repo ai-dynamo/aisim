@@ -93,6 +93,7 @@ fn request(tolerance_fraction: Option<f64>) -> KvCacheEstimateRequest {
             linear_attention_decode_backend: None,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 tp_size: 1,

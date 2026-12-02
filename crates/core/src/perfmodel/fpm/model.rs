@@ -2691,6 +2691,13 @@ fn build_native_candidate(
         ));
     }
     if config.estimation_mode == EstimationMode::FpmInterpolation
+        && config.cuda_graph_backend_prefill.is_some()
+    {
+        return Err(AicError::UnsupportedModel(
+            "FPM interpolation does not support cuda_graph_backend_prefill".into(),
+        ));
+    }
+    if config.estimation_mode == EstimationMode::FpmInterpolation
         && config.nextn != 0
         && config.validate_fpm_execution()?.is_none()
     {
@@ -3428,6 +3435,24 @@ mod fallback_errors {
                     .contains("linear_attention_prefill_backend")
             );
         }
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn interpolation_candidate_does_not_discard_the_prefill_graph_backend() {
+        // Auto selection skips the interpolation candidate: whole-forward FPM
+        // data does not record the prefill CUDA-graph backend.
+        let mut config = ForwardPassPerfModelConfig::new(
+            "model",
+            "system",
+            crate::BackendKind::Sglang,
+            crate::ForwardPassWorkerType::Prefill,
+        );
+        config.cuda_graph_backend_prefill = Some(crate::PrefillCudaGraphBackend::Disabled);
+        config.estimation_mode = EstimationMode::FpmInterpolation;
+        let error = build_native_candidate(&config).err().unwrap();
+        assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");
+        assert!(error.to_string().contains("cuda_graph_backend_prefill"));
     }
 
     #[test]

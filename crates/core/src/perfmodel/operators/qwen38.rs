@@ -19,9 +19,9 @@
 //! - [`Qwen38HcOp`]: one `GatedResidual` hyper-connection read (`mix`) or
 //!   write (`combine`), fused with the next norm when serving fuses it. Rows:
 //!   `mhc_module_perf` tagged with this architecture.
-//! - [`Qwen38PrefillHostOp`]: the host time of one eager prefill forward, a
-//!   floor the engine combines with the forward's GPU time (measured
-//!   constants, see the op).
+//! - [`Qwen38PrefillHostOp`]: the host time of one prefill forward's eager
+//!   launches, a floor the engine combines with the forward's GPU time
+//!   (measured constants per prefill CUDA-graph backend, see the op).
 //!
 //! Execution boundaries follow sgl-project/sglang v0.5.23
 //! (297e54fd105e974cdf401e5b4d20253a22c16f90, Apache-2.0):
@@ -32,7 +32,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::enums::{DatabaseMode, GemmQuantMode, KvCacheQuantMode};
+use crate::common::enums::{
+    DatabaseMode, GemmQuantMode, KvCacheQuantMode, PrefillCudaGraphBackend,
+};
 use crate::common::error::AicError;
 use crate::common::system_spec::{SystemSpec, quant_tc_flops};
 use crate::operators::attention::query_mem_op;
@@ -854,11 +856,13 @@ impl Qwen38HcOp {
     }
 }
 
-/// Host time of one eager SGLang v0.5.23 prefill forward of Qwen3.8-Flash-Next
-/// (target extend plus draft prefill): kernel launches per forward times the
-/// host time of one launch. SGLang runs the prefill as a breakable CUDA graph
-/// with about 1,500-1,850 eager launches between graph segments, so a short
-/// prefill is bound by the host, not the GPU. The context walker combines this
+/// Host time of the eager launches of one SGLang v0.5.23 prefill forward of
+/// Qwen3.8-Flash-Next (target extend plus draft prefill): kernel launches per
+/// forward times the host time of one launch. With the breakable prefill CUDA
+/// graph (SGLang's CUDA default) the forward makes about 1,500-1,850 eager
+/// launches between graph segments, so a short prefill is bound by the host,
+/// not the GPU. The deployment's `cuda_graph_backend_prefill` selects the
+/// launch table (see [`Self::pricing_label`]). The context walker combines this
 /// floor `H` with the GPU time `G` of the other prefill ops as
 /// [`floored_prefill_ms`]; this op must be the last context op. The agg
 /// estimator's composed steps pay the floor of their prefill (computed on the
@@ -879,6 +883,10 @@ pub struct Qwen38PrefillHostOp {
     /// for this model).
     pub tp_size: u32,
     pub moe_ep_size: u32,
+    /// SGLang `--cuda-graph-backend-prefill` of the deployment; `None` when
+    /// unknown. Ops serialized before the field existed read `None`.
+    #[serde(default)]
+    pub cuda_graph_backend_prefill: Option<PrefillCudaGraphBackend>,
 }
 
 /// Share of the host floor that stays exposed when the GPU work is longer:
@@ -902,8 +910,14 @@ pub const PREFILL_HOST_EXPOSED: f64 = 0.182;
 /// Per-request new tokens from which a forward runs the long launch count.
 const PREFILL_LONG_TOKENS: u32 = 128;
 
-/// `(system, tp_size, moe_ep_size, launches below PREFILL_LONG_TOKENS,
-/// launches at or above it, host us per launch)`, as printed by
+/// One launch-cost row: `(system, tp_size, moe_ep_size, launches below
+/// PREFILL_LONG_TOKENS, launches at or above it, host us per launch)`.
+type LaunchCost = (&'static str, u32, u32, u32, u32, f64);
+
+/// Launch costs with the breakable prefill CUDA graph. The captures ran
+/// without `--cuda-graph-backend-prefill`, which SGLang v0.5.23 resolves to
+/// `breakable` on CUDA (`cuda_graph_config.py` `default_prefill_backend`);
+/// nsys shows graph launches in every prefill forward. Rows as printed by
 /// `benchmarks/evidence/qwen38-prefill-host-floor/recompute.py` from the
 /// per-shape table there (a unit test keeps the two equal). Launches: CUDA
 /// launch API calls per single-request prefill forward in nsys (exactly
@@ -924,7 +938,7 @@ const PREFILL_LONG_TOKENS: u32 = 128;
 /// the wall at the measured shape). Jobs: B200 TP1 3113698, TP2 3117086; B300
 /// TP1 1766473, TP4/EP4 1766474; GB300 TP1 2501126, TP4/EP4 2501128; H200
 /// TP2/EP2 6712269, TP4/EP4 6712278.
-const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 8] = [
+const PREFILL_LAUNCH_COST: [LaunchCost; 8] = [
     ("b200_sxm", 1, 1, 1511, 1695, 20.4),
     // B200 TP2 rests on its 32- and 128-token single-request shapes (25.7 and
     // 24.3 us; walls 42.0 ms, bimodal, and 44.2 ms against floors of 40.8 and
@@ -944,25 +958,94 @@ const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 8] = [
     ("h200_sxm", 4, 4, 1469, 1469, 28.5),
 ];
 
+/// Launch costs of an eager prefill, the same row shape as
+/// [`PREFILL_LAUNCH_COST`]. Rows come from captures with
+/// `--cuda-graph-backend-prefill disabled` on the launch-cost harness: CUDA
+/// launch API calls per single-request prefill forward in nsys, and host us
+/// per launch as the median over the cell's single-request host-bound shapes,
+/// as for the breakable table. Empty until measured; a disabled deployment
+/// without a row is priced from the breakable row and labelled. An eager row
+/// keeps [`PREFILL_HOST_EXPOSED`], which was measured with the breakable graph.
+const PREFILL_EAGER_LAUNCH_COST: [LaunchCost; 0] = [];
+
+/// Label of a floor priced from the breakable row of a disabled deployment.
+pub const EAGER_PREFILL_NOT_MEASURED: &str = "eager prefill not measured for this deployment";
+/// Label of a floor priced from the breakable row of a full-graph deployment.
+pub const FULL_PREFILL_GRAPH_NOT_MEASURED: &str =
+    "full prefill graph not measured; priced as breakable";
+/// Label of a floor priced from the breakable row of an unknown backend.
+pub const PREFILL_GRAPH_BACKEND_UNKNOWN: &str =
+    "prefill graph backend unknown; priced as breakable";
+
 impl Qwen38PrefillHostOp {
     /// Host ms of one prefill forward whose requests extend `tokens` each.
     pub fn host_ms(&self, db: &PerfDatabase, tokens: u32) -> f64 {
+        self.launch_cost(db)
+            .map_or(0.0, |(row, _)| row_ms(row, tokens))
+    }
+
+    /// The launch row that prices this deployment's floor on `db`, and the
+    /// label of a row measured with another prefill graph backend. `None`:
+    /// no floor (another backend or version, or no row for the system and
+    /// TP/EP size).
+    fn launch_cost(
+        &self,
+        db: &PerfDatabase,
+    ) -> Option<(&'static LaunchCost, Option<&'static str>)> {
         if db.backend != "sglang" || db.version != "0.5.23" {
-            return 0.0;
+            return None;
         }
-        PREFILL_LAUNCH_COST
-            .iter()
-            .find(|(system, tp, ep, ..)| {
-                *system == db.system && *tp == self.tp_size && *ep == self.moe_ep_size
+        self.select_row(&db.system, &PREFILL_LAUNCH_COST, &PREFILL_EAGER_LAUNCH_COST)
+    }
+
+    /// The label of the floor this op prices on `db`, if it reads a row
+    /// measured with another prefill graph backend. No floor (including SOL)
+    /// has no label.
+    pub fn pricing_label(&self, db: &PerfDatabase) -> Option<&'static str> {
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return None;
+        }
+        self.launch_cost(db).and_then(|(_, label)| label)
+    }
+
+    /// Selection over a breakable and an eager table:
+    ///
+    /// - `disabled` reads its eager row, else the breakable row, labelled;
+    /// - `breakable` reads the breakable row;
+    /// - `full` and an unknown backend read the breakable row, labelled.
+    fn select_row<'a>(
+        &self,
+        system: &str,
+        breakable: &'a [LaunchCost],
+        eager: &'a [LaunchCost],
+    ) -> Option<(&'a LaunchCost, Option<&'static str>)> {
+        let find = |table: &'a [LaunchCost]| {
+            table.iter().find(|(row_system, tp, ep, ..)| {
+                *row_system == system && *tp == self.tp_size && *ep == self.moe_ep_size
             })
-            .map_or(0.0, |&(_, _, _, short, long, us)| {
-                let launches = if tokens < PREFILL_LONG_TOKENS {
-                    short
-                } else {
-                    long
-                };
-                f64::from(launches) * us / 1000.0
-            })
+        };
+        let label = match self.cuda_graph_backend_prefill {
+            Some(PrefillCudaGraphBackend::Disabled) => {
+                if let Some(row) = find(eager) {
+                    return Some((row, None));
+                }
+                Some(EAGER_PREFILL_NOT_MEASURED)
+            }
+            Some(PrefillCudaGraphBackend::Breakable) => None,
+            Some(PrefillCudaGraphBackend::Full) => Some(FULL_PREFILL_GRAPH_NOT_MEASURED),
+            None => Some(PREFILL_GRAPH_BACKEND_UNKNOWN),
+        };
+        find(breakable).map(|row| (row, label))
+    }
+
+    /// The source of this op's floor on `db`: `Estimated` when it reads a
+    /// row of another prefill graph backend ([`Self::pricing_label`]).
+    pub fn source(&self, db: &PerfDatabase) -> Source {
+        if self.pricing_label(db).is_some() {
+            Source::Estimated
+        } else {
+            Source::Empirical
+        }
     }
 
     /// The raw floor `H`; the context walker turns it into this op's share.
@@ -971,8 +1054,18 @@ impl Qwen38PrefillHostOp {
             DatabaseMode::Sol | DatabaseMode::SolFull => 0.0,
             _ => self.host_ms(db, tokens),
         };
-        Ok(PerformanceResult::new(host, Source::Empirical))
+        Ok(PerformanceResult::new(host, self.source(db)))
     }
+}
+
+/// Host ms of a forward whose requests extend `tokens` each, from one row.
+fn row_ms(&(_, _, _, short, long, us): &LaunchCost, tokens: u32) -> f64 {
+    let launches = if tokens < PREFILL_LONG_TOKENS {
+        short
+    } else {
+        long
+    };
+    f64::from(launches) * us / 1000.0
 }
 
 /// A prefill forward's time from its GPU time `gpu_ms` and host floor `host_ms`.
@@ -1298,6 +1391,14 @@ pub(crate) mod tests {
             name: "context_host_launch".into(),
             tp_size,
             moe_ep_size: 1,
+            cuda_graph_backend_prefill: Some(PrefillCudaGraphBackend::Breakable),
+        }
+    }
+
+    fn with_backend(backend: Option<PrefillCudaGraphBackend>) -> Qwen38PrefillHostOp {
+        Qwen38PrefillHostOp {
+            cuda_graph_backend_prefill: backend,
+            ..host(1)
         }
     }
 
@@ -1308,6 +1409,7 @@ pub(crate) mod tests {
         assert!((host(1).host_ms(&db, 32) - 1511.0 * 0.0204).abs() < 1e-9);
         assert!((host(1).host_ms(&db, 128) - 1695.0 * 0.0204).abs() < 1e-9);
         assert_eq!(host(1).query(&db, 4096).unwrap().source, Source::Empirical);
+        assert_eq!(host(1).pricing_label(&db), None);
         // B200 TP2 has its own row; TP4 and other expert-parallel sizes have none.
         assert!((host(2).host_ms(&db, 4096) - 1816.0 * 0.025).abs() < 1e-9);
         assert_eq!(host(4).host_ms(&db, 4096), 0.0);
@@ -1322,6 +1424,133 @@ pub(crate) mod tests {
         // Measured on SGLang 0.5.23 only.
         let (_other, db) = b200_db("0.5.24");
         assert_eq!(host(1).host_ms(&db, 4096), 0.0);
+    }
+
+    /// A stand-in eager row for B200 TP1 (not a measurement): 100 launches
+    /// below 128 tokens, 200 from 128, 10 us each.
+    const TEST_EAGER: [LaunchCost; 1] = [("b200_sxm", 1, 1, 100, 200, 10.0)];
+
+    #[test]
+    fn prefill_graph_backend_selects_the_launch_row() {
+        use PrefillCudaGraphBackend::{Breakable, Disabled, Full};
+        let breakable = &PREFILL_LAUNCH_COST[0];
+        assert_eq!(breakable.0, "b200_sxm");
+        let select = |backend, eager: &'static [LaunchCost]| {
+            with_backend(backend)
+                .select_row("b200_sxm", &PREFILL_LAUNCH_COST, eager)
+                .map(|(row, label)| (*row, label))
+        };
+        // Disabled with an eager row reads it, unlabelled.
+        assert_eq!(
+            select(Some(Disabled), &TEST_EAGER),
+            Some((TEST_EAGER[0], None))
+        );
+        // Disabled without one reads the breakable row, labelled.
+        assert_eq!(
+            select(Some(Disabled), &[]),
+            Some((*breakable, Some(EAGER_PREFILL_NOT_MEASURED)))
+        );
+        // Breakable reads the breakable row, never the eager one.
+        assert_eq!(
+            select(Some(Breakable), &TEST_EAGER),
+            Some((*breakable, None))
+        );
+        // Full and an unknown backend read the breakable row, labelled.
+        assert_eq!(
+            select(Some(Full), &TEST_EAGER),
+            Some((*breakable, Some(FULL_PREFILL_GRAPH_NOT_MEASURED)))
+        );
+        assert_eq!(
+            select(None, &TEST_EAGER),
+            Some((*breakable, Some(PREFILL_GRAPH_BACKEND_UNKNOWN)))
+        );
+        // No row for the system: no floor and no label, whatever the backend.
+        for backend in [None, Some(Breakable), Some(Full), Some(Disabled)] {
+            assert_eq!(
+                with_backend(backend).select_row("gb200", &PREFILL_LAUNCH_COST, &TEST_EAGER),
+                None
+            );
+        }
+        // The eager row prices with the same token switch.
+        assert!((row_ms(&TEST_EAGER[0], 32) - 1.0).abs() < 1e-12);
+        assert!((row_ms(&TEST_EAGER[0], 128) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unmeasured_prefill_graph_backends_price_breakable_and_say_so() {
+        use PrefillCudaGraphBackend::{Breakable, Disabled, Full};
+        // No eager row is measured yet.
+        assert!(PREFILL_EAGER_LAUNCH_COST.is_empty());
+        let (_root, db) = b200_db("0.5.23");
+        let breakable = host(1).host_ms(&db, 4096);
+        for (backend, label) in [
+            (Some(Breakable), None),
+            (Some(Disabled), Some(EAGER_PREFILL_NOT_MEASURED)),
+            (Some(Full), Some(FULL_PREFILL_GRAPH_NOT_MEASURED)),
+            (None, Some(PREFILL_GRAPH_BACKEND_UNKNOWN)),
+        ] {
+            let op = with_backend(backend);
+            assert_eq!(op.host_ms(&db, 4096), breakable, "{backend:?}");
+            assert_eq!(op.pricing_label(&db), label, "{backend:?}");
+            let result = op.query(&db, 4096).unwrap();
+            assert_eq!(result.latency_ms, breakable);
+            let source = if label.is_some() {
+                Source::Estimated
+            } else {
+                Source::Empirical
+            };
+            assert_eq!(result.source, source, "{backend:?}");
+        }
+        // No floor carries no label: SOL, another version, another TP size.
+        let sol = b200_db("0.5.23")
+            .1
+            .with_mode(DatabaseMode::Sol, crate::common::enums::TransferPolicy::ALL);
+        assert_eq!(with_backend(None).pricing_label(&sol), None);
+        assert_eq!(
+            with_backend(None).query(&sol, 4096).unwrap().source,
+            Source::Empirical
+        );
+        let (_other, newer) = b200_db("0.5.24");
+        assert_eq!(with_backend(None).pricing_label(&newer), None);
+        let mut tp4 = with_backend(None);
+        tp4.tp_size = 4;
+        assert_eq!(tp4.pricing_label(&db), None);
+    }
+
+    #[test]
+    fn prefill_host_op_serde_keeps_the_backend_and_reads_ops_without_it() {
+        let op = with_backend(Some(PrefillCudaGraphBackend::Disabled));
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(json["cuda_graph_backend_prefill"], "disabled");
+        assert_eq!(
+            serde_json::from_value::<Qwen38PrefillHostOp>(json).unwrap(),
+            op
+        );
+        // An unknown backend round-trips as null.
+        let unknown = with_backend(None);
+        let json = serde_json::to_value(&unknown).unwrap();
+        assert!(json["cuda_graph_backend_prefill"].is_null());
+        assert_eq!(
+            serde_json::from_value::<Qwen38PrefillHostOp>(json).unwrap(),
+            unknown
+        );
+        // An op serialized before the field existed loads as unknown.
+        let legacy: Qwen38PrefillHostOp = serde_json::from_value(serde_json::json!({
+            "name": "context_host_launch",
+            "tp_size": 1,
+            "moe_ep_size": 1,
+        }))
+        .unwrap();
+        assert_eq!(legacy, unknown);
+        // Only SGLang's three values parse.
+        let err = serde_json::from_value::<Qwen38PrefillHostOp>(serde_json::json!({
+            "name": "context_host_launch",
+            "tp_size": 1,
+            "moe_ep_size": 1,
+            "cuda_graph_backend_prefill": "tc_piecewise",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 
     #[test]

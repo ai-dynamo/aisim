@@ -1243,6 +1243,7 @@ struct EngineBuildRequest {
     linear_attention_decode_backend: Option<String>,
     linear_attention_verify_backend: Option<String>,
     linear_attention_replayssm_spec: bool,
+    cuda_graph_backend_prefill: Option<crate::PrefillCudaGraphBackend>,
     nextn: u32,
     speculation: Option<crate::ForwardPassSpeculationConfig>,
     kv_block_size: Option<u32>,
@@ -1308,6 +1309,7 @@ impl AicEngineBuilder {
                 linear_attention_decode_backend: None,
                 linear_attention_verify_backend: None,
                 linear_attention_replayssm_spec: false,
+                cuda_graph_backend_prefill: None,
                 nextn: 0,
                 speculation: None,
                 kv_block_size: None,
@@ -1482,6 +1484,12 @@ impl AicEngineBuilder {
         self
     }
 
+    /// Record the deployment's SGLang `--cuda-graph-backend-prefill`.
+    pub fn cuda_graph_backend_prefill(mut self, value: crate::PrefillCudaGraphBackend) -> Self {
+        self.request.cuda_graph_backend_prefill = Some(value);
+        self
+    }
+
     /// Configure speculative decoding.
     pub fn speculative_decoding(mut self, nextn: u32) -> Self {
         self.request.nextn = nextn;
@@ -1526,6 +1534,7 @@ mod builder_tests {
         assert!(builder.request.linear_attention_decode_backend.is_none());
         assert!(builder.request.linear_attention_verify_backend.is_none());
         assert!(!builder.request.linear_attention_replayssm_spec);
+        assert!(builder.request.cuda_graph_backend_prefill.is_none());
         assert!(builder.request.kv_block_size.is_none());
         assert!(builder.request.fpm_parquet_path.is_none());
         assert!(builder.request.database_mode.is_none());
@@ -1548,6 +1557,7 @@ mod builder_tests {
             .linear_attention_decode_backend("triton")
             .linear_attention_verify_backend("flashinfer")
             .linear_attention_replayssm_spec(true)
+            .cuda_graph_backend_prefill(crate::PrefillCudaGraphBackend::Disabled)
             .database_mode(DatabaseMode::Empirical)
             .shared_layer(true)
             .transfer_policy(vec!["xshape".to_owned(), "xquant".to_owned()])
@@ -1577,6 +1587,10 @@ mod builder_tests {
                 builder.request.linear_attention_replayssm_spec,
             ),
             (Some("flashinfer"), Some("triton"), Some("flashinfer"), true)
+        );
+        assert_eq!(
+            builder.request.cuda_graph_backend_prefill,
+            Some(crate::PrefillCudaGraphBackend::Disabled)
         );
         assert_eq!(builder.request.database_mode.as_deref(), Some("EMPIRICAL"));
         assert_eq!(builder.request.shared_layer, Some(true));
@@ -1778,6 +1792,9 @@ fn compile_engine_from_request(request: EngineBuildRequest) -> Result<Engine, Ai
         }
         if request.linear_attention_replayssm_spec {
             kwargs.set_item("linear_attention_replayssm_spec", true)?;
+        }
+        if let Some(value) = request.cuda_graph_backend_prefill {
+            kwargs.set_item("cuda_graph_backend_prefill", value.as_str())?;
         }
         kwargs.set_item("forward_model", request.forward_model.as_deref())?;
         kwargs.set_item("fpm_profile", request.fpm_profile.as_deref())?;
@@ -1994,6 +2011,7 @@ pub(crate) fn compile_forward_pass_model_to_engine(
         linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
         linear_attention_verify_backend: config.linear_attention_verify_backend.clone(),
         linear_attention_replayssm_spec: config.linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill: config.cuda_graph_backend_prefill,
         nextn: config.nextn,
         speculation: config.speculation.clone(),
         kv_block_size: config.kv_block_size,
@@ -2163,6 +2181,7 @@ fn engine_build_request(
         linear_attention_decode_backend: config.linear_attention_decode_backend.clone(),
         linear_attention_verify_backend: config.linear_attention_verify_backend.clone(),
         linear_attention_replayssm_spec: config.linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill: config.cuda_graph_backend_prefill,
         nextn,
         speculation: None,
         kv_block_size: config.kv_block_size,
@@ -2513,6 +2532,7 @@ impl PyForwardPassPerfModel {
             linear_attention_decode_backend: request.linear_attention_decode_backend,
             linear_attention_verify_backend: request.linear_attention_verify_backend,
             linear_attention_replayssm_spec: request.linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill: request.cuda_graph_backend_prefill,
             enable_shared_layer: request.shared_layer,
             strict_provenance: legacy.strict_provenance,
             encoder_parallel: None,
@@ -2927,6 +2947,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             crate::perf_database::state_space::LINEAR_ATTENTION_BACKENDS,
         )?,
     )?;
+    // The SGLang `--cuda-graph-backend-prefill` values; Python validates against these.
+    m.add(
+        "CUDA_GRAPH_BACKENDS_PREFILL",
+        PyTuple::new(
+            m.py(),
+            crate::PrefillCudaGraphBackend::ALL.map(crate::PrefillCudaGraphBackend::as_str),
+        )?,
+    )?;
     m.add_function(wrap_pyfunction!(validate_afd_routing_location, m)?)?;
     m.add_function(wrap_pyfunction!(validate_afd_attention_tp, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_afd_parallelism, m)?)?;
@@ -3084,6 +3112,7 @@ mod tests {
             linear_attention_decode_backend: None,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: None,
             parallel: ParallelMapping {
                 dcp_size: None,

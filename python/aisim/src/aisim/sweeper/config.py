@@ -656,6 +656,9 @@ class SearchSpace(BaseModel):
     # --enable-linear-replayssm-spec, fixed for every candidate; SGLang only.
     linear_attention_verify_backend: str | None = None
     linear_attention_replayssm_spec: bool = Field(default=False, strict=True)
+    # SGLang --cuda-graph-backend-prefill, fixed for every candidate; None is
+    # unknown. SGLang only.
+    cuda_graph_backend_prefill: str | None = None
     attention_backend: str | None = None
     gemm_quant_mode: str | None = None
     moe_quant_mode: str | None = None
@@ -966,6 +969,16 @@ class SearchSpace(BaseModel):
 
         return normalize_linear_attention_backend(value, info.field_name)
 
+    @field_validator("cuda_graph_backend_prefill")
+    @classmethod
+    def _validate_cuda_graph_backend_prefill(cls, value):
+        if value is None:
+            # Unset is unknown; checking it needs no native runtime.
+            return None
+        from aisim_core.sdk.config import normalize_cuda_graph_backend_prefill
+
+        return normalize_cuda_graph_backend_prefill(value)
+
     @model_validator(mode="after")
     def _validate_estimator_controls(self):
         from aisim_core.sdk.common import resolve_transfer_policy
@@ -1102,6 +1115,7 @@ class SearchSpace(BaseModel):
                 "linear_attention_decode_backend",
                 "linear_attention_verify_backend",
                 "linear_attention_replayssm_spec",
+                "cuda_graph_backend_prefill",
             )
             if is_active_engine_model_control(name, getattr(self, name))
         ]

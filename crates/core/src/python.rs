@@ -422,6 +422,8 @@ struct AicTimingConfig {
     #[serde(default)]
     linear_attention_replayssm_spec: bool,
     #[serde(default)]
+    cuda_graph_backend_prefill: Option<crate::PrefillCudaGraphBackend>,
+    #[serde(default)]
     moe_backend: Option<String>,
     #[serde(default)]
     enable_eplb: bool,
@@ -529,6 +531,7 @@ impl AicTimingConfig {
             linear_attention_decode_backend: self.linear_attention_decode_backend.clone(),
             linear_attention_verify_backend: self.linear_attention_verify_backend.clone(),
             linear_attention_replayssm_spec: self.linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill: self.cuda_graph_backend_prefill,
             enable_shared_layer: self.enable_shared_layer,
             strict_provenance: self.strict_provenance,
             encoder_parallel: self.encoder_parallel,
@@ -856,6 +859,9 @@ struct AicTimingModel {
     vision: Option<VisionTimer>,
     /// `None` keeps the per-rank phase pricing for every pass.
     iteration: Option<IterationPricing>,
+    /// [`crate::perfmodel::engine::Engine::pricing_notes`] of the native
+    /// engine, reported with the role's prediction provenance.
+    pricing_notes: Vec<String>,
 }
 
 /// The canonical estimator's compiled vision tower and the encoder evidence it
@@ -939,6 +945,7 @@ impl AicTimingModel {
         let Some(native) = model.native_engine() else {
             return Self::build_fitted(model);
         };
+        let pricing_notes = native.pricing_notes();
         if vision {
             ensure!(
                 native.has_vision(),
@@ -989,6 +996,7 @@ impl AicTimingModel {
             phase_memo: Memo::clock(4096),
             vision,
             iteration,
+            pricing_notes,
         })
     }
 
@@ -1053,6 +1061,7 @@ impl AicTimingModel {
             phase_memo: Memo::clock(1),
             vision: None,
             iteration: None,
+            pricing_notes: Vec::new(),
         })
     }
 
@@ -3582,7 +3591,14 @@ fn resolve_role_timing(
         provider,
         config: resolved,
     };
-    Ok((Some(Arc::new(timing)), None))
+    // A price read from data measured on another configuration is named in
+    // the role's provenance.
+    let provenance = (!timing.pricing_notes.is_empty()).then(|| {
+        let mut provenance = timing_provenance(&role.rank.timing_model);
+        provenance["notes"] = serde_json::json!(timing.pricing_notes);
+        provenance
+    });
+    Ok((Some(Arc::new(timing)), provenance))
 }
 
 /// Native per-pool AFD memory-feasibility gate: the shared backend memory
@@ -6349,6 +6365,7 @@ mod tests {
             phase_memo: Memo::clock(128),
             vision: None,
             iteration: None,
+            pricing_notes: Vec::new(),
         }
     }
 
@@ -6679,6 +6696,33 @@ mod tests {
                 request.linear_attention_replayssm_spec,
             ),
             (Some("flashinfer"), Some("triton"), Some("flashinfer"), true)
+        );
+    }
+
+    #[test]
+    fn canonical_timing_config_preserves_the_prefill_graph_backend() {
+        let mut config = aic_config();
+        config.backend = "sglang".into();
+        let request = config
+            .estimator_request(ForwardPassWorkerType::Prefill)
+            .unwrap();
+        assert_eq!(request.cuda_graph_backend_prefill, None);
+        let parsed: AicTimingConfig = serde_json::from_value(serde_json::json!({
+            "model": "Qwen/Qwen3-32B", "system": "b200_sxm", "backend": "sglang",
+            "cuda_graph_backend_prefill": "disabled"
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.cuda_graph_backend_prefill,
+            Some(crate::PrefillCudaGraphBackend::Disabled)
+        );
+        config.cuda_graph_backend_prefill = parsed.cuda_graph_backend_prefill;
+        let request = config
+            .estimator_request(ForwardPassWorkerType::Prefill)
+            .unwrap();
+        assert_eq!(
+            request.cuda_graph_backend_prefill,
+            Some(crate::PrefillCudaGraphBackend::Disabled)
         );
     }
 
@@ -8070,6 +8114,7 @@ mod tests {
             linear_attention_decode_backend: None,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             enable_shared_layer: None,
             strict_provenance: false,
             systems_path: None,

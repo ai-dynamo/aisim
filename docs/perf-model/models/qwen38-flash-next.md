@@ -380,8 +380,8 @@ verify step.
 ## Prefill host floor
 
 SGLang runs an MTP prefill (target extend and draft prefill) as a breakable
-CUDA graph with about 1,500-1,850 eager kernel launches between the graph
-segments, so a short prefill waits on the host. The last prefill op is a
+CUDA graph by default on CUDA, with about 1,500-1,850 eager kernel launches
+between the graph segments, so a short prefill waits on the host. The last prefill op is a
 host floor `H`: the launches per prefill forward times the host time of one
 launch. Both were measured on SGLang v0.5.23 for each system and TP/EP size
 (on B200, B300 and GB300 a forward below 128 new tokens per request makes
@@ -420,6 +420,21 @@ cell and uses the same value.
 The per-shape measurements and the script that recomputes this table and
 the exposed share are in
 [`benchmarks/evidence/qwen38-prefill-host-floor/`](../../../benchmarks/evidence/qwen38-prefill-host-floor/README.md).
+
+These launch counts were captured without `--cuda-graph-backend-prefill`,
+which SGLang v0.5.23 resolves to `breakable` on CUDA; nsys shows graph
+launches in every prefill forward. The deployment's
+[`engine.cuda_graph_backend_prefill`](../../replay/engine/README.md#prefill-cuda-graph-backend)
+selects the table. `breakable` reads the table above. `disabled` (also set
+by `--disable-cuda-graph` or `--disable-prefill-cuda-graph`) reads an eager
+table, measured with `--cuda-graph-backend-prefill disabled` on the same
+launch-cost harness; it has no rows yet, so `disabled` reads the table above.
+`full` is not measured and reads the table above, which over-prices it: a
+full prefill graph launches far fewer kernels. An unset backend reads the
+table above. Each value that reads the table above without being
+`breakable` is labelled in the prediction provenance and its floor has
+source `estimated`. An eager row keeps the exposed share 0.182, measured with
+the breakable graph.
 
 Any other system, TP/EP size or SGLang version, and a prefill without MTP,
 get no floor. The agg estimator's composed steps pay the floor of their
@@ -460,6 +475,9 @@ are resident.
 - `--linear-attn-verify-backend` and `--enable-linear-replayssm-spec` map to
   `linear_attention_verify_backend` and `linear_attention_replayssm_spec`,
   which select the [GDN verification](#gdn-verification) lane.
+- `--cuda-graph-backend-prefill` maps to `cuda_graph_backend_prefill`. Only
+  the breakable prefill graph is measured; `full` and `disabled` are priced
+  as breakable and labelled (see [Prefill host floor](#prefill-host-floor)).
 - QSA verification is priced as `nextn + 1` decode tokens per request; its
   shared-KV verify kernel has no width channel.
 - Accuracy has not been measured.

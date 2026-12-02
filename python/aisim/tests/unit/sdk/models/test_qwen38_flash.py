@@ -482,7 +482,12 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=tp, nextn=3)
     assert json.loads(model.context_ops[-1]._spec_json()) == {
-        "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": tp, "moe_ep_size": 1}
+        "Qwen38PrefillHost": {
+            "name": "context_host_launch",
+            "tp_size": tp,
+            "moe_ep_size": 1,
+            "cuda_graph_backend_prefill": None,
+        }
     }
     plain = build(checkpoint(name="plain"), tp=tp, nextn=0)
     assert not any(op._name == "context_host_launch" for op in plain.context_ops)
@@ -602,6 +607,155 @@ def test_forward_pass_mixed_rank_prices_no_floor(checkpoint):
         assert latency["context_host_launch"] == 0.0
     finally:
         estimator.close()
+
+
+# The labels of Rust ``Qwen38PrefillHostOp::pricing_label`` for a floor priced
+# from the breakable launch table.
+GRAPH_BACKEND_LABELS = {
+    None: "prefill graph backend unknown; priced as breakable",
+    "breakable": None,
+    "full": "full prefill graph not measured; priced as breakable",
+    "disabled": "eager prefill not measured for this deployment",
+}
+
+
+@pytest.mark.parametrize("backend", list(GRAPH_BACKEND_LABELS))
+def test_prefill_graph_backend_reaches_the_floor_and_prices_breakable_until_measured(checkpoint, backend):
+    """The deployment's ``cuda_graph_backend_prefill`` reaches the floor op and the
+    engine identity. No eager or full-graph row is measured yet, so every value
+    prices the breakable launch table; any value other than ``breakable`` marks the
+    floor ``estimated``, and the provenance note names it (test_replay_*)."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
+    model = build(path, tp=1, nextn=3, cuda_graph_backend_prefill=backend)
+    (floor,) = _kinds(model.context_ops, "Qwen38PrefillHost")
+    assert floor["cuda_graph_backend_prefill"] == backend
+    spec = json.loads(
+        core.engine_spec_json_from_bincode(
+            engine.compile_engine(
+                path,
+                "b200_sxm",
+                "sglang",
+                "0.5.23",
+                tp_size=1,
+                moe_tp_size=1,
+                moe_ep_size=1,
+                nextn=3,
+                database_mode="HYBRID",
+                cuda_graph_backend_prefill=backend,
+            )
+        )
+    )
+    assert spec["engine"]["cuda_graph_backend_prefill"] == backend
+    assert spec["context_ops"][-1]["Qwen38PrefillHost"]["cuda_graph_backend_prefill"] == backend
+    config = ForwardPassPerfModelConfig(
+        model=path,
+        system="b200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type="aggregated",
+        tp=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        nextn=3,
+        database_mode="HYBRID",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+        cuda_graph_backend_prefill=backend,
+    )
+    assert config.to_dict().get("cuda_graph_backend_prefill") == backend
+    assert ("cuda_graph_backend_prefill" in config.to_dict()) == (backend is not None)
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        assert estimator.diagnostics()["provenance"]["config"].get("cuda_graph_backend_prefill") == backend
+        step = {
+            "version": 1,
+            "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 64,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0,
+            },
+        }
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        gpu = sum(o["latency_ms"] for o in operations[:-1])
+        host_ms = 1511 * B200_TP1_US
+        assert operations[-1]["name"] == "context_host_launch"
+        assert operations[-1]["latency_ms"] == pytest.approx(max(gpu + PREFILL_HOST_EXPOSED * host_ms, host_ms) - gpu)
+        labelled = GRAPH_BACKEND_LABELS[backend] is not None
+        assert operations[-1]["source"] == ("estimated" if labelled else "empirical")
+    finally:
+        estimator.close()
+
+
+def test_prefill_graph_backend_is_validated_before_the_model(checkpoint):
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
+    for invalid in ("tc_piecewise", "Breakable", "", 1):
+        with pytest.raises(
+            ValueError, match="cuda_graph_backend_prefill must be one of 'full', 'breakable', 'disabled'"
+        ):
+            ModelConfig(cuda_graph_backend_prefill=invalid)
+    for other in ("vllm", "trtllm"):
+        config = ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, nextn=3, cuda_graph_backend_prefill="disabled")
+        with pytest.raises(Exception, match="cuda_graph_backend_prefill requires backend=sglang"):
+            get_model(path, config, other)
+    fpm = ModelConfig(tp_size=1, moe_tp_size=1, moe_ep_size=1, forward_model="fpm", cuda_graph_backend_prefill="full")
+    with pytest.raises(Exception, match="cuda_graph_backend_prefill is not supported with forward_model='fpm'"):
+        get_model(path, fpm, "sglang")
+    assert core.CUDA_GRAPH_BACKENDS_PREFILL == ("full", "breakable", "disabled")
+
+
+@pytest.mark.parametrize("backend", list(GRAPH_BACKEND_LABELS))
+def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, backend):
+    """``aisim predict`` reports the floor's label as a note of the role's timing
+    provenance (prediction.json and the ``Timing (<role>) note:`` line)."""
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+    from aisim.output import format_prediction_stdout
+    from aisim.runner import EngineReplayRunnerFactory
+
+    engine_config = {
+        "mode": "aggregated",
+        "model": checkpoint(quant=NVFP4_NVIDIA_QUANT),
+        "hardware": "b200_sxm",
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "context_length": 4096,
+        "estimation_mode": "op_level",
+        "database_mode": "HYBRID",
+        "nextn": 3,
+        "nextn_accepted": 1.5,
+        "workers": {
+            "aggregated": {
+                "parallelism": {"tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1},
+                "scheduler": {"max_batched_tokens": 8192, "max_sequences": 4},
+                "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 128}},
+            }
+        },
+        **({"cuda_graph_backend_prefill": backend} if backend is not None else {}),
+    }
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": engine_config,
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 64, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+    provenance = report.metadata["prediction_provenance"]["aggregated"]
+    label = GRAPH_BACKEND_LABELS[backend]
+    if label is None:
+        assert "notes" not in provenance
+    else:
+        assert provenance["notes"] == [f"context_host_launch: {label}"]
+        lines = format_prediction_stdout({"prediction_provenance": {"aggregated": provenance}}, "table")
+        assert f"Timing (aggregated) note: context_host_launch: {label}" in lines.splitlines()
 
 
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])
@@ -1045,7 +1199,12 @@ def test_unmeasured_prefill_host_floor_is_zero(checkpoint):
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=4, nextn=3)
     assert json.loads(model.context_ops[-1]._spec_json()) == {
-        "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": 4, "moe_ep_size": 1}
+        "Qwen38PrefillHost": {
+            "name": "context_host_launch",
+            "tp_size": 4,
+            "moe_ep_size": 1,
+            "cuda_graph_backend_prefill": None,
+        }
     }
     config = _forward_pass_config(path, "b200_sxm", 4, 1, 3, "HYBRID", "prefill")
     estimator = RustForwardPassPerfModel.best_available(config)

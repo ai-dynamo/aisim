@@ -50,6 +50,7 @@ def build_model_config(
     linear_attention_decode_backend: str | None = None,
     linear_attention_verify_backend: str | None = None,
     linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     cp_size: int = 1,
     dcp_size: int | None = None,
     fpm_fmha_quant_mode: str | None = None,
@@ -86,6 +87,7 @@ def build_model_config(
         linear_attention_decode_backend=linear_attention_decode_backend,
         linear_attention_verify_backend=linear_attention_verify_backend,
         linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+        cuda_graph_backend_prefill=cuda_graph_backend_prefill,
         speculation=speculation,
     )
 
