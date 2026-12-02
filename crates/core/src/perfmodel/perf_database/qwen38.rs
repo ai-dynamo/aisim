@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `architecture` | always `Qwen4ExpForConditionalGeneration` |
 //! | `component` | `qsa`, `ple`, or `ple_gather` (gather evidence; not priced) |
-//! | `phase` | `context` or `generation` |
+//! | `phase` | `context` or `generation`; QSA `verify` rows (MTP target verify) are read and skipped, not priced yet |
 //! | `role` | QSA: `target` or `mtp_draft`; PLE: `target` |
 //! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE) |
 //! | `indexer_n_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio` | QSA indexer geometry (0 for PLE) |
@@ -349,9 +349,13 @@ fn load(path: &Path) -> Result<Grids, AicError> {
         if row.str(architecture)? != ARCHITECTURE {
             return Err(invalid(format!("rows must describe {ARCHITECTURE}")));
         }
-        let is_context = match row.str(phase)? {
-            "context" => true,
-            "generation" => false,
+        // `verify` rows (the QSA layer in SGLang's MTP target-verify shape) are
+        // not priced yet: like `ple_gather` they are checked and skipped, so a
+        // table that holds them still answers context and decode queries.
+        let (is_context, is_verify) = match row.str(phase)? {
+            "context" => (true, false),
+            "generation" => (false, false),
+            "verify" => (false, true),
             other => return Err(invalid(format!("unknown phase {other:?}"))),
         };
         let (batch, prefix, x) = (row.u32(batch_size)?, row.u32(prefix_col)?, row.u32(x_col)?);
@@ -368,6 +372,14 @@ fn load(path: &Path) -> Result<Grids, AicError> {
         }
         let graph = row.bool_strict(used_cuda_graph)?;
         let component_name = row.str(component)?;
+        if is_verify {
+            if component_name != "qsa" {
+                return Err(invalid(format!(
+                    "only QSA rows have a verify phase, not {component_name:?}"
+                )));
+            }
+            continue;
+        }
         // One CUDA-graph mode per (component, phase): serving runs each phase
         // under one execution mode.
         if *graphs
@@ -612,6 +624,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn verify_rows_are_skipped_and_leave_context_and_decode_queries_unchanged() {
+        let priced = [
+            ("qsa", "context", "target", 1, 0, 1024, 0.05),
+            ("qsa", "context", "target", 1, 0, 4096, 0.15),
+            ("qsa", "context", "target", 2, 4096, 1024, 0.12),
+            ("qsa", "generation", "target", 1, 0, 1024, 0.10),
+            ("qsa", "generation", "target", 4, 0, 4096, 0.30),
+            ("ple", "context", "target", 1, 0, 128, 0.02),
+            ("ple", "generation", "target", 8, 0, 1, 0.03),
+        ];
+        // The collector's verify rows: batch requests verifying 4 draft tokens over
+        // x - 4 cached ones, at the same batches and KV lengths as decode rows.
+        let mut with_verify = priced.to_vec();
+        with_verify.extend([
+            ("qsa", "verify", "target", 1, 1020, 1024, 0.40),
+            ("qsa", "verify", "target", 4, 4092, 4096, 0.90),
+            ("qsa", "verify", "target", 16, 262_140, 262_144, 2.50),
+        ]);
+        let (_base_dir, base) = table(&priced);
+        let (_mixed_dir, mixed) = table(&with_verify);
+        let qsa_sol = |b: f64, p: f64, x: f64| Ok(1e-3 * b * (p + x));
+        let queries = [
+            (
+                qsa(true),
+                [(1, 0, 1024), (1, 0, 2560), (2, 4096, 1024), (1, 0, 8192)],
+            ),
+            (
+                qsa(false),
+                [(1, 0, 1024), (4, 0, 4096), (2, 0, 2048), (16, 0, 262_144)],
+            ),
+        ];
+        for (op, points) in &queries {
+            assert!(mixed.covers_qsa(op).unwrap());
+            for &(b, p, x) in points {
+                let expected = base.query_qsa(op, b, p, x, &qsa_sol).unwrap();
+                assert!(expected.is_some());
+                assert_eq!(mixed.query_qsa(op, b, p, x, &qsa_sol).unwrap(), expected);
+            }
+        }
+        let ple_sol = |t: f64| Ok(1e-4 * t);
+        let mut ple_decode = ple("pinned");
+        ple_decode.is_context = false;
+        for (op, tokens) in [(ple("pinned"), 512), (ple_decode, 8)] {
+            let expected = base.query_ple(&op, tokens, &ple_sol).unwrap();
+            assert!(expected.is_some());
+            assert_eq!(mixed.query_ple(&op, tokens, &ple_sol).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn malformed_rows_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(BASENAME);
@@ -627,6 +689,25 @@ pub(crate) mod tests {
         write_rows(&path, &[("mlp", "context", "target", 1, 0, 128, 0.1)]);
         let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
         assert!(table.covers_ple(&ple("pinned")).is_err());
+        // Only QSA has a verify phase, and an unknown phase still fails.
+        write_rows(
+            &path,
+            &[
+                ("ple", "context", "target", 1, 0, 128, 0.1),
+                ("ple", "verify", "target", 1, 0, 4, 0.1),
+            ],
+        );
+        let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+        assert!(table.covers_ple(&ple("pinned")).is_err());
+        write_rows(
+            &path,
+            &[
+                ("qsa", "generation", "target", 1, 0, 1024, 0.1),
+                ("qsa", "draft_extend", "target", 1, 0, 1024, 0.1),
+            ],
+        );
+        let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+        assert!(table.covers_qsa(&qsa(false)).is_err());
         // A missing file is an empty table.
         let empty = Qwen38ModuleTable::new(dir.path().join("absent"));
         assert!(!empty.covers_qsa(&qsa(true)).unwrap());
