@@ -368,8 +368,9 @@ impl RankEngine for SchedulerRank {
         self.core.waiting_for_external_command()
     }
 
-    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
-        self.core.prepare_group_pass(wave_step, dp_size.get());
+    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32, now_ms: f64) {
+        self.core
+            .prepare_group_pass(wave_step, dp_size.get(), now_ms);
     }
 
     fn prefill_in_pass(&self) -> bool {

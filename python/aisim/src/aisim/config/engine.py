@@ -165,8 +165,8 @@ class SchedulerPredictionConfig(StrictModel):
         default=1,
         description=(
             "SGLang only (--scheduler-recv-interval, SGLang default 1): read arrivals once the weighted count of "
-            "scheduler iterations since the last read reaches N. Decode and verify iterations count 1, a prefill "
-            "1000, and an idle scheduler reads at once. Not modeled on a disaggregated decode worker."
+            "scheduler iterations since the last read reaches N. Decode, verify and empty iterations count 1 and "
+            "a prefill 1000; a drained or idle scheduler reads at once. Not modeled on a disaggregated decode worker."
         ),
     )
     prefill_schedule_interval: PositiveInt = Field(

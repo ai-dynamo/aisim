@@ -353,10 +353,10 @@ pub(crate) enum EngineCore {
 }
 
 impl EngineCore {
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32, now_ms: f64) {
         match self {
             Self::Vllm(core) => core.prepare_group_pass(wave_step, dp_size),
-            Self::Sglang(core) => core.prepare_group_pass(wave_step),
+            Self::Sglang(core) => core.prepare_group_pass(wave_step, now_ms),
         }
     }
 
