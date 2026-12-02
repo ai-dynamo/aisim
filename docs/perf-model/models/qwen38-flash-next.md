@@ -132,7 +132,11 @@ the token counts 1, 2 and 4 to 64 in steps of 4:
 | `b300_sxm`, `gb300` | NVFP4 | 1 / 1, 1 / 4 | TP1, TP4/EP4 | FlashInfer TRT-LLM |
 
 Above 64 tokens (batch 17 and more at `nextn` 3) the table holds the 64-token
-utilization and scales with the roofline, as for every MoE curve.
+utilization and scales with the roofline, as for every MoE curve. That roofline
+is bound by the weight reads and barely grows, so the verify MoE stays near its
+64-token value (H200 TP2/EP2: 202.6 us at 64 tokens, 202.9 us at 128, where the
+`power_law_1.2` rows rise from 261.8 to 298.7 us). Larger verify batches need
+`zipf_1.04` rows beyond 64 tokens.
 
 **Busiest rank.** Like a power-law row, each `zipf_1.04` row times EP rank 0
 after the collector swaps the busiest rank onto it (for Zipf the rank with the
