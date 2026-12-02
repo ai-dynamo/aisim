@@ -628,6 +628,8 @@ class _FakeEngine:
 
     def _fake_global_tokens(self, fault: str | None, target: int, rank: int, tokens: list[int]) -> list | None:
         """What one rank writes as ``global_num_tokens`` for a step in which the ranks ran ``tokens``."""
+        if fault == "wrong_tokens":
+            return [count + 1 for count in tokens]
         if fault == "uneven_tokens":
             # FAKE: every rank holds the same list, and the list says that one rank ran one token more.
             return [count + (1 if index == target else 0) for index, count in enumerate(tokens)]
@@ -637,6 +639,8 @@ class _FakeEngine:
             # ``_update_gather_batch`` without ``require_mlp_tp_gather``).
             return [tokens[rank]]
         if rank == target:
+            if fault == "float_tokens":
+                return [float(count) for count in tokens]
             if fault == "unequal_tokens":
                 return [*tokens[:-1], tokens[-1] + 1]
             if fault == "no_global_tokens":
@@ -652,7 +656,10 @@ class _FakeEngine:
         tokens = [_fake_step_tokens(batch) for batch in row] if self.dp_size > 1 else None
         for rank, batch in enumerate(row):
             if tokens is not None:
-                batch = {**batch, "global_num_tokens": self._fake_global_tokens(fault, target, rank, tokens)}
+                token_fault = fault
+                if fault in ("wrong_decode_tokens", "float_decode_tokens"):
+                    token_fault = fault.replace("_decode", "") if batch["mode"] == "DECODE" else None
+                batch = {**batch, "global_num_tokens": self._fake_global_tokens(token_fault, target, rank, tokens)}
             for index, log in enumerate(self._rank_logs(rank)):
                 if index and fault == "follower_missing":
                     continue
@@ -2683,7 +2690,7 @@ _STEP = "dp_ranks_out_of_step"
 _STEPS_DIFFER = _STEP + ": batch 1 of {of} (EXTEND) ran in the steps [{step}, {step1}], one forward_iter per rank"
 _TOKENS_DIFFER = (
     _STEP + ": batch 1 of {of} (EXTEND) in step {step} has the global_num_tokens {tokens}, one list per rank; "
-    "expected 2 equal counts, the same on every rank"
+    "expected {expected}, the validated batch counts, as plain integers on every rank"
 )
 # A decode run in which the log of a rank holds a decode step that ran as an extend batch.
 _DECODE_AS_EXTEND = (
@@ -2996,6 +3003,11 @@ def test_a_seed_is_not_held_to_one_step_on_all_ranks(tmp_path, mode):
         # Every rank holds the same list, and it has one entry where the run has two ranks: the lists are
         # equal and their entries are, so only their length tells.
         ("own_tokens_only", "[[8], [8]]"),
+        # The ranks agree and the vector is balanced, but neither rank computed nine tokens.
+        ("wrong_tokens", "[[9, 9], [9, 9]]"),
+        # Float counts compare equal to integers, including in a follower's vector.
+        ("float_tokens@0", "[[8.0, 8.0], [8, 8]]"),
+        ("float_tokens@1", "[[8, 8], [8.0, 8.0]]"),
     ],
 )
 def test_token_counts_that_do_not_show_the_same_step_on_every_rank_fail_the_point(tmp_path, fault, tokens):
@@ -3007,7 +3019,22 @@ def test_token_counts_that_do_not_show_the_same_step_on_every_rank_fail_the_poin
     rid = _rank_rid(victim.benchmark_id, "meas", 0, 0, 0)
     step = _line_of(fake, 0, rid)["forward_iter"]
     assert _line_of(fake, 1, _rank_rid(victim.benchmark_id, "meas", 0, 1, 0))["forward_iter"] == step
-    _assert_point_failed(fake, victim, _TOKENS_DIFFER.format(of=1, step=step, tokens=tokens))
+    _assert_point_failed(fake, victim, _TOKENS_DIFFER.format(of=1, step=step, tokens=tokens, expected="[8, 8]"))
+    _assert_not_staged_again(fake)
+
+
+@pytest.mark.parametrize("fault", ["wrong_decode_tokens", "float_decode_tokens@0", "float_decode_tokens@1"])
+def test_decode_token_vectors_must_match_the_validated_request_counts(tmp_path, fault):
+    victim = _victim(_plan_only(tmp_path, "decode", dp_size=2))
+    fake = _start(tmp_path, "decode", dp_size=2, faults={(victim.benchmark_id, "run", 0): fault})
+    assert fake.run.status == "failed"
+    assert fake.run.reason.startswith(
+        f"benchmark_id={victim.benchmark_id}: benchmark point failed: {_STEP}: batch 2 of 7 (DECODE)"
+    )
+    assert f"expected {[victim.batch_size] * 2}, the validated batch counts" in fake.run.reason
+    # ID zero is the self-test and warm-up. No point after the failing one was sent.
+    assert fake.sent_benchmark_ids() == set(range(victim.benchmark_id + 1))
+    _assert_rejected(fake, "failed")
     _assert_not_staged_again(fake)
 
 
@@ -3239,7 +3266,7 @@ def test_a_cache_miss_on_one_rank_in_a_decode_run_above_the_chunk_budget_is_stag
         (
             FREE_BATCH_SHAPE,
             "uneven_tokens@1",
-            "batch_shape: " + _TOKENS_DIFFER.format(of=1, step=1, tokens="[[32, 33], [32, 33]]"),
+            "batch_shape: " + _TOKENS_DIFFER.format(of=1, step=1, tokens="[[32, 33], [32, 33]]", expected="[32, 32]"),
             [],
         ),
         (

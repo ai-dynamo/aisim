@@ -3352,6 +3352,9 @@ OTHER_FILES = {
     "benchmark_dpx.json": b'{"not": "ours"}',
     "benchmark_dp1x.json": b'{"not": "ours"}',
     "benchmark_dp-1.json": b'{"not": "ours"}',
+    "benchmark_dp0.json": b'{"not": "ours"}',
+    "benchmark_dp01.json": b'{"not": "ours"}',
+    "benchmark_dp007.json": b'{"not": "ours"}',
     "benchmark_dp1.json.bak": b'{"not": "ours"}',
     "benchmark_dp1_merged.json": b'{"not": "ours"}',
     "other_dp1.json": b'{"not": "ours"}',
@@ -3367,7 +3370,6 @@ STALE_RESULT_FILES = {
     "benchmark_dp1.json": b'{"stale": "rank 1"}',
     "benchmark_dp2.json": b'{"stale": "rank 2"}',
     "benchmark_dp13.json": b'{"stale": "rank 13"}',
-    "benchmark_dp007.json": b'{"stale": "digits"}',
 }
 
 
@@ -5260,7 +5262,7 @@ def test_the_name_of_a_rank_file_is_read_off_the_artifact_module(tmp_path, name)
         assert launcher._is_result_file(output, own) and not launcher._is_rank_file_name(Path(own).name, head, tail)
     # A name with nothing, or with more than digits, in the place of the rank is none. The last one is a digit
     # of another script, which is no digit of a rank.
-    for middle in ("", "1x", chr(0x661)):
+    for middle in ("", "0", "01", "007", "1x", chr(0x661)):
         assert chr(0x661).isdigit() and not launcher._is_rank_file_name(f"{head}{middle}{tail}", head, tail), middle
     assert not launcher._is_rank_file_name(f"x{head}1{tail}", head, tail)
     assert not launcher._is_rank_file_name(f"{head}1{tail}x", head, tail)

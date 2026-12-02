@@ -380,6 +380,16 @@ table is published with metadata schema 7. The option is refused and not
 ignored so that a saved plan never names a measurement its rows do not hold.
 `--no-fpm-measure-power` is accepted and changes nothing.
 
+With the default benchmark timeout of 10,800 seconds, SGLang can start points
+for 10,200 seconds, measured from launcher startup. A point started just before
+that cutoff can finish its seed, warm and measurement calls, including one
+cache-miss retry. The collector gives the result gate 16,980 seconds for
+prefill and 15,120 seconds for decode. Each additional second of configured
+benchmark time extends both the admission window and the gate by one second.
+The Kubernetes and Slurm execution timeout allows a further hour for
+preflight and teardown, with a minimum of four hours. On Slurm the enclosing
+allocation must have enough time remaining for the cell.
+
 The points of a cell are those of its plan: the launcher's generated grid,
 or the file of `--fpm-benchmark-points-file`. Two rules keep them so.
 

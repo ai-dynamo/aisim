@@ -1275,7 +1275,7 @@ def _fake_cluster(plan, changed=None):
             payloads = (
                 _manifest_files(plan, self.cell)
                 if plan.options.benchmark_points_json is not None
-                else _launcher_files(self.cell)
+                else (_launcher_files if plan_is_moe(plan) else _dense_files)(self.cell)
             )
             for payload in payloads:
                 changed.get(self.cell.cell_id, lambda _producer: None)(payload["producer"])
@@ -1285,6 +1285,60 @@ def _fake_cluster(plan, changed=None):
             pass
 
     return FakeCluster
+
+
+@pytest.mark.parametrize(
+    ("dense", "change", "message"),
+    [
+        pytest.param(True, lambda p: p.update(tp_size=1), "did not run the layout", id="dense-tp"),
+        pytest.param(True, lambda p: p.update(moe={"ep_size": 2}), "did not run the layout", id="dense-ep"),
+        pytest.param(False, lambda p: p.update(sglang_version="0.0.0"), "differs from", id="release"),
+        pytest.param(False, lambda p: p.pop("sglang_version"), "no producer.sglang_version", id="missing-release"),
+        pytest.param(False, lambda p: p.update(kv_cache_stored_dtype="torch.float16"), "did not store", id="kv"),
+        pytest.param(False, lambda p: p.update(content={"source": "seeded_token_ids"}), "dataset text", id="content"),
+        pytest.param(False, lambda p: p["moe"].update(ep_size=1), "did not run the layout", id="moe-ep"),
+        pytest.param(False, lambda p: p.update(attn_dp_size=2), "did not run the layout", id="moe-dp"),
+    ],
+)
+def test_resume_retries_contradictory_sglang_producer_evidence(tmp_path, monkeypatch, dense, change, message):
+    extra = ("--model-path", DENSE_MODEL) if dense else ()
+    plan, overrides = _resolved(*extra, presets=() if dense else ("tep",))
+    monkeypatch.setattr(runner, "KubernetesCellRunner", _fake_cluster(plan))
+    campaign = {
+        "generator_overrides": overrides,
+        "checkpoint_dir": str(tmp_path / "checkpoints"),
+        "artifact_root": str(tmp_path / "artifacts"),
+        "publish_database": False,
+    }
+    assert runner.run_collection(plan, resume=False, retry_failed=False, **campaign) == []
+    checkpoint_path = tmp_path / "checkpoints" / "fpm_forward.json"
+    cell = _cell(plan, "prefill", "tp" if dense else "tep")
+    old_attempt = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]["attempt_id"]
+    cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
+    path = cell_dir / "raw" / "pod-0" / "benchmark.json"
+    payload = json.loads(path.read_text())
+    change(payload["producer"])
+    path.write_text(json.dumps(payload))
+
+    render = runner._render_cell
+    rendered = []
+    monkeypatch.setattr(runner, "_render_cell", lambda *a, **_k: rendered.append(a))
+    errors = runner.run_collection(plan, resume=True, retry_failed=False, **campaign)
+    assert [error["error_type"] for error in errors] == ["IncompleteCampaign"]
+    assert rendered == []
+    failed = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
+    assert (failed["status"], failed["attempt_id"], failed["error_type"]) == (
+        "failed",
+        old_attempt,
+        "_InvalidGlmMeasurement",
+    )
+    assert message in failed["error"]
+
+    monkeypatch.setattr(runner, "_render_cell", render)
+    assert runner.run_collection(plan, resume=True, retry_failed=True, **campaign) == []
+    repaired = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
+    assert repaired["status"] == "passed" and repaired["attempt_id"] != old_attempt
+    assert aggregate_cell(plan, cell, cell_dir, expected_attempt_id=repaired["attempt_id"])
 
 
 @pytest.mark.parametrize("mismatch", ["source", "coordinates"])
@@ -1338,8 +1392,9 @@ def test_resume_fails_and_retries_an_unpublished_passed_cell_with_points_from_an
     assert len(aggregate_cell(plan, cell, cell_dir, expected_attempt_id=repaired["attempt_id"])) == 1
 
 
-def test_resume_keeps_a_validated_terminal_publication_when_retained_points_no_longer_match(
-    tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("mismatch", ["points", "producer"])
+def test_resume_keeps_a_validated_terminal_publication_when_retained_evidence_no_longer_matches(
+    tmp_path, monkeypatch, caplog, mismatch
 ):
     plan, overrides = _resolved()
     monkeypatch.setattr(runner, "KubernetesCellRunner", _fake_cluster(plan))
@@ -1354,7 +1409,11 @@ def test_resume_keeps_a_validated_terminal_publication_when_retained_points_no_l
     checkpoint = json.loads(checkpoint_path.read_text())
     cell = _cell(plan, "decode", "tep")
     cell_dir = tmp_path / "artifacts" / plan.sha256[:16] / "cells" / cell.cell_id
-    payloads = _recorded_points(_launcher_files(cell), "manifest", {"name": "other.json", "sha256": "1" * 64})
+    payloads = _launcher_files(cell)
+    if mismatch == "points":
+        _recorded_points(payloads, "manifest", {"name": "other.json", "sha256": "1" * 64})
+    else:
+        payloads[0]["producer"]["tp_size"] = 1
     artifact.write_artifacts(str(cell_dir / "raw" / "pod-0" / "benchmark.json"), payloads)
     monkeypatch.setattr(runner, "_render_cell", lambda *_a, **_k: pytest.fail("terminal resume launched work"))
 
@@ -1534,7 +1593,7 @@ def test_a_campaign_whose_pod_sent_seeded_ids_for_a_moe_cell_fails_that_cell_and
         {
             "module": "fpm_forward",
             "cell_id": seeded.cell_id,
-            "error_type": "ValueError",
+            "error_type": "_InvalidGlmMeasurement",
             "error_message": refusal,
             "classification": "campaign_cell_failed",
         }

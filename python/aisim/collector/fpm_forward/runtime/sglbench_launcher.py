@@ -802,9 +802,9 @@ def _rank_file_frame(output_path: str) -> tuple[str, str]:
 
 
 def _is_rank_file_name(name: str, head: str, tail: str) -> bool:
-    """Whether ``name`` is ``<head><digits><tail>``, the name of the file of some rank above 0."""
+    """Whether ``name`` is the canonical filename of some rank above 0 (no leading zeroes)."""
     digits = name[len(head) : len(name) - len(tail)]
-    return name.startswith(head) and name.endswith(tail) and digits.isascii() and digits.isdigit()
+    return name.startswith(head) and name.endswith(tail) and digits.isascii() and digits.isdigit() and digits[0] != "0"
 
 
 def _is_result_file(output_path: str, path: str) -> bool:

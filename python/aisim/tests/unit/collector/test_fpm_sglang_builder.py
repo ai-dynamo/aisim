@@ -663,6 +663,53 @@ def test_gate_allows_the_last_point_to_finish_after_a_full_retry(tmp_path, monke
     assert final_point_end + launcher.FINAL_WAIT_SECONDS + 60 < int(gate_deadline)
 
 
+def test_final_prefill_point_can_use_all_six_calls_before_the_gate(tmp_path, monkeypatch):
+    from sglbench_content import parse_request_id
+
+    from .test_fpm_sglbench_driver import TICKS_PER_SECOND, _assert_accepted, _start
+
+    plan = _plan(tmp_path, monkeypatch)
+    cell_dir = tmp_path / "cell"
+    _render(plan, _cell(plan, "prefill"), cell_dir)
+    command = _command(cell_dir)
+    soft_limit = int(command[command.index("--benchmark-timeout") + 1])
+    hard_limit = builder.gate_wait_seconds((cell_dir / "fpm_env.sh").read_text())
+    manifest = grid.parse_points_manifest(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "prefill": [{"batch_size": 2, "total_prefill_tokens": 8, "total_kv_read_tokens": 16}],
+                "decode": [],
+            }
+        )
+    )
+    fake = _start(tmp_path / "driver", "prefill", execute=False, timeout_seconds=soft_limit, manifest=manifest)
+    final = fake.built.points[-1]
+    assert final.cached_tokens > 0
+    fake.engine.evictions[final.benchmark_id] = 1
+    generate = fake.engine.generate
+    started = fake.clock.read()
+    stages = []
+
+    def slow_final_point(prompts, rids, *args, **kwargs):
+        part = parse_request_id(rids[0])
+        if part["benchmark_id"] != final.benchmark_id:
+            return generate(prompts, rids, *args, **kwargs)
+        if not stages:
+            fake.clock.advance(round((started + soft_limit - 1 - fake.clock.read()) * TICKS_PER_SECOND))
+        stages.append((part["stage"], part["attempt"]))
+        result = generate(prompts, rids, *args, **kwargs)
+        seconds = launcher.ENGINE_CALL_TIMEOUT_SECONDS + launcher.driver.RunSettings.log_wait_seconds
+        fake.clock.advance(round(seconds * TICKS_PER_SECOND))
+        return result
+
+    monkeypatch.setattr(fake.engine, "generate", slow_final_point)
+    fake.execute()
+    _assert_accepted(fake)
+    assert stages == [(stage, attempt) for attempt in (0, 1) for stage in ("seed", "warm", "meas")]
+    assert soft_limit < fake.clock.read() - started < hard_limit - launcher.FINAL_WAIT_SECONDS
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Other cells
 # ---------------------------------------------------------------------------------------------------------------

@@ -4067,7 +4067,7 @@ def _validate_sglang_kv_cache_dtype(cell: FPMCell, producer: object, path: Path)
     if argument is not None:
         stands_for += f" with producer.kv_cache_dtype {argument!r}"
     if not isinstance(stored, str) or stored not in allowed or (argument is not None and resolved != argument):
-        raise ValueError(
+        raise _InvalidGlmMeasurement(
             "native SGLang rank artifact did not store the KV cache of its cell: the cell's kv_cache_dtype "
             f"{label!r} stands for producer.kv_cache_stored_dtype {stands_for}, "
             f"found {found} (producer.kv_cache_dtype {resolved!r}): {path}"
@@ -4136,7 +4136,7 @@ def _validate_sglang_moe_producer(cell: FPMCell, producer: object, path: Path) -
     content = producer.get("content") if isinstance(producer, dict) else None
     source = content.get("source") if isinstance(content, dict) else None
     if source != _SGLANG_TEXT_CONTENT_SOURCE:
-        raise ValueError(
+        raise _InvalidGlmMeasurement(
             "native SGLang rank artifact of a MoE plan did not send dataset text: "
             f"expected producer.content.source {_SGLANG_TEXT_CONTENT_SOURCE!r}, found {source!r}: {path}"
         )
@@ -4149,7 +4149,7 @@ def _validate_sglang_moe_producer(cell: FPMCell, producer: object, path: Path) -
     expected = (cell.topology.tp * cell.topology.dp, cell.topology.moe_ep, cell.topology.dp)
     # ``type`` and not ``isinstance``: True equals 1, and a size is never a bool.
     if any(type(size) is not int for size in found) or found != expected:
-        raise ValueError(
+        raise _InvalidGlmMeasurement(
             "native SGLang rank artifact of a MoE plan did not run the layout of its cell: "
             f"expected producer.tp_size {expected[0]}, producer.moe.ep_size {expected[1]} and "
             f"producer.attn_dp_size {expected[2]}, found {found[0]!r}, {found[1]!r} and {found[2]!r}: {path}"
@@ -4217,7 +4217,7 @@ def _validate_sglang_dense_producer(cell: FPMCell, producer: object, path: Path)
     expected = (cell.topology.tp, 1)
     # ``type`` and not ``isinstance``: True equals 1, and a size is never a bool.
     if any(type(size) is not int for size in found) or found != expected:
-        raise ValueError(
+        raise _InvalidGlmMeasurement(
             "native SGLang rank artifact of a dense plan did not run the layout of its cell: "
             f"expected producer.tp_size {expected[0]} and producer.attn_dp_size {expected[1]}, "
             f"found {found[0]!r} and {found[1]!r}: {path}"
@@ -4232,7 +4232,7 @@ def _validate_sglang_dense_producer(cell: FPMCell, producer: object, path: Path)
         if type(ep_size) is int and ep_size == 1:
             return
         found_moe = f"producer.moe.ep_size {ep_size!r}"
-    raise ValueError(
+    raise _InvalidGlmMeasurement(
         "native SGLang rank artifact of a dense plan did not run the layout of its cell: "
         f"expected producer.moe null or producer.moe.ep_size 1, found {found_moe}: {path}"
     )
@@ -4359,9 +4359,9 @@ def validate_native_collection(
             producer = payload.get("producer")
             launcher_version = producer.get("sglang_version") if isinstance(producer, dict) else None
             if not isinstance(launcher_version, str) or not launcher_version:
-                raise ValueError(f"native SGLang rank artifact has no producer.sglang_version: {path}")
+                raise _InvalidGlmMeasurement(f"native SGLang rank artifact has no producer.sglang_version: {path}")
             if launcher_version != backend_version:
-                raise ValueError(
+                raise _InvalidGlmMeasurement(
                     "native SGLang producer.sglang_version differs from the Collector provenance runtime: "
                     f"expected {backend_version!r}, found {launcher_version!r}: {path}"
                 )

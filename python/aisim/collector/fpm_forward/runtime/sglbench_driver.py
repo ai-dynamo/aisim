@@ -1826,8 +1826,8 @@ class BenchmarkRun:
           ones included, and under DP attention every rank runs one batch in every step in which any rank
           has tokens (srt/managers/scheduler_components/dp_attn.py ``prepare_mlp_sync_batch_raw``), so one
           step has one number on all ranks;
-        - ``global_num_tokens`` must be the same list on all ranks, with one entry per rank and the same
-          number in every entry. SGLang writes into it what each rank runs in the step
+        - ``global_num_tokens`` must be the same list of plain integers on all ranks, with one entry per
+          rank matching that rank's validated batch. SGLang writes into it what each rank runs in the step
           (``_update_gather_batch``): the computed tokens of an extend batch, the requests of a decode batch,
           0 for a rank that idles. Every rank is sent the same shapes, so the entries are equal when every
           rank runs the same part of the point in the step. Unequal entries mean that a rank ran something
@@ -1868,12 +1868,18 @@ class BenchmarkRun:
             if any(step != steps[0] for step in steps):
                 raise _Failure(f"{REASON_DP_STEP}: {what} ran in the steps {steps}, one forward_iter per rank")
             tokens = [line.get("global_num_tokens") for line in lines]
-            first = tokens[0]
-            if not _is_int_list(first, size) or len(set(first)) != 1 or any(other != first for other in tokens):
+            expected = [
+                line.get("extend_num_tokens") if line["mode"] == MODE_EXTEND else len(line["rids"]) for line in lines
+            ]
+            if (
+                not _is_int_list(expected, size)
+                or len(set(expected)) != 1
+                or any(not _is_int_list(vector, size) or vector != expected for vector in tokens)
+            ):
                 raise _Failure(
                     f"{REASON_DP_STEP}: {what} in step {steps[0]} has the global_num_tokens "
-                    f"{json.dumps(tokens, default=repr)}, one list per rank; expected {size} equal counts, the "
-                    "same on every rank"
+                    f"{json.dumps(tokens, default=repr)}, one list per rank; expected {expected}, the "
+                    "validated batch counts, as plain integers on every rank"
                 )
 
     # ------------------------------------------------------------------ self-test and warm-up
