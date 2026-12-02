@@ -1132,34 +1132,43 @@ def test_state_partition_uses_attention_capacity(page, sizes, valid):
             runtime_k31._validate_packed_state_partition([attention, *states])
 
 
-def test_import_rejects_matching_worker_scheduler_omission_of_one_kda_group(tmp_path, monkeypatch):
-    path, launches = _complete_fixture(tmp_path, monkeypatch)
-
-    def split_kda_groups(record):
-        cache = record["cache"]
-        state = cache["groups"].pop()
-        for name in state["layer_names"]:
-            group = copy.deepcopy(state)
-            group["layer_names"] = [name]
-            if record["kind"] == "worker":
+def _split_state_groups(record):
+    cache = record["cache"]
+    state = cache["groups"].pop()
+    first_group = len(cache["groups"])
+    for name in state["layer_names"]:
+        group = copy.deepcopy(state)
+        group["layer_names"] = [name]
+        if record["kind"] == "worker":
+            group["layer_classes"] = {name: state["layer_classes"][name]}
+            if "layer_specs" in state:
                 group.update(
                     representative_layer=name,
                     layer_specs={name: state["layer_specs"][name]},
                     spec_page_size_bytes=state["layer_specs"][name]["spec_page_size_bytes"],
                 )
-                group["layer_classes"] = {name: state["layer_classes"][name]}
-            cache["groups"].append(group)
-        if record["kind"] == "worker":
-            original = record["attention_groups"].pop()
-            record["attention_groups"].extend(
-                {**original, "group_id": gid, "layer_names": group["layer_names"]}
-                for gid, group in enumerate(cache["groups"][1:], start=1)
-            )
-        else:
-            cache["group_pool_ids"] = [cache["pool_id"]] * len(cache["groups"])
+        cache["groups"].append(group)
+    if record["kind"] == "worker":
+        original = record["attention_groups"].pop()
+        allocation = cache["tensor_allocations"].pop()
+        assert allocation["layers"] == state["layer_names"]
+        for gid, group in enumerate(cache["groups"][first_group:], first_group):
+            name = group["layer_names"][0]
+            record["attention_groups"].append({**original, "group_id": gid, "layer_names": [name]})
+            cache["tensor_allocations"].append({**allocation, "layers": [name], "offset": 0})
+            views = cache["layer_components"][name]
+            start = views[0]["storage_offset_bytes"]
+            for view in views:
+                view["storage_offset_bytes"] -= start
+    else:
+        cache["group_pool_ids"] = [cache["pool_id"]] * len(cache["groups"])
+
+
+def test_import_rejects_matching_worker_scheduler_omission_of_one_kda_group(tmp_path, monkeypatch):
+    path, launches = _complete_fixture(tmp_path, monkeypatch)
 
     assert validate_observations(path, launches)["tp2"]["status"] == "complete"
-    _mutate(path, split_kda_groups)
+    _mutate(path, _split_state_groups)
     rejected = validate_observations(path, launches)["tp2"]
     assert rejected["status"] == "incomplete"
     assert "state group partition" in str(rejected["diagnostics"])
@@ -1562,9 +1571,44 @@ def test_import_checks_mla_block_size_independently_of_indexer(tmp_path, monkeyp
     if valid:
         assert result["status"] == "complete", result["diagnostics"]
         assert result["resources"]["runtime_memory"] is not None
+        if block == 32:  # MLA and indexer require distinct 32/64-token groups.
+            _mutate(path, _split_state_groups)
+            split = validate_observations(path, launches)["tp2"]
+            assert split["status"] == "incomplete" and split["resources"] is None
+            assert "state group partition" in str(split["diagnostics"])
     else:
         assert result["status"] == "incomplete" and result["resources"] is None
         assert "MLA block size must be a multiple of" in str(result["diagnostics"])
+
+
+@pytest.mark.parametrize("historical", [False, True])
+@pytest.mark.parametrize("mutation", ["shift_state", "reorder_attention"])
+def test_import_checks_attested_allocation_placement(tmp_path, monkeypatch, historical, mutation):
+    path, launches = _complete_fixture(tmp_path, monkeypatch, historical_planner=historical)
+
+    def shift(record):
+        if record["kind"] == "worker":
+            cache = record["cache"]
+            allocations = cache["tensor_allocations"]
+            if mutation == "shift_state":
+                shifts = [(allocations[-1], 4)]
+            else:
+                # Swap both allocations and their offsets so coverage remains dense.
+                mla, indexer = allocations[:2]
+                allocations[:2] = [indexer, mla]
+                shifts = [(indexer, 0), (mla, len(indexer["layers"]) * indexer["layer_stride"])]
+            for allocation, start in shifts:
+                delta = start - allocation["offset"]
+                allocation["offset"] = start
+                for name in allocation["layers"]:
+                    for view in cache["layer_components"][name]:
+                        view["storage_offset_bytes"] += delta
+
+    _mutate(path, shift)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == ("complete" if historical else "incomplete"), result["diagnostics"]
+    if not historical:
+        assert "default builder placement" in str(result["diagnostics"])
 
 
 @pytest.mark.parametrize("padding", [0, 4, 576, 1152, -32 * 576, 32 * 576, 202752])
@@ -2006,6 +2050,25 @@ def test_import_kda_convolution_shape_follows_reviewed_layout(tmp_path, monkeypa
     assert result["status"] == ("complete" if observed_layout == "DS" else "incomplete"), result["diagnostics"]
     if observed_layout == "SD":
         assert "state shapes differ from the checkpoint and TP size" in str(result["diagnostics"])
+
+
+@pytest.mark.parametrize(
+    "bound,valid", [(None, True), (-5, True), (-0.5, True), (0, False), (-5.01, False), ("-2", False)]
+)
+def test_import_requires_initializable_checkpoint_kda_gate_bound(tmp_path, monkeypatch, bound, valid):
+    path, launches = _complete_fixture(tmp_path, monkeypatch)
+    launch = launches["tp2"]
+    model = Path(launch["model_config"]["path"])
+    config = json.loads(model.read_bytes())
+    config["text_config"]["linear_attn_config"]["gate_lower_bound"] = bound
+    model.write_text(json.dumps(config))
+    launch["model_config"]["sha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+    _replace_launch(path, launches)
+    _mutate(path, lambda record: record.update(model_config_sha256=launch["model_config"]["sha256"]))
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == ("complete" if valid else "incomplete"), result["diagnostics"]
+    if not valid:
+        assert "gate_lower_bound" in str(result["diagnostics"])
 
 
 @pytest.mark.parametrize("gate", [True, False, None])

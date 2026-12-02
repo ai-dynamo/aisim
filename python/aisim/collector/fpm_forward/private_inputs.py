@@ -31,7 +31,9 @@ def private_values(overrides, *, verify=False, environment=None):
     literals = {
         item["name"]: item["value"] for item in overrides.get("K8sConfig", {}).get("extra_env") or [] if "value" in item
     }
-    return {name: value for name in private if (value := literals.get(name, delivery_environment_value(name)))}
+    return {
+        name: value for name in private if (value := literals.get(name, delivery_environment_value(name))) is not None
+    }
 
 
 def _offline_flags(values):
@@ -42,6 +44,12 @@ def _offline_flags(values):
         for name, value in values.items()
         if name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
     }
+
+
+def diagnostic_text_values(values):
+    """File reads and subprocess text capture normalize CRLF and bare CR to LF."""
+    values = {value for value in values if value}
+    return values | {value.replace("\r\n", "\n").replace("\r", "\n") for value in values if "\r" in value}
 
 
 def diagnostic_value_forms(value):
@@ -111,7 +119,7 @@ def redact(text, values):
     flags = _offline_flags(values)
     if isinstance(values, dict):
         values = [value for name, value in values.items() if name not in flags]
-    values = set(values)
+    values = diagnostic_text_values(values)
     text = redact_ansi_c_words(text, values)
     forms = {form for value in values if value for form in diagnostic_value_forms(value)}
     for form in sorted(forms, key=len, reverse=True):
@@ -465,7 +473,7 @@ def publish_private_diagnostics(
     with private_temporary_directory(campaign_root, prefix="aisimulate-probe-diagnostics-") as temporary:
         snapshot = Path(temporary)
 
-        def copy_files(origin, target, *, inputs=None):
+        def copy_files(origin, target, *, inputs=None, staged_file=None):
             if origin.is_symlink():
                 raise ValueError("runtime diagnostics cannot contain symlinks")
             if not origin.exists():
@@ -481,7 +489,11 @@ def publish_private_diagnostics(
                 if path.is_file():
                     destination = target / path.relative_to(origin)
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(path, destination)
+                    if staged_file is None:
+                        shutil.copy2(path, destination)
+                    else:
+                        shutil.copy2(path, staged_file)
+                        os.replace(staged_file, destination)
 
         for name in ("raw", "logs"):
             copy_files(source / name, snapshot / name)
@@ -492,7 +504,11 @@ def publish_private_diagnostics(
             copy_files(runtime_dir, snapshot / "logs" / "slurm-runtime", inputs=runtime_dir.parent)
         sanitize(snapshot)
         if publish_snapshot is None:
-            copy_files(snapshot, phase_dir)
+            # Repeatability supplies its report root on the destination filesystem,
+            # outside the sample manifest. A host stop leaves only a complete
+            # previous or new public file and the original private delivery.
+            with tempfile.TemporaryDirectory(dir=campaign_root, prefix=".diagnostic-publication-") as staging:
+                copy_files(snapshot, phase_dir, staged_file=Path(staging) / "file")
         else:
             publish_snapshot(snapshot)
 

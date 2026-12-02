@@ -304,6 +304,7 @@ def _fake_collector(monkeypatch, *, factors=None, fail_at=None, duplicate=False,
     def collect(plan, **kwargs):
         calls.append((plan, kwargs))
         assert kwargs["publish_database"] is False
+        assert Path(kwargs["artifact_root"]).is_relative_to(kwargs["diagnostic_publication_root"] / "samples")
         assert kwargs["resume"] is False and kwargs["retry_failed"] is False
         index = len(calls)
         root = Path(kwargs["artifact_root"]) / plan.sha256[:16]
@@ -2196,6 +2197,56 @@ def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, 
     assert not list(root.rglob(RECEIPT))
     for name, data in expected.items():
         assert next(root.rglob(name)).read_bytes() == data
+
+
+@pytest.mark.parametrize("existing_conflict", [False, True])
+def test_initial_native_publication_recovers_from_interrupted_copy(campaign, tmp_path, monkeypatch, existing_conflict):
+    from collector.fpm_forward.private_inputs import SlurmDelivery
+
+    plan, _, _ = campaign
+    cell = plan.cells[0]
+    root = tmp_path / "validation"
+    directory = root / "samples/attempt"
+    cell_root = directory / "cells" / cell.cell_id
+    cell_root.mkdir(parents=True)
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    delivery = Path(SlurmDelivery(root, cell_root).name)
+    native = delivery / "diagnostics/raw/pod/benchmark.json"
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b'{"latency":17}')
+    destination = cell_root / "raw/pod/benchmark.json"
+    if existing_conflict:
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b'{"latency":21}')
+    before = repeatability._file_manifest(directory)
+    copy = shutil.copy2
+
+    def lose_host_while_copying(source, target, *args, **kwargs):
+        if Path(source).name == native.name and not Path(source).is_relative_to(delivery):
+            assert Path(target).is_relative_to(root) and not Path(target).is_relative_to(directory)
+            Path(target).write_bytes(native.read_bytes()[:4])
+            raise SystemExit("interrupted copy")
+        return copy(source, target, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(shutil, "copy2", lose_host_while_copying)
+        with pytest.raises(SystemExit, match="interrupted copy"):
+            runner._publish_slurm_results(delivery, cell_root, cell, {}, root)
+    assert repeatability._file_manifest(directory) == before
+    assert native.read_bytes() == b'{"latency":17}'
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    monkeypatch.setattr(repeatability, "_save_report", lambda *_: None)
+    attempt = {"files": before}
+    args = (plan, cell, directory, cell_root, {}, root, {"attempt": attempt}, attempt)
+    if existing_conflict:
+        with pytest.raises(ValueError, match="changed outside the journaled Slurm sweep"):
+            repeatability._sweep_sample(*args)
+        assert destination.read_bytes() == b'{"latency":21}'
+        assert native.exists()
+    else:
+        repeatability._sweep_sample(*args)
+        assert destination.read_bytes() == b'{"latency":17}'
+        assert not delivery.exists()
 
 
 def test_journaled_sweep_replays_sanitized_diagnostics_after_credential_loss(campaign, tmp_path, monkeypatch):

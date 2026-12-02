@@ -28,12 +28,13 @@ def _fpm_kda_cache_dtype(deployment: FpmDeploymentProfile, field: str) -> str | 
     must not establish an analytical element width.
     """
 
-    def from_provenance(provenance):
+    expected = {deployment.worker_type} if deployment.worker_type in ("prefill", "decode") else {"prefill", "decode"}
+
+    def parse_provenance(provenance):
         try:
-            evidence = json.loads(provenance)
+            return json.loads(provenance)
         except (ValueError, TypeError):
             return None
-        return from_evidence(evidence)
 
     def from_evidence(evidence):
         if not isinstance(evidence, dict):
@@ -42,19 +43,27 @@ def _fpm_kda_cache_dtype(deployment: FpmDeploymentProfile, field: str) -> str | 
             cells = evidence["cell_observations"]
             if not isinstance(cells, list):
                 return None
-            recorded = [
-                from_provenance(cell.get("runtime_memory", {}).get("provenance"))
-                if isinstance(cell, dict) and isinstance(cell.get("runtime_memory"), dict)
-                else None
-                for cell in cells
-            ]
+            recorded, phases = [], set()
+            for cell in cells:
+                memory = cell.get("runtime_memory") if isinstance(cell, dict) else None
+                item = parse_provenance(memory.get("provenance")) if isinstance(memory, dict) else None
+                # Native import records the phase on each rank's capacity. Finalization
+                # retains these records even when it replaces raw artifacts with references.
+                ranks = item.get("rank_capacities") if isinstance(item, dict) else None
+                if not isinstance(ranks, list) or not ranks:
+                    return None
+                for rank in ranks:
+                    phase = rank.get("phase") if isinstance(rank, dict) else None
+                    if not isinstance(phase, str) or phase not in expected:
+                        return None
+                    phases.add(phase)
+                recorded.append(from_evidence(item))
+            if phases != expected:
+                return None
         elif evidence.get("source") == "bound_collection_phases":
             phases = evidence.get("phases")
             # The collector binds both phases for a shared/aggregated deployment
             # and exactly its own phase for a dedicated worker.
-            expected = (
-                {deployment.worker_type} if deployment.worker_type in ("prefill", "decode") else {"prefill", "decode"}
-            )
             if not isinstance(phases, dict) or phases.keys() != expected:
                 return None
             recorded = [from_evidence(phase) for phase in phases.values()]
@@ -75,7 +84,7 @@ def _fpm_kda_cache_dtype(deployment: FpmDeploymentProfile, field: str) -> str | 
         return recorded[0] if recorded and recorded[0] is not None and all(d == recorded[0] for d in recorded) else None
 
     runtime = deployment.resources.runtime_memory if deployment.resources is not None else None
-    return from_provenance(runtime.provenance) if runtime is not None else None
+    return from_evidence(parse_provenance(runtime.provenance)) if runtime is not None else None
 
 
 def _fpm_kda_state_dtype(deployment: FpmDeploymentProfile) -> str | None:

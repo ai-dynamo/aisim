@@ -1479,6 +1479,7 @@ def run_repeatability(
                     generator_overrides=generator_overrides,
                     checkpoint_dir=str(directory / "checkpoint"),
                     artifact_root=str(directory / "artifacts"),
+                    diagnostic_publication_root=root,
                     resume=False,
                     retry_failed=False,
                     publish_database=False,

@@ -515,12 +515,16 @@ def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker
             or kernel.get("moe_backend") != native_kernel.get("moe_backend")
         ):
             failures.append("runtime kernel_config.moe_backend differs from the validated initialized worker")
+        for section in ("parallel_config", "scheduler_config"):
+            native_values = native_config.get(section)
+            for name, value in valid.get(section, {}).items():
+                if (
+                    not isinstance(native_values, dict)
+                    or type(native_values.get(name)) is not type(value)
+                    or native_values[name] != value
+                ):
+                    failures.append(f"runtime {section}.{name} differs from the validated initialized worker")
         native_parallel = native_config["parallel_config"]
-        for name in _CONFIG_TYPES["parallel_config"]:
-            if name in parallel and (
-                type(native_parallel.get(name)) is not type(parallel[name]) or native_parallel[name] != parallel[name]
-            ):
-                failures.append(f"runtime parallel_config.{name} differs from the validated initialized worker")
         local, global_size = (native_parallel.get(name) for name in ("data_parallel_size_local", "data_parallel_size"))
         if type(local) is int and type(global_size) is int and local > global_size:
             failures.append("initialized worker local DP size exceeds global DP size")

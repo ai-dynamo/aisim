@@ -99,8 +99,9 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     }
     reasons = set(row["point"].get("sample_reasons") or [])
     observed_stamps = reasons.intersection(stamps.values())
+    mismatch = KvWarmProtocolError if row["point"]["point_type"] == "decode" else ValueError
     if regime in stamps and observed_stamps != {stamps[regime]}:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     if regime in {"real_prefix", "fake_prefix"} and row["point"]["point_type"] != "prefill":
         raise ValueError(f"native prefix seed regime requires prefill: {path}")
     # Real-seed staging stamps the path before checking whether any KV needs
@@ -109,7 +110,7 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     if regime == "fake_prefix" and row["point"]["total_kv_read_tokens"] <= 0:
         raise ValueError(f"native fake prefix seed regime requires cached prefill: {path}")
     if regime not in stamps and observed_stamps:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     return regime
 
 

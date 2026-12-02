@@ -2,7 +2,7 @@
   "scope": "SDK routing regression with bundled metadata and synthetic decode timing anchors. Latencies below are fixture outputs in ms. No silicon accuracy or hardware qualification is inferred.",
   "base_commit": "fb56645d50ea9344968305f86e28f29f13b5b57f",
   "candidate": "PR 746; code in the same revision as this artifact",
-  "reproduce": "With each revision\u2019s own SDK and matching native extension on PYTHONPATH, run compare.py from this evidence directory. All runs use the same fixtures and checkpoint configuration inputs.",
+  "reproduce": "Follow the commands at the top of compare.py in the candidate checkout. Both runs use its harness, pytest fixtures and checkpoint metadata, with each revision's own SDK and native extension. pair.py combines the base and candidate outputs.",
   "query_batch_total_kv": [
     [
       1,

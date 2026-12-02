@@ -1386,9 +1386,15 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
                 }
             ],
         }
-        observation["runtime_memory"]["provenance"] = json.dumps(evidence)
+        observations = []
+        for phase in ("prefill", "decode"):
+            cell = deepcopy(observation)
+            cell["runtime_memory"]["provenance"] = json.dumps(
+                {**evidence, "rank_capacities": [{"phase": phase, "dp_rank": 0, "tp_rank": 0}]}
+            )
+            observations.append(cell)
         profile["deployments"][0]["resources"] = _merge_resources(
-            [observation, deepcopy(observation)], {}, source_references=provenance_kind == "finalized_references"
+            observations, {}, source_references=provenance_kind == "finalized_references"
         )
     config = ForwardPassPerfModelConfig(
         model=str(checkpoint),

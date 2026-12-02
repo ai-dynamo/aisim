@@ -5397,7 +5397,16 @@ def test_k31_prefill_acceptance_and_recovery_require_zero_history(tmp_path, hist
 
 @pytest.mark.parametrize("status", ["passed", "failed"])
 @pytest.mark.parametrize(
-    "marker", ["kvwarm_fake_fallback", "kvwarm_real_kv", "disabled", "contradictory-row", "malformed-flag"]
+    "marker",
+    [
+        "kvwarm_fake_fallback",
+        "kvwarm_real_kv",
+        "disabled",
+        "contradictory-row",
+        "malformed-flag",
+        "mixed-stamps",
+        "explicit-real",
+    ],
 )
 def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_path, monkeypatch, status, marker):
     from .test_fpm_forward import _WARM_ELIGIBLE, _synthetic_decode_cell
@@ -5405,7 +5414,7 @@ def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_p
     _, cell, source = _synthetic_decode_cell(
         tmp_path,
         kvwarm=_WARM_ELIGIBLE,
-        markers=("kvwarm_real_kv" if marker in {"disabled", "contradictory-row", "malformed-flag"} else marker,),
+        markers=(marker if marker.startswith("kvwarm_") else "kvwarm_real_kv",),
         parallel_strategy="pure_tp" if marker == "disabled" else "tp",
     )
     plan = _plan(cell)
@@ -5425,6 +5434,13 @@ def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_p
         if marker == "contradictory-row":
             invalid["results"] = [{**payload["results"][0], "kv_seed_regime": "real_kv"}]
         (cell_dir / "raw/pod-0/benchmark.json").write_text(json.dumps(invalid))
+    elif marker in {"mixed-stamps", "explicit-real"}:
+        recorded = json.loads(json.dumps(payload))
+        row = recorded["results"][0]
+        row["kv_seed_regime"] = "real_kv"
+        if marker == "mixed-stamps":
+            row["point"]["sample_reasons"].append("kvwarm_fake_fallback")
+        (cell_dir / "raw/pod-0/benchmark.json").write_text(json.dumps(recorded))
     checkpoint_dir = tmp_path / "checkpoint"
     checkpoint_dir.mkdir()
     checkpoint_path = checkpoint_dir / "fpm_forward_smoke.json"
@@ -5496,8 +5512,69 @@ def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_p
     )
     record = json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]
     assert record["status"] == "passed"
-    assert attempts == ([True] if marker != "kvwarm_real_kv" else [])
-    assert (record["attempt_id"] == "attempt") == (marker == "kvwarm_real_kv")
+    reused = marker in {"kvwarm_real_kv", "explicit-real"}
+    assert attempts == ([] if reused else [True])
+    assert (record["attempt_id"] == "attempt") == reused
+
+
+@pytest.mark.parametrize("original", ["retained-test-value", ""])
+def test_replacement_verifies_original_credential_before_discarding_failed_attempt(tmp_path, monkeypatch, original):
+    from collector.fpm_forward.config import archive_generator_overrides, resolve_archived_generator_overrides
+
+    cell = _cell()
+    plan = _plan(cell)
+    name = "FPM_PRIVATE_FIXTURE"
+    overrides = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": name, "value": original}]}})
+    root = tmp_path / "campaign"
+    directory = root / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
+    evidence = directory / "raw" / "prior-attempt"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_bytes(b"retained evidence")
+    checkpoint_path = tmp_path / "checkpoints" / "fpm_forward_smoke.json"
+    checkpoint_path.parent.mkdir()
+    checkpoint_path.write_text(
+        json.dumps(
+            {
+                "schema": fpm_runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": plan.sha256,
+                "cells": {cell.cell_id: {"status": "failed", "attempt_id": "original"}},
+            }
+        )
+    )
+    before = checkpoint_path.read_bytes()
+    kwargs = dict(
+        generator_overrides=overrides,
+        checkpoint_dir=str(checkpoint_path.parent),
+        artifact_root=str(root),
+        resume=True,
+        retry_failed=True,
+        smoke=True,
+    )
+    for value in (None, "changed-test-value"):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match="requires the original value"):
+            run_collection(plan, **kwargs)
+        assert checkpoint_path.read_bytes() == before
+        assert evidence.read_bytes() == b"retained evidence"
+
+    delivered = []
+
+    def record_render(*args, **kwargs):
+        if kwargs.get("resolve_environment") is False:
+            monkeypatch.setenv(name, "changed-after-verification")
+            return
+        delivered.extend(resolve_archived_generator_overrides(overrides)["K8sConfig"]["extra_env"])
+        raise ValueError("end of synthetic launch")
+
+    monkeypatch.setenv(name, original)
+    monkeypatch.setattr(fpm_runner, "_render_cell", record_render)
+    assert run_collection(plan, **kwargs)
+    assert {item["name"]: item["value"] for item in delivered}[name] == original
+    assert not evidence.exists()
+    assert json.loads(checkpoint_path.read_text())["cells"][cell.cell_id]["attempt_id"] != "original"
 
 
 @pytest.mark.parametrize("missing_rank", [None, 0, 1])

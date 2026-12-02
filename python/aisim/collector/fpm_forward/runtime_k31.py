@@ -334,6 +334,10 @@ def _validate_cache_inventory(cache, model_config):
     kda = layer_indices(config.get("linear_attn_config"), "kda_layers")
     if kda and config["linear_attn_config"].get("use_full_rank_gate") is not True:
         raise ValueError("K3.1 native KDA requires checkpoint use_full_rank_gate=true")
+    if kda:
+        bound = config["linear_attn_config"].get("gate_lower_bound")
+        if bound is not None and (type(bound) not in (int, float) or not -5 <= bound < 0):
+            raise ValueError("K3.1 native KDA requires checkpoint gate_lower_bound in [-5, 0)")
     dsa_config = config.get("dsa_config")
     # vLLM 266e88c05 models/kimi_k3/nvidia/dsa.py::KimiK3DSAAttention
     # rejects index sharing; each initialized DSA layer owns its indexer.
@@ -366,11 +370,11 @@ def _validate_cache_inventory(cache, model_config):
 
 
 def _validate_packed_state_partition(groups, *, verify_attention_bucket=False):
-    """Check homogeneous KDA pages packed alongside one balanced, mixed-page attention bucket."""
+    """Check how the pinned block-outer planner packs KDA state alongside native attention buckets."""
     attention_pages = Counter()
     state_pages = set()
     state_counts = []
-    attention_blocks = set()
+    attention_buckets = {}
     for group in groups:
         layers = group["layer_names"]
         pages = [group.get("layer_specs", {}).get(name, group)["spec_page_size_bytes"] for name in layers]
@@ -378,27 +382,40 @@ def _validate_packed_state_partition(groups, *, verify_attention_bucket=False):
             state_counts.append(len(layers))
             state_pages.update(pages)
         else:
-            attention_blocks.add(group["block_size_tokens"])
+            attention_buckets.setdefault(group["block_size_tokens"], Counter()).update(pages)
             attention_pages.update(pages)
-    if len(attention_blocks) != 1 or len(attention_pages) < 2:
+    if len(state_pages) != 1:
         return
-    # The pinned mixed-page planner keeps an unbalanced bucket whole. For a balanced
-    # one its repeat count sets the minimum group size, so it also stays together.
-    if verify_attention_bucket and sum(group["kind"] == "attention" for group in groups) != 1:
-        raise ValueError("K3.1 compatible mixed-page attention layers must share one native cache group")
-    repetitions = set(attention_pages.values())
-    if len(repetitions) != 1 or len(state_pages) != 1:
-        return
-    # The native state-packing objective minimizes unused slots and breaks ties
-    # in favor of the larger chunk.
-    attention_count = repetitions.pop()
-    states = sum(state_counts)
-    chunk = min(
-        range(attention_count, max(states, attention_count) + 1),
-        key=lambda size: ((-attention_count) % size + (-states) % size, -size),
-    )
     page = _positive(state_pages.pop(), "state page bytes")
-    available_bytes = sum(size * count for size, count in attention_pages.items())
+    states = sum(state_counts)
+    if len(attention_buckets) == 1 and len(attention_pages) >= 2:
+        # The pinned mixed-page planner keeps an unbalanced bucket whole. For a balanced
+        # one its repeat count sets the minimum group size, so it also stays together.
+        if verify_attention_bucket and sum(group["kind"] == "attention" for group in groups) != 1:
+            raise ValueError("K3.1 compatible mixed-page attention layers must share one native cache group")
+        repetitions = set(attention_pages.values())
+        if len(repetitions) != 1:
+            return
+        attention_count = repetitions.pop()
+        chunk = min(
+            range(attention_count, max(states, attention_count) + 1),
+            key=lambda size: ((-attention_count) % size + (-states) % size, -size),
+        )
+        available_bytes = sum(size * count for size, count in attention_pages.items())
+    elif (
+        verify_attention_bucket
+        and len(set(attention_pages) | {page}) > 1
+        and all(len(pages) == 1 for pages in attention_buckets.values())
+    ):
+        # Distinct manager block sizes cannot share a native attention bucket.
+        # With one page size per bucket the planner has no repeat-pattern split:
+        # it packs homogeneous KDA states into the widest whole attention bucket.
+        chunk = states
+        available_bytes = max(
+            sum(size * count for size, count in pages.items()) for pages in attention_buckets.values()
+        )
+    else:
+        return
     capacity = min(chunk, max(1, available_bytes // page))
     groups_needed = (states + capacity - 1) // capacity
     small, remainder = divmod(states, groups_needed)
@@ -720,6 +737,7 @@ def validate_views(
     if not isinstance(allocations, list) or not allocations:
         raise ValueError("K3.1 native placements are missing")
     covered, intervals = set(), {}
+    next_group_offset = Counter()
     for allocation in allocations:
         if (
             not isinstance(allocation, dict)
@@ -740,6 +758,21 @@ def validate_views(
             raise ValueError("K3.1 native placement layer coverage is inconsistent")
         step = _positive(allocation.get("layer_stride"), "layer stride")
         start = _nonnegative(allocation.get("offset"), "placement offset")
+        if verify_planner_slot:
+            # DefaultKVCacheConfigBuilder packs each group's allocation lists in
+            # emitted order, starting at zero, with one physical page per layer.
+            group_id = by_name[layers[0]][0]
+            group_order = cache["groups"][group_id]["layer_names"]
+            first_unplaced = next(name for name in group_order if name not in covered)
+            members = set(layers)
+            if (
+                start != next_group_offset[group_id]
+                or layers[0] != first_unplaced
+                or [name for name in group_order if name in members] != layers
+                or any(by_name[name][1]["spec_page_size_bytes"] != step for name in layers)
+            ):
+                raise ValueError("K3.1 native allocation differs from default builder placement")
+            next_group_offset[group_id] += step * len(layers)
         for index, name in enumerate(layers):
             gid, group = by_name[name]
             offset, width = start + index * step, group["spec_page_size_bytes"]

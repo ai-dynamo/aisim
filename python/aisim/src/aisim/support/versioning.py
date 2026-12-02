@@ -31,7 +31,7 @@ print("AISIM_RUNTIME_VERSION=" + json.dumps(result, sort_keys=True))
 def _redact_diagnostic(
     diagnostic: str, sensitive_values: tuple[str, ...], sensitive_names: tuple[str, ...] = ()
 ) -> str:
-    from collector.fpm_forward.private_inputs import diagnostic_value_forms, redact_ansi_c_words
+    from collector.fpm_forward.private_inputs import diagnostic_text_values, diagnostic_value_forms, redact_ansi_c_words
 
     variants: dict[str, bool] = {}
     private_values = set()
@@ -40,7 +40,7 @@ def _redact_diagnostic(
             continue
         name = sensitive_names[index] if index < len(sensitive_names) else None
         public_flag = name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
-        for variant in (value, value.replace("$", "$$")):
+        for variant in diagnostic_text_values((value, value.replace("$", "$$"))):
             if not public_flag:
                 private_values.add(variant)
             for encoded in diagnostic_value_forms(variant):
@@ -92,7 +92,7 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
     if deployment.image is None:
         raise ValueError("runtime version detection requires --image for the actual collection container")
     private_names = {
-        item["name"] for item in _deployment_identity(deployment).get("extra_env", ()) if "value_from_env" in item
+        item["name"] for item in _archived_deployment(deployment).get("extra_env", ()) if "value_from_env" in item
     }
     if any("value_from_env" in item for item in deployment.extra_env or ()):
         from collector.fpm_forward.config import resolve_archived_generator_overrides
@@ -122,6 +122,8 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
         environment = "".join(
             f"export {item['name']}={shlex.quote(item['value'])}\n" for item in deployment.extra_env or ()
         )
+        if environment:
+            command.append("--input=all")
         output = run(
             [*command, "bash", "-c", "set -e; source /dev/stdin; exec python3 -c " + shlex.quote(_PROBE)],
             payload=environment,
@@ -304,14 +306,22 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
     return result
 
 
-def _deployment_identity(deployment: FPMDeployment | None) -> dict:
-    payload = (deployment or FPMDeployment()).model_dump(mode="json", exclude_none=True, exclude={"dynamo_version"})
+def _archived_deployment(deployment: FPMDeployment) -> dict:
+    payload = deployment.model_dump(mode="json", exclude_none=True, exclude={"dynamo_version"})
     if "extra_env" in payload:
         from collector.fpm_forward.config import archive_generator_overrides
 
         names = {item["name"] for item in payload["extra_env"]}
         archived = archive_generator_overrides({"K8sConfig": {"extra_env": payload["extra_env"]}})
         payload["extra_env"] = [item for item in archived["K8sConfig"]["extra_env"] if item["name"] in names]
+    return payload
+
+
+def _deployment_identity(deployment: FPMDeployment) -> dict:
+    from collector.fpm_forward.config import generator_environment_identity
+
+    payload = deployment.model_dump(mode="json", exclude_none=True, exclude={"dynamo_version"})
+    payload["extra_env"] = generator_environment_identity(deployment.extra_env or [])
     return payload
 
 
@@ -433,7 +443,7 @@ def resolve_runtime_request(
             "schema_version": 1,
             "source_request_id": request_id(request),
             "resolved_request_id": request_id(resolved),
-            "deployment": _deployment_identity(deployment),
+            "deployment": _archived_deployment(deployment),
             "runtime": observed,
             "dynamo_version": deployment.dynamo_version or observed.get("dynamo_version"),
         }

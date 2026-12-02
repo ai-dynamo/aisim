@@ -425,6 +425,36 @@ def test_archived_controls_reject_malformed_deadlines_and_serving_changes(archiv
         runtime.collection_runtime_review(request, bindings[0])
 
 
+@pytest.mark.parametrize(
+    "archived_controls",
+    [
+        {
+            "extra_cli_args": [],
+            "extra_env": [{"name": "DYN_BENCH_PREFILL_CONTENT", **entry}],
+        }
+        for entry in (
+            {"value": "zeros"},
+            {"value_from_env": "DYN_BENCH_PREFILL_CONTENT", "value_sha256": hashlib.sha256(b"zeros").hexdigest()},
+        )
+    ],
+    indirect=True,
+)
+def test_review_accepts_original_zeros_spelling_in_saved_collection(archived_controls):
+    request, bindings = archived_controls
+    binding = bindings[0]
+    path = Path(binding["plan"]["path"]).parent / "generator-overrides.json"
+    original = path.read_bytes()
+    change = {
+        "field": "/collection_controls/environment/DYN_BENCH_PREFILL_CONTENT",
+        "accepted": {"missing": True},
+        "collection": "zeros",
+    }
+    assert change in runtime.collection_runtime_review(request, binding)["changes"]
+    _review(request, bindings)
+    assert runtime.verify_collection_runtime_bindings(request, bindings)["status"] == "complete"
+    assert path.read_bytes() == original
+
+
 @pytest.mark.parametrize("collection_value", ["sharegpt", "random"])
 def test_probe_declared_content_control_must_match(split_collection, collection_value):
     from collector.fpm_forward.runtime_probe import probe_generator_overrides, validate_collection_probe_launch

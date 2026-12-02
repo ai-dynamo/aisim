@@ -1579,14 +1579,35 @@ def test_k31_activation_candidate_requires_exact_source_map(tmp_path, worker_typ
 
 
 def test_probe_environment_roundtrip_preserves_supplementary_unicode(tmp_path):
+    import subprocess
+    import sys
+
+    from collector.fpm_forward.runner import _worker_command
     from collector.fpm_forward.runtime_probe import probe_generator_overrides
 
+    from aisim import main as cli
+
     launch, _, _ = _inputs(tmp_path)
-    environment = [{"name": "HF_HOME", "value": "/cache/𠮷"}]
-    launch["deployment"]["extra_env"] = environment
+    arguments = cli.build_parser().parse_args(
+        [
+            "onboard",
+            "probe-runtime",
+            "--checkpoint",
+            str(tmp_path / "checkpoint"),
+            "--output-dir",
+            str(tmp_path),
+            "--extra-env",
+            json.dumps([{"name": "HF_HOME", "value": "/cache/𠮷"}]),
+        ]
+    )
+    launch["deployment"]["extra_env"] = arguments.extra_env
     resolved = probe_generator_overrides(launch)
-    assert resolved["K8sConfig"]["extra_env"] == environment
-    assert resolved["K8sConfig"]["extra_env"][0]["value"].encode("utf-8") == b"/cache/\xf0\xa0\xae\xb7"
+    environment = {item["name"]: item["value"] for item in resolved["K8sConfig"]["extra_env"]}
+    command, delivery = _worker_command(
+        [sys.executable, "-c", "import os,sys; sys.stdout.buffer.write(os.environb[b'HF_HOME'])"], environment
+    )
+    worker = subprocess.run(command, input=delivery["stdin_text"].encode(), capture_output=True, check=True)
+    assert worker.stdout == b"/cache/\xf0\xa0\xae\xb7"
 
 
 @pytest.mark.parametrize("location", ["wrapper", "decoder"])

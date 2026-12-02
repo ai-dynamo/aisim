@@ -52,6 +52,7 @@ from aisim.fpm_contract import (
 
 from .config import (
     archive_generator_overrides,
+    bind_generator_environment,
     resolve_archived_generator_overrides,
     with_kv_warmup_defaults,
 )
@@ -2384,6 +2385,7 @@ def _recover_completed_attempt(
     smoke: bool = False,
     generator_overrides: dict | None = None,
     diagnostic_update=None,
+    replacing_private_attempt=False,
 ) -> dict[str, Any] | None:
     """Recover a non-passed checkpoint cell whose salvaged artifacts are complete.
 
@@ -2422,8 +2424,11 @@ def _recover_completed_attempt(
     # tree before a host interruption. Its local copy is never a live mount.
     # Clean it even if the evidence or teardown later refuses recovery. A
     # repeatability sample instead journals edits after validating its evidence.
+    # An explicit private retry must retain the failed attempt until either its
+    # measurements qualify for CPU-only recovery or its replacement is authorized.
     sanitize_early = (
         status != "passed"
+        and not replacing_private_attempt
         and diagnostic_update is None
         and getattr(plan.options, "executor", "kubernetes") == "kubernetes"
     )
@@ -2611,6 +2616,7 @@ def run_collection(
     database_root: str | None = None,
     publish_partial: bool = False,
     publish_database: bool = True,
+    diagnostic_publication_root: Path | None = None,
 ) -> list[dict[str, object]]:
     """Render and run every cell, always tearing down owned resources."""
 
@@ -2627,6 +2633,7 @@ def run_collection(
             database_root=database_root,
             publish_partial=publish_partial,
             publish_database=publish_database,
+            diagnostic_publication_root=diagnostic_publication_root,
         )
 
 
@@ -2643,6 +2650,7 @@ def _run_collection_impl(
     database_root: str | None = None,
     publish_partial: bool = False,
     publish_database: bool = True,
+    diagnostic_publication_root: Path | None = None,
 ) -> list[dict[str, object]]:
     from .execution_evidence import _deployment_hashes
 
@@ -2659,6 +2667,7 @@ def _run_collection_impl(
     ):
         raise ValueError("--fpm-benchmark-points-file cannot be combined with --smoke")
     run_started_at = _utc_now()
+    publication_root = diagnostic_publication_root or Path(artifact_root).expanduser().resolve()
     root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
     if smoke:
         root /= "smoke"
@@ -2781,7 +2790,7 @@ def _run_collection_impl(
             ):
                 continue
             try:
-                _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, Path(artifact_root))
+                _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, publication_root)
                 if {"cleanup_error", "private_cleanup_error", "private_sweep_cleanup_error"} & entry.keys():
                     entry.pop("cleanup_error", None)
                     entry.pop("private_cleanup_error", None)
@@ -2868,7 +2877,15 @@ def _run_collection_impl(
             if not isinstance(entry, dict):
                 continue
             recovered = _recover_completed_attempt(
-                plan, cell, root, entry, smoke=smoke, generator_overrides=generator_overrides
+                plan,
+                cell,
+                root,
+                entry,
+                smoke=smoke,
+                generator_overrides=generator_overrides,
+                replacing_private_attempt=private_delivery
+                and retry_failed
+                and entry.get("status") in {"failed", "cleanup_failed"},
             )
             if recovered is None:
                 continue
@@ -2973,6 +2990,10 @@ def _run_collection_impl(
                 "and use a fresh campaign and smoke for new workers"
             )
 
+        # Only a new launch needs credentials. Verify them before replacing
+        # the previous attempt, then deliver these verified values at render time.
+        if private_delivery:
+            sensitive_values = private_values(generator_overrides, verify=True)
         cell_dir = root / "cells" / cell.cell_id
         if getattr(plan.options, "executor", "kubernetes") == "slurm":
             abandoned_manifest = cell_dir / FPM_MANIFEST_FILENAME
@@ -3057,14 +3078,15 @@ def _run_collection_impl(
                 )
                 worker_dir = Path(delivery_directory.name)
             worker_environment = {}
-            _render_cell(
-                plan,
-                cell,
-                worker_dir,
-                generator_overrides,
-                smoke=smoke,
-                **({"worker_environment": worker_environment} if private_delivery else {}),
-            )
+            with bind_generator_environment(generator_overrides, sensitive_values):
+                _render_cell(
+                    plan,
+                    cell,
+                    worker_dir,
+                    generator_overrides,
+                    smoke=smoke,
+                    **({"worker_environment": worker_environment} if private_delivery else {}),
+                )
             manifest = worker_dir / FPM_MANIFEST_FILENAME
             run_script = worker_dir / FPM_RUN_SCRIPT_FILENAME
             env_script = worker_dir / FPM_ENV_FILENAME
@@ -3178,7 +3200,7 @@ def _run_collection_impl(
             mark = time.monotonic()
             resource.collect(pods)
             if slurm_results is not None:
-                _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, Path(artifact_root))
+                _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, publication_root)
                 slurm_results_published = True
             redact_diagnostics(cell_dir, sensitive_values, cell=cell)
             phase_marks["collect_s"] = round(time.monotonic() - mark, 3)
@@ -3254,7 +3276,7 @@ def _run_collection_impl(
             publication_error = None
             if slurm_results is not None and not slurm_results_published:
                 try:
-                    _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, Path(artifact_root))
+                    _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, publication_root)
                 except Exception as error:
                     # Keep the private mount and its receipt for plain resume.
                     publication_error = error

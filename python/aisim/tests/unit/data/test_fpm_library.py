@@ -1222,7 +1222,11 @@ def test_library_schema_versions(tmp_path):
     version7 = sidecar(7)
     document = json.loads(version7.read_text())
     document.update(
-        coordinate_system="iteration_totals_balanced_v1", system="h200_sxm", backend="vllm", backend_version="1"
+        coordinate_system="iteration_totals_balanced_v1",
+        measurement_policy="dynamo_native_single_sample_v1",
+        system="h200_sxm",
+        backend="vllm",
+        backend_version="1",
     )
     version7.write_text(json.dumps(document))
     assert read_library_metadata(version7)["schema_version"] == 7
@@ -1889,6 +1893,40 @@ def test_v7_sidecar_schema_requires_policy_evidence(root, profile, policy, backe
                 FpmLibraryMetadataV7.model_validate(invalid)
     if evidence:
         assert not schema.is_valid({**sidecar, "backend": "other"})
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_sidecar_requires_a_measurement_policy_since_v7(root, profile, version):
+    make_entry(root, profile, version=version)
+    path = root / ENTRY / "fpm/fpm_forward_perf.metadata.json"
+    metadata = json.loads(path.read_text())
+    schema = Draft202012Validator(json.loads(render_snapshot(f"aic_fpm_forward_perf.metadata/v{version}")))
+    schema.validate(metadata)
+    assert read_library_metadata(path)["measurement_policy"] == metadata.pop("measurement_policy")
+    path.write_text(json.dumps(metadata))
+    assert schema.is_valid(metadata) is (version == 6)
+    if version == 6:
+        assert "measurement_policy" not in read_library_metadata(path)
+    else:
+        with pytest.raises(FpmContractError, match="measurement_policy"):
+            read_library_metadata(path)
+
+
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize("phase,prefill", [("decode", 8), ("prefill", 0), ("other", 1)])
+def test_publication_rejects_coordinates_inconsistent_with_the_phase(root, profile, tmp_path, version, phase, prefill):
+    make_entry(root, profile, resources=RESOURCES, version=version)
+    table = pq.read_table(root / ENTRY / "fpm/fpm_forward_perf.parquet")
+    table = _with_column(table, "workload_kind", [phase] * len(table))
+    table = _with_column(table, "total_prefill_tokens", [prefill] * len(table))
+    _republish_library(root, table)
+    assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-coordinates"]
+    data = load(root, user_config(profile), tmp_path)
+    try:
+        with pytest.raises((ValueError, RuntimeError), match="carrying prefill|no prefill|unknown workload_kind"):
+            RustForwardPassPerfModel.best_available(data.config)
+    finally:
+        data.close()
 
 
 def test_sidecar_model_accepts_published_shapes_and_validates_resources():

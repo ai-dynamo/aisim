@@ -903,7 +903,8 @@
     "system",
     "backend",
     "backend_version",
-    "coordinate_system"
+    "coordinate_system",
+    "measurement_policy"
   ],
   "title": "FpmLibraryMetadataV7",
   "type": "object"

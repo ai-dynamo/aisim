@@ -322,7 +322,7 @@ def test_text_only_qwen35_queries_unmeasured_point_with_direct_interpolation(
     }
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     monkeypatch.setattr(engine, "get_model", _fail_graph)
-    parquet = _write_external_profile_pair(profile_dict, tmp_path)
+    parquet = _write_external_profile_pair(profile_dict, tmp_path, decode_points=[(1, 1, 2.0), (1, 64, 8.3)])
     request = _request(profile_dict)
     request["estimator_config"]["fpm_interpolation"].update(text_only=True, fpm_parquet_path=str(parquet))
     model = RustForwardPassPerfModel.best_available(request)
@@ -330,11 +330,10 @@ def test_text_only_qwen35_queries_unmeasured_point_with_direct_interpolation(
         resolved = model.diagnostics()["provenance"]["config"]
         assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
         assert _normalize(resolved) == resolved
-        # The synthetic decode anchors at KV=1 and KV=64 are both 3 ms;
-        # KV=32 must interpolate without trying the unsupported GDN SOL path.
+        # Linear interpolation at KV=32 gives 2 + (32 - 1) * (8.3 - 2) / (64 - 1) = 5.1 ms.
         assert model.estimate_forward_pass_time_ms(
             [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 32}}]
-        ) == pytest.approx(3.0)
+        ) == pytest.approx(5.1)
     finally:
         model.close()
 
@@ -3041,7 +3040,7 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
     checkpoint_configs[profile_dict["model"]] = {"architectures": [architecture]}
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     monkeypatch.setattr(engine, "get_model", _fail_graph)
-    parquet = _write_external_profile_pair(profile_dict, tmp_path)
+    parquet = _write_external_profile_pair(profile_dict, tmp_path, decode_points=[(1, 1, 2.0), (1, 64, 8.3)])
     request = _request(profile_dict)
     controls = request["estimator_config"]["fpm_interpolation"]
     controls.update(text_only=text_only, fpm_parquet_path=str(parquet))
@@ -3049,9 +3048,10 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
     try:
         resolved = model.diagnostics()["provenance"]["config"]
         assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+        # Linear interpolation at KV=32 gives 2 + (32 - 1) * (8.3 - 2) / (64 - 1) = 5.1 ms.
         assert model.estimate_forward_pass_time_ms(
             [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 32}}]
-        ) == pytest.approx(3.0)
+        ) == pytest.approx(5.1)
     finally:
         model.close()
     controls["method"] = "sol"
@@ -3130,7 +3130,12 @@ def test_kda_effective_recurrent_dtype_requires_unanimous_evidence(profile_dict,
             "phases": dict(zip(("prefill", "decode"), evidence, strict=True)),
         }
     else:
-        provenance = {"cell_observations": [{"runtime_memory": {"provenance": json.dumps(item)}} for item in evidence]}
+        provenance = {
+            "cell_observations": [
+                {"runtime_memory": {"provenance": json.dumps({**item, "rank_capacities": [{"phase": phase}]})}}
+                for phase, item in zip(("prefill", "decode"), evidence, strict=True)
+            ]
+        }
     resources["runtime_memory"] = {
         "kv_cache_bytes": 1024,
         "gpu_memory_utilization": 0.8,
@@ -3154,7 +3159,10 @@ def test_kda_effective_recurrent_dtype_requires_unanimous_evidence(profile_dict,
         ("decode", ["prefill"], "direct", (None, None)),
     ],
 )
-def test_bound_kda_state_requires_the_deployments_phases(profile_dict, checkpoint_configs, role, phases, method, bound):
+@pytest.mark.parametrize("evidence_shape", ["bound", "finalized", "finalized-combined"])
+def test_bound_kda_state_requires_the_deployments_phases(
+    profile_dict, checkpoint_configs, role, phases, method, bound, evidence_shape
+):
     profile_dict["architecture"] = "KimiK31ForConditionalGeneration"
     checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
     deployment = profile_dict["deployments"][0]
@@ -3164,13 +3172,32 @@ def test_bound_kda_state_requires_the_deployments_phases(profile_dict, checkpoin
     for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
         resources.pop(key)
     settings = {"cache_config": {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": "float32"}}
+    evidence = {
+        "source": "bound_collection_phases",
+        "phases": {phase: {"runtime_settings": settings} for phase in phases},
+    }
+    if evidence_shape.startswith("finalized"):
+        groups = [[phase] for phase in phases] if evidence_shape == "finalized" else [phases]
+        evidence = {
+            "cell_observations": [
+                {
+                    "runtime_memory": {
+                        "provenance": json.dumps(
+                            {
+                                "runtime_settings": settings,
+                                "rank_capacities": [{"phase": phase, "dp_rank": 0, "tp_rank": 0} for phase in group],
+                            }
+                        )
+                    }
+                }
+                for group in groups
+            ]
+        }
     resources["runtime_memory"] = {
         "kv_cache_bytes": 1024,
         "gpu_memory_utilization": 0.8,
         "max_model_len": 4096,
-        "provenance": json.dumps(
-            {"source": "bound_collection_phases", "phases": {name: {"runtime_settings": settings} for name in phases}}
-        ),
+        "provenance": json.dumps(evidence),
     }
     request = _request(profile_dict, worker_type=role or "aggregated")
     assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == method

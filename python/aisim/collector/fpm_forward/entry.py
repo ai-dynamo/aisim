@@ -99,7 +99,14 @@ def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
             cursor = child
         if keys in (["K8sConfig"], ["K8sConfig", "extra_env"]):
             try:
-                cursor[keys[-1]] = json.loads(raw_value, object_pairs_hook=_unique_environment_fields)
+                # Decode JSON strings (including supplementary Unicode), with
+                # the same unquoted scalar types as --generator-config YAML.
+                cursor[keys[-1]] = json.loads(
+                    raw_value,
+                    object_pairs_hook=_unique_environment_fields,
+                    parse_float=yaml.safe_load,
+                    parse_constant=yaml.safe_load,
+                )
             except json.JSONDecodeError:
                 cursor[keys[-1]] = yaml.load(raw_value, Loader=_EnvironmentLoader)
         else:

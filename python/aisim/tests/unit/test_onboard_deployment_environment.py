@@ -189,6 +189,17 @@ def test_short_private_value_is_redacted_outside_environment_assignments():
     )
 
 
+def test_retained_worker_log_redacts_normalized_crlf_input(tmp_path):
+    from collector.fpm_forward.private_inputs import redact_diagnostics
+
+    path = tmp_path / "logs" / "worker.log"
+    path.parent.mkdir()
+    value = "fixture-alpha\r\nfixture-beta"
+    path.write_bytes(("before " + value + " after\r\n").encode())
+    redact_diagnostics(tmp_path, {"TEST_INPUT": value})
+    assert path.read_text() == "before <redacted> after\n"
+
+
 def test_shell_quoted_private_value_is_redacted():
     import shlex
 
@@ -341,6 +352,20 @@ def test_inline_environment_rejects_duplicate_fields(raw):
     with pytest.raises(ValueError, match="duplicate object key") as error:
         _inline_overrides(["K8sConfig.extra_env=" + raw])
     assert "private-input" not in str(error.value)
+
+
+@pytest.mark.parametrize("unquoted", ["1e3", "1.25e3", "NaN", "Infinity"])
+def test_inline_environment_preserves_file_yaml_scalar_types(tmp_path, unquoted):
+    from collector.fpm_forward.cli import _parser
+    from collector.fpm_forward.entry import _load_generator_overrides
+
+    raw = '[{"name":"EXPERIMENT_TAG","value":' + unquoted + "}]"
+    config = tmp_path / "overrides.yaml"
+    config.write_text("K8sConfig: {extra_env: " + raw + "}")
+    flags = (["--generator-config", str(config)], ["--generator-set", "K8sConfig.extra_env=" + raw])
+    for inputs in flags:
+        parsed = _load_generator_overrides(_parser().parse_args(inputs))
+        assert parsed["K8sConfig"]["extra_env"] == [{"name": "EXPERIMENT_TAG", "value": unquoted}]
 
 
 def test_inline_environment_preserves_yaml_merge_semantics():

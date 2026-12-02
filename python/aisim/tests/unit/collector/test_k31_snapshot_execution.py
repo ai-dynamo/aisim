@@ -961,6 +961,32 @@ def test_execution_moe_backend_matches_each_bound_native_worker(native_execution
         assert any("kernel_config.moe_backend differs" in reason for reason in result["failures"])
 
 
+@pytest.mark.parametrize(
+    ("field", "mismatched_workers"), [("async_scheduling", 0), ("max_num_seqs", 1), ("async_scheduling", 2)]
+)
+def test_execution_binds_default_scheduler_settings_to_each_initialized_worker(
+    native_execution, field, mismatched_workers
+):
+    plan, cell, raw, collection, _ = native_execution
+    script = raw.parent / "run.sh"
+    script.write_text(script.read_text().replace(" --no-async-scheduling", ""))
+    flags = execution_evidence._effective_launch(plan, raw.parent)
+    assert execution_evidence._requested_scheduling(flags)["source"] == "runtime_default"
+    paths = sorted(raw.glob("**/fpm-execution-worker-*.json"))
+    assert len(paths) == 2
+    for index, path in enumerate(paths):
+        sidecar = json.loads(path.read_bytes())
+        # With both sidecars changed, cross-rank consistency alone would pass.
+        if index < mismatched_workers:
+            settings = sidecar["resolved_config"]["scheduler_config"]
+            settings[field] = True if field == "async_scheduling" else settings[field] + 1
+        path.write_text(json.dumps(sidecar))
+    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
+    assert result["status"] == ("failed" if mismatched_workers else "qualified"), result
+    if mismatched_workers:
+        assert f"runtime scheduler_config.{field} differs from the validated initialized worker" in result["failures"]
+
+
 @pytest.mark.parametrize("kernel", [None, []])
 def test_execution_reports_unresolved_native_moe_backend_without_crashing(native_execution, kernel):
     plan, cell, raw, collection, index_path = native_execution

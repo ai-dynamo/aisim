@@ -4554,6 +4554,56 @@ def test_preplan_report_checkpoint_failure_allows_retry_without_adopting_unrelat
         assert bound.exists() and hashlib.sha256(bound.read_bytes()).hexdigest() == reference["sha256"]
 
 
+def test_concurrent_probe_report_replay_reuses_single_publication(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    from aisim.support import runtime
+
+    output = tmp_path / "probes"
+    path = output / ("onboarding-probe-" + "a" * 32 + ".json")
+    pending = tmp_path / f".{path.name}.pending"
+    content = b'{"probe":"complete"}'
+    pending.write_bytes(content)
+    event = dict(
+        event="runtime_probe", output_dir=str(output), report=str(path), sha256=hashlib.sha256(content).hexdigest()
+    )
+    state = SimpleNamespace(configurations={"config": SimpleNamespace(history=[event])})
+    writing, competing = Event(), Event()
+    replace, flock = Path.replace, runtime.fcntl.flock
+
+    def pause_at_rename(source, target):
+        if target == path:
+            writing.set()
+            assert competing.wait(5)
+            # An independent publication lock on this directory must still be held.
+            descriptor = runtime.os.open(output, runtime.os.O_RDONLY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    flock(descriptor, runtime.fcntl.LOCK_EX | runtime.fcntl.LOCK_NB)
+            finally:
+                runtime.os.close(descriptor)
+        return replace(source, target)
+
+    def take_lock(descriptor, flags):
+        if writing.is_set():
+            competing.set()
+        return flock(descriptor, flags)
+
+    monkeypatch.setattr(Path, "replace", pause_at_rename)
+    monkeypatch.setattr(runtime.fcntl, "flock", take_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(runtime._publish_staged_probe_reports, state, output)
+        assert writing.wait(5)
+        second = pool.submit(runtime._publish_staged_probe_reports, state, output)
+        first.result(timeout=10)
+        second.result(timeout=10)
+    assert path.read_bytes() == content
+    assert list(output.iterdir()) == [path]
+    assert not pending.exists()
+
+
 def test_invalid_deployment_credentials_are_absent_from_errors_and_reports(tmp_path, capsys):
     from pydantic import ValidationError
 

@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
+import os
 import re
 import uuid
 from copy import deepcopy
@@ -1146,29 +1148,39 @@ def _publish_staged_probe_reports(state, output):
             staged = output.parent / f".{path.name}.pending"
             if not staged.exists():
                 continue
-            if staged.is_symlink() or not staged.is_file():
-                raise ValueError("staged runtime probe report must be a regular file")
-            content = staged.read_bytes()
-            if hashlib.sha256(content).hexdigest() != event.get("sha256"):
-                raise ValueError("staged runtime probe report differs from its checkpoint")
             output.mkdir(parents=True, exist_ok=True)
-            if path.exists():
-                if path.is_symlink() or _hash(path) != event["sha256"]:
-                    raise ValueError("runtime probe report differs from its checkpoint")
-            else:
-                # Stage the final rename on the output filesystem, including
-                # when the chosen probe directory is a separate mount point.
-                local = path.with_name(f".{path.name}.publishing")
-                if local.is_symlink() or path.is_symlink():
-                    raise ValueError("runtime probe report cannot be a symlink")
-                if local.exists():
-                    if not local.is_file() or not content.startswith(local.read_bytes()):
-                        raise ValueError("partial runtime probe report differs from its checkpoint")
-                    local.unlink()
-                with local.open("xb") as stream:
-                    stream.write(content)
-                local.replace(path)
-            staged.unlink(missing_ok=True)
+            descriptor = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                if staged.exists():
+                    _publish_probe_report(path, staged, event["sha256"])
+            finally:
+                os.close(descriptor)
+
+
+def _publish_probe_report(path: Path, staged: Path, expected_digest: str):
+    if staged.is_symlink() or not staged.is_file():
+        raise ValueError("staged runtime probe report must be a regular file")
+    content = staged.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected_digest:
+        raise ValueError("staged runtime probe report differs from its checkpoint")
+    if path.exists():
+        if path.is_symlink() or _hash(path) != expected_digest:
+            raise ValueError("runtime probe report differs from its checkpoint")
+    else:
+        # Stage the final rename on the output filesystem, including
+        # when the chosen probe directory is a separate mount point.
+        local = path.with_name(f".{path.name}.publishing")
+        if local.is_symlink() or path.is_symlink():
+            raise ValueError("runtime probe report cannot be a symlink")
+        if local.exists():
+            if not local.is_file() or not content.startswith(local.read_bytes()):
+                raise ValueError("partial runtime probe report differs from its checkpoint")
+            local.unlink()
+        with local.open("xb") as stream:
+            stream.write(content)
+        local.replace(path)
+    staged.unlink(missing_ok=True)
 
 
 def run_runtime_command(args: argparse.Namespace) -> int:

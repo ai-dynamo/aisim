@@ -160,11 +160,11 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     if columns is not None and (absent := [c for c in required if c not in columns]):
         add("library-columns", f"library lacks columns the native loader requires: {', '.join(absent)}")
     coordinate_minima = {"batch_size": 1, "total_prefill_tokens": 0, "total_kv_read_tokens": 0}
-    if columns is not None and coordinate_minima.keys() <= columns:
+    if columns is not None and {*coordinate_minima, "workload_kind"} <= columns:
         try:
             # Publication validation only: stream the coordinate columns with bounded memory.
             parquet = pq.ParquetFile(_file(root, library.path))
-            for batch in parquet.iter_batches(batch_size=4096, columns=list(coordinate_minima)):
+            for batch in parquet.iter_batches(batch_size=4096, columns=[*coordinate_minima, "workload_kind"]):
                 for name, minimum in coordinate_minima.items():
                     values = batch.column(name)
                     if (
@@ -174,7 +174,14 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
                         or pc.any(pc.greater(values, MAX_WORKLOAD_COORDINATE)).as_py()
                     ):
                         raise ValueError(f"{name} must contain integers in [{minimum}, {MAX_WORKLOAD_COORDINATE}]")
-        except (OSError, ValueError) as exc:
+                phase = batch.column("workload_kind")
+                if any(kind not in ("prefill", "decode") for kind in phase.unique().to_pylist()):
+                    raise ValueError("workload_kind must be prefill or decode")
+                # The native reader requires positive prefill work for prefill and exactly zero for decode.
+                prefill = pc.greater(batch.column("total_prefill_tokens"), 0)
+                if pc.any(pc.not_equal(pc.equal(phase, "prefill"), prefill)).as_py():
+                    raise ValueError("total_prefill_tokens must be positive for prefill and zero for decode")
+        except (OSError, ValueError, pa.ArrowException) as exc:
             add("library-coordinates", str(exc))
     if columns is not None and "latency_ms" in columns:
         try:

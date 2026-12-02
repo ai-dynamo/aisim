@@ -160,7 +160,10 @@ def _collection_controls(cells, deployment, probe_environment=()):
         ):
             raise ValueError(f"collection control {name} requires one literal string value")
         seen.add(name)
-        validate_collection_control(name, value)
+        # Historical bindings accepted this spelling. Keep its recorded value
+        # for review; launch-time validation still requires a supported mode.
+        if (name, value) != ("DYN_BENCH_PREFILL_CONTENT", "zeros"):
+            validate_collection_control(name, value)
         if name in probe_entries:
             expected = probe_entries[name]
             # Preserve the probe representation for historical digest-bound controls.

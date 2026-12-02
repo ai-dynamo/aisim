@@ -382,12 +382,16 @@ def test_inline_proof_rejects_non_object_instrumentation(inputs, instrumentation
 
 @pytest.mark.parametrize(
     "inputs",
-    [("trtllm_mla", False), ("trtllm_mla", True), ("flashmla", True), "prefill"],
-    ids=["manager-blocks", "packed-indexer-trtllm", "packed-indexer-flashmla", "zero-history-prefill"],
+    [("trtllm_mla", False), ("trtllm_mla", True), ("flashmla", True), "explicit-moe", "prefill"],
+    ids=["manager-blocks", "packed-indexer-trtllm", "packed-indexer-flashmla", "explicit-moe", "zero-history-prefill"],
     indirect=True,
 )
 @pytest.mark.parametrize("onboarding", [False, True], ids=["inline-proof", "onboarding-proof"])
-def test_formal_plan_uses_observed_precision_and_keeps_final_launch_validation(inputs, monkeypatch, onboarding):
+def test_formal_plan_uses_observed_precision_and_keeps_final_launch_validation(
+    inputs, monkeypatch, onboarding, tmp_path
+):
+    from collector.fpm_forward import runner
+
     if onboarding:
         onboarding_wrapper(inputs)
     calls = []
@@ -423,14 +427,28 @@ def test_formal_plan_uses_observed_precision_and_keeps_final_launch_validation(i
     assert saved.runtime_instrumentation.sha256 == plan.runtime_instrumentation.sha256
     assert saved.runtime_launch == plan.runtime_launch
     assert saved.deployment_profile(saved.cells[0]) == plan.deployment_profile(plan.cells[0])
+    if inputs["runtime_launch"]["precision"]["moe_backend"] == "flashinfer_trtllm":
+        for cell in plan.cells:
+            rendered = runner._cell_generator_overrides(plan, cell, plan_args["generator_overrides"])
+            args = rendered["params"]["agg"]["extra_cli_args"]
+            assert args.count("--kernel-config") == 1
+            assert json.loads(args[args.index("--kernel-config") + 1])["moe_backend"] == "flashinfer_trtllm"
     if inputs["runtime_launch"]["worker_type"] == "prefill":
-        from collector.fpm_forward import runner
-
         assert {cell.workload_kind for cell in plan.cells} == {"prefill"}
         assert {p["total_kv_read_tokens"] for p in json.loads(plan.options.benchmark_points_json)["prefill"]} == {0}
         for cell in plan.cells:
             generated = runner._cell_generator_overrides(plan, cell, plan_args["generator_overrides"])
             assert "--no-enable-prefix-caching" in generated["params"]["agg"]["extra_cli_args"]
+        points = json.loads(plan.options.benchmark_points_json)
+        points["prefill"][0].update(batch_size=1, total_prefill_tokens=128, total_kv_read_tokens=1)
+        path = tmp_path / "nonzero-history.json"
+        _write(path, points)
+        payload, digest = _freeze_benchmark_points(str(path))
+        changed = replace(
+            plan, options=replace(plan.options, benchmark_points_json=payload, benchmark_points_sha256=digest)
+        )
+        with pytest.raises(ValueError, match="total_kv_read_tokens=0"):
+            runner._cell_generator_overrides(changed, plan.cells[0], plan_args["generator_overrides"])
     plan_args["options"] = replace(inputs["options"], warmup_iterations=inputs["options"].warmup_iterations + 1)
     with pytest.raises(ValueError, match="warmup_iterations"):
         planner.build_collection_plan(**plan_args)
@@ -640,7 +658,18 @@ def test_inline_and_imported_dp_proofs_require_matching_full_settings(inputs, ma
                         storage_offset_bytes=convolution["storage_offset_bytes"] + 24,
                     )
             if difference == "geometry" and not matching and dp == 1:
-                observed["cache"]["groups"][-1]["layer_names"].reverse()
+                state["layer_names"].reverse()
+                if observed["kind"] == "worker":
+                    # The native allocator follows this rank's group order.
+                    cache = observed["cache"]
+                    allocation = cache["tensor_allocations"][-1]
+                    allocation["layers"].reverse()
+                    for position, name in enumerate(allocation["layers"]):
+                        views = cache["layer_components"][name]
+                        start = allocation["offset"] + position * allocation["layer_stride"]
+                        delta = start - views[0]["storage_offset_bytes"]
+                        for view in views:
+                            view["storage_offset_bytes"] += delta
             if difference == "geometry":
                 cache = observed["cache"]
                 cache["pool_id"] = f"pool-dp{dp}"
@@ -945,6 +974,8 @@ def test_native_state_rendering_checks_decode_warmup_before_scheduling(inputs, s
         else:
             generated = runner._cell_generator_overrides(plan, cell, base)
             assert "--no-enable-prefix-caching" in generated["params"]["agg"]["extra_cli_args"]
+            observed_env = {item["name"]: item["value"] for item in generated["K8sConfig"]["extra_env"]}
+            assert observed_env["DYN_BENCH_KV_WARMUP"] == ("on" if switch is None else switch)
             assert runner._decode_prefix_caching_mode(plan, cell) == "disabled"
             # This source-bound TP2 / EP1 plan uses native state seeding even
             # though older runtimes skipped balanced TP-only MoE warm-up.

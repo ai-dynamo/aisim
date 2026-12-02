@@ -1,7 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run with the selected revision's SDK and native extension on PYTHONPATH."""
+"""Reproduce the base and candidate profile-selection results.
+
+Use two checkouts, BASE at fb56645d50ea9344968305f86e28f29f13b5b57f and
+CANDIDATE at the revision containing this evidence. Set both to absolute paths.
+Use PYTHON from a project development environment with the SDK dependencies,
+PyArrow and pytest installed. Each SDK must load its own matching native extension.
+On Linux the following builds each extension and writes the paired result::
+
+    harness="$CANDIDATE/benchmarks/evidence/kimi-k31-20261201/fpm-selection"
+    output=$(mktemp -d)
+    for side in base candidate; do
+        if [ "$side" = base ]; then tree="$BASE"; else tree="$CANDIDATE"; fi
+        (
+            set -e
+            cd "$tree"
+            PYO3_PYTHON="$PYTHON" cargo rustc --locked --target-dir target -p aisim-core \
+                --features extension-module,jemalloc --lib --crate-type cdylib
+            cp target/debug/libaisim_core.so python/aisim/src/aisim/_runtime.abi3.so
+            PYTHONPATH="$tree/python/aisim/src:$tree/python/aisim:$tree/python/aisim/collector" \
+                "$PYTHON" "$harness/compare.py" > "$output/$side.json"
+        ) || exit 1
+    done
+    "$PYTHON" "$harness/pair.py" "$output/base.json" "$output/candidate.json" > "$output/results.json"
+
+Both runs use the candidate's harness, pytest fixtures and bundled checkpoint
+metadata. PYTHONPATH selects the SDK under test. The timing rows are synthetic.
+"""
 
 import json
 import math

@@ -297,7 +297,13 @@ def add_deployment_arguments(parser: Any, *, default_executor: str | None = "kub
     )
     deployment.add_argument("--dynamo-version", help="Optional Dynamo version metadata; does not select templates.")
     deployment.add_argument(
-        "--extra-env", type=_extra_env_argument, help="Deployment environment as a JSON list of {name, value} objects."
+        "--extra-env",
+        type=_extra_env_argument,
+        help=(
+            "Deployment environment as a JSON list. For credentials, use {name, value_from_env, value_sha256} "
+            "with value_from_env equal to name and the SHA-256 of the exact UTF-8 value. "
+            "Use literal {name, value} only for non-secret settings."
+        ),
     )
     deployment.add_argument(
         "--image", help="Collector container image; required for Slurm. Prefer an immutable digest."

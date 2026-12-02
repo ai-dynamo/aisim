@@ -9,6 +9,7 @@ not measurements or evidence of GPU/runtime compatibility.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import json
 import subprocess
@@ -261,6 +262,41 @@ def test_runtime_binding_preserves_source_resolves_identity_and_reuses_verified_
         assert metadata_only.dynamo_version == "another-dynamo-description"
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_historical_environment_identity_reuses_binding_without_changing_delivery(tmp_path, monkeypatch, empty):
+    from aisim.support import versioning
+
+    source, resources = _files(tmp_path)
+    draft = tmp_path / "draft.yaml"
+    assert cli.main(_args(draft, source, resources)) == 0
+    request = SupportRequest.from_yaml(draft)
+    root = tmp_path / "campaign"
+    create_plan(request, root)
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    recorded = (
+        None
+        if empty
+        else [{"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(b"sharegpt").hexdigest()}]
+    )
+    deployment = FPMDeployment(image="fixture:image", extra_env=recorded)
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _: {"backend_version": "0.28.0"})
+    resolved, child = versioning.resolve_runtime_request(request, deployment, root)
+    binding = root / versioning._BINDING
+    original = binding.read_bytes()
+    assert json.loads(original)["deployment"].get("extra_env") == recorded
+    supplied = deployment.model_copy(update={"extra_env": [] if empty else [{"name": name, "value": "sharegpt"}]})
+    assert versioning.bound_runtime_request(request, supplied, root) == (resolved, child)
+    for addressed_root in (root, child):
+        assert versioning.runtime_deployment(supplied, addressed_root).extra_env == supplied.extra_env
+        assert versioning.runtime_deployment(None, addressed_root).extra_env == recorded
+    changed = deployment.model_copy(update={"extra_env": [{"name": name, "value": "random"}]})
+    with pytest.raises(ValueError, match="deployment differs"):
+        versioning.bound_runtime_request(request, changed, root)
+    with pytest.raises(ValueError, match="deployment differs"):
+        versioning.runtime_deployment(changed, root)
+    assert binding.read_bytes() == original
+
+
 def test_failed_target_version_probe_leaves_unresolved_plan_retryable(tmp_path, monkeypatch):
     from aisim.support import versioning
 
@@ -372,6 +408,7 @@ def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path
         ),
     )
     monkeypatch.setenv("SLURM_JOB_ID", "synthetic-allocation")
+    monkeypatch.setenv("SRUN_INPUT", "none")
     calls = []
     result = {"backend_version": "0.28.0+runtime", "dynamo_version": "custom-dynamo"}
 
@@ -394,6 +431,10 @@ def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path
         assert len(calls) == 1
         assert f"--container-image={deployment.image}" in calls[0][0]
         assert "--gpus=0" in calls[0][0]
+        if environment:
+            step_options = calls[0][0][1 : calls[0][0].index("bash")]
+            assert [option for option in step_options if option.startswith("--input=")] == ["--input=all"]
+            assert all(item["value"] not in " ".join(calls[0][0]) for item in environment)
         import shlex
 
         assert calls[0][1] == "".join(
@@ -659,6 +700,64 @@ def test_runtime_probe_does_not_launch_a_configuration_whose_metadata_probe_fail
         )
         == 1
     )
+
+
+def test_text_mode_probe_failure_redacts_normalized_multiline_value_from_report_and_history(
+    tmp_path, monkeypatch, capsys
+):
+    from aisim.support import versioning
+    from aisim.support.checkpoint import _load
+
+    from .test_onboard_runtime import _campaign
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    output = tmp_path / "probe"
+    private = "synthetic-first-line\r\nsynthetic-second-line"
+    original_run = subprocess.run
+
+    def local_probe(command, **kwargs):
+        assert command[0] == "srun"
+        assert private in kwargs["input"]
+        # A real child writes the delivered lines verbatim. subprocess text mode
+        # translates the CRLF in the error before version detection receives it.
+        return original_run(
+            [sys.executable, "-c", "import sys; sys.stderr.buffer.write(sys.stdin.buffer.read()); sys.exit(7)"],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(versioning.subprocess, "run", local_probe)
+    monkeypatch.setenv("SLURM_JOB_ID", "fixture-allocation")
+    assert (
+        cli.main(
+            [
+                "onboard",
+                "probe-runtime",
+                "--checkpoint",
+                str(checkpoint),
+                "--configuration",
+                "tp2",
+                "--instrumentation",
+                str(index.parent / "manifest.yaml"),
+                "--output-dir",
+                str(output),
+                "--execute",
+                "--executor",
+                "slurm",
+                "--image",
+                "fixture:image",
+                "--extra-env",
+                json.dumps([{"name": "TEST_INPUT", "value": private}]),
+            ]
+        )
+        == 1
+    )
+    history = _load(checkpoint).configurations["tp2"].history[-1]["result"]
+    report = json.loads(next(output.glob("onboarding-probe-*.json")).read_text())["configurations"]["tp2"]
+    assert history == report
+    captured = capsys.readouterr()
+    for text in (history["diagnostics"][0], captured.out + captured.err):
+        assert "synthetic-first-line" not in text and "synthetic-second-line" not in text
+    assert "<redacted>" in history["diagnostics"][0]
 
 
 @pytest.mark.parametrize("runtime_pin", [None, "0.28.0", "0.27.0"])

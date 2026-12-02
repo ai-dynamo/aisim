@@ -2728,11 +2728,12 @@ https://github.com/LPhgh/aisimulate/blob/af56328c4ba7ffa1b8c42c8375244568c2e7bb8
 
 ## vLLM Kimi K3.1 FPM runtime evidence mapping
 
+Paths to AISim collector files in this entry are relative to `python/aisim/`.
 The Kimi K3.1 native backend, cache precision and MXFP4 evidence mappings in
-`python/aisim/collector/fpm_forward/{model_capability,planner,runner,runtime_probe,runtime_memory,runtime_observations}.py`,
-the configuration observations in `runtime/instrumentation/observer.py`,
-`runtime_k31.py`, the `runtime/instrumentation/{kimi_k31,vllm_kimi_k31}.py`
-adapters, `runtime/vllm-kimi-k31.example.json`, and associated collector tests
+`collector/fpm_forward/{model_capability,planner,runner,runtime_probe,runtime_memory,runtime_observations}.py`,
+the configuration observations in `collector/fpm_forward/runtime/instrumentation/observer.py`,
+`collector/fpm_forward/runtime_k31.py`, the `collector/fpm_forward/runtime/instrumentation/{kimi_k31,vllm_kimi_k31}.py`
+adapters, `collector/fpm_forward/runtime/vllm-kimi-k31.example.json`, and associated collector tests
 are original AISimulate integrations informed by
 vLLM's runtime interfaces. The inspected upstream artifact is
 `vllm/vllm-openai:kimi-k31`, pinned to AMD64 image manifest
@@ -2762,9 +2763,10 @@ The inspected reference `vllm/v1/attention/backends/registry.py` listed above
 is outside that hash inventory. The adjacent
 [`collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md)
 records their observation contracts.
-The K3.1 importer and its tests adapt the block-outer footprint calculation
-from `vllm/v1/core/kv_cache_planning.py` into a check of the observed group
-page sizes, resolved stride alignments and storage size. The associated source
+The K3.1 importer and its tests adapt the block-outer footprint, state-group
+packing and allocation placement rules from `vllm/v1/core/kv_cache_planning.py`
+to validate observed group sizes, allocation order and offsets, resolved stride
+alignments and storage size. The associated source
 map and observer follow `vllm/v1/core/kv_cache_config_builder.py`,
 `vllm/platforms/__init__.py`, `vllm/platforms/interface.py` and
 `vllm/platforms/cuda.py` for CUDA builder selection. The installed files
@@ -2792,7 +2794,7 @@ The inherited CUDA indexer rule is additionally pinned to the unmodified
 `vllm/v1/attention/backends/mla/indexer.py` at the same immutable commit:
 https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/attention/backends/mla/indexer.py
 (SHA-256 `b43f5404f67b02c7e5e205320f44ec3680e0a55541ae7718297944036b20dd60`).
-The MLA payload checks in `runtime_k31.py` and their synthetic collector tests
+The MLA payload checks in `collector/fpm_forward/runtime_k31.py` and their synthetic collector tests
 also follow `vllm/models/kimi_k3/nvidia/mla.py`,
 `vllm/model_executor/layers/attention/mla_attention.py`,
 `vllm/v1/kv_cache_interface.py` and
@@ -2809,8 +2811,9 @@ https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217da
 implementation is copied into these adapters; native scheduling and timing
 continue to execute the upstream runtime unchanged.
 
-The K3.1 launch and zero-history prefill integration in `runner.py`,
-`runtime_probe.py`, and `docs/perf-model/fpm-self-service/implementation.md`
+The K3.1 launch and zero-history prefill integration in `collector/fpm_forward/runner.py`,
+`collector/fpm_forward/runtime_probe.py`, and the repository guide
+`docs/perf-model/fpm-self-service/implementation.md`
 also uses this pinned Dynamo scheduler interface. It does not copy or modify
 the native sampling or forward implementation.
 

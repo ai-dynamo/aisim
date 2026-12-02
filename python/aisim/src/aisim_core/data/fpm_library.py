@@ -194,18 +194,15 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
 
     schema_version: Literal[7] = Field(description="Library schema version with explicit execution identity.")
     coordinate_system: Literal["iteration_totals_balanced_v1"]
-    measurement_policy: (
-        Literal[
-            "dynamo_native_single_sample_v1",
-            "per_row_single_sample_or_median_of_3",
-            "per_row_single_sample_or_full_grid_median_v1",
-            "vllm_native_fpm_prefix_seed_median_v1",
-            "sglang_native_fpm_radix_seed_median_v1",
-            "vllm_native_fpm_model_step_cuda_v1",
-            "vllm_native_ar_model_step_cuda_v1",
-        ]
-        | None
-    ) = Field(default=None, json_schema_extra=_policy_schema)
+    measurement_policy: Literal[
+        "dynamo_native_single_sample_v1",
+        "per_row_single_sample_or_median_of_3",
+        "per_row_single_sample_or_full_grid_median_v1",
+        "vllm_native_fpm_prefix_seed_median_v1",
+        "sglang_native_fpm_radix_seed_median_v1",
+        "vllm_native_fpm_model_step_cuda_v1",
+        "vllm_native_ar_model_step_cuda_v1",
+    ]
     system: str
     backend: str
     backend_version: str
