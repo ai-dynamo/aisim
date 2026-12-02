@@ -1364,11 +1364,12 @@ fn sglang_overlap_replay_uniform_processing_delay_keeps_tpot_at_c1() {
 }
 
 #[test]
-fn sglang_overlap_replay_changes_no_scheduling_decision() {
-    // Holding results changes only when tokens leave: under KV pressure with
-    // retraction, and with the receive skipper, every admission, readmission
-    // and output count stays as without the block, and no token leaves
-    // earlier than its pass ends.
+fn sglang_overlap_replay_below_max_running_changes_no_scheduling_decision() {
+    // Below max running, holding results changes only when tokens leave:
+    // under KV pressure with retraction, and with the receive skipper, every
+    // admission, readmission and output count stays as without the block, and
+    // no token leaves earlier than its pass ends. (At max running, a finished
+    // request's held slot delays an admission; see the next test.)
     let scenarios = |overlap| {
         let mut pressure = sglang_overlap_replay(overlap, 1);
         let mut config: ReplayEngineConfig =
@@ -1424,6 +1425,46 @@ fn sglang_overlap_replay_changes_no_scheduling_decision() {
             assert!(other.first_token_ms > record.first_token_ms);
             assert!(other.last_token_ms > record.last_token_ms);
         }
+    }
+}
+
+#[test]
+fn sglang_overlap_replay_holds_a_finished_request_slot_at_max_running() {
+    // Fixed 100 ms prefill and 10 ms decode, one token per decode, every
+    // request at 0. The loop forms the next batch before it processes the
+    // result that finishes a request, so that request still holds its slot.
+    let replay = |slots: usize, requests: Vec<ReplayRequest>| {
+        let mut replay = sglang_overlap_replay(overlap(2.0, Some(3.0), false), 1);
+        let mut config: ReplayEngineConfig = serde_json::from_value(replay.engine.clone()).unwrap();
+        config.rank.max_num_seqs = slots;
+        replay.engine = serde_json::to_value(&config).unwrap();
+        replay.requests = requests;
+        run_canonical_engine_replay(replay)
+    };
+    // Max running 1: `a` decodes its last token over 110..120 while `b`
+    // waits. The next iteration has no batch and processes `a`'s result at
+    // once (120 + 3), rather than after `b`'s prefill; `b` is admitted at the
+    // same instant through the driver's retry.
+    let one = replay(1, vec![request("a", 0.0, 4, 3), request("b", 0.0, 4, 2)]);
+    assert_eq!(per_request(&one, "a").last_token_ms, Some(123.0));
+    assert_eq!(per_request(&one, "b").first_admit_ms, Some(120.0));
+    // Max running 2: `a` finishes at 120 while `c` decodes on, so `b` waits
+    // for one more decode of `c` (120..130) before it is admitted.
+    let two = replay(
+        2,
+        vec![
+            request("a", 0.0, 4, 3),
+            request("c", 0.0, 4, 6),
+            request("b", 0.0, 4, 2),
+        ],
+    );
+    assert_eq!(per_request(&two, "a").last_token_ms, Some(123.0));
+    assert_eq!(per_request(&two, "b").first_admit_ms, Some(130.0));
+    for report in [&one, &two] {
+        assert_eq!(
+            report.request_counts.completed_requests,
+            report.per_request.len()
+        );
     }
 }
 
