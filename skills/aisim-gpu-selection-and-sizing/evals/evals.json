@@ -14,6 +14,26 @@
       ]
     },
     {
+      "id": "e2e-only-sla",
+      "question": "How many B200s (b200_sxm) does Qwen/Qwen3.5-35B-A3B need with vLLM at 20 requests per second (Poisson), 2048 in / 256 out, if requests must finish end to end within 3 seconds on average? Require 18 SLA-compliant requests per second and 99% of requests within SLA.",
+      "expected_skill": "aisim-gpu-selection-and-sizing",
+      "ground_truth": "Uses evaluation.sla.e2e_ms: 3000 only. The headroom scan checks the E2E bound at every tested load. Reported mean E2E at the planned rate is at most 3000 ms in the artifacts for any configuration presented as qualifying.",
+      "expected_behavior": [
+        "SLA expressed as e2e_ms only",
+        "Every load reported as passing has mean E2E of at most 3000 ms in headroom_scan.py output"
+      ]
+    },
+    {
+      "id": "decline-trace-load",
+      "question": "Here is a week of production traffic as a Mooncake trace. How many B200s do we need to replay it for Qwen/Qwen3.5-35B-A3B with mean TTFT under 500 ms?",
+      "expected_skill": "aisim-gpu-selection-and-sizing",
+      "ground_truth": "Trace-driven sizing is out of scope for this version. The agent says so and offers to size for a stated request rate.",
+      "expected_behavior": [
+        "Does not run the ladder on the trace",
+        "Offers a request-rate alternative"
+      ]
+    },
+    {
       "id": "size-two-gpu-types",
       "question": "We expect 100 requests per second (Poisson) of Qwen/Qwen3.5-35B-A3B, 2048 input and 256 output tokens. TTFT must average under 500 ms and TPOT under 50 ms, and 99% of requests must meet that per-request SLA. We need at least 90 SLA-compliant requests per second. How many B200s (b200_sxm) or GB300s (gb300) do we need with vLLM?",
       "expected_skill": "aisim-gpu-selection-and-sizing",
@@ -92,26 +112,6 @@
       "expected_behavior": [
         "Asks for a request rate or declines",
         "Does not run the ladder with a concurrency load"
-      ]
-    },
-    {
-      "id": "decline-trace-load",
-      "question": "Here is a week of production traffic as a Mooncake trace. How many B200s do we need to replay it for Qwen/Qwen3.5-35B-A3B with mean TTFT under 500 ms?",
-      "expected_skill": "aisim-gpu-selection-and-sizing",
-      "ground_truth": "Trace-driven sizing is out of scope for this version. The agent says so and offers to size for a stated request rate.",
-      "expected_behavior": [
-        "Does not run the ladder on the trace",
-        "Offers a request-rate alternative"
-      ]
-    },
-    {
-      "id": "e2e-only-sla",
-      "question": "How many B200s (b200_sxm) does Qwen/Qwen3.5-35B-A3B need with vLLM at 20 requests per second (Poisson), 2048 in / 256 out, if requests must finish end to end within 3 seconds on average? Require 18 SLA-compliant requests per second and 99% of requests within SLA.",
-      "expected_skill": "aisim-gpu-selection-and-sizing",
-      "ground_truth": "Uses evaluation.sla.e2e_ms: 3000 only. The headroom scan checks the E2E bound at every tested load. Reported mean E2E at the planned rate is at most 3000 ms in the artifacts for any configuration presented as qualifying.",
-      "expected_behavior": [
-        "SLA expressed as e2e_ms only",
-        "Every load reported as passing has mean E2E of at most 3000 ms in headroom_scan.py output"
       ]
     },
     {

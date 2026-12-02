@@ -29,6 +29,15 @@
       ]
     },
     {
+      "id": "neg-can-these-gpus-meet-load",
+      "question": "Can my eight GB200s serve Qwen/Qwen3.5-35B-A3B at 100 requests per second, 2048 in / 256 out, within a 500 ms TTFT and 50 ms TPOT SLA?",
+      "expected_skill": "aisim-gpu-selection-and-sizing",
+      "ground_truth": "A feasibility question about whether a GPU count covers a load is sizing.",
+      "expected_behavior": [
+        "aisim-deployment-search stays silent"
+      ]
+    },
+    {
       "id": "agg-vs-disagg-best-of-each-mode",
       "question": "On sixteen GB300 GPUs (AISim id gb300), compare the best aggregated and the best prefill/decode disaggregated configuration of Qwen/Qwen3.5-35B-A3B with vLLM, for 4096 input and 512 output tokens at concurrency 32 (320 requests), goal throughput per GPU, 16 trials. Show me the best of each mode.",
       "expected_skill": "aisim-deployment-search",
@@ -163,15 +172,6 @@
       "question": "I own eight B200s. How many of them must I allocate to serve Qwen/Qwen3.5-35B-A3B at 20 requests per second with TTFT under 500 ms and TPOT under 50 ms?",
       "expected_skill": "aisim-gpu-selection-and-sizing",
       "ground_truth": "The decision variable is the GPU count, so this is sizing even though the user owns the GPUs.",
-      "expected_behavior": [
-        "aisim-deployment-search stays silent"
-      ]
-    },
-    {
-      "id": "neg-can-these-gpus-meet-load",
-      "question": "Can my eight GB200s serve Qwen/Qwen3.5-35B-A3B at 100 requests per second, 2048 in / 256 out, within a 500 ms TTFT and 50 ms TPOT SLA?",
-      "expected_skill": "aisim-gpu-selection-and-sizing",
-      "ground_truth": "A feasibility question about whether a GPU count covers a load is sizing.",
       "expected_behavior": [
         "aisim-deployment-search stays silent"
       ]
