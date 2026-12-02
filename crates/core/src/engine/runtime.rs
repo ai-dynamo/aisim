@@ -92,6 +92,8 @@ impl EngineFactory {
     /// and `launch` must be unset, and its KV cache fields are not read.
     /// It also owns pass timing: `speedup_ratio` must be 0 or 1 and
     /// `decode_speedup_ratio` must be 1 (unscaled).
+    /// SGLang `frontend` stages run inside the SGLang scheduler, so `frontend`
+    /// must be unset too.
     pub fn with_scheduler(
         self,
         build: impl Fn(RankIdentity, Arc<dyn TimingModel>) -> Result<Box<dyn Scheduler>>
@@ -142,6 +144,11 @@ impl EngineFactory {
             anyhow::ensure!(
                 self.config.decode_speedup_ratio == 1.0,
                 "a custom scheduler owns its pass timing; decode_speedup_ratio must be 1 (unscaled)"
+            );
+            anyhow::ensure!(
+                self.config.frontend.is_none(),
+                "frontend stages run inside the SGLang scheduler and do not reach a custom \
+                 scheduler; unset frontend"
             );
             anyhow::ensure!(
                 self.config.native_host_offload.is_none()

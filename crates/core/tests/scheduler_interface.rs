@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use aisim_core::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, SchedulerCommand};
 use aisim_core::engine::{
-    AdmissionEvent, Command, DecodeAcceptance, DecodeWork, EngineConfig, EngineFactory,
-    EnginePassResult, ForwardPassMetrics, IterationMs, MockerMetrics, OutputSignal,
-    PassLaunchConfig, PrefillTotals, PrefillWork, RankWork, Request, Scheduler,
-    SchedulerCommandEffects, SchedulerCommandResult, SchedulerRequest, TimingEvidenceSummary,
-    TimingModel, TimingModelConfig,
+    AdmissionEvent, Backend, Command, DecodeAcceptance, DecodeWork, EngineConfig, EngineFactory,
+    EnginePassResult, ForwardPassMetrics, FrontendConfig, FrontendStage, IterationMs,
+    MockerMetrics, OutputSignal, PassLaunchConfig, PrefillTotals, PrefillWork, RankWork, Request,
+    Scheduler, SchedulerCommandEffects, SchedulerCommandResult, SchedulerRequest,
+    TimingEvidenceSummary, TimingModel, TimingModelConfig,
 };
 use aisim_core::replay::{
     ProviderSpec, ReplayAdapters, ReplayEngineConfig, ReplayEngineFactory, ReplayRequest,
@@ -469,6 +469,21 @@ fn a_supplied_scheduler_rejects_what_it_does_not_own() {
         })
         .is_err()
     );
+    // SGLang frontend stages run inside the SGLang scheduler.
+    let mut with_frontend = EngineConfig {
+        backend: Backend::Sglang,
+        frontend: Some(FrontendConfig {
+            stages: vec![FrontendStage {
+                workers: 1,
+                service_ms: 4.0,
+                concurrency_scale: Vec::new(),
+            }],
+        }),
+        ..engine_config()
+    };
+    with_frontend.sglang.host_loop = true;
+    let error = build(with_frontend).err().unwrap();
+    assert!(format!("{error:#}").contains("unset frontend"), "{error:#}");
 
     let mut engine = build(engine_config()).unwrap();
     let handoff = Command::ReleaseSource {

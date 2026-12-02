@@ -35,7 +35,9 @@ A Rust crate can replace a backend's scheduler with its own by implementing
 builder to `ReplayEngineFactory::with_scheduler` (or
 `EngineFactory::with_scheduler` for one engine). The builder runs once per rank
 and receives the rank's identity and its timing provider.
-The interface is new and may change between releases.
+The interface is new and may change between releases. A Rust program that
+calls `with_scheduler` is the only entry point: `aisim predict` and the YAML
+configuration cannot select a scheduler.
 
 The scheduler owns its request queues and its KV cache, as a vLLM scheduler
 does. The replay's shared tiers are not wired into it, and the scheduler owns
@@ -47,6 +49,7 @@ these restrictions when a scheduler is supplied:
 | `host_offload`, `launch`, the Belady eviction policy | Must be unset. |
 | KV cache fields | Not read; the scheduler owns its cache. |
 | `speedup_ratio` | Only `1` (the default) or `0` are accepted; both keep durations unscaled. Other values fail at rank construction, before the scheduler builder runs. |
+| `frontend` (SGLang) | Must be unset: the stages run inside the SGLang scheduler. `engine.tokenization` sits ahead of any scheduler and still applies. |
 | `decode_speedup_ratio` | Only `1` (the default) is accepted. Other values fail at rank construction, before the scheduler builder runs. |
 
 The engine does not rescale a supplied scheduler's timestamps. To change its
