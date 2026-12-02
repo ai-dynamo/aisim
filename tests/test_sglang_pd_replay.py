@@ -98,10 +98,11 @@ def test_replay_spec_rejects_load_balance_method_outside_decode():
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
 
 
-def test_replay_spec_rejects_non_boolean_session_affinity():
+@pytest.mark.parametrize("value", [0, None])
+def test_replay_spec_rejects_non_boolean_session_affinity(value):
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(_public()))
-    spec.backend_deployment.prefill_engine_args["session_affinity"] = 0
-    with pytest.raises(ValueError, match="prefill session_affinity must be a boolean, got 0"):
+    spec.backend_deployment.prefill_engine_args["session_affinity"] = value
+    with pytest.raises(ValueError, match=f"prefill session_affinity must be a boolean, got {value!r}"):
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(spec)
 
 

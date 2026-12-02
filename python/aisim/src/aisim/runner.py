@@ -1564,8 +1564,8 @@ def _materialize_engine_role(
         raise ValueError(
             f"{role} load_balance_method={load_balance_method!r} applies only to the aggregated and decode roles"
         )
-    session_affinity = role_config.pop("session_affinity", None)
-    if session_affinity is not None and not isinstance(session_affinity, bool):
+    session_affinity = role_config.pop("session_affinity", False)
+    if not isinstance(session_affinity, bool):
         raise ValueError(f"{role} session_affinity must be a boolean, got {session_affinity!r}")
     if session_affinity and role != "aggregated":
         raise ValueError(f"{role} session_affinity applies only to the aggregated role")
