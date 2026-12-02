@@ -1,16 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Seed-7 verify MAPE (bias) of the bundle with its verify graph term, without it, and with the term minus the idle
-inside MoE/mHC/QSA blocks (upper bound of a repeat with the module rows); also with the GDN ba fusion what-if."""
+inside MoE/mHC/QSA blocks (upper bound of a repeat with the module rows).
+
+Usage: term_whatif.py PAIRS_DIR POINTS_JSON. PAIRS_DIR holds the step scorer's ``*.pairs.jsonl.gz`` of the bundle's
+seed-7 run at aisim 5019bc9e1 (step records: aisim-data-internal bba43209b921f3da826aebdb5e87ad80914f577b);
+POINTS_JSON is the scorer's point list, which maps each point id to its ``sku`` and ``tp``."""
 import json, gzip, collections, sys
 from pathlib import Path
-B = Path.home() / "repo/aisim-evidence/aisim-2540-qwen38-gaps/attempts/b1-bundle-5019bc9e1"
-P = {p["id"]: p for p in json.load(open(Path.home() / "repo/aisim-evidence/aisim-2537-qwen38-step/points.json"))}
+B = Path(sys.argv[1])
+P = {p["id"]: p for p in json.load(open(sys.argv[2]))}
 TERM = {("b200", 1): 291.3, ("b200", 2): 290.3, ("b300", 1): 453.8, ("b300", 4): 258.9, ("gb300", 1): 267.1, ("gb300", 4): 267.1, ("h200", 2): 926.9, ("h200", 4): 1008.2}
 INSIDE = {("b200", 1): 61.7, ("b200", 2): 61.8, ("b300", 1): 135.2, ("b300", 4): 62.5, ("gb300", 1): 54.9, ("gb300", 4): 54.9, ("h200", 2): 510.0, ("h200", 4): 541.5}
-BA = {}  # cell -> {bs: delta_ms} from whatif_ba (recomputed cheaply: per-bs deltas saved by whatif_ba_deltas.json if present)
-ba_file = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-if ba_file and ba_file.exists(): BA = {tuple(k.split("|")[:1])[0]: v for k, v in json.load(open(ba_file)).items()}
 acc = collections.defaultdict(lambda: collections.defaultdict(list))
 for f in sorted(B.glob("*.pairs.jsonl.gz")):
     pid = f.name.split(".")[0]; p = P[pid]; key = (p["sku"], p["tp"])
