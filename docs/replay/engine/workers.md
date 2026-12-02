@@ -878,15 +878,21 @@ engine:
       scheduler: {schedule_policy: shortest_prefill_first}
 ```
 
-Before each admission, replay sorts the waiting queue by three keys, in order:
+On each pass that may admit a request, replay sorts the waiting queue by three
+keys, in order. Like SGLang, it skips the sort while the batch is full, the
+queue is empty or no request slot is free, unless a chunk is in flight, and
+while the prefill/decode interval defers prefill.
 
-1. A request whose first 32 tokens repeat another waiting request's, while it
-   has at most 32 tokens cached, goes after all others, as for LPM.
+1. A request with at most 32 tokens cached whose start repeats an earlier
+   waiting request's goes after all others, as for LPM. Replay compares the
+   first 32 tokens rounded up to whole pages; SGLang matches 32 tokens in a
+   radix tree of the waiting prompts.
 2. Fewer uncached prefill tokens go first: the prompt and any tokens already
    generated (a retracted request) minus the radix-cache match, device and
    host, at least one.
-3. The earlier first entry into the waiting queue goes first. A retracted
-   request keeps its original entry.
+3. The earlier entry into the waiting queue goes first. A retracted request
+   enters again, behind the requests already waiting, as in SGLang; a request
+   admission did not take keeps its place.
 
 There is no aging: under load, a request with a long uncached prompt waits
 behind every shorter one, so median TTFT falls and the tail rises compared with
@@ -905,6 +911,11 @@ While a prompt is prefilled in chunks, the policy also changes the chunk:
   admitted.
 - **One unfinished chunk.** While a chunk stays unfinished after the pass, a
   request that would itself need chunking ends the pass's admissions.
+
+Not modeled: SGLang's matching for the sort also refreshes the matched
+prefixes' recency in its radix cache, so under this policy waiting requests'
+prefixes are less likely to be evicted than in replay, whose match is
+read-only (as for LPM).
 
 Behavior follows SGLang v0.5.23
 [`schedule_policy.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py):

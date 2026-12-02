@@ -54,7 +54,7 @@ use crate::engine::{
     modeled_duration_ms,
 };
 
-use super::admission::PrefillDelayer;
+use super::admission::{PrefillDelayer, min_free_slots_delays};
 use super::config::SglangConfig;
 use super::decode::{
     DecodeResult, DecodeShape, cache_materialized_prefix, cache_prefix_through,
@@ -1613,8 +1613,6 @@ impl SglangCore {
         self.restore_retracted_decode();
         let mut admissions = self.promote_prebuilt_ready();
         let materialized_waiting = !self.prebuilt_ready.is_empty();
-        let continuation_chunk_cap =
-            apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config);
         // Finished requests still belong to SGLang's running batch here.
         if self.running.is_empty() && self.finishing.is_empty() {
             self.batch_is_full = false;
@@ -1632,6 +1630,36 @@ impl SglangCore {
                         && self.waiting.iter().any(|request| request.retracted))
                 }
             };
+        let occupied_request_slots = (stage == AdmissionStage::FreshKv).then(|| {
+            self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
+        });
+        // SGLang orders the queue (`calc_priority`) only on a pass that may admit: without a chunk
+        // in flight it returns first while the batch is full, the queue is empty, the minimum free
+        // slots are not free or no request slot is free (`scheduler.py:4100-4131`), and a deferred
+        // prefill skips admission.
+        let may_admit = can_prefill
+            && (self.waiting.has_continuation()
+                || (!self.batch_is_full
+                    && !self.waiting.is_empty()
+                    && occupied_request_slots.is_some_and(|occupied| {
+                        let slots = self
+                            .config
+                            .max_running_requests
+                            .saturating_sub(self.running.len() + occupied);
+                        slots > 0
+                            && !self.config.min_free_slots.is_some_and(|min_free_slots| {
+                                min_free_slots_delays(
+                                    min_free_slots,
+                                    self.running.len() + self.finishing.len(),
+                                    slots,
+                                )
+                            })
+                    })));
+        let continuation_chunk_cap = if may_admit {
+            apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config)
+        } else {
+            None
+        };
         // SGLang skips `get_new_batch_prefill`, and with it the delayer, only
         // while the prefill-decode interval defers prefill
         // (`scheduler.py:3972-3975`); any other pass that forms no candidate
@@ -1651,9 +1679,7 @@ impl SglangCore {
                 self.new_token_ratio,
                 &self.running,
                 self.batch_is_full,
-                (stage == AdmissionStage::FreshKv).then(|| {
-                    self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
-                }),
+                occupied_request_slots,
                 self.finishing.len(),
                 self.prefill_delayer.as_ref().zip(delayer_pass.as_mut()),
                 continuation_chunk_cap,

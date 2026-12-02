@@ -569,6 +569,26 @@ mod hicache_tests {
         assert_eq!(core.waiting[0].sequence_tokens, host_prompt);
     }
 
+    /// Shortest-prefill-first counts a host-cache hit as cached, like a device hit.
+    #[test]
+    fn hicache_shortest_prefill_first_counts_host_tokens_as_cached() {
+        let mut core = core(1.0);
+        core.config.schedule_policy = SchedulePolicy::ShortestPrefillFirst;
+        let mut host_prompt = (0..16).collect::<Vec<_>>();
+        core.receive(direct_request(host_prompt.clone(), 1));
+        let warm = core.execute_pass_internal(None, 0.0);
+        core.process_internal_work(warm.end_ms + 4.0);
+        core.kv_manager.evict(16);
+        host_prompt.extend(16..20);
+        let uncached = (100..108).collect::<Vec<_>>();
+        core.receive(direct_request(uncached.clone(), 1));
+        core.receive(direct_request(host_prompt.clone(), 1));
+        apply_schedule_policy(&mut core.waiting, &core.kv_manager, &core.config);
+        // 20 - 16 host tokens = 4 uncached, against 8.
+        assert_eq!(core.waiting[0].sequence_tokens, host_prompt);
+        assert_eq!(core.waiting[1].sequence_tokens, uncached);
+    }
+
     #[test]
     fn hicache_small_host_hit_reselects_the_full_recompute_chunk() {
         let args = test_args(16, 4, 8);
@@ -9160,8 +9180,8 @@ mod shortest_prefill_first {
         assert_eq!(admitted.can_run[0].uuid.as_u128(), if spf { 3 } else { 1 });
     }
 
-    /// Equal work ties on the first queue entry, which a request keeps when it leaves the queue
-    /// and comes back (SGLang stamps `wait_queue_entry_time` once).
+    /// Equal work ties on queue entry, which a request keeps when admission takes it out and puts
+    /// it back in the same pass (SGLang never removed it from its waiting queue).
     #[test]
     fn equal_work_keeps_first_entry_order_across_requeues() {
         let config = config(Some("shortest-prefill-first"), 64, 4);
@@ -9347,5 +9367,100 @@ mod shortest_prefill_first {
 
         let short_waits = core.waiting.iter().any(|req| req.uuid.as_u128() == 2);
         assert_eq!(short_waits, !spf);
+    }
+
+    /// A retraction re-queues behind the requests already waiting: SGLang stamps the queue entry
+    /// again in `_add_request_to_queue`, while admission's own put-back keeps it.
+    #[test]
+    fn a_retracted_request_queues_behind_equal_work_already_waiting() {
+        let config = config(Some("shortest-prefill-first"), 64, 4);
+        let manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let mut waiting = WaitingQueue::from([request(1, (0..8).collect())]);
+        let mut admitted = waiting.pop_front().unwrap();
+        waiting.push_back(request(2, (100..108).collect()));
+        // Put back by admission: keeps its entry and still sorts first.
+        waiting.push_front(admitted);
+        apply_schedule_policy(&mut waiting, &manager, &config);
+        assert_eq!(ids(&waiting), vec![1, 2]);
+
+        admitted = waiting.pop_front().unwrap();
+        admitted.reset_for_retract();
+        waiting.push_back(admitted);
+        apply_schedule_policy(&mut waiting, &manager, &config);
+        assert_eq!(ids(&waiting), vec![2, 1]);
+    }
+
+    /// Generated tokens of a retracted request are uncached work too (`input + output - matched`).
+    #[test]
+    fn generated_tokens_count_as_uncached_work() {
+        let config = config(Some("shortest-prefill-first"), 64, 4);
+        let manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let mut retracted = request(1, (0..8).collect());
+        retracted.sequence_tokens.extend(500..508);
+        retracted.reset_for_retract();
+        let mut waiting = WaitingQueue::from([retracted, request(2, (100..112).collect())]);
+
+        apply_schedule_policy(&mut waiting, &manager, &config);
+
+        // 16 tokens of work against 12.
+        assert_eq!(ids(&waiting), vec![2, 1]);
+    }
+
+    /// The cap ignores free request slots, as SGLang's does: with none free, the chunk still
+    /// shrinks for a shorter waiting request that cannot be admitted this pass.
+    #[test]
+    fn the_chunk_cap_applies_with_no_free_request_slot() {
+        let config = config(Some("shortest-prefill-first"), 16, 1);
+        let mut manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let chunk = start_chunk(&config, &mut manager, (0..48).collect());
+        let mut waiting = WaitingQueue::from([chunk, request(2, (100..104).collect())]);
+
+        let cap = apply_schedule_policy(&mut waiting, &manager, &config);
+        let pass = get_new_batch_prefill(
+            &mut waiting,
+            &mut manager,
+            &config,
+            0.7,
+            &[],
+            false,
+            Some(1),
+            0,
+            None,
+            cap,
+        );
+
+        assert_eq!(cap, Some(12));
+        let ran: Vec<(u128, usize)> = pass
+            .can_run
+            .iter()
+            .map(|req| (req.uuid.as_u128(), req.materialized_tokens))
+            .collect();
+        assert_eq!(ran, vec![(1, 28)]);
+        assert_eq!(ids(&waiting), vec![2]);
+    }
+
+    /// The scheduler orders the queue only on a pass that may admit, as SGLang reaches
+    /// `calc_priority` only then: with the one request slot busy, the queue keeps arrival order.
+    #[test]
+    fn the_queue_is_ordered_only_when_a_pass_may_admit() {
+        let mut core = SglangCore::new(args(Some("shortest-prefill-first"), 64, 1));
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(1)),
+            ..direct_request((0..8).collect(), 4)
+        });
+        let first = core.execute_pass_internal(None, 0.0);
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(2)),
+            ..direct_request((100..140).collect(), 1)
+        });
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(3)),
+            ..direct_request((200..204).collect(), 1)
+        });
+
+        core.execute_pass_internal(None, first.end_ms);
+
+        assert_eq!(core.running.len(), 1);
+        assert_eq!(ids(&core.waiting), vec![2, 3]);
     }
 }
