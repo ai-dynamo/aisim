@@ -10,11 +10,12 @@ covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
   rank holds 75.1. At EP4 the figures are 40.6 and 40.8. The busiest-rank convention of the rows therefore matches
   serving's per-forward bottleneck rank.
 - **H200 smoke:** the `zipf_1.04` row is 141.1 µs per layer at 32 tokens, against `power_law_1.2` at 172.8 µs and
-  serving's routed path at about 130 µs.
+  serving's full MoE span at 147.4 µs (mean; median 144.8).
 - **Same basis as serving's routing:** at 32 tokens the zipf row is 2 % above the collector row timed on serving's
   own routing (142.9 against 140.0 µs). The busiest-rank convention accounts for that difference.
-- **A separate gap:** every H200 collector MoE row sits 8 to 10 % above serving's routed path, whatever its routing;
-  see [MoE collector vs serving parity (graph vs eager)](#moe-collector-vs-serving-parity-graph-vs-eager).
+- **Collector vs serving:** against serving's full per-layer MoE span (router to `_moe_sum_reduce`), the collector
+  rows sit 1.3 to 5.0 % below serving. An earlier "8 to 10 % above" compared them with a partial serving kernel sum;
+  see [MoE collector vs serving parity](#moe-collector-vs-serving-parity).
 
 ## Source
 
@@ -36,8 +37,8 @@ covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
 
 nsys job 6671089 showed the cause:
 
-- **The overestimate:** at batch 8 (32 tokens) the MoE was predicted at 182 µs per layer, against about 130 µs in
-  serving.
+- **The overestimate:** at batch 8 (32 tokens) the MoE was predicted at 182 µs per layer, against 147.4 µs (mean)
+  for serving's full MoE span.
 - **What the kernel time follows:** fused_moe time is 26.7 µs + 1.26 µs × distinct local experts (R² 0.99). The
   kernels at 4 to 64 tokens are bound by weight reads, so the distinct count sets the cost.
 - **The swap test** (same allocation, job 6710387; nsys kernel time of the two fused_moe GEMM launches at 32 tokens,
@@ -123,8 +124,7 @@ busiest rank on rank 0, as the `power_law` rows do, so a row times the rank that
 At 32 tokens:
 
 - **Zipf row:** 141.1 µs per layer.
-- **Serving:** about 130 µs on the routed path, so the row is 8.5 % above serving. Most of that is the parity gap
-  below, not the routing.
+- **Serving:** 147.4 µs mean (144.8 median) for the full MoE span, so the row is 2.6 to 4.3 % below serving.
 - **Power-law row:** 172.8 µs. The pinned H200 table's `power_law_1.2` row is 176.5 µs.
 
 ## TopK and fused_moe split
@@ -182,29 +182,37 @@ counts, 4 points × 5 draws, run twice. At 32 tokens it gave 140.0 µs (140.3 an
 - **Conclusion:** Zipf routing reproduces serving's routing in the collector's own measurement. The smoke's 141.1 µs
   and the split's 142.9 µs, from two runs, agree within 1.3 %.
 
-## MoE collector vs serving parity (graph vs eager)
+## MoE collector vs serving parity
 
-This is a known gap, and it does not come from the routing:
+Closed: the collector rows sit 1.3 to 5.0 % below serving's full MoE span. The gap reported earlier came from the
+serving side of the comparison.
 
-- **Size:** collector MoE rows sit about 8 to 10 % above serving's routed path, at 140 to 143 µs against about
-  130 µs per layer at 32 tokens.
-- **Scope:** it holds for every H200 MoE row. Serving's own routing gives 140.0 µs in the collector, and
-  `power_law_1.2` rows show the same offset: the collector row sits 23.8 µs above the fused_moe GEMM kernels with
-  serving's draws (140.0 against 116.2 µs) and 25.6 µs with `power_law_1.2` (175.6 against 150.0 µs). It is not
-  zipf-specific.
+- **The earlier serving figure:** about 130 µs per layer was a sum of selected kernels (fused_moe ×2 115.5, align,
+  sort and sum 6.5, fp8 quant 3.1, router 3.5, activation 1.7 µs; rank 0, 58 batch-8 verify passes of nsys 6671089).
+  It left out the TopK-path torch elementwise kernels that serving runs too (compare, clamp, copy, index, fill).
+- **The full span:** `serving-span/serving_moe_span.py` measures each MoE block of the same passes from the start of
+  `_router_triton_kernel` to the end of `_moe_sum_reduce` on the router's stream: 2,784 blocks (58 passes × 48
+  layers). Per layer, in µs:
 
-Candidate causes:
+| Part | µs |
+|---|---:|
+| fused_moe (gate_up and down) | 115.6 |
+| TopK-path torch elementwise | 9.7 |
+| act_and_mul (routed) | 8.2 |
+| moe_align, count_and_sort, moe_sum_reduce | 7.1 |
+| router | 5.8 |
+| fp8 per-token-group quant | 3.1 |
+| mask_topk_ids_padded_region | 1.2 |
+| **Main-stream kernels, summed** | **150.7** |
+| **Span, router start to sum_reduce end** | **147.4 mean, 144.8 median** |
+| Shared expert on the side stream, overlapped | 5.2 |
 
-- **Graph vs eager timing:** the collector times with CUDA events, while serving replays CUDA graphs. However, every
-  timing of the split run above was itself a CUDA-graph replay (`benchmark_with_power` captures by default), which
-  weakens this explanation for the rows.
-- **Triton config:** ruled out. Serving and the collector run the same default config (BLOCK_M 64, BLOCK_N 128,
-  BLOCK_K 128, GROUP_M 32, 4 warps, 3 stages) and the same fused_moe grids.
-- **TopK path:** the collector's row carries about 9.5 µs of torch elementwise kernels from its TopK path (fill,
-  index, copy) that serving's MoE block does not show, and its router and activation kernels take longer under nsys
-  (6.6 and 7.8 µs, against 3.5 and 1.7 µs in serving). Not checked against the serving trace kernel by kernel.
+The summed kernels exceed the span by 3.4 µs: under graph replay some kernels of the block overlap.
 
-The TopK path is the leading candidate; the cause is not established yet.
+- **Comparison at 32 tokens:** the `zipf_1.04` row is 141.1 µs (smoke) and 142.9 µs (split); the row on serving's
+  own draws is 140.0 µs (swap test). That is 1.3 to 5.0 % below serving's span, depending on mean or median.
+- **Earlier candidate causes, superseded:** graph against eager timing (the collector times graph replays too), the
+  Triton config (identical on both sides) and the TopK path (serving runs the same elementwise kernels).
 
 ## Files
 
@@ -223,3 +231,4 @@ The TopK path is the leading candidate; the cause is not established yet.
 | `split/split.json` | Every split timing, distinct experts per draw, and the 32-token kernel profile |
 | `swap/moe_perf_run_ctl*.txt`, `swap/moe_perf_swap_swap*.txt` | Swap-test rows (job 6710387): the collector's `power_law_1.2` draw (`ctl`) and serving's rebuilt draws (`swap`) at 28, 32 (two runs) and 36 tokens; the `swap` rows keep the case label `power_law_1.2` although they ran serving's draws |
 | `swap/perdraw_fused_moe.json` | Per-draw fused_moe GEMM kernel time under nsys at 32 tokens, both draw sets |
+| `serving-span/serving_moe_span.py`, `serving-span/serving_moe_span_bs8.txt` | Serving's per-layer MoE span at batch 8 (nsys 6671089, rank 0): script and output; the script reads passes with the D1 nsys tools (aisim-data-internal `639a3075`) |
