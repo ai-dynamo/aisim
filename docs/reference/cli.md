@@ -12,8 +12,8 @@ shape. `aisim onboard` has its own [FPM self-service guide](../perf-model/fpm-se
 `aisim perf-model` checks and converts perf-model inputs; see [perf-model tools](#perf-model).
 The legacy `aiconfigurator` command is going away. The
 [AIC migration guide](../aic-backward-compatibility/migration.md#command-mapping)
-maps its commands to `predict` and `recommend` and lists the workflows that are
-not supported in AISim.
+maps its commands to `predict` and `recommend` and lists the workflows that have
+no unified replacement.
 
 <a id="commands"></a>
 
