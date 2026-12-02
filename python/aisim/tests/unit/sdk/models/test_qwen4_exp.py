@@ -564,6 +564,31 @@ def test_ple_table_shard_width_must_divide_tp():
         probe(3, 20000002)
 
 
+def test_pipeline_parallel_is_rejected_while_ple_is_active():
+    """PP divides the resident inventory; the PLE table is TP-sharded only.
+
+    The stage whose layers own the PLE branches keeps the full per-rank table
+    shard, so a flat ``/ pp_size`` under-reports that stage by the table's share
+    and can accept a placement that cannot fit.
+    """
+    model = _build()
+    validator = Qwen4ExpModel._validate_qwen4exp_geometry
+
+    def probe(pp_size, ple_layer_ids):
+        fake = types.SimpleNamespace(
+            _hidden_size=2560,
+            config=config.ModelConfig(tp_size=8, pp_size=pp_size),
+            extra_params=dataclasses.replace(model.extra_params, ple_layer_ids=ple_layer_ids),
+        )
+        validator(fake)
+
+    probe(1, model.extra_params.ple_layer_ids)
+    with pytest.raises(ValueError, match="pipeline-stage aware"):
+        probe(2, model.extra_params.ple_layer_ids)
+    # Without PLE nothing in the inventory is stage-dependent.
+    probe(2, ())
+
+
 def test_draft_weights_are_part_of_the_resident_inventory():
     """The draft layer shares no weights with the GDN decoder stack."""
     with_mtp = _build(nextn=1)

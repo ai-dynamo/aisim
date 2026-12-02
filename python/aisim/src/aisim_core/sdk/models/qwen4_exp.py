@@ -259,6 +259,18 @@ class Qwen4ExpModel(Qwen35Model):
                 f"ngram_vocab_size_base ({cfg.ngram_vocab_size_base}) must be divisible by "
                 f"tp_size ({self.config.tp_size}) for the PLE table shard"
             )
+        if cfg.ple_layer_ids and self.config.pp_size > 1:
+            # The backend divides the whole resident inventory by ``pp_size``,
+            # but the PLE table is sharded by TP only: pipeline stages carry
+            # disjoint layer ranges, and the stage whose layers own the table
+            # keeps the full per-rank shard. Dividing it across stages
+            # under-reports that stage by the table's share (51.2 GB BF16 at
+            # TP1) and can accept a placement that cannot fit.
+            raise ValueError(
+                "Qwen3.8-Flash-Next PLE n-gram table residency is not pipeline-"
+                f"stage aware; pp_size ({self.config.pp_size}) above 1 is unsupported "
+                "while the checkpoint carries PLE layers"
+            )
 
     # ------------------------------------------------------------------
     # Memory

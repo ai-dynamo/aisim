@@ -137,6 +137,13 @@ per-rank memory by ~1.2 GB and under-predict mixer compute by the TP factor.
 Backend activation coefficients remain heuristic; runtime allocator
 measurements are still required to qualify capacity.
 
+Pipeline parallelism above one is rejected while the checkpoint carries PLE
+layers. The backend divides the whole resident inventory by `pp_size`, but the
+table is sharded by TP only and lives on the stage(s) whose layer range owns
+those branches, so dividing it across stages under-reports that stage by the
+table's share (51.2 GB at TP1 in BF16) and can accept a placement that cannot
+fit. Only the resident inventory is stage-independent without PLE.
+
 ## Result provenance
 
 The campaign measured `h200_sxm` QSA-module, GEMM, MoE and GDN rows for BF16
