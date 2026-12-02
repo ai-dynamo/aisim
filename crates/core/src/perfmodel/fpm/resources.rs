@@ -1102,6 +1102,58 @@ impl FpmResourceConfig {
 }
 
 impl ForwardPassPerfModel {
+    /// Check a selected decode estimator before replaying with a warm destination.
+    /// By default use the cache groups of this worker's own deployment.
+    pub fn validate_warm_decode_timing(
+        &self,
+        groups: Option<&[FpmCacheGroup]>,
+        max_model_len: Option<usize>,
+        prefix_match_unit: Option<usize>,
+    ) -> Result<(), AicError> {
+        let Some(config) = self.provenance().map(|p| &p.config) else {
+            return Ok(());
+        };
+        if config.worker_type != ForwardPassWorkerType::Decode
+            || config.backend != BackendKind::Vllm
+        {
+            return Ok(());
+        }
+        if let Some(groups) = groups {
+            for group in groups {
+                group.validate()?;
+            }
+        }
+        let resources = config.fpm_resources()?;
+        let memory = resources.as_ref().and_then(|r| r.runtime_memory.as_ref());
+        let groups = groups
+            .or_else(|| resources.as_ref().map(|r| r.cache_groups.as_slice()))
+            .unwrap_or_default();
+        if crate::engine::GroupedPrefixRules::can_resume_before_transfer(
+            groups,
+            prefix_match_unit.or_else(|| memory?.hash_block_size_tokens.map(|n| n as usize)),
+            config.backend_version.as_deref(),
+            max_model_len.or_else(|| usize::try_from(memory?.max_model_len).ok()),
+        ) {
+            self.validate_decode_prefill_timing()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_decode_prefill_timing(&self) -> Result<(), AicError> {
+        if let Some(engine) = self.native_engine() {
+            return engine.validate_decode_prefill_timing();
+        }
+        if self
+            .provenance()
+            .is_some_and(|p| p.config.worker_type == ForwardPassWorkerType::Decode)
+        {
+            return Err(invalid(
+                "warm grouped decode can recompute a prompt suffix, but fitted decode-role estimators accept only decode work. Use a destination estimator with prefill and decode support, or turn off decode prefix caching.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn estimate_cache_budget(
         &self,
         request: &FpmCacheBudgetRequest,

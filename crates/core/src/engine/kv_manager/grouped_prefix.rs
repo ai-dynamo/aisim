@@ -146,6 +146,38 @@ fn lcm(a: usize, b: usize) -> usize {
 }
 
 impl GroupedPrefixRules {
+    /// A full-attention hit can skip a connector read even when Mamba retained
+    /// a shorter prefix. Lookup reserves the last prompt position for sampling.
+    pub(crate) fn can_resume_before_transfer(
+        groups: &[FpmCacheGroup],
+        unit: Option<usize>,
+        version: Option<&str>,
+        max_model_len: Option<usize>,
+    ) -> bool {
+        let (Some(unit), Some(version)) = (unit, version.and_then(VllmRuleVersion::parse)) else {
+            return false;
+        };
+        if groups.is_empty() || max_model_len.is_some_and(|limit| limit <= unit) {
+            return false;
+        }
+        // EngineConfig validates the grouped geometry independently of the timing provider.
+        Self::new(groups, unit, version).is_ok_and(|rules| {
+            max_model_len.is_none_or(|limit| limit > rules.alignment)
+                && rules
+                    .specs
+                    .first()
+                    .is_some_and(|s| s.kind == GroupRuleKind::FullAttention)
+                && rules.groups.iter().any(|g| g.kind == GroupRuleKind::State)
+                && rules.full_attention_is_cacheable()
+        })
+    }
+
+    fn full_attention_is_cacheable(&self) -> bool {
+        self.groups
+            .iter()
+            .all(|rule| rule.kind != GroupRuleKind::FullAttention || rule.cacheable)
+    }
+
     /// Map the cache groups to rules (`coord:687-735`, `core:336-350`,
     /// `utils:799-805`, `coord:87-92`, v0.32 `sched:382-394`, v0.33
     /// `sched:437-449`).
@@ -1397,10 +1429,7 @@ impl GroupedPrefixCoordinator {
 
     /// An excluded full-attention group always needs its unhashed remote blocks.
     pub(crate) fn full_attention_is_cacheable(&self) -> bool {
-        self.rules
-            .groups
-            .iter()
-            .all(|rule| rule.kind != GroupRuleKind::FullAttention || rule.cacheable)
+        self.rules.full_attention_is_cacheable()
     }
 
     /// The blocks a new request needs for the whole prompt, counting inactive

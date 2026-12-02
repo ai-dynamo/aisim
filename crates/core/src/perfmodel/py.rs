@@ -2623,6 +2623,22 @@ impl PyForwardPassPerfModel {
             .map_err(|error| PyValueError::new_err(format!("{error:#}")))
     }
 
+    #[pyo3(signature = (groups_json=None, max_model_len=None, prefix_match_unit=None))]
+    fn validate_warm_decode_timing(
+        &self,
+        groups_json: Option<&str>,
+        max_model_len: Option<usize>,
+        prefix_match_unit: Option<usize>,
+    ) -> PyResult<()> {
+        let groups: Option<Vec<crate::perfmodel::fpm::FpmCacheGroup>> = groups_json
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| PyValueError::new_err(format!("invalid cache groups: {e}")))?;
+        self.inner
+            .validate_warm_decode_timing(groups.as_deref(), max_model_len, prefix_match_unit)
+            .map_err(aic_to_py)
+    }
+
     /// Per-store estimation and correction readiness as JSON.
     fn readiness_report(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner.readiness_report())

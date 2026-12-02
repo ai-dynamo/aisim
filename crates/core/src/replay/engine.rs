@@ -1479,6 +1479,7 @@ mod disaggregated_tests {
         for (config, expected) in [
             (json!({}), Some(1)),
             (json!({"pp":null}), None),
+            (json!({"pp":null,"pp_size":null}), None),
             (json!({"pp":null,"pp_size":2}), Some(2)),
         ] {
             let timing = TimingModelConfig::External {

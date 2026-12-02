@@ -532,8 +532,18 @@ require timing data or a native timing model.
 
 Direct readiness requires genuine measurements for the request's `worker_type`:
 prefill requires prefill rows, decode requires decode rows, and aggregated
-requires both phases. Querying an absent phase still fails explicitly. Construction
-continues to later systems roots when a required phase is unavailable. Query
+requires both phases. Construction continues to later systems roots when the
+worker role lacks a required phase.
+
+A warm grouped P/D destination with cacheable full attention and Mamba state
+can resume at a shorter state prefix. When its context exceeds the prefix
+lookup alignment, replay and recommendation require prefill and decode timing
+on the selected destination. Direct interpolation needs genuine measurements
+for both phases at that identity. A fitted decode-role estimator accepts only
+decode work. Turning off decode prefix caching permits decode-only timing for
+this handoff.
+
+Querying an absent phase still fails explicitly. Query
 coverage still needs an exact point or supported interpolation. Cross-KV prefill
 uses the nearest same-batch lower and upper KV curves that both cover the
 requested token count, without a KV distance limit. SOL's site-distance guard

@@ -1386,6 +1386,12 @@ fn deserialize_timing_provider<'de, D: serde::Deserializer<'de>>(
 /// Implementations may call AIC, interpolate profiler data, or use another
 /// provider without adding that dependency to `aisim-core`.
 pub trait TimingModel: Send + Sync {
+    /// Check that the provider can price destination prefill before admitting
+    /// a grouped handoff. Providers with unrestricted phase pricing need no check.
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Validate actual (new tokens, cached prefix) pairs before a scheduler
     /// reduces them to means. Providers with nonlinear per-request execution
     /// policies may reject batches that their aggregate API cannot represent.

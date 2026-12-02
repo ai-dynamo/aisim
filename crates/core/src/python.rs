@@ -2135,6 +2135,15 @@ fn phase_evidence_from_entries(
 }
 
 impl TimingModel for AicTimingModel {
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        match &self.phase_provider {
+            AicPhaseProvider::Native(engine) => Ok(engine.validate_decode_prefill_timing()?),
+            AicPhaseProvider::Fitted(fitted) => fitted.validate_decode_prefill_timing(),
+            #[cfg(test)]
+            AicPhaseProvider::Python | AicPhaseProvider::NativeEntries(_) => Ok(()),
+        }
+    }
+
     /// Price an attention-DP group pass with one canonical
     /// `ForwardPassMetrics` query, one entry per rank. `None` where the query
     /// cannot represent the pass: a measured SD-round profile with more than
@@ -7366,7 +7375,7 @@ mod tests {
             ForwardPassWorkerType::Aggregated,
             "local",
         );
-        timing.unwrap();
+        timing.unwrap().validate_decode_prefill_timing().unwrap();
         require_iteration_stores(&model, ForwardPassWorkerType::Aggregated, 1).unwrap();
         let error = require_iteration_stores(&model, ForwardPassWorkerType::Aggregated, 2)
             .unwrap_err()
@@ -7379,7 +7388,15 @@ mod tests {
             ForwardPassWorkerType::Decode,
             "decode",
         );
-        decode.unwrap();
+        let error = decode
+            .unwrap()
+            .validate_decode_prefill_timing()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("fitted decode-role estimators accept only decode work"),
+            "{error}"
+        );
         // A restored regression keeps the nextn it was fitted at, and still
         // rejects speculation schemes and vision.
         let mut model = ForwardPassPerfModel::best_available(unknown_regression_identity(

@@ -127,6 +127,7 @@ def _write_timings(
     profile,
     *,
     decode_ceiling=8192,
+    decode_only=False,
     version="0.25.1",
     prefill_tokens=(128, 256, 512, 1024),
     prefill_kvs=(0, 1, 512, 1024, 2048, 8192),
@@ -144,6 +145,8 @@ def _write_timings(
                 ("prefill", (batch, *prefill_tokens), prefill_kvs),
                 ("decode", (0,), (0, 1, 512, decode_ceiling)),
             ):
+                if decode_only and phase == "prefill":
+                    continue
                 for new_tokens in sorted(set(tokens)):
                     for kv in sorted(set(kvs)):
                         rows.append(
@@ -914,6 +917,101 @@ def _pd_prediction(profile, root, *, bandwidth=None):
     if bandwidth is not None:
         engine["kv_transfer"] = {"bytes_per_token": "auto", "bandwidth_gb_per_second": bandwidth}
     return raw
+
+
+@pytest.mark.parametrize(
+    "warm,context,state,needs_prefill",
+    [
+        (True, 256, "mamba", True),
+        (False, 256, "mamba", False),
+        (True, 64, "mamba", False),
+        (True, 256, "ring", False),
+        (True, 256, None, False),
+    ],
+)
+def test_grouped_decode_destination_prefill_timing(grouped_case, tmp_path, warm, context, state, needs_prefill):
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+
+    profile, root = grouped_case
+    if state is not None:
+        profile = _with_state_group(profile)
+    profile = _with_transfer_markers(_with_prefix_evidence(profile))
+    for deployment in profile["deployments"]:
+        resources = deployment["resources"]
+        resources["runtime_memory"]["max_model_len"] = context
+        if state == "ring":
+            next(g for g in resources["cache_groups"] if g["kind"] == "state")["prefix_cacheable"] = False
+    _write_timings(root, profile, version="0.31.0")
+    limited = tmp_path / "decode-only"
+    limited.mkdir()
+    (limited / "h200_sxm.yaml").write_bytes((root / "h200_sxm.yaml").read_bytes())
+    _write_timings(limited, profile, version="0.31.0", decode_only=True)
+    raw = _pd_prediction(profile, root, bandwidth=100)
+    raw["engine"]["context_length"] = context
+    decode = raw["engine"]["workers"]["decode"]
+    decode["kv_cache"]["prefix_caching"] = warm
+    raw["traffic"]["source"].update(input_tokens=62, output_tokens=2)
+    raw["traffic"]["load"]["concurrency"] = 1
+
+    def materialize():
+        spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+        return _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+
+    # Both phases measured on this destination can serve the same worker.
+    wire = materialize()
+    assert json.loads(_runtime.run_replay_json(json.dumps(wire)))["completed_requests"] == 2
+    decode["timing"]["systems_paths"] = [str(limited)]
+    if needs_prefill:
+        # This trace does not even reach a hash boundary. The provider is
+        # qualified at construction, including for callers of the native wire.
+        message = "warm grouped decode.*prefill and decode timing on the destination.*no genuine measurements"
+        with pytest.raises(ValueError, match=message):
+            materialize()
+        wire["spec"]["engine"]["decode"]["rank"]["timing_model"]["config"]["systems_paths"] = [str(limited)]
+        with pytest.raises(RuntimeError, match=message):
+            _runtime.run_replay_json(json.dumps(wire))
+
+        from aisim.recommend import recommendation_to_sweeper
+        from aisim.sweeper.forward_pass_estimator import (
+            ForwardPassEstimatorResolutionError,
+            ForwardPassEstimatorResolver,
+        )
+        from aisim.sweeper.sample import unroll_sample
+        from aisim.sweeper.search_space import enumerate_branches
+        from aisim_core.sdk import RustForwardPassPerfModel
+
+        for worker in raw["engine"]["workers"].values():
+            worker["parallelism"] = {"preset": "default"}
+        raw["optimization"] = {"constraints": {"max_candidate_gpus": 4}}
+        search = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(raw))
+        branch = enumerate_branches(search)[0]
+        sample = unroll_sample(
+            search_space=search.search_space,
+            selection={
+                "deployment_mode": "disagg",
+                "backend": "vllm",
+                "prefill_max_num_batched_tokens": 128,
+                "prefill_max_num_seqs": 4,
+                "decode_max_num_batched_tokens": 128,
+                "decode_max_num_seqs": 4,
+            },
+            parallel_config=branch.parallel_configs[0],
+        )
+        sample["backend_version"] = "0.31.0"
+        resolver = ForwardPassEstimatorResolver(search.search_space)
+        cold = resolver.resolve_candidate({**sample, "decode_enable_prefix_caching": False})
+        model = RustForwardPassPerfModel.best_available(cold["decode"].config)
+        groups = wire["spec"]["engine"]["decode"]["rank"]["kv_cache_groups"]
+        try:
+            with pytest.raises(ValueError, match="positive layers/block/page/window"):
+                model.validate_warm_decode_timing([dict(g, block_size_tokens=0) for g in groups])
+        finally:
+            model.close()
+        with pytest.raises(ForwardPassEstimatorResolutionError, match=message):
+            resolver.resolve_candidate(sample)
+    else:
+        assert json.loads(_runtime.run_replay_json(json.dumps(materialize())))["completed_requests"] == 2
 
 
 def _pd_search(profile, root):
