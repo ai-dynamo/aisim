@@ -85,6 +85,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "blake3>=1,<2",
     "uv",
     "ruff==0.14.1",
     "pre-commit==4.3.0",
