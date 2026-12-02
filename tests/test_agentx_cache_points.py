@@ -312,6 +312,7 @@ def test_replay_config_maps_the_resolved_settings(tmp_path):
     source, load = result["traffic"]["source"], result["traffic"]["load"]
     assert source["paths"] == [str((tmp_path / "traces.jsonl").resolve())]
     assert (source["format"], source["block_size"], source["nested_timestamp_basis"]) == ("weka", 64, "absolute")
+    assert source["client"] == "agentx"
     assert load["agentic_lanes"] == 2 and load["agentic_warmup_policy"] == "live_trajectory_v1"
     assert load["agentic_snapshot"] == {
         "seed": 42,
@@ -328,6 +329,94 @@ def test_replay_config_maps_the_resolved_settings(tmp_path):
         "response_grace_seconds": 30.0,
         "cancel_drain_seconds": 10,
     }
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("client,expected_gap_ms", [(None, 0.0), ("recorded", 500.0)])
+def test_cache_point_nested_play_uses_agentx_spawn_and_join_timing(tmp_path, client, expected_gap_ms):
+    pytest.importorskip("aisim._runtime")
+    from aisim import CorePredictionConfig, EngineReplayRunnerFactory, ReplayOutputRequirements
+    from aisim.compiler import prediction_to_replay_spec
+
+    def request(t, hashes, output, api_time):
+        return {
+            "t": t,
+            "type": "s",
+            "model": "example/model",
+            "in": 64 * len(hashes),
+            "out": output,
+            "api_time": api_time,
+            "hash_ids": hashes,
+        }
+
+    # The recorded client waits 500 ms before spawning and after joining. AgentX
+    # releases the child as the main turn returns and joins it without that gap.
+    play = {
+        "id": "nested",
+        "block_size": 64,
+        "hash_id_scope": "local",
+        "requests": [
+            request(0.0, [1, 2], 2, 1.0),
+            {
+                "t": 1.5,
+                "type": "subagent",
+                "agent_id": "worker",
+                "subagent_type": "Explore",
+                "duration_ms": 500,
+                "status": "completed",
+                "requests": [request(1.5, [10, 11], 20, 0.5)],
+            },
+            request(2.5, [1, 2, 3], 2, 1.0),
+        ],
+    }
+    # Start the lane in a filler, then consume the nested play from its root.
+    filler = {**play, "id": "filler", "requests": [request(0.0, [99], 2, 1.0), request(1.0, [99, 100], 2, 1.0)]}
+    corpus = (json.dumps(filler) + "\n" + json.dumps(play) + "\n").encode()
+    namespace = "weka:fffc8b0f1578cbcf"  # BLAKE3 of traces.jsonl#000000, as in the real cache manifest.
+    manifest = workload(**{"server.effective.server_args.speculative_algorithm": None})
+    manifest["point"]["conc"] = 1
+    manifest["profile"].update(concurrency=1, duration_seconds=4.0)
+    manifest["corpus"]["sha256"] = hashlib.sha256(corpus).hexdigest()
+    manifest["lanes"] = [{"lane": 0, "namespace": namespace, "trace_id": "filler", "corpus_index": 0, "t_star_ms": 1.0}]
+    manifest["plays"] = {
+        "filler": {"corpus_index": 0, "namespace": namespace},
+        "nested": {"corpus_index": 1, "namespace": "weka:a16362af2eafb047"},
+    }
+    manifest["corpus_cursor"] = 1
+    root = fetched(tmp_path, point=manifest, corpus=corpus, pins=manifest["corpus"], requests=[])
+    raw = config(cache.load_point(root, "900001"), corpus_path=root / cache.CORPUS_FILE, model="example/model")
+    # Isolate the traffic consumer from performance data and model downloads.
+    raw["engine"]["workers"]["aggregated"]["timing"] = {"type": "fixed", "prefill_ms": 100, "decode_ms": 100}
+    for field in ("estimation_mode", "estimator_config", "kvcache_quant_mode", "systems_paths"):
+        raw["engine"].pop(field)  # Performance-model controls do not apply to fixed timing.
+    if client is not None:
+        raw["traffic"]["source"]["client"] = client
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate({k: raw[k] for k in ("engine", "traffic")}))
+    native = (
+        EngineReplayRunnerFactory()
+        .create(0)
+        .run(spec, output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_per_request=True))
+        .metadata["native_report"]
+    )
+    # Inspect the first nested play consumed after the selected filler.
+    by_play = {}
+    for record in native["per_request"]:
+        agentic = record["agentic"]
+        key = agentic["request_id"].rsplit(":request:", 1)[1]
+        by_play.setdefault(agentic["play_id"], {})[key] = record
+    nested = [rows for rows in by_play.values() if "outer:1:inner:0" in rows]
+    assert nested, {play_id: list(rows) for play_id, rows in by_play.items()}
+    first = min(nested, key=lambda rows: min(row["arrival_time_ms"] for row in rows.values()))
+    assert set(first) == {"outer:0", "outer:1:inner:0", "outer:2"}
+    assert all(row["terminal_status"] == "completed" for row in first.values())
+    parent, child, joined = (first[key] for key in ("outer:0", "outer:1:inner:0", "outer:2"))
+    assert child["arrival_time_ms"] - (parent["arrival_time_ms"] + parent["e2e_latency_ms"]) == pytest.approx(
+        expected_gap_ms
+    )
+    # The long child response, rather than the main chain's think time, holds the join.
+    assert joined["arrival_time_ms"] - (child["arrival_time_ms"] + child["e2e_latency_ms"]) == pytest.approx(
+        expected_gap_ms
+    )
 
 
 def test_replay_config_without_speculation_has_no_acceptance(tmp_path):
@@ -366,6 +455,8 @@ def test_replay_config_follows_the_reviewed_glm_policy_for_the_same_facts(tmp_pa
         config_["engine"]["backend_version"] = "x"
     assert actual.pop("op_data_probe") is None
     assert actual["engine"].pop("kvcache_quant_mode") == "bfloat16"
+    # Cache points select the measured client instead of the legacy bundle's default.
+    assert actual["traffic"]["source"].pop("client") == "agentx"
     assert actual["engine"].pop("nextn_accepted") == pytest.approx(expected["engine"].pop("nextn_accepted"))
     assert actual == expected
 

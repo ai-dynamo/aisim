@@ -223,7 +223,10 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
 - The replay configuration comes from the settings the SGLang worker resolved at startup
   (`server.effective`), not from the requested recipe. Lane starts, seed, profile phase and
   KV pool size come from the same manifest. Parallelism is mapped as tensor `tp_size` with
-  `ep_size` expert parallelism and `tp_size / ep_size` MoE tensor parallelism.
+  `ep_size` expert parallelism and `tp_size / ep_size` MoE tensor parallelism. The generated
+  traffic uses `traffic.source.client: agentx` to follow the measured client's subagent
+  and flattened-chain spawn/join timing and per-conversation prefix sharing
+  ([Weka client](../replay/workloads.md#weka-client)).
 - Speculative acceptance is the length the benchmark pinned with simulated acceptance
   (`SGLANG_SIMULATE_ACC_LEN`), minus the bonus token, so it must lie in `[1, depth + 1]`.
   The point must record `SGLANG_SIMULATE_ACC_METHOD=match-expected`, the only method for

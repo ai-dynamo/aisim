@@ -634,6 +634,7 @@ def replay_config(
                 "type": "trace",
                 "paths": [str(Path(corpus_path).resolve())],
                 "format": "weka",
+                "client": "agentx",
                 "block_size": WEKA_BLOCK_SIZE,
                 "nested_timestamp_basis": "absolute",
             },
