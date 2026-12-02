@@ -4454,6 +4454,67 @@ def power_law_deepep_decode(num_tokens, num_experts, topk, ep, alpha):
     return num_tokens_per_expert.view(ep, experts_per_rank)[0]
 
 
+# Zipf routing, persisted as distribution "zipf_<exponent>". The draws of one
+# token point come from one CPU generator seeded with ZIPF_ROUTING_SEED plus the
+# token count, so the rows are reproducible; the seed lives in this source,
+# which collection_meta.yaml's collector_hash covers.
+# docs/perf-model/collector/moe-sampling.md ("Zipf routing") gives the fit.
+ZIPF_ROUTING_SEED = 104
+
+
+def zipf_routing_generator(num_tokens: int):
+    """The CPU generator that draws every zipf routing of one token point."""
+    import torch
+
+    return torch.Generator(device="cpu").manual_seed(ZIPF_ROUTING_SEED + int(num_tokens))
+
+
+def zipf_topk_ids(num_tokens: int, num_experts: int, topk: int, ep: int, exponent: float, generator):
+    """One zipf routing draw: every token's ``topk`` distinct experts, ``[num_tokens, topk]`` int64 on the CPU.
+
+    The experts take popularity ``rank**-exponent`` in a random order drawn
+    for this draw. Each token samples its experts without replacement in
+    proportion to popularity (Plackett-Luce, as a Gumbel top-k), independently
+    of the other tokens. EP rank ``r`` holds experts ``[r*E/ep, (r+1)*E/ep)``;
+    the busiest rank (most distinct experts, then most token slots, then the
+    lowest index) is swapped onto rank 0, as the power-law draw swaps its
+    busiest rank, so that a single-rank measurement times the bottleneck rank.
+    """
+    import torch
+
+    if ep <= 0 or num_experts % ep:
+        raise ValueError(f"zipf routing needs num_experts ({num_experts}) divisible by ep ({ep})")
+    if not 0 < topk <= num_experts:
+        raise ValueError(f"zipf routing needs 0 < topk <= num_experts, got topk={topk}, num_experts={num_experts}")
+    order = torch.randperm(num_experts, generator=generator, device="cpu")
+    ranks = torch.arange(1, num_experts + 1, dtype=torch.float64, device="cpu")
+    log_popularity = torch.empty(num_experts, dtype=torch.float64, device="cpu")
+    log_popularity[order] = -float(exponent) * ranks.log()
+    uniform = torch.rand(num_tokens, num_experts, generator=generator, dtype=torch.float64, device="cpu")
+    gumbel = -torch.log(-torch.log(uniform.clamp(min=torch.finfo(torch.float64).tiny)))
+    topk_ids = (log_popularity + gumbel).topk(topk, dim=-1).indices
+
+    experts_per_rank = num_experts // ep
+    counts = torch.bincount(topk_ids.flatten(), minlength=num_experts).view(ep, experts_per_rank)
+    distinct = (counts > 0).sum(dim=1).tolist()
+    slots = counts.sum(dim=1).tolist()
+    busiest = max(range(ep), key=lambda rank: (distinct[rank], slots[rank], -rank))
+    if busiest:
+        remap = torch.arange(num_experts, device="cpu").view(ep, experts_per_rank)
+        remap[[0, busiest]] = remap[[busiest, 0]]
+        topk_ids = remap.view(-1)[topk_ids]
+    return topk_ids
+
+
+def zipf_logits(num_tokens: int, num_experts: int, topk: int, ep: int, exponent: float, generator):
+    """Router logits of one zipf draw, built like ``power_law_logits_v3``'s: a softmax over the top-k map."""
+    import torch.nn.functional as F
+
+    topk_ids = zipf_topk_ids(num_tokens, num_experts, topk, ep, exponent, generator)
+    expert_map = F.one_hot(topk_ids, num_classes=num_experts).sum(1)
+    return F.softmax(expert_map.bfloat16(), dim=1)
+
+
 # AIC's cached HuggingFace model configs — avoids HF downloads in CI.
 _AIC_MODEL_CONFIG_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

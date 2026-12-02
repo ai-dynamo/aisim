@@ -170,11 +170,13 @@ def test_backends_without_a_state_dtype_leave_bfloat16_gdn_cases_out(backend):
 # --- MoE and GEMM ------------------------------------------------------------------
 
 
-def _qwen38_moe(op_plan):
+def _qwen38_moe(op_plan, *, zipf=False):
+    """The model's MoE cases: the shared grid's, or (``zipf``) its model sweep's."""
     return [
         case
         for case in op_plan.cases
         if (case.hidden_size, case.inter_size, case.topk, case.num_experts) == (2560, 640, 10, 512)
+        and (case.distribution == "zipf") == zipf
     ]
 
 
@@ -198,6 +200,60 @@ def test_moe_plans_each_checkpoint_quant_mode_once_on_the_serving_runner(sm, mod
     # The shared grid gives moe_tp 1/2/4 at EP 1 and moe_ep 2/4 at TP 1.
     parallel = {(case.tp, case.ep) for case in cases}
     assert {(1, 1), (2, 1), (4, 1), (1, 2), (1, 4)} <= parallel
+
+
+# MTP target verify: batch 1 to 16 at 4 tokens a request, and 1 and 2 tokens.
+ZIPF_TOKENS = (1, 2, *range(4, 65, 4))
+# The serving cells' MoE layouts (moe_tp, moe_ep): H200 FP8 TP2/EP2 and TP4/EP4;
+# NVFP4 on B200/B300/GB300 at TP1, B200 TP2 (moe_tp 2) and TP4/EP4.
+ZIPF_FP8 = {("fp8_block", 1, 2, FP8), ("fp8_block", 1, 4, FP8)}
+ZIPF_NVFP4 = {("nvfp4", 1, 1, NVIDIA), ("nvfp4", 2, 1, NVIDIA), ("nvfp4", 1, 4, NVIDIA)}
+
+
+@pytest.mark.parametrize(
+    ("sm", "expected", "runner"),
+    [
+        (90, ZIPF_FP8, "triton"),
+        (100, ZIPF_FP8 | ZIPF_NVFP4, "flashinfer_trtllm"),
+        (103, ZIPF_FP8 | ZIPF_NVFP4, "flashinfer_trtllm"),
+    ],
+)
+def test_moe_zipf_verify_sweep_plans_the_serving_layouts(sm, expected, runner):
+    op_plan = plan("moe", "sglang", sm)
+    cases = _qwen38_moe(op_plan, zipf=True)
+    assert {(case.moe_type, case.tp, case.ep, case.model_name) for case in cases} == expected
+    assert len(cases) == len(expected)
+    assert {(case.num_tokens, case.power_law_alpha) for case in cases} == {(ZIPF_TOKENS, 1.04)}
+    by_case = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
+    assert {by_case[case] for case in cases} == {(runner,)}
+    # run_moe_torch receives the routing and its exponent after the model name.
+    rows = [row for row in op_plan.rows if row[9] == "zipf"]
+    assert len(rows) == len(expected)
+    assert {(row[8], row[10]) for row in rows} == {(model, 1.04) for *_layout, model in expected}
+
+
+def test_moe_zipf_nvfp4_cases_are_left_out_where_nvfp4_is():
+    removed = plan("moe", "sglang", 90).removed
+    entry = repr({"dtype": ["nvfp4", "w4a8_mxfp4_mxfp8"], "sm": [80, 86, 89, 90]})
+    assert any(region.reason == entry and region.cases > 0 for region in removed)
+    assert not [case for case in _qwen38_moe(plan("moe", "sglang", 90), zipf=True) if case.moe_type == "nvfp4"]
+
+
+@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+def test_backends_that_cannot_build_the_moe_layer_plan_no_zipf_case(backend):
+    assert not _qwen38_moe(plan("moe", backend, 100), zipf=True)
+
+
+def test_moe_model_sweeps_only_add_cases(monkeypatch):
+    from collector import op_plans
+
+    with_sweeps = OP_PLANS["moe"].expand()
+    monkeypatch.setattr(op_plans, "get_model_sweep_moe_test_cases", lambda: [])
+    without = OP_PLANS["moe"].expand()
+    added = [case for case in with_sweeps if case not in set(without)]
+    assert [case for case in with_sweeps if case not in set(added)] == without
+    assert {(case.distribution, case.hidden_size, case.num_experts) for case in added} == {("zipf", 2560, 512)}
+    assert len(added) == len(ZIPF_FP8 | ZIPF_NVFP4)
 
 
 def test_moe_routes_like_qwen2_moe_sparse_moe_block():

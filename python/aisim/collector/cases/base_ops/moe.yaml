@@ -70,6 +70,17 @@ common_case_values:
       power_law_alpha: 1.01
     - name: power_law
       power_law_alpha: 1.2
+    # Sweeps a model row adds with model_sweeps (its TP/EP layouts and quant
+    # modes), never crossed with the grid above. zipf_verify: Zipf routing
+    # (collector/helper.py zipf_topk_ids; exponent in power_law_alpha) at the
+    # MTP target-verify token counts of batch 1 to 16 with 4 tokens a request.
+    # docs/perf-model/collector/moe-sampling.md gives the fit.
+    model_sweeps:
+      zipf_verify:
+        token_counts: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64]
+        token_expert_distributions:
+        - name: zipf
+          power_law_alpha: 1.04
     constraints:
     - tensor_parallel_size * expert_parallel_size == gpu_count
     - expert_parallel_size <= num_experts
