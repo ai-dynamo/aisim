@@ -208,14 +208,18 @@ ZIPF_TOKENS = (1, 2, *range(4, 65, 4))
 # NVFP4 on B200/B300/GB300 at TP1, B200 TP2 (moe_tp 2) and TP4/EP4.
 ZIPF_FP8 = {("fp8_block", 1, 2, FP8), ("fp8_block", 1, 4, FP8)}
 ZIPF_NVFP4 = {("nvfp4", 1, 1, NVIDIA), ("nvfp4", 2, 1, NVIDIA), ("nvfp4", 1, 4, NVIDIA)}
+# The MTP layer's experts in their own quant mode: FP8 block on the nvidia checkpoint
+# (B300/GB300 TP1 and TP4/EP4; the FP8 checkpoint's row owns the moe_ep 4 key), BF16
+# on the RadixArk one (B200 TP1 and TP2).
+ZIPF_MTP = {("fp8_block", 1, 1, NVIDIA), ("bfloat16", 1, 1, RADIXARK), ("bfloat16", 2, 1, RADIXARK)}
 
 
 @pytest.mark.parametrize(
     ("sm", "expected", "runner"),
     [
-        (90, ZIPF_FP8, "triton"),
-        (100, ZIPF_FP8 | ZIPF_NVFP4, "flashinfer_trtllm"),
-        (103, ZIPF_FP8 | ZIPF_NVFP4, "flashinfer_trtllm"),
+        (90, ZIPF_FP8 | ZIPF_MTP, "triton"),
+        (100, ZIPF_FP8 | ZIPF_NVFP4 | ZIPF_MTP, "flashinfer_trtllm"),
+        (103, ZIPF_FP8 | ZIPF_NVFP4 | ZIPF_MTP, "flashinfer_trtllm"),
     ],
 )
 def test_moe_zipf_verify_sweep_plans_the_serving_layouts(sm, expected, runner):
@@ -253,7 +257,19 @@ def test_moe_model_sweeps_only_add_cases(monkeypatch):
     added = [case for case in with_sweeps if case not in set(without)]
     assert [case for case in with_sweeps if case not in set(added)] == without
     assert {(case.distribution, case.hidden_size, case.num_experts) for case in added} == {("zipf", 2560, 512)}
-    assert len(added) == len(ZIPF_FP8 | ZIPF_NVFP4)
+    assert len(added) == len(ZIPF_FP8 | ZIPF_NVFP4 | ZIPF_MTP)
+
+
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 120])
+def test_mtp_expert_zipf_cases_run_on_their_quant_modes_power_law_runner(sm):
+    """SGLang runs the MTP draft's MoE on the target's runner, so a quant mode's zipf cases
+    run where the model's power-law rows of that mode run, on every SM."""
+    op_plan = plan("moe", "sglang", sm)
+    runners = dict(zip(op_plan.cases, op_plan.dispatches, strict=True))
+    for mode in ("fp8_block", "bfloat16"):
+        power_law = {runners[case] for case in _qwen38_moe(op_plan) if case.moe_type == mode}
+        zipf = {runners[case] for case in _qwen38_moe(op_plan, zipf=True) if case.moe_type == mode}
+        assert zipf == power_law and len(zipf) <= 1, (mode, zipf, power_law)
 
 
 def test_moe_routes_like_qwen2_moe_sparse_moe_block():

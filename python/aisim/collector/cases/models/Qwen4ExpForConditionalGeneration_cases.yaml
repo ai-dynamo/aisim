@@ -44,7 +44,16 @@ model_case_values:
     # the Zipf routing fitted to serving (base_ops/moe.yaml zipf_verify), at the
     # MoE layouts of the serving cells: H200 FP8 at TP2/EP2 and TP4/EP4 (moe_tp
     # 1, moe_ep 2 and 4); NVFP4 on B200/B300/GB300 at TP1, B200 TP2 (moe_tp 2,
-    # moe_ep 1) and TP4/EP4.
+    # moe_ep 1) and TP4/EP4. The NVFP4 checkpoints quantize the MTP layer's
+    # experts differently from the routed ones, so those run the sweep in
+    # their own mode: FP8 block on the nvidia checkpoint (B300 and GB300 at
+    # TP1 and TP4/EP4), BF16 on the RadixArk one (B200 at TP1 and TP2).
+    # SGLang runs the MTP draft's MoE on the target's runner
+    # (layers/moe/utils.py:471-477, 493-497: --speculative-moe-runner-backend
+    # defaults to --moe-runner-backend), so these cases take the row's
+    # sglang_moe_backends pin, as its power-law rows do. The plan does not
+    # depend on the SM, so they also run, on Triton, on the other SMs where
+    # their mode runs.
     - model_path: Qwen/Qwen3.8-Flash-Next-FP8
       hidden_size: 2560
       inter_size: 640
@@ -69,6 +78,11 @@ model_case_values:
         nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
         bfloat16: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
       quantization_modes: [nvfp4, bfloat16]
+      # B200 serves this checkpoint; its BF16 MTP experts at TP1 and TP2.
+      model_sweeps:
+        - sweep: zipf_verify
+          quantization_modes: [bfloat16]
+          parallel_sizes: [[1, 1], [2, 1]]  # [tp, ep]
     # Routed experts NVFP4; MTP experts FP8_BLOCK_SCALES (hf_quant_config.json
     # quantized_layers mtp.layers.0.mlp.experts).
     - model_path: nvidia/Qwen3.8-Flash-Next-NVFP4
@@ -81,12 +95,17 @@ model_case_values:
         nvfp4: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
         fp8_block: {100: flashinfer_trtllm, 103: flashinfer_trtllm}
       quantization_modes: [nvfp4, fp8_block]
-      # The Blackwell cells serve this checkpoint; its MTP experts (fp8_block)
-      # keep the shared grid's power-law routing.
+      # The Blackwell cells run NVFP4 routed experts at TP1, TP2 and TP4/EP4.
+      # B300 and GB300 serve this checkpoint; its FP8 block MTP experts at
+      # TP1 and TP4/EP4. The FP8 checkpoint's row times the same fp8_block
+      # moe_ep 4 key, and the plan keeps that case under its first owner.
       model_sweeps:
         - sweep: zipf_verify
           quantization_modes: [nvfp4]
           parallel_sizes: [[1, 1], [2, 1], [1, 4]]  # [tp, ep]
+        - sweep: zipf_verify
+          quantization_modes: [fp8_block]
+          parallel_sizes: [[1, 1], [1, 4]]  # [tp, ep]
   gemm:
     # Exact widths absent from the base feature grid (32 .. 65536): the scalar
     # shared-expert gate (hidden -> 1), GDN in_proj_ba (2 * num_v_heads / tp for
