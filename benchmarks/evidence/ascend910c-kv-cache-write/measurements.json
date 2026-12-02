@@ -1,0 +1,843 @@
+{
+  "cases": [
+    {
+      "case": "calibration-small",
+      "destination_rows": 131712,
+      "update_rows": 49152,
+      "kv_heads_per_rank": 1,
+      "head_dim": 128,
+      "input_data_types": [
+        "DT_BF16;INT64;DT_BF16"
+      ],
+      "rank_total_median_ms": 107.1423965,
+      "ranks": [
+        {
+          "calls": 188,
+          "duration_us": 107639.889,
+          "source_sha256": "0b4268dbe2c08b11dada980059df7f833ee4820d936d9a18d0efe5c125e8b9fc"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107712.485,
+          "source_sha256": "500b2342e0f564440343b8ba27083178ebd6841f6211e20955e6e7f122ba450d"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107164.427,
+          "source_sha256": "315c08bb1f0dd422081ed31a7c66af1b17fa64cb88d92c3cdfc0b5ae092edc5d"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107113.212,
+          "source_sha256": "ef4831f351f3e44ff317f8b2cbdbd48f85749532a4f435c81352f7731cdd61fd"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107542.872,
+          "source_sha256": "fc71606720a9c0d13be0fe95d1dd9dc57561f951d0be5ec791e6de74217aeb60"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107116.898,
+          "source_sha256": "b39aa8dc8b4be6ee03fc031e93ecfbc5edfa25ad3ffc3d26d40ec7912b77762a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107006.945,
+          "source_sha256": "22f3f5cb1a929666f1d074a8f1eecf2b62a682522047f9c90214d9a9716184de"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107110.0,
+          "source_sha256": "fc5b4ab130842278271c4bd67c925f043718a0723c4343b5dd18624a225bc9cc"
+        },
+        {
+          "calls": 188,
+          "duration_us": 106983.06,
+          "source_sha256": "1bdda049ca3a31bd398c610da8a9185fd95b8829c380eb32ecd0f909f1b070f1"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107126.615,
+          "source_sha256": "e71f599fa1e1288fd2f2c13f0bb1b036fe3d2bfaea23923121439d0c79020da3"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107142.4,
+          "source_sha256": "f6cbea65b8f1addd87b6e9b62555fcb35778af068669a1d6402a47d2e93a16cb"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107130.076,
+          "source_sha256": "048272feb840b9e326d1106aab5130f9385be0a3a69735abbae793ba7e0e7203"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107575.48,
+          "source_sha256": "f54a87db9f7370fc7c05fd563649994cb45783851ca63438e586b52bec55265a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107771.085,
+          "source_sha256": "c187f446669004b81a1eb87de37288c5f392311c55bb1df69f359b37988a4d88"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107175.66,
+          "source_sha256": "35ebfa94b6acac52591a3a865784c3d41b137031f3813da4181ba8222a8bf512"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107132.862,
+          "source_sha256": "9c137d1d9c424d7f88a90b6b276ff6c5893159aa1eda102b247b454799f0e153"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107078.478,
+          "source_sha256": "fdd09e7ab5ff80e30ebb782e96f2b9a473d837076972fc1c4b586c8765075e44"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107613.793,
+          "source_sha256": "96e057cd86827499e4c2addf7756b931ce37242a1e8989ecf676afae5903bc5a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107486.407,
+          "source_sha256": "8607c4a1d0f27aa11f2606fdf4d2501305feb5d67893cb58f68954b37ec05e81"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107542.86,
+          "source_sha256": "ea2bc8e841e1423462c5cc70232696ae3c95db344a93e22a3a2be73495369556"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107129.522,
+          "source_sha256": "caf7606cddba35921d275e0bb9083ce0cec1d532a9a9990e94c01667ecd45f53"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107130.657,
+          "source_sha256": "037cb30e389966199b92faf39c21a77633720308bf3835dd903f9a217dbcbb81"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107175.66,
+          "source_sha256": "6fca9c74378628ab9321178962c33af916cf088a445bb81a15fd727271a18d2a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107107.5,
+          "source_sha256": "3ea874433d8699cc31a6a98de6e5745649bb8de9d0c18eb80864f3b16ba0b045"
+        },
+        {
+          "calls": 188,
+          "duration_us": 106999.858,
+          "source_sha256": "f6b85bca6688a26016decf3ce29e372303f2a81e6c9b57ec405a0df3e90a3efd"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107149.695,
+          "source_sha256": "08d88c305ec222d37fbf3ae5c639bf47b216f8d5dfa440b186324fd2fadcfd3a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 106959.781,
+          "source_sha256": "d2985935dc2d20249bde0a7c33ef4b7d90ec4a82a6b6e0171f29f6e4e1441b6b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107175.296,
+          "source_sha256": "109ff1848bda59b06974bbe231f40239c1280529e0beee09eac1ea478152a04d"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107628.811,
+          "source_sha256": "c384b9da93b045af5f98977b045f2243b9acb046d1138557d101f044ee01d3f0"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107128.936,
+          "source_sha256": "a407ca95059e196248f79d9d026a58b34f72de1c02fb887eae91c5a3dc78f0b4"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107150.831,
+          "source_sha256": "3d3a654ea6e6c4d13d0a7ca94e99e6b34a578cf38c7ff68dc2b067532ff99be9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 107142.393,
+          "source_sha256": "ba2b1f49708ef6aeacc516efb5aacc387c512a41b8b63b3bc75c28912268b1c7"
+        }
+      ]
+    },
+    {
+      "case": "calibration-large",
+      "destination_rows": 526464,
+      "update_rows": 49152,
+      "kv_heads_per_rank": 1,
+      "head_dim": 128,
+      "input_data_types": [
+        "DT_BF16;INT64;DT_BF16"
+      ],
+      "rank_total_median_ms": 405.26080099999996,
+      "ranks": [
+        {
+          "calls": 188,
+          "duration_us": 405260.859,
+          "source_sha256": "c4dd80bec00f16d6d1ab193ceeb84eec4a42fa5f08f3de416e5d0f9200dde801"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405303.88,
+          "source_sha256": "32dbd946e807cfcbc5e50a5de2eb81a30ae3b9e751b825506b17cabce449f3cd"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404939.14,
+          "source_sha256": "916f90cc7986bd38a659cd0dec30cf550e01d408e4520a4671df37a2b685e7d9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405281.06,
+          "source_sha256": "5805a68024e655fd59cb5ec0f90c87e15382b32511661dd561280885193ae5f9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405312.921,
+          "source_sha256": "7421cfe1b7e8dd1b846fc476163cb911dbd679465980b16cb5525d3a8f1f7c65"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405392.34,
+          "source_sha256": "38b2914af476ae16d56aebcfb3e4b29c51ca7bac81b2261245066c88c8c4ea09"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406387.459,
+          "source_sha256": "f3b50fd4d330982c9557d9208231ee94ead39e89a46e2cb9eb4fd4dd2ca3515a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405260.743,
+          "source_sha256": "34d6d44e27174944e600632835d4a3038e35f2e3e233be90d7ac792725cad693"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404910.504,
+          "source_sha256": "2f2bbd5dac9f94c4874400c2fb74da5d00a612885a0c805509eea7352cd880af"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406080.32,
+          "source_sha256": "72b2169e29b0830ca1676b9432f1ce24f1bf7e32b977db198a69047fdb2f91df"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405163.807,
+          "source_sha256": "a817b44a8758058a18ee409726874b627ee840eb89def2889c4242f2cda3d0c4"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406603.796,
+          "source_sha256": "85e8587f7b3f34897c4ea95a6b1803e749c1a6ff6bb87b6dfe06cb8d62e95d2c"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406088.3,
+          "source_sha256": "7eede47d1e6046640348e9dadb6486907d5c47d1ea2413ed0fea4cad4dc72ea1"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404876.314,
+          "source_sha256": "10202d2ec5494b38b26f345b15f7c7a9d38f3c851d4e34e712184316152d932e"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404511.365,
+          "source_sha256": "e159761728e13841bb069068c93da3bf086fa424e98ac49633e079c149355804"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405206.729,
+          "source_sha256": "95a5e536bd5bca694f44816ac1f9ac944bc6b7bb465fbc7d6cecc54c6ba84fb8"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404872.993,
+          "source_sha256": "920cf537750421543200bbbc2c8f7ece9798a370d9ddca412ebc61dd50039c53"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406619.42,
+          "source_sha256": "f23b37f97257666fde75ccaa01061f63ab801d920d70576936d4dd86d714c1ed"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405244.665,
+          "source_sha256": "00c84cbbe29fe5dfd6a24101cef6bf8469d0419d6aed7354569090270f97db0d"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405073.313,
+          "source_sha256": "576ef3712e4499f2bd369282a27a6f490e8215b999afea3c7b69270460953cd7"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404821.4,
+          "source_sha256": "e2dea8c277f4930fa9aaebf5127442e5a86e17f27e96acfcc36e3a0e634e62b4"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405214.163,
+          "source_sha256": "4c646f93de7c4db4174bc3164b52d2d81ed6f56b1ad9a2f5dae0bb58c414d22a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405100.221,
+          "source_sha256": "7f272d4ba34188e2e5246469b8833edd4bb101b675a781ee8c6d6992ed3f4a34"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405058.36,
+          "source_sha256": "6bf9d66097637ec30383d9f0eb2b574c5729fe637d02a67c55bac03e447358b6"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405305.605,
+          "source_sha256": "77914dc092de757defedb3e01d82b88fa340e55c6b74d778b82890c41d8dd800"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405437.094,
+          "source_sha256": "f407d51a091f52603401a7ed9e08c63d14a58cde612dfb33811ad041da5e0ab3"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406331.862,
+          "source_sha256": "753d865e9f825261ba37d5a7b9ab267565e320f1d309046d1fe57988e1f6c81b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404997.25,
+          "source_sha256": "ddebda22d7f8b4b448c929ac2e2dbe351943765ebc1b3a4161f74461fc6c4871"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404989.46,
+          "source_sha256": "c0db7de404d4c3831d2d3f4c67aefbd42e801f8f5a9796186d0d9ba8404d6593"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405129.242,
+          "source_sha256": "c7b2e03230ed849ade6ea233cd74dfbc84f5820fa59fff027b75cdc1c23c3b30"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405382.28,
+          "source_sha256": "ee06a2c0f0520ab62ab6d845b8fe2f00535bb67728e35825214258e5d3c79892"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405331.31,
+          "source_sha256": "aaaa21ce259bd539206a2a7669a3b7d073260f2711630673b12643e91b6f3066"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405566.391,
+          "source_sha256": "2313bf5c04c4daeede5e815819f9e116760aaaa50a56b5d047d2f07b03beb817"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406552.122,
+          "source_sha256": "a5496f1ae99b59c1907ed3881439845edac13d571462b8ea4010483a4ada0ef6"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405357.302,
+          "source_sha256": "20e6e9de2f5aa5bc901aef3830bd95b8c18bc11e189f3198dede89663ebb19a7"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405235.177,
+          "source_sha256": "0f4ec5b57fe972d45902db7c5076c724a0fc5b750c9d0ca460c0a05c940dc986"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405551.695,
+          "source_sha256": "ffad504086a04f5e12cf44dff1380a02d6a7ac44cf707d9b0b983fb3b5babf9b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405328.117,
+          "source_sha256": "6c5bfc9271dceac17509c5ef9aefbdce668164cd7aca0367357b54253376745b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404828.671,
+          "source_sha256": "dc6e883547fc9c35db27ccfcaf656679d5e5837f0604dd6a4dbc5550bf4d95be"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405286.077,
+          "source_sha256": "f05632d002d131d51e51ee02a9bc80768ee17b8aa993b0502e8323faf4e57377"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404844.568,
+          "source_sha256": "7c5d13797cd1d39d5e4ab631e557a1a30d1d98e3f30e500e646e965ad9922560"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405402.541,
+          "source_sha256": "190f9a043d70885871071d1f9779c41696202c62286acb58cdb9f73a8a594c2b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405004.125,
+          "source_sha256": "39227892ebcdbd3db3c1014610d310e30d30057141347ec1387936a2ff21a73a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405315.731,
+          "source_sha256": "76f25ed4f70f33fc99c31022377967c869b02b1a91119e03fb0cf977c5abb835"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405650.16,
+          "source_sha256": "e225d2b35d12e2da072bac1064c422c78b289c428696c22e45a8a954a46b41e0"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405493.1,
+          "source_sha256": "05b5957868e3d844eef7417d35727208d91988158b1b43c1451c14fea857c25c"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404871.62,
+          "source_sha256": "8c288f6b330eb5e6cb3675e8a702a304cfc3928b082aa7915d28b9bfbf996701"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405174.121,
+          "source_sha256": "56505ac91ac8c34a5acac7f4f69fa2a64679c76dc9a916c65c6ff5f5da68fbdb"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404978.687,
+          "source_sha256": "bb02aae57b347438df6a15105d3e1af93aa0084882f7d4aa96800c7f5b486b1e"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405992.092,
+          "source_sha256": "1045312902d88ffd8ef03e3d3210b9dc9500ac7bbcd312334d535dd1390e9b3a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406258.842,
+          "source_sha256": "272b3d1b806234162dd63697b7fd1cb5ae7aa964f87f659e78d2e097ebd05206"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405612.342,
+          "source_sha256": "e4ee9911801bcf4575f73820c38332300f62c44fd9845e9a9e05bf02a3bd9eb5"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405191.766,
+          "source_sha256": "95797c5708390c68051141131153d388f6f5e589ec69823f5234292324dfe400"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405461.517,
+          "source_sha256": "c2a882cbcb4609607ae04a92a45e1a01e2f9c9e243bebd7ef7c18b3f64c348f2"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405120.4,
+          "source_sha256": "8c2371ef8dafaa3d0300164f6a03a53201f92891f5c5db2de25ee0e0beeef4b8"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405323.176,
+          "source_sha256": "4aeca710dc699ef7a2f0baa16f171d05fc26c20a0703ce2102ce6776f958c732"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405183.664,
+          "source_sha256": "397edd6d451e3fb134a42101f184a8a9d87e0a9f2778fe99f983f5d5f905d7de"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404948.876,
+          "source_sha256": "a3cc7adec21e2764811011fb1e120ff183e4acd9bdcfe43dd4316b1cee088ab6"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405119.883,
+          "source_sha256": "2261ebbb574ee0249a7881780e13f6e43d5bf34d2be53ef88f6e91152d47c978"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405234.549,
+          "source_sha256": "60d731b372862d5b051da775e7b6dbe4fafb235aed115fdff2493b676b5b2479"
+        },
+        {
+          "calls": 188,
+          "duration_us": 406237.059,
+          "source_sha256": "0da5472216fcfbfa8b2cf8b45a2c6c95dbbf6742425f0286fc6ca0c2eceaf109"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405108.1,
+          "source_sha256": "e0c7f61dbb0fb51700a77cdff640bc4d479dcddd325b732e5d93307f6c881e12"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405147.469,
+          "source_sha256": "1540a2ffab78950d62c742d61f82f7c5d007614a186eead56a9c71f3ed90eb58"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405288.659,
+          "source_sha256": "baf3684cf7707fc794f75802b4d75a507bfb5c0dfa375cf89b5173285eb1ae47"
+        }
+      ]
+    },
+    {
+      "case": "verification-large",
+      "destination_rows": 526464,
+      "update_rows": 49152,
+      "kv_heads_per_rank": 1,
+      "head_dim": 128,
+      "input_data_types": [
+        "DT_BF16;INT64;DT_BF16"
+      ],
+      "rank_total_median_ms": 404.6757105,
+      "ranks": [
+        {
+          "calls": 188,
+          "duration_us": 404387.412,
+          "source_sha256": "8b4783cb4d57951c2e39d23e49e385adfab48046a678ca4c6654b899ea76d606"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405490.388,
+          "source_sha256": "ec14037c7f09c59c92fd9cbbe2deb57729423d17761289baa574436327a2e06d"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404306.0,
+          "source_sha256": "88c0bdbfbdd9db5e5ade523806bc7103eb952ac05ff14fbbc1be6ef6b0d0908a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404622.332,
+          "source_sha256": "f2510ac64c673689c3a443448997c460b6bb1404065b6ec5029229517731af2b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404684.431,
+          "source_sha256": "d087db1beffbe8505f3fc4dadea009741e36d2b9eb898dba4b3b17a9f46059f9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404682.447,
+          "source_sha256": "c1d4cf5010711ec209d86c6357b3674eef620a66b0b0cc2c0af0bfb4f7386e66"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404603.201,
+          "source_sha256": "49de1e0886b4a5b5ed12bf04473f056d18107c91f4250845cfa350f3aa63947a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404432.284,
+          "source_sha256": "93468846dc23499587469b135a7e322fea727f49545200a33763ed36bf52be8b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404259.239,
+          "source_sha256": "f70d5c8d0f36b981ce46188680bcbac7ec8ea4cf0be9e1a962e5ca7e3dd879c7"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404356.835,
+          "source_sha256": "a46f1dae731ae5baa638b554ac48cf4811fd5422701bc1809f3c1e90763232ff"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404579.072,
+          "source_sha256": "122620e429d377d1828090c1698ddf3a4e43b69712e5b071f71907404f71268c"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404578.898,
+          "source_sha256": "9ad642e2475666cca77256880db1caa0d5124b6375f9554a172c9b3d317cc364"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404896.146,
+          "source_sha256": "e28e6c904e8df565d5ecf08e66c1db722f383017fd67cb55ce822e68375bb861"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404714.393,
+          "source_sha256": "45068ca34712f7013f0bdf1a774a974c889c15df7dc6b5106b4113bf9ae88137"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404569.459,
+          "source_sha256": "979fbba90b27a9ec3976f56222451795a75ba6ac54182e4e3145091e472e4f83"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404862.555,
+          "source_sha256": "2e06f2502b770b217c909eebbfba47e7c7b5512030693ab0ed9eefc85b29b374"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405034.873,
+          "source_sha256": "ebc7cf97f2a6f7f00f9176df7d83b5492c92ebec6132bd16af533a156bb80811"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404716.061,
+          "source_sha256": "940efd12f0f7572e1f08186fdedab11be98b9d29bee2cf74781c07c6cd5354d9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405140.607,
+          "source_sha256": "54cacc66529f0a8528a046e16705aced57071138644c386b90b56001c848c3d9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404818.537,
+          "source_sha256": "fc05e0bfc86f83a837edcefede5c2024e4a8577d3e740868872abbc1ae5b7984"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404585.176,
+          "source_sha256": "a5bdb7ded78c23c93680732ba125d47094913c91b726d48a44abc14d8f2148d1"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404637.518,
+          "source_sha256": "2ea33fde1af4d1f253ee825f8790a68046075f9d9fbb0b8e21294ce7fe9cee42"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404476.18,
+          "source_sha256": "6d0ec79abbdd4d620130d4b7fb9882b9b0fdc1308e70a6728d8fe873f463beed"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404641.812,
+          "source_sha256": "3389d3c284766d05e6956b61f316708705a2adda262030c039b928411f778b64"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404709.855,
+          "source_sha256": "1d6fc95f9cb778fb80928b8d4bd4e5d961f3c29ac7c261e6885eb52ec467679b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404532.207,
+          "source_sha256": "e4d2ab1cb08027be4458b1a70f3c7f3a2b26a298ccc963eb197ab550ba56b1ad"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404349.084,
+          "source_sha256": "4d740d569c1566a43192fdf975f405026eaf4fa013046ee72720546f657e8c7f"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404357.503,
+          "source_sha256": "b61365f41cafff7c0245c2ae66a4fc2e33783434cf1ec8b93e822ae45385cb7f"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404730.395,
+          "source_sha256": "c1b548626e8816fbb5675abcc4808ec5cde84a230bd036c8808a8da75c108949"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404564.438,
+          "source_sha256": "4c818fefb50055183e85ec7d46f834028d5dc033e6d77550dd974574a91e7736"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405399.72,
+          "source_sha256": "993298559142694e5a26868c0bb34057683c860ca7470d1c133e9bd539172d34"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404378.843,
+          "source_sha256": "ed900327908c5d547d804331bef0e83d22ff53b3222c10ae31b3d37ff07e83d2"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405458.179,
+          "source_sha256": "5a69ee5b71ef83062e7dcd41dd9459dcb6312af094cb4b0bb2d2d18b245ea7d3"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404340.04,
+          "source_sha256": "08db84820ec483ebc27575ad0e4c605465d63146fc6e2decd5b1ba7f3bc58db7"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405507.017,
+          "source_sha256": "e23f9e920f871e6655500604f127e56527cadf44337cc308b4c55c50faf6d4cd"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404323.42,
+          "source_sha256": "88c408b506713524754756fb2f9c610593119029581cd88a4d17d8baee9cb249"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404806.638,
+          "source_sha256": "f5a23fd514b27fb803ec2fb962c77acfae544f9be8ebcfe9a711acb61b5b1af9"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405665.117,
+          "source_sha256": "17b854093a143b7c702c2e6eadb586684978d84a4df4c0197d5bcb90a418ff5a"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404700.408,
+          "source_sha256": "8e8d186eeb8d4977c6f95ec0f7df09681eefdcbf60ea7dbd437aeead856ade1e"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405103.883,
+          "source_sha256": "8cff20b51dc22c04a4c80cfacf7583fc58e2028e6d36d1aa2e7905ecffb646f8"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404347.821,
+          "source_sha256": "99dafea0b3f35b22cadea0237d079dbbe13c649d8145707ffda47c489feaf886"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404463.739,
+          "source_sha256": "c4ca17b35d1e09ea1ccc1750fc5b976c2a57f3b864094a142c0e3b933459dab1"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404717.206,
+          "source_sha256": "66514386d72c7995f5108469dd2f63d2465f8c93ffdcd2d8fcf1aab3059275fe"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405191.237,
+          "source_sha256": "d74f1cb4aad131c3cafa417e84e1315f44627f9f392714a46286bfdc468ca706"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404848.63,
+          "source_sha256": "41331c344fe955d511780a756f180d6a89476a1d5d2862a17fb74f46577ac176"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404302.449,
+          "source_sha256": "bb55d8f7cefdcb1388e9d8ac4a167fd7ed5a7bc6c3df2c7ac6e5736ecbb65328"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404307.762,
+          "source_sha256": "47fc04bec02bf5de73de3e980e47fa01f657224b6cc5171e0e939f1fb05cd12b"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404668.974,
+          "source_sha256": "a7f079626be847132584533acfe2b346b871a555efb5f21f737017dadd423988"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404647.656,
+          "source_sha256": "b567f54c3c948c69af8ca5c65c4a8c19ddac68fca5b85e5ebb2f4e78f46be8c0"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404817.975,
+          "source_sha256": "a0932c241d9559e26d3ddd7996564af18da6a02683642cb262e99f978ecb5aed"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404611.168,
+          "source_sha256": "b14e99ea892e35839e8cbc950657a0640cee2e60098f9558b08b259eba95034e"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404463.901,
+          "source_sha256": "3df52110bcd307632f7163bd48b0c2e05c3c0ad168feeaa99eeef8d12895feb1"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404450.14,
+          "source_sha256": "afe65a182cdb5cbac3002c9e72ec8bcc9a5908c178bc6e2ed8ee6d6c6e12f36e"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404685.919,
+          "source_sha256": "474aef41b5473438204d3c24a1d8939f4d5aee5fcf2299d5a2ca4fde4e028ad8"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404579.267,
+          "source_sha256": "eef98432a322bd0fbf514084aac6b397a61051baee0b0554d0ae597c33e2d063"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404755.475,
+          "source_sha256": "0f7d289bbe264bbbc653c7f7af38653e1a041a3c95e0d509c32e2c251faf19ce"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404805.106,
+          "source_sha256": "3fa47678699b6f92e0a51db84b5988ccd90c1140d125cb89a54fff4bd0882a64"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405046.582,
+          "source_sha256": "0519e94c356e8d47220a8457c017f879dcd4e2d46c63923c451b067f3d153935"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405305.96,
+          "source_sha256": "e1aae18cc81b32212d8201641d6d6df6a6b86dd7618a1b2f2f9b97a97aac6bb7"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404697.832,
+          "source_sha256": "d9fa94b46e48635b6edee27358cc2b0333e7e54bffcc07bc9ec27600bce84428"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404292.42,
+          "source_sha256": "f102d8332f6efebbf47f314ace169cae8b37eb8b97ec25102336e36db0d4f55d"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404695.595,
+          "source_sha256": "ca3aaae175cf375d777c91d1f2d7056ce4d2f2111ceedbd3cf61daa4e8733dcb"
+        },
+        {
+          "calls": 188,
+          "duration_us": 404698.377,
+          "source_sha256": "09ba380751b3b34a4f098320dec763512f2601adc640b44dcdd7975515e9a1ca"
+        },
+        {
+          "calls": 188,
+          "duration_us": 405328.887,
+          "source_sha256": "9fd2d76da9958c976311373fc4e1730dda2229aa38fc338a2a0187bdc906d7a1"
+        }
+      ]
+    }
+  ]
+}
