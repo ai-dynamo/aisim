@@ -707,25 +707,34 @@ const PREFILL_LONG_TOKENS: u32 = 128;
 /// `benchmarks/evidence/qwen38-prefill-host-floor/recompute.py` from the
 /// per-shape table there (a unit test keeps the two equal). Launches: CUDA
 /// launch API calls per single-request prefill forward in nsys (exactly
-/// constant within a shape). Host us per launch: the FPM wall (FPM device
-/// timer, SGLang v0.5.23 release image, AgentX-free idle server) divided by the
-/// launch count, median over the cell's single-request host-bound shapes (32,
-/// 128 and 512 tokens; host-bound: GPU busy under half the forward in at least
-/// half of its nsys forwards). Single-request because serving prefills are
-/// 92 % single-request (AgentX seed 7 at aisim 52f362128, 12,768 prefill
-/// forwards: 1 request 92.2 %, 2 6.8 %, 3 0.8 %, 4 0.2 %). B300 TP4/EP4 has no
-/// such shape (rank 0 waits in collectives, so its GPU is busy on every
-/// shape) and takes the median over all nine shapes instead. B200 TP2 rests on
-/// two shapes, 25.7 and 24.3 us at 32 and 128 tokens, whose walls of 42.0 and
-/// 44.2 ms sit 2.9 % above and 2.6 % below this floor (`(W - H) / H`); the
-/// 32-token one is bimodal. A two-request forward there makes about 105 fewer
-/// launches; the single-request count is kept. H200 rests on one shape per cell
-/// (128 tokens) whose GPU is busy for 0.49 of the wall, so both values are
-/// upper bounds; its launches and wall cover the target extend only. Jobs: B200
-/// TP1 3113698, TP2 3117086; B300 TP1 1766473, TP4/EP4 1766474; GB300 TP1
-/// 2501126, TP4/EP4 2501128; H200 TP2/EP2 6712269, TP4/EP4 6712278.
+/// constant within a shape). Host us per launch: the FPM wall (the `extend`
+/// device timer over the target extend and the draft prefill, SGLang v0.5.23
+/// release image, AgentX-free idle server) divided by the launch count, median
+/// over the cell's single-request host-bound shapes (32, 128 and 512 tokens;
+/// host-bound: GPU busy under half the forward in at least half of its nsys
+/// forwards). Single-request because serving prefills are 92 % single-request
+/// (AgentX seed 7, 18 points: 91.9 % of 12,308 prefill forwards,
+/// `count_request_mix.py` there). B300 TP4/EP4 has no such shape (rank 0 waits
+/// in collectives, so its GPU is busy on every shape) and takes the median over
+/// all nine shapes instead. A two-request B200 TP2 forward makes about 105
+/// fewer launches; the single-request count is kept. H200 rests on one shape
+/// per cell (128 tokens) whose GPU is busy for 0.49 of the wall, so both values
+/// are upper bounds; its launch count covers the target extend only, so its
+/// value is the wall per target-extend launch (neutral for `H`, which equals
+/// the wall at the measured shape). Jobs: B200 TP1 3113698, TP2 3117086; B300
+/// TP1 1766473, TP4/EP4 1766474; GB300 TP1 2501126, TP4/EP4 2501128; H200
+/// TP2/EP2 6712269, TP4/EP4 6712278.
 const PREFILL_LAUNCH_COST: [(&str, u32, u32, u32, u32, f64); 8] = [
     ("b200_sxm", 1, 1, 1511, 1695, 20.4),
+    // B200 TP2 rests on its 32- and 128-token single-request shapes (25.7 and
+    // 24.3 us; walls 42.0 ms, bimodal, and 44.2 ms against floors of 40.8 and
+    // 45.4 ms). Its 512-token shape is not host-bound and measures 38.9 ms on
+    // the idle server; its 45.4 ms floor is 16.6 % above that. Seed-7 serving
+    // prefill bias at 22.7 / 25.0 / 24.3 us: < 128 tokens -22.6 / -14.7 /
+    // -17.1 %, 128-1k -9.4 / -2.0 / -4.2 %, >= 1k -3.4 / -1.7 / -2.0 %
+    // (n 9 / 176 / 505).
+    // Kept: admitting that shape would change the host-bound flag of every
+    // TP>1 cell to fix one shape.
     ("b200_sxm", 2, 1, 1632, 1816, 25.0),
     ("b300_sxm", 1, 1, 1575, 1759, 23.8),
     ("b300_sxm", 4, 4, 1660, 1844, 26.7),
