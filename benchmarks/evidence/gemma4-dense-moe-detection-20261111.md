@@ -12,8 +12,8 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `a8addf89f`, the review-round commit on top of the
-rebase of this branch onto `origin/main` `cb1273334`. It contains the
+The current code head is `34a25fd79`, the review-round commit on top of the
+rebase of this branch onto `origin/main` `b9224d6bf`. It contains the
 omitted-MoE-pair rejection, the single-dimension fallback resolution, the
 pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
 described below, plus the capacity-path fixes recorded under
@@ -51,8 +51,8 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `a8addf89f`, the review-round commit on the rebase of
-this branch directly onto `origin/main` `cb1273334`; no merge commit remains.
+The current code head is `34a25fd79`, the review-round commit on the rebase of
+this branch directly onto `origin/main` `b9224d6bf`; no merge commit remains.
 The pre-rebase history included three merges of `main` (`24d06d418`,
 `1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
 those SHAs are historical labels as described at the top of this document. The
@@ -73,8 +73,8 @@ branch's workflow edit remains the single `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1`
 line. Main's moves to the pinned op-latency dataset (#857) and human commit
 authorship (#1008) are now part of the rebase base.
 
-Relative to `main` at `cb1273334` the branch changes 38 files
-(`git diff --name-only cb1273334 HEAD | wc -l`, this document included). The
+Relative to `main` at `b9224d6bf` the branch changes 39 files
+(`git diff --name-only b9224d6bf HEAD | wc -l`, this document included). The
 rebase reapplied the branch hunks on top of main's current contents in every
 file, including `crates/core/src/perfmodel/fpm/model.rs` and
 `python/aisim/src/aisim_core/sdk/memory/kv_cache.py`, so no merge commit or
@@ -292,7 +292,7 @@ count is routed (`test_raw_routed_probe_applies_the_gpt_oss_expert_default`,
 `test_estimate_kv_cache_rejects_an_omitted_pair_for_a_gpt_oss_wrapper`). Both
 capacity pages now state the dense Gemma 4 `moe_ep_size` exception.
 
-`a8addf89f` closes the parser gap for the other direction. A checkpoint that
+`34a25fd79` closes the parser gap for the other direction. A checkpoint that
 sets `text_config.enable_moe_block` to true but omits both expert counts used
 to normalize to `0` and classify dense, so the routed expert work it declares
 was priced away without an error. The parser now rejects that shape before the
@@ -305,8 +305,8 @@ consistency diagnostics.
 
 ### Verification at the current head
 
-Local runs at `a8addf89f`, after rebasing the branch onto `origin/main`
-`cb1273334`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
+Local runs at `34a25fd79`, after rebasing the branch onto `origin/main`
+`b9224d6bf`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
 `aisim/_runtime.abi3.so` was put on `PYTHONPATH`, so the interpreter and
@@ -363,7 +363,7 @@ The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
 because main added tests during the rebase. The pytest total is above the 1,999
 recorded at `0f061a6c2` because these commits add twenty-one tests and one
 routed parametrization and the rebase brought main's newer tests. These are
-local results. The only commit after `a8addf89f` updates this document. **No
+local results. The only commit after `34a25fd79` updates this document. **No
 Full CI run exists for this branch**; admission remains with the
 maintainer.
 
