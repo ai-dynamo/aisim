@@ -97,6 +97,13 @@ def _require_forward_pass_profile_memory(config: dict) -> None:
     deployment.require_resources().require_memory()
 
 
+def _op_attention_backend(backend: str, attention_backend: str | None) -> str | None:
+    """Return the SDK op backend for an engine or recorded deployment."""
+    if backend == "vllm" and attention_backend == "FLASHINFER_MLA":
+        return "flashinfer"
+    return attention_backend
+
+
 def _quantization_from_engine_config(config_json: str) -> dict[str, str]:
     """Restore exact profile modes after checking the native wire dtypes.
 
@@ -151,7 +158,9 @@ def _quantization_from_engine_config(config_json: str) -> dict[str, str]:
             f"profile comm_quant_mode={modes['comm_quant_mode']!r}"
         )
     supplied_attention = config["extra"].get("attention_backend")
-    if supplied_attention is not None and supplied_attention != modes["attention_backend"]:
+    if supplied_attention is not None and _op_attention_backend(
+        config["backend"], supplied_attention
+    ) != _op_attention_backend(config["backend"], modes["attention_backend"]):
         raise ValueError(
             f"FPM profile identity conflict: attention_backend={supplied_attention!r}, "
             f"profile attention_backend={modes['attention_backend']!r}"

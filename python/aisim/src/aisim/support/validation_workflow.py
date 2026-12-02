@@ -278,7 +278,11 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
 
 def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list[dict[str, Any]]:
     """Reuse full canonical native records, not the bounded repeatability subset."""
-    from collector.fpm_forward.native_artifact import select_native_measurements, validate_native_collection
+    from collector.fpm_forward.native_artifact import (
+        plan_is_moe,
+        select_native_measurements,
+        validate_native_collection,
+    )
 
     evidence = []
     cells = {cell["cell_id"]: cell for cell in frozen["cells"]}
@@ -289,6 +293,8 @@ def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list
             campaign / "cells" / cell.cell_id / "raw",
             expected_plan_sha256=plan.sha256,
             expected_attempt_id=source["source_attempt_id"],
+            expected_backend=plan.backend,
+            expected_moe=plan_is_moe(plan),
         )
         evidence.append(
             {

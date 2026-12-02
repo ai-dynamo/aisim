@@ -54,6 +54,13 @@ Per request at **one lane**, where nothing queues in front of the engine:
 
 - Gate each run: at least 30 matched requests and R² of at least 0.8. Report runs that fail; do
   not average them in.
+- An agent lane can have several requests in flight (subagents run beside the main chain). The script
+  drops a request that overlaps another one and reports `overlapping_dropped`: its time outside the
+  engine includes waiting behind the other request. On a Qwen3.8 one-lane AgentX capture about 40 % of
+  the requests overlapped, and keeping them gave R² near 0 (a few waits of seconds dominate the fit) where
+  the isolated requests gave R² 0.84 and 0.97. `--keep-overlapping` restores the old behaviour. The test
+  compares each request's whole start-to-end interval; a record without `request_end_ns` cannot be shown
+  to be alone, so it is dropped too (counted in `overlapping_dropped`).
 
 ## Result
 

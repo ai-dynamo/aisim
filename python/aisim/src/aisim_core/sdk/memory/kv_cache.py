@@ -1866,13 +1866,28 @@ class NaiveKVCacheEstimator:
         system: str | None = None,
         systems_paths: str | list[str] | None = None,
         checkpoint_dir: Path | None = None,
+        include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
         """Build directly from an already-loaded HF ``config.json`` dictionary.
 
         Callers can include ``hf_quant_config`` and a local ``checkpoint_dir``
         to retain sidecar/path-based evidence without loading vision metadata.
+        ``include_vision=False`` is for token-only geometry; whole-rank memory
+        sizing keeps the full processor validation enabled.
         """
-        backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
+        # Match from_model_path: registered, release-independent geometry does
+        # not need a timing catalog merely because a deployment names a GPU.
+        key = decoder_config_key(hf_config)
+        decoder = hf_config.get(key, hf_config)
+        names = hf_config.get("architectures")
+        architecture = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else None
+        gemma4 = isinstance(decoder, dict) and (
+            architecture == "Gemma4ForConditionalGeneration" or decoder.get("model_type") == "gemma4_text"
+        )
+        fallback = isinstance(decoder, dict) and architecture not in ARCHITECTURE_TO_MODEL_FAMILY
+        gemma_release = backend in ("sglang", "vllm") and gemma4 and gemma4_cache_requires_release(decoder, backend)
+        if gemma_release or (fallback and (key is not None or backend == "vllm")):
+            backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         estimator = cls._from_resolved_hf_config(
             hf_config,
             tp_size=tp_size,
@@ -1883,6 +1898,7 @@ class NaiveKVCacheEstimator:
             backend_version=backend_version,
             dtype_target=(system, systems_paths),
             checkpoint_dir=checkpoint_dir,
+            include_vision=include_vision,
         )
         if backend == "vllm" and estimator.architecture not in _VLLM_DENSE_DECODERS:
             check_gemma4_adapter_runtime(
@@ -1904,6 +1920,7 @@ class NaiveKVCacheEstimator:
         resolve_bare: bool = True,
         checkpoint_dir: Path | None = None,
         dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
+        include_vision: bool = True,
     ) -> NaiveKVCacheEstimator:
         architectures = hf_config.get("architectures") or ()
         if isinstance(architectures, str):
@@ -1921,7 +1938,8 @@ class NaiveKVCacheEstimator:
         ):
             raise ValueError(
                 "naive KV-cache estimation does not support Kimi K3/K3.1 token and recurrent-state pools; "
-                "use the native model with an explicit cache layout or qualified FPM resource geometry"
+                "use the native model with runtime state reservations and an explicit cache layout "
+                "or qualified FPM resource geometry"
             )
         if (
             backend == "vllm"
@@ -1943,12 +1961,7 @@ class NaiveKVCacheEstimator:
             architecture = "DeepseekV4ForCausalLM"
             hf_config = {**hf_config, "architectures": [architecture]}
         try:
-            # KV geometry reads Llama 4's decoder even when optional processor metadata is unavailable.
-            parsed = (
-                _parse_hf_config_json(hf_config, include_vision=False)
-                if architecture == "Llama4ForConditionalGeneration"
-                else _parse_hf_config_json(hf_config)
-            )
+            parsed = _parse_hf_config_json(hf_config, include_vision=include_vision)
         except Exception as error:
             if architecture in ARCHITECTURE_TO_MODEL_FAMILY:
                 raise ValueError(
@@ -2190,10 +2203,14 @@ class NaiveKVCacheEstimator:
                     "DeepSeek V4 compress_ratios must cover the decoder and optional MTP layers "
                     "with supported integer ratios and uncompressed MTP layers"
                 )
+        # Geometry unwraps registered text decoders; precision must read that
+        # same decoder, inheriting the wrapper's declaration only if absent.
+        effective = hf_config.get(MULTIMODAL_TEXT_CONFIG_KEY.get(architecture), hf_config)
+        precision = inherit_decoder_precision(hf_config, effective)[0] if effective is not hf_config else hf_config
         estimator = cls(
             cls._geometry(hf_config, parsed, backend, backend_version, tp_size),
             dtype_bytes=cls._dtype_bytes(
-                hf_config,
+                precision,
                 generic=parsed is None
                 and not (isinstance(model_type, str) and model_type in _SELECTED_DECODER_ARCHITECTURES),
             ),
@@ -2206,7 +2223,6 @@ class NaiveKVCacheEstimator:
         if architecture == "Llama4ForConditionalGeneration":
             estimator._wrapper_config = hf_config
             estimator._checkpoint_dir = checkpoint_dir
-        effective = hf_config.get(MULTIMODAL_TEXT_CONFIG_KEY.get(architecture), hf_config)
         if effective.get("model_type") == "deepseek_v41_text" or (
             effective.get("compress_ratios") is not None and "deepseek_v4" not in estimator.geometry
         ):
@@ -2846,6 +2862,40 @@ class NaiveKVCacheEstimator:
                 raise ValueError(f"vLLM {name} does not support sliding attention for only some layers")
         return window, num_swa, num_global
 
+    @staticmethod
+    def _recurrent_layout(types: Any) -> dict:
+        """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
+
+        ``full_attention_layer_ids`` lists the ``full_attention`` layers, the only ones that hold token-linear
+        K/V (SGLang sizes its pool over ``full_attention_layer_ids``, and vLLM gives each linear layer a
+        fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
+        layout is not a plain full/linear split.
+        """
+        if "linear_attention" not in types:
+            return {}
+        layout: dict[str, Any] = {"recurrent_cache": True}
+        if set(types) <= {"full_attention", "linear_attention"}:
+            layout["full_attention_layer_ids"] = tuple(i for i, kind in enumerate(types) if kind == "full_attention")
+        return layout
+
+    def _resident_full_attention_layers(self) -> int:
+        """Full-attention layers one pipeline stage holds. Stages are equal contiguous slices of the decoder.
+
+        Fails closed when the split is uneven or the stages hold different counts, as a per-rank rate then
+        depends on the stage (the same refusal as a selected decoder's uneven pipeline).
+        """
+        ids, layers = self.geometry["full_attention_layer_ids"], self.geometry["layers"]
+        if self.pp_size == 1:
+            return len(ids)
+        problem = "per-rank pipeline KV sizing requires the resident attention layers on each stage"
+        if layers % self.pp_size:
+            raise ValueError(problem)
+        width = layers // self.pp_size
+        counts = {sum(stage * width <= i < (stage + 1) * width for i in ids) for stage in range(self.pp_size)}
+        if len(counts) != 1:
+            raise ValueError(problem)
+        return counts.pop()
+
     @classmethod
     def _geometry(
         cls,
@@ -2907,7 +2957,7 @@ class NaiveKVCacheEstimator:
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
-                **({"recurrent_cache": True} if "linear_attention" in types else {}),
+                **cls._recurrent_layout(types),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
                 "swa_query_heads": swa_queries,
@@ -2962,7 +3012,7 @@ class NaiveKVCacheEstimator:
             )
         return {
             "layers": layers,
-            **({"recurrent_cache": True} if "linear_attention" in (hf_config.get("layer_types") or ()) else {}),
+            **cls._recurrent_layout(hf_config.get("layer_types") or ()),
             **({"swa_kv_heads": swa_heads, "swa_head_dim": swa_dim} if swa_heads or swa_dim else {}),
             "num_attention_heads": heads,
             "num_kv_heads": num_kv_heads or heads,
@@ -2995,6 +3045,11 @@ class NaiveKVCacheEstimator:
           remains BF16 when the latent is quantized.
         - Standard (GQA/MHA): ``2 * ceil(num_kv_heads / tp) * head_dim * layers *
           dtype_bytes``.
+
+        For a hybrid whose ``layer_types`` split into ``full_attention`` and
+        ``linear_attention`` layers, ``layers`` is the number of full-attention layers: the
+        linear layers keep per-request recurrent state, not token-linear K/V. With pipeline
+        parallelism it is the count on one stage; stages that differ are refused.
         """
         geom = self.geometry
         if self._selected_decoder is not None or self.architecture in ARCHITECTURE_TO_MODEL_FAMILY:
@@ -3026,6 +3081,13 @@ class NaiveKVCacheEstimator:
             return deepseek_v4_state_cache(geom["deepseek_v4"], indexer_cache_dtype="auto")["kv_bytes_per_token"]
         if not layers:
             return None
+        # Recurrent (linear-attention) layers keep per-request state, not token-linear K/V.
+        if geom.get("recurrent_cache"):
+            if "full_attention_layer_ids" not in geom:
+                return None  # Linear layers mixed with other layer kinds: no plain full/linear split to count.
+            kv_layers = self._resident_full_attention_layers()
+        else:
+            kv_layers = layers
 
         kv_lora = geom.get("kv_lora_rank")
         if kv_lora:
@@ -3033,13 +3095,13 @@ class NaiveKVCacheEstimator:
             if not qk_rope:
                 # MLA but latent width unclear -> fail closed (None; the caller raises).
                 return None
-            return int(layers) * (int(kv_lora) + int(qk_rope)) * self.dtype_bytes
+            return int(kv_layers) * (int(kv_lora) + int(qk_rope)) * self.dtype_bytes
 
         if not geom.get("num_kv_heads") or not geom.get("head_dim"):
             return None
         if (geom.get("swa_kv_heads") or geom.get("swa_head_dim")) and geom.get("num_swa_layers") is not None:
             return sum(self._attention_group_rates())
-        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(layers)
+        return self._kv_layer_bytes(geom["num_kv_heads"], geom["head_dim"]) * int(kv_layers)
 
     def _validate_attention_tp(self) -> None:
         geom = self.geometry
@@ -3554,6 +3616,9 @@ class NaiveKVCacheEstimator:
     def _require_scalar_capacity(self) -> None:
         if self._scalar_cache_problem:
             raise ValueError(self._scalar_cache_problem)
+        if self.geometry.get("recurrent_cache"):
+            # The marginal K/V rate stays available; a token capacity would also need the per-request state.
+            raise ValueError("capacity for recurrent layers requires runtime state reservations")
         if "deepseek_v4" in self.geometry:
             raise ValueError("DeepSeek V4 packed cache capacity requires runtime group allocations")
 
@@ -3609,11 +3674,8 @@ class NaiveKVCacheEstimator:
             and scheduler_backend not in (None, "vllm", "sglang")
         ):
             raise ValueError("pipeline capacity requires the resident weights on each stage, including embeddings")
-        if scheduler_backend is not None:
-            if self.geometry.get("recurrent_cache"):
-                raise ValueError("shared capacity for recurrent layers requires runtime state reservations")
-            if self._nested_index_head_dim is not None:
-                raise ValueError("shared capacity for a nested sparse MLA decoder requires runtime indexer allocations")
+        if scheduler_backend is not None and self._nested_index_head_dim is not None:
+            raise ValueError("shared capacity for a nested sparse MLA decoder requires runtime indexer allocations")
         if not (capacity and int(capacity) > 0):
             raise ValueError(
                 "naive fallback requires gpu_memory_capacity_bytes_override (the native "
@@ -3799,9 +3861,9 @@ def estimate_kv_cache(
     budget arithmetic to ``RustForwardPassPerfModel.estimate_cache_budget``.
     Grouped token-capacity and bytes-per-token fields are ``None``. The legacy Rust
     ``aisim_core::memory::estimate_kv_cache`` transport calls this function
-    and rebuilds scalar results; it rejects grouped results. That transport does not forward
-    the scheduler block size or DCP width. A config-only nested decoder at TP>1 therefore
-    needs the Python entry point with an explicit DCP width, or native/profile memory coverage.
+    and rebuilds scalar results. It rejects grouped results and forwards the engine's
+    optional scheduler block size and DCP width. Config-only sizing of a nested decoder
+    at TP>1 requires an explicit DCP width.
 
     Native path: :meth:`KVCacheEstimator.from_request` builds AIC's full backend
     memory model and :meth:`KVCacheEstimator.estimate` does the OfFree (TRT-LLM) /

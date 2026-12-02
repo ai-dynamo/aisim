@@ -53,6 +53,10 @@ token-linear bytes on one rank. Capacity reserves the model's KDA state for
 state is not charged again for every token. Decode context parallelism, when
 supported, partitions only the token KV, leaving each rank's recurrent state
 whole. K3.1 does not currently support decode context parallelism.
+Kimi rank-memory queries require `pp_size=1`: a pipeline query needs the
+resident token and recurrent-state layers of each stage, which these queries
+do not currently receive. Whole-decoder bytes must not be used as rank-local
+bytes for a pipeline deployment.
 
 For K3.1 FP8 KV at PP=1, the selected attention backend determines the token geometry:
 24 DSA layers use 18,912 bytes per token per rank with `flashmla`, or 16,992
@@ -107,6 +111,8 @@ for required source changes to request and memory-breakdown structs.
 
 A Llama 4 config-only estimate reads the checkpoint's processor metadata and
 accounts for the individual dense and MoE layers, including the shared expert.
+Token-only sizing through `estimate_kv_bytes_per_token` reads the text decoder
+without requiring vision processor metadata; full memory sizing still validates it.
 For a single pipeline stage with BF16 or FP16 weights, it reserves the complete
 vision tower, both adapter projections and the vision-to-text connector. It
 also reserves the full shared expert on each rank, which covers the replicated
@@ -219,6 +225,20 @@ With vLLM on Hopper, DeepSeek-V3.2 uses BF16 KV by default despite its FP8 weigh
 For example, FlashMLA stores an extra four FP32 scales in a 512-element FP8
 latent. Shared capacity also needs the runtime indexer allocation. Recurrent and
 other per-layer layouts require their runtime state or group measurements.
+A hybrid whose layers split into `full_attention` and `linear_attention` (the
+Qwen3.5 family, Qwen3.8-2.4T-A95B and Kimi K3) reports the K/V bytes, or the MLA
+latent, of its full-attention layers only. SGLang sizes its hybrid pool over
+`full_attention_layer_ids`, and vLLM gives each linear layer a fixed-size state
+page, so a Gated DeltaNet or Kimi Delta Attention layer adds no per-token bytes;
+its recurrent state is per request. Qwen3.5-27B stores 16 × 2 × 4 × 256 × 2 =
+65,536 bytes per token at TP 1 with BF16 KV, not the 262,144 that 64 layers would
+give. With pipeline parallelism the rate counts one stage's full-attention
+layers, where stages are equal contiguous slices; a split whose stages hold
+different counts is refused. A layer list that mixes `linear_attention` with any
+other kind except `full_attention`, such as GLM-5.3-Flash's sparse MLA, has no
+such split and is refused. A token capacity from the config alone is refused for
+these layouts, because it would also need the per-request state; only the
+marginal rate is available.
 Gemma 4 normalizes its final decoder layer to full attention even when an
 explicit list declares it sliding. Each resident vLLM KV head count must shard
 or replicate evenly across the tensor-parallel ranks. Sliding layers default

@@ -8,17 +8,38 @@ SPDX-License-Identifier: Apache-2.0
 ## Fresh install
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-python3 -m pip install "aisim==0.14.0"
-aisim --version          # expect: 0.14.0
+python3 -m venv .venv-aisim
+.venv-aisim/bin/python -m pip install "aisim==0.14.0"
+.venv-aisim/bin/aisim --version          # expect: 0.14.0
 ```
 
-AISim supports Python 3.11 to 3.13. If no wheel exists for the platform,
-pip builds from source, which needs a Rust toolchain and takes about four
-minutes.
+Run `.venv-aisim/bin/aisim`, or put `.venv-aisim/bin` first on `PATH`.
+
+Minimal containers often ship Python without `pip`: `python3 -m venv`
+then fails with "ensurepip is not available". Create the environment
+without `pip` and add it from the PyPA bootstrap script:
+
+```bash
+python3 -m venv --without-pip .venv-aisim
+python3 -c "import urllib.request as u; u.urlretrieve('https://bootstrap.pypa.io/get-pip.py', 'get-pip.py')"
+.venv-aisim/bin/python get-pip.py
+.venv-aisim/bin/python -m pip install "aisim==0.14.0"
+```
+
+If `uv` is on `PATH`, `uv venv .venv-aisim` followed by
+`uv pip install --python .venv-aisim/bin/python "aisim==0.14.0"` does the
+same without `pip`.
+
+AISim 0.14.0 on PyPI is a small package that fetches a platform wheel from
+`https://pypi.nvidia.com/`. Installation needs access to that index as
+well as PyPI. Use Python 3.11–3.13 on a supported platform and verify
+`aisim --version` before simulating. If installation fails, report the
+installation error; a missing wheel says nothing about model or GPU coverage.
 
 ## Migrating from `aisimulate` or `aiconfigurator`
 
+Use a fresh virtual environment for a shared installation. Run the migration
+commands below only in a dedicated environment the user wants to migrate.
 Both are former names of AISim. If `aiconfigurator` or `aiconfigurator-core` is
 installed, uninstall it too (`python3 -m pip uninstall -y aiconfigurator aiconfigurator-core`).
 

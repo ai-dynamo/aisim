@@ -1728,8 +1728,8 @@ recorded `kv_cache_dtype`. Otherwise, the first matching rule below applies:
 | DeepSeek V4/V4.1 architecture | FP8 |
 | Kimi K3.1 architecture with no inferred KV declaration | FP8 (requires an explicit layout selector) |
 | `kv_cache_quant_algo: fp8`, or ModelOpt `kv_cache_scheme: FP8` | FP8 |
-| `kv_cache_quant_algo: "none"` | BF16 |
-| KV declaration missing/null or `bfloat16`; weight `quant_algo` is `fp8`, `fp8_block`, or `nvfp4` | FP8 |
+| `kv_cache_quant_algo: "none"` or `bfloat16` | BF16 |
+| KV declaration missing/null; weight `quant_algo` is `fp8`, `fp8_block`, or `nvfp4` | FP8 |
 | Other supported configurations | BF16 |
 
 These are AISim policies, not serving-engine defaults. `torch_dtype: bfloat16`

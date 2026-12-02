@@ -2586,7 +2586,7 @@ def test_qwen_rejects_invalid_inline_processor(tmp_path, inline):
 def test_quant_exclusions_require_modelopt_identity(producer):
     sidecar = {"quantization": {"quant_algo": "NVFP4", "exclude_modules": ["*"]}, "producer": producer}
     with pytest.raises(ValueError, match="producer.name=modelopt"):
-        utils._attach_hf_quant_config({}, sidecar)
+        utils._attach_hf_quant_config({"vision_config": {}}, sidecar)
 
 
 def test_kimi_image_processor_rejects_conflicting_explicit_side_limits():

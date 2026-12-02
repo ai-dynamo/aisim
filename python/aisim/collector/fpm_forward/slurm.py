@@ -306,6 +306,7 @@ class SlurmCellRunner:
         attempt_id: str,
         expected_backend_version: str | None = None,
         runtime_backend_version: str | None = None,
+        backend: str = "vllm",
     ) -> None:
         from .runner import RUNTIME_ENV_FILENAME, _attempt_provenance_command
 
@@ -315,6 +316,7 @@ class SlurmCellRunner:
             attempt_id=attempt_id,
             expected_backend_version=expected_backend_version,
             runtime_backend_version=runtime_backend_version,
+            backend=backend,
         )
         # Match fpm_exec.sh: startup settings must select the runtime before
         # Python imports package metadata, including a staged PYTHONPATH overlay.

@@ -58,6 +58,7 @@ from aisim_core.sdk.fpm_profile import (
     FpmModelProfile,
     _fpm_kda_state_dtype,
     _load_fpm_timing_profile,
+    _op_attention_backend,
 )
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import (
@@ -698,8 +699,7 @@ def compile_engine(
     # does not take a model_path (quant inference is done inside `get_model`).
     from aisim_core.sdk.speculation import SpeculationConfig
 
-    if backend == "vllm" and attention_backend == "FLASHINFER_MLA":
-        attention_backend = "flashinfer"
+    attention_backend = _op_attention_backend(backend, attention_backend)
     resolved_moe_tp = moe_tp_size if moe_tp_size is not None else 1
     resolved_moe_ep = moe_ep_size if moe_ep_size is not None else 1
     try:

@@ -272,7 +272,8 @@ def test_probe_backed_collection_delivers_caller_literals_privately(tmp_path, mo
     def resolve(command):
         commands.append(command)
         args = _parser().parse_args(command[3:])
-        return args, (SimpleNamespace(), entry._load_generator_overrides(args))
+        options = entry.FPMCollectionOptions.from_args(args)
+        return args, (SimpleNamespace(options=options), entry._load_generator_overrides(args))
 
     monkeypatch.setattr(fpm, "_resolve_execution", resolve)
     deliveries = []

@@ -51,6 +51,25 @@ def _model_config(**overrides):
     return config.ModelConfig(tp_size=8, moe_tp_size=1, moe_ep_size=8, **overrides)
 
 
+@pytest.mark.parametrize("architecture", ["KimiK3ForConditionalGeneration", ARCHITECTURE])
+@pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
+def test_kimi_rank_memory_requires_pipeline_stage_geometry(tmp_path, k31_config, architecture, pp_size):
+    k31_config["architectures"] = [architecture]
+    if architecture == "KimiK3ForConditionalGeneration":
+        k31_config["text_config"].pop("dsa_config")
+    model = get_model(_write_checkpoint(tmp_path, k31_config), _model_config(pp_size=pp_size), "sglang")
+    # Whole-decoder geometry remains 24 latent layers of 512 + 64 elements.
+    # Its 93 layers do not identify an equal resident token/state layout per stage.
+    assert model.get_kvcache_elements_per_token() == 24 * (512 + 64)
+    for query in (
+        model.get_kvcache_rank_bytes_per_token,
+        lambda: model.get_kvcache_rank_bytes_per_sequence(128),
+        lambda: model.get_kvcache_rank_batch_capacity(1 << 30, 8),
+    ):
+        with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
+            query()
+
+
 def _specs(model, phase):
     return json.loads(engine._ops_json(getattr(model, f"{phase}_ops")))
 
@@ -383,7 +402,9 @@ def test_k31_native_capacity_metadata_excludes_fixed_state(tmp_path, k31_config,
     monkeypatch.setattr(
         memory.perf_database,
         "get_database",
-        lambda *_a, **_k: SimpleNamespace(version="0.5.21", system_spec={"gpu": {"mem_capacity": budget}}),
+        lambda *_a, **_k: SimpleNamespace(
+            backend="sglang", version="0.5.21", system_spec={"gpu": {"mem_capacity": budget}}
+        ),
     )
     result = memory.estimate_kv_cache(
         path,
@@ -411,7 +432,9 @@ def test_k31_bad_fp8_layout_cannot_fall_back_to_naive_capacity(tmp_path, k31_con
     monkeypatch.setattr(
         memory.perf_database,
         "get_database",
-        lambda *_a, **_k: SimpleNamespace(version="0.5.21", system_spec={"gpu": {"mem_capacity": 200 * 1024**3}}),
+        lambda *_a, **_k: SimpleNamespace(
+            backend="sglang", version="0.5.21", system_spec={"gpu": {"mem_capacity": 200 * 1024**3}}
+        ),
     )
     with pytest.raises(ValueError, match="Kimi K3|K3.1"):
         memory.estimate_kv_cache(
@@ -497,11 +520,21 @@ def test_k31_rejects_unmodeled_indexer_geometry(k31_config, name, value):
         _parse_hf_config_json(k31_config)
 
 
-@pytest.mark.parametrize("name,value", [("hidden_size", 4096), ("mla_use_nope", False), ("mla_use_output_gate", False)])
+@pytest.mark.parametrize(
+    "name,value",
+    [("hidden_size", 4096), ("num_attention_heads", 95), ("mla_use_nope", False), ("mla_use_output_gate", False)],
+)
 def test_k31_rejects_unmodeled_attention_geometry(k31_config, name, value):
     k31_config["text_config"][name] = value
     with pytest.raises(ValueError, match=name):
         _parse_hf_config_json(k31_config)
+
+
+def test_k31_rejects_tp_that_truncates_dsa_query_heads(tmp_path, k31_config):
+    k31_config["text_config"]["linear_attn_config"]["num_heads"] = 100
+    model_config = config.ModelConfig(tp_size=5, moe_tp_size=5, kvcache_quant_mode=common.KVCacheQuantMode.bfloat16)
+    with pytest.raises(ValueError, match="DSA query heads .*TP5"):
+        get_model(_write_checkpoint(tmp_path, k31_config), model_config, "sglang")
 
 
 def test_k3_cannot_silently_discard_a_sparse_definition(k31_config):

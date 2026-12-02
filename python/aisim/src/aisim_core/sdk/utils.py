@@ -976,6 +976,7 @@ def _parse_kimi_k31_dsa_config(config: dict, layers: int) -> tuple[tuple[str, ..
     }
     expected_mla = {
         "hidden_size": 7168,
+        "num_attention_heads": 96,
         "q_lora_rank": 1536,
         "kv_lora_rank": 512,
         "qk_nope_head_dim": 128,
@@ -2541,9 +2542,15 @@ def _attach_hf_quant_config(raw_config: dict, hf_quant_config: dict | None) -> d
             section = hf_quant_config.get("quantization", {})
             if "exclude_modules" in section:
                 producer = hf_quant_config.get("producer")
-                if not isinstance(producer, dict) or producer.get("name") != "modelopt":
+                if isinstance(producer, dict) and producer.get("name") == "modelopt":
+                    normalized = {
+                        **section,
+                        **normalized,
+                        "quant_method": "modelopt",
+                        "ignore": section["exclude_modules"],
+                    }
+                elif raw_config.get("vision_config") is not None:
                     raise ValueError("ModelOpt vision exclusions require producer.name=modelopt")
-                normalized = {**section, **normalized, "quant_method": "modelopt", "ignore": section["exclude_modules"]}
             raw_config["quantization_config"] = normalized
     return raw_config
 

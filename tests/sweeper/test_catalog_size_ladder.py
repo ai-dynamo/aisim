@@ -120,7 +120,63 @@ def test_probe_timeout_stops_before_next_probe_or_recommend(
     assert report["stopped"] == "timeout during the coverage probe"
 
 
-def test_valid_override_and_one_gpu_fit_failure_can_proceed(ladder, monkeypatch, sizing_config, tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("rc", "diagnostic", "expected_state", "expected_exit"),
+    [
+        (2, "invalid prediction config", "config_error", 2),
+        (1, "failed: unable to load model metadata", "evaluation_error", 3),
+    ],
+)
+def test_probe_errors_stop_sizing(
+    ladder, monkeypatch, sizing_config, tmp_path, capsys, rc, diagnostic, expected_state, expected_exit
+):
+    def fail_probe(cmd, timeout):
+        assert cmd[1] == "predict"
+        return rc, "", diagnostic
+
+    monkeypatch.setattr(ladder, "run", fail_probe)
+    assert invoke(ladder, monkeypatch, sizing_config, tmp_path) == expected_exit
+    report = json.loads(capsys.readouterr().out)
+    assert report["probe"] == {"vllm": {"state": expected_state, "message": diagnostic}}
+    assert report["steps"] == []
+    assert report["answer"] is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        "{",
+        "[]",
+        '{"candidates":[null]}',
+        '{"views":[]}',
+        '{"views":{"top_n":["missing"]}}',
+        '{"candidates":[{"candidate_id":"a","used_gpus":0}],"views":{"top_n":["a"]}}',
+        '{"candidates":[{"candidate_id":"a","used_gpus":1,"status":"infeasible"}],"views":{"top_n":["a"]}}',
+    ],
+)
+def test_unusable_recommendation_stops_sizing(ladder, monkeypatch, sizing_config, tmp_path, capsys, payload):
+    def run(cmd, timeout):
+        if cmd[1] == "recommend" and payload is not None:
+            out = Path(cmd[cmd.index("--output-dir") + 1])
+            out.mkdir()
+            (out / "recommendation.json").write_text(payload)
+        return 0, "", ""
+
+    monkeypatch.setattr(ladder, "run", run)
+    assert invoke(ladder, monkeypatch, sizing_config, tmp_path) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert [step["status"] for step in report["steps"]] == ["evaluation_error"]
+    assert "recommendation.json" in report["steps"][0]["detail"]
+    assert report["answer"] is None
+
+
+@pytest.mark.parametrize(
+    "fit_error", ["model does not fit one GPU", "no KV budget: non-KV memory (123 bytes) meets/exceeds the limit"]
+)
+def test_valid_override_and_one_gpu_fit_failure_can_proceed(
+    ladder, monkeypatch, sizing_config, tmp_path, capsys, fit_error
+):
     # An override may repair the file's rate; validation must use the effective mapping.
     cfg = yaml.safe_load(sizing_config.read_text())
     cfg["traffic"]["load"]["requests_per_second"] = 0
@@ -130,12 +186,17 @@ def test_valid_override_and_one_gpu_fit_failure_can_proceed(ladder, monkeypatch,
     def fake_run(cmd, timeout):
         calls.append(cmd)
         if cmd[1] == "predict":
-            return 1, "", "model does not fit one GPU"
+            return 1, "", fit_error
         assert "traffic.load.requests_per_second=20" in cmd
         out = Path(cmd[cmd.index("--output-dir") + 1])
         out.mkdir()
         (out / "recommendation.json").write_text(
-            json.dumps({"views": {"top_n": ["pick"]}, "candidates": [{"candidate_id": "pick", "used_gpus": 1}]})
+            json.dumps(
+                {
+                    "views": {"top_n": ["pick"]},
+                    "candidates": [{"candidate_id": "pick", "used_gpus": 1, "status": "feasible"}],
+                }
+            )
         )
         return 0, "", ""
 
@@ -202,6 +263,64 @@ def test_retry_above_rejected_two_gpu_answer(ladder, monkeypatch, sizing_config,
     report = json.loads(capsys.readouterr().out)
     assert budgets == [3]
     assert report["answer"]["used_gpus"] == 3
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_exit", "status"),
+    [
+        ("malformed", 3, "evaluation_error"),
+        ("invalid-selection", 3, "evaluation_error"),
+        ("timeout", 3, "timeout"),
+        ("resource", 3, "resource_error"),
+        ("config", 2, "config_error"),
+        ("qualified", 0, "qualified"),
+        ("infeasible", 0, "infeasible"),
+    ],
+)
+def test_refinement_after_qualifying_ladder_result(
+    ladder, monkeypatch, sizing_config, tmp_path, capsys, outcome, expected_exit, status
+):
+    budgets = []
+
+    def fake_run(cmd, timeout):
+        if cmd[1] == "predict":
+            return 0, "", ""
+        budget = int(
+            next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("optimization.constraints.max_candidate_gpus="))
+        )
+        budgets.append(budget)
+        out = Path(cmd[cmd.index("--output-dir") + 1])
+        out.mkdir()
+        if budget in (1, 2) or (budget == 3 and outcome == "infeasible"):
+            result = {"candidates": [{"status": "infeasible", "reason_category": "sla_constraint"}]}
+            (out / "recommendation.json").write_text(json.dumps(result))
+            return 1, "", "no feasible candidates"
+        if budget == 3:
+            if outcome == "malformed":
+                (out / "recommendation.json").write_text("{")
+                return 0, "", ""
+            if outcome in ("timeout", "resource", "config"):
+                return {"timeout": None, "resource": 3, "config": 2}[outcome], "", outcome
+        result = {
+            "views": {"top_n": ["pick"]},
+            "candidates": [{"candidate_id": "pick", "used_gpus": budget, "status": "feasible"}],
+        }
+        if budget == 3 and outcome == "invalid-selection":
+            result["candidates"][0]["status"] = "infeasible"
+        (out / "recommendation.json").write_text(json.dumps(result))
+        return 0, "", ""
+
+    monkeypatch.setattr(ladder, "run", fake_run)
+    assert invoke(ladder, monkeypatch, sizing_config, tmp_path) == expected_exit
+    report = json.loads(capsys.readouterr().out)
+    assert budgets == [1, 2, 4, 3]
+    assert [step["status"] for step in report["steps"]] == ["infeasible", "infeasible", "qualified", status]
+    if expected_exit:
+        assert report["answer"] is None
+        assert f"{status} at budget 3" in report["stopped"]
+    else:
+        assert report["answer"]["used_gpus"] == (3 if outcome == "qualified" else 4)
+        assert "stopped" not in report
 
 
 @pytest.mark.parametrize(("goodput_share", "expected"), [(18 / 20, "pass"), (0.95, "fail")])
@@ -460,6 +579,82 @@ def test_headroom_parses_saved_consumer_fixture(
     assert row["status"] == expected["headroom_status"]
     assert row["compliant_share"] == expected["headroom_compliant_share"]
     assert row["goodput_share"] == pytest.approx(expected["headroom_goodput_share"])
+    assert row["sla_compliant_output_tok_s"] == consumer_fixture["prediction_report"]["goodput_output_throughput_tok_s"]
+
+
+@pytest.mark.parametrize(("required_share", "status"), [(0.99, "pass"), (0.995, "pass"), (0.999, "fail")])
+def test_headroom_uses_agreed_compliance_share(
+    headroom, consumer_fixture, monkeypatch, prediction_config, tmp_path, capsys, required_share, status
+):
+    metrics = {
+        **consumer_fixture["prediction_report"],
+        "num_requests": 6000,
+        "completed_requests": 6000,
+        "goodput_completed_requests": 5970,
+    }
+
+    def predict(cmd, **kwargs):
+        return headroom.subprocess.CompletedProcess(cmd, 0, json.dumps(metrics), "")
+
+    monkeypatch.setattr(headroom.subprocess, "run", predict)
+    assert (
+        invoke_headroom(
+            headroom,
+            monkeypatch,
+            prediction_config,
+            tmp_path,
+            "--steps",
+            "1.0",
+            "--min-compliant-share",
+            str(required_share),
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["min_compliant_share"] == required_share
+    assert report["rows"][0]["compliant_share"] == 0.995
+    assert report["rows"][0]["status"] == status
+    assert report["highest_tested_passing_multiplier"] == (1.0 if status == "pass" else None)
+
+
+@pytest.mark.parametrize(
+    "goodput_metrics",
+    [{}, {"goodput_output_throughput_tok_s": float("nan")}, {"goodput_output_throughput_tok_s": float("inf")}],
+    ids=["missing", "nan", "infinite"],
+)
+@pytest.mark.parametrize("latency", [100, 501], ids=["passing", "failing"])
+def test_headroom_unavailable_output_goodput_preserves_status(
+    headroom, consumer_fixture, monkeypatch, prediction_config, tmp_path, capsys, goodput_metrics, latency
+):
+    metrics = {**consumer_fixture["prediction_report"], "mean_ttft_ms": latency}
+
+    def predict(cmd, **kwargs):
+        return headroom.subprocess.CompletedProcess(cmd, 0, json.dumps(metrics), "")
+
+    monkeypatch.setattr(headroom.subprocess, "run", predict)
+    assert invoke_headroom(headroom, monkeypatch, prediction_config, tmp_path, "--steps", "1.0") == 0
+    finite_row = json.loads(capsys.readouterr().out)["rows"][0]
+    assert finite_row["status"] == ("pass" if latency == 100 else "fail")
+    assert finite_row["sla_compliant_output_tok_s"] == metrics["goodput_output_throughput_tok_s"]
+
+    metrics.pop("goodput_output_throughput_tok_s")
+    metrics.update(goodput_metrics)
+    assert (
+        invoke_headroom(
+            headroom,
+            monkeypatch,
+            prediction_config,
+            tmp_path,
+            "--steps",
+            "1.0",
+            "--workdir",
+            str(tmp_path / "unavailable"),
+        )
+        == 0
+    )
+    row = json.loads(capsys.readouterr().out)["rows"][0]
+    assert row["sla_compliant_output_tok_s"] is None
+    assert row["status"] == finite_row["status"]
 
 
 @pytest.mark.parametrize(

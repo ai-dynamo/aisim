@@ -876,6 +876,7 @@ fn map_metrics(metrics: MockerMetrics) -> Metrics {
         preemptions_total: metrics.vllm_preemptions_total,
         sglang_cache_hit_tokens: metrics.sglang_cache_hit_tokens,
         sglang_cache_total_tokens: metrics.sglang_cache_total_tokens,
+        sglang_token_usage: metrics.sglang_token_usage,
     }
 }
 

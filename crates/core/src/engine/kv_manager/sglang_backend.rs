@@ -65,6 +65,9 @@ pub(crate) struct RadixRequestLease {
     completion_pages: usize,
     pub(crate) session_id: Option<String>,
     pub(crate) request_id: Uuid,
+    /// Set on an engine without a radix cache: nothing there matches or inserts the lease's
+    /// pages, so it derives no page hashes.
+    pub(crate) skip_page_hashes: bool,
 
     cache_salt: Option<String>,
     /// A matched request retains its private state even if admission is deferred.
@@ -117,6 +120,9 @@ impl RadixRequestLease {
     /// admission. Destination activation takes ownership of the transferred prompt's vector.
     pub(crate) fn reserve_completion(&mut self, tokens: usize, page_size: usize) {
         self.completion_pages = tokens.div_ceil(page_size);
+        if self.skip_page_hashes {
+            return;
+        }
         self.page_hashes
             .reserve_exact((tokens / page_size).saturating_sub(self.page_hashes.len()));
     }
@@ -133,7 +139,7 @@ impl RadixRequestLease {
 
     pub(crate) fn ensure_page_hashes(&mut self, token_ids: &[u32], page_size: usize) {
         let complete_pages = token_ids.len() / page_size;
-        if self.page_hashes.len() >= complete_pages {
+        if self.skip_page_hashes || self.page_hashes.len() >= complete_pages {
             return;
         }
         let first_new_token = self.page_hashes.len() * page_size;
@@ -190,6 +196,7 @@ impl RadixRequestLease {
             completion_pages: 0,
             session_id: None,
             request_id: Uuid::nil(),
+            skip_page_hashes: false,
 
             cache_salt: None,
             mamba_matched_copy: false,
@@ -762,10 +769,14 @@ impl SglangKvManager {
         assert!(!lease.is_active(), "request KV lease is already active");
         debug_assert!(lease.pages.is_empty(), "inactive KV lease retains pages");
         let page_size = self.cache.page_size();
-        lease.ensure_page_hashes(token_ids, page_size);
-        let materialized_hashes = lease.page_hashes_through(token_ids.len(), page_size);
-        let matchable_hashes =
-            &materialized_hashes[..(max_prefix_tokens.min(token_ids.len()) / page_size)];
+        let matchable_hashes = if self.enable_prefix_caching {
+            lease.ensure_page_hashes(token_ids, page_size);
+            let materialized_hashes = lease.page_hashes_through(token_ids.len(), page_size);
+            &materialized_hashes[..(max_prefix_tokens.min(token_ids.len()) / page_size)]
+        } else {
+            // Nothing matches without a radix cache, and the lease may hold no hashes.
+            &[]
+        };
         let (prefix_len, last_node) = self.match_prefix_hashes_and_lock(matchable_hashes);
         self.cache.touch_swa_boundary(last_node);
         if let Some(host) = &mut self.hicache {

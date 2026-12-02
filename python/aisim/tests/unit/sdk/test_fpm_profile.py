@@ -2841,18 +2841,35 @@ def test_unknown_profile_outer_auto_skips_analytical_backend_parsing(profile_dic
     )
 
 
-def test_registered_profile_outer_auto_keeps_op_level_priority_with_inner_direct(profile_dict, monkeypatch):
+@pytest.mark.parametrize("attention_backend", ["auto", "FLASHINFER_MLA"])
+def test_registered_profile_outer_auto_keeps_op_level_priority_with_inner_direct(
+    profile_dict, monkeypatch, attention_backend
+):
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     profile_dict.update(model="nvidia/GLM-5.2-NVFP4", architecture="GlmMoeDsaForCausalLM")
     # Op-level priority uses a currently shipped op database; FPM0.25.1 pairs
     # are external inputs and do not establish op-level data availability.
-    profile_dict["deployments"][0].update(system="b200_sxm", tp=1, dp=8, moe_tp=1, moe_ep=8, backend_version="0.24.0")
+    profile_dict["deployments"][0].update(
+        system="b200_sxm", tp=1, dp=8, moe_tp=1, moe_ep=8, backend_version="0.24.0", attention_backend=attention_backend
+    )
+    specs = []
+    encode = engine.aisim_core.engine_spec_bincode_from_json
+
+    def record(value):
+        specs.append(json.loads(value)["engine"])
+        return encode(value)
+
+    monkeypatch.setattr(engine.aisim_core, "engine_spec_bincode_from_json", record)
     monkeypatch.setattr(engine, "_direct_fpm_spec_json", _fail_graph)
     model = RustForwardPassPerfModel.best_available(_request(profile_dict, "direct", estimation_mode="auto"))
     provenance = model.diagnostics()["provenance"]
     assert provenance["selected_estimation_mode"] == "op_level"
     assert provenance["selection_failures"] == []
     assert provenance["config"]["estimator_config"]["fpm_interpolation"]["method"] == "direct"
+    if attention_backend == "FLASHINFER_MLA":
+        wire = specs[-1]
+        assert wire["extra"]["attention_backend"] == "flashinfer"
+        assert fpm_profile._quantization_from_engine_config(json.dumps(wire))["kvcache_quant_mode"] == "fp8"
 
 
 @pytest.mark.parametrize(
@@ -2892,7 +2909,7 @@ def test_linear_profile_memory_requires_recorded_dcp1(profile_memory, dcp):
             profile_memory(dcp_size=dcp)
 
 
-@pytest.mark.parametrize("profile_backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize("profile_backend", ["flashmla", "trtllm_mla", "FLASHINFER_MLA", "flashinfer"])
 @pytest.mark.parametrize("override", [None, "match", "conflict"])
 def test_profile_memory_wire_attention_identity(profile_dict, native_profile_config, profile_backend, override):
     from aisim_core.sdk.fpm_profile import _quantization_from_engine_config

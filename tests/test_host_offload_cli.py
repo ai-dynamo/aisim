@@ -466,8 +466,8 @@ def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
         {
             "tp_size": 4,
             "pp_size": 1,
-            "moe_tp_size": 1,
-            "moe_ep_size": 1,
+            "moe_tp_size": None,
+            "moe_ep_size": None,
             "backend": "vllm",
             "backend_version": None,
             "attention_dp_size": 1,
@@ -514,6 +514,45 @@ def test_fixed_timing_host_offload_compiles_without_an_op_dataset(monkeypatch):
         build_backend_deployment(sample, backend_version="0.32.0").agg_engine_args["kv_cache_bytes_per_token"]
         == 114_688
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "tensor", "moe_expert", "bytes_per_token"),
+    [
+        # Full-attention layers only: 16 * 2 (K, V) * 4 KV heads * 256 head_dim * 2 bytes.
+        ("Qwen/Qwen3.5-27B", 1, 1, 16 * 2 * 4 * 256 * 2),
+        # TP8 shards the 2 KV heads to one replicated head: 15 * 2 * 1 * 256 * 2.
+        ("Qwen/Qwen3.5-397B-A17B", 8, 8, 15 * 2 * 1 * 256 * 2),
+        ("Qwen/Qwen3.8-2.4T-A95B", 8, 8, 23 * 2 * 1 * 256 * 2),
+        # Kimi K3 keeps a 512 + 64 element MLA latent on 24 layers; its 69 KDA layers hold recurrent state.
+        ("moonshotai/Kimi-K3", 8, 8, 24 * (512 + 64) * 2),
+    ],
+)
+def test_linear_attention_hybrid_auto_geometry_counts_only_full_attention_layers(
+    monkeypatch, model, tensor, moe_expert, bytes_per_token
+) -> None:
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    engine = _prediction_engine()
+    engine.update(model=model, backend_version="0.32.0")
+    worker = engine["workers"]["aggregated"]
+    worker["parallelism"].update(tensor=tensor, moe_expert=moe_expert)
+    worker["kv_cache"].update(bytes_per_token="auto", host_offload=_host_offload())
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+
+    assert deployment.agg_engine_args["kv_cache_bytes_per_token"] == bytes_per_token
+
+
+def test_linear_attention_hybrid_auto_transfer_geometry_counts_only_full_attention_layers() -> None:
+    engine = _prediction_engine(mode="disaggregated")
+    engine.update(model="Qwen/Qwen3.5-27B", backend_version="0.32.0")
+    engine["kv_transfer"] = {"bandwidth_gb_per_second": 400.0, "timing_mode": "destination_missing"}
+
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate({"engine": engine})).backend_deployment
+
+    # The prefill worker is TP2: 16 full-attention layers * 2 (K, V) * 2 KV heads * 256 head_dim * 2 bytes.
+    assert deployment.prefill_engine_args["kv_transfer_bytes_per_token"] == 16 * 2 * 2 * 256 * 2
+    assert deployment.decode_engine_args["kv_transfer_bytes_per_token"] == 16 * 2 * 2 * 256 * 2
 
 
 def test_prediction_auto_transfer_geometry_uses_prefill_source_shape(
@@ -593,9 +632,9 @@ def test_saved_prediction_preserves_kv_layout_precision_and_parallelism(
                 "attention_backend": "flashmla",
                 "cp_size": 2,
                 "dcp_size": 2,
-                "kvcache_quant_mode": "fp8",
                 "system": "h200_sxm",
                 "systems_paths": None,
+                "kvcache_quant_mode": "fp8",
             },
         )
     ]
