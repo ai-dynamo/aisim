@@ -116,9 +116,11 @@ def worker_heartbeat() -> None:
     global _WORKER_HEARTBEAT
     sink = _WORKER_HEARTBEAT
     if sink is None:
-        # collect.py imports this module as ``helper`` while the op modules import
-        # ``collector.helper``: two module objects, so a sink registered through
-        # one has to be found from the other.
+        # The two canonical spellings (``helper`` when ``collect.py`` runs from
+        # the collector directory, ``collector.helper`` from the package) share
+        # one module object -- see the alias block at the end of this file --
+        # so this scan only covers a copy loaded under a third name, such as a
+        # spec loader in tests.
         for name in ("helper", "collector.helper"):
             other = sys.modules.get(name)
             if other is not None and getattr(other, "_WORKER_HEARTBEAT", None) is not None:
