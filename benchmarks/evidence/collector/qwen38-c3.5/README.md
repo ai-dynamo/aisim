@@ -115,7 +115,7 @@ ships its own `manifest.json` files; the composed root is the input.
 
 | gate | result |
 | --- | --- |
-| `build` | 3204 sources → 1188 manifests, 1998 converted tables, 1206 copied, 0 skipped; 239266718 B → 244545037 B; 56 declared-reuse groups resolved |
+| `build` | 3204 sources → 1188 manifests, 1998 converted tables, 1206 copied, 0 skipped; 239266718 B → 244545041 B; 56 declared-reuse groups resolved |
 | `audit` | `ok: true`, 3204 checked, 0 problems, 0 unmapped sources, 0 unmapped destinations (1996 `arrow-rows`, 1206 `file-bytes`, 2 `embedded-source`) |
 | `check_dataset` | pass — `aisim-dataset-index/v1`, op-latency index re-derived from the built tree |
 | `check_catalog_size` | no findings (0 errors, 0 warnings) |
@@ -141,23 +141,54 @@ SGLang 0.5.21 and 976 + 736 on vLLM 0.31.0.
 
 | object | value |
 | --- | --- |
-| bundle | 4411 files (4393 data, 18 catalog), 244545037 B, SHA-256 `e3af85b31631e0bfaeb7bc366ffa67576a3a1ca63d6b330b2b7f02ec37066367` |
-| `catalog/` | SHA-256 `84f82db0571a9241d0a9c77300e6096482fa7467cbe8b1b8d70aa905e576a215` |
+| bundle | 4411 files (4393 data, 18 catalog), 244545041 B, SHA-256 `9cc82e1dee5dfc4599dab6f6c6acf455b89030252e94ffee7f0dd1016ae008c2` |
+| `catalog/` | SHA-256 `b205203e83f0f85032441c4e0a5fe0d6b2ce65d64f3f8d156181d1fd1152f52c` |
 | `catalog/op-latency.json` | 1219223 B, SHA-256 `649bbe23723ebc038a07d74711d659a098085ed24e62b541a5a21549bab9bac9` |
 
 Both tree digests are SHA-256 over sorted `<relative path>\0<sha256(file)>\n`
-lines, so they are reproducible from a checkout. Per-cell digests:
+lines. The catalog index and the per-artifact digests below reproduce exactly;
+the two tree digests pin one publisher version, not the row content. Per-cell
+digests:
 
 | cell | rows | SHA-256 |
 | --- | ---: | --- |
-| `h200_sxm/gemm/sglang/0.5.21` | 105894 | `47ab482fe6f1bd1888070966d6db5c27d1805bbe9bb17b8e1dc518eded0e8100` |
-| `h200_sxm/gemm/vllm/0.31.0` | 111666 | `27326afad611ed5b1a60d2742bff936ad0bb1a01d4f77f2602d141d719ce2367` |
-| `h200_sxm/moe/sglang/0.5.21` | 115506 | `aa5cf99d61c52dbe7fb7b9b431472d31bad44440421d0dfa1e194bef6c405883` |
-| `h200_sxm/moe/vllm/0.31.0` | 2916 | `771957e1c934cf8c37522462193bf68eb74c915bf96cf479b836b090f7c6ab14` |
-| `h200_sxm/linear_attention/sglang/0.5.21` | 10921 | `f586c3a0ba568801de489252f4835832ff189b0b3a9736c854338c72a24c5b09` |
-| `h200_sxm/linear_attention/vllm/0.31.0` | 984 | `7f4e3a74e17ee3cda0449ea27ccb5d9e5d9b59da0748d82f0f03cd27edbf27f2` |
-| `h200_sxm/msa/sglang/0.5.21` | 2581 | `273f180b04287c8c78340f1538fb12c66bba0bc488592cd986012b08bb584bea` |
-| `h200_sxm/msa/vllm/0.31.0` | 736 | `c5df4ce2e4e569b0d06c9f1a31443c53841cd84ee6e3c751f2e1637b3261744e` |
+| `h200_sxm/gemm/sglang/0.5.21` | 105894 | `6459de45ecb41e1496514d0315210b504078151db0841d522cda26c13a6c3e42` |
+| `h200_sxm/gemm/vllm/0.31.0` | 111666 | `56acf5db43a0c4c86a3b5dbce9423da2cbacbcd63da62136b2afde8e338ba4d3` |
+| `h200_sxm/moe/sglang/0.5.21` | 115506 | `fe2be96ec3a6dc75526374897bea6db45e3fcf71a075fe704d92e4934885550c` |
+| `h200_sxm/moe/vllm/0.31.0` | 2916 | `a03cbee0d354470535e9315d2ba91a550cdba4a0cfaf5f41634e85641285a5df` |
+| `h200_sxm/linear_attention/sglang/0.5.21` | 10921 | `e6ccfd092f3150d74e8657524a36130d824d16a45c0378cf888461b9240f31e4` |
+| `h200_sxm/linear_attention/vllm/0.31.0` | 984 | `9cccbcd36211ddb0769a35234d9b66e6eb72b61f7663a0be94035b1846e7f94e` |
+| `h200_sxm/msa/sglang/0.5.21` | 2581 | `a0648d1fb8e42c9e73e4c4843a9df9d8a5c17ee8aadf1df17942447b7ff9e6ae` |
+| `h200_sxm/msa/vllm/0.31.0` | 736 | `ccdc5d3e4803e1d67c9f0a67aa6d4ef7f437d1b227f5aa727f2ce16fcd736f9e` |
+
+### Rebuild record (2026-12-02)
+
+The candidate bundle and its composed root were scratch artifacts and are gone;
+the inputs are not. The payload is committed at `eb183db59` (and staged at
+`model-onboarding/c3/logs/c3.5-publish/`), and `merge-check.json` pins the merge,
+so the bundle was recomposed from the pinned `c231f32b` systems root plus the 18
+payload files plus the 25-line reuse addition and rebuilt with
+`publish_op_latency_tree.py`.
+
+| gate | result |
+| --- | --- |
+| payload check | every table SHA-256 equals its `merge-check.json` entry (10/10); every sidecar `# data_sha256:` matches its table |
+| `build` | 3204 sources → 1188 manifests, 1998 converted tables, 1206 copied, 0 skipped; 239266718 B → 244545041 B; 56 reuse groups resolved |
+| `audit` | `ok: true`, 3204 checked, 0 problems, 0 unmapped |
+| determinism | two consecutive builds are byte-identical to each other |
+| index | `catalog/op-latency.json` byte-identical to the recorded build; all 1188 manifest entries verify against the data tree on SHA-256 and bytes |
+
+What the rebuild reproduces: the catalog index (`649bbe23…`), the `h200_sxm`
+catalog shard (`4b44d290…`, 6423 B), `catalog/systems.parquet`
+(`de5d75eb…`), `catalog/op-latency-reuse.parquet` (`de322d6b…`), every
+manifest and every table byte. What it does not: the total is 4 B larger
+(244545041 vs 244545037), the two tree digests differ, and eight per-cell
+digests recorded in the earlier render disagreed with the manifests its own
+index fixes — those four fields were stale and are corrected above from the
+rebuild. The remainder the index does not fixate is the generated
+`source_map.parquet` and the per-system catalog shards. Treat the catalog index
+and the per-artifact SHA-256 values as the contract; the package tree digest
+moves with the publisher version.
 
 ### Payload, and what the bundle is not
 
