@@ -79,3 +79,21 @@ fn raise_if_unclassifiable_layer_family(op: &Op, name: &str) -> Result<(), AicEr
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn afd_pools_reject_the_prefill_host_floor() {
+        let floor = Op::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+        });
+        for role in [AfdPoolRole::A, AfdPoolRole::F] {
+            let err = validate_pool_op(&floor, role).unwrap_err();
+            assert!(err.to_string().contains("no eager-prefill host floor"));
+        }
+    }
+}

@@ -345,8 +345,10 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
         assert estimator.estimate_forward_pass_time_ms([step]) == pytest.approx(step_ms)
     finally:
         estimator.close()
-    # The agg estimator composes a prefill-only step as a mixed step with no decode:
-    # it pays the same floor; a step with decode work does not.
+    # The agg estimator composes its prefill steps here, with and without decode
+    # requests. Both pay the floor of the prefill, computed on the prefill-only GPU
+    # time (SGLang MTP runs the eager prefill and the graphed decode apart), so a
+    # decode request never removes it.
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
     mixed = {
         gen: estimate_mixed_step_breakdown_with_rust(
@@ -355,9 +357,49 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
         for gen in (0, 2)
     }
     floor = {gen: m["per_op_latency_ms"]["context_host_launch"] for gen, m in mixed.items()}
-    assert floor[2] == 0.0
     gpu = mixed[0]["latency_ms"] - floor[0]
     assert floor[0] == pytest.approx(max(gpu, host_ms) + 0.19 * min(gpu, host_ms) - gpu)
+    assert floor[2] == pytest.approx(floor[0])
+    assert mixed[2]["latency_ms"] > mixed[0]["latency_ms"]
+
+
+@pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])
+def test_prefill_host_floor_switches_launch_count_at_128_new_tokens(checkpoint, tokens, launches):
+    config = ForwardPassPerfModelConfig(
+        model=checkpoint(),
+        system="b200_sxm",
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type="aggregated",
+        tp=1,
+        moe_tp_size=1,
+        moe_ep_size=1,
+        nextn=3,
+        database_mode="HYBRID",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        step = {
+            "version": 1,
+            "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": tokens,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0,
+            },
+        }
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        gpu = sum(o["latency_ms"] for o in operations[:-1])
+        host_ms = launches * 20.7e-3
+        assert operations[-1]["latency_ms"] == pytest.approx(max(gpu, host_ms) + 0.19 * min(gpu, host_ms) - gpu)
+    finally:
+        estimator.close()
 
 
 def test_radixark_nvfp4_keeps_mtp_experts_bf16(checkpoint):

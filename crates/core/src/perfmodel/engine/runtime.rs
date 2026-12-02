@@ -1258,6 +1258,7 @@ impl Engine {
     /// caller (`AicEngineBuilder` / `from_spec_bytes`) is responsible for
     /// having loaded the matching `PerfDatabase` from `spec.engine`'s identity.
     pub fn build(spec: EngineSpec, db: Arc<PerfDatabase>) -> Result<Engine, AicError> {
+        Self::validate_prefill_host_floor(&spec)?;
         let fpm_execution_profile = Self::validate_fpm_spec(&spec)?;
         Self::build_validated(spec, db, fpm_execution_profile)
     }
@@ -1444,6 +1445,25 @@ impl Engine {
         if contains_sd_round(ops) {
             return Err(AicError::InvalidEngineConfig(
                 "full SD-round FPM requires an explicitly bound whole-round execution path".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The eager-prefill host floor (`Qwen38PrefillHostOp`) is combined with
+    /// the context ops before it, so it may only be the last context op.
+    fn validate_prefill_host_floor(spec: &EngineSpec) -> Result<(), AicError> {
+        let floors = spec
+            .context_ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.is_prefill_host_floor())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let last_only = floors.is_empty() || floors == [spec.context_ops.len() - 1];
+        if !last_only || spec.generation_ops.iter().any(Op::is_prefill_host_floor) {
+            return Err(AicError::InvalidEngineConfig(
+                "the prefill host floor must be the last context op, once".into(),
             ));
         }
         Ok(())
@@ -1830,6 +1850,7 @@ impl Engine {
         systems_root: &std::path::Path,
     ) -> Result<Engine, AicError> {
         let spec = EngineSpec::from_bincode(bytes)?;
+        Self::validate_prefill_host_floor(&spec)?;
         let fpm_execution_profile = Self::validate_fpm_spec(&spec)?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         let version = spec.engine.backend_version.as_deref().ok_or_else(|| {
@@ -2577,6 +2598,80 @@ impl Engine {
         gen_seq_imbalance_correction_scale: f64,
         mut on_op: impl FnMut(MixedPass, &Op, PerformanceResult),
     ) -> Result<[f64; 4], AicError> {
+        let mut parts = self.mixed_step_passes(
+            ctx_tokens,
+            gen_tokens,
+            isl,
+            osl,
+            prefix,
+            seq_imbalance_correction_scale,
+            gen_seq_imbalance_correction_scale,
+            &mut on_op,
+        )?;
+        // A composed step with prefill work pays the eager-prefill host floor of
+        // that prefill (`Qwen38PrefillHostOp`): SGLang MTP runs the eager prefill
+        // and the graphed decode as separate forwards, so the share is computed on
+        // the prefill-only GPU time and decode work never removes it. Pass 1
+        // folded 0 for the floor; the share adds to the same name.
+        let floor = self
+            .context_ops
+            .iter()
+            .find(|op| op.is_prefill_host_floor());
+        if let (Some(floor), true) = (floor, ctx_tokens > 0) {
+            let tokens = ctx_tokens.min(isl.saturating_sub(prefix)).max(1);
+            let host = query_context_op(
+                floor,
+                &self.db,
+                1,
+                tokens,
+                0,
+                seq_imbalance_correction_scale,
+                None,
+            )?
+            .latency_ms;
+            // Without a floor (SOL, another backend or version, no measured
+            // cell) the share is 0 whatever the GPU time: no second pass.
+            let prefill = if gen_tokens == 0 || host == 0.0 {
+                parts
+            } else {
+                self.mixed_step_passes(
+                    ctx_tokens,
+                    0,
+                    isl,
+                    osl,
+                    prefix,
+                    seq_imbalance_correction_scale,
+                    gen_seq_imbalance_correction_scale,
+                    |_, _, _| {},
+                )?
+            };
+            let gpu = prefill[1] + prefill[2];
+            let share = crate::operators::qwen38::floored_prefill_ms(gpu, host) - gpu;
+            parts[0] += share;
+            parts[1] += share;
+            on_op(
+                MixedPass::SharedNonAttention,
+                floor,
+                PerformanceResult::new(share, crate::operators::Source::Empirical),
+            );
+        }
+        Ok(parts)
+    }
+
+    /// The three passes of [`Self::mixed_step_breakdown_with`], without the
+    /// eager-prefill host floor.
+    #[allow(clippy::too_many_arguments)]
+    fn mixed_step_passes(
+        &self,
+        ctx_tokens: u32,
+        gen_tokens: u32,
+        isl: u32,
+        osl: u32,
+        prefix: u32,
+        seq_imbalance_correction_scale: f64,
+        gen_seq_imbalance_correction_scale: f64,
+        mut on_op: impl FnMut(MixedPass, &Op, PerformanceResult),
+    ) -> Result<[f64; 4], AicError> {
         self.require_common_profile()?;
         if ctx_tokens > 0 && gen_tokens > 0 {
             self.check_mixed_ops()?;
@@ -2675,9 +2770,8 @@ impl Engine {
                 continue;
             }
             if op.is_prefill_host_floor() {
-                // A step with decode work prices no eager-prefill host floor
-                // (Qwen3.8 MTP never mixes; see `Qwen38PrefillHostOp`); a step
-                // without adds its share after the passes.
+                // The eager-prefill host floor is added after the passes
+                // (`mixed_step_breakdown_with`); here it folds 0 in its slot.
                 on_op(
                     MixedPass::SharedNonAttention,
                     op,
@@ -2765,38 +2859,6 @@ impl Engine {
                 )?;
                 decode_attention += result.latency_ms;
                 on_op(MixedPass::DecodeAttention, op, result);
-            }
-        }
-
-        // A step with no decode work is a prefill (the agg estimator composes its
-        // prefill steps here): it pays the eager-prefill host floor as a static
-        // prefill does, at the per-request new tokens of this chunk. Pass 1
-        // folded 0 for the floor; its share now adds to the same name.
-        if gen_tokens == 0 && ctx_tokens > 0 {
-            if let Some(floor) = self
-                .context_ops
-                .iter()
-                .find(|op| op.is_prefill_host_floor())
-            {
-                let tokens = ctx_tokens.min(isl.saturating_sub(prefix)).max(1);
-                let host = query_context_op(
-                    floor,
-                    &self.db,
-                    1,
-                    tokens,
-                    0,
-                    seq_imbalance_correction_scale,
-                    None,
-                )?
-                .latency_ms;
-                let gpu = shared_non_attention + context_attention;
-                let share = crate::operators::qwen38::floored_prefill_ms(gpu, host) - gpu;
-                shared_non_attention += share;
-                on_op(
-                    MixedPass::SharedNonAttention,
-                    floor,
-                    PerformanceResult::new(share, crate::operators::Source::Empirical),
-                );
             }
         }
 
@@ -4617,6 +4679,36 @@ pub(crate) mod tests {
                 dcp_size: 1,
             }),
         ]
+    }
+
+    #[test]
+    fn prefill_host_floor_must_be_the_last_context_op_once() {
+        use crate::operators::qwen38::Qwen38PrefillHostOp;
+        let floor = Op::Qwen38PrefillHost(Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+        });
+        let check = |context: Vec<Op>, generation: Vec<Op>| {
+            Engine::validate_prefill_host_floor(&EngineSpec::new(
+                fixture_engine_config(None),
+                context,
+                generation,
+            ))
+        };
+        let mut last = context_ops();
+        last.push(floor.clone());
+        assert!(check(last.clone(), generation_ops()).is_ok());
+        assert!(check(context_ops(), generation_ops()).is_ok());
+        let mut first = vec![floor.clone()];
+        first.extend(context_ops());
+        assert!(check(first, generation_ops()).is_err());
+        let mut twice = last.clone();
+        twice.push(floor.clone());
+        assert!(check(twice, generation_ops()).is_err());
+        let mut generation = generation_ops();
+        generation.push(floor);
+        assert!(check(last, generation).is_err());
     }
 
     fn fixture_engine_config(nextn: Option<u32>) -> EngineConfig {

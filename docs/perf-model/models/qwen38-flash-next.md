@@ -121,9 +121,11 @@ seed-42 step captures (0.17-0.25 per deployment).
 | `h200_sxm` | 4 / 4 | 1469 | 28.6 |
 
 Any other system, TP/EP size or SGLang version, and a prefill without MTP,
-get no floor. A composed step with decode work (a mixed chunked-prefill
-step) does not price it; the agg estimator's prefill-only steps do. AFD
-rejects it. The calibration ran single-request forwards without a cached
+get no floor. The agg estimator's composed steps pay the floor of their
+prefill, computed on the prefill-only GPU time, with or without decode
+requests (SGLang MTP runs the eager prefill and the graphed decode as
+separate forwards). A forward-pass rank that mixes prefill and decode prices
+no floor; SGLang MTP never schedules one. AFD rejects it. The calibration ran single-request forwards without a cached
 prefix, so the 128-token switch is applied to the new tokens per request.
 
 ## Memory

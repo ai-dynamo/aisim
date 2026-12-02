@@ -660,8 +660,10 @@ impl Qwen38HcOp {
 /// with about 1,500-1,850 eager launches between graph segments, so a short
 /// prefill is bound by the host, not the GPU. The context walker combines this
 /// floor `H` with the GPU time `G` of the other prefill ops as
-/// [`floored_prefill_ms`]; this op must be the last context op, and mixed steps
-/// do not price it.
+/// [`floored_prefill_ms`]; this op must be the last context op. The agg
+/// estimator's composed steps pay the floor of their prefill (computed on the
+/// prefill-only GPU time) with or without decode requests; a forward-pass
+/// mixed rank prices none (SGLang MTP never schedules one).
 ///
 /// No row for the system and TP size, another backend or another version: no
 /// floor (`H = 0`, the step stays `G`). Under SOL the floor is 0. The launch
