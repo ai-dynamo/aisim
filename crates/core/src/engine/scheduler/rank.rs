@@ -855,6 +855,9 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             num_reserved_decode_tokens: Some(config.sglang.num_reserved_decode_tokens),
             disaggregation_decode_extra_slots: config.sglang.disaggregation_decode_extra_slots,
             swa_prefix_tails: config.sglang.swa_prefix_tails,
+            min_free_slots_delay: config.sglang.min_free_slots_delay,
+            prefill_max_requests: config.sglang.prefill_max_requests,
+            prefill_delayer: config.sglang.prefill_delayer,
             frontend: config.frontend.clone(),
         }),
         emit_kv_events: config.emit_kv_events,
@@ -874,6 +877,12 @@ fn normalize_sglang_attention_dp(args: &mut MockEngineArgs, dp_size: u32) -> Res
         .sglang
         .as_mut()
         .expect("materialized SGLang engine arguments must include scheduler controls");
+    // SGLang all-gathers every rank's delay inputs and decides once for the
+    // group (`prefill_delayer.py:183-352`); replay ranks decide alone.
+    ensure!(
+        sglang.prefill_delayer.is_none(),
+        "sglang.prefill_delayer is not modeled with attention DP ({dp_size} ranks): SGLang negotiates the delay across the group"
+    );
     let dp_size = usize::try_from(dp_size).expect("u32 always fits usize on supported platforms");
     let chunked_prefill_size = sglang
         .chunked_prefill_size
@@ -1415,11 +1424,29 @@ mod tests {
         assert_eq!(dp1.chunked_prefill_size, Some(16));
         assert_eq!(dp1.schedule_conservativeness, Some(2.0));
 
-        let mut dp4 = args;
+        let mut dp4 = args.clone();
         normalize_sglang_attention_dp(&mut dp4, 4).unwrap();
         let dp4 = dp4.sglang.unwrap();
         assert_eq!(dp4.chunked_prefill_size, Some(4));
         assert_eq!(dp4.schedule_conservativeness, Some(0.6));
+
+        // The prefill delayer decides once per attention-DP group in SGLang;
+        // replay models it on a single rank only. The per-rank controls pass.
+        let mut delayed = args;
+        let sglang = delayed.sglang.as_mut().unwrap();
+        sglang.min_free_slots_delay = Some(2);
+        sglang.prefill_max_requests = Some(4);
+        normalize_sglang_attention_dp(&mut delayed.clone(), 4).unwrap();
+        delayed.sglang.as_mut().unwrap().prefill_delayer =
+            Some(crate::engine::SglangPrefillDelayerConfig::default());
+        normalize_sglang_attention_dp(&mut delayed.clone(), 1).unwrap();
+        let error = normalize_sglang_attention_dp(&mut delayed, 4)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("sglang.prefill_delayer is not modeled with attention DP"),
+            "{error}"
+        );
     }
 
     #[test]

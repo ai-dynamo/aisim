@@ -54,6 +54,7 @@ use crate::engine::{
     modeled_duration_ms,
 };
 
+use super::admission::PrefillDelayer;
 use super::config::SglangConfig;
 use super::decode::{
     DecodeResult, DecodeShape, cache_materialized_prefix, cache_prefix_through,
@@ -109,6 +110,9 @@ pub(crate) struct SglangCore {
     /// `--scheduler-recv-interval` above one: iterations read the socket only
     /// when the skipper's weighted count reaches the interval.
     recv_skipper: Option<RecvSkipper>,
+    /// `--enable-prefill-delayer`: holds a pass's new admissions so that a
+    /// later pass admits them together.
+    prefill_delayer: Option<PrefillDelayer>,
     /// Requests in the scheduler socket that no iteration has read yet. The
     /// host loop keeps them in its inbox instead.
     unreceived: VecDeque<SglangRequest>,
@@ -287,6 +291,13 @@ impl SglangCore {
         let enable_prefix_caching = config.enable_prefix_caching;
         let host = config.host_loop.then(HostLoop::new);
         let recv_skipper = RecvSkipper::maybe_create(config.scheduler_recv_interval);
+        let prefill_delayer = config.prefill_delayer.map(|delayer| {
+            PrefillDelayer::new(
+                delayer,
+                config.prefill_max_requests,
+                config.max_running_requests,
+            )
+        });
         let frontend = config.frontend.clone().map(FrontendRuntime::new);
         let vision_cache = VisionCache::new(config.vlm_cache_bytes);
         let total_tokens = args.num_gpu_blocks * args.block_size;
@@ -355,6 +366,7 @@ impl SglangCore {
             host,
             frontend,
             recv_skipper,
+            prefill_delayer,
             unreceived: VecDeque::new(),
             last_boundary_ms: None,
             inflight_source: Vec::new(),
@@ -1619,6 +1631,17 @@ impl SglangCore {
                         && self.waiting.iter().any(|request| request.retracted))
                 }
             };
+        // SGLang skips `get_new_batch_prefill`, and with it the delayer, only
+        // while the prefill-decode interval defers prefill
+        // (`scheduler.py:3972-3975`); any other pass that forms no candidate
+        // ends a hold.
+        let mut delayer_pass = if defer_prefill {
+            None
+        } else {
+            self.prefill_delayer
+                .as_ref()
+                .map(|delayer| delayer.begin_pass(now_ms))
+        };
         let mut admit = if can_prefill {
             get_new_batch_prefill(
                 &mut self.waiting,
@@ -1630,10 +1653,14 @@ impl SglangCore {
                 (stage == AdmissionStage::FreshKv).then(|| {
                     self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
                 }),
+                self.prefill_delayer.as_ref().zip(delayer_pass.as_mut()),
             )
         } else {
             Default::default()
         };
+        if let (Some(delayer), Some(pass)) = (&mut self.prefill_delayer, delayer_pass) {
+            delayer.finish_pass(pass, admit.can_run.len());
+        }
         self.batch_is_full |= admit.batch_is_full;
 
         let batch_size = admit.can_run.len();

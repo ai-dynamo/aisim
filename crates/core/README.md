@@ -79,6 +79,10 @@ are separate from vLLM's cadence; see the
 `--scheduler-recv-interval`: above its default of one, arrivals wait in the
 scheduler's socket until the weighted iteration count reaches the interval; see
 [SGLang receive interval](../../docs/replay/engine/workers.md#sglang-receive-interval).
+`SglangConfig::min_free_slots_delay`, `prefill_max_requests` and
+`prefill_delayer` model SGLang's prefill admission controls, which admit new
+requests in fewer, larger prefill batches; see
+[SGLang prefill admission controls](../../docs/replay/engine/workers.md#sglang-prefill-admission-controls).
 `SglangConfig::overlap_output_release` holds an aggregated SGLang rank's outputs,
 first tokens included, until its overlap loop would process the pass's result,
 after the next batch has run, and a finished request keeps its slot and KV

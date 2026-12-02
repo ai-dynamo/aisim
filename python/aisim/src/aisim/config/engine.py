@@ -179,6 +179,31 @@ class SglangOverlapOutputReleaseConfig(StrictModel):
     )
 
 
+class SglangPrefillDelayerConfig(StrictModel):
+    """SGLang's prefill delayer (--enable-prefill-delayer, v0.5.23 managers/prefill_delayer.py)."""
+
+    max_delay_passes: PositiveInt = Field(
+        default=30,
+        description=(
+            "--prefill-delayer-max-delay-passes (SGLang default 30): a hold lasts at most this many passes minus one."
+        ),
+    )
+    queue_min_ratio: NonNegativeFloat | None = Field(
+        default=None,
+        description=(
+            "--prefill-delayer-queue-min-ratio (SGLang default unset): also hold while the waiting queue is shorter "
+            "than min(floor(running x ratio), prefill_max_requests, or the largest recent prefill batch without it)."
+        ),
+    )
+    max_delay_ms: NonNegativeFloat | None = Field(
+        default=None,
+        description=(
+            "--prefill-delayer-max-delay-ms: the queue condition lapses this long after the hold began, in simulated "
+            "time. Unset is SGLang's 5000 ms."
+        ),
+    )
+
+
 class SchedulerPredictionConfig(StrictModel):
     chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
@@ -227,6 +252,30 @@ class SchedulerPredictionConfig(StrictModel):
             "With an offloading_v0_32 or simple_cpu_v0_32 CPU tier, a finished load is admitted only after vLLM "
             "(Model Runner V2) polls the connector. With MTP and G2, launch timing requires a recurrent state cache "
             "and disable_eagle_block_drop=true."
+        ),
+    )
+    min_free_slots_delay: NonNegativeInt | None = Field(
+        default=None,
+        description=(
+            "SGLang only (--min-free-slots-delay, SGLang default unset): while requests run and no prefill chunk is in "
+            "flight, admit no new request until this many running-request slots are free. Capped at max_sequences; "
+            "1 or less disables it. Not modeled on a disaggregated decode worker."
+        ),
+    )
+    prefill_max_requests: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "SGLang only (--prefill-max-requests, SGLang default unset): the most requests in one prefill batch, a "
+            "continuing chunk included. Not modeled on a disaggregated decode worker."
+        ),
+    )
+    prefill_delayer: SglangPrefillDelayerConfig | None = Field(
+        default=None,
+        description=(
+            "SGLang only (--enable-prefill-delayer, SGLang default off): hold a pass's new admissions while the "
+            "running batch leaves fewer free slots than the largest of the last 16 prefill batches, or, with "
+            "queue_min_ratio, while the waiting queue is short. Requires attention_data=1; the token-usage low "
+            "watermark is not modeled. Not modeled on a disaggregated decode worker."
         ),
     )
     overlap_output_release: SglangOverlapOutputReleaseConfig | None = Field(
@@ -1965,6 +2014,9 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
             ("overlap_output_release", "sglang", None),
+            ("min_free_slots_delay", "sglang", None),
+            ("prefill_max_requests", "sglang", None),
+            ("prefill_delayer", "sglang", None),
             ("load_balance_method", "sglang", "round_robin"),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
@@ -1979,6 +2031,12 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             raise ValueError(
                 f"workers.{role}.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker"
             )
+        for field in ("min_free_slots_delay", "prefill_max_requests", "prefill_delayer"):
+            if getattr(worker.scheduler, field) is not None and role == "decode":
+                raise ValueError(f"workers.{role}.scheduler.{field} is not modeled on a disaggregated decode worker")
+        # SGLang decides the delay once for the attention-DP group; replay ranks decide alone.
+        if worker.scheduler.prefill_delayer is not None and worker.parallelism.attention_data != 1:
+            raise ValueError(f"workers.{role}.scheduler.prefill_delayer requires attention_data=1")
         if worker.scheduler.load_balance_method != "round_robin" and (
             role != "decode" or engine.mode != "disaggregated"
         ):

@@ -656,6 +656,88 @@ def test_prediction_rejects_sglang_overlap_output_release_on_disaggregated_worke
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+_ADMISSION_CONTROLS = {
+    "min_free_slots_delay": 2,
+    "prefill_max_requests": 4,
+    "prefill_delayer": {"queue_min_ratio": 0.2, "max_delay_ms": 300.0},
+}
+
+
+def test_prediction_sglang_admission_controls_are_opt_in_and_round_trip() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    scheduler = config.engine.workers.aggregated.scheduler
+    assert (scheduler.min_free_slots_delay, scheduler.prefill_max_requests, scheduler.prefill_delayer) == (
+        None,
+        None,
+        None,
+    )
+
+    engine["workers"]["aggregated"] = {"scheduler": dict(_ADMISSION_CONTROLS)}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    scheduler = config.engine.workers.aggregated.scheduler
+    assert scheduler.min_free_slots_delay == 2
+    assert scheduler.prefill_max_requests == 4
+    # Unset delayer controls take SGLang's defaults.
+    assert scheduler.prefill_delayer.model_dump() == {
+        "max_delay_passes": 30,
+        "queue_min_ratio": 0.2,
+        "max_delay_ms": 300.0,
+    }
+    dumped = config.model_dump(mode="json")
+    reloaded = CorePredictionConfig.model_validate(dumped)
+    assert reloaded.engine.workers.aggregated.scheduler == scheduler
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_free_slots_delay", -1),
+        ("min_free_slots_delay", 1.5),
+        ("prefill_max_requests", 0),
+        ("prefill_max_requests", True),
+        ("prefill_delayer", {"max_delay_passes": 0}),
+        ("prefill_delayer", {"queue_min_ratio": -0.1}),
+        ("prefill_delayer", {"max_delay_ms": float("inf")}),
+        ("prefill_delayer", {"token_usage_low_watermark": 0.5}),
+    ],
+)
+def test_prediction_rejects_invalid_sglang_admission_controls(field, value) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {field: value}}
+    with pytest.raises(ValidationError, match=field):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("field", list(_ADMISSION_CONTROLS))
+def test_prediction_accepts_sglang_admission_controls_on_prefill_but_not_decode(field) -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    engine["workers"] = {"prefill": {"scheduler": {field: _ADMISSION_CONTROLS[field]}}, "decode": {}}
+    CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["decode"] = {"scheduler": {field: _ADMISSION_CONTROLS[field]}}
+    with pytest.raises(
+        ValidationError, match=f"workers.decode.scheduler.{field} is not modeled on a disaggregated decode worker"
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_sglang_prefill_delayer_requires_one_attention_dp_rank() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"tensor": 2, "attention_data": 2},
+        "scheduler": {"min_free_slots_delay": 2, "prefill_max_requests": 4},
+    }
+    CorePredictionConfig.model_validate({"engine": engine})
+    engine["workers"]["aggregated"]["scheduler"]["prefill_delayer"] = {}
+    with pytest.raises(ValidationError, match="prefill_delayer requires attention_data=1"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_serial_selection_cost_with_sglang_host_loop() -> None:
     engine = _engine()
     engine["backend"] = "sglang"
@@ -696,6 +778,9 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("vllm", "scheduler_select_time_ms", 1.5, "sglang"),
         ("vllm", "scheduler_recv_interval", 10, "sglang"),
         ("trtllm", "scheduler_recv_interval", 10, "sglang"),
+        ("vllm", "min_free_slots_delay", 2, "sglang"),
+        ("trtllm", "prefill_max_requests", 4, "sglang"),
+        ("vllm", "prefill_delayer", {}, "sglang"),
         ("vllm", "overlap_output_release", {}, "sglang"),
         ("trtllm", "overlap_output_release", {"result_processing_ms": 5.0}, "sglang"),
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
@@ -2161,6 +2246,25 @@ def test_afd_prediction_rejects_sglang_overlap_output_release():
         },
     }
     with pytest.raises(ValidationError, match="overlap_output_release is unsupported for AFD"):
+        CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize("field", ["min_free_slots_delay", "prefill_max_requests", "prefill_delayer"])
+def test_afd_prediction_rejects_admission_controls(field):
+    raw = {
+        "engine": {
+            **_engine(),
+            "backend": "sglang",
+            "workers": {
+                "aggregated": {
+                    "type": "afd",
+                    "afd": {"n_a_nodes": 1, "n_f_nodes": 1, "tp_a": 1, "a_batch_size": 8},
+                    "scheduler": {field: _ADMISSION_CONTROLS[field]},
+                },
+            },
+        },
+    }
+    with pytest.raises(ValidationError, match=f"scheduler.{field} is unsupported for AFD"):
         CorePredictionConfig.model_validate(raw)
 
 

@@ -5,6 +5,7 @@
 //!
 //! Reference: sglang/python/sglang/srt/managers/scheduler.py
 
+mod admission;
 mod config;
 mod core;
 mod decode;
