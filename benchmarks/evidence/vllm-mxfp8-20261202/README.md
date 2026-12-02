@@ -76,7 +76,7 @@ carry, so they are not re-resolved here.
 | H100 33, H200 70 (vLLM) | failed | resolver exclusion (`source_unresolved`): weight-only kernels |
 | B200 30, B300 37 (vLLM) | failed | failed: no `fp8_block` MoE rows at this shape |
 
-No row gains a score. Context runs, not changes in this branch:
+No row gains a score. Context runs, not changes in this branch (commands under Reproduce):
 
 | Run | TTFT MAPE | TPOT MAPE | Median pred/meas TTFT, TPOT |
 |---|---|---|---|
@@ -94,6 +94,15 @@ AISIM_PY=python/aisim QUANT=mxfp8 MOE_BACKEND=marlin OUT=moe.csv \
 python rescore.py --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 --gpu h200 \
   --gpu b200 --gpu b300 --out rows.jsonl
 python rescore.py --score rows.jsonl
+# Context runs. Blackwell: the rows command with only --gpu b200 --gpu b300, plus --database-mode HYBRID.
+# H100: a merge of this branch with #1094, with _reject_unmodeled_mxfp8 returning early and the
+# resolver's vLLM Hopper refusal replaced by moe_kernel_source = $CTX_PIN (unset: fp8_block).
+python rescore.py --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 \
+  --database-mode HYBRID --out h100_fp8_block.jsonl
+# OVERLAY: the dataset with moe_mxfp8_marlin_h100.csv appended to h100_sxm/moe/vllm/0.32.0
+CTX_PIN=vllm_modeloptmxfp8fusedmoe_marlin_marlinexperts python rescore.py --summary summary.json \
+  --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 --database-mode HYBRID --systems-root "$OVERLAY" \
+  --out h100_marlin.jsonl
 ```
 
 ## Provenance
@@ -118,6 +127,11 @@ python rescore.py --score rows.jsonl
   power-law 1.01 Marlin case is 0.997x the committed rows at the median (0.962-1.057x, 29
   points; raw CSV sha256 `f2ab351dc0881fcd433e60c0181d743a0ec2c1822df7bfdf67a51ada6bdef107`), and the
   probe on vLLM 0.32.0 prints the same two lines.
+- Context rows: re-run with these commands at 672aa0e7 (H100: merged with #1094 at ebd3cf6a),
+  they reproduce the table exactly. Rows sha256 (each row also records its wall time, so a re-run
+  hashes differently): Blackwell `e30c272f2bcc6014e37cae4a9d752698842d907569e0c37d59a4b68de5c29991`,
+  H100 `fp8_block` `aae87ab575f28054fd62e1d65d0660fcf5506f3defc0b38f6f260c49b9cb2fe7`, H100 Marlin
+  `c606a78cbfafc9dfdee8da3783ce6496d89cae2b18403d127cf8cfc0b17028cb`.
 - GPU time (declared, from command timestamps): MXFP8 lanes at most 244 s wall on 1 GPU
   (12 cases); probes about 3 minutes each on 1 GPU; the 85 s re-run on 2 GPUs also re-ran a
   gpt-oss case for a separate PR.

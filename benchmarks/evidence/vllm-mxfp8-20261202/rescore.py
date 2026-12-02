@@ -222,7 +222,7 @@ def main():
     parser.add_argument("--framework", action="append", help="default: vllm")
     parser.add_argument("--systems-root", help="performance-database root, for an overlay with added rows")
     parser.add_argument("--database-mode", help="override the campaign's SILICON mode, e.g. HYBRID")
-    parser.add_argument("--workers", type=int, default=os.cpu_count() // 2)
+    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--cache", type=Path, default=Path(".rescore-cache"))
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
