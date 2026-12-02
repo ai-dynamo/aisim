@@ -889,6 +889,56 @@ def test_state_dtype_backfill_is_scoped_to_gdn_perf(tmp_path):
     ]
 
 
+_QWEN38_UNTYPED = "kernel_source,component,phase,batch_size,prefix,x,latency\n"
+_QWEN38_TYPED = "kernel_source,component,phase,batch_size,prefix,x,seq_len,latency\n"
+
+
+def _qwen38_rows(parquet):
+    return {
+        (row["component"], row["phase"], row["batch_size"], row["prefix"], row["x"], row["seq_len"]): row["latency"]
+        for row in pq.read_table(parquet).to_pylist()
+    }
+
+
+def test_qwen38_merge_backfills_the_query_tokens_of_rows_written_before_the_column(tmp_path):
+    """An existing qwen38_module_perf from before seq_len keeps every row: context rows read
+    x query tokens per request, generation rows one; a new row replaces only the old row of
+    its own key, and verify rows join."""
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(
+        _QWEN38_UNTYPED + "k,qsa,context,1,4096,1024,1.0\nk,qsa,generation,8,0,4096,2.0\nk,ple,generation,8,0,1,3.0\n"
+    )
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text(_QWEN38_TYPED + "k,qsa,generation,8,0,4096,1,20.0\nv,qsa,verify,8,16380,16384,4,30.0\n")
+    finalize_perf_files([perf])
+
+    assert _qwen38_rows(parquet) == {
+        ("qsa", "context", 1, 4096, 1024, 1024): 1.0,
+        ("qsa", "generation", 8, 0, 4096, 1): 20.0,
+        ("ple", "generation", 8, 0, 1, 1): 3.0,
+        ("qsa", "verify", 8, 16380, 16384, 4): 30.0,
+    }
+
+
+def test_qwen38_merge_backfills_untyped_new_rows_into_a_typed_table(tmp_path):
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(_QWEN38_TYPED + "v,qsa,verify,8,16380,16384,4,1.0\n")
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text(_QWEN38_UNTYPED + "k,qsa,context,1,0,512,2.0\n")
+    finalize_perf_files([perf])
+
+    assert _qwen38_rows(parquet) == {
+        ("qsa", "verify", 8, 16380, 16384, 4): 1.0,
+        ("qsa", "context", 1, 0, 512, 512): 2.0,
+    }
+
+
+def test_qwen38_backfill_rejects_an_untyped_verify_row():
+    table = pa.table({"phase": ["verify"], "x": [16384], "latency": [1.0]})
+    with pytest.raises(ValueError, match="phase 'verify' carries no seq_len"):
+        helper_mod._backfill_qwen38_query_tokens(table, pa=pa)
+
+
 @pytest.mark.parametrize("row", ["exact,s1,1.0,0", "exact,s1,1.0,", "exact,s1,1.0,invalid", ",s1,1.0,false"])
 def test_moe_eligibility_validation_precedes_publication(tmp_path, row):
     perf = tmp_path / "moe_perf.txt"
