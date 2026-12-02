@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 The vLLM GLM-5.3-Flash collector records chunks and prompt-length variance for a discarded prefill. Several requests can share the same offsets. These controls test whether one set of requests can account for the recorded forwards before the collector publishes a timing row.
 
-| Control | Base `b7bd9b984` | Source `9087f6c2f` | Installed wheel `9087f6c2f` |
+| Control | Base `b7bd9b984` | Source `d42601861` | Installed wheel `d42601861` |
 | --- | ---: | ---: | ---: |
 | 75 request assignments allowed by the synthetic observations, rows published | 75 | 75 | 75 |
 | 37 impossible synthetic histories, rows published | 37 | 0 | 0 |
@@ -15,6 +15,10 @@ The vLLM GLM-5.3-Flash collector records chunks and prompt-length variance for a
 | Archived bundles eligible for formal publication | 0 of 6 | 0 of 6 | 0 of 6 |
 
 The 112 synthetic histories test request ownership given a sequence of chunks. Their 11 scenarios include partial chunks that the stock scheduler would split differently under the archived 2,176-token block size. Each case has a stable ID, scenario, per-forward variance, expected result and three observed results. The scenario gives the prompt lengths, seeded prefix lengths and every dispatch’s list of `[start, width]` token pairs. The result keys resolve to the full rejection reason or the measured fixture row’s checksum, latency and column count. The 75 preserved rows have identical checksums on all three runs. The fixture supplies the synthetic 10.1 ms latency. [Complete comparison](comparison.json).
+
+The previous comparison records collector `9087f6c2f`, its wheel and the rejection reasons it reported for continuing chunks. [Historical comparison](https://github.com/ai-dynamo/aisim/blob/5189d6c876f08d9bf4d29d0be8b0e80fd7c989b7/benchmarks/evidence/collector/glm53flash-discarded-histories/comparison.json). The rebuilt wheel includes the SGLang token-usage metric from `main`, which changed five files in the native extension’s source inventory. [Native source change](https://github.com/ai-dynamo/aisim/commit/c8e859136fb995c986b7ce7e4fa425e0e65999dd).
+
+The seven-request publication test checks a forward at offset 2,176 after one cold request reached that offset. Variance 200,704 would require both cold prompts and the collector rejects it. Swapping that variance with the later pair’s variance of 256 gives a feasible history and preserves the original 52-column row at 10.1 ms. [Publication test](test_histories.py).
 
 The four-request oracle enumerates labelled request assignments and checks each forward’s population variance. Its independent 32-request controls use a known assignment and two continuation offsets that only the first cohort can reach. The small perturbation case exercises the writer's floating-point variance tolerance. [Reproduction script](replay.py) · [Dynamo population variance](https://github.com/ai-dynamo/dynamo/blob/9abd2ef0d908c4bb323e1b8956ea76a5772a1d41/components/src/dynamo/common/forward_pass_metrics.py#L48-L81).
 
