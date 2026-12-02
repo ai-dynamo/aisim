@@ -1440,7 +1440,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prefill_graph_backend_round_trips_in_engine_config_and_host_floor() {
-        // Schema 31 carries the engine-wide SGLang prefill graph backend on
+        // Schema 32 carries the engine-wide SGLang prefill graph backend on
         // EngineConfig and the host floor's copy positionally; both wire forms
         // keep each value and the unknown (`None`) distinct.
         use crate::PrefillCudaGraphBackend;
