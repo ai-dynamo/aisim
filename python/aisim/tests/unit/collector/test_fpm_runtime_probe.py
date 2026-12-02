@@ -161,13 +161,20 @@ class _SyntheticExecutor:
     def execute(self, pods):
         context = json.loads(self.files["runtime-probe-context.json"].read_text())
         self.executions.append((context["configuration"], context["phase"]))
-        for pod in pods:
-            raw = self.output_dir / "raw" / pod
+        expected = context["expected_ranks"]
+        records = [("worker", rank) for rank in expected["workers"]] + [
+            ("scheduler", rank) for rank in expected["schedulers"]
+        ]
+        for index, (kind, rank) in enumerate(records):
+            raw = self.output_dir / "raw" / pods[index % len(pods)]
             raw.mkdir(parents=True, exist_ok=True)
-            (raw / "synthetic-observation.json").write_text(
+            name = "synthetic-observation.json" if index == 0 else f"synthetic-rank-{index:04d}.json"
+            (raw / name).write_text(
                 json.dumps(
                     {
                         **context,
+                        **rank,
+                        "kind": kind,
                         "schema_version": "aisimulate-runtime-observation/v1",
                         "unresolved_fields": [],
                         "synthetic": True,
@@ -391,7 +398,8 @@ def test_execute_covers_each_configuration_and_both_phases_then_resumes(tmp_path
         for artifact in phase["artifacts"]
         if artifact["kind"] == "observation"
     }
-    assert len(original) == 4
+    # Each phase has one record per worker and one per DP scheduler.
+    assert len(original) == 2 * ((4 + 1) + (4 + 4))
     for entry in index["configurations"].values():
         assert len(entry["attempts"]) == 1
         assert set(entry["attempts"][0]["phases"]) == {"prefill", "decode"}
@@ -1123,7 +1131,7 @@ def test_probe_resume_preserves_valid_interrupted_recovery(
         new_context = json.loads((output / phase["launch_manifest"]["path"]).read_text())
         assert new_context["instrumentation_binding"] == runtime_binding()
         observations = [item for item in phase["artifacts"] if item["kind"] == "observation"]
-        assert len(observations) == (1 if configuration == "tp4" else 2)
+        assert len(observations) == sum(map(len, new_context["expected_ranks"].values()))
 
 
 @pytest.mark.parametrize("saved_status", ["running", "passed"])
@@ -2796,7 +2804,7 @@ def test_kubernetes_probe_recovers_private_results_after_pod_deletion(tmp_path, 
     assert current["status"] == "completed" and current["resumed"], resumed
     assert current["attempt_id"] == previous["attempt_id"]
     for phase_name, info in current["phases"].items():
-        evidence = next(ref for ref in info["artifacts"] if ref["kind"] == "observation")
+        evidence = next(ref for ref in info["artifacts"] if Path(ref["path"]).name == "synthetic-observation.json")
         assert (output / evidence["path"]).read_bytes() == sources[phase_name][1]
     assert not delivery.exists() and not (phase_dir / private_inputs.RECEIPT).exists()
     assert json.loads(next((phase_dir / "raw").rglob("resolved-config.json")).read_bytes())["token"] == "<redacted>"
@@ -2807,32 +2815,167 @@ def test_kubernetes_probe_recovers_private_results_after_pod_deletion(tmp_path, 
 
 
 @pytest.mark.parametrize("executor", ["slurm", "kubernetes"])
-@pytest.mark.parametrize("failed_capture", [{"unresolved_fields": ["cache"]}, {"error": "capture failed"}])
-def test_collected_probe_rejects_an_unresolved_rank_on_fresh_and_recovered_runs(
-    tmp_path, monkeypatch, executor, failed_capture
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("failure", ["absent_tp1", "unresolved_tp1", "scheduler_error"])
+def test_rejected_rank_capture_archives_failure_and_resumes_with_fresh_workers(
+    tmp_path, monkeypatch, executor, recovery, failure
 ):
     from collector.fpm_forward import runner, runtime_probe
 
     launch, manifest, _ = _inputs(tmp_path)
     launch["worker_type"] = "prefill"
+    launch["topology"].update(tp=2, moe_ep=2)
     if executor == "kubernetes":
         launch["deployment"] = {"executor": executor, "image": launch["deployment"]["image"]}
     executions = []
 
     class FailedCapture(_SyntheticExecutor):
         def collect(self, pods, **kwargs):
-            clean = next(self.output_dir.rglob("synthetic-observation.json"))
-            (clean.parent / "unresolved-rank.json").write_text(
-                json.dumps({**json.loads(clean.read_bytes()), **failed_capture})
-            )
+            if len(executions) != 1:
+                return
+            for path in self.output_dir.rglob("*.json"):
+                record = json.loads(path.read_bytes())
+                if record.get("kind") == "worker" and record.get("tp_rank") == 1:
+                    if failure == "absent_tp1":
+                        path.unlink()
+                    elif failure == "unresolved_tp1":
+                        path.write_text(json.dumps({**record, "unresolved_fields": ["cache"]}))
+                elif failure == "scheduler_error" and record.get("kind") == "scheduler":
+                    path.write_text(json.dumps({**record, "error": "capture failed"}))
 
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: FailedCapture(p, c, d, executions))
     monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
-    kwargs = dict(instrumentation=manifest, output_dir=tmp_path / "probe", execute=True)
-    for resume in (False, True):
-        result = runtime_probe.probe_runtime({"tp4": launch}, resume=resume, **kwargs)
-        assert result["status"] == "failed" and "unresolved runtime observation" in str(result)
-    assert executions == [("tp4", "prefill")]
+    output = tmp_path / "probe"
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    with monkeypatch.context() as scoped:
+        if recovery:
+
+            def unavailable(*args, **kwargs):
+                raise OSError("storage unavailable")
+
+            scoped.setattr(runtime_probe, "_publish_probe_diagnostics", unavailable)
+        first = runtime_probe.probe_runtime({"tp2": launch}, **kwargs)["configurations"]["tp2"]
+    phase = first["phases"]["prefill"]
+    assert first["status"] == "failed" and phase["status"] == ("publication_pending" if recovery else "failed")
+    result = runtime_probe.probe_runtime({"tp2": launch}, resume=True, **kwargs)["configurations"]["tp2"]
+    assert result["status"] == "completed" and result["attempt_id"] != first["attempt_id"]
+    index = json.loads((output / "observations.json").read_bytes())["configurations"]["tp2"]
+    previous, replacement = index["attempts"]
+    rejected = previous["phases"]["prefill"]
+    assert previous["status"] == rejected["status"] == "failed"
+    expected_error = "incomplete" if failure == "absent_tp1" else "unresolved"
+    assert expected_error in rejected["observation_error"]
+    old_records = []
+    for ref in rejected["artifacts"]:
+        if ref["kind"] == "observation":
+            contents = (output / ref["path"]).read_bytes()
+            assert ref["sha256"] == hashlib.sha256(contents).hexdigest()
+            old_records.append(json.loads(contents))
+    assert len(old_records) == (2 if failure == "absent_tp1" else 3)
+    assert {record["attempt_id"] for record in old_records} == {first["attempt_id"]}
+    assert replacement["attempt_id"] == index["active_attempt_id"] == result["attempt_id"]
+    assert runtime_probe.probe_runtime({"tp2": launch}, resume=True, **kwargs)["configurations"]["tp2"]["resumed"]
+    assert executions == [("tp2", "prefill")] * 2
+
+
+def test_rejection_snapshot_survives_host_loss_during_private_reclaim(tmp_path, monkeypatch):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    executions = []
+
+    class RejectOnce(_SyntheticExecutor):
+        def collect(self, pods, **kwargs):
+            if len(executions) == 1:
+                native = next(self.output_dir.rglob("synthetic-observation.json"))
+                native.write_text(json.dumps({**json.loads(native.read_bytes()), "error": "first rank capture failed"}))
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: RejectOnce(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
+    output = tmp_path / "probe"
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    with monkeypatch.context() as scoped:
+
+        def interrupt(delivery):
+            shutil.rmtree(delivery.name)
+            raise KeyboardInterrupt
+
+        scoped.setattr(private_inputs.SlurmDelivery, "cleanup", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            runtime_probe.probe_runtime({"tp4": launch}, **kwargs)
+    index = output / "observations.json"
+    phase = json.loads(index.read_bytes())["configurations"]["tp4"]["attempts"][0]["phases"]["prefill"]
+    assert phase["status"] == "publication_pending" and phase["observation_error"]
+    originals = [ref for ref in phase["artifacts"] if ref["kind"] == "observation"]
+    assert len(originals) == 5
+    # Only the immutable snapshot survives. Loss of the public working copy
+    # and the private directory cannot turn its original rejected ranks into missing ones.
+    shutil.rmtree((output / phase["launch_manifest"]["path"]).parent / "raw")
+    assert runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["status"] == "completed"
+    previous, replacement = json.loads(index.read_bytes())["configurations"]["tp4"]["attempts"]
+    rejected = previous["phases"]["prefill"]
+    assert rejected["status"] == "failed" and rejected["observation_error"] == phase["observation_error"]
+    assert [ref for ref in rejected["artifacts"] if ref["kind"] == "observation"] == originals
+    assert replacement["attempt_id"] != previous["attempt_id"] and len(executions) == 2
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["active_id", "attempt_id", "missing_id", "foreign_record", "saved_rank", "saved_duplicate", "invalid_dp"],
+)
+def test_completed_probe_rechecks_saved_attempt_and_rank_ownership(tmp_path, monkeypatch, mutation):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    launch["topology"].update(tp=2, moe_ep=2)
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    output = tmp_path / "probe"
+    kwargs = dict(instrumentation=manifest, output_dir=output, execute=True)
+    runtime_probe.probe_runtime({"tp2": launch}, **kwargs)
+    path = output / "observations.json"
+    index = json.loads(path.read_bytes())
+    entry = index["configurations"]["tp2"]
+    previous = entry["attempts"][0]
+    phase = previous["phases"]["prefill"]
+    if mutation == "missing_id":
+        previous.pop("attempt_id")
+    elif mutation in {"active_id", "attempt_id"}:
+        entry["active_attempt_id"] = "a" * 32
+        if mutation == "attempt_id":
+            previous["attempt_id"] = entry["active_attempt_id"]
+    else:
+        for reference in phase["artifacts"].copy():
+            if reference["kind"] != "observation":
+                continue
+            file = output / reference["path"]
+            record = json.loads(file.read_bytes())
+            if record.get("tp_rank") == 1:
+                if mutation == "saved_rank":
+                    phase["artifacts"].remove(reference)
+                else:
+                    fields = {
+                        "saved_duplicate": {"tp_rank": 0},
+                        "invalid_dp": {"dp_rank": False},
+                        "foreign_record": {"attempt_id": "a" * 32},
+                    }
+                    record.update(fields[mutation])
+                    file.write_text(json.dumps(record))
+                    reference.update(runner._file_metadata(file))
+    path.write_text(json.dumps(index))
+    before = path.read_bytes()
+    result = runtime_probe.probe_runtime({"tp2": launch}, resume=True, **kwargs)["configurations"]["tp2"]
+    if mutation in {"active_id", "attempt_id", "missing_id", "foreign_record"}:
+        assert result["status"] == "failed" and "attempt" in str(result["diagnostics"])
+        assert path.read_bytes() == before
+        assert executions == [("tp2", "prefill")]
+    else:
+        assert result["status"] == "completed" and result["attempt_id"] != previous["attempt_id"]
+        old, _ = json.loads(path.read_bytes())["configurations"]["tp2"]["attempts"]
+        assert old["status"] == "failed" and old["phases"]["prefill"]["observation_error"]
+        assert executions == [("tp2", "prefill")] * 2
 
 
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
@@ -2859,7 +3002,8 @@ def test_unavailable_probe_delivery_requires_a_matching_retained_observation(tmp
     receipt = next(output.glob("attempts/*/*/*/" + private_inputs.RECEIPT))
     phase_dir = receipt.parent
     delivery = private_inputs.private_delivery_path(phase_dir)
-    original = next((delivery / "diagnostics/raw").rglob("synthetic-observation.json")).read_bytes()
+    originals = {file.name: file.read_bytes() for file in (delivery / "diagnostics/raw").rglob("synthetic-*.json")}
+    original = originals.pop("synthetic-observation.json")
     shutil.rmtree(delivery)
     public = phase_dir / "raw/node0/retained.json"
     public.parent.mkdir(parents=True)
@@ -2869,6 +3013,8 @@ def test_unavailable_probe_delivery_requires_a_matching_retained_observation(tmp
     assert result["status"] == "failed" and "verified retained observation" in str(result)
     assert receipt.exists() and executions == [("tp4", "prefill")]
     public.write_bytes(original)
+    for name, data in originals.items():
+        (public.parent / name).write_bytes(data)
     result = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
     assert result["status"] == "completed" and result["configurations"]["tp4"]["resumed"]
     assert not receipt.exists() and executions == [("tp4", "prefill")]

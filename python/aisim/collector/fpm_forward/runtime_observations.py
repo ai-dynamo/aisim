@@ -125,6 +125,23 @@ def expected_ranks(topology: dict[str, int]) -> dict[str, list[dict[str, int]]]:
     }
 
 
+def observation_rank(record: dict[str, Any], topology: dict[str, int]) -> tuple[str, int, int | None, int | None]:
+    """Read the native rank identity shared by probe completion and import."""
+    kind = record.get("kind")
+    dp, tp, pp = (record.get(key) for key in ("dp_rank", "tp_rank", "pp_rank"))
+    if type(dp) is not int or not 0 <= dp < topology["dp"]:
+        raise ValueError("invalid observed DP rank")
+    if kind == "worker":
+        if type(tp) is not int or not 0 <= tp < topology["tp"] or type(pp) is not int or pp != 0:
+            raise ValueError("invalid observed TP/PP rank")
+    elif kind == "scheduler":
+        if tp is not None or pp is not None:
+            raise ValueError("duplicate or invalid observed scheduler rank")
+    else:
+        raise ValueError("runtime observation requires worker or scheduler role")
+    return kind, dp, tp, pp
+
+
 def _launch_cell(launch: dict[str, Any], phase: str) -> FPMCell:
     identity, collection, precision = (launch[key] for key in ("identity", "collection", "precision"))
     topology = launch["topology"]
@@ -2192,13 +2209,8 @@ def _configuration(
                 _validate_import_binding(record, import_binding, bundle)
             elif "instrumentation_binding" in record:
                 raise ValueError("observed instrumentation imports lack their frozen launch binding")
-            dp = record.get("dp_rank")
-            if type(dp) is not int or not 0 <= dp < cell.topology.dp:
-                raise ValueError("invalid observed DP rank")
-            if record["kind"] == "worker":
-                tp, pp = record.get("tp_rank"), record.get("pp_rank")
-                if type(tp) is not int or not 0 <= tp < cell.topology.tp or type(pp) is not int or pp != 0:
-                    raise ValueError("invalid observed TP/PP rank")
+            kind, dp, tp, _ = observation_rank(record, launch["topology"])
+            if kind == "worker":
                 if (dp, tp) in workers:
                     raise ValueError("duplicate observed worker rank")
                 workers[(dp, tp)] = record
@@ -2233,7 +2245,7 @@ def _configuration(
                         )
                     _same(settings, canonical_settings, "effective runtime/graph settings across phases/ranks")
             else:
-                if dp in schedulers or record.get("tp_rank") is not None or record.get("pp_rank") is not None:
+                if dp in schedulers:
                     raise ValueError("duplicate or invalid observed scheduler rank")
                 schedulers[dp] = record
             artifacts.append({"path": reference["path"], "sha256": digest, "evidence": record})

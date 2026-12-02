@@ -37,6 +37,7 @@ from .entry import _load_generator_overrides
 from .model_capability import ResolvedModelConfig, load_model_config
 from .planner import FPMCell, _backend_policies, _canonical_hash
 from .private_inputs import (
+    RECEIPT,
     private_delivery_path,
     private_temporary_directory,
     private_values,
@@ -770,7 +771,7 @@ def observation_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any]]:
         for path in sorted(paths) if directory.exists() else ():
             if not path.is_file():
                 continue
-            if path.name == CONTEXT_FILENAME and path.parent == phase_dir:
+            if path.name in {CONTEXT_FILENAME, RECEIPT} and path.parent == phase_dir:
                 continue
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise ValueError("runtime artifacts must be regular files within the probe output")
@@ -804,29 +805,66 @@ def _snapshot_probe_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any
     return artifacts
 
 
-def _require_phase_observation(root: Path, phase, artifacts):
-    context = read_json(_verified_artifact(root, phase["launch_manifest"]))
-    observed = False
+class _MismatchedProbeContext(ValueError):
+    """Saved evidence belongs to a different launch or attempt."""
+
+
+def _read_probe_artifact(root, reference):
+    return read_json(
+        contained_file(root, reference["path"]),
+        expected_sha256=validate_sha256(reference.get("sha256"), "saved artifact"),
+    )
+
+
+def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None) -> str | None:
+    """Return definitive capture errors; I/O, digest and ownership failures must propagate."""
+    from .runtime_observations import expected_ranks, observation_rank
+
+    context = _read_probe_artifact(root, phase["launch_manifest"])
+    if context.get("schema_version") != LAUNCH_SCHEMA or (
+        expected_context is not None and any(context.get(key) != value for key, value in expected_context.items())
+    ):
+        raise _MismatchedProbeContext("saved runtime launch context does not match its enclosing attempt")
+    topology = context["launch"]["topology"]
+    ranks = expected_ranks(topology)
+    if context.get("expected_ranks") != ranks:
+        raise _MismatchedProbeContext("saved runtime rank coverage does not match its launch topology")
+    remaining = {("worker", rank["dp_rank"], rank["tp_rank"], rank["pp_rank"]) for rank in ranks["workers"]}
+    remaining.update(("scheduler", rank["dp_rank"], None, None) for rank in ranks["schedulers"])
+    rejections = []
     for reference in artifacts:
         if reference.get("kind") != "observation":
             continue
-        record = read_json(_verified_artifact(root, reference))
+        record = _read_probe_artifact(root, reference)
         if record.get("schema_version") != "aisimulate-runtime-observation/v1" or any(
             record.get(key) != context[key]
             for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
         ):
-            raise ValueError(
-                "collected phase requires a verified retained observation from its original private delivery"
+            raise _MismatchedProbeContext(
+                "collected phase requires a verified retained observation from its original private delivery "
+                "and attempt"
             )
+        try:
+            rank = observation_rank(record, topology)
+        except ValueError as error:
+            rejections.append(str(error))
+            continue
         if record.get("unresolved_fields") != [] or record.get("error"):
-            raise ValueError("collected phase contains an unresolved runtime observation")
-        observed = True
-    if not observed:
-        raise ValueError("collected phase requires a verified retained observation from its original private delivery")
+            rejections.append(f"unresolved runtime observation for {rank[0]} rank {rank[1:]}")
+        if rank not in remaining:
+            rejections.append(f"duplicate observed {rank[0]} rank {rank[1:]}")
+        else:
+            remaining.remove(rank)
+    if remaining:
+        rejections.append(
+            "worker/scheduler rank evidence is incomplete in the verified retained observations "
+            f"from the original private delivery; missing {sorted(remaining)}"
+        )
+    return "; ".join(rejections) or None
 
 
 def _recorded_attempt_valid(
-    root: Path, attempt: dict[str, Any], bundle, phases: tuple[str, ...] = PHASES, *, partial: bool = False
+    root: Path, attempt: dict[str, Any], plan, bundle, phases: tuple[str, ...] = PHASES, *, partial: bool = False
 ) -> bool:
     from .runtime_instrumentation import load_instrumentation
 
@@ -834,18 +872,36 @@ def _recorded_attempt_valid(
         "sha256"
     ) != bundle.sha256:
         return False
-    frozen = load_instrumentation(root / attempt["bundle"]["manifest"])
+    frozen = load_instrumentation(contained_file(root, attempt["bundle"]["manifest"]))
     if frozen.sha256 != bundle.sha256 or set(attempt.get("phases", {})) != set(phases):
         raise ValueError("saved probe attempt does not match its frozen instrumentation")
-    for phase in attempt["phases"].values():
-        _require_phase_observation(root, phase, phase["artifacts"])
-        for artifact in [phase["launch_manifest"], *phase["artifacts"]]:
-            path = root / artifact["path"]
-            if (
-                not path.resolve().is_relative_to(root)
-                or hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]
-            ):
-                raise ValueError(f"saved probe artifact changed: {artifact['path']}")
+    rejected = []
+    for name, phase in attempt["phases"].items():
+        if phase.get("status") != "completed":
+            return False
+        for artifact in phase["artifacts"]:
+            _verified_artifact(root, artifact)
+        issue = _phase_capture_error(
+            root,
+            phase,
+            phase["artifacts"],
+            expected_context={
+                "attempt_id": attempt["attempt_id"],
+                "phase": name,
+                "configuration": plan.configuration,
+                "launch": plan.launch,
+                "bundle_sha256": bundle.sha256,
+            },
+        )
+        if issue:
+            rejected.append((phase, issue))
+    if rejected:
+        # A historical completed index may have accepted an incomplete cohort.
+        # Retain its original references and mark only proven capture failures.
+        for phase, message in rejected:
+            phase.update(status="failed", observation_error=message)
+        attempt["status"] = "failed"
+        return False
     return True
 
 
@@ -928,7 +984,7 @@ def _resource_manifest_reference(root: Path, plan, cell, directory: Path) -> dic
     }
 
 
-def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool:
+def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, persist=None) -> bool:
     """Verify saved launch ownership before any recovery command is allowed."""
 
     from .runtime_instrumentation import load_instrumentation
@@ -977,9 +1033,16 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
         delivery = private_delivery_path(phase_dir)
         # Reclamation can be interrupted after removing the directory but
         # before deleting its receipt. Do not recreate that private delivery.
+        rejected = phase.get("observation_error")
+        if rejected and not _phase_capture_error(root, phase, phase["artifacts"]):
+            raise ValueError("saved runtime observation rejection does not match its retained evidence")
         if delivery is not None and not delivery.exists():
-            if phase.get("collection_succeeded"):
-                _require_phase_observation(root, phase, observation_artifacts(root, phase_dir))
+            if phase.get("collection_succeeded") and not rejected:
+                # The public directory could be a partial copy. It cannot
+                # authorize replacement without a receipt for the rejected snapshot.
+                incomplete = _phase_capture_error(root, phase, observation_artifacts(root, phase_dir))
+                if incomplete:
+                    raise ValueError(incomplete)
             delivery = None
         with private_temporary_directory(root, prefix="aisimulate-probe-recovery-") as temporary:
             resource.output_dir = delivery / "diagnostics" if delivery is not None else Path(temporary)
@@ -1021,15 +1084,23 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any]) -> bool
                 if plan.options.executor == "slurm":
                     publish()
             completed = phase["status"] == "publication_pending" or phase.get("collection_succeeded") is True
-            if completed:
-                _require_phase_observation(root, phase, observation_artifacts(root, phase_dir))
+            phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+            if completed and not rejected:
+                phase["artifacts"] = phase["recovery_artifacts"]
+                rejected = _phase_capture_error(root, phase, phase["artifacts"])
+                if rejected:
+                    phase["observation_error"] = rejected
+                    if persist is not None:
+                        persist()
             reclaim_delivery(phase_dir)
-        phase["recovery_artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
         if completed:
-            phase.update(status="completed", artifacts=phase["recovery_artifacts"])
             phase.pop("diagnostic_error", None)
             phase.pop("capture_error", None)
-            recovered_publication = True
+            if phase.get("observation_error"):
+                phase["status"] = attempt["status"] = "failed"
+            else:
+                phase["status"] = "completed"
+                recovered_publication = True
     phases = attempt.get("phases", {})
     if (
         recovered_publication
@@ -1204,8 +1275,19 @@ def probe_runtime(
             previous = entry["attempts"][-1] if entry["attempts"] else None
             continue_attempt = False
             if execute and resume and previous is not None:
+                ids = [item.get("attempt_id") if isinstance(item, dict) else None for item in entry["attempts"]]
+                active = entry.get("active_attempt_id")
+                if (
+                    not all(isinstance(item, str) and item for item in ids)
+                    or active not in ids
+                    or len(ids) != len(set(ids))
+                ):
+                    result["status"] = "failed"
+                    result["diagnostics"].append("saved runtime probe requires a unique active attempt identity")
+                    continue
+                previous = entry["attempts"][ids.index(active)]
                 try:
-                    if _recorded_attempt_valid(root, previous, bundle, plan.options.workload_kinds):
+                    if _recorded_attempt_valid(root, previous, plan, bundle, plan.options.workload_kinds):
                         result.update(
                             status="completed",
                             resumed=True,
@@ -1213,6 +1295,10 @@ def probe_runtime(
                             phases=copy.deepcopy(previous["phases"]),
                         )
                         continue
+                except _MismatchedProbeContext as error:
+                    result["status"] = "failed"
+                    result["diagnostics"].append(str(error))
+                    continue
                 except (OSError, TypeError, KeyError, ValueError) as error:
                     result["diagnostics"].append(f"previous attempt cannot be reused: {error}")
             if execute and plan.options.executor == "slurm" and plan.options.slurm_cpus_per_task is None:
@@ -1224,10 +1310,12 @@ def probe_runtime(
                 continue
             if execute and resume and previous is not None:
                 try:
-                    recovered_publication = _cleanup_previous_attempt(root, plan, previous)
+                    recovered_publication = _cleanup_previous_attempt(
+                        root, plan, previous, persist=lambda: runner._atomic_json(index_path, index)
+                    )
                     runner._atomic_json(index_path, index)
                     if recovered_publication and _recorded_attempt_valid(
-                        root, previous, bundle, plan.options.workload_kinds
+                        root, previous, plan, bundle, plan.options.workload_kinds
                     ):
                         result.update(
                             status="completed",
@@ -1246,8 +1334,10 @@ def probe_runtime(
                         and all(
                             p.get("status") == "completed" and p.get("collection_succeeded") for p in phases.values()
                         )
-                        and _recorded_attempt_valid(root, previous, bundle, tuple(phases), partial=True)
+                        and _recorded_attempt_valid(root, previous, plan, bundle, tuple(phases), partial=True)
                     )
+                    if previous.get("status") == "failed":
+                        runner._atomic_json(index_path, index)
                     if continue_attempt and set(phases) == set(plan.options.workload_kinds):
                         previous.update(status="completed", completed_at=runner._utc_now())
                         runner._atomic_json(index_path, index)
@@ -1420,9 +1510,6 @@ def probe_runtime(
                                 campaign_root=root,
                                 runtime_dir=resource.runtime_dir if plan.options.executor == "slurm" else None,
                             )
-                        if phase["status"] == "publication_pending":
-                            _require_phase_observation(root, phase, observation_artifacts(root, phase_dir))
-                            phase["status"] = "completed"
                     except Exception as error:
                         diagnostics_ok = False
                         phase["diagnostic_error"] = redact(str(error), sensitive_values)
@@ -1435,6 +1522,26 @@ def probe_runtime(
                         result["diagnostics"].append(
                             f"{cell.workload_kind} diagnostic sanitization: {phase['diagnostic_error']}"
                         )
+                    try:
+                        if diagnostics_ok:
+                            phase["artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
+                            if phase["status"] == "publication_pending":
+                                issue = _phase_capture_error(root, phase, phase["artifacts"])
+                                if issue:
+                                    phase["observation_error"] = issue
+                                    result["status"] = "failed"
+                                    result["diagnostics"].append(f"{cell.workload_kind}: {issue}")
+                                    runner._atomic_json(index_path, index)
+                                else:
+                                    phase["status"] = "completed"
+                    except (OSError, ValueError) as error:
+                        diagnostics_ok = False
+                        phase["capture_error"] = redact(str(error), sensitive_values)
+                        if phase["status"] not in {"interrupted", "cleanup_failed"}:
+                            phase["status"] = "publication_pending" if phase.get("collection_succeeded") else "failed"
+                        if result["status"] != "interrupted":
+                            result["status"] = "failed"
+                        result["diagnostics"].append(f"{cell.workload_kind} evidence capture: {phase['capture_error']}")
                     if delivery_directory is not None and teardown_ok and diagnostics_ok:
                         try:
                             delivery_directory.cleanup()
@@ -1446,16 +1553,13 @@ def probe_runtime(
                             result["diagnostics"].append(
                                 f"{cell.workload_kind} delivery cleanup: {redact(str(error), sensitive_values)}"
                             )
-                    try:
-                        if diagnostics_ok:
-                            phase["artifacts"] = _snapshot_probe_artifacts(root, phase_dir)
-                    except (OSError, ValueError) as error:
-                        phase["capture_error"] = redact(str(error), sensitive_values)
-                        if phase["status"] not in {"interrupted", "cleanup_failed"}:
-                            phase["status"] = "publication_pending" if phase.get("collection_succeeded") else "failed"
-                        if result["status"] != "interrupted":
-                            result["status"] = "failed"
-                        result["diagnostics"].append(f"{cell.workload_kind} evidence capture: {phase['capture_error']}")
+                    if (
+                        teardown_ok
+                        and diagnostics_ok
+                        and phase["status"] == "publication_pending"
+                        and phase.get("observation_error")
+                    ):
+                        phase["status"] = "failed"
                     result["phases"][cell.workload_kind] = copy.deepcopy(phase)
                     if execute:
                         attempt["status"] = result["status"] if result["status"] != "completed" else "running"
