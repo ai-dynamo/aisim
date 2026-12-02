@@ -112,7 +112,7 @@ Field tables on these pages use the following columns:
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
-| `engine.cuda_graph_backend_prefill` | Unset (unknown) | fixed | SGLang `--cuda-graph-backend-prefill` of the deployment: `breakable`, `full` or `disabled`. SGLang only; rejected with AFD and whole-forward FPM interpolation. Only the Qwen3.8-Flash-Next prefill host floor reads it; see [Prefill CUDA graph backend](#prefill-cuda-graph-backend). |
+| `engine.cuda_graph_backend_prefill` | Unset (unknown) | fixed | SGLang `--cuda-graph-backend-prefill` of the deployment: `breakable`, `full` or `disabled`. SGLang only; rejected with AFD and whole-forward FPM interpolation. Only the Qwen3.8-Flash-Next prefill host floor reads it; generated SGLang launch arguments carry it. See [Prefill CUDA graph backend](#prefill-cuda-graph-backend). |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
 
 <a id="tokenization"></a>
@@ -410,6 +410,20 @@ and `prefill graph backend unknown; priced as breakable` (unset). A floor that
 reads a row measured for the value, or no floor at all, has no note. Only a
 role that runs prefill (aggregated or prefill) reads the floor, so a
 disaggregated decode role never carries these notes.
+
+The deployment generator, for Task results and Sweeper candidates alike,
+renders a set value as SGLang's `--cuda-graph-backend-prefill` on aggregated
+and prefill workers, and emits nothing for an unset value. A disaggregated
+decode worker runs no prefill forward and gets no flag; SGLang v0.5.23 then
+disables its prefill graph (`apply_cuda_graph_disaggregation_roles` in
+`arg_groups/cuda_graph_hook.py`). An explicit decode-worker override still
+renders. The launch template comes from the generated config version
+(`--generated-config-version`, the Dynamo version matrix, or
+`render-artifacts --version`), which can differ from the performance-data
+version the prediction used. Templates render the flag from SGLang 0.5.15 on,
+the first release that accepts all three values (0.5.14 has the flag without
+`full`). Rendering fails, rather than dropping the value, when the selected
+template has no such flag or the backend is not SGLang.
 
 ## Backend versions
 

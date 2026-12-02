@@ -60,4 +60,11 @@ SPDX-License-Identifier: Apache-2.0
 {%- if sglang['speculative-num-draft-tokens'] is defined and sglang['speculative-num-draft-tokens'] is not none -%}{%- set _ = args.append('--speculative-num-draft-tokens "' ~ sglang['speculative-num-draft-tokens'] ~ '"') -%}{%- endif -%}
 {%- if sglang['disable-overlap-schedule'] -%}{%- set _ = args.append('--disable-overlap-schedule') -%}{%- endif -%}
 {%- if sglang['load-balance-method'] is defined and sglang['load-balance-method'] is not none -%}{%- set _ = args.append('--load-balance-method "' ~ sglang['load-balance-method'] ~ '"') -%}{%- endif -%}
+{#- Guard: SGLang accepts --cuda-graph-backend-prefill {full,breakable,disabled} from v0.5.15
+    (v0.5.14 lacks full), so cli_args.0.5.11.j2 does not render it. A Task or Sweeper value selects
+    the priced prefill host launch cost, and rendering fails when a set value does not reach the
+    launch line of the selected template (generator/prefill_cuda_graph.py
+    require_rendered_prefill_cuda_graph); keep this line in every newer template. The engine-wide
+    value skips PD decode workers. Unset emits nothing (SGLang's own default). -#}
+{%- if sglang['cuda-graph-backend-prefill'] is defined and sglang['cuda-graph-backend-prefill'] is not none -%}{%- set _ = args.append('--cuda-graph-backend-prefill "' ~ sglang['cuda-graph-backend-prefill'] ~ '"') -%}{%- endif -%}
 {{ args | join(' ') }}
