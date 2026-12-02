@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Check a single-host TP4 pilot's decode-side TRT-LLM KV transfer receipts."""
+"""Check a single-host TP4 pilot's decode-side TRT-LLM KV transfer receipts.
+
+The loop over the decode ranks' transfer summaries is adapted from
+`_deepseek_v41_handoff` in TensorRT-LLM v1.4.0rc2 (Apache-2.0, Copyright NVIDIA
+CORPORATION & AFFILIATES):
+https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/disaggregated/test_disaggregated.py#L3066-L3123
+Modified here: it keeps every request's receipts with their file hashes and ties
+the checked request to the Dynamo request ID.
+"""
 
 import argparse
 import csv
@@ -66,6 +74,7 @@ def check(directory, client, prefill_log, decode_log):
         raise ValueError(f"Prefill and decode mappings disagree for {request_id}")
     transfers = defaultdict(dict)
     evidence = {}
+    # Adapted from TensorRT-LLM's `_deepseek_v41_handoff` (see the module docstring).
     for path in sorted(directory.glob("*_gen_transfer_summary.csv")):
         rank = int(path.name.removesuffix("_gen_transfer_summary.csv").rsplit("_", 1)[-1])
         with path.open(newline="") as source:

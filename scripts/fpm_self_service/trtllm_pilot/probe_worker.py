@@ -7,7 +7,6 @@ Usage: python probe_worker.py NEW_RAW_JSONL [normal dynamo.trtllm worker args ..
 """
 
 import json
-import os
 import runpy
 import sys
 
@@ -19,8 +18,6 @@ def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     path = sys.argv.pop(1)
-    if os.environ.get("DYN_TRTLLM_FPM_TIMING_SOURCE") != "gpuForwardTimeMS":
-        raise SystemExit("Set DYN_TRTLLM_FPM_TIMING_SOURCE=gpuForwardTimeMS on the pilot worker")
 
     from tensorrt_llm.llmapi.llm import BaseLLM
 
