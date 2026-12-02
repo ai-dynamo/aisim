@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from aisim.fpm_advisory import prefill_graph_advisory
@@ -364,16 +365,18 @@ def run_fpm(
                         "full collection requires usable prefill and decode readiness for this exact runtime/launch; "
                         "inspect --check-readiness and run --smoke --execute first"
                     )
+            delivery = nullcontext()
             if not recovery_only and resolved[1].get("K8sConfig", {}).get("extra_env"):
-                from collector.fpm_forward.config import resolve_archived_generator_overrides
+                from collector.fpm_forward.config import bind_generator_environment
 
                 environment = {
                     item["name"]: item["value"]
                     for item in (deployment.extra_env if deployment else []) or []
                     if "value" in item
                 }
-                resolved = (frozen, resolve_archived_generator_overrides(resolved[1], environment=environment))
-            errors = run_resolved(args, resolved)
+                delivery = bind_generator_environment(resolved[1], environment)
+            with delivery:
+                errors = run_resolved(args, resolved)
             status = collector_status = 1 if errors else 0
             if errors:
                 print(json.dumps(errors, indent=2, sort_keys=True), file=sys.stderr)

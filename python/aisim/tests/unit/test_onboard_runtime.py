@@ -4337,6 +4337,61 @@ def test_first_public_probe_delivers_literal_token_without_export(tmp_path, monk
             assert token.encode() not in artifact.read_bytes(), artifact
 
 
+@pytest.mark.parametrize("form", ["historical-reference", "historical-with-literal", "literal"])
+def test_probe_backed_collect_fpm_keeps_environment_identity_through_delivery(tmp_path, capsys, monkeypatch, form):
+    from collector.fpm_forward import runner
+    from collector.fpm_forward.config import resolve_archived_generator_overrides
+
+    from .collector.test_runtime_observations import _replace_launch
+
+    name, value = "DYN_BENCH_PREFILL_CONTENT", "sharegpt"
+    literal = {"name": name, "value": value}
+    reference = {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(value.encode()).hexdigest()}
+    original = observation_fixture
+    declaration = literal if form == "literal" else reference
+
+    def with_environment(*args, **kwargs):
+        index, launches = original(*args, **kwargs)
+        for key, launch in launches.items():
+            launch["deployment"]["extra_env"] = [declaration]
+            launches[key] = normalize_probe_launch(launch)
+        _replace_launch(index, launches)
+        return index, launches
+
+    monkeypatch.setattr(sys.modules[__name__], "observation_fixture", with_environment)
+    checkpoint, _, _, files = _imported(tmp_path, capsys, capacity_multiplier=10)
+    root = tmp_path / "collection"
+    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    save_checkpoint(checkpoint, patch={}, expected_revision=_load(checkpoint).revision, accept=["tp2"])
+    capsys.readouterr()
+    command = json.loads((root / "commands.json").read_text())["fpm_run_local"][1:] + ["--smoke", "--limit", "1"]
+    if form == "historical-with-literal":
+        command[command.index("--extra-env") + 1] = json.dumps([literal])
+    monkeypatch.setenv(name, value if form == "historical-reference" else "wrong")
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+
+    class WorkerRendered(BaseException):
+        pass
+
+    render = runner._render_cell
+
+    def check_delivery(plan, cell, directory, overrides, **kwargs):
+        artifacts = render(plan, cell, directory, overrides, **kwargs)
+        if kwargs.get("resolve_environment", True):
+            assert f"export {name}={value}" in (directory / runner.RUNTIME_ENV_FILENAME).read_text().splitlines()
+            raise WorkerRendered
+        return artifacts
+
+    monkeypatch.setattr(runner, "_render_cell", check_delivery)
+    with pytest.raises(WorkerRendered):
+        cli.main(command)
+    archived = json.loads(next((root / "fpm-artifacts").rglob("generator-overrides.json")).read_text())
+    assert [entry for entry in archived["K8sConfig"]["extra_env"] if entry["name"] == name] == [declaration]
+    if form == "historical-with-literal":
+        with pytest.raises(ValueError, match="requires the original value"):
+            resolve_archived_generator_overrides(archived)
+
+
 def test_probe_backed_plan_command_roundtrips_private_extra_env(tmp_path, capsys, monkeypatch):
     from aisim.support import runtime
 

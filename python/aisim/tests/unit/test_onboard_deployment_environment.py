@@ -4,6 +4,7 @@
 """Deployment startup inputs survive the public collection command."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 import traceback
@@ -97,10 +98,17 @@ def test_runtime_probe_failures_redact_environment_and_exception_chain(monkeypat
         if executor == "slurm":
             assert "HF_TOKEN=" + token not in command
             diagnostic = str(command) + token
-        else:
+        elif "create" in command:
             manifest = json.loads(kwargs["input"])
-            assert manifest["spec"]["containers"][0]["env"][0]["value"] == token.replace("$", "$$")
+            assert "env" not in manifest["spec"]["containers"][0]
+            assert token not in kwargs["input"]
+            return subprocess.CompletedProcess(command, 0, "", "")
+        elif "exec" in command:
+            assert token not in str(command)
+            assert json.loads(kwargs["input"]) == {"HF_TOKEN": token, "EMPTY": ""}
             diagnostic = kwargs["input"]
+        else:
+            return subprocess.CompletedProcess(command, 0, "", "")
         if failure == "timeout":
             raise subprocess.TimeoutExpired(command, 300, stderr=b"")
         if failure == "oserror":
@@ -117,6 +125,45 @@ def test_runtime_probe_failures_redact_environment_and_exception_chain(monkeypat
         for encoded in (value, repr(value)[1:-1], json.dumps(value)[1:-1]):
             assert encoded not in rendered
     assert error.value.__cause__ is None and error.value.__context__ is None
+
+
+def test_probe_delivers_archived_private_value_only_over_exec_stdin(monkeypatch):
+    from aisimulate.support import versioning
+
+    token = "synthetic-private-probe-value"
+    monkeypatch.setenv("HF_TOKEN", token)
+    deployment = FPMDeployment(
+        image="fixture:image",
+        extra_env=[
+            {
+                "name": "HF_TOKEN",
+                "value_from_env": "HF_TOKEN",
+                "value_sha256": hashlib.sha256(token.encode()).hexdigest(),
+            },
+            {"name": "FPM_READINESS_TIMEOUT_SECONDS", "value": "120"},
+        ],
+    )
+    phases = []
+
+    def run(command, *, payload=None, **kwargs):
+        assert all(token not in arg for arg in command)
+        if "create" in command:
+            phases.append("create")
+            assert token not in payload
+            assert json.loads(payload)["spec"]["containers"][0]["env"] == [
+                {"name": "FPM_READINESS_TIMEOUT_SECONDS", "value": "120"}
+            ]
+        elif "exec" in command:
+            phases.append("exec")
+            assert json.loads(payload) == {"HF_TOKEN": token}
+            return 'AISIM_RUNTIME_VERSION={"backend_version":"0.28.0"}'
+        elif "delete" in command:
+            phases.append("delete")
+        return ""
+
+    monkeypatch.setattr(versioning, "_run", run)
+    assert versioning.detect_runtime_versions(deployment) == {"backend_version": "0.28.0"}
+    assert phases == ["create", "exec", "delete"]
 
 
 def test_short_environment_values_preserve_diagnostic_numbers():
@@ -220,6 +267,54 @@ def test_public_collection_environment_roundtrips_yaml_unicode(tmp_path, value):
     assert parsed["K8sConfig"]["extra_env"][0]["value"].encode() == value.encode()
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '[{"name":"DYN_BENCH_PREFILL_CONTENT","value":"zeroes","value":"random"}]',
+        '[{"name":"FOO","name":"BAR","value":"private-input"}]',
+        "[{name: DYN_BENCH_PREFILL_CONTENT, value: zeroes, value: random}]",
+        "[{name: FOO, name: BAR, value: private-input}]",
+    ],
+)
+def test_inline_environment_rejects_duplicate_fields(raw):
+    from collector.fpm_forward.entry import _inline_overrides
+
+    with pytest.raises(ValueError, match="duplicate object key") as error:
+        _inline_overrides(["K8sConfig.extra_env=" + raw])
+    assert "private-input" not in str(error.value)
+
+
+def test_inline_environment_preserves_yaml_merge_semantics():
+    from collector.fpm_forward.entry import _inline_overrides
+
+    raw = "[{<<: {name: DYN_BENCH_PREFILL_CONTENT, value: random}, value: sharegpt}]"
+    assert _inline_overrides(["K8sConfig.extra_env=" + raw])["K8sConfig"]["extra_env"] == [
+        {"name": "DYN_BENCH_PREFILL_CONTENT", "value": "sharegpt"}
+    ]
+
+
+@pytest.mark.parametrize("value", [None, "1", "900", "3600", "0", "3601", "reference"])
+def test_readiness_preview_requires_a_public_timeout_literal(monkeypatch, value):
+    from collector.fpm_forward.cli import _parser
+    from collector.fpm_forward.entry import _load_generator_overrides
+
+    def reference(name, literal):
+        return {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(literal.encode()).hexdigest()}
+
+    name = "FPM_READINESS_TIMEOUT_SECONDS"
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv(name, raising=False)
+    entries = [reference("HF_HOME", "/private/hf-home")]
+    if value is not None:
+        entries.append(reference(name, "900") if value == "reference" else {"name": name, "value": value})
+    args = _parser().parse_args(["--generator-set", "K8sConfig.extra_env=" + json.dumps(entries)])
+    if value in {"reference", "0", "3601"}:
+        with pytest.raises(ValueError, match=name + " must be an integer from 1 through 3600, supplied as a literal"):
+            _load_generator_overrides(args)
+    else:
+        assert _load_generator_overrides(args)["K8sConfig"]["extra_env"] == entries
+
+
 @pytest.mark.parametrize("credential", ["matching", "missing", "changed"])
 def test_probe_backed_collection_delivers_caller_literals_privately(tmp_path, monkeypatch, capsys, credential):
     from contextlib import nullcontext
@@ -228,7 +323,8 @@ def test_probe_backed_collection_delivers_caller_literals_privately(tmp_path, mo
     from aisimulate.support import collection_readiness, fpm, plan, runtime
     from collector.fpm_forward import entry
     from collector.fpm_forward.cli import _parser
-    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.config import archive_generator_overrides, resolve_archived_generator_overrides
+    from collector.fpm_forward.private_inputs import private_values
 
     token = "/synthetic/private-hf-cache"
     request = SupportRequest.model_validate(
@@ -280,7 +376,10 @@ def test_probe_backed_collection_delivers_caller_literals_privately(tmp_path, mo
 
     def execute(args, resolved):
         deliveries.append(resolved[1])
-        assert {"name": "HF_HOME", "value": token} in resolved[1]["K8sConfig"]["extra_env"]
+        assert resolved[1]["K8sConfig"]["extra_env"] == archived
+        delivered = resolve_archived_generator_overrides(resolved[1])
+        assert {"name": "HF_HOME", "value": token} in delivered["K8sConfig"]["extra_env"]
+        assert private_values(resolved[1])["HF_HOME"] == token
         return []
 
     if credential == "matching":

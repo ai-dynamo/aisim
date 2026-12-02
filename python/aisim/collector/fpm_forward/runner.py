@@ -79,8 +79,10 @@ from .private_inputs import (
     RECEIPT,
     discard_diagnostics,
     is_native_result,
+    private_delivery_path,
     private_temporary_directory,
     private_values,
+    publish_private_diagnostics,
     reclaim_delivery,
     redact,
     redact_diagnostics,
@@ -2222,6 +2224,33 @@ def _cell_runner(plan: FPMCollectionPlan, cell: FPMCell, manifest: Path, cell_di
     return KubernetesCellRunner(manifest, cell_dir)
 
 
+def _publish_slurm_results(delivery, cell_dir, cell, generator_overrides, campaign_root):
+    source = delivery / "diagnostics"
+    if source.exists():
+        publish_private_diagnostics(
+            source,
+            cell_dir,
+            lambda snapshot: sanitize_recovered_diagnostics(snapshot, generator_overrides, cell=cell),
+            campaign_root=campaign_root,
+            runtime_dir=delivery / "slurm-runtime",
+        )
+
+
+def _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, campaign_root):
+    delivery = private_delivery_path(cell_dir)
+    resource = _cell_runner(plan, cell, cell_dir / FPM_MANIFEST_FILENAME, cell_dir)
+    if delivery is not None and (delivery / "diagnostics").is_dir():
+        resource.output_dir = delivery / "diagnostics"
+    try:
+        resource._private_values = private_values(generator_overrides, verify=True)
+    except ValueError:
+        resource._private_values = None
+    resource.cleanup()
+    if delivery is not None:
+        _publish_slurm_results(delivery, cell_dir, cell, generator_overrides, campaign_root)
+    reclaim_delivery(cell_dir)
+
+
 def _salvage_artifacts(resource, cell_id: str) -> None:
     """Best-effort artifact salvage after a failed or interrupted attempt.
 
@@ -2378,9 +2407,7 @@ def _recover_completed_attempt(
             if isinstance(resource, SlurmCellRunner):
                 resource._diagnostic_update = diagnostic_update
                 try:
-                    resource._private_values = private_values(
-                        resolve_archived_generator_overrides(generator_overrides or {})
-                    )
+                    resource._private_values = private_values(generator_overrides or {}, verify=True)
                 except ValueError:
                     # Keep structured failure metadata when the original private
                     # inputs needed to redact command output are unavailable.
@@ -2579,7 +2606,9 @@ def _run_collection_impl(
     observation_archive_failed: set[str] = set()
 
     def archive_observations(cell, record) -> bool:
-        if instrumentation is None:
+        if instrumentation is None or formal_database_terminal:
+            # Publication already validated this attempt. Retention can reclaim
+            # any part of its raw tree independently of the committed database.
             return True
         from .runtime_probe import record_collection_observations
 
@@ -2587,7 +2616,7 @@ def _run_collection_impl(
             from .database import _is_k31, _validate_backend_markers, require_k31_worker_evidence, require_kda_real_kv
 
             sanitize_recovered_diagnostics(root / "cells" / cell.cell_id, generator_overrides, cell=cell)
-            validate_worker = record["status"] == "passed" and not formal_database_terminal and _is_k31(plan)
+            validate_worker = record["status"] == "passed" and _is_k31(plan)
             rejected = False
             if validate_worker:
                 try:
@@ -2674,8 +2703,7 @@ def _run_collection_impl(
             ):
                 continue
             try:
-                _cell_runner(plan, cell, cell_dir / FPM_MANIFEST_FILENAME, cell_dir).cleanup()
-                reclaim_delivery(cell_dir)
+                _sweep_slurm_delivery(plan, cell, cell_dir, generator_overrides, Path(artifact_root))
                 if {"cleanup_error", "private_cleanup_error", "private_sweep_cleanup_error"} & entry.keys():
                     entry.pop("cleanup_error", None)
                     entry.pop("private_cleanup_error", None)
@@ -2936,6 +2964,8 @@ def _run_collection_impl(
         _atomic_json(checkpoint_path, checkpoint)
         resource = None
         delivery_directory = None
+        slurm_results = None
+        slurm_results_published = False
         try:
             base_record.update(_configured_sampling_metadata(plan, cell, smoke=smoke, bundle=instrumentation))
             _atomic_json(checkpoint_path, checkpoint)
@@ -2971,6 +3001,9 @@ def _run_collection_impl(
             resource._campaign_root = Path(artifact_root)
             if private_delivery and getattr(plan.options, "executor", "kubernetes") == "slurm":
                 resource.runtime_dir = worker_dir / "slurm-runtime"
+                slurm_results = worker_dir
+                resource.output_dir = worker_dir / "diagnostics"
+                resource.output_dir.mkdir()
             # A prior invocation may have left the same-named workload alive
             # (cleanup timeout, killed collector host) even when THIS
             # checkpoint has no record of the cell: workload names derive
@@ -3057,6 +3090,9 @@ def _run_collection_impl(
             phase_marks["execute_wall_s"] = round(time.monotonic() - mark, 3)
             mark = time.monotonic()
             resource.collect(pods)
+            if slurm_results is not None:
+                _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, Path(artifact_root))
+                slurm_results_published = True
             redact_diagnostics(cell_dir, sensitive_values, cell=cell)
             phase_marks["collect_s"] = round(time.monotonic() - mark, 3)
             _validate_points_receipts(plan, cell, cell_dir / "raw", attempt_id, smoke=smoke)
@@ -3128,7 +3164,14 @@ def _run_collection_impl(
                             "classification": "resource_cleanup_failed",
                         }
                     )
-            if delivery_directory is not None and teardown_ok:
+            publication_error = None
+            if slurm_results is not None and not slurm_results_published:
+                try:
+                    _publish_slurm_results(slurm_results, cell_dir, cell, generator_overrides, Path(artifact_root))
+                except Exception as error:
+                    # Keep the private mount and its receipt for plain resume.
+                    publication_error = error
+            if delivery_directory is not None and teardown_ok and publication_error is None:
                 try:
                     delivery_directory.cleanup()
                 except Exception as cleanup_error:
@@ -3147,6 +3190,8 @@ def _run_collection_impl(
                     )
             diagnostics_ok = True
             try:
+                if publication_error is not None:
+                    raise publication_error
                 redact_diagnostics(cell_dir, sensitive_values, cell=cell)
             except Exception as error:
                 diagnostics_ok = False

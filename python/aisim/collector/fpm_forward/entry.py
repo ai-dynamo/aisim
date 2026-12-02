@@ -56,6 +56,20 @@ def _deep_merge(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _unique_environment_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate object key in K8sConfig.extra_env")
+    return fields
+
+
+class _EnvironmentLoader(yaml.SafeLoader):
+    def flatten_mapping(self, node):
+        # Check each original mapping before YAML expands its merge keys.
+        _unique_environment_fields([(key.value, None) for key, _ in node.value])
+        super().flatten_mapping(node)
+
+
 def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     for item in items or ():
@@ -73,11 +87,11 @@ def _inline_overrides(items: list[str] | None) -> dict[str, Any]:
             cursor = child
         if keys == ["K8sConfig", "extra_env"]:
             try:
-                cursor[keys[-1]] = json.loads(raw_value)
-                continue
+                cursor[keys[-1]] = json.loads(raw_value, object_pairs_hook=_unique_environment_fields)
             except json.JSONDecodeError:
-                pass  # CLI callers can also supply the original YAML syntax.
-        cursor[keys[-1]] = yaml.safe_load(raw_value)
+                cursor[keys[-1]] = yaml.load(raw_value, Loader=_EnvironmentLoader)
+        else:
+            cursor[keys[-1]] = yaml.safe_load(raw_value)
     return payload
 
 

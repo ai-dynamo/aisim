@@ -15,22 +15,38 @@ from pathlib import Path
 
 from aisim.fpm_contract import FPM_BENCHMARK_RESULT_GLOB, FPM_RESOLVED_CONFIG_GLOB
 
-from .config import archive_generator_overrides, resolve_archived_generator_overrides
+from .config import archive_generator_overrides, delivery_environment_value, resolve_archived_generator_overrides
 from .runtime_instrumentation import OBSERVATION_SCHEMA
 
 RECEIPT = ".private-delivery.json"
 
 
-def private_values(overrides):
+def private_values(overrides, *, verify=False, environment=None):
+    """Keep the archived private names even when a newer collector recognizes a control as public."""
     archived = archive_generator_overrides(overrides)
     private = {item["name"] for item in archived["K8sConfig"]["extra_env"] if "value_from_env" in item}
+    if verify:
+        overrides = resolve_archived_generator_overrides(overrides, environment=environment)
     literals = {
         item["name"]: item["value"] for item in overrides.get("K8sConfig", {}).get("extra_env") or [] if "value" in item
     }
-    return tuple(value for name in private if (value := literals.get(name, os.environ.get(name))))
+    return {name: value for name in private if (value := literals.get(name, delivery_environment_value(name)))}
+
+
+def _offline_flags(values):
+    if not isinstance(values, dict):
+        return {}
+    return {
+        name: value
+        for name, value in values.items()
+        if name in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"} and value in {"0", "1"}
+    }
 
 
 def redact(text, values):
+    flags = _offline_flags(values)
+    if isinstance(values, dict):
+        values = [value for name, value in values.items() if name not in flags]
     for value in sorted(set(values), key=len, reverse=True):
         for representation in (
             json.dumps(value)[1:-1],
@@ -39,6 +55,16 @@ def redact(text, values):
             value,
         ):
             text = text.replace(representation, "<redacted>")
+    for name, value in flags.items():
+        if name not in text:
+            continue
+        # Shell assignments, environment maps and flat {name, value} log entries.
+        env_key = rf"""(?<!\w)["']?{name}["']?\s*[:=]\s*"""
+        name_field = rf"""["']name["']\s*:\s*["']{name}["']"""
+        value_field = r"""["']value["']\s*:\s*"""
+        digit = rf"""(["']?){value}\2(?=$|[\s,;}}\])])"""
+        text = re.sub(rf"({env_key}|{name_field}\s*,\s*{value_field}){digit}", r"\1\2<redacted>\2", text)
+        text = re.sub(rf"({value_field}){digit}(?=\s*,\s*{name_field})", r"\1\2<redacted>\2", text)
     return text
 
 
@@ -59,10 +85,47 @@ def _observation_envelope(payload):
     return isinstance(payload, dict) and payload.get("schema_version") == OBSERVATION_SCHEMA
 
 
+def _sanitize_observation(path, payload, values, update):
+    """Only project diagnostic fields; preserve measured values and identity hashes."""
+    changed = False
+
+    def scrub(fields):
+        nonlocal changed
+        if isinstance(fields, list):
+            for value in fields:
+                scrub(value)
+        if not isinstance(fields, dict):
+            return
+        for key, value in fields.items():
+            if key in {"error", "capture_error"} and isinstance(value, str):
+                clean = redact(value, values) if values is not None else "<redacted>"
+                if clean != value:
+                    fields[key] = clean
+                    changed = True
+            elif key != "launch":
+                scrub(value)
+
+    loaded = payload.get("loaded_model_config")
+    if isinstance(loaded, dict) and isinstance(loaded.get("path"), str):
+        old = loaded["path"]
+        clean = redact(old, values) if values is not None else "<redacted>"
+        if clean != old:
+            loaded["path"] = clean
+            changed = True
+    scrub(payload)
+    if changed:
+        content = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+        if update is None:
+            path.write_bytes(content)
+        else:
+            update(path, content)
+
+
 def redact_diagnostics(directory, values, *, cell=None, update=None):
     """Sanitize retained text after exact transport verification, before archival."""
     if not values:
         return
+    flags = _offline_flags(values)
     for name in ("raw", "logs"):
         root = Path(directory) / name
         if not root.exists():
@@ -90,6 +153,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                         pass  # Preserve malformed diagnostic text, with secrets removed.
                     else:
                         if name == "raw" and _observation_envelope(payload):
+                            _sanitize_observation(path, payload, values, update)
                             continue
                         markers = {}
                         if name == "raw" and path.match(FPM_RESOLVED_CONFIG_GLOB) and cell is not None:
@@ -105,20 +169,32 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                             if isinstance(value, dict):
                                 if any(redact(key, values) != key for key in value):
                                     # Renaming keys can merge distinct entries.
-                                    # Discard this diagnostic instead; native
-                                    # evidence uses the separate path above.
                                     raise ValueError("private diagnostic key")
-                                return {key: scrub(item, (*location, key)) for key, item in value.items()}
+                                result = {key: scrub(item, (*location, key)) for key, item in value.items()}
+                                for key, item in value.items():
+                                    flag = value.get("name") if key == "value" else key
+                                    if isinstance(flag, str) and flag in flags and item == flags[flag]:
+                                        result[key] = "<redacted>"
+                                return result
                             return value
 
                         try:
                             redacted = scrub(payload)
                         except ValueError:
-                            if update is None:
-                                path.unlink()
+                            if markers:
+                                from .database import _observed_backend_markers
+
+                                try:
+                                    redacted = _observed_backend_markers(cell, Path(directory))[path]
+                                except (OSError, TypeError, ValueError, KeyError):
+                                    # Readers must still reject configurations with a missing or mismatched marker.
+                                    redacted = {}
                             else:
-                                update(path, None)
-                            continue
+                                if update is None:
+                                    path.unlink()
+                                else:
+                                    update(path, None)
+                                continue
                         if redacted == payload:
                             continue
                         sanitized = json.dumps(redacted, ensure_ascii=False) + "\n"
@@ -129,7 +205,7 @@ def redact_diagnostics(directory, values, *, cell=None, update=None):
                         update(path, sanitized.encode())
 
 
-def slurm_delivery_path(cell_dir):
+def private_delivery_path(cell_dir):
     """Validate a saved private delivery before reading or reclaiming it."""
     cell_dir = Path(cell_dir).resolve()
     receipt = cell_dir / RECEIPT
@@ -144,20 +220,23 @@ def slurm_delivery_path(cell_dir):
         or not re.fullmatch(re.escape(prefix) + r"[a-z0-9_]+", path.name)
         or path.is_relative_to(Path(saved["campaign"]).resolve())
     ):
-        raise ValueError("invalid private Slurm delivery receipt")
+        raise ValueError("invalid private delivery receipt")
     if path.exists() and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077):
-        raise ValueError("private Slurm delivery requires caller-owned mode 0700")
+        raise ValueError("private delivery requires caller-owned mode 0700")
     return path
 
 
-def reclaim_delivery(cell_dir, *, update=None):
-    """Call only after verified teardown of this cell's owned Slurm steps."""
-    path = slurm_delivery_path(cell_dir)
+def reclaim_delivery(cell_dir, *, update=None, keep_receipt=False):
+    """Call only after verified teardown of this cell's owned resources."""
+    path = private_delivery_path(cell_dir)
     if path is None:
         return
     receipt = Path(cell_dir).resolve() / RECEIPT
     if path.exists():
         shutil.rmtree(path)
+    if keep_receipt:
+        # A frozen repeatability sample includes the receipt in its manifest.
+        return
     if update is None:
         receipt.unlink()
     else:
@@ -181,6 +260,7 @@ def discard_diagnostics(directory, *, keep=(), update=None):
                         pass
                     else:
                         if _observation_envelope(payload):
+                            _sanitize_observation(path, payload, None, update)
                             continue
             if update is None:
                 path.unlink()
@@ -191,7 +271,7 @@ def discard_diagnostics(directory, *, keep=(), update=None):
 def sanitize_recovered_diagnostics(directory, overrides, *, cell=None, environment=None, update=None):
     """Retain diagnostics only when all redaction values match their saved digests."""
     try:
-        resolved = resolve_archived_generator_overrides(overrides, environment=environment)
+        values = private_values(overrides, verify=True, environment=environment)
     except ValueError:
         # Recovery of native measurements does not require credentials. Without
         # verified values, retain only the verified, allowlisted backend markers.
@@ -210,29 +290,26 @@ def sanitize_recovered_diagnostics(directory, overrides, *, cell=None, environme
         finally:
             discard_diagnostics(directory, keep=retained, update=update)
     else:
-        redact_diagnostics(directory, private_values(resolved), cell=cell, update=update)
+        redact_diagnostics(directory, values, cell=cell, update=update)
 
 
-class SlurmDelivery:
-    """No GC cleanup: mounted files must survive until verified teardown."""
+class PrivateDelivery:
+    """Receipt-backed staging survives process loss until verification and publication."""
 
-    def __init__(self, campaign, cell_dir):
+    def __init__(self, campaign, cell_dir, *, root=None):
         campaign, self.cell_dir = Path(campaign).resolve(), Path(cell_dir).resolve()
-        configured_root = os.environ.get("AISIMULATE_PRIVATE_DELIVERY_ROOT")
-        if not configured_root:
-            raise ValueError(
-                "Slurm requires AISIMULATE_PRIVATE_DELIVERY_ROOT on shared storage readable by compute nodes"
-            )
-        root = Path(configured_root).expanduser().resolve()
-        if root.is_relative_to(campaign):
-            raise ValueError("private Slurm delivery root must be outside the campaign tree")
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
-            raise ValueError("private Slurm delivery root requires caller-owned mode 0700")
         if (self.cell_dir / RECEIPT).exists():
-            raise ValueError("reclaim abandoned private delivery after verified Slurm teardown before rendering")
+            raise ValueError("reclaim abandoned private delivery after verified teardown before rendering")
         prefix = "aisimulate-" + hashlib.sha256(str(self.cell_dir).encode()).hexdigest()[:20] + "-"
-        self.name = tempfile.mkdtemp(prefix=prefix, dir=root)
+        if root is None:
+            # Keep Kubernetes results alongside the campaign on shared storage.
+            # An existing campaign may grant write access only within its directory.
+            try:
+                self.name = tempfile.mkdtemp(prefix=prefix, dir=campaign.parent)
+            except PermissionError:
+                self.name = tempfile.mkdtemp(prefix=prefix, dir=_private_temp_parent(campaign))
+        else:
+            self.name = tempfile.mkdtemp(prefix=prefix, dir=root)
         from .runner import _atomic_json
 
         try:
@@ -245,12 +322,77 @@ class SlurmDelivery:
         reclaim_delivery(self.cell_dir)
 
 
-def private_temporary_directory(campaign, *, prefix):
+class SlurmDelivery(PrivateDelivery):
+    def __init__(self, campaign, cell_dir):
+        campaign = Path(campaign).resolve()
+        configured_root = os.environ.get("AISIMULATE_PRIVATE_DELIVERY_ROOT")
+        if not configured_root:
+            raise ValueError(
+                "Slurm requires AISIMULATE_PRIVATE_DELIVERY_ROOT on shared storage readable by compute nodes"
+            )
+        root = Path(configured_root).expanduser().resolve()
+        if root.is_relative_to(campaign):
+            raise ValueError("private Slurm delivery root must be outside the campaign tree")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+            raise ValueError("private Slurm delivery root requires caller-owned mode 0700")
+        super().__init__(campaign, cell_dir, root=root)
+
+
+def probe_delivery_directory(campaign, cell_dir, executor):
+    return SlurmDelivery(campaign, cell_dir) if executor == "slurm" else PrivateDelivery(campaign, cell_dir)
+
+
+def _private_temp_parent(campaign):
     campaign = Path(campaign).resolve()
     scratch = Path(tempfile.gettempdir()).resolve()
     # TMPDIR may point into the campaign being archived.
-    parent = campaign.parent if scratch.is_relative_to(campaign) else scratch
-    return tempfile.TemporaryDirectory(dir=parent, prefix=prefix)
+    return campaign.parent if scratch.is_relative_to(campaign) else scratch
+
+
+def private_temporary_directory(campaign, *, prefix):
+    return tempfile.TemporaryDirectory(dir=_private_temp_parent(campaign), prefix=prefix)
+
+
+def publish_private_diagnostics(
+    source: Path, phase_dir: Path, sanitize, *, campaign_root: Path, runtime_dir: Path | None = None
+):
+    """Snapshot privately, sanitize completely, then publish only sanitized bytes.
+
+    Workers may still be writing after failed teardown. Sanitizing the live
+    directory before copying it would allow a later write to bypass redaction.
+    Neither sanitization nor private cleanup failure can expose these originals.
+    """
+    with private_temporary_directory(campaign_root, prefix="aisimulate-probe-diagnostics-") as temporary:
+        snapshot = Path(temporary)
+
+        def copy_files(origin, target, *, inputs=None):
+            if origin.is_symlink():
+                raise ValueError("runtime diagnostics cannot contain symlinks")
+            if not origin.exists():
+                return
+            for path in origin.rglob("*"):
+                if path.is_symlink():
+                    raise ValueError("runtime diagnostics cannot contain symlinks")
+                # Rendered launch inputs already have retained, credential-free
+                # copies. Preserve files produced by the runtime, not private
+                # environment scripts copied into its working directory.
+                if inputs is not None and (inputs / path.relative_to(origin)).exists():
+                    continue
+                if path.is_file():
+                    destination = target / path.relative_to(origin)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, destination)
+
+        for name in ("raw", "logs"):
+            copy_files(source / name, snapshot / name)
+        allocation = source / "slurm-cpu-allocation.json"
+        if allocation.is_file() and not allocation.is_symlink():
+            shutil.copy2(allocation, snapshot / allocation.name)
+        if runtime_dir is not None:
+            copy_files(runtime_dir, snapshot / "logs" / "slurm-runtime", inputs=runtime_dir.parent)
+        sanitize(snapshot)
+        copy_files(snapshot, phase_dir)
 
 
 def delivery_directory(campaign, cell_dir, executor):

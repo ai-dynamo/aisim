@@ -36,6 +36,7 @@ def _spec(spec, vllm_config):
         "spec_type": name,
         "block_size_tokens": spec.block_size,
         "spec_page_size_bytes": spec.page_size_bytes,
+        "block_stride_alignment_bytes": spec.get_block_stride_alignment(),
         "sliding_window": getattr(spec, "sliding_window", None),
         "attention_chunk_size": getattr(spec, "attention_chunk_size", None),
         "extra_retained_tokens": getattr(spec, "extra_retained_tokens", 0),
@@ -120,6 +121,15 @@ def _view(tensor, ids):
     }
 
 
+def _cache_builder(config):
+    from vllm.platforms import current_platform
+
+    return {
+        "platform": legacy._class_name(current_platform),
+        "builder": current_platform.get_kv_cache_config_builder_cls(config),
+    }
+
+
 def worker_memory(owner):
     _require_baseline(owner)
     if not getattr(owner, "_fpm_cache_initialized", False):
@@ -161,6 +171,7 @@ def worker_memory(owner):
         )
     return {
         "allocation_layout": LAYOUT,
+        "cache_builder": _cache_builder(owner.vllm_config),
         "num_blocks": config.num_blocks,
         "available_cache_bytes": owner._fpm_available_cache_bytes,
         "allocated_cache_bytes": sum(storages.values()),

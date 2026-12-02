@@ -379,9 +379,12 @@ class SlurmCellRunner:
     def collect(self, pods: list[str], *, require_benchmark: bool = True) -> None:
         from .private_inputs import redact_diagnostics
 
-        redact_diagnostics(
-            self.output_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
-        )
+        # Private workers may still write to the mount after an interrupted
+        # step. The caller snapshots and sanitizes it independently.
+        if self.output_dir == self.cell_dir:
+            redact_diagnostics(
+                self.output_dir, getattr(self, "_private_values", ()), cell=getattr(self, "_diagnostic_cell", None)
+            )
         if require_benchmark and not any(
             list((self.output_dir / "raw" / unit).glob(FPM_BENCHMARK_RESULT_GLOB)) for unit in pods
         ):

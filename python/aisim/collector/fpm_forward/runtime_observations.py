@@ -1005,6 +1005,7 @@ def _physical_views(
     context: int | None = None,
     sequences: int | None = None,
     metadata_builders: int = 1,
+    runtime_source_revision: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     from .runtime_k31 import LAYOUT
 
@@ -1029,7 +1030,7 @@ def _physical_views(
     if hybrid and reserved != [scheduled["null_block_id"]]:
         raise ValueError("additional initialized reservations lack an audited permanent-reservation mapping")
     groups = runtime_memory._normalized_groups(cache, scheduled, page, context=context)
-    from .runtime_k31 import LAYOUT, validate_views
+    from .runtime_k31 import LAYOUT, LEGACY_SOURCE_REVISION, validate_views
 
     if cache.get("allocation_layout") == LAYOUT:
         if reserved != [scheduled["null_block_id"]]:
@@ -1042,7 +1043,15 @@ def _physical_views(
             ):
                 raise ValueError("K3.1 cache group pool or retention is unsupported")
         validate_views(
-            cache, precision, count, page, context=context, sequences=sequences, metadata_builders=metadata_builders
+            cache,
+            precision,
+            count,
+            page,
+            context=context,
+            sequences=sequences,
+            metadata_builders=metadata_builders,
+            verify_planner_slot=runtime_source_revision is not None
+            and runtime_source_revision != LEGACY_SOURCE_REVISION,
         )
         # Pinned vLLM kv_cache_interface.py::max_memory_usage_bytes and
         # kv_cache_utils.py::check_enough_kv_cache_memory_available sum demand
@@ -2243,6 +2252,7 @@ def _configuration(
                 scheduler["cache"],
                 runtime_memory._resolved_cache_dtype(worker["resolved_config"], cell),
                 release,
+                runtime_source_revision=worker["runtime"]["source_revision"],
                 context=launch["collection"]["max_model_len"],
                 sequences=launch["collection"]["max_num_seqs"],
                 metadata_builders=metadata_builder_count(worker["resolved_config"])

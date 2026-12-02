@@ -481,6 +481,43 @@ def test_legacy_launch_validation_remains_strict_on_collection_controls(archived
         )
 
 
+def test_collection_binding_uses_verified_plan_snapshot(split_collection, monkeypatch):
+    from aisim.support import runtime_collection
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    plan_path = Path(bindings[0]["plan"]["path"])
+    original = _ref(plan_path)
+    read = runtime_collection._read
+
+    def replace_after_read(reference, *, plan=False):
+        path, document, raw = read(reference, plan=plan)
+        if path == plan_path:
+            path.write_text("{}")
+        return path, document, raw
+
+    monkeypatch.setattr(runtime_collection, "_read", replace_after_read)
+    result = runtime.verify_collection_runtime_bindings(request, bindings)
+    assert original in result["inputs"]
+    assert result["status"] == "complete"
+
+
+def test_collection_rejects_different_evidence_snapshots_at_one_path(split_collection, monkeypatch):
+    from aisim.support import runtime_collection
+
+    request, bindings = split_collection
+    _review(request, bindings)
+    evidence = runtime_collection._evidence
+    checkpoint = Path(bindings[0]["checkpoint"]["path"])
+
+    def evidence_with_older_snapshot(index, result):
+        return [*evidence(index, result), {"path": str(checkpoint), "sha256": "f" * 64}]
+
+    monkeypatch.setattr(runtime_collection, "_evidence", evidence_with_older_snapshot)
+    with pytest.raises(ValueError, match="conflicting hashes for the same path"):
+        runtime.verify_collection_runtime_bindings(request, bindings)
+
+
 def test_renamed_split_collection_requires_exact_review_and_keeps_attempts(split_collection):
     request, bindings = split_collection
     original_request = request.model_dump(mode="json")

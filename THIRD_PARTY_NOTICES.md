@@ -2762,6 +2762,15 @@ The inspected reference `vllm/v1/attention/backends/registry.py` listed above
 is outside that hash inventory. The adjacent
 [`collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md`](https://github.com/ai-dynamo/aisim/blob/71d370e3ed88ecea22b5170fb8e10e9a80515d96/python/aisimulate/collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md)
 records their observation contracts.
+The K3.1 importer and its tests adapt the block-outer footprint calculation
+from `vllm/v1/core/kv_cache_planning.py` into a check of the observed group
+page sizes, resolved stride alignments and storage size. The associated source
+map and observer follow `vllm/v1/core/kv_cache_config_builder.py`,
+`vllm/platforms/__init__.py`, `vllm/platforms/interface.py` and
+`vllm/platforms/cuda.py` for CUDA builder selection. The installed files
+match the corresponding Apache-2.0 sources, Copyright contributors to the
+vLLM project, at
+[vLLM revision 266e88c051ca46607fd9de20216bd58426f80052](https://github.com/vllm-project/vllm/tree/266e88c051ca46607fd9de20216bd58426f80052).
 The initialized cache comparison also observes the representative-child projection
 in `vllm/v1/core/kv_cache_utils.py::generate_scheduler_kv_cache_config`, preserving
 the worker's full per-layer cache geometry and physical allocation evidence.

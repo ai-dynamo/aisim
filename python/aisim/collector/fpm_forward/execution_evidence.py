@@ -534,8 +534,9 @@ def _inspect_config(payload, cell, plan, flags, missing, failures, native_worker
             failures.append("runtime execution graph settings differ from the validated initialized worker")
 
 
-def file_evidence(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes()
+def file_evidence(path: Path, raw: bytes | None = None) -> dict[str, Any]:
+    if raw is None:
+        raw = path.read_bytes()
     return {"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
 
 
@@ -571,7 +572,8 @@ def inspect_execution_evidence(
     audited_runtime_ranks = set()
     scheduling = {"requested": _requested_scheduling(flags), "observed_workers": []}
     for path in sorted(raw_root.glob("**/fpm-execution-worker-*.json")):
-        payload = json.loads(path.read_text())
+        raw = path.read_bytes()
+        payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError(f"runtime execution evidence must be an object: {path}")
         provenance = payload.get("collector_provenance", {})
@@ -590,7 +592,7 @@ def inspect_execution_evidence(
         if any(type(value) is not int or value < 0 for value in rank) or rank in ranks:
             raise ValueError(f"runtime execution worker ranks are invalid or duplicated: {path}")
         ranks.add(rank)
-        item = {**payload, "source": file_evidence(path)}
+        item = {**payload, "source": file_evidence(path, raw)}
         workers.append(item)
         if payload.get("status") != "observed":
             missing.append(f"worker {rank}: {payload.get('error', 'execution observation unresolved')}")

@@ -378,7 +378,7 @@ def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path
     def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
         assert sensitive_values == tuple(item["value"] for item in environment or ())
         calls.append((command, payload))
-        if command[0] == "srun" or "logs" in command:
+        if command[0] == "srun" or "logs" in command or "exec" in command:
             return "AISIMULATE_RUNTIME_VERSION=" + json.dumps(result) + "\n"
         if "pvc" in command:
             return json.dumps(
@@ -406,9 +406,11 @@ def test_metadata_probe_targets_selected_container_without_gpu_requests(tmp_path
         assert manifest["spec"]["imagePullSecrets"] == [{"name": deployment.image_pull_secret}]
         container = manifest["spec"]["containers"][0]
         assert container["image"] == deployment.image
-        assert container.get("env", []) == [
-            {**item, "value": item["value"].replace("$", "$$")} for item in environment or ()
-        ]
+        assert "env" not in container
+        if environment:
+            command, payload = next((cmd, data) for cmd, data in calls if "exec" in cmd)
+            assert "-i" in command
+            assert json.loads(payload) == {item["name"]: item["value"] for item in environment}
         assert manifest["spec"]["volumes"] == [
             {"name": "model-cache", "persistentVolumeClaim": {"claimName": "runtime"}}
         ]
@@ -931,9 +933,10 @@ def test_runtime_version_probe_mounts_whole_model_pvc(monkeypatch, model_cache, 
     manifests = []
 
     def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
-        if payload:
+        if "create" in command:
             manifests.append(json.loads(payload))
-        if "logs" in command:
+        if "exec" in command:
+            assert json.loads(payload) == {"PYTHONPATH": "/workspace/model_cache/deps"}
             return 'AISIMULATE_RUNTIME_VERSION={"backend_version": "0.28.0+overlay"}\n'
         if "pvc" in command:
             return json.dumps(
@@ -997,6 +1000,7 @@ def test_version_probe_honors_model_cache_access_mode(monkeypatch, modes, consum
     from aisim.support import versioning
 
     manifests = []
+    dedicated = {"key": "pool", "operator": "Equal", "value": "inference", "effect": "NoSchedule"}
 
     def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
         if "pvc" in command:
@@ -1004,7 +1008,11 @@ def test_version_probe_honors_model_cache_access_mode(monkeypatch, modes, consum
         if "pods" in command:
             pods = [
                 {
-                    "spec": {"nodeName": node, "volumes": [{"persistentVolumeClaim": {"claimName": "cache"}}]},
+                    "spec": {
+                        "nodeName": node,
+                        "volumes": [{"persistentVolumeClaim": {"claimName": "cache"}}],
+                        "tolerations": [dedicated],
+                    },
                     "status": {"phase": "Running" if node else "Pending"},
                 }
                 for node in consumer_nodes
@@ -1040,5 +1048,8 @@ def test_version_probe_honors_model_cache_access_mode(monkeypatch, modes, consum
     if modes == ["ReadWriteOnce"] and consumer_nodes:
         terms = spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
         assert terms == [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-a"]}]}]
+        assert spec["tolerations"] == [dedicated]
+        assert "nodeName" not in spec
     else:
         assert "affinity" not in spec
+        assert "tolerations" not in spec

@@ -1234,6 +1234,8 @@ def test_library_schema_versions(tmp_path):
 
 @pytest.mark.parametrize("missing", ["model_config_sha256", "execution_profile", "engram_residency", "input_modality"])
 def test_v7_library_requires_recorded_execution_columns(root, profile, missing):
+    from aisim_core.data.redaction import check_publishable
+
     make_entry(root, profile, version=7)
     parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
     pq.write_table(pq.read_table(parquet).drop([missing]), parquet)
@@ -1244,6 +1246,12 @@ def test_v7_library_requires_recorded_execution_columns(root, profile, missing):
     _refresh_prediction_manifest(root)
     findings = check_fpm_entry(root, MANIFEST)
     assert any(f.code == "library-columns" and missing in f.message for f in findings)
+
+    manifest = json.loads((root / MANIFEST).read_bytes())
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in {"fpm-library", "fpm-library-metadata"}]
+    (root / MANIFEST).write_text(json.dumps(manifest))
+    published = check_publishable(root, [MANIFEST], manifests={MANIFEST: Manifest.model_validate(manifest)})
+    assert any(f.code == "library-columns" and missing in f.message for f in published)
 
 
 @pytest.mark.parametrize("declared_version,sidecar_version", [(6, 7), (7, 6)])

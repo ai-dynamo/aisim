@@ -8,6 +8,7 @@ Source contract: runtime/instrumentation/vllm-kimi-k31.md.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -15,6 +16,8 @@ from collections import Counter
 from pathlib import Path
 
 VERSION = "0.1.dev24216+g266e88c05"
+# This exact map predates cache-builder and stride-alignment observations.
+LEGACY_SOURCE_REVISION = "91e50e3616312519f8957fcb78c2feb5516ec67cf8a4889deea7207a2b71c531"
 LAYOUT = "kimi-k31-block-outer/v1"
 SPEC = "vllm.v1.kv_cache_interface."
 KDA = "vllm.models.kimi_k3.nvidia.kda.KimiK3DeltaAttention"
@@ -23,6 +26,7 @@ ATTENTION_CLASSES = {
     "vllm.models.kimi_k3.common.dsa_cache.KimiK3IndexerCache",
 }
 _NATIVE_SPEC_FIELDS = {
+    "block_stride_alignment_bytes",
     "spec_type",
     "block_size_tokens",
     "spec_page_size_bytes",
@@ -49,6 +53,12 @@ def is_audited_runtime(runtime):
     """Exact inspected version and source map, shared by planning and import."""
     if not isinstance(runtime, dict) or runtime.get("version") != VERSION:
         return False
+    if runtime.get("source_revision") == LEGACY_SOURCE_REVISION:
+        files = runtime.get("source_files")
+        if runtime.get("framework") != "vllm" or not isinstance(files, dict):
+            return False
+        digest = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return digest == LEGACY_SOURCE_REVISION
     pinned = json.loads((Path(__file__).parent / "runtime/vllm-kimi-k31.example.json").read_text())["runtime"]
     return {key: runtime.get(key) for key in pinned} == pinned
 
@@ -619,7 +629,9 @@ def _kernel_view_geometry(
     return kernel
 
 
-def validate_views(cache, precision, count, page, *, context=None, sequences=None, metadata_builders=1):
+def validate_views(
+    cache, precision, count, page, *, context=None, sequences=None, metadata_builders=1, verify_planner_slot=False
+):
     """Verify block-outer native placements, including safe cross-group overlays.
 
     A block ID belongs to exactly one cache group. Different groups may overlap
@@ -814,3 +826,22 @@ def validate_views(cache, precision, count, page, *, context=None, sequences=Non
         covered.update(layers)
     if covered != set(by_name):
         raise ValueError("K3.1 native placements omit initialized layers")
+    if verify_planner_slot:
+        builder = cache.get("cache_builder")
+        if (
+            not isinstance(builder, dict)
+            or builder.get("platform")
+            not in {"vllm.platforms.cuda.NvmlCudaPlatform", "vllm.platforms.cuda.NonNvmlCudaPlatform"}
+            or builder.get("builder") != "vllm.v1.core.kv_cache_planning.DefaultKVCacheConfigBuilder"
+        ):
+            raise ValueError("K3.1 native pool requires the observed CUDA default cache builder")
+        group_bytes = Counter()
+        alignment = 1
+        for group_id, spec in by_name.values():
+            group_bytes[group_id] += _positive(spec["spec_page_size_bytes"], "layer page size")
+            alignment = math.lcm(
+                alignment, _positive(spec.get("block_stride_alignment_bytes"), "block stride alignment")
+            )
+        widest = max(group_bytes.values())
+        if page != (widest + alignment - 1) // alignment * alignment:
+            raise ValueError("K3.1 shared block slot differs from the aligned native planner footprint")

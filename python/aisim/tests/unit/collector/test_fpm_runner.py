@@ -628,22 +628,22 @@ def test_kubernetes_detection_and_preparation_use_same_runtime_environment(
 
     def probe_transport(command, *, payload=None, sensitive_values=(), sensitive_names=()):
         nonlocal probe_output
-        if payload is not None:
+        if "create" in command:
             container = json.loads(payload)["spec"]["containers"][0]
-            env = dict(image_env)
-            for item in container.get("env", []):
-                value = item["value"]
-                if item["name"] == overlay_variable:
-                    assert value == str(overlay_site).replace("$", "$$")
-                import re
-
-                env[item["name"]] = re.sub(
-                    r"\$\$|\$\(([A-Za-z_][A-Za-z0-9_]*)\)",
-                    lambda match: "$" if match[0] == "$$" else env.get(match[1], match[0]),
-                    value,
-                )
-            probe_output = subprocess.run(
-                [base_python, *container["command"][1:]], env=env, capture_output=True, text=True, check=True
+            assert overlay_variable not in {item["name"] for item in container.get("env", [])}
+            if not overlay:
+                probe_output = subprocess.run(
+                    [base_python, *container["command"][1:]], env=image_env, capture_output=True, text=True, check=True
+                ).stdout
+        if "exec" in command:
+            assert overlay and json.loads(payload)[overlay_variable] == str(overlay_site)
+            return subprocess.run(
+                [base_python, *command[command.index("--") + 2 :]],
+                input=payload,
+                env={**image_env, "PATH": str(Path(base_python).parent) + os.pathsep + image_env["PATH"]},
+                capture_output=True,
+                text=True,
+                check=True,
             ).stdout
         if "logs" in command:
             return probe_output
@@ -4195,9 +4195,15 @@ def test_resume_survives_pruned_raw_artifacts_of_passed_cell(monkeypatch, tmp_pa
     assert manifest["cells"] == {}
 
 
-def test_completed_formal_database_is_terminal_after_commit_validation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("raw_survives", [True, False])
+def test_completed_formal_database_is_terminal_after_commit_validation(monkeypatch, tmp_path, raw_survives):
     cell = _cell()
     plan = _plan(cell)
+    plan.runtime_instrumentation = SimpleNamespace(sha256="bundle", manifest={})
+    monkeypatch.setattr(
+        "collector.fpm_forward.runtime_probe.prepare_collection_observations",
+        lambda *args: plan.runtime_instrumentation,
+    )
     artifact_root = tmp_path / "artifacts"
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
@@ -4219,6 +4225,8 @@ def test_completed_formal_database_is_terminal_after_commit_validation(monkeypat
             }
         )
     )
+    if raw_survives:
+        (artifact_root / plan.sha256[:16] / "cells" / cell.cell_id / "raw").mkdir(parents=True)
     validated = []
 
     def validate(parquet_path, metadata_path, plan_arg, **_kwargs):
@@ -4231,6 +4239,7 @@ def test_completed_formal_database_is_terminal_after_commit_validation(monkeypat
     monkeypatch.setattr("collector.fpm_forward.database.validate_formal_database_commit", validate)
     monkeypatch.setattr("collector.fpm_forward.database.aggregate_cell", forbid_republication)
     monkeypatch.setattr("collector.fpm_forward.database.write_formal_database", forbid_republication)
+    monkeypatch.setattr("collector.fpm_forward.runtime_probe.record_collection_observations", forbid_republication)
 
     errors = run_collection(
         plan,
@@ -5369,14 +5378,16 @@ def test_k31_prefill_acceptance_and_recovery_require_zero_history(tmp_path, hist
 
 
 @pytest.mark.parametrize("status", ["passed", "failed"])
-@pytest.mark.parametrize("marker", ["kvwarm_fake_fallback", "kvwarm_real_kv", "disabled", "contradictory-row"])
+@pytest.mark.parametrize(
+    "marker", ["kvwarm_fake_fallback", "kvwarm_real_kv", "disabled", "contradictory-row", "malformed-flag"]
+)
 def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_path, monkeypatch, status, marker):
     from .test_fpm_forward import _WARM_ELIGIBLE, _synthetic_decode_cell
 
     _, cell, source = _synthetic_decode_cell(
         tmp_path,
         kvwarm=_WARM_ELIGIBLE,
-        markers=("kvwarm_real_kv" if marker in {"disabled", "contradictory-row"} else marker,),
+        markers=("kvwarm_real_kv" if marker in {"disabled", "contradictory-row", "malformed-flag"} else marker,),
         parallel_strategy="pure_tp" if marker == "disabled" else "tp",
     )
     plan = _plan(cell)
@@ -5389,8 +5400,10 @@ def test_kda_resume_retries_unpublishable_seed_and_keeps_real_state_passed(tmp_p
     cell_dir = artifact_root / plan.sha256[:16] / "smoke" / "cells" / cell.cell_id
     shutil.copytree(source, cell_dir)
     payload = json.loads((cell_dir / "raw/pod-0/benchmark.json").read_text())
-    if marker in {"disabled", "contradictory-row"}:
+    if marker in {"disabled", "contradictory-row", "malformed-flag"}:
         invalid = {**payload, "kvwarm": {**payload["kvwarm"], "enabled": False}}
+        if marker == "malformed-flag":
+            invalid["kvwarm"]["enabled"] = "true"
         if marker == "contradictory-row":
             invalid["results"] = [{**payload["results"][0], "kv_seed_regime": "real_kv"}]
         (cell_dir / "raw/pod-0/benchmark.json").write_text(json.dumps(invalid))
@@ -5656,6 +5669,112 @@ def test_kubernetes_worker_streams_redact_configured_private_values(tmp_path, mo
     assert all(token not in path.read_text() and "<redacted>" in path.read_text() for path in logs)
 
 
+@pytest.mark.parametrize("failure", [None, "teardown", "publication", "host_loss"])
+def test_private_slurm_result_mount_and_resume_keep_measurements(tmp_path, monkeypatch, failure):
+    from collector.fpm_forward.private_inputs import RECEIPT, private_delivery_path
+
+    cell = _cell()
+    plan = _plan(cell)
+    plan.options.executor = "slurm"
+    plan.options.slurm_cpus_per_task = 8
+    plan.options.slurm_cpu_bind = "cores"
+    artifacts = tmp_path / "campaign"
+    checkpoints = tmp_path / "checkpoints"
+    directory = artifacts / plan.sha256[:16] / "smoke/cells" / cell.cell_id
+    secret = "synthetic-private-cache-dir"
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    native = json.dumps(_native_payload(phase="prefill", rank=0, dp=1)).encode()
+    launches = []
+    repaired = False
+    live = None
+
+    def render(_plan, _cell, stage, *args, **kwargs):
+        for filename in ("k8s_deploy.yaml", "run.sh", "fpm_env.sh", "collector-runtime-env.sh"):
+            (stage / filename).write_text("synthetic")
+        (stage / "k8s_deploy.yaml").write_text("apiVersion: v1\nkind: Pod\nmetadata:\n  name: cell\n")
+
+    class Resource:
+        def __init__(self):
+            self.cell_dir = self.output_dir = directory
+
+        def cleanup(self):
+            if launches and failure == "teardown" and not repaired:
+                raise OSError("worker still running")
+
+        def apply(self):
+            launches.append("launch")
+
+        def wait_ready(self, expected):
+            return ["node0000"]
+
+        def stage(self, pods, files):
+            nonlocal live
+            live = self.output_dir / "raw" / pods[0]
+            assert not live.is_relative_to(artifacts)
+            assert live.is_relative_to(private_delivery_path(directory))
+            live.mkdir(parents=True)
+            self.runtime_dir.mkdir()
+            (self.runtime_dir / "run.sh").write_text("secret worker script " + secret)
+            (self.runtime_dir / "runtime-error.log").write_text("diagnosis " + secret)
+
+        def prepare_attempt(self, pods, *, cell_id, plan_sha256, attempt_id, **kwargs):
+            _write_provenance(
+                live / "collector-provenance.json", cell_id=cell_id, plan_sha256=plan_sha256, attempt_id=attempt_id
+            )
+
+        def execute(self, pods):
+            (live / "benchmark.json").write_bytes(native)
+            (live / "resolved-config.json").write_text(json.dumps({"private_cache": secret}))
+            assert not (directory / "raw/node0000/resolved-config.json").exists()
+            if failure == "host_loss":
+                raise SystemExit("host stopped")
+
+        collect = SlurmCellRunner.collect
+
+    monkeypatch.setattr(fpm_runner, "_render_cell", render)
+    monkeypatch.setattr(fpm_runner, "_cell_runner", lambda *args: Resource())
+    snapshot = fpm_runner.publish_private_diagnostics
+
+    def publish(*args, **kwargs):
+        if failure in {"publication", "host_loss"} and not repaired:
+            if failure == "host_loss":
+                raise SystemExit("host stopped")
+            raise OSError("archive storage unavailable")
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(fpm_runner, "publish_private_diagnostics", publish)
+    kwargs = dict(
+        generator_overrides={"K8sConfig": {"extra_env": [{"name": "HF_HUB_CACHE", "value": secret}]}},
+        artifact_root=str(artifacts),
+        checkpoint_dir=str(checkpoints),
+        smoke=True,
+        retry_failed=False,
+    )
+    if failure == "host_loss":
+        with pytest.raises(SystemExit):
+            run_collection(plan, resume=False, **kwargs)
+    else:
+        assert bool(run_collection(plan, resume=False, **kwargs)) == bool(failure)
+    assert (directory / RECEIPT).exists() == bool(failure)
+    if failure == "teardown":
+        (live / "late.log").write_text("late " + secret)
+        assert not (directory / "raw/node0000/late.log").exists()
+    for path in artifacts.rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes()
+    repaired = True
+    assert run_collection(plan, resume=True, **kwargs) == []
+    assert launches == ["launch"]
+    assert not (directory / RECEIPT).exists() and not live.exists()
+    retained = directory / "raw/node0000"
+    assert (retained / "benchmark.json").read_bytes() == native
+    assert (directory / "logs/slurm-runtime/runtime-error.log").read_text() == "diagnosis <redacted>"
+    assert not (directory / "logs/slurm-runtime/run.sh").exists()
+    assert json.loads((retained / "resolved-config.json").read_text()) == {"private_cache": "<redacted>"}
+    if failure == "teardown":
+        assert (retained / "late.log").read_text() == "late <redacted>"
+
+
 @pytest.mark.parametrize("teardown_fails", [False, True])
 def test_collection_reclaims_private_slurm_receipt_after_verified_teardown(tmp_path, monkeypatch, teardown_fails):
     from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
@@ -5736,6 +5855,98 @@ def test_config_redaction_keeps_numeric_measurements_and_backend_markers(tmp_pat
     assert saved["environment"]["OMP_NUM_THREADS"] == "<redacted>"
     assert saved["environment"]["PRIVATE_INPUT"] == "<redacted>"
     assert saved["engine_args"]["kernel_config"]["moe_backend"] == "triton"
+
+
+@pytest.mark.parametrize("flag, digit", [("HF_HUB_OFFLINE", "1"), ("TRANSFORMERS_OFFLINE", "0")])
+@pytest.mark.parametrize("historical_control", [False, True])
+def test_offline_flags_preserve_configuration_and_repeat_redaction(
+    tmp_path, monkeypatch, flag, digit, historical_control
+):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.database import _validate_backend_markers
+    from collector.fpm_forward.private_inputs import private_values, redact_diagnostics, sanitize_recovered_diagnostics
+
+    name = "DYN_BENCH_PREFILL_CONTENT"
+    inputs = {flag: digit, name: "sharegpt", "HF_TOKEN": "synthetic-secret"}
+    entries = [{"name": key, "value": value} for key, value in inputs.items()]
+    if historical_control:
+        entries[1] = {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(b"sharegpt").hexdigest()}
+    archived = archive_generator_overrides({"K8sConfig": {"extra_env": entries}})
+    marker = "config.engine_args.attention_config.indexer_kv_dtype"
+    cell = SimpleNamespace(backend_policy=SimpleNamespace(expected_markers={marker: "fp8"}))
+    original = {
+        "config": {
+            "engine_args": {"attention_config": {"indexer_kv_dtype": "fp8"}},
+            "env": [{"name": flag, "value": digit}, {"name": "OTHER", "value": digit}],
+            "environment": inputs,
+            "rank10": "max_model_len=1024",
+        }
+    }
+    trace = (
+        f"max_model_len=1024 rank=10; export {flag}='{digit}'\n"
+        + json.dumps({"name": flag, "value": digit})
+        + "\n"
+        + json.dumps({"value": digit, "name": flag})
+        + "\n"
+        + json.dumps({"name": "OTHER", "value": digit})
+        + "\nsharegpt synthetic-secret"
+    )
+    initial, retry = tmp_path / "initial", tmp_path / "retry"
+    native = b'{"latency_ms": 0.01, "rank": 10}\n'
+    for target in (initial, retry):
+        raw = target / "raw" / "worker"
+        raw.mkdir(parents=True)
+        (raw / "resolved-config.json").write_text(json.dumps(original))
+        (raw / "benchmark.json").write_bytes(native)
+        (raw / "worker.log").write_text(trace)
+    for key, value in inputs.items():
+        monkeypatch.setenv(key, value)
+    redact_diagnostics(initial, private_values(archived), cell=cell)
+    for key in inputs:
+        monkeypatch.delenv(key)
+    sanitize_recovered_diagnostics(retry, archived, environment=inputs, cell=cell)
+    initial_raw, retry_raw = (target / "raw" / "worker" for target in (initial, retry))
+    for filename in ("resolved-config.json", "worker.log", "benchmark.json"):
+        assert (initial_raw / filename).read_bytes() == (retry_raw / filename).read_bytes()
+    assert (retry_raw / "benchmark.json").read_bytes() == native
+    _validate_backend_markers(cell, retry)
+    retained = json.loads((retry_raw / "resolved-config.json").read_text())["config"]
+    assert retained["rank10"] == "max_model_len=1024"
+    assert retained["env"] == [{"name": flag, "value": "<redacted>"}, {"name": "OTHER", "value": digit}]
+    assert retained["environment"] == {
+        flag: "<redacted>",
+        name: "<redacted>" if historical_control else "sharegpt",
+        "HF_TOKEN": "<redacted>",
+    }
+    logs = (retry_raw / "worker.log").read_text().splitlines()
+    assert logs[0] == f"max_model_len=1024 rank=10; export {flag}='<redacted>'"
+    assert json.loads(logs[1]) == json.loads(logs[2]) == {"name": flag, "value": "<redacted>"}
+    assert json.loads(logs[3]) == {"name": "OTHER", "value": digit}
+    assert logs[4] == ("<redacted> <redacted>" if historical_control else "sharegpt <redacted>")
+
+
+@pytest.mark.parametrize("marker_value", ["fp8", "unexpected"])
+def test_private_secret_matching_offline_digit_is_still_redacted(tmp_path, marker_value):
+    from collector.fpm_forward.database import _validate_backend_markers
+    from collector.fpm_forward.private_inputs import private_values, redact, redact_diagnostics
+
+    entries = [{"name": "HF_HUB_OFFLINE", "value": "1"}, {"name": "HF_TOKEN", "value": "1"}]
+    values = private_values({"K8sConfig": {"extra_env": entries}})
+    assert redact("unlabeled secret 1", values) == "unlabeled secret <redacted>"
+    cell = SimpleNamespace(
+        backend_policy=SimpleNamespace(expected_markers={"config.dtype": "fp8"}, policy_id="synthetic")
+    )
+    path = tmp_path / "raw" / "resolved-config.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"config": {"dtype": marker_value}, "private-key-1": "other private diagnostic"}))
+    redact_diagnostics(tmp_path, values, cell=cell)
+    if marker_value == "fp8":
+        assert json.loads(path.read_text()) == {"config": {"dtype": "fp8"}}
+        _validate_backend_markers(cell, tmp_path)
+    else:
+        assert json.loads(path.read_text()) == {}
+        with pytest.raises(ValueError, match="backend marker mismatch"):
+            _validate_backend_markers(cell, tmp_path)
 
 
 def test_private_fp8_value_preserves_the_declared_kimi_indexer_marker(tmp_path):

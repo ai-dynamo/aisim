@@ -2255,36 +2255,19 @@ def test_probe_never_publishes_unsanitized_diagnostics_when_rewrite_and_cleanup_
 
     monkeypatch.setattr(runtime_probe, "redact_diagnostics", deny_rewrite)
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, []))
-    cleanup = private_inputs.SlurmDelivery.cleanup
-    if executor == "slurm":
-        monkeypatch.setattr(private_inputs.SlurmDelivery, "cleanup", deny_cleanup)
-    else:
-        # Leave the original private directory in place as a failed OS cleanup would.
-        delivery = runtime_probe.new_delivery_directory
-
-        def private_delivery(*args):
-            value = delivery(*args)
-            value.cleanup = deny_cleanup
-            return value
-
-        monkeypatch.setattr(runtime_probe, "new_delivery_directory", private_delivery)
+    # Publication failure must leave the owned private delivery intact.
+    monkeypatch.setattr(private_inputs.PrivateDelivery, "cleanup", deny_cleanup)
     output = tmp_path / "probe"
     result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
     assert result["status"] == "failed"
     assert "diagnostic rewrite denied" in str(result)
-    if executor == "kubernetes":
-        assert "private diagnostic removal denied" in str(result)
-    else:
-        assert "private diagnostic removal denied" not in str(result)
-        assert result["configurations"]["tp4"]["phases"]["prefill"]["status"] == "publication_pending"
-    assert originals and all(not path.is_relative_to(output) for path in originals)
-    if executor == "slurm":
-        assert all(path.is_file() for path in originals)
+    assert "private diagnostic removal denied" not in str(result)
+    assert result["configurations"]["tp4"]["phases"]["prefill"]["status"] == "publication_pending"
+    assert originals and all(not path.is_relative_to(output) and path.is_file() for path in originals)
     for path in output.rglob("*"):
         if path.is_file():
             assert token.encode() not in path.read_bytes()
             assert json.dumps(token)[1:-1].encode() not in path.read_bytes()
-    monkeypatch.setattr(private_inputs.SlurmDelivery, "cleanup", cleanup)
 
 
 def test_probe_indexes_phase_before_private_render_interruption(tmp_path, monkeypatch):
@@ -2697,6 +2680,132 @@ def test_slurm_probe_reuses_successful_collection_after_cleanup_failure(tmp_path
     repeated = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
     assert repeated["status"] == "completed", repeated
     assert repeated["configurations"]["tp4"]["attempt_id"] == original["attempt_id"]
+
+
+@pytest.mark.parametrize("failure", ["publish", "publication_interrupt", "pod_deletion_interrupt"])
+@pytest.mark.parametrize("worker_type", ["prefill", "aggregated"])
+def test_kubernetes_probe_recovers_private_results_after_pod_deletion(tmp_path, monkeypatch, failure, worker_type):
+    from collector.fpm_forward import private_inputs, runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = worker_type
+    token = "synthetic-private-probe-credential"
+    launch["deployment"] = {
+        "executor": "kubernetes",
+        "image": launch["deployment"]["image"],
+        "extra_env": [{"name": "HF_TOKEN", "value": token}],
+    }
+    # Kubernetes needs neither a Slurm allocation nor shared Slurm staging.
+    monkeypatch.delenv("AISIMULATE_PRIVATE_DELIVERY_ROOT")
+    output = tmp_path / "probe"
+    kwargs = {"instrumentation": manifest, "output_dir": output, "execute": True}
+    executions = []
+    deleted = set()
+    sources = {}
+
+    class Executor(_SyntheticExecutor):
+        def execute(self, pods):
+            super().execute(pods)
+            raw = self.output_dir / "raw" / pods[0]
+            phase = self.cell.workload_kind
+            sources[phase] = (raw, (raw / "synthetic-observation.json").read_bytes())
+            (raw / "resolved-config.json").write_text(json.dumps({"token": token}))
+
+        def cleanup(self):
+            phase = self.cell.workload_kind
+            if phase in sources and phase not in deleted:
+                deleted.add(phase)
+                if failure == "pod_deletion_interrupt" and phase == "prefill":
+                    raise KeyboardInterrupt
+
+    publish = runtime_probe._publish_probe_diagnostics
+
+    def fail_publication(source, directory, *args, **kwargs):
+        if directory.name == "prefill" and failure != "pod_deletion_interrupt":
+            assert "prefill" in deleted
+            if failure == "publication_interrupt":
+                raise KeyboardInterrupt
+            raise OSError("private publication unavailable")
+        return publish(source, directory, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", fail_publication)
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: pytest.fail("verified copy must survive Pod deletion"))
+    if failure == "publish":
+        assert runtime_probe.probe_runtime({"tp4": launch}, **kwargs)["status"] == "failed"
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            runtime_probe.probe_runtime({"tp4": launch}, **kwargs)
+
+    previous = json.loads((output / "observations.json").read_text())["configurations"]["tp4"]["attempts"][0]
+    phase = previous["phases"]["prefill"]
+    assert phase["status"] == "publication_pending" and phase["collection_succeeded"]
+    phase_dir = (output / phase["launch_manifest"]["path"]).parent
+    delivery = private_inputs.private_delivery_path(phase_dir)
+    raw, original = sources["prefill"]
+    assert raw.is_relative_to(delivery) and delivery.stat().st_mode & 0o077 == 0
+    assert not delivery.is_relative_to(output) and (raw / "synthetic-observation.json").read_bytes() == original
+    assert not (phase_dir / "raw").exists()
+    if failure == "publish":
+        # Resuming on a host without the original staging must report the gap.
+        unavailable = delivery.with_name(delivery.name + "-unavailable")
+        delivery.rename(unavailable)
+        try:
+            missing = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+            assert missing["status"] == "failed" and "original private delivery" in str(missing)
+        finally:
+            unavailable.rename(delivery)
+        # A second failed attempt to publish still cannot consume the private copy.
+        assert runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)["status"] == "failed"
+        assert (raw / "synthetic-observation.json").read_bytes() == original
+    monkeypatch.setattr(runtime_probe, "_publish_probe_diagnostics", publish)
+    resumed = runtime_probe.probe_runtime({"tp4": launch}, resume=True, **kwargs)
+    current = resumed["configurations"]["tp4"]
+    assert current["status"] == "completed" and current["resumed"], resumed
+    assert current["attempt_id"] == previous["attempt_id"]
+    for phase_name, info in current["phases"].items():
+        evidence = next(ref for ref in info["artifacts"] if ref["kind"] == "observation")
+        assert (output / evidence["path"]).read_bytes() == sources[phase_name][1]
+    assert not delivery.exists() and not (phase_dir / private_inputs.RECEIPT).exists()
+    assert json.loads(next((phase_dir / "raw").rglob("resolved-config.json")).read_bytes())["token"] == "<redacted>"
+    assert executions == (
+        [("tp4", "prefill"), ("tp4", "decode")] if worker_type == "aggregated" else [("tp4", "prefill")]
+    )
+    assert all(token.encode() not in path.read_bytes() for path in output.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_observer_cache_path_and_errors_are_projected_without_changing_measurements(tmp_path, available):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.private_inputs import sanitize_recovered_diagnostics
+
+    cache = "/private/observer-cache"
+    raw = tmp_path / "raw" / "pod"
+    raw.mkdir(parents=True)
+    path = raw / "runtime-observation-worker-dp0.json"
+    sha = hashlib.sha256(b"source model config").hexdigest()
+    measured = {"latency_us": 17.0, "worker": "17"}
+    launch = {"model_config": {"sha256": sha}, "revision": "17"}
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "aisimulate-runtime-observation/v1",
+                "launch": launch,
+                "loaded_model_config": {"path": f"{cache}/config.json", "sha256": sha},
+                "cpu_affinity_observation": {"error": f"unreadable {cache}"},
+                "error": f"cannot load {cache}",
+                "capture_error": f"cannot capture {cache}",
+                "measurements": measured,
+            }
+        )
+    )
+    overrides = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": "HF_HUB_CACHE", "value": cache}]}})
+    sanitize_recovered_diagnostics(tmp_path, overrides, environment={"HF_HUB_CACHE": cache} if available else {})
+    payload = json.loads(path.read_bytes())
+    assert cache not in path.read_text() and "<redacted>" in payload["loaded_model_config"]["path"]
+    assert "<redacted>" in payload["error"] and "<redacted>" in payload["cpu_affinity_observation"]["error"]
+    assert payload["loaded_model_config"]["sha256"] == sha and payload["launch"] == launch
+    assert payload["measurements"] == measured
 
 
 def test_slurm_publication_index_failure_still_tears_down_worker(tmp_path, monkeypatch):

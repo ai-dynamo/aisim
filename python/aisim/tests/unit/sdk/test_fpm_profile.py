@@ -302,7 +302,7 @@ def test_text_only_qwen35_rejects_sol_before_graph_construction(
         assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == "direct"
     controls["method"] = "sol"
     for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
-        with pytest.raises(ValueError, match="SOL interpolation requires a registered analytical model class"):
+        with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
             entry_point(request)
 
 
@@ -370,7 +370,7 @@ def test_text_only_kimi25_uses_direct_at_unmeasured_batch_and_rejects_sol(
         model.close()
     controls["method"] = "sol"
     for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
-        with pytest.raises(ValueError, match="SOL interpolation requires a registered analytical model class"):
+        with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
             entry_point(request)
 
 
@@ -3004,7 +3004,7 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
         model.close()
     controls["method"] = "sol"
     for entry_point in (RustForwardPassPerfModel.normalize_config, RustForwardPassPerfModel.best_available):
-        with pytest.raises(ValueError, match="SOL interpolation requires a registered analytical model class"):
+        with pytest.raises(ValueError, match=r"SOL interpolation requires a supported roofline.*method='direct'"):
             entry_point(request)
 
 
@@ -3089,8 +3089,50 @@ def test_kda_effective_recurrent_dtype_requires_unanimous_evidence(profile_dict,
     assert fpm_profile._fpm_kda_state_dtype(deployment) == expected
 
 
+@pytest.mark.parametrize(
+    "role, phases, method, bound",
+    [
+        (None, ["prefill"], "direct", (None, None)),
+        ("aggregated", ["prefill"], "direct", (None, None)),
+        ("aggregated", ["decode"], "direct", (None, None)),
+        ("aggregated", ["other"], "direct", (None, None)),
+        ("aggregated", ["decode", "prefill"], "sol", ("float32", "float32")),
+        ("prefill", ["prefill"], "sol", ("float32", None)),
+        ("decode", ["decode"], "sol", (None, "float32")),
+        ("decode", ["prefill"], "direct", (None, None)),
+    ],
+)
+def test_bound_kda_state_requires_the_deployments_phases(profile_dict, checkpoint_configs, role, phases, method, bound):
+    profile_dict["architecture"] = "KimiK31ForConditionalGeneration"
+    checkpoint_configs[profile_dict["model"]] = {"architectures": [profile_dict["architecture"]]}
+    deployment = profile_dict["deployments"][0]
+    if role:
+        deployment["worker_type"] = role
+    resources = deployment["resources"]
+    for key in ("weights_bytes", "activations_bytes", "runtime_overhead_bytes", "comm_overhead_bytes"):
+        resources.pop(key)
+    settings = {"cache_config": {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": "float32"}}
+    resources["runtime_memory"] = {
+        "kv_cache_bytes": 1024,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 4096,
+        "provenance": json.dumps(
+            {"source": "bound_collection_phases", "phases": {name: {"runtime_settings": settings} for name in phases}}
+        ),
+    }
+    request = _request(profile_dict, worker_type=role or "aggregated")
+    assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == method
+    context, generation = {}, {}
+    spec = {"context_ops": [{"Kda": context}], "generation_ops": [{"Kda": generation}]}
+    engine._bind_fpm_kda_state_dtype(spec, load_fpm_profile(profile_dict).deployments[0])
+    assert (context["recurrent_state_dtype"], generation["recurrent_state_dtype"]) == bound
+
+
 @pytest.mark.parametrize("identity", ["audited", "absent", "version", "source_revision", "source_files"])
-def test_kda_auto_state_requires_runtime_identity_not_profile_version(profile_dict, checkpoint_configs, identity):
+@pytest.mark.parametrize("auto_field", ["mamba_ssm_cache_dtype", "mamba_cache_dtype"])
+def test_kda_auto_state_requires_runtime_identity_not_profile_version(
+    profile_dict, checkpoint_configs, identity, auto_field
+):
     from collector.fpm_forward.runtime_k31 import VERSION
 
     profile_dict["architecture"] = "KimiK31ForConditionalGeneration"
@@ -3109,9 +3151,8 @@ def test_kda_auto_state_requires_runtime_identity_not_profile_version(profile_di
         runtime["source_revision"] = "0" * 64
     elif identity == "source_files":
         runtime["source_files"]["vllm/model_executor/models/config.py"] = "0" * 64
-    evidence = {
-        "runtime_settings": {"cache_config": {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": "auto"}}
-    }
+    cache = {"mamba_cache_dtype": "bfloat16", "mamba_ssm_cache_dtype": "float32", auto_field: "auto"}
+    evidence = {"runtime_settings": {"model_config": {"dtype": "torch.bfloat16"}, "cache_config": cache}}
     if identity != "absent":
         evidence["runtime"] = runtime
     resources["runtime_memory"] = {
@@ -3124,7 +3165,7 @@ def test_kda_auto_state_requires_runtime_identity_not_profile_version(profile_di
     request["backend_version"] = VERSION
     facts = json.loads(fpm_profile._validate_forward_pass_profile(json.dumps({**request, "pp": 1})))
     assert facts["supports_sol"] is (identity == "audited")
-    assert facts["supports_sol_state"] is (identity == "audited")
+    assert facts["supports_sol_state"] is (identity == "audited" or auto_field == "mamba_cache_dtype")
     assert _normalize(request)["estimator_config"]["fpm_interpolation"]["method"] == (
         "sol" if identity == "audited" else "direct"
     )
@@ -3239,10 +3280,19 @@ def test_profile_alias_is_resolved_once_and_persisted_before_eligibility(profile
 
     def download(model, filename, *, revision, raise_on_404=True):
         reads.append((filename, revision))
-        return copy.deepcopy(checkpoint_configs[model]) if filename == "config.json" else None
+        if filename != "config.json":
+            return None
+        decoder = copy.deepcopy(checkpoint_configs[model])
+        if revision == "b" * 40:
+            return {"architectures": ["Qwen3VLForConditionalGeneration"], "text_config": {**_DECODER_FIELDS, **decoder}}
+        return decoder
 
     monkeypatch.setattr(utils, "_download_hf_json", download)
-    resolved = _normalize(_request(profile_dict))
+    request = _request(profile_dict)
+    request["estimator_config"]["fpm_interpolation"]["text_only"] = True
+    resolved = _normalize(request)
+    assert reads == [("config.json", "a" * 40)]
+    assert resolved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
     assert resolved["fpm_profile"]["model_revision"] == "a" * 40
     assert _normalize(resolved) == resolved
     utils._load_model_config_from_model_path(
@@ -3252,7 +3302,9 @@ def test_profile_alias_is_resolved_once_and_persisted_before_eligibility(profile
     assert resolutions[0].endswith("/revision/release-candidate")
     # A fresh request observes an advancing alias; it cannot reuse commit A's
     # cached eligibility metadata under the alias with B's sidecars.
-    second = _normalize(_request(profile_dict))
+    second = _normalize(request)
+    assert reads[-1] == ("config.json", "b" * 40)
+    assert second["estimator_config"]["fpm_interpolation"]["method"] == "sol"
     assert second["fpm_profile"]["model_revision"] == "b" * 40
     utils._load_model_config_from_model_path(
         profile_dict["model"], model_revision=second["fpm_profile"]["model_revision"]

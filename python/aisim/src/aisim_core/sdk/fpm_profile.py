@@ -50,16 +50,25 @@ def _fpm_kda_cache_dtype(deployment: FpmDeploymentProfile, field: str) -> str | 
             ]
         elif evidence.get("source") == "bound_collection_phases":
             phases = evidence.get("phases")
-            recorded = [from_evidence(phase) for phase in phases.values()] if isinstance(phases, dict) else []
+            # The collector binds both phases for a shared/aggregated deployment
+            # and exactly its own phase for a dedicated worker.
+            expected = (
+                {deployment.worker_type} if deployment.worker_type in ("prefill", "decode") else {"prefill", "decode"}
+            )
+            if not isinstance(phases, dict) or phases.keys() != expected:
+                return None
+            recorded = [from_evidence(phase) for phase in phases.values()]
         else:
             settings = evidence.get("runtime_settings")
             cache = settings.get("cache_config") if isinstance(settings, dict) else None
             dtype = cache.get(field) if isinstance(cache, dict) else None
             if dtype == "auto":
-                if field == "mamba_ssm_cache_dtype":
-                    from collector.fpm_forward.runtime_k31 import is_audited_runtime
+                from collector.fpm_forward.runtime_k31 import is_audited_runtime
 
-                    return "float32" if is_audited_runtime(evidence.get("runtime")) else "auto"
+                if not is_audited_runtime(evidence.get("runtime")):
+                    return "auto"
+                if field == "mamba_ssm_cache_dtype":
+                    return "float32"
                 model = settings.get("model_config")
                 dtype = model.get("dtype") if isinstance(model, dict) else None
             return dtype.removeprefix("torch.") if isinstance(dtype, str) else None
@@ -310,6 +319,17 @@ def _validate_forward_pass_profile(config_json: str, source: str | None = None) 
     )
     unsupported_kda_state = analytical_architecture == "KimiK31ForConditionalGeneration" and state_dtype != "float32"
     unsupported_sol_graph |= analytical_architecture == "KimiK31ForConditionalGeneration" and state_dtype == "auto"
+    registered = family in _MODEL_REGISTRY
+    supports_sol = (
+        registered
+        and analytical_architecture not in {"KimiK25ForConditionalGeneration", "KimiK3ForConditionalGeneration"}
+        and not unsupported_sol_graph
+    )
+    if registered and not supports_sol and unsupported_sol_reason is None:
+        unsupported_sol_reason = (
+            f"SOL interpolation requires a supported roofline for {analytical_architecture!r}; "
+            "use estimator_config.fpm_interpolation.method='direct' with the supplied profile"
+        )
     return json.dumps(
         {
             "profile": profile.model_dump(mode="json"),
@@ -317,10 +337,8 @@ def _validate_forward_pass_profile(config_json: str, source: str | None = None) 
             # K2.5/K3 graphs retain MlaModule* fallback primaries whose SOL
             # rooflines are unsupported. Auto must use direct interpolation;
             # K3.1 has its own supported DSA/KDA graph.
-            "registered": family in _MODEL_REGISTRY,
-            "supports_sol": family in _MODEL_REGISTRY
-            and analytical_architecture not in {"KimiK25ForConditionalGeneration", "KimiK3ForConditionalGeneration"}
-            and not unsupported_sol_graph,
+            "registered": registered,
+            "supports_sol": supports_sol,
             "supports_sol_state": not unsupported_kda_state,
             "unsupported_sol_reason": unsupported_sol_reason,
             **deployment.quantization_kwargs(),

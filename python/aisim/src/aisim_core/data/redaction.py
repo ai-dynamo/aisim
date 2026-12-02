@@ -343,6 +343,10 @@ def _check_manifest(
                 )
             elif not info.redacted:
                 out.append(Finding("unredacted-provenance", f"{info.artifact_id} is not redacted", rel))
+    if manifest.category == "fpm" and any(a.artifact_schema == "aic_fpm_forward_perf/v7" for a in manifest.artifacts):
+        from aisim_core.data.fpm_checks import check_fpm_entry
+
+        out.extend(Finding(f.code, f.message, f.path) for f in check_fpm_entry(root, rel))
     for artifact in manifest.artifacts:
         suffixes = {"parquet": ".parquet", "json": ".json", "yaml": ".yaml", "gzip": ".gz"}
         if artifact.format not in suffixes or Path(artifact.path).suffix.lower() != suffixes[artifact.format]:

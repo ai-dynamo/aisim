@@ -85,6 +85,9 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
     """Read package metadata in the target image without loading a model/GPU."""
     if deployment.image is None:
         raise ValueError("runtime version detection requires --image for the actual collection container")
+    private_names = {
+        item["name"] for item in _deployment_identity(deployment).get("extra_env", ()) if "value_from_env" in item
+    }
     if any("value_from_env" in item for item in deployment.extra_env or ()):
         from collector.fpm_forward.config import resolve_archived_generator_overrides
 
@@ -137,10 +140,21 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                 ],
             },
         }
-        if deployment.extra_env:
-            manifest["spec"]["containers"][0]["env"] = [
-                {**item, "value": item["value"].replace("$", "$$")} for item in deployment.extra_env
-            ]
+        private_env = {
+            item["name"]: item["value"] for item in deployment.extra_env or () if item["name"] in private_names
+        }
+        public_env = [
+            {**item, "value": item["value"].replace("$", "$$")}
+            for item in deployment.extra_env or ()
+            if item["name"] not in private_names
+        ]
+        container = manifest["spec"]["containers"][0]
+        if public_env:
+            container["env"] = public_env
+        if private_env:
+            # Private inputs enter only the exec stream, after scheduling. The
+            # deadline also stops a waiting probe if the caller disappears.
+            container["command"] = ["python3", "-c", "import time; time.sleep(240)"]
         prefix = ["kubectl", "--namespace", namespace]
         if deployment.model_cache:
             # Collection mounts the entire PVC; the optional third component
@@ -178,6 +192,15 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                         "runtime version probe cannot establish one node for the ReadWriteOnce PVC consumers"
                     )
                 if nodes:
+                    # The probe requests no GPUs, so admission may not add the
+                    # tolerations that placed the cache consumer on this node.
+                    # Reuse one consumer's scheduling policy within the same-node affinity.
+                    consumer = next(
+                        (pod for pod in consumers if pod.get("status", {}).get("phase") == "Running"), consumers[0]
+                    )
+                    tolerations = consumer["spec"].get("tolerations")
+                    if tolerations:
+                        manifest["spec"]["tolerations"] = tolerations
                     manifest["spec"]["affinity"] = {
                         "nodeAffinity": {
                             "requiredDuringSchedulingIgnoredDuringExecution": {
@@ -211,7 +234,9 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                         *prefix,
                         "wait",
                         f"pod/{name}",
-                        "--for=jsonpath={.status.containerStatuses[0].state.terminated.exitCode}",
+                        "--for=condition=Ready"
+                        if private_env
+                        else "--for=jsonpath={.status.containerStatuses[0].state.terminated.exitCode}",
                         "--timeout=240s",
                     ]
                 )
@@ -232,12 +257,24 @@ def detect_runtime_versions(deployment: FPMDeployment) -> dict[str, str]:
                     detail = _redact_diagnostic(detail, sensitive_values, sensitive_names)
                     raise ValueError(f"{wait_error}; pod status: {detail}") from wait_error
                 raise
-            output = run([*prefix, "logs", name])
-            status = json.loads(run([*prefix, "get", "pod", name, "-o", "json"]))
-            terminated = status["status"]["containerStatuses"][0]["state"]["terminated"]
-            if terminated["exitCode"] != 0:
-                diagnostic = _redact_diagnostic(output.strip(), sensitive_values, sensitive_names)
-                raise ValueError(f"collection image runtime version detection failed: {diagnostic}")
+            if private_env:
+                # Start a fresh interpreter so PATH, PYTHONPATH and PYTHONUSERBASE
+                # affect package discovery exactly as they do in the worker.
+                bootstrap = (
+                    "import json,os,sys; "
+                    "os.execvpe('python3', ['python3', '-c', sys.argv[1]], {**os.environ, **json.load(sys.stdin)})"
+                )
+                output = run(
+                    [*prefix, "exec", "-i", name, "--", "python3", "-c", bootstrap, _PROBE],
+                    payload=json.dumps(private_env),
+                )
+            else:
+                output = run([*prefix, "logs", name])
+                status = json.loads(run([*prefix, "get", "pod", name, "-o", "json"]))
+                terminated = status["status"]["containerStatuses"][0]["state"]["terminated"]
+                if terminated["exitCode"] != 0:
+                    diagnostic = _redact_diagnostic(output.strip(), sensitive_values, sensitive_names)
+                    raise ValueError(f"collection image runtime version detection failed: {diagnostic}")
         finally:
             if created:
                 run([*prefix, "delete", "pod", name, "--ignore-not-found", "--wait=false"])

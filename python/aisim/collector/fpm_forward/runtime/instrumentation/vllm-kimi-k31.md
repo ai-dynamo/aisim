@@ -78,6 +78,23 @@ upstream bytes; the digest does not establish execution or requalify old evidenc
 
 ## Source-to-observation mapping
 
+The AMD64 image source map also pins the cache-builder resolver and its CUDA
+platform selection path in `vllm/v1/core/kv_cache_config_builder.py` and
+`vllm/platforms/{__init__,interface,cuda}.py`. The observer records the
+resolved platform and builder class and each initialized layer spec's
+`get_block_stride_alignment()`. For the CUDA default builder, the importer
+sums the native layer page sizes of each group, takes the largest group, and
+rounds its size up to the least common multiple of the per-layer alignments.
+The shared block stride must equal that result. [Pinned planning implementation](https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/core/kv_cache_planning.py#L574-L605)
+
+Historical observations whose complete source map hashes to
+`91e50e3616312519f8957fcb78c2feb5516ec67cf8a4889deea7207a2b71c531`
+retain their recorded storage size, per-layer view bounds, allocator strides,
+and backend row-alignment checks. Those observations lack the builder identity
+and resolved per-layer alignments needed to establish the planner's exact
+rounded footprint. The added source pins and synthetic regression tests
+provide no new silicon measurements.
+
 * `v1/kv_cache_interface.py`: `KVCacheTensor.layers`, `layer_stride`,
   `block_stride`, `offset`, `host_resident`, and whole allocation `size` are read
   verbatim. `AttentionSpec.unpadded_page_size_bytes` records the complete native

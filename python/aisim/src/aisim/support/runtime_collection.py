@@ -177,10 +177,10 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     from collector.fpm_forward.repeatability import load_repeatability_deployment, load_repeatability_source
     from collector.fpm_forward.runtime_probe import validate_collection_probe_launch
 
-    path, saved, _ = _read(binding["plan"], plan=True)
+    path, saved, plan_bytes = _read(binding["plan"], plan=True)
     if path.name != "collection-plan.json":
         raise ValueError("bound runtime plan must be the archived collection-plan.json")
-    plan = load_repeatability_source(path.parent)
+    plan = load_repeatability_source(path.parent, saved_plan=saved)
     reference = saved.get("runtime_observation")
     if (
         not isinstance(reference, dict)
@@ -208,7 +208,7 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     if phase not in request.collection_phases or len(cells) != 1:
         raise ValueError("bound phase requires exactly one matching frozen collection cell")
     bundle = plan.runtime_instrumentation
-    deployment = load_repeatability_deployment(path.parent)
+    deployment = load_repeatability_deployment(path.parent, saved_plan=saved)
     compared_cells, compared_deployment, controls = _collection_controls(
         plan.cells, deployment, launch["deployment"].get("extra_env") or ()
     )
@@ -246,7 +246,8 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
         ),
     }
     reviewed["changes"] = sorted([*reviewed["changes"], *controls], key=lambda item: item["field"])
-    return path, plan, cells[0], bundle, reviewed
+    plan_file = {"path": str(path), "sha256": hashlib.sha256(plan_bytes).hexdigest()}
+    return plan_file, plan, cells[0], bundle, reviewed
 
 
 def collection_runtime_review(request: SupportRequest, binding: dict[str, Any]) -> dict[str, Any]:
@@ -344,7 +345,8 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
     inputs = [*_evidence(Path(manifest["observations_index"]), source), *manifest["source_artifacts"]]
     phases = {}
     bound = request.profile_deployment().resources.runtime_memory.kv_cache_bytes
-    for binding, plan_path, plan, cell, bundle, _ in verified:
+    for binding, plan_file, plan, cell, bundle, _ in verified:
+        plan_path = Path(plan_file["path"])
         phase = binding["phase"]
         try:
             checkpoint_path, checkpoint, _ = _read(binding["checkpoint"])
@@ -443,7 +445,13 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
             result["binding"] = deepcopy(binding)
             result["compatibility"] = {"status": "compatible", "runtime_settings_differences": settings_diff}
             phases[phase] = result
-            inputs.extend([_file(plan_path), dict(binding["checkpoint"]), *_evidence(index, result)])
+            inputs.extend(
+                [
+                    plan_file,
+                    {"path": str(checkpoint_path), "sha256": binding["checkpoint"]["sha256"]},
+                    *_evidence(index, result),
+                ]
+            )
             inputs.extend(_file(bundle.root / name) for name in bundle.files)
             inputs.extend([_file(bundle.manifest_path), _file(plan_path.parent / "generator-overrides.json")])
             config = plan.runtime_launch["model_config"]
@@ -462,11 +470,16 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
         "phases": {phase: item["provenance"] for phase, item in phases.items()},
     }
     resources["runtime_memory"].update(kv_cache_bytes=capacity, provenance=json.dumps(provenance, sort_keys=True))
+    files_by_path = {}
+    for ref in inputs:
+        previous = files_by_path.setdefault(ref["path"], ref)
+        if previous["sha256"] != ref["sha256"]:
+            raise ValueError(f"runtime evidence has conflicting hashes for the same path: {ref['path']}")
     return {
         "status": "complete",
         "resources": resources,
         "phases": phases,
-        "inputs": list({ref["path"]: ref for ref in inputs}.values()),
+        "inputs": list(files_by_path.values()),
         "compatibility": {
             "status": "compatible",
             "scope": "memory compatibility only; collection-control review does not establish "

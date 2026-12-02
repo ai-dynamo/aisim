@@ -1190,17 +1190,41 @@ def test_execution_observer_owns_worker_class(campaign):
         runner._cell_generator_overrides(campaign[0], replace(cell, backend_policy=policy), {})
 
 
+def test_execution_sidecar_digest_describes_the_validated_bytes(campaign, monkeypatch):
+    plan, source, _ = campaign
+    cell = plan.cells[0]
+    raw = source / "cells" / cell.cell_id / "raw"
+    collection = validate_native_collection(cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id="source")
+    sidecar = next(raw.rglob("fpm-execution-worker-*.json"))
+    original = sidecar.read_bytes()
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(path):
+        contents = read_bytes(path)
+        if path == sidecar:
+            path.write_bytes(b"{}")
+        return contents
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    result = execution_evidence.inspect_execution_evidence(cell, raw, collection, plan=plan)
+    worker = next(item for item in result["observed_workers"] if item["source"]["path"] == str(sidecar))
+    assert sidecar.read_bytes() == b"{}"
+    assert worker["source"]["sha256"] == hashlib.sha256(original).hexdigest()
+
+
 def test_unstable_points_fail_and_can_be_reassessed_without_new_launches(campaign, tmp_path, monkeypatch):
     calls = _fake_collector(monkeypatch, factors=[0.5, 1.5])
     args = _args(campaign, tmp_path)
     report = repeatability.run_repeatability(**args)
     assert report["status"] == "failed" and report["repeatability"]["status"] == "unstable"
     frozen = json.loads((args["output_dir"] / repeatability.PLAN_FILENAME).read_text())
+    original_sha = repeatability._canonical_hash(report)
     reassessed = repeatability.assess_repeatability(frozen, report, cv_threshold=0.75)
     assert reassessed["status"] == "failed"  # Source agreement remains a separate criterion.
     reassessed = repeatability.assess_repeatability(frozen, report, cv_threshold=0.75, source_agreement_threshold=0.75)
     assert reassessed["status"] == "passed" and len(calls) == 5
     assert report["status"] == "failed"
+    assert repeatability._canonical_hash(report) == reassessed["assessment"]["source_report_sha256"] == original_sha
     assert reassessed["assessment"]["cv_threshold"] == 0.75
 
 
@@ -2090,10 +2114,52 @@ def test_failed_checkpoint_never_recovers_a_wrong_runtime_configuration(campaign
     assert len(calls) == 1
 
 
+def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, tmp_path, monkeypatch):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    calls = _fake_collector(monkeypatch)
+    collect = repeatability.run_collection
+    cell_id = campaign[0].cells[0].cell_id
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    private = []
+
+    def interrupt_first_sample(plan, **kwargs):
+        result = collect(plan, **kwargs)
+        if len(calls) == 1:
+            cell_dir = Path(kwargs["artifact_root"]) / plan.sha256[:16] / "cells" / cell_id
+            delivery = Path(SlurmDelivery(kwargs["artifact_root"], cell_dir).name)
+            (delivery / "diagnostics").mkdir()
+            (cell_dir / "raw").rename(delivery / "diagnostics" / "raw")
+            private.append(delivery)
+            raise SystemExit("stopped before the first public measurement copy")
+        return result
+
+    monkeypatch.setattr(repeatability, "run_collection", interrupt_first_sample)
+    args = _args(campaign, tmp_path)
+    with pytest.raises(SystemExit):
+        repeatability.run_repeatability(**args)
+    expected = {p.name: p.read_bytes() for p in private[0].glob("diagnostics/raw/pod/benchmark*.json")}
+    assert expected and private[0].is_dir()
+    resumed = repeatability.run_repeatability(**args, resume=True)
+    first = resumed["samples"][cell_id][0]["attempts"][0]
+    assert first["status"] == "passed" and first["evidence"]["attempt_id"] == "independent-1"
+    assert all(len(sample["attempts"]) == 1 for sample in resumed["samples"][cell_id])
+    assert len(calls) == len(resumed["samples"][cell_id]) and not private[0].exists()
+    root = args["output_dir"] / first["directory"]
+    assert not list(root.rglob(RECEIPT))
+    for name, data in expected.items():
+        assert next(root.rglob(name)).read_bytes() == data
+
+
 @pytest.mark.parametrize("interrupted_cleanup", [False, True])
 def test_cleanup_failed_checkpoint_retains_slow_measurement_and_retries_only_cleanup(
     campaign, tmp_path, monkeypatch, interrupted_cleanup
 ):
+    from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
+
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    private_directories = []
     calls = _fake_collector(monkeypatch, factors=[3, 1, 1, 1, 1])
     collect = repeatability.run_collection
     cell_id = campaign[0].cells[0].cell_id
@@ -2101,6 +2167,10 @@ def test_cleanup_failed_checkpoint_retains_slow_measurement_and_retries_only_cle
     def fail_cleanup(plan, **kwargs):
         result = collect(plan, **kwargs)
         if len(calls) == 1:
+            cell_dir = Path(kwargs["artifact_root"]) / plan.sha256[:16] / "cells" / cell_id
+            delivery = Path(SlurmDelivery(kwargs["artifact_root"], cell_dir).name)
+            (delivery / "diagnostics").mkdir()
+            private_directories.append(delivery)
             path = Path(kwargs["checkpoint_dir"]) / "fpm_forward.json"
             checkpoint = json.loads(path.read_text())
             checkpoint["cells"][cell_id].update(status="cleanup_failed", cleanup_error="transport timeout")
@@ -2144,6 +2214,8 @@ def test_cleanup_failed_checkpoint_retains_slow_measurement_and_retries_only_cle
     assert all(point["sample_count"] == 5 and point["sample_cv"] > 0.05 for point in result["points"])
     assert all(point["raw_samples_seconds"][0] == 3 * point["source_wall_time_seconds"] for point in result["points"])
     attempt = result["samples"][cell_id][0]["attempts"][0]
+    assert not private_directories[0].exists()
+    assert any(Path(path).name == RECEIPT for path in attempt["files"])
     assert [item["status"] for item in attempt["cleanup_attempts"]] == [failed_status, "passed"]
     assert attempt["errors"][0]["classification"] == "resource_cleanup_failed"
     assert checkpoint_path.read_bytes() == original_checkpoint

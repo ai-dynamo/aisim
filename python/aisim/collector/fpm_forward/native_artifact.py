@@ -133,14 +133,14 @@ def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict
             )
         return None
     if not isinstance(kvwarm, dict):
-        raise TypeError(f"native kvwarm block is not a mapping: {path}")
+        raise KvWarmProtocolError(f"native kvwarm block is not a mapping: {path}")
     enabled = kvwarm.get("enabled")
     warm_eligible = kvwarm.get("warm_eligible")
     skip_reason = kvwarm.get("skip_reason")
     if not isinstance(enabled, bool):
-        raise TypeError(f"native kvwarm.enabled must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.enabled must be a boolean: {path}")
     if not isinstance(warm_eligible, bool):
-        raise TypeError(f"native kvwarm.warm_eligible must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.warm_eligible must be a boolean: {path}")
     if warm_eligible and skip_reason is not None:
         raise KvWarmProtocolError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
     if not warm_eligible and (not isinstance(skip_reason, str) or not skip_reason):

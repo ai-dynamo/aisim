@@ -12,6 +12,8 @@ import json
 import math
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -157,10 +159,11 @@ def archive_generator_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
         else:
             if set(item) != {"name", "value"} or not isinstance(item["value"], str):
                 raise ValueError("archived environment requires literal string values")
-            public = item["name"] in {*FPM_KV_WARMUP_DEFAULTS, "VLLM_SSM_CONV_STATE_LAYOUT"}
-            if item["name"] in {"FPM_READINESS_TIMEOUT_SECONDS", "FPM_FINALIZATION_TIMEOUT_SECONDS"}:
-                value = item["value"]
-                public = bool(re.fullmatch(r"[1-9][0-9]*", value)) and len(value) <= 4 and int(value) <= 3600
+            public = item["name"] in {
+                *FPM_KV_WARMUP_DEFAULTS,
+                "VLLM_SSM_CONV_STATE_LAYOUT",
+                "FPM_READINESS_TIMEOUT_SECONDS",
+            }
             if item["name"] in COLLECTION_CONTROL_NAMES:
                 try:
                     validate_collection_control(item["name"], item["value"])
@@ -172,6 +175,37 @@ def archive_generator_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
                 value = item.pop("value")
                 item.update(value_from_env=item["name"], value_sha256=hashlib.sha256(value.encode()).hexdigest())
     return archived
+
+
+def generator_environment_identity(entries: list[dict[str, str]]) -> list[tuple[str, str]]:
+    """Compare deployment inputs across archive versions without requiring their original literals."""
+    archived = archive_generator_overrides({"K8sConfig": {"extra_env": entries}})
+    return [
+        (
+            item["name"],
+            item["value_sha256"] if "value_from_env" in item else hashlib.sha256(item["value"].encode()).hexdigest(),
+        )
+        for item in archived["K8sConfig"]["extra_env"]
+    ]
+
+
+_DELIVERY_ENVIRONMENT: ContextVar[dict[str, str] | None] = ContextVar("fpm_delivery_environment", default=None)
+
+
+def delivery_environment_value(name: str) -> str | None:
+    environment = _DELIVERY_ENVIRONMENT.get()
+    return environment[name] if environment is not None and name in environment else os.environ.get(name)
+
+
+@contextmanager
+def bind_generator_environment(overrides: dict[str, Any], environment: dict[str, str]):
+    """Verify delivery literals once while the runner retains the original deployment for hashing and archival."""
+    resolved = resolve_archived_generator_overrides(overrides, environment=environment)
+    token = _DELIVERY_ENVIRONMENT.set({item["name"]: item["value"] for item in resolved["K8sConfig"]["extra_env"]})
+    try:
+        yield
+    finally:
+        _DELIVERY_ENVIRONMENT.reset(token)
 
 
 def resolve_archived_generator_overrides(
@@ -186,7 +220,7 @@ def resolve_archived_generator_overrides(
         if "value_from_env" not in item:
             continue
         name = item["value_from_env"]
-        value = literals.get(name, (environment or {}).get(name, os.environ.get(name)))
+        value = literals.get(name, (environment or {}).get(name, delivery_environment_value(name)))
         if value is None or hashlib.sha256(value.encode()).hexdigest() != item["value_sha256"]:
             raise ValueError(f"archived environment {name} requires the original value in the caller's environment")
         if name in COLLECTION_CONTROL_NAMES:
@@ -217,6 +251,10 @@ def with_kv_warmup_defaults(overrides: dict[str, Any]) -> dict[str, Any]:
         name = item["name"]
         if name == "VLLM_SSM_CONV_STATE_LAYOUT" and item.get("value") not in ("SD", "DS"):
             raise ValueError(f"{name} must be a literal SD or DS")
+        if name == "FPM_READINESS_TIMEOUT_SECONDS":
+            value = item.get("value")
+            if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,3}", value) or int(value) > 3600:
+                raise ValueError(f"{name} must be an integer from 1 through 3600, supplied as a literal")
         if name in FPM_KV_WARMUP_DEFAULTS:
             value = item.get("value")
             if not isinstance(value, str) or value.lower() not in {"on", "1", "true", "off", "0", "false"}:

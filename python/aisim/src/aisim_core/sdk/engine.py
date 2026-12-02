@@ -195,25 +195,25 @@ def _bind_fpm_kda_state_dtype(spec: dict, deployment: FpmDeploymentProfile) -> N
     """
     kda_ops = []
 
-    def collect(value):
+    def collect(value, phase):
         if isinstance(value, list):
             for child in value:
-                collect(child)
+                collect(child, phase)
         elif isinstance(value, dict):
             if "Kda" in value:
-                kda_ops.append(value["Kda"])
+                kda_ops.append((phase, value["Kda"]))
             else:
                 for child in value.values():
-                    collect(child)
+                    collect(child, phase)
 
-    collect(spec["context_ops"])
-    collect(spec["generation_ops"])
+    collect(spec["context_ops"], "prefill")
+    collect(spec["generation_ops"], "decode")
     if not kda_ops:
         return
 
     dtype = _fpm_kda_state_dtype(deployment)
-    for op in kda_ops:
-        op["recurrent_state_dtype"] = dtype
+    for phase, op in kda_ops:
+        op["recurrent_state_dtype"] = dtype if deployment.worker_type in (None, "aggregated", phase) else None
 
 
 def _fpm_spec_dict(op: FPMForwardOp) -> dict:

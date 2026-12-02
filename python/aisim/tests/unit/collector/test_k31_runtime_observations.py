@@ -66,7 +66,11 @@ def test_audited_runtime_still_requires_complete_source_map(source, digest):
 
 def _adapter(monkeypatch):
     monkeypatch.setitem(sys.modules, "fpm_memory_observer", legacy)
-    return importlib.import_module("collector.fpm_forward.runtime.instrumentation.kimi_k31")
+    adapter = importlib.import_module("collector.fpm_forward.runtime.instrumentation.kimi_k31")
+    platform = _typed("vllm.platforms.cuda", "NvmlCudaPlatform")
+    platform.get_kv_cache_config_builder_cls = lambda _: "vllm.v1.core.kv_cache_planning.DefaultKVCacheConfigBuilder"
+    monkeypatch.setitem(sys.modules, "vllm.platforms", SimpleNamespace(current_platform=platform))
+    return adapter
 
 
 class _Tensor:
@@ -121,6 +125,12 @@ def _native_fixture(
         ("kda", 64, None),
     ):
         spec = _typed("vllm.v1.kv_cache_interface", "MambaSpec" if stem == "kda" else "MLAAttentionSpec")
+        alignment = 1
+        if stem == "mla":
+            alignment = mla_width * max(32, mla_page_rows) if mla_width is not None else pool_page
+        elif stem == "indexer":
+            alignment = 64 * payload_scale
+        spec.get_block_stride_alignment = lambda alignment=alignment: alignment
         spec.block_size, spec.page_size_bytes = (4096 if stem == "kda" else attention_block), page
         if stem == "kda":
             spec.shapes, spec.dtypes = ((1, 6), (1, 2, 2)), ("torch.bfloat16", "torch.float32")
@@ -763,6 +773,10 @@ def test_initialized_moe_requires_actual_layer_names(name, target):
         "vllm/v1/kv_cache_interface.py",
         "vllm/v1/worker/block_table.py",
         "vllm/model_executor/layers/attention/sparse_mla_attention.py",
+        "vllm/v1/core/kv_cache_config_builder.py",
+        "vllm/platforms/__init__.py",
+        "vllm/platforms/interface.py",
+        "vllm/platforms/cuda.py",
     ],
 )
 def test_preview_bundle_uses_exact_source_map_not_invented_git_commit(source):
@@ -880,6 +894,7 @@ def _complete_fixture(
     mla_rope=64,
     indexer_dim=128,
     num_blocks=_BLOCKS,
+    historical_planner=False,
 ):
     path, launches = observation_fixture(tmp_path, version=runtime_k31.VERSION)
     launch = launches["tp2"]
@@ -926,6 +941,11 @@ def _complete_fixture(
     pinned = json.loads((Path(runtime_k31.__file__).parent / "runtime/vllm-kimi-k31.example.json").read_text())[
         "runtime"
     ]
+    if historical_planner:
+        for name in ("v1/core/kv_cache_config_builder", "platforms/__init__", "platforms/interface", "platforms/cuda"):
+            del pinned["source_files"][f"vllm/{name}.py"]
+        pinned["source_revision"] = runtime_k31.LEGACY_SOURCE_REVISION
+        assert runtime_k31.is_audited_runtime(pinned)
     manifest["runtime"] = pinned
     manifest_path.write_text(json.dumps(manifest))
     bundle = load_instrumentation(manifest_path)
@@ -944,6 +964,13 @@ def _complete_fixture(
             mla_width=mla_latent + mla_rope,
             num_blocks=num_blocks,
         )
+    if historical_planner:
+        del cache["cache_builder"]
+        for record in (cache, scheduled):
+            for group in record["groups"]:
+                group.pop("block_stride_alignment_bytes", None)
+                for spec in group.get("layer_specs", {}).values():
+                    del spec["block_stride_alignment_bytes"]
     index = json.loads(path.read_text())
     attempt = index["configurations"]["tp2"]["attempts"][0]
     attempt["bundle"]["sha256"] = bundle.sha256
@@ -1458,10 +1485,11 @@ def test_import_checks_mla_block_size_independently_of_indexer(tmp_path, monkeyp
         assert "MLA block size must be a multiple of" in str(result["diagnostics"])
 
 
-@pytest.mark.parametrize("padding", [0, 4, 576, 1152, 32 * 576])
+@pytest.mark.parametrize("padding", [0, 4, 576, 1152, -32 * 576, 32 * 576, 202752])
 @pytest.mark.parametrize("cache_dtype", ["fp8", "fp8_e4m3"])
-def test_import_requires_whole_mla_rows_in_padded_pool_stride(tmp_path, monkeypatch, padding, cache_dtype):
-    path, launches = _complete_fixture(tmp_path, monkeypatch)
+@pytest.mark.parametrize("historical", [False, True])
+def test_import_checks_pool_slot_against_attested_planner(tmp_path, monkeypatch, padding, cache_dtype, historical):
+    path, launches = _complete_fixture(tmp_path, monkeypatch, historical_planner=historical)
 
     def pad_slots(record):
         record["resolved_config"]["cache_config"]["cache_dtype"] = cache_dtype
@@ -1486,12 +1514,35 @@ def test_import_requires_whole_mla_rows_in_padded_pool_stride(tmp_path, monkeypa
 
     _mutate(path, pad_slots)
     result = validate_observations(path, launches)["tp2"]
-    if padding % (32 * 576) == 0:
+    if padding == 0 or (historical and padding % (32 * 576) == 0):
         assert result["status"] == "complete", result["diagnostics"]
         assert result["resources"]["runtime_memory"] is not None
     else:
         assert result["status"] == "incomplete" and result["resources"] is None
-        assert "sparse MLA block stride must contain whole cache rows" in str(result["diagnostics"])
+        expected = "aligned native planner footprint" if padding % (32 * 576) == 0 else "must contain whole cache rows"
+        assert expected in str(result["diagnostics"])
+
+
+@pytest.mark.parametrize("missing", ["builder", "alignment"])
+def test_new_source_map_requires_cache_builder_and_alignment(tmp_path, monkeypatch, missing):
+    path, launches = _complete_fixture(tmp_path, monkeypatch)
+
+    def remove(record):
+        cache = record["cache"]
+        if missing == "builder":
+            cache.pop("cache_builder", None)
+        else:
+            for group in cache["groups"]:
+                group.pop("block_stride_alignment_bytes", None)
+                for spec in group.get("layer_specs", {}).values():
+                    spec.pop("block_stride_alignment_bytes", None)
+
+    _mutate(path, remove)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "incomplete" and result["resources"] is None
+    assert ("observed CUDA default cache builder" if missing == "builder" else "block stride alignment") in str(
+        result["diagnostics"]
+    )
 
 
 @pytest.mark.parametrize("block", [4, 32])
@@ -1560,7 +1611,12 @@ def test_import_requires_initialized_indexed_mla_despite_consistent_cache_maps(t
             # that the indexed MLA path was actually initialized.
         elif omit == "mla":
             # The indexer is now the scheduler's first-child projection.
-            group.update(spec_page_size_bytes=64 * 132, unpadded_page_size_bytes=64 * 132, cache_dtype_str=None)
+            group.update(
+                spec_page_size_bytes=64 * 132,
+                unpadded_page_size_bytes=64 * 132,
+                block_stride_alignment_bytes=64 * 132,
+                cache_dtype_str=None,
+            )
 
     _mutate(path, remove_layers)
     index = json.loads(path.read_text())
@@ -1970,6 +2026,7 @@ def test_flashmla_direct_pages_require_page_aligned_pool_stride(
         mla = cache["groups"][0]
         mla.update(
             block_size_tokens=block,
+            block_stride_alignment_bytes=1 if block == 64 else 64 * 656,
             unpadded_page_size_bytes=block * 656,
             cache_dtype_str="fp8_ds_mla",
             spec_page_size_bytes=max(mla["spec_page_size_bytes"], block * 656),
@@ -1978,11 +2035,12 @@ def test_flashmla_direct_pages_require_page_aligned_pool_stride(
             return
         record["attention_backend"][0] = "FLASHMLA_SPARSE"
         record["attention_groups"][0]["backend"] = "FLASHMLA_SPARSE"
-        # Keep all pool intervals and storage coverage valid. Only the slot's
-        # divisibility by FlashMLA's 64-row pages varies.
+        # FlashMLA's MultipleOf(64) spec adds a page-alignment requirement only
+        # when a manager block subdivides; the indexer's alignment still applies.
         old = cache["tensor_allocations"][0]["block_stride"]
-        page_bytes = 64 * 656
-        new = ((max(old, 2 * mla["spec_page_size_bytes"]) + page_bytes - 1) // page_bytes) * page_bytes + padding
+        alignment = math.lcm(mla["block_stride_alignment_bytes"], cache["groups"][1]["block_stride_alignment_bytes"])
+        widest = 2 * mla["spec_page_size_bytes"]
+        new = (widest + alignment - 1) // alignment * alignment + padding
         delta = new - old
         count = cache["num_blocks"]
         cache["allocated_cache_bytes"] += count * delta
@@ -2006,17 +2064,18 @@ def test_flashmla_direct_pages_require_page_aligned_pool_stride(
 
     _mutate(path, flashmla)
     result = validate_observations(path, launches)["tp2"]
-    valid = compute == "bfloat16" and not transposed and (block == 64 or padding % (64 * 656) == 0)
+    valid = compute == "bfloat16" and not transposed and padding == 0
     assert result["status"] == ("complete" if valid else "incomplete"), result["diagnostics"]
     if not valid:
         if compute == "half":
             assert "FlashMLA requires BF16 compute" in str(result["diagnostics"])
             return
-        message = (
-            "token-byte strides"
-            if transposed and (block == 64 or padding % (64 * 656) == 0)
-            else "sparse MLA block stride must contain whole cache rows"
-        )
+        if block != 64 and padding % (64 * 656):
+            message = "sparse MLA block stride must contain whole cache rows"
+        elif transposed:
+            message = "token-byte strides"
+        else:
+            message = "aligned native planner footprint"
         assert message in str(result["diagnostics"])
 
 

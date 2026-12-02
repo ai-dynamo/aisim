@@ -3,7 +3,7 @@
   "runtime": {
     "framework": "vllm",
     "version": "0.1.dev24216+g266e88c05",
-    "source_revision": "91e50e3616312519f8957fcb78c2feb5516ec67cf8a4889deea7207a2b71c531",
+    "source_revision": "6b325eb221b4f0c927ffe9764dfc124835038691f0689afa2ec55754570ae96c",
     "source_files": {
       "vllm/_version.py": "9970596266339f11081588eea94bfcc6281b9b69822338a1a09d4b6476145014",
       "vllm/config/vllm.py": "e06bb920ed9f530afb23d928d549f6bed7d60bbbea82b5144edbe3392f7d4602",
@@ -47,7 +47,11 @@
       "vllm/v1/attention/backends/mla/sparse_utils.py": "00085f41c69ade02afc08e1321d9bad764df16dec99412ab9ad096d2f6bb1a08",
       "vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py": "6cd47f0edf4dd941138e482b63cd1d366a25d7290bbaa57579827ef309600b6f",
       "vllm/model_executor/models/config.py": "6197a358cd4b16b7497aad85950aecd5b7641e98c9326a3919aa1c5cdf639b88",
-      "vllm/model_executor/layers/attention/sparse_mla_attention.py": "8f2658c1380aeb99f317ab67c79bc2ae4e00a4bc4e5aa2098d985e52067d80a1"
+      "vllm/model_executor/layers/attention/sparse_mla_attention.py": "8f2658c1380aeb99f317ab67c79bc2ae4e00a4bc4e5aa2098d985e52067d80a1",
+      "vllm/v1/core/kv_cache_config_builder.py": "6700f3fb8282d78afda45abfec17586b056369be70c134b98fe74b775b579817",
+      "vllm/platforms/__init__.py": "5460e7a751717eca51983d05891b33b1796963a419343a9c16f0a5858e014440",
+      "vllm/platforms/interface.py": "4464c3876b2296ddaf3d36c4e88de8af4a6c9ec249717e12519fbe1a6fde2dbe",
+      "vllm/platforms/cuda.py": "0f9e3af94cd45a699dac2f01c6e43520575a0e13ea49ffb07941562de5637358"
     }
   },
   "files": [

@@ -1420,6 +1420,90 @@ mod tests {
         }
     }
 
+    /// One full-indexer decode layer on B200: batch 1, KV 4096, BF16 weights,
+    /// FP8 KV. Each row reads 4096 * 132 index bytes and 2048 latent entries.
+    /// Weight elements are 49,709,056 (Kimi), 159,711,232 (GLM), and 48,496,640
+    /// (DeepSeek). Only Kimi adds 9,216 gate IO bytes. All rows are memory-bound.
+    #[test]
+    fn dsa_generation_sol_before_and_after_decode_backend_selection() {
+        let db = db();
+        let spec = &db.system_spec;
+        let flops = dsa_generation_sol_flops(spec, GemmQuantMode::Bfloat16).unwrap();
+        let kimi = "KimiK31ForConditionalGeneration";
+        // Kimi uses the explicit cache layout for both phases. Context CP on
+        // existing architectures selects a different table but shares dimensions.
+        for (arch, heads, cp, backend, context_key, decode_key, expected_bytes) in [
+            (
+                kimi,
+                12,
+                1,
+                Some("flashmla"),
+                "flashmla_kv",
+                "flashmla_kv",
+                101_311_488,
+            ),
+            (
+                kimi,
+                12,
+                1,
+                Some("trtllm_mla"),
+                "trtllm",
+                "trtllm",
+                101_147_648,
+            ),
+            (
+                "GlmMoeDsaForCausalLM",
+                64,
+                2,
+                None,
+                "flashmla_kv",
+                "trtllm",
+                321_142_784,
+            ),
+            (
+                "DeepseekV32ForCausalLM",
+                16,
+                2,
+                None,
+                "flashmla_kv",
+                "trtllm",
+                98_713_600,
+            ),
+        ] {
+            let mut op = DsaModuleOp::new(
+                "generation_attention",
+                heads,
+                KvCacheQuantMode::Fp8,
+                FmhaQuantMode::Bfloat16,
+                GemmQuantMode::Bfloat16,
+                arch,
+                2048,
+            );
+            op.cp_size = cp;
+            op.attention_backend = backend.map(String::from);
+            assert_eq!(op.context_table_backend(), context_key);
+            assert_eq!(op.generation_table_backend(), decode_key);
+            let before = dsa_generation_sol_ms(
+                spec,
+                dsa_dims_for_backend(arch, op.context_table_backend()),
+                op.kv_cache_dtype,
+                op.gemm_quant_mode,
+                1,
+                4096,
+                heads as i64,
+                1,
+                false,
+                db.dsa.reuse_sol_policy,
+                flops,
+            );
+            let after =
+                op_sol_latency_ms(&Op::DsaGeneration(op), &db, 1.0, 1.0, 4096.0, 0.0).unwrap();
+            let expected_ms = f64::from(expected_bytes) / 7.7e12 * 1000.0;
+            approx(before, expected_ms);
+            approx(after, expected_ms);
+        }
+    }
+
     #[test]
     fn dsa_context_fpm_sol_reuses_the_dsa_roofline() {
         let d = db();

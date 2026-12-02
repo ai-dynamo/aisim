@@ -661,7 +661,7 @@ def runtime_collection_inputs(
     if result is None:
         return [], deployment
     root = Path(manifest["observations_index"]).parent
-    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.config import archive_generator_overrides, generator_environment_identity
 
     observed = deepcopy(result["provenance"]["launch"]["deployment"])
     environment = observed.get("extra_env")
@@ -673,9 +673,7 @@ def runtime_collection_inputs(
 
     def identity(value):
         payload = value.model_dump(mode="json", exclude_none=True)
-        payload["extra_env"] = archive_generator_overrides({"K8sConfig": {"extra_env": value.extra_env or []}})[
-            "K8sConfig"
-        ]["extra_env"]
+        payload["extra_env"] = generator_environment_identity(value.extra_env or [])
         return payload
 
     if deployment is not None and identity(deployment) != identity(observed_deployment):

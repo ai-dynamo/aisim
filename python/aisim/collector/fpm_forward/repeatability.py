@@ -48,7 +48,7 @@ from .native_artifact import (
     validate_native_collection,
 )
 from .planner import BackendPolicy, FPMCollectionPlan, _canonical_hash, _hash_stable_admission
-from .private_inputs import RECEIPT, is_native_result
+from .private_inputs import RECEIPT, is_native_result, private_delivery_path, private_values, reclaim_delivery
 from .runner import (
     CHECKPOINT_SCHEMA,
     FPM_RECOVERABLE_STATUSES,
@@ -57,6 +57,7 @@ from .runner import (
     _file_manifest,
     _file_metadata,
     _recover_completed_attempt,
+    _sweep_slurm_delivery,
     _validate_points_receipts,
     run_collection,
 )
@@ -74,7 +75,7 @@ class _IncompleteSample(ValueError):
 
 
 def load_repeatability_deployment(
-    source_campaign_dir: str | Path, *, resolve_environment: bool = False
+    source_campaign_dir: str | Path, *, resolve_environment: bool = False, saved_plan: dict | None = None
 ) -> dict[str, Any]:
     """Load the archived effective deployment inputs and verify their plan hash."""
     root = Path(source_campaign_dir).expanduser().resolve()
@@ -85,7 +86,7 @@ def load_repeatability_deployment(
             "deployment inputs and verify their generator_config_sha256, or collect a new source campaign"
         )
     overrides = json.loads(path.read_text())
-    saved = json.loads((root / "collection-plan.json").read_text())
+    saved = json.loads((root / "collection-plan.json").read_text()) if saved_plan is None else saved_plan
     validate_saved_plan(saved)
     if not isinstance(overrides, dict):
         raise ValueError("archived deployment inputs must be an object")
@@ -107,7 +108,7 @@ def load_repeatability_deployment(
     return overrides
 
 
-def load_repeatability_source(source_campaign_dir: str | Path) -> FPMCollectionPlan:
+def load_repeatability_source(source_campaign_dir: str | Path, *, saved_plan: dict | None = None) -> FPMCollectionPlan:
     """Load an exact archived runnable plan without resolving models or hardware.
 
     Deployment-only Generator inputs are supplied separately to run_repeatability
@@ -115,7 +116,7 @@ def load_repeatability_source(source_campaign_dir: str | Path) -> FPMCollectionP
     never upgrades historical schemas or applies new planning defaults silently.
     """
     path = Path(source_campaign_dir).expanduser().resolve() / "collection-plan.json"
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text()) if saved_plan is None else saved_plan
     validate_saved_plan(saved)
     if saved["backend"] != "vllm":
         # The comparison reads Dynamo's vLLM measurement and execution evidence, which no other producer writes.
@@ -620,7 +621,7 @@ def _record_sample_evidence(plan, selected, directory, frozen, report, attempt):
         attempt["status"] = "passed"
 
 
-def _retry_sample_cleanup(plan, selected, directory, attempt):
+def _retry_sample_cleanup(plan, selected, directory, attempt, generator_overrides):
     """Retry teardown alone, preserving the original measurement and checkpoint."""
     cell_root = directory / "artifacts" / plan.sha256[:16] / "cells" / selected["cell_id"]
     cleanup = {"status": "running"}
@@ -629,9 +630,20 @@ def _retry_sample_cleanup(plan, selected, directory, attempt):
         manifest = cell_root / FPM_MANIFEST_FILENAME
         if not manifest.is_file():
             raise ValueError("repeatability sample has no manifest to verify cleanup")
-        _cell_runner(plan, plan.cells[0], manifest, cell_root).cleanup()
+        resource = _cell_runner(plan, plan.cells[0], manifest, cell_root)
+        delivery = private_delivery_path(cell_root)
+        if delivery is not None and (delivery / "diagnostics").is_dir():
+            resource.output_dir = delivery / "diagnostics"
+        try:
+            resource._private_values = private_values(generator_overrides, verify=True)
+        except ValueError:
+            resource._private_values = None
+        resource.cleanup()
         if _sample_evidence(plan, selected, directory) != attempt["evidence"]:
             raise ValueError("repeatability sample evidence changed during cleanup")
+        if delivery is not None and attempt["evidence"]["collector_status"] == "cleanup_failed":
+            # Keep the original receipt in the immutable, verified sample manifest.
+            reclaim_delivery(cell_root, keep_receipt=True)
         cleanup["status"] = "passed"
         if attempt["evidence"]["collector_status"] in FPM_RECOVERABLE_STATUSES:
             attempt.update(status="failed", failure_kind="postprocessing_failed")
@@ -1053,8 +1065,8 @@ def assess_repeatability(
     )
     if fresh != frozen_plan:
         raise ValueError("repeatability source artifacts changed before reassessment")
-    _validate_saved_samples(source, frozen_plan, report, Path(report["output_dir"]).resolve())
     result = copy.deepcopy(report)
+    _validate_saved_samples(source, frozen_plan, result, Path(result["output_dir"]).resolve())
     assessment_plan = copy.deepcopy(frozen_plan)
     assessment_plan["policy"]["cv_threshold"] = cv_threshold
     if source_agreement_threshold is not None:
@@ -1262,6 +1274,16 @@ def run_repeatability(
                 if previous["status"] != "passed" and not previous.get("evidence"):
                     # Collection can finish before the final report is committed.
                     # Recover its verified observation without launching a replacement.
+                    private_cell = previous_dir / "artifacts" / plan.sha256[:16] / "cells" / selected["cell_id"]
+                    delivery = private_delivery_path(private_cell)
+                    if delivery is not None and (delivery / "diagnostics").is_dir():
+                        # Host loss can precede the first public copy. Preserve the
+                        # completed observation before considering a replacement.
+                        try:
+                            _sweep_slurm_delivery(plan, plan.cells[0], private_cell, generator_overrides, root)
+                        finally:
+                            previous["files"] = _file_manifest(previous_dir)
+                            _save_report(root, report)
                     try:
                         _record_sample_evidence(plan, selected, previous_dir, frozen, report, previous)
                     except (FileNotFoundError, _IncompleteSample):
@@ -1276,7 +1298,7 @@ def run_repeatability(
                 if previous.get("evidence"):
                     if retry_failed and previous.get("failure_kind") == "cleanup_failed":
                         try:
-                            _retry_sample_cleanup(plan, selected, previous_dir, previous)
+                            _retry_sample_cleanup(plan, selected, previous_dir, previous, generator_overrides)
                         finally:
                             _summarize(frozen, report)
                             _save_report(root, report)
