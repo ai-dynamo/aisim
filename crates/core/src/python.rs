@@ -662,8 +662,38 @@ enum FpmEvidencePhase {
 /// A recorded estimate's phase, three iteration totals and correction bits.
 type FpmEvidenceKey = (FpmEvidencePhase, u32, u32, u32, u64);
 
-/// A group iteration: every rank's query in DP order.
-type IterationKey = Vec<RankQuery>;
+/// A group iteration: every rank's query in DP order and, when the engine
+/// reads it ([`IterationPricing::longest_decode`]), every rank's longest
+/// decode context ([`AicTimingModel::longest_decode_context`]); empty
+/// otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IterationKey {
+    queries: Vec<RankQuery>,
+    longest: Vec<u32>,
+}
+
+/// An [`IterationKey`] borrowed for lookups. It hashes like the key, whose
+/// vectors hash as their slices.
+#[derive(Hash)]
+struct IterationKeyRef<'a> {
+    queries: &'a [RankQuery],
+    longest: &'a [u32],
+}
+
+impl IterationKeyRef<'_> {
+    fn to_key(&self) -> IterationKey {
+        IterationKey {
+            queries: self.queries.to_vec(),
+            longest: self.longest.to_vec(),
+        }
+    }
+}
+
+impl quick_cache::Equivalent<IterationKey> for IterationKeyRef<'_> {
+    fn equivalent(&self, key: &IterationKey) -> bool {
+        self.queries == key.queries.as_slice() && self.longest == key.longest.as_slice()
+    }
+}
 
 /// A recorded rank estimate's kind, the rank's query and the bits of the
 /// iteration's correction.
@@ -675,6 +705,11 @@ struct IterationPricing {
     model: Arc<ForwardPassPerfModel>,
     /// How an attention-DP iteration is asked of the canonical model.
     dispatch: IterationDispatch,
+    /// Whether the operation graph prices a decode rank's longest request
+    /// (`PerfEngine::reads_longest_decode_kv`): decode-only ranks then carry
+    /// their per-request lengths to the canonical query, and priced
+    /// iterations are keyed by each rank's longest decode context.
+    longest_decode: bool,
     /// The mix-step pass of each operation an operation-graph rank reports,
     /// when every name belongs to one pass. Attributes a mixed rank's
     /// operations to prefill and decode evidence.
@@ -797,6 +832,8 @@ impl IterationPricing {
         Ok(Some(Self {
             model: Arc::clone(model),
             dispatch,
+            longest_decode: matches!(dispatch, IterationDispatch::Operations { .. })
+                && native.reads_longest_decode_kv(),
             mix_step_passes: native.mix_step_passes(),
             memo: model
                 .fpm_query_coverage()?
@@ -1531,6 +1568,65 @@ impl AicTimingModel {
         Ok(Some(query))
     }
 
+    /// The longest context of `rank`'s decode requests, including each one's
+    /// current token as the operation-graph query's mean does
+    /// ([`Self::rank_query`]), for a rank that computes only decode; 0 for
+    /// any other rank and when its lengths do not match its batch.
+    fn longest_decode_context(rank: &RankWork) -> u32 {
+        let prefill = rank
+            .prefill
+            .as_ref()
+            .is_some_and(|prefill| prefill.totals.batch_size > 0 && prefill.totals.new_tokens > 0);
+        match &rank.decode {
+            Some(decode)
+                if !prefill
+                    && decode.batch_size > 0
+                    && decode.lengths.len() == decode.batch_size =>
+            {
+                decode
+                    .lengths
+                    .iter()
+                    .max()
+                    .and_then(|&longest| u32::try_from(longest).ok())
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Give a decode-only operation-graph rank's `metrics` its per-request
+    /// lists in the packed convention of its counters
+    /// ([`Self::rank_query`]): each request's `verify_width` query rows
+    /// compute one token each at the request's context length, the
+    /// convention of the query's mean. The engine reads the longest of them
+    /// ([`PerfEngine::reads_longest_decode_kv`]).
+    fn attach_decode_lengths(
+        metrics: &mut crate::ForwardPassMetrics,
+        rank: &RankWork,
+    ) -> Result<()> {
+        let decode = rank
+            .decode
+            .as_ref()
+            .context("longest decode context without decode work")?;
+        let scheduled = &mut metrics.scheduled_requests;
+        let rows = scheduled.num_decode_requests as usize;
+        ensure!(
+            scheduled.num_prefill_requests == 0
+                && decode.lengths.len().checked_mul(decode.verify_width) == Some(rows),
+            "rank {} has {} decode lengths at width {} for {rows} packed decode rows",
+            rank.dp_rank,
+            decode.lengths.len(),
+            decode.verify_width
+        );
+        let mut past = Vec::with_capacity(rows);
+        for &length in &decode.lengths {
+            past.extend(std::iter::repeat_n(length as u64, decode.verify_width));
+        }
+        scheduled.extend_lengths = Some(vec![1; rows]);
+        scheduled.past_kv_lengths = Some(past);
+        Ok(())
+    }
+
     /// Price one iteration with the canonical model: the plain estimate of
     /// whole-model FPM, with each rank's phase terms when its table carries
     /// power, its detailed estimate while diagnostics are captured, and for
@@ -1542,11 +1638,19 @@ impl AicTimingModel {
         &self,
         pricing: &IterationPricing,
         queries: &[RankQuery],
+        ranks: &[RankWork],
+        longest: &[u32],
         capture: bool,
     ) -> Result<PricedIteration> {
         let dispatch = pricing.dispatch;
         let model = &pricing.model;
-        let metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
+        let mut metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
+        // `longest` is empty unless the operation graph reads it.
+        for ((metrics, rank), &longest) in metrics.iter_mut().zip(ranks).zip(longest) {
+            if longest > 0 {
+                Self::attach_decode_lengths(metrics, rank)?;
+            }
+        }
         let whole_model = matches!(dispatch, IterationDispatch::WholeModel { .. });
         if whole_model && !capture && !self.fpm_power {
             let total_ms = model
@@ -2210,14 +2314,23 @@ impl TimingModel for AicTimingModel {
             }
             _ => {}
         }
+        let longest: Vec<u32> = if pricing.longest_decode {
+            ranks.iter().map(Self::longest_decode_context).collect()
+        } else {
+            Vec::new()
+        };
         let capture = self.diagnostic_model.is_some();
         let price = || {
-            self.price_iteration(pricing, &queries, capture)
+            self.price_iteration(pricing, &queries, ranks, &longest, capture)
                 .map(Arc::new)
         };
         let priced = match &pricing.memo {
             Some(memo) => {
-                memo.get_or_price_by(&OnThread, queries.as_slice(), <[RankQuery]>::to_vec, price)?
+                let key = IterationKeyRef {
+                    queries: &queries,
+                    longest: &longest,
+                };
+                memo.get_or_price_by(&OnThread, &key, IterationKeyRef::to_key, price)?
             }
             None => price()?,
         };
@@ -10421,6 +10534,102 @@ mod tests {
         (timing(), with_iteration_pricing(timing(), model))
     }
 
+    /// Ten MTP verify requests (4 query rows each) at these context lengths,
+    /// each including its current token.
+    fn verify_work(lengths: Vec<usize>) -> RankWork {
+        let active_kv_tokens = lengths.iter().sum::<usize>();
+        RankWork {
+            dp_rank: 0,
+            prefill: None,
+            decode: Some(crate::engine::DecodeWork {
+                batch_size: lengths.len(),
+                active_kv_tokens,
+                mean_context_length: active_kv_tokens / lengths.len(),
+                kv_bound_tokens: 1 << 24,
+                widths: vec![4; lengths.len()],
+                lengths,
+                verify_width: 4,
+            }),
+        }
+    }
+
+    #[test]
+    fn replay_carries_the_longest_decode_context_to_the_qwen38_qsa_op() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db, qsa};
+        use crate::perfmodel::engine::runtime::tests::qwen38_qsa_engine;
+
+        pyo3::Python::initialize();
+        let replay = |rows: &[_]| {
+            let (root, db) = module_db("b300_sxm", rows);
+            let model = Arc::new(ForwardPassPerfModel::from_engine(
+                Arc::new(qwen38_qsa_engine(db)),
+                Default::default(),
+            ));
+            let engine =
+                Python::attach(|py| Py::new(py, DecodeCoordinateProbe).unwrap().into_any());
+            let timing = with_iteration_pricing(python_timing_model(engine, false), &model);
+            (root, model, timing)
+        };
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_root, model, timing) = replay(&rows);
+        let (_plain_root, _, plain) = replay(&DECODE_ROWS);
+        assert!(timing.iteration.as_ref().unwrap().longest_decode);
+        assert!(!plain.iteration.as_ref().unwrap().longest_decode);
+        // Nine requests at 2048 and one at 65536, and ten at their integer
+        // mean 8396: the same packed counters, 40 rows at 8396.
+        let mut long = vec![2048; 9];
+        long.push(65536);
+        let (long, uniform) = (verify_work(long), verify_work(vec![8396; 10]));
+        let dispatch = timing.iteration.as_ref().unwrap().dispatch;
+        assert_eq!(
+            AicTimingModel::rank_query(dispatch, &long).unwrap(),
+            AicTimingModel::rank_query(dispatch, &uniform).unwrap()
+        );
+        assert_eq!(AicTimingModel::longest_decode_context(&long), 65536);
+        // The oracle: the QSA op at the query's 40 rows and mean, with and
+        // without the longest request.
+        let engine = model.native_engine().unwrap();
+        let op_ms = |max_decode_kv| {
+            qsa(false)
+                .query(
+                    engine.database(),
+                    &crate::operators::RuntimeContext {
+                        batch_size: 40,
+                        num_tokens: 40,
+                        s: 8396,
+                        max_decode_kv,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .latency_ms
+        };
+        assert!(op_ms(65536) > op_ms(0));
+        let ms = |timing: &AicTimingModel, rank: &RankWork| {
+            timing
+                .predict_iteration_ms(std::slice::from_ref(rank))
+                .unwrap()
+                .unwrap()
+                .total_ms
+        };
+        // Priced iterations are keyed by the longest request, in either order.
+        for _ in 0..2 {
+            assert_eq!(ms(&timing, &long), op_ms(65536));
+            assert_eq!(ms(&timing, &uniform), op_ms(0));
+        }
+        // Without indexer rows the lengths change nothing.
+        assert_eq!(ms(&plain, &long), ms(&plain, &uniform));
+        assert_eq!(ms(&plain, &long), op_ms(0));
+        // A rank with prefill work, or lengths that do not match its batch,
+        // has no known longest decode request.
+        let mut mismatched = verify_work(vec![2048, 65536]);
+        mismatched.decode.as_mut().unwrap().batch_size = 3;
+        assert_eq!(AicTimingModel::longest_decode_context(&mismatched), 0);
+        let mut mixed = verify_work(vec![2048, 65536]);
+        mixed.prefill = prefill_work(0, 1, 512, 0).prefill;
+        assert_eq!(AicTimingModel::longest_decode_context(&mixed), 0);
+    }
+
     #[test]
     fn powered_fpm_rank_terms_preserve_corrected_iteration_evidence() {
         use crate::perf_database::fpm_forward::{
@@ -10468,7 +10677,9 @@ mod tests {
         // detailed route. Both must satisfy these values independently.
         for capture in [false, true] {
             for _ in 0..2 {
-                let priced = timing.price_iteration(pricing, &queries, capture).unwrap();
+                let priced = timing
+                    .price_iteration(pricing, &queries, &[], &[], capture)
+                    .unwrap();
                 assert!(close(priced.total_ms, 25.5), "{}", priced.total_ms);
                 assert!(close(priced.wait_ms, 40.5), "{}", priced.wait_ms);
                 assert_eq!(priced.estimate.is_some(), capture);
@@ -11715,7 +11926,7 @@ mod tests {
                 .map(|rank| AicTimingModel::rank_query(dispatch, rank).unwrap().unwrap())
                 .collect();
             let evidence = timing
-                .price_iteration(pricing, &queries, capture)
+                .price_iteration(pricing, &queries, &ranks, &[], capture)
                 .unwrap()
                 .evidence;
             // One part per pure rank, in rank order; each rank's memo entry
