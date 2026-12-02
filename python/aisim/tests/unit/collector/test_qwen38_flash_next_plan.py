@@ -293,6 +293,33 @@ def test_gemm_plans_the_narrow_qwen38_widths():
     assert {(1, 2560), (24, 2560), (48, 2560), (96, 2560)} <= widths
 
 
+@pytest.mark.parametrize("backend", ["sglang", "trtllm", "vllm"])
+@pytest.mark.parametrize("sm", [90, 100, 103])
+def test_gemm_plans_the_fused_gdn_input_projection_widths(backend, sm):
+    """SGLang runs the GDN in_proj_qkvz and in_proj_ba BF16 weights as one GEMM up to 1024
+    tokens (models/qwen3_5.py finalize_fused_in_proj, _forward_input_proj). Its width per
+    rank is 2 * nk * hk + 2 * nv * hv + 2 * nv of the rank's GDN heads; every TP shard's width
+    is a BF16 GEMM case at K = hidden, at every token count of the decode, verify and
+    prefill range and past it."""
+    geometry = {
+        (case.num_k_heads, case.head_k_dim, case.num_v_heads, case.head_v_dim)
+        for case in _qwen38_gdn(get_common_gdn_test_cases())
+        if case.d_model == 2560
+    }
+    fused = {2 * nk * hk + 2 * nv * hv + 2 * nv for nk, hk, nv, hv in geometry}
+    assert fused == {16480, 8240, 4120}
+    cases = [
+        case
+        for case in plan("gemm", backend, sm).cases
+        if case.gemm_type == "bfloat16" and case.k == 2560 and case.n in fused
+    ]
+    tokens_by_width = {n: {case.m for case in cases if case.n == n} for n in fused}
+    tokens = tokens_by_width[16480]
+    assert all(width_tokens == tokens for width_tokens in tokens_by_width.values())
+    assert len(cases) == len(fused) * len(tokens)
+    assert {*range(1, 18), 32, 64, 128, 256, 512, 1024, 1025, 2048} <= tokens
+
+
 # --- mHC (GatedResidual) -----------------------------------------------------------
 
 
