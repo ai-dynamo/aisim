@@ -12,7 +12,7 @@ windows (draft decode graph, target verify, draft-extend graph), and the GPU idl
 | File | Content |
 | --- | --- |
 | `buckets.csv` | One row per traced (cell, running requests) bucket, with the GDN verify lane and state dtype the cell served with: iterations, the mean summed kernel time of each kind, the kernel union, the median idle, the median traced wall minus windows, and the time between iterations. |
-| `fpm_bybs.csv` | One row per (cell, profiler-free FPM capture, running requests) with 50 or more decode steps, tagged with the capture's served GDN verify lane and state dtype (from its point's server arguments; a capture served on another lane is left out): the median and mean of `wall_time` minus the timed device time, and the median host emission period minus the wall. |
+| `fpm_bybs.csv` | One row per (cell, profiler-free FPM capture, running requests) with 50 or more decode steps, tagged with the capture's served GDN verify lane and state dtype (from its point's server arguments; a capture served on another lane stays, tagged, and `recompute.py` leaves it out): the median and mean of `wall_time` minus the timed device time, and the median host emission period minus the wall. |
 | `recompute.py` | Derives the table from the two CSVs and prints it, then the model against every FPM row. |
 
 `python3 recompute.py` prints the rows of `MTP_ITERATION_US`. The unit test
