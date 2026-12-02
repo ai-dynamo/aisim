@@ -1353,12 +1353,20 @@ def test_native_stamp_exception_is_limited_to_the_prediction_table(root, profile
 
 
 @pytest.mark.parametrize(
-    "variant,expected", [("original", []), ("changed", ["artifact-schema"]), ("footer", ["local-path"])]
+    "variant,expected",
+    [
+        ("original", []),
+        ("changed", ["artifact-schema"]),
+        ("footer", ["local-path"]),
+        ("mismatched-pair", ["artifact-schema", "library-schema", "local-path"]),
+    ],
 )
 def test_unstamped_provenance_requires_the_verified_native_phase(root, profile, variant, expected):
     from aisim_core.data.redaction import check_publishable
 
     make_entry(root, profile, version=7)
+    if variant == "mismatched-pair":
+        _republish_library(root, schema_version=6, provenance_note="/home/private/host")
     manifest = json.loads((root / MANIFEST).read_text())
     manifest["artifacts"] = [a for a in manifest["artifacts"] if a["role"] in PREDICTION_ROLES]
     library = manifest["artifacts"][0]
@@ -1435,24 +1443,22 @@ def test_v7_native_median_rows_validate_stage_and_predict(root, profile_dict, tm
 
 
 @pytest.mark.parametrize("speculative", [False, True])
-def test_v7_cuda_timing_requires_its_matching_execution_and_sample_contract(root, profile, speculative):
+def test_v7_cuda_timing_requires_its_matching_execution_and_sample_contract(root, profile, speculative, tmp_path):
     from aisim_core.sdk.fpm_identity import speculative_execution_identity
 
-    make_entry(root, profile, version=7)
+    make_entry(root, profile, resources={**RESOURCES, "runtime_memory": RUNTIME_MEMORY}, version=7)
     parquet = root / ENTRY / "fpm/fpm_forward_perf.parquet"
     table = pq.read_table(parquet)
     policy = "vllm_native_fpm_model_step_cuda_v1" if speculative else "vllm_native_ar_model_step_cuda_v1"
-    selector = speculative_execution_identity(
-        "a" * 40,
-        {
-            "kind": "speculative_round",
-            "method": "mtp",
-            "num_draft_tokens": 2,
-            "draft_model": "test/draft",
-            "draft_revision": "b" * 40,
-            "timing_scope": "model_step_cuda",
-        },
-    )[1]
+    descriptor = {
+        "kind": "speculative_round",
+        "method": "mtp",
+        "num_draft_tokens": 2,
+        "draft_model": "test/draft",
+        "draft_revision": "b" * 40,
+        "timing_scope": "model_step_cuda",
+    }
+    selector = speculative_execution_identity(profile["model_revision"], descriptor)[1]
     for name, value in dict(
         measurement_policy=policy,
         timing_scope="model_step_cuda",
@@ -1463,9 +1469,51 @@ def test_v7_cuda_timing_requires_its_matching_execution_and_sample_contract(root
         table = _with_column(table, name, [value] * len(table))
     _republish_library(root, table, measurement_policy=policy, timing_scope="model_step_cuda")
     assert check_fpm_entry(root, MANIFEST) == []
+    if speculative:
+        profile["deployments"][0]["execution_profile"] = descriptor
+    config = user_config(profile)
+    config["nextn"] = descriptor["num_draft_tokens"] if speculative else 0
+    data = load(root, config, tmp_path)
+    try:
+        model = RustForwardPassPerfModel.best_available(data.config)
+        try:
+            decode = {"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 1}}
+            assert model.estimate_forward_pass_time_ms(decode) == pytest.approx(3.0)
+        finally:
+            model.close()
+    finally:
+        data.close()
     for name, value in [("source_sample_count", 1), ("execution_profile", "full" if speculative else selector)]:
         _republish_library(root, _with_column(table, name, [value] * len(table)))
         assert [f.code for f in check_fpm_entry(root, MANIFEST)] == ["library-measurement-policy"]
+    if speculative:
+        for name, value in [
+            ("execution_profile", "speculative_round_invalid"),
+            ("execution_profile", selector.replace("{", "{ ", 1)),
+            ("execution_profile", selector.replace("mtp", "unknown")),
+            ("dp", 2),
+            ("pp", 2),
+            ("cp", 2),
+            ("dcp", 2),
+            ("tp", 0),
+            ("moe_ep", 2),
+            ("moe_tp", 2),
+            ("enable_wideep", True),
+            ("enable_eplb", True),
+            ("engram_residency", "resident"),
+            ("input_modality", "video"),
+        ]:
+            _republish_library(root, _with_column(table, name, [value] * len(table)))
+            assert "library-execution-identity" in {f.code for f in check_fpm_entry(root, MANIFEST)}, (name, value)
+            if value == "speculative_round_invalid" or (name, value) == ("dp", 2):
+                staged = load(root, config, tmp_path / name)
+                try:
+                    with pytest.raises((ValueError, RuntimeError), match="unsupported speculative_round|vLLM pure TP"):
+                        RustForwardPassPerfModel.best_available(staged.config)
+                finally:
+                    staged.close()
+        _republish_library(root, _with_column(table, "moe_tp", [1] * len(table)))
+        assert check_fpm_entry(root, MANIFEST) == []
 
 
 @pytest.mark.parametrize(
@@ -1811,6 +1859,36 @@ def test_fpm_schema_snapshots_are_registered_and_current():
     schema = json.loads(render_snapshot("aic_fpm_forward_perf.metadata/v6"))
     assert "resources" in schema["properties"] and "resources" not in schema.get("required", [])
     assert schema["properties"]["schema_name"]["const"] == "aic_fpm_forward_perf"
+
+
+@pytest.mark.parametrize(
+    "policy,backend,evidence",
+    [
+        ("vllm_native_ar_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
+        ("vllm_native_fpm_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
+        ("vllm_native_fpm_prefix_seed_median_v1", "vllm", {"warmup_repeats": 5, "measurement_repeats": 10}),
+        ("sglang_native_fpm_radix_seed_median_v1", "sglang", {"warmup_repeats": 5, "measurement_repeats": 10}),
+        ("dynamo_native_single_sample_v1", "vllm", {}),
+        ("per_row_single_sample_or_median_of_3", "vllm", {}),
+        ("per_row_single_sample_or_full_grid_median_v1", "vllm", {}),
+    ],
+)
+def test_v7_sidecar_schema_requires_policy_evidence(root, profile, policy, backend, evidence):
+    from aisim_core.data.fpm_library import FpmLibraryMetadataV7
+
+    make_entry(root, profile, version=7)
+    sidecar = json.loads((root / ENTRY / "fpm/fpm_forward_perf.metadata.json").read_text())
+    sidecar.update(measurement_policy=policy, backend=backend, **evidence)
+    schema = Draft202012Validator(json.loads(render_snapshot("aic_fpm_forward_perf.metadata/v7")))
+    schema.validate(sidecar)
+    FpmLibraryMetadataV7.model_validate(sidecar)
+    for name in evidence:
+        for invalid in ({key: value for key, value in sidecar.items() if key != name}, {**sidecar, name: 3}):
+            assert not schema.is_valid(invalid)
+            with pytest.raises(ValueError):
+                FpmLibraryMetadataV7.model_validate(invalid)
+    if evidence:
+        assert not schema.is_valid({**sidecar, "backend": "other"})
 
 
 def test_sidecar_model_accepts_published_shapes_and_validates_resources():

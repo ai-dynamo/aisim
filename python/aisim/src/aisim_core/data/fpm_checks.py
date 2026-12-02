@@ -25,6 +25,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from pydantic import ValidationError
 
+import aisim_core
 from aisim_core.data import Manifest, _file, _verify, configuration_id
 from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
@@ -233,6 +234,12 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
 def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tuple[str, str] | None:
     # Match the native schema-7 reader. A legacy full-text row can predate KV seed provenance.
     required = [*EXECUTION_COLUMNS, "workload_kind", "total_kv_read_tokens"]
+    speculative_policy = policy == "vllm_native_fpm_model_step_cuda_v1"
+    topology = ["tp", "pp", "dp", "cp", "moe_ep", "moe_tp"]
+    if speculative_policy:
+        if "dcp" in columns:
+            topology.append("dcp")
+        required.extend([*topology, "enable_wideep", "enable_eplb"])
     median = NATIVE_MEDIAN_POLICIES.get(policy)
     evidence = {}
     if median:
@@ -258,17 +265,39 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             values = batch.column(name)
             if values.null_count or not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)):
                 return "library-execution-identity", f"schema-7 {name} must contain recorded, non-null strings"
+        try:
+            speculative_profiles = {
+                label
+                for label in batch.column("execution_profile").unique().to_pylist()
+                if label.startswith("speculative_round")
+                and aisim_core.RustForwardPassPerfModel._is_speculative_fpm_selector(label)
+            }
+        except ValueError as exc:
+            return "library-execution-identity", str(exc)
+        if speculative_policy and any(batch.column(name).type != pa.int64() for name in topology):
+            return "library-execution-identity", "speculative-round topology requires native INT64 columns"
         for row in batch.to_pylist():
             if any(type(row[name]) is not type(value) or row[name] != value for name, value in evidence.items()):
                 return "library-measurement-policy", f"row measurement evidence differs from {policy!r}"
             execution = tuple(row[name] for name in EXECUTION_COLUMNS)
             config_bound = execution != LEGACY_EXECUTION_IDENTITY
-            speculative = row["execution_profile"].startswith("speculative_round")
-            if speculative != (policy == "vllm_native_fpm_model_step_cuda_v1"):
+            speculative = row["execution_profile"] in speculative_profiles
+            if speculative != speculative_policy:
                 return (
                     "library-measurement-policy",
                     "speculative-round execution requires the native CUDA measurement policy and vice versa",
                 )
+            if speculative and (
+                row["tp"] is None
+                or not 1 <= row["tp"] <= MAX_WORKLOAD_COORDINATE
+                or row["moe_tp"] not in (1, row["tp"])
+                or any(row.get(name, 1) != 1 for name in ("pp", "dp", "cp", "moe_ep", "dcp"))
+                or row["enable_wideep"] is not False
+                or row["enable_eplb"] is not False
+                or row["engram_residency"] != "none"
+                or row["input_modality"] != "text"
+            ):
+                return "library-execution-identity", "speculative-round data requires vLLM pure TP and text execution"
             if policy == "vllm_native_ar_model_step_cuda_v1" and config_bound:
                 return (
                     "library-measurement-policy",

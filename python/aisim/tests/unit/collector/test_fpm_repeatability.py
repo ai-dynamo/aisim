@@ -2114,10 +2114,8 @@ def test_failed_checkpoint_never_recovers_a_wrong_runtime_configuration(campaign
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("receipt_unlinked", [True, False])
-def test_repeatability_recovers_private_slurm_results_after_host_loss(
-    campaign, tmp_path, monkeypatch, receipt_unlinked
-):
+@pytest.mark.parametrize("reclaimed", ["all", "directory", "contents"])
+def test_repeatability_recovers_private_slurm_results_after_host_loss(campaign, tmp_path, monkeypatch, reclaimed):
     from collector.fpm_forward.private_inputs import RECEIPT, SlurmDelivery
 
     monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
@@ -2157,10 +2155,13 @@ def test_repeatability_recovers_private_slurm_results_after_host_loss(
 
     def stop_during_reclaim(directory):
         durable.append(report_path.read_bytes())
-        if receipt_unlinked:
+        if reclaimed == "all":
             reclaim(directory)
-        else:
+        elif reclaimed == "directory":
             shutil.rmtree(private[0])
+        else:
+            for path in private[0].iterdir():
+                shutil.rmtree(path)
         raise SystemExit("host stopped during reclamation")
 
     monkeypatch.setattr(runner, "reclaim_delivery", stop_during_reclaim)
@@ -2168,6 +2169,10 @@ def test_repeatability_recovers_private_slurm_results_after_host_loss(
         repeatability.run_repeatability(**args, resume=True)
     assert b'"pending_sweep"' in durable[0]
     report_path.write_bytes(durable[0])
+    frozen = json.loads((args["output_dir"] / repeatability.PLAN_FILENAME).read_bytes())
+    before_assessment = repeatability._file_manifest(args["output_dir"])
+    repeatability.assess_repeatability(frozen, json.loads(durable[0]), cv_threshold=0.05)
+    assert repeatability._file_manifest(args["output_dir"]) == before_assessment
     for filename in ("collection-plan.json", next(iter(expected))):
         unrelated = next((args["output_dir"] / "samples").rglob(filename))
         original = unrelated.read_bytes()
@@ -2191,6 +2196,62 @@ def test_repeatability_recovers_private_slurm_results_after_host_loss(
     assert not list(root.rglob(RECEIPT))
     for name, data in expected.items():
         assert next(root.rglob(name)).read_bytes() == data
+
+
+def test_journaled_sweep_replays_sanitized_diagnostics_after_credential_loss(campaign, tmp_path, monkeypatch):
+    from collector.fpm_forward.config import archive_generator_overrides
+    from collector.fpm_forward.private_inputs import SlurmDelivery
+
+    plan, _, _ = campaign
+    cell = plan.cells[0]
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    name, value = "CAMPAIGN_SETTING", "synthetic-private-value"
+    overrides = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": name, "value": value}]}})
+    monkeypatch.setenv(name, value)
+    root = tmp_path / "validation"
+    directory = root / "samples/attempt"
+    cell_root = directory / "cells" / cell.cell_id
+    cell_root.mkdir(parents=True)
+    delivery = Path(SlurmDelivery(root, cell_root).name)
+    raw = delivery / "diagnostics/raw/pod"
+    raw.mkdir(parents=True)
+    (raw / "benchmark.json").write_text('{"latency":17}')
+    (raw / "resolved-config.json").write_text(json.dumps({"note": value, "ordinary": "preserved"}))
+    attempt = {"files": repeatability._file_manifest(directory)}
+    report = {"attempt": attempt}
+    monkeypatch.setattr(
+        repeatability, "_save_report", lambda folder, data: repeatability._atomic_json(folder / "report.json", data)
+    )
+    replace = repeatability.os.replace
+
+    def interrupt_before_copy(source, target):
+        if target.name == "benchmark.json":
+            raise SystemExit("host stopped before first copy")
+        replace(source, target)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repeatability.os, "replace", interrupt_before_copy)
+        with pytest.raises(SystemExit, match="first copy"):
+            repeatability._sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt)
+    # Simulate the durable journal without allowing Python finally to invent
+    # any new public result. The original private credentials are now unavailable.
+    report = json.loads((root / repeatability.REPORT_FILENAME).read_bytes())
+    attempt = report["attempt"]
+    saved = delivery / attempt["sweep_snapshot"]
+    expected = (saved / "raw/pod/resolved-config.json").read_bytes()
+    assert value.encode() not in expected and b"preserved" in expected
+    monkeypatch.delenv(name)
+    native = saved / "raw/pod/benchmark.json"
+    original = native.read_bytes()
+    native.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="changed after their sweep"):
+        repeatability._sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt)
+    native.write_bytes(original)
+    repeatability._sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt)
+    assert (cell_root / "raw/pod/resolved-config.json").read_bytes() == expected
+    assert (cell_root / "raw/pod/benchmark.json").read_bytes() == original
+    assert not delivery.exists() and "pending_sweep" not in attempt
 
 
 @pytest.mark.parametrize("interrupted_cleanup", [False, True])

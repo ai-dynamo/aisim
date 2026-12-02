@@ -82,6 +82,22 @@ def test_slurm_stage_and_argv_keep_shared_result_unit_identity(runner, monkeypat
     assert f"{runner.cell_dir}/raw/node0000:/results" in next(a for a in argv if a.startswith("--container-mounts="))
 
 
+@pytest.mark.parametrize("environment", [{}, {"DECLARED_SETTING": "synthetic-value"}])
+def test_slurm_worker_stdin_precedes_inherited_input_policy(runner, monkeypatch, environment):
+    monkeypatch.setenv("SRUN_INPUT", "none")
+    runner.hosts = ["test-node"]
+    runner._worker_environment = environment
+    calls = []
+    monkeypatch.setattr(runner, "_command", lambda argv, **kw: calls.append((argv, kw)))
+    runner._exec("node0000", ["true"], timeout=5)
+    ((argv, options),) = calls
+    assert [arg for arg in argv if arg.startswith("--input=")] == (["--input=all"] if environment else [])
+    if environment:
+        assert json.loads(options["stdin_text"]) == environment
+    else:
+        assert "stdin_text" not in options
+
+
 def test_private_output_keeps_slurm_ownership_bound_to_the_retained_cell(runner, tmp_path, monkeypatch):
     ownership = (runner.step_name, runner.owner_path)
     runner.output_dir = tmp_path / "private-diagnostics"

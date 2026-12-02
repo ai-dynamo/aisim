@@ -728,7 +728,7 @@ def _verify_sweep(attempt, files, cell_path):
             raise ValueError("repeatability attempt files changed outside the journaled Slurm sweep")
 
 
-def _reconcile_sweep(attempt, files, cell_path, *, directory=None):
+def _reconcile_sweep(attempt, files, cell_path, *, directory=None, reclaim=False):
     if "pending_sweep" not in attempt:
         return
     _verify_sweep(attempt, files, cell_path)
@@ -739,22 +739,26 @@ def _reconcile_sweep(attempt, files, cell_path, *, directory=None):
         # private directory, every public result must already match its final digest.
         if any(files.get(name) != after for name, after in attempt["pending_sweep"].items() if name != receipt):
             raise ValueError("repeatability Slurm delivery disappeared before all journaled results were retained")
-        if remaining is not None:
+        if remaining is not None and reclaim:
             reclaim_delivery(directory / cell_path)
             del files[receipt]
     attempt["files"] = files
     if receipt not in files:
         del attempt["pending_sweep"]
+        attempt.pop("sweep_snapshot", None)
 
 
 def _sweep_sample(plan, cell, directory, cell_root, overrides, root, report, attempt):
     cell_path = cell_root.relative_to(directory)
+    delivery = private_delivery_path(cell_root)
 
     def publish(snapshot):
         files = _file_manifest(directory)
         if attempt.get("files", files) != files:
             raise ValueError("repeatability attempt files changed before Slurm sweep")
         attempt["files"] = files
+        if snapshot.is_symlink() or not snapshot.is_dir() or any(path.is_symlink() for path in snapshot.rglob("*")):
+            raise ValueError("invalid private repeatability sweep snapshot")
         after = {str(cell_path / name): digest for name, digest in _file_manifest(snapshot).items()}
         after[str(cell_path / RECEIPT)] = None
         if attempt.get("pending_sweep", after) != after:
@@ -763,6 +767,14 @@ def _sweep_sample(plan, cell, directory, cell_root, overrides, root, report, att
         # Check every proposed mutation before journaling. A previous native
         # measurement may be verified, but cannot be silently replaced.
         _verify_sweep(attempt, files, cell_path)
+        if "sweep_snapshot" not in attempt:
+            # Keep the exact sanitized postimages in the verified private delivery
+            # until reclamation. Losing the caller's credentials cannot alter them.
+            if delivery is None:
+                raise ValueError("repeatability Slurm sweep requires its private delivery receipt")
+            saved = Path(tempfile.mkdtemp(dir=delivery, prefix="repeatability-sweep-"))
+            shutil.copytree(snapshot, saved, dirs_exist_ok=True)
+            attempt["sweep_snapshot"] = saved.name
         _atomic_json(root / REPORT_FILENAME, report)
         # Stage outside the sample, on its filesystem, so every public file
         # matches either its recorded preimage or its verified final digest.
@@ -773,10 +785,33 @@ def _sweep_sample(plan, cell, directory, cell_root, overrides, root, report, att
                     destination = directory / name
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(snapshot / destination.relative_to(cell_root), temporary)
+                    if _file_metadata(temporary) != digest:
+                        raise ValueError("private repeatability sweep snapshot changed before publication")
                     os.replace(temporary, destination)
 
     try:
-        _sweep_slurm_delivery(plan, cell, cell_root, overrides, root, publish_snapshot=publish)
+        if "pending_sweep" in attempt and "sweep_snapshot" in attempt:
+            name = attempt["sweep_snapshot"]
+            if (
+                delivery is None
+                or not isinstance(name, str)
+                or not re.fullmatch(r"repeatability-sweep-[A-Za-z0-9_]+", name)
+            ):
+                raise ValueError("invalid private repeatability sweep snapshot")
+            # A host can also stop partway through deleting the delivery,
+            # after every result has already reached the public directory.
+            files = _file_manifest(directory)
+            _verify_sweep(attempt, files, cell_path)
+            if any(files.get(key) != after for key, after in attempt["pending_sweep"].items() if after is not None):
+                saved = delivery / name
+                if not saved.exists():
+                    raise ValueError(
+                        "repeatability Slurm snapshot disappeared before all journaled results were retained"
+                    )
+                publish(saved)
+            reclaim_delivery(cell_root)
+        else:
+            _sweep_slurm_delivery(plan, cell, cell_root, overrides, root, publish_snapshot=publish)
     finally:
         _reconcile_sweep(attempt, _file_manifest(directory), cell_path)
         _save_report(root, report)
@@ -1197,7 +1232,7 @@ def _assess_legacy(frozen, report, *, cv_threshold):
     return result
 
 
-def _validate_saved_samples(source, frozen, report, root):
+def _validate_saved_samples(source, frozen, report, root, *, reclaim=False):
     if report.get("schema_version") != 2:
         raise ValueError("legacy repeatability evidence cannot resume execution; preserve it for offline inspection")
     if report.get("aggregate") and file_evidence(Path(report["aggregate"]["path"])) != report["aggregate"]:
@@ -1231,7 +1266,7 @@ def _validate_saved_samples(source, frozen, report, root):
                 if attempt.get("files") is not None:
                     files = _file_manifest(directory)
                     cell_path = Path("artifacts") / plan.sha256[:16] / "cells" / cell["cell_id"]
-                    _reconcile_sweep(attempt, files, cell_path, directory=directory)
+                    _reconcile_sweep(attempt, files, cell_path, directory=directory, reclaim=reclaim)
                     _reconcile_diagnostic(attempt, files, cell_path)
                     if files != attempt["files"]:
                         raise ValueError("repeatability attempt files changed")
@@ -1321,7 +1356,7 @@ def run_repeatability(
         report = json.loads((root / REPORT_FILENAME).read_text())
         if report.get("plan_sha256") != frozen["sha256"]:
             raise ValueError("repeatability report does not match its frozen plan")
-        _validate_saved_samples(source_plan, frozen, report, root)
+        _validate_saved_samples(source_plan, frozen, report, root, reclaim=True)
         _summarize(frozen, report)
     else:
         if resume:
@@ -1358,7 +1393,7 @@ def run_repeatability(
                     # Recover its verified observation without launching a replacement.
                     private_cell = previous_dir / "artifacts" / plan.sha256[:16] / "cells" / selected["cell_id"]
                     delivery = private_delivery_path(private_cell)
-                    if delivery is not None and (delivery / "diagnostics").is_dir():
+                    if delivery is not None and ((delivery / "diagnostics").is_dir() or previous.get("sweep_snapshot")):
                         # Host loss can precede the first public copy. Preserve the
                         # completed observation before considering a replacement.
                         _sweep_sample(

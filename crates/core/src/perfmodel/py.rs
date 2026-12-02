@@ -2306,6 +2306,14 @@ impl PyForwardPassPerfModel {
         serde_json::to_string(&estimate).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// Validate a recorded row selector with the same parser as native timing admission.
+    #[staticmethod]
+    fn _is_speculative_fpm_selector(selector: &str) -> PyResult<bool> {
+        crate::FpmExecutionBinding::parse_selector(selector)
+            .map(|binding| binding.is_some())
+            .map_err(aic_to_py)
+    }
+
     /// Normalize recorded execution identity without constructing a timing model.
     #[staticmethod]
     fn _normalize_fpm_execution_profile(

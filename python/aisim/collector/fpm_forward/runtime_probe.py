@@ -806,16 +806,23 @@ def _snapshot_probe_artifacts(root: Path, phase_dir: Path) -> list[dict[str, Any
 
 def _require_phase_observation(root: Path, phase, artifacts):
     context = read_json(_verified_artifact(root, phase["launch_manifest"]))
+    observed = False
     for reference in artifacts:
         if reference.get("kind") != "observation":
             continue
         record = read_json(_verified_artifact(root, reference))
-        if record.get("schema_version") == "aisimulate-runtime-observation/v1" and all(
-            record.get(key) == context[key]
+        if record.get("schema_version") != "aisimulate-runtime-observation/v1" or any(
+            record.get(key) != context[key]
             for key in ("attempt_id", "phase", "configuration", "bundle_sha256", "launch")
         ):
-            return
-    raise ValueError("collected phase requires a verified retained observation from its original private delivery")
+            raise ValueError(
+                "collected phase requires a verified retained observation from its original private delivery"
+            )
+        if record.get("unresolved_fields") != [] or record.get("error"):
+            raise ValueError("collected phase contains an unresolved runtime observation")
+        observed = True
+    if not observed:
+        raise ValueError("collected phase requires a verified retained observation from its original private delivery")
 
 
 def _recorded_attempt_valid(

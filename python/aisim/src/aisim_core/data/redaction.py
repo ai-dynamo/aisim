@@ -61,7 +61,7 @@ from aisim_core.data.hygiene import (
     json_sidecar_value,
     yaml_sidecar_value,
 )
-from aisim_core.data.parquet import SCHEMA_METADATA_KEY, read_parquet
+from aisim_core.data.parquet import SCHEMA_METADATA_KEY, ParquetSchemaError, read_parquet
 
 Label = Literal["public", "internal", "restricted"]
 LEDGER_PATH = "mirror/visibility.json"
@@ -421,11 +421,15 @@ def _check_manifest(
             )
             if primary is not None and (artifact == primary or historical_source) and primary_table is None:
                 primary_table = read_parquet(path if artifact == primary else _verify(root, primary), None)
-            table = (
-                primary_table
-                if primary is not None and artifact == primary
-                else read_parquet(path, None if native_fpm or historical_source else artifact.artifact_schema)
-            )
+            try:
+                table = (
+                    primary_table
+                    if primary is not None and artifact == primary
+                    else read_parquet(path, None if native_fpm or historical_source else artifact.artifact_schema)
+                )
+            except ParquetSchemaError as exc:
+                out.append(Finding("artifact-schema", str(exc), artifact.path))
+                continue
             if historical_source and not _is_native_phase_copy(table, primary_table):
                 out.append(
                     Finding(

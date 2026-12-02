@@ -1407,6 +1407,7 @@ def _cell_generator_overrides(
     # baseline retains private Mamba state with prefix caching disabled.
     if (
         k31_native_state
+        and cell.workload_kind == "prefill"
         and points is not None
         and any(point["total_kv_read_tokens"] != 0 for point in json.loads(points[0]).get("prefill", []))
     ):
@@ -2005,8 +2006,7 @@ def _worker_command(command: list[str], environment: dict[str, str] | None):
 
 
 def _write_runtime_environment(cell_dir: Path, overrides: dict[str, Any]) -> None:
-    # Preparation, version detection and the engine must see identical caller
-    # inputs, including package discovery controls such as PYTHONUSERBASE.
+    # This script is sourced before version detection and preflight as well as by the gate.
     lines = ["# Generated Collector deployment environment."]
     for item in overrides["K8sConfig"]["extra_env"]:
         value = item.get("value")
@@ -2014,6 +2014,39 @@ def _write_runtime_environment(cell_dir: Path, overrides: dict[str, Any]) -> Non
             raise ValueError(f"Collector startup environment {item['name']} requires a literal string")
         lines.append(f"export {item['name']}={shlex.quote(value)}")
     (cell_dir / RUNTIME_ENV_FILENAME).write_text("\n".join(lines) + "\n")
+
+
+def _public_startup_overrides(plan, cell, cell_dir, *, expected_environment, declared, private, smoke):
+    """Reconstruct preflight settings from the frozen public request and the Collector's own plan.
+
+    The execution environment is a separate worker-only input. A generated setting archived by
+    digest (for example the adapter path) must reproduce that digest before it can be exported.
+    """
+    request = json.loads((cell_dir / "generator-request.json").read_bytes())
+    stored = request["K8sConfig"]["extra_env"]
+    if stored != expected_environment:
+        raise ValueError("public startup environment changed after the generator request was archived")
+    saved = {item["name"]: item for item in stored}
+    controls = [item for name, item in saved.items() if name in declared and name not in private and "value" in item]
+    # Reapply the public control contract independently of worker delivery.
+    public_deployment = {"K8sConfig": {"extra_env": controls}}
+    validated = archive_generator_overrides(public_deployment)
+    if any("value_from_env" in item for item in validated["K8sConfig"]["extra_env"]):
+        raise ValueError("public startup contains a private deployment input")
+    generated = _cell_generator_overrides(plan, cell, public_deployment, smoke=smoke)
+    exports = []
+    for item in generated["K8sConfig"]["extra_env"]:
+        name, value = item["name"], item["value"]
+        if name in private:
+            continue
+        recorded = saved.get(name)
+        if recorded is None or (
+            recorded.get("value") != value
+            and recorded.get("value_sha256") != hashlib.sha256(value.encode()).hexdigest()
+        ):
+            raise ValueError(f"public startup {name} disagrees with the frozen generator request")
+        exports.append(item)
+    return {"K8sConfig": {"extra_env": exports}}
 
 
 def _render_cell(
@@ -2116,7 +2149,16 @@ def _render_cell(
         ordered = [archived_entries.pop(item["name"]) for item in entries]
         archived["K8sConfig"]["extra_env"] = [*ordered, *archived_entries.values()]
     _atomic_json(cell_dir / "generator-request.json", archived)
-    _write_runtime_environment(cell_dir, overrides)
+    startup = _public_startup_overrides(
+        plan,
+        cell,
+        cell_dir,
+        expected_environment=archived["K8sConfig"]["extra_env"],
+        declared={item["name"] for item in archive["K8sConfig"]["extra_env"]},
+        private=set(references),
+        smoke=smoke,
+    )
+    _write_runtime_environment(cell_dir, startup)
     return artifacts
 
 

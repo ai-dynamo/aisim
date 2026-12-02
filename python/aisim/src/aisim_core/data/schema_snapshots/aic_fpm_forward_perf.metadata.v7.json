@@ -648,6 +648,101 @@
   },
   "$id": "aic_fpm_forward_perf.metadata/v7",
   "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "enum": [
+              "vllm_native_fpm_prefix_seed_median_v1"
+            ]
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "vllm"
+          },
+          "measurement_repeats": {
+            "const": 10
+          },
+          "warmup_repeats": {
+            "const": 5
+          }
+        },
+        "required": [
+          "backend",
+          "warmup_repeats",
+          "measurement_repeats"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "enum": [
+              "sglang_native_fpm_radix_seed_median_v1"
+            ]
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          },
+          "measurement_repeats": {
+            "const": 10
+          },
+          "warmup_repeats": {
+            "const": 5
+          }
+        },
+        "required": [
+          "backend",
+          "warmup_repeats",
+          "measurement_repeats"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "enum": [
+              "vllm_native_ar_model_step_cuda_v1",
+              "vllm_native_fpm_model_step_cuda_v1"
+            ]
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "vllm"
+          },
+          "timing_scope": {
+            "const": "model_step_cuda"
+          }
+        },
+        "required": [
+          "backend",
+          "timing_scope"
+        ]
+      }
+    }
+  ],
   "description": "Schema 7 keeps the explicit execution identity read by the native loader.",
   "properties": {
     "backend": {

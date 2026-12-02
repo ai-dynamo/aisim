@@ -165,7 +165,14 @@ class _SyntheticExecutor:
             raw = self.output_dir / "raw" / pod
             raw.mkdir(parents=True, exist_ok=True)
             (raw / "synthetic-observation.json").write_text(
-                json.dumps({**context, "schema_version": "aisimulate-runtime-observation/v1", "synthetic": True})
+                json.dumps(
+                    {
+                        **context,
+                        "schema_version": "aisimulate-runtime-observation/v1",
+                        "unresolved_fields": [],
+                        "synthetic": True,
+                    }
+                )
             )
         if context["configuration"] == self.fail_configuration:
             raise RuntimeError("synthetic runtime failure")
@@ -1165,7 +1172,14 @@ def test_formal_resume_archives_recovered_native_evidence_before_skip(
     native_files(prefill, raw, "prefill-native-attempt")
     observation = raw / "synthetic-observation.json"
     observation.write_text(
-        json.dumps({**context, "schema_version": "aisimulate-runtime-observation/v1", "synthetic": True})
+        json.dumps(
+            {
+                **context,
+                "schema_version": "aisimulate-runtime-observation/v1",
+                "unresolved_fields": [],
+                "synthetic": True,
+            }
+        )
     )
     original_observation = observation.read_bytes()
     if archive_failure == "stale":
@@ -1440,7 +1454,7 @@ def test_k31_prefill_probe_preserves_native_sampling_with_prefix_caching_disable
     ("worker_type", "historical_kv"),
     [("decode", None), ("prefill", 0), ("decode", 0), ("prefill", 128), ("decode", 128)],
 )
-def test_k31_explicit_points_require_zero_historical_kv_for_every_prefill(tmp_path, worker_type, historical_kv):
+def test_k31_explicit_points_require_zero_historical_kv_only_for_prefill_workers(tmp_path, worker_type, historical_kv):
     from dataclasses import replace
 
     from collector.fpm_forward import runner, runtime_probe
@@ -1467,12 +1481,13 @@ def test_k31_explicit_points_require_zero_historical_kv_for_every_prefill(tmp_pa
         plan,
         options=replace(plan.options, benchmark_points_json=canonical, benchmark_points_sha256=digest),
     )
-    if historical_kv:
+    if worker_type == "prefill" and historical_kv:
         with pytest.raises(ValueError, match="total_kv_read_tokens=0 in every explicit point"):
             runner._cell_generator_overrides(plan, plan.cells[0], {})
     else:
         overrides = runner._cell_generator_overrides(plan, plan.cells[0], {})
         args = overrides["params"]["agg"]["extra_cli_args"]
+        assert args[args.index("--benchmark-mode") + 1] == worker_type
         assert args.count("--benchmark-points-file") == 1
         assert args[args.index("--benchmark-points-file") + 1].endswith("/benchmark-points.json")
         assert runner._frozen_points(plan) == canonical
@@ -2456,7 +2471,9 @@ def test_kubernetes_recovery_keeps_evidence_through_second_interruption(tmp_path
             raw = resource.output_dir / "raw/pod"
             raw.mkdir(parents=True)
             (raw / "salvaged-observation.json").write_text(
-                json.dumps({"schema_version": "aisimulate-runtime-observation/v1", "synthetic": True})
+                json.dumps(
+                    {"schema_version": "aisimulate-runtime-observation/v1", "unresolved_fields": [], "synthetic": True}
+                )
             )
             logs = resource.output_dir / "logs"
             logs.mkdir()
@@ -2787,6 +2804,35 @@ def test_kubernetes_probe_recovers_private_results_after_pod_deletion(tmp_path, 
         [("tp4", "prefill"), ("tp4", "decode")] if worker_type == "aggregated" else [("tp4", "prefill")]
     )
     assert all(token.encode() not in path.read_bytes() for path in output.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("executor", ["slurm", "kubernetes"])
+@pytest.mark.parametrize("failed_capture", [{"unresolved_fields": ["cache"]}, {"error": "capture failed"}])
+def test_collected_probe_rejects_an_unresolved_rank_on_fresh_and_recovered_runs(
+    tmp_path, monkeypatch, executor, failed_capture
+):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    launch["worker_type"] = "prefill"
+    if executor == "kubernetes":
+        launch["deployment"] = {"executor": executor, "image": launch["deployment"]["image"]}
+    executions = []
+
+    class FailedCapture(_SyntheticExecutor):
+        def collect(self, pods, **kwargs):
+            clean = next(self.output_dir.rglob("synthetic-observation.json"))
+            (clean.parent / "unresolved-rank.json").write_text(
+                json.dumps({**json.loads(clean.read_bytes()), **failed_capture})
+            )
+
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: FailedCapture(p, c, d, executions))
+    monkeypatch.setattr(runner, "_salvage_artifacts", lambda *_: None)
+    kwargs = dict(instrumentation=manifest, output_dir=tmp_path / "probe", execute=True)
+    for resume in (False, True):
+        result = runtime_probe.probe_runtime({"tp4": launch}, resume=resume, **kwargs)
+        assert result["status"] == "failed" and "unresolved runtime observation" in str(result)
+    assert executions == [("tp4", "prefill")]
 
 
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])

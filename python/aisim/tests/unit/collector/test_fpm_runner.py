@@ -5592,6 +5592,26 @@ def test_k31_prefill_resume_retries_historical_kv_and_retains_zero_history(tmp_p
         assert record["attempt_id"] == "original"
 
 
+def test_preflight_rejects_replaced_public_environment(tmp_path, monkeypatch):
+    cell = _cell()
+    write = fpm_runner._atomic_json
+
+    def replace_request(path, payload):
+        write(path, payload)
+        if path.name == "generator-request.json":
+            changed = json.loads(path.read_bytes())
+            for entry in changed["K8sConfig"]["extra_env"]:
+                if entry["name"] == "DYN_BENCH_POOL_TAG":
+                    entry["value"] = "another-pool"
+            path.write_text(json.dumps(changed))
+
+    monkeypatch.setattr(fpm_runner, "_atomic_json", replace_request)
+    overrides = {"K8sConfig": {"extra_env": [{"name": "DYN_BENCH_POOL_TAG", "value": "original-pool"}]}}
+    with pytest.raises(ValueError, match="environment changed after"):
+        _render_cell(_plan(cell), cell, tmp_path, overrides)
+    assert not (tmp_path / fpm_runner.RUNTIME_ENV_FILENAME).exists()
+
+
 @pytest.mark.parametrize("executor", ["kubernetes", "slurm"])
 def test_real_renderer_archives_environment_digest_and_delivers_runtime_value(tmp_path, monkeypatch, executor):
     token = 'synthetic-"private"-$746 café'

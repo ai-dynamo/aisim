@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -1093,9 +1094,86 @@ def import_observations(
     return result
 
 
+def _recorded_probe_launch(root: Path, name: str, entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Recover the launch identity from the latest attempt's retained phase contexts."""
+    from collector.fpm_forward.runtime_instrumentation import contained_file, read_json, validate_sha256
+    from collector.fpm_forward.runtime_probe import LAUNCH_SCHEMA
+
+    launch = _object(entry.get("launch"), "saved observation launch")
+    attempts = entry.get("attempts")
+    if not isinstance(attempts, list):
+        raise ValueError("saved runtime probe attempts must be a list")
+    if not attempts:
+        return None
+    attempt = _object(attempts[-1], "saved probe attempt")
+    phases = _object(attempt.get("phases"), "saved probe phases")
+    recorded = None
+    for phase, payload in phases.items():
+        reference = _object(payload, "saved probe phase").get("launch_manifest")
+        if reference is None:  # The host can stop before it saves the first launch context.
+            continue
+        reference = _object(reference, "saved probe launch manifest")
+        context = read_json(
+            contained_file(root, reference.get("path")),
+            expected_sha256=validate_sha256(reference.get("sha256"), "saved probe launch manifest"),
+        )
+        if (
+            context.get("schema_version") != LAUNCH_SCHEMA
+            or context.get("configuration") != name
+            or context.get("attempt_id") != attempt.get("attempt_id")
+            or context.get("phase") != phase
+            or context.get("launch") != launch
+        ):
+            raise ValueError("saved probe launch differs from its archived phase context")
+        recorded = launch
+    return recorded
+
+
+def _publish_staged_probe_reports(state, output):
+    # A stopped command may have committed the checkpoint without publishing
+    # its pre-plan report. Only a checkpoint-bound digest can authorize replay.
+    for config in state.configurations.values():
+        for event in config.history:
+            if (
+                event.get("event") != "runtime_probe"
+                or event.get("output_dir") != str(output)
+                or not event.get("report")
+            ):
+                continue
+            path = Path(event["report"])
+            if path.parent != output or not re.fullmatch(r"onboarding-probe-[0-9a-f]{32}\.json", path.name):
+                continue
+            staged = output.parent / f".{path.name}.pending"
+            if not staged.exists():
+                continue
+            if staged.is_symlink() or not staged.is_file():
+                raise ValueError("staged runtime probe report must be a regular file")
+            content = staged.read_bytes()
+            if hashlib.sha256(content).hexdigest() != event.get("sha256"):
+                raise ValueError("staged runtime probe report differs from its checkpoint")
+            output.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                if path.is_symlink() or _hash(path) != event["sha256"]:
+                    raise ValueError("runtime probe report differs from its checkpoint")
+            else:
+                # Stage the final rename on the output filesystem, including
+                # when the chosen probe directory is a separate mount point.
+                local = path.with_name(f".{path.name}.publishing")
+                if local.is_symlink() or path.is_symlink():
+                    raise ValueError("runtime probe report cannot be a symlink")
+                if local.exists():
+                    if not local.is_file() or not content.startswith(local.read_bytes()):
+                        raise ValueError("partial runtime probe report differs from its checkpoint")
+                    local.unlink()
+                with local.open("xb") as stream:
+                    stream.write(content)
+                local.replace(path)
+            staged.unlink(missing_ok=True)
+
+
 def run_runtime_command(args: argparse.Namespace) -> int:
     from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
-    from collector.fpm_forward.runtime_probe import normalize_probe_launch, probe_runtime
+    from collector.fpm_forward.runtime_probe import INDEX_SCHEMA, normalize_probe_launch, probe_runtime
 
     from .checkpoint import _load, _target, save_checkpoint
 
@@ -1109,6 +1187,7 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     state = _load(checkpoint)
     names = _selected(state, args.configuration)
     output = _new_root(args.output_dir, checkpoint, fresh=False)
+    _publish_staged_probe_reports(state, output)
     overrides = {key: getattr(args, key) for key in FPMDeployment.model_fields if getattr(args, key, None) is not None}
     launches, failed, private_environment, detected = {}, {}, {}, {}
     deferred_detection = set()
@@ -1118,6 +1197,13 @@ def run_runtime_command(args: argparse.Namespace) -> int:
         if frozen.get("schema_version") != "aisimulate-runtime-probe-plan/v1":
             raise ValueError("unsupported saved runtime probe plan")
         frozen_launches = _object(frozen.get("configurations"), "saved probe configurations")
+
+    recorded_configurations = {}
+    if args.execute and args.resume and (output / "observations.json").is_file():
+        observations = read_json(contained_file(output, "observations.json"))
+        if observations.get("schema_version") != INDEX_SCHEMA:
+            raise ValueError("unsupported saved runtime probe observations")
+        recorded_configurations = _object(observations.get("configurations"), "saved observation configurations")
 
     def detect_version(name, launch):
         from collector.fpm_forward.config import resolve_archived_generator_overrides
@@ -1149,10 +1235,15 @@ def run_runtime_command(args: argparse.Namespace) -> int:
             if args.execute and launches[name]["identity"].get("runtime_framework_version") is None:
                 from collector.fpm_forward.bundled_instrumentation import bundled_instrumentation
 
-                if name in frozen_launches:
-                    # The host may stop after the probe froze a version, before
-                    # onboarding could persist that detection in its checkpoint.
+                # A preview can replace probe-plan.json with a different selection.
+                # The recorded attempt retains the version used for its configuration.
+                frozen = None
+                if name in recorded_configurations:
+                    entry = _object(recorded_configurations[name], "saved observation configuration")
+                    frozen = _recorded_probe_launch(output, name, entry)
+                if frozen is None and name in frozen_launches:
                     frozen = _object(frozen_launches[name], "saved probe launch")
+                if frozen is not None:
                     identity = launches[name]["identity"]
                     frozen_identity = _object(frozen.get("identity"), "saved probe identity")
                     for field in ("framework_version", "runtime_framework_version"):
@@ -1209,11 +1300,18 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     if failed:
         result["status"] = "partial" if launches else "failed"
     report_reference = {"output_dir": str(output)}
+    staged_report = None
     if not pending_preview:
-        output.mkdir(parents=True, exist_ok=True)
         path = output / f"onboarding-probe-{uuid.uuid4().hex}.json"
-        path.write_text(_json(result))
-        report_reference.update(report=str(path), sha256=_hash(path))
+        if (output / "probe-plan.json").exists():
+            path.write_text(_json(result))
+            report_reference.update(report=str(path), sha256=_hash(path))
+        else:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            staged_report = output.parent / f".{path.name}.pending"
+            with staged_report.open("x") as stream:
+                stream.write(_json(result))
+            report_reference.update(report=str(path), sha256=_hash(staged_report))
     # Pending previews have no executable probe plan yet. Record their result
     # directly in the checkpoint without occupying the future probe directory.
     patches = {}
@@ -1244,6 +1342,8 @@ def run_runtime_command(args: argparse.Namespace) -> int:
     state, _ = save_checkpoint(
         checkpoint, patch={"configurations": patches}, expected_revision=state.revision, accept=[]
     )
+    if staged_report is not None:
+        _publish_staged_probe_reports(state, output)
     result.update(checkpoint=str(checkpoint), revision=state.revision)
     print(_json(result), end="")
     return 0 if result["status"] in {"preview", "completed"} else 1

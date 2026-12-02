@@ -274,6 +274,7 @@ class SlurmCellRunner:
         return self._command(
             [
                 "srun",
+                *(["--input=all"] if stdin_args else []),
                 f"--jobid={self.job_id}",
                 f"--job-name={self.step_name}",
                 "--nodes=1",

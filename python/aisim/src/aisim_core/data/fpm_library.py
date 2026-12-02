@@ -104,6 +104,24 @@ def _policy_schema(schema: dict[str, Any]) -> None:
     schema.pop("default", None)
 
 
+def _v7_metadata_schema(schema: dict[str, Any]) -> None:
+    rules = [
+        ([policy], {"backend": backend, "warmup_repeats": 5, "measurement_repeats": 10})
+        for policy, (backend, _, _) in NATIVE_MEDIAN_POLICIES.items()
+    ]
+    rules.append((sorted(NATIVE_CUDA_POLICIES), {"backend": "vllm", "timing_scope": "model_step_cuda"}))
+    schema["allOf"] = [
+        {
+            "if": {"required": ["measurement_policy"], "properties": {"measurement_policy": {"enum": policies}}},
+            "then": {
+                "required": list(expected),
+                "properties": {key: {"const": value} for key, value in expected.items()},
+            },
+        }
+        for policies, expected in rules
+    ]
+
+
 class FpmLibraryMetadata(BaseModel):
     """``fpm/fpm_forward_perf.metadata.json`` for ``aic_fpm_forward_perf/v6``.
 
@@ -172,6 +190,8 @@ class FpmLibraryMetadata(BaseModel):
 class FpmLibraryMetadataV7(FpmLibraryMetadata):
     """Schema 7 keeps the explicit execution identity read by the native loader."""
 
+    model_config = ConfigDict(json_schema_extra=_v7_metadata_schema)
+
     schema_version: Literal[7] = Field(description="Library schema version with explicit execution identity.")
     coordinate_system: Literal["iteration_totals_balanced_v1"]
     measurement_policy: (
@@ -189,6 +209,12 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
     system: str
     backend: str
     backend_version: str
+
+    @model_validator(mode="after")
+    def _native_policy(self):
+        if self.measurement_policy in NATIVE_CUDA_POLICIES or self.measurement_policy in NATIVE_MEDIAN_POLICIES:
+            check_effective_measurement_policy(self.model_dump())
+        return self
 
 
 class FpmLibraryRow(BaseModel):

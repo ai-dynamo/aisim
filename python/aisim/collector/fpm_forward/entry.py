@@ -68,10 +68,16 @@ class _EnvironmentLoader(yaml.SafeLoader):
         super().__init__(stream)
         self.checked_mappings = set()
 
+    _merge_key = object()
+
     def flatten_mapping(self, node):
         # Aliases revisit the same node after PyYAML has expanded its merge keys.
         if node not in self.checked_mappings:
-            _unique_environment_fields([(key.value, None) for key, _ in node.value])
+            keys = [
+                self._merge_key if key.tag == "tag:yaml.org,2002:merge" else self.construct_object(key, deep=True)
+                for key, _ in node.value
+            ]
+            _unique_environment_fields([(key, None) for key in keys])
             self.checked_mappings.add(node)
         super().flatten_mapping(node)
 

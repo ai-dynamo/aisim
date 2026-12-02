@@ -299,6 +299,14 @@ def test_inline_environment_preserves_yaml_merge_semantics():
     ]
 
 
+def test_environment_yaml_uses_constructed_key_identity():
+    from collector.fpm_forward.entry import _inline_overrides
+
+    assert _inline_overrides(["K8sConfig={<<: {one: 1}, '<<': literal}"])["K8sConfig"] == {"one": 1, "<<": "literal"}
+    with pytest.raises(ValueError, match="duplicate object key"):
+        _inline_overrides(["K8sConfig={true: first, 1: second}"])
+
+
 @pytest.mark.parametrize("via_file", [False, True])
 def test_complete_generator_mapping_rejects_ambiguous_input(tmp_path, via_file):
     from collector.fpm_forward.cli import _parser

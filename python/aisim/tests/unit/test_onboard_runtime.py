@@ -3528,7 +3528,8 @@ def test_collection_inputs_without_probe_do_not_reverify_finalized_quality(monke
     assert runtime.runtime_collection_inputs(None, None) == ([], None)
 
 
-def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("changed_context", [False, True])
+def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_path, monkeypatch, changed_context):
     from collector.fpm_forward import runner
 
     from aisim.support import versioning
@@ -3570,10 +3571,30 @@ def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_pa
     ]
     assert cli.main(command) == 0
     assert len(executions) == 2
+    output = tmp_path / "fresh-probe"
+    observations = output / "observations.json"
+    original = observations.read_bytes()
+    # A preview freezes only its selected configurations. The recorded attempt
+    # remains the authority for resuming the original configuration.
+    preview = [value if value != "tp2" else "incomplete" for value in command[:-1]]
+    assert cli.main(preview) == 0
+    assert set(json.loads((output / "probe-plan.json").read_text())["configurations"]) == {"incomplete"}
+    assert observations.read_bytes() == original
+    if changed_context:
+        saved = json.loads(original)
+        saved["configurations"]["tp2"]["launch"]["identity"]["framework_version"] = "changed"
+        _write(observations, saved)
+        original = observations.read_bytes()
     monkeypatch.delenv("HF_TOKEN")
     monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("resume must reuse first"))
-    assert cli.main([*command, "--resume"]) == 0
+    assert cli.main([*command, "--resume"]) == int(changed_context)
+    result = _load(checkpoint).configurations["tp2"].history[-1]["result"]
+    if changed_context:
+        assert "saved probe launch differs from its archived phase context" in result["diagnostics"]
+    else:
+        assert result["resumed"] is True
     assert len(executions) == 2
+    assert observations.read_bytes() == original
 
 
 @pytest.mark.parametrize("label", [None, "custom-vllm"])
@@ -3585,7 +3606,7 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
 
     from .collector.test_fpm_runtime_probe import _SyntheticExecutor
 
-    checkpoint, _, _ = _campaign(tmp_path)
+    checkpoint, index, _ = _campaign(tmp_path)
     state = _load(checkpoint)
     draft = copy.deepcopy(state.configurations["tp2"].draft_request)
     draft["identity"]["framework_version"] = label
@@ -3643,9 +3664,13 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
     assert (output / "probe-plan.json").exists()
     observed = json.loads((output / "observations.json").read_text())["configurations"]["tp2"]
     assert observed["launch"]["identity"]["framework_version"] == (label or "0.27.0")
-    # The host can stop after the probe finished but before onboarding saves
-    # the discovered version. Recovery must work from that older checkpoint.
+    # Another configuration's preview can replace the plan before the host
+    # resumes from a checkpoint that never saved the detected version.
+    preview = [value if value != "tp2" else "incomplete" for value in command]
+    assert cli.main([*preview, "--instrumentation", str(index.parent / "manifest.yaml")]) == 0
+    assert set(json.loads((output / "probe-plan.json").read_text())["configurations"]) == {"incomplete"}
     checkpoint.write_bytes(pending_checkpoint)
+    monkeypatch.delenv("HF_TOKEN")
     monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("completed probe must be reused"))
     assert cli.main([*command, "--execute", "--resume"]) == 0
     assert len(executions) == 2
@@ -4468,6 +4493,65 @@ def test_mixed_probe_environment_keeps_supplied_literal_for_version_detection(tm
     assert all("value_from_env" in item for item in launch["deployment"]["extra_env"])
     resolved = resolve_archived_generator_overrides({"K8sConfig": {"extra_env": private["tp2"]}})
     assert {"name": "PYTHONPATH", "value": "/runtime/wheel"} in resolved["K8sConfig"]["extra_env"]
+
+
+@pytest.mark.parametrize("interruption", ["before_checkpoint", "after_checkpoint"])
+def test_preplan_report_checkpoint_failure_allows_retry_without_adopting_unrelated_files(
+    tmp_path, monkeypatch, interruption
+):
+    from aisim.support import checkpoint as checkpoint_io
+    from aisim.support import runtime
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    output = tmp_path / "early-report"
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(output),
+        "--instrumentation",
+        str(index.parent / "manifest.yaml"),
+    ]
+
+    def invalid(*args, **kwargs):
+        raise ValueError("synthetic launch preparation failure")
+
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    publish = runtime._publish_staged_probe_reports
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime, "checkpoint_launch", invalid)
+        if interruption == "before_checkpoint":
+            scoped.setattr(checkpoint_io, "_atomic_save", stop)
+        else:
+
+            def stop_after_commit(state, output):
+                if list(output.parent.glob(".onboarding-probe-*.pending")):
+                    stop()
+                publish(state, output)
+
+            scoped.setattr(runtime, "_publish_staged_probe_reports", stop_after_commit)
+        assert cli.main(command) == 130
+    assert not list(output.glob("onboarding-probe-*.json"))
+    if interruption == "after_checkpoint":
+        reference = _load(checkpoint).configurations["tp2"].history[-1]
+        assert reference["result"]["status"] == "incomplete"
+    output.mkdir(exist_ok=True)
+    unrelated = output / "unrelated.txt"
+    unrelated.write_text("belongs to another task")
+    with pytest.raises(SystemExit):
+        cli.main(command)
+    assert unrelated.read_text() == "belongs to another task"
+    unrelated.unlink()
+    assert cli.main(command) == 0
+    if interruption == "after_checkpoint":
+        bound = Path(reference["report"])
+        assert bound.exists() and hashlib.sha256(bound.read_bytes()).hexdigest() == reference["sha256"]
 
 
 def test_invalid_deployment_credentials_are_absent_from_errors_and_reports(tmp_path, capsys):
