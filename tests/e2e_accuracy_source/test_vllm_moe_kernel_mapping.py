@@ -115,3 +115,13 @@ def test_replay_prices_only_the_pinned_kernel():
 
     assert pinned["aic_moe_kernel_source"] == MARLIN
     assert "aic_moe_kernel_source" not in automatic
+
+
+@pytest.mark.parametrize(("environment", "expected"), [({"VLLM_MXFP4_USE_MARLIN": "1"}, MARLIN), ({}, None)])
+def test_resolved_kernel_reaches_the_replay_timing_config(environment, expected):
+    from aisim.runner import _materialize_engine_role
+
+    args = engine_args(deployment(resolve("0.21.0", environment)), "aggregated", "0.32.0")
+    role = _materialize_engine_role("vllm", "0.32.0", {}, args | {"num_gpu_blocks": 100}, "aggregated")
+
+    assert role["rank"]["timing_model"]["config"].get("moe_kernel_source") == expected

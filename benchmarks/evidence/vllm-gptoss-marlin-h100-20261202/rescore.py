@@ -52,7 +52,7 @@ def flatten(summary):
                             osl=osl,
                             gpu=gpu["gpu"],
                             topology=topology,
-                            precision=gpu["precisions"][0],
+                            precision=topology["precision"],
                             point=point,
                         )
 
@@ -161,7 +161,7 @@ def rescore(args):
             continue
         if row["topology"]["framework"] not in (args.framework or ["vllm"]):
             continue
-        if row["topology"]["is_multinode"]:
+        if row["topology"]["is_multinode"] or row["topology"]["serving"] != "aggregated":
             skipped += 1
             continue
         point = row["point"]
@@ -194,7 +194,7 @@ def rescore(args):
         for (index, _), result in zip(jobs, results, strict=True):
             records[index]["local"] = result
     args.out.write_text("".join(json.dumps(r) + "\n" for r in records))
-    print(Counter(r["local"]["status"] for r in records), f"multinode rows skipped: {skipped}")
+    print(Counter(r["local"]["status"] for r in records), f"multinode or disaggregated rows skipped: {skipped}")
 
 
 def score(path):

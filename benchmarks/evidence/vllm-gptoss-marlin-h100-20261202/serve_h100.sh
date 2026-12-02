@@ -18,11 +18,17 @@ max-num-batched-tokens: 8192
 max-model-len: 10240
 CFG
   for conc in 4 16 64; do
+    if curl -s localhost:8890/v1/models > /dev/null; then echo "port 8890 already serves" >&2; exit 1; fi
     env "$@" "$venv/bin/vllm" serve $MODEL --port 8890 --config "$OUT/config.yaml" \
       --gpu-memory-utilization=0.9 --tensor-parallel-size=2 --max-num-seqs="$conc" \
       > "$OUT/server_${tag}_c${conc}.log" 2>&1 &
-    local pid=$!
-    for _ in $(seq 1 180); do curl -s localhost:8890/v1/models > /dev/null && break; sleep 5; done
+    local pid=$! ready=0
+    for _ in $(seq 1 180); do
+      kill -0 $pid 2> /dev/null || { echo "server ${tag}_c${conc} exited" >&2; exit 1; }
+      curl -sf localhost:8890/v1/models > /dev/null && { ready=1; break; }
+      sleep 5
+    done
+    [ $ready = 1 ] || { echo "server ${tag}_c${conc} not ready after 900 s" >&2; kill $pid; exit 1; }
     for wl in 1024:1024 8192:1024; do
       isl=${wl%:*}; osl=${wl#*:}
       /tmp/v32/bin/python "$BENCH" --model $MODEL --backend vllm --base-url http://0.0.0.0:8890 \

@@ -76,10 +76,13 @@ Failed rows stay on the page as AISim failures; AISim coverage falls from 1,378 
 # Lane (1 GPU), one case; omit MOE_BACKEND for the automatic lane
 AISIM_PY=python/aisim MOE_BACKEND=marlin OUT=moe.csv \
   CASES='[["w4a16_mxfp4",2880,2880,4,128,2,1,"openai/gpt-oss-120b","power_law",1.01]]' python collect_lane.py
-# Rows (CPU); --systems-root points at a copy of the dataset with moe.csv appended to
+# Rows (CPU), current dataset: fails with no Marlin lane
+python rescore.py --summary summary.json --model openai/gpt-oss-120b --gpu h100 --out rows_current.jsonl
+# With the lane: OVERLAY is a copy of the dataset with moe.csv appended to
 # h100_sxm/moe/vllm/0.32.0/moe_perf.parquet
-python rescore.py --summary summary.json --model openai/gpt-oss-120b --gpu h100 --out rows.jsonl
-python rescore.py --score rows.jsonl
+python rescore.py --summary summary.json --model openai/gpt-oss-120b --gpu h100 --systems-root "$OVERLAY" \
+  --out rows.jsonl
+python rescore.py --score rows_current.jsonl rows.jsonl
 ```
 
 ## Provenance
@@ -103,6 +106,9 @@ python rescore.py --score rows.jsonl
   Triton `282de549aa90293386bce4dd13b6dbc3fbda6a0c7712edeb5e0155b77229ef16`, v0.32.0
   `baf4cba0863b69b45ddb68ddff5ab237766c3f99facaa56bf269037b0deed422`. Each serving row carries
   the sha256 of its raw client JSON.
+- `serve_h100.sh`'s startup checks (port already serving, server exit, 900 s readiness limit)
+  were added after the recorded runs; `serve_backend_lines.txt` holds each recorded server's own
+  backend line.
 - The committed `collect_lane.py` is a lint-cleaned version of the script that produced the
   lanes. Re-run on a second H100 pod (driver 595.71.05), the moe_tp 2 power-law 1.01 Marlin case
   is 0.988x the committed rows at the median (0.955-1.025x, 29 points; raw CSV sha256
