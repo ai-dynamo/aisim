@@ -105,6 +105,7 @@ _WRAPPER_KEYS = {
     "MiniMaxM3SparseForConditionalGeneration": "text_config",
     "Mistral3ForConditionalGeneration": "text_config",
     "MuseGlimmerForConditionalGeneration": "text_config",
+    "Nemotron4ForConditionalGeneration": "text_config",
     "NemotronH_Omni_Reasoning_V3": "llm_config",
     "Qwen3VLForConditionalGeneration": "text_config",
     "Qwen3VLMoeForConditionalGeneration": "text_config",
