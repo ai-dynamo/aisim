@@ -479,6 +479,11 @@ def test_speculative_round_prediction_preserves_progress_identity_and_observed_c
     expected_blocks = 32767 if cache_layout == "mamba_align" else 32768
     kv_cache = {"block_size": 64} if cache_layout == "mamba_align" else None
     public = _speculative_public(profile, timing_systems, kv_cache)
+    if cache_layout == "mamba_align":
+        unchunked = public.model_dump(mode="json")
+        unchunked["engine"]["enable_chunked_prefill"] = False
+        with pytest.raises(ValidationError, match="requires engine.enable_chunked_prefill to be true"):
+            CorePredictionConfig.model_validate(unchunked)
     restored = CorePredictionConfig.model_validate_json(public.model_dump_json())
     spec = prediction_to_replay_spec(restored)
     diagnostics = {}
@@ -1706,8 +1711,11 @@ def test_recommendation_names_profile_context_budget(profile, timing_systems, mo
     assert "model maximum" not in caplog.text
 
 
+@pytest.mark.parametrize("prefix_match_unit", [2, 8])
 @pytest.mark.parametrize("architecture", ["UnregisteredMoeForCausalLM", "NemotronHForCausalLM"])
-def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems, architecture, tmp_path, request):
+def test_observed_mamba_pool_reaches_native_replay(
+    profile, timing_systems, architecture, tmp_path, request, prefix_match_unit
+):
     from aisim.runner import EngineReplayRunnerFactory
     from aisim_core.sdk import perf_database
 
@@ -1727,7 +1735,7 @@ def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems, arch
             "block_size_tokens": 8,
             "page_size_bytes": 64,
             "state_groups": 5,
-            "prefix_match_unit": 2,
+            "prefix_match_unit": prefix_match_unit,
             "num_speculative_states": 0,
         },
         "runtime_memory": {
@@ -1766,7 +1774,7 @@ def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems, arch
     # has already derived this field, but Rust must also admit the profile
     # and install state geometry when the caller has not supplied it.
     assert rank.pop("state_cache") == {"bytes_per_request": 320}
-    assert rank.pop("prefix_match_unit") == 2
+    assert rank.pop("prefix_match_unit") == prefix_match_unit
     from aisim_core.sdk import RustForwardPassPerfModel
 
     # Use a restored whole-iteration fit, whose recurrent-family check is
@@ -1821,12 +1829,23 @@ def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems, arch
     assert lowered["num_gpu_blocks"] == 99
     assert lowered["state_cache"] == {"bytes_per_request": 320}
     assert lowered["kv_cache_bytes_per_token"] == 8
-    assert lowered["prefix_match_unit"] == 2
+    assert lowered["prefix_match_unit"] == prefix_match_unit
     host = {"num_host_blocks": 4, "connector": "simple_cpu_v0_32"}
     with pytest.raises(ValueError, match="Mamba FPM cache supports HBM replay only"):
         materialize_aic_num_gpu_blocks({**spec.backend_deployment.agg_engine_args, "native_host_offload": host})
     result = EngineReplayRunnerFactory().create(0).run(spec)
     assert result.metrics["completed_requests"] == 1
+    native = _materialize_engine_execution_spec(spec, trace_block_size=8, record_per_request=True)
+    rank = native["spec"]["engine"]["rank"]
+    # Direct native callers can defer this unit to AIC capacity materialization.
+    # Missing timing data must not mask the artifact incompatibility at setup.
+    del rank["prefix_match_unit"]
+    assert json.loads(_runtime.run_replay_json(json.dumps(native)))["completed_requests"] == 1
+    error = "detailed replay artifacts require KV event export, which prefix_match_unit"
+    for systems_paths in ([timing_systems], [str(tmp_path / "no-timing-data")]):
+        rank["timing_model"]["config"]["systems_paths"] = systems_paths
+        with pytest.raises(RuntimeError, match=error):
+            _runtime.run_replay_with_artifacts_json(json.dumps(native))
     recommendation = {**_engine(profile), "mode": "aggregated"}
     recommendation["workers"]["aggregated"]["parallelism"] = {"preset": "default"}
     with pytest.raises(ValidationError, match="recommendation search is unsupported"):

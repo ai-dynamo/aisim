@@ -36,6 +36,7 @@ use crate::engine::common::utils::{
 use crate::engine::config::LoadCopyStart;
 use crate::engine::host_offload::{G2Binding, HostTierHandle, TransferId};
 use crate::engine::kv_manager::AllocationRequirement;
+use crate::engine::kv_manager::PrefillBudget;
 use crate::engine::kv_manager::StateAlignRules;
 use crate::engine::kv_manager::{
     AdmissionLimits, G1Manager, GroupedKvPool, GroupedPrefixRules, GroupedTransferRules,
@@ -1087,7 +1088,7 @@ impl VllmCore {
         // Without prefix caching a block identity is random and names no prefix.
         let prefix_hash_memo = args
             .prefix_match_unit
-            .filter(|_| args.enable_prefix_caching)
+            .filter(|&unit| args.enable_prefix_caching && unit != args.block_size)
             .and_then(|unit| PrefixHashMemo::new(unit, args.block_size));
         let eagle_block_drop = args.aic_nextn.is_some() && !args.disable_eagle_block_drop;
         let speculative_sampler = args.aic_nextn.map(|nextn| {
@@ -1899,7 +1900,13 @@ impl VllmCore {
         // unchanged here. The waiting-admission policy owns terminal rejection
         // because that path can emit the lifecycle signal.
         let output_capacity_hint = self.output_capacity_hint(prompt_len, max_output_tokens);
-        let prefix_tokens = self.args.prefix_match_unit.map(|_| request.tokens.clone());
+        let reuse_block_hashes = self.args.enable_prefix_caching
+            && self.args.prefix_match_unit == Some(self.args.block_size);
+        let prefix_tokens = self
+            .args
+            .prefix_match_unit
+            .filter(|_| !reuse_block_hashes)
+            .map(|_| request.tokens.clone());
         let mut sequence = RequestKvState::native(
             uuid,
             request.tokens,
@@ -1912,7 +1919,11 @@ impl VllmCore {
             planned_output_ids,
         );
         sequence.lease.session_id = request.session_id;
-        if let (Some(unit), Some(tokens)) = (self.args.prefix_match_unit, prefix_tokens) {
+        if reuse_block_hashes {
+            sequence
+                .lease
+                .configure_block_prefix_hashes(prompt_len, self.args.block_size);
+        } else if let (Some(unit), Some(tokens)) = (self.args.prefix_match_unit, prefix_tokens) {
             match &mut self.prefix_hash_memo {
                 Some(memo) => sequence
                     .lease
@@ -2756,6 +2767,7 @@ impl VllmCore {
         uuid: Uuid,
         cost: &PrefillCost,
         host_hit: bool,
+        budget: PrefillBudget,
     ) -> Option<AdmissionDecision> {
         if self.speculative_sampler.is_none() || self.native_mtp_depth.is_some() {
             return None;
@@ -2769,7 +2781,7 @@ impl VllmCore {
         let (AllocationRequirement::Blocks(resumed), AllocationRequirement::Blocks(emitted)) = (
             request
                 .sequence
-                .admission_requirement(&self.kv_manager, cost, 0),
+                .admission_requirement(&self.kv_manager, cost, 0, budget),
             self.kv_manager.decode_requirement(
                 &request.sequence.lease,
                 request.sequence.len(),
@@ -3520,6 +3532,13 @@ impl VllmCore {
                                         num_gpu_blocks: self.args.num_gpu_blocks,
                                         block_size: self.args.block_size,
                                         mtp_enabled: self.eagle_block_drop(),
+                                        prefill_token_budget: PrefillBudget {
+                                            total: self
+                                                .args
+                                                .max_num_batched_tokens
+                                                .unwrap_or(usize::MAX),
+                                            remaining: token_budget,
+                                        },
                                     },
                                     &request.sequence,
                                     is_fresh,
@@ -3585,7 +3604,15 @@ impl VllmCore {
             };
             let decision = match decision {
                 AdmissionDecision::Admit { prefill_cost } => self
-                    .resumed_without_emission_blocks(uuid, &prefill_cost, host_hit.is_some())
+                    .resumed_without_emission_blocks(
+                        uuid,
+                        &prefill_cost,
+                        host_hit.is_some(),
+                        PrefillBudget {
+                            total: self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                            remaining: token_budget,
+                        },
+                    )
                     .unwrap_or(AdmissionDecision::Admit { prefill_cost }),
                 decision => decision,
             };
@@ -4237,15 +4264,6 @@ impl VllmCore {
         self.args.aic_nextn.is_some() && !self.args.disable_eagle_block_drop
     }
 
-    /// Modified simulation of vLLM v0.29.0's align split. Copyright contributors to the vLLM project.
-    /// Source: https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/v1/core/sched/scheduler.py
-    /// A block-floored shared-prefix `junction`, recorded at admission, also
-    /// stops the chunk, as in that revision. With
-    /// `state_cache.prefill_checkpoint`, a final chunk that exports the prompt's
-    /// last full-block state from inside its forward (Mamba2's internal
-    /// checkpoint at vLLM 43b4aaea3e40e20ef53ce2bfecfa1b72060bf2b5) stops only
-    /// at a junction. Returns the chunk and the checkpoint its pass reserves.
-    /// See THIRD_PARTY_NOTICES.md; Apache-2.0.
     fn align_state_prefill(
         &self,
         start: usize,
@@ -4254,12 +4272,13 @@ impl VllmCore {
         desired: usize,
         junction: Option<usize>,
     ) -> (usize, Option<usize>) {
-        let Some(unit) = self.args.prefix_match_unit else {
+        let Some(unit) = self
+            .args
+            .prefix_match_unit
+            .filter(|_| self.args.enable_prefix_caching)
+        else {
             return (desired, None);
         };
-        if !self.args.enable_prefix_caching {
-            return (desired, None);
-        }
         let native_mtp = self
             .args
             .state_cache
@@ -4388,6 +4407,20 @@ impl VllmCore {
         } else {
             None
         };
+        if !from_waiting
+            && mtp.is_none()
+            && !self.kv_manager.can_continue_prefill(
+                &request.sequence.lease,
+                &request.sequence.sequence,
+                effective_computed_before,
+                PrefillBudget {
+                    total: self.args.max_num_batched_tokens.unwrap_or(usize::MAX),
+                    remaining: *token_budget,
+                },
+            )
+        {
+            return Ok(ScheduleOutcome::SkippedForAlignment);
+        }
         // Recorded at the waiting lookup (see the admission loop).
         let junction = request.sequence.lease.junction();
         let (desired_tokens, prefill_checkpoint) = mtp.map_or_else(
@@ -5908,7 +5941,7 @@ mod state_cache_tests {
     #[rstest::rstest]
     #[case::cannot_fit(6, true)]
     #[case::state_headroom(8, false)]
-    fn speculative_resume_counts_state_checkpoint_blocks(
+    fn speculative_emission_counts_state_checkpoint_blocks(
         #[case] capacity: usize,
         #[case] rejected: bool,
     ) {
@@ -5943,10 +5976,10 @@ mod state_cache_tests {
             }
         }
         // Four token blocks, a working state and an internal checkpoint fill
-        // six blocks. Emitting the first token needs another block. The
-        // six-block case preempts once, then must reject rather than wait
-        // forever; eight blocks also cover checkpoint preservation at emission.
-        assert_eq!(core.state.preemptions_total, u64::from(rejected));
+        // six blocks. Emitting the first token needs another token block
+        // and a state preservation copy. The running-capacity guard rejects
+        // the six-block case before preemption; eight blocks complete it.
+        assert_eq!(core.state.preemptions_total, 0);
         assert_eq!(terminal.len(), 1);
         assert_eq!(terminal[0].uuid, id);
         assert_eq!(terminal[0].rejected, rejected);
@@ -5986,6 +6019,69 @@ mod state_cache_tests {
 
     fn step(core: &mut VllmCore) -> EnginePassResult {
         core.try_execute_hidden_pass(0.0).unwrap()
+    }
+
+    #[test]
+    fn resumed_emission_uses_the_admitted_prefill_budget() {
+        let mut config = args(10, true, Some(1));
+        config.block_size = 64;
+        config.prefix_match_unit = Some(64);
+        config.max_num_batched_tokens = Some(128);
+        config.state_cache.as_mut().unwrap().bytes_per_request = 1500;
+        config.state_cache.as_mut().unwrap().prefill_checkpoint = true;
+        config.native_host_offload =
+            Some(crate::engine::NativeHostOffloadConfig::new(64).with_bandwidths(0.0, 0.0));
+        let mut core = VllmCore::new(config);
+        assert!(
+            core.native_mtp_depth.is_none(),
+            "exercise legacy speculation"
+        );
+        let first = submit(&mut core, 94_000, 64, 1);
+        let resumed = core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(94_001)),
+            tokens: (1000..1193).collect(),
+            max_output_tokens: 1,
+            ..Default::default()
+        });
+        core.state.forget_queued_length(resumed);
+        core.state.requests.get_mut(&resumed).unwrap().status = RequestStatus::Preempted;
+        core.state.record_queued_length(resumed);
+        // The peer uses three blocks and 64 tokens of budget. The resume's
+        // 64 + 128 + 1 plan has an eight-block peak and initially reserves six
+        // blocks. The full-budget plan reserves eight and peaks at ten.
+        // With seven blocks free, only the actual admission footprint fits.
+        let mut completed = std::collections::HashSet::new();
+        let mut now_ms = 0.0;
+        for index in 0..8 {
+            let pass = core.try_execute_hidden_pass(now_ms).unwrap();
+            if index == 0 {
+                assert!(
+                    pass.admissions
+                        .iter()
+                        .any(|admission| admission.uuid == resumed)
+                );
+                assert_eq!(core.state.requests[&resumed].num_computed_tokens, 64);
+            }
+            now_ms = pass.end_ms;
+            core.complete_engine_boundary(now_ms);
+            for signal in pass.output_signals {
+                assert!(!signal.rejected);
+                if signal.completed {
+                    assert!(completed.insert(signal.uuid));
+                }
+            }
+            if core.is_drained() {
+                break;
+            }
+            if let Some(deadline) = core.next_internal_deadline_ms() {
+                now_ms = now_ms.max(deadline);
+                core.process_internal_work(now_ms);
+            }
+        }
+        assert_eq!(completed, [first, resumed].into_iter().collect());
+        assert!(core.is_drained());
+        assert_eq!(core.kv_manager.num_active_blocks(), 0);
+        assert_eq!(core.state.preemptions_total, 0);
     }
 
     #[test]
