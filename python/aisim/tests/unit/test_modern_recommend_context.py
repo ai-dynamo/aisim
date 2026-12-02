@@ -166,3 +166,20 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 
     assert result == [parallel]
     assert seen == {64_000: True, 128_000: True}
+
+
+@pytest.mark.parametrize(("roots", "expected"), [(None, []), (["default"], ["default"])])
+def test_compiled_timing_keeps_request_roots_for_dataset_selection_at_construction(roots, expected):
+    # Unset roots stay unset and an explicit "default" stays a token: construction resolves them against the
+    # dataset pinned by `aisim init` or AISIM_DATASET, so compilation must not freeze the packaged default root.
+    engine = EnginePredictionConfig(
+        model="Qwen/Qwen3-32B",
+        hardware="h200_sxm",
+        backend="trtllm",
+        workers={"aggregated": {}},
+        **({"systems_paths": roots} if roots is not None else {}),
+    )
+
+    payload = _worker_engine_args(engine, engine.workers.aggregated, "agg", transfer_bytes_per_token=None)
+
+    assert payload["timing_model"]["config"]["systems_paths"] == expected
