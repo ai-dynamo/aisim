@@ -299,7 +299,7 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
 def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     """SGLang's eager prefill is host-bound when short: the last context op is a host
     floor H (launches x host time per launch, measured for b200_sxm TP1 and TP2, not TP4),
-    and the step is max(G + 0.162 H, H) of the other ops' time G. Only MTP
+    and the step is max(G + 0.181 H, H) of the other ops' time G. Only MTP
     prefills carry it (the launch counts were measured with MTP on)."""
     path = checkpoint()
     model = build(path, tp=tp, nextn=3)
@@ -340,7 +340,7 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         assert operations[-1]["name"] == "context_host_launch"
         gpu = sum(o["latency_ms"] for o in operations[:-1])
-        step_ms = max(gpu + 0.162 * host_ms, host_ms)
+        step_ms = max(gpu + 0.181 * host_ms, host_ms)
         assert operations[-1]["latency_ms"] == pytest.approx(step_ms - gpu)
         assert estimator.estimate_forward_pass_time_ms([step]) == pytest.approx(step_ms)
     finally:
@@ -358,7 +358,7 @@ def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     }
     floor = {gen: m["per_op_latency_ms"]["context_host_launch"] for gen, m in mixed.items()}
     gpu = mixed[0]["latency_ms"] - floor[0]
-    assert floor[0] == pytest.approx(max(gpu + 0.162 * host_ms, host_ms) - gpu)
+    assert floor[0] == pytest.approx(max(gpu + 0.181 * host_ms, host_ms) - gpu)
     assert floor[2] == pytest.approx(floor[0])
     assert mixed[2]["latency_ms"] > mixed[0]["latency_ms"]
 
@@ -382,7 +382,7 @@ def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint,
         shares.append(step["per_op_latency_ms"]["context_host_launch"])
         if gen == 0:
             gpu = step["latency_ms"] - shares[0]
-    assert shares[0] == pytest.approx(max(gpu + 0.162 * host_ms, host_ms) - gpu)
+    assert shares[0] == pytest.approx(max(gpu + 0.181 * host_ms, host_ms) - gpu)
     assert shares[1] == pytest.approx(shares[0])
 
 
@@ -458,7 +458,7 @@ def test_prefill_host_floor_switches_launch_count_at_128_new_tokens(checkpoint, 
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         gpu = sum(o["latency_ms"] for o in operations[:-1])
         host_ms = launches * 20.7e-3
-        assert operations[-1]["latency_ms"] == pytest.approx(max(gpu + 0.162 * host_ms, host_ms) - gpu)
+        assert operations[-1]["latency_ms"] == pytest.approx(max(gpu + 0.181 * host_ms, host_ms) - gpu)
     finally:
         estimator.close()
 
