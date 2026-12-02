@@ -4563,12 +4563,10 @@ def test_grouped_pd_compares_initialized_handoff_fields(grouped_case, field, ini
         if field == "kv_cache_dtype":
             # CUDA fp8 aliases have identical storage. A checked NIXL handshake hashes their exact spelling.
             settings["kv_transfer_config"] = {"kv_connector": "NixlConnector"}
-        return json.dumps(
-            {
-                "runtime_settings": settings,
-                "artifacts": [{"evidence": {"kind": "worker", "attention_backend": attention_backend}}],
-            }
-        )
+        worker = {"kind": "worker", "attention_backend": attention_backend}
+        if field == "attention_backend":
+            worker["tp_rank"] = 0
+        return json.dumps({"runtime_settings": settings, "artifacts": [{"evidence": worker}]})
 
     for deployment in profile["deployments"]:
         deployment["resources"]["runtime_memory"]["provenance"] = observed(
