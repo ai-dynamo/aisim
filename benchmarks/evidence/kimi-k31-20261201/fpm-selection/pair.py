@@ -7,8 +7,14 @@ import argparse
 import json
 from pathlib import Path
 
+BASE_COMMIT = "fb56645d50ea9344968305f86e28f29f13b5b57f"
+CANDIDATE_COMMIT = "27c6006bb1e09371882a4018089783ac0e83d7b3"
+
 
 def pair(base, candidate):
+    for label, result, expected in (("base", base, BASE_COMMIT), ("candidate", candidate, CANDIDATE_COMMIT)):
+        if result.get("sdk_commit") != expected:
+            raise ValueError(f"{label} SDK commit must be {expected}, got {result.get('sdk_commit')!r}")
     for field in ("query_batch_total_kv", "decode_anchors_batch_kv_ms"):
         if base[field] != candidate[field]:
             raise ValueError(f"base and candidate used different {field}")
@@ -23,11 +29,11 @@ def pair(base, candidate):
     return {
         "scope": "SDK routing regression with bundled metadata and synthetic decode timing anchors. "
         "Latencies below are fixture outputs in ms. No silicon accuracy or hardware qualification is inferred.",
-        "base_commit": "fb56645d50ea9344968305f86e28f29f13b5b57f",
-        "candidate": "PR 746; code in the same revision as this artifact",
-        "reproduce": "Follow the commands at the top of compare.py in the candidate checkout. "
-        "Both runs use its harness, pytest fixtures and checkpoint metadata, with each revision's own SDK and "
-        "native extension. pair.py combines the base and candidate outputs.",
+        "base_commit": base["sdk_commit"],
+        "candidate_commit": candidate["sdk_commit"],
+        "reproduce": "Follow the commands at the top of compare.py in the checkout containing this evidence. "
+        "Both runs use its fixtures and checkpoint metadata with the SDK and native extension built from each "
+        "pinned checkout. pair.py verifies the recorded revisions.",
         "query_batch_total_kv": candidate["query_batch_total_kv"],
         "decode_anchors_batch_kv_ms": candidate["decode_anchors_batch_kv_ms"],
         "cases": cases,

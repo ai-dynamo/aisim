@@ -3,13 +3,14 @@
 
 """Reproduce the base and candidate profile-selection results.
 
-Use two checkouts, BASE at fb56645d50ea9344968305f86e28f29f13b5b57f and
-CANDIDATE at the revision containing this evidence. Set both to absolute paths.
+Run this harness from the revision containing this evidence, with separate
+clean SDK checkouts. BASE must be at fb56645d50ea9344968305f86e28f29f13b5b57f
+and CANDIDATE at 27c6006bb1e09371882a4018089783ac0e83d7b3. Set both to absolute paths.
 Use PYTHON from a project development environment with the SDK dependencies,
 PyArrow and pytest installed. Each SDK must load its own matching native extension.
 On Linux the following builds each extension and writes the paired result::
 
-    harness="$CANDIDATE/benchmarks/evidence/kimi-k31-20261201/fpm-selection"
+    harness="$(git rev-parse --show-toplevel)/benchmarks/evidence/kimi-k31-20261201/fpm-selection"
     output=$(mktemp -d)
     for side in base candidate; do
         if [ "$side" = base ]; then tree="$BASE"; else tree="$CANDIDATE"; fi
@@ -25,8 +26,8 @@ On Linux the following builds each extension and writes the paired result::
     done
     "$PYTHON" "$harness/pair.py" "$output/base.json" "$output/candidate.json" > "$output/results.json"
 
-Both runs use the candidate's harness, pytest fixtures and bundled checkpoint
-metadata. PYTHONPATH selects the SDK under test. The timing rows are synthetic.
+Both runs use the same harness, pytest fixtures, system specs and bundled checkpoint metadata.
+PYTHONPATH selects the SDK under test. The timing rows are synthetic.
 """
 
 import json
@@ -34,10 +35,11 @@ import math
 import os
 import runpy
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
-from aisim_core.sdk import RustForwardPassPerfModel
+from aisim_core import sdk
 
 # Use the same checkpoint metadata, timing rows and request fixture for both revisions.
 ROOT = Path(__file__).resolve().parents[4]
@@ -52,6 +54,17 @@ CHECKPOINTS = (
 )
 ANCHORS = [(1, 4, 3.0), (1, 256, 4.0), (4, 4, 6.0), (4, 256, 8.0)]
 GRID = [(batch, batch * length) for batch in (1, 2, 4) for length in (4, 32, 64)]
+
+
+def loaded_sdk_commit():
+    module = Path(sdk.__file__).resolve()
+    root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=module.parent, text=True).strip())
+    if module != root / "python/aisim/src/aisim_core/sdk/__init__.py":
+        raise ValueError(f"the imported SDK must come from a source checkout: {module}")
+    inputs = [".cargo", "Cargo.lock", "Cargo.toml", "crates", "python/aisim/src"]
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal", "--", *inputs], cwd=root):
+        raise ValueError(f"the SDK checkout has uncommitted source changes: {root}")
+    return subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=root, text=True).strip()
 
 
 def run(directory, name, scope):
@@ -74,10 +87,10 @@ def run(directory, name, scope):
     result = {}
     model = None
     try:
-        result["method"] = RustForwardPassPerfModel.normalize_config(request)["estimator_config"]["fpm_interpolation"][
-            "method"
-        ]
-        model = RustForwardPassPerfModel.best_available(request)
+        result["method"] = sdk.RustForwardPassPerfModel.normalize_config(request)["estimator_config"][
+            "fpm_interpolation"
+        ]["method"]
+        model = sdk.RustForwardPassPerfModel.best_available(request)
         values = []
         errors = {}
         for index, (batch, kv) in enumerate(GRID):
@@ -111,9 +124,16 @@ def run(directory, name, scope):
 
 if __name__ == "__main__":
     os.environ["AIC_ALLOW_UNLISTED_VERSIONS"] = "1"
+    os.environ["AICONFIGURATOR_SYSTEMS_PATH"] = str(ROOT / "python/aisim/src/aisim_core/systems")
+    commit = loaded_sdk_commit()
     with tempfile.TemporaryDirectory() as workspace:
         cases = {
             name: {scope: run(Path(workspace), name, scope) for scope in ("default", "text_only")}
             for name in CHECKPOINTS
         }
-    print(json.dumps({"decode_anchors_batch_kv_ms": ANCHORS, "query_batch_total_kv": GRID, "cases": cases}, indent=2))
+    print(
+        json.dumps(
+            {"sdk_commit": commit, "decode_anchors_batch_kv_ms": ANCHORS, "query_batch_total_kv": GRID, "cases": cases},
+            indent=2,
+        )
+    )
