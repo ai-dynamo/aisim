@@ -238,7 +238,8 @@ mod tests {
         // v29: EngineSpec carries the optional vision section (SGLang VL host loop).
         // v30: append native AFD communication ops and source-ordered pool plan.
         // v31: append the Qwen3.8 QSA/PLE/HC module ops; GdnOp gained the
-        //     tail-appended SGLang linear_attention_backend lane.
+        //     tail-appended SGLang linear_attention_backend lane and the
+        //     verify-phase draft_tokens and verify-lane selectors.
         assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 31);
         assert_eq!(FPM_VERSION, 1);
         assert_eq!(ForwardPassMetrics::default().version, FPM_VERSION);

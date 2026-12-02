@@ -5810,6 +5810,9 @@ pub(crate) mod tests {
                 head_v_dim: 128,
                 mamba_ssm_dtype: dtype.into(),
                 linear_attention_backend: lane.map(str::to_owned),
+                draft_tokens: 0,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
             })
         };
         let decode = "fused_sigmoid_gating_delta_rule_update";
@@ -5877,6 +5880,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn build_checks_gdn_verify_ops_in_every_database_mode() {
+        use crate::operators::GdnOp;
+        // A Qwen3.8-Flash-Next TP1 target-verify op (nextn 3).
+        let verify = |kernel: &str, dtype: &str| GdnOp {
+            name: "generation_gdn_verify".into(),
+            scale_factor: 1.0,
+            kernel_source: kernel.into(),
+            phase: "verify".into(),
+            d_model: 2560,
+            d_conv: 4,
+            num_k_heads: 16,
+            head_k_dim: 128,
+            num_v_heads: 48,
+            head_v_dim: 128,
+            mamba_ssm_dtype: dtype.into(),
+            linear_attention_backend: None,
+            draft_tokens: 4,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+        };
+        let recurrence = "fused_sigmoid_gating_delta_rule_update";
+        let error_text = |result: Result<Engine, AicError>| match result {
+            Err(AicError::InvalidEngineConfig(message)) => message,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("engine built"),
+        };
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Sol] {
+            let db = Arc::new(
+                PerfDatabase::load(&systems_root(), "b200_sxm", "sglang", "0.5.23")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::default()),
+            );
+            let mut config = fixture_engine_config(None);
+            config.backend = BackendKind::Sglang;
+            config.backend_version = Some("0.5.23".into());
+            config.database_mode = mode;
+            let build = |config: &EngineConfig, op: GdnOp| {
+                Engine::build(
+                    EngineSpec::new(config.clone(), vec![], vec![Op::Gdn(op)]),
+                    db.clone(),
+                )
+            };
+            // A verify op needs its width.
+            let widthless = GdnOp {
+                draft_tokens: 0,
+                ..verify(recurrence, "bfloat16")
+            };
+            assert_eq!(
+                error_text(build(&config, widthless)),
+                "GDN verify operation \"generation_gdn_verify\" needs draft_tokens > 0"
+            );
+            // Its own verify lane obeys SGLang's SM100+ bfloat16 rule.
+            let fp32_flashinfer = GdnOp {
+                linear_attention_verify_backend: Some("flashinfer".into()),
+                ..verify(recurrence, "float32")
+            };
+            assert!(
+                error_text(build(&config, fp32_flashinfer))
+                    .contains("requires mamba_ssm_dtype bfloat16")
+            );
+            // The engine-wide verify selectors accept a model whose GDN
+            // generation layers are verify ops; SILICON readiness asks for the
+            // decode rows the ops fall back to.
+            config.linear_attention_verify_backend = Some("triton".into());
+            config.linear_attention_replayssm_spec = true;
+            for kernel in [recurrence, "causal_conv1d_update"] {
+                let op = GdnOp {
+                    linear_attention_verify_backend: Some("triton".into()),
+                    linear_attention_replayssm_spec: true,
+                    ..verify(kernel, "bfloat16")
+                };
+                build(&config, op).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn build_checks_gdn_verify_selectors_in_every_database_mode() {
         use crate::operators::GdnOp;
         let gdn = |phase: &str, kernel: &str, dtype: &str| {
@@ -5893,6 +5973,9 @@ pub(crate) mod tests {
                 head_v_dim: 128,
                 mamba_ssm_dtype: dtype.into(),
                 linear_attention_backend: None,
+                draft_tokens: 0,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
             })
         };
         let scan = |dtype: &str| gdn("context", "chunk_gated_delta_rule", dtype);

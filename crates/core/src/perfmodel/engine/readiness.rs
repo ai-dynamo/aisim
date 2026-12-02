@@ -249,23 +249,34 @@ pub(super) fn validate_glm53_kv<'a>(
 /// `EngineHandle`, `InferenceSession`, CLI) in every database mode: resolves
 /// the SGLang kernel lane of every GDN op, including nested ones, so an
 /// invalid or unsupported lane selector fails at construction rather than
-/// pricing SOL (`StateSpaceTable::gdn_lane`). No table is read.
+/// pricing SOL (`StateSpaceTable::gdn_lane`). A verify op resolves its decode
+/// lane, its verify lane (`StateSpaceTable::gdn_verify_lane`) and needs a
+/// verify width. No table is read.
 pub(super) fn validate_gdn_lanes<'a>(
     db: &PerfDatabase,
     ops: impl Iterator<Item = &'a Op>,
 ) -> Result<(), AicError> {
     fn visit(db: &PerfDatabase, op: &Op) -> Result<(), AicError> {
         match op {
-            Op::Gdn(o) => db
-                .state_space
-                .gdn_lane(
-                    &o.phase,
+            Op::Gdn(o) => {
+                db.state_space.gdn_lane(
+                    o.lane_phase(),
                     o.linear_attention_backend.as_deref(),
                     &o.mamba_ssm_dtype,
                     o.head_k_dim,
                     o.head_v_dim,
-                )
-                .map(|_| ()),
+                )?;
+                if o.phase != "verify" {
+                    return Ok(());
+                }
+                if o.draft_tokens == 0 {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "GDN verify operation {:?} needs draft_tokens > 0",
+                        o.name
+                    )));
+                }
+                o.verify_kernels(db).map(|_| ())
+            }
             Op::TokenScale(o) => visit(db, &o.op),
             Op::Overlap(o) => o
                 .group_a
@@ -286,8 +297,9 @@ pub(super) fn validate_gdn_lanes<'a>(
 
 /// Engine-construction guard for the engine-wide SGLang
 /// `linear_attention_verify_backend` and `linear_attention_replayssm_spec`
-/// selectors, shared by every entry point in every database mode. No op
-/// carries them yet. A set selector needs a Gated DeltaNet generation op
+/// selectors, shared by every entry point in every database mode. GDN verify
+/// ops carry their own copy, which `validate_gdn_lanes` resolves. A set
+/// selector needs a Gated DeltaNet generation or verify op
 /// (including a nested one), the layer whose state MTP verification updates;
 /// dense, Mamba2 and KDA graphs reject it instead of discarding it, as they
 /// reject the prefill and decode lanes. An explicit verify lane also obeys
@@ -306,7 +318,7 @@ pub(super) fn validate_gdn_verify_selectors<'a>(
         found: &mut bool,
     ) -> Result<(), AicError> {
         match op {
-            Op::Gdn(o) if o.phase == "generation" => {
+            Op::Gdn(o) if matches!(o.phase.as_str(), "generation" | "verify") => {
                 db.state_space
                     .validate_gdn_verify_lane(verify, &o.mamba_ssm_dtype)?;
                 *found = true;
@@ -521,14 +533,18 @@ impl Availability<'_> {
                 "linear_attention",
                 "mamba2_perf.parquet",
                 o.kernel_source.as_str(),
-                &o.phase,
+                o.phase.as_str(),
                 table.mamba2_has_kernel(&o.kernel_source, &o.phase)?,
             ),
             Gdn(o) => {
+                // A verify op prices its decode rows wherever its lane has no
+                // verify rows (`GdnOp::query`), so SILICON requires those;
+                // the verify rows themselves are optional.
+                let phase = o.lane_phase();
                 let requested = o.linear_attention_backend.as_deref();
                 let found = table.gdn_has_kernel(
                     &o.kernel_source,
-                    &o.phase,
+                    phase,
                     &o.mamba_ssm_dtype,
                     requested,
                     o.head_k_dim,
@@ -538,7 +554,7 @@ impl Availability<'_> {
                 // own label, not the op's logical kernel.
                 let kernel = match table.gdn_lane_label(
                     &o.kernel_source,
-                    &o.phase,
+                    phase,
                     requested,
                     &o.mamba_ssm_dtype,
                     o.head_k_dim,
@@ -560,7 +576,7 @@ impl Availability<'_> {
                     "linear_attention",
                     "gdn_perf.parquet",
                     kernel,
-                    &o.phase,
+                    phase,
                     found,
                 )
             }
@@ -569,7 +585,7 @@ impl Availability<'_> {
                 "kda",
                 "kda_perf.parquet",
                 o.kernel_source.as_str(),
-                &o.phase,
+                o.phase.as_str(),
                 table.kda_has_kernel(&o.kernel_source, &o.phase)?,
             ),
             _ => return Ok(()),
@@ -2195,6 +2211,9 @@ mod tests {
             head_v_dim: 128,
             mamba_ssm_dtype: "float32".into(),
             linear_attention_backend: None,
+            draft_tokens: 0,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
         });
         check_family_readiness(
             &scan,
@@ -2234,6 +2253,9 @@ mod tests {
                 head_v_dim: 128,
                 mamba_ssm_dtype: "float32".into(),
                 linear_attention_backend: lane.map(str::to_owned),
+                draft_tokens: 0,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
             })
         };
         let db = linear_attention_db(root.path(), "sglang", "0.5.23", DatabaseMode::Silicon);

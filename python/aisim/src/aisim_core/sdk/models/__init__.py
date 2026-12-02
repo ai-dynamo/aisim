@@ -74,10 +74,12 @@ _LINEAR_ATTENTION_PHASES = (
 
 
 def _uses_gdn_lane(spec, phase: str, lane: str) -> bool:
-    """Whether a native op spec holds a GDN op of ``phase`` on ``lane``."""
+    """Whether a native op spec holds a GDN op of ``phase`` on ``lane``. An MTP
+    target-verify GDN op carries the decode lane."""
+    phases = ("generation", "verify") if phase == "generation" else (phase,)
     if isinstance(spec, dict):
         gdn = spec.get("Gdn")
-        if isinstance(gdn, dict) and gdn.get("phase") == phase and gdn.get("linear_attention_backend") == lane:
+        if isinstance(gdn, dict) and gdn.get("phase") in phases and gdn.get("linear_attention_backend") == lane:
             return True
         return any(_uses_gdn_lane(child, phase, lane) for child in spec.values())
     if isinstance(spec, list):

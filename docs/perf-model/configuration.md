@@ -156,9 +156,9 @@ Four more engine-wide controls select the SGLang kernel lanes of Gated DeltaNet
 | Field | Default | Behavior |
 |---|---|---|
 | `linear_attention_prefill_backend` | absent | SGLang `--linear-attn-prefill-backend`: `triton` or `flashinfer` for the context scan of every GDN layer. Absent resolves SGLang's default lane (below). |
-| `linear_attention_decode_backend` | absent | SGLang `--linear-attn-decode-backend`: `triton` or `flashinfer` for the decode recurrence; MTP verification is priced on the same lane (see the verify controls below). Absent resolves SGLang's default lane. |
+| `linear_attention_decode_backend` | absent | SGLang `--linear-attn-decode-backend`: `triton` or `flashinfer` for the decode recurrence. An unset verify lane follows it (see the verify controls below). Absent resolves SGLang's default lane. |
 | `linear_attention_verify_backend` | absent | SGLang `--linear-attn-verify-backend`: `triton` or `flashinfer` for MTP target verification. Absent keeps SGLang's default, which follows the decode lane: FlashInfer after a FlashInfer decode, Triton otherwise. AISim never stores the resolved value. SGLang's KDA-only `nv_cutedsl` is rejected. |
-| `linear_attention_replayssm_spec` | `false` | SGLang `--enable-linear-replayssm-spec`: ReplaySSM verification, which folds each accepted draft window into the recurrent state instead of snapshotting the state per draft token. |
+| `linear_attention_replayssm_spec` | `false` | SGLang `--enable-linear-replayssm-spec`: ReplaySSM verification, which folds each accepted draft window into the recurrent state instead of snapshotting the state per draft token. It replaces the verify recurrence whatever `linear_attention_verify_backend` says. |
 
 All four are omitted from the serialized configuration when unset (`false` for
 `linear_attention_replayssm_spec`) and round-trip through saved configurations.
@@ -203,17 +203,19 @@ An explicit value forces that lane. As in SGLang, an explicit `flashinfer`
 decode with a state other than `bfloat16` on SM major 10 or later fails when the
 engine is built, in every database mode.
 
-The two verify controls are carried and rendered, but no operation reads them
-yet: until GDN verify-phase pricing lands, MTP verification is priced on the
-decode lane with SGLang's recurrent verify, whatever they say. They reach the
-canonical configuration, the engine configuration, the model configuration, KV
-sizing requests, replay provenance and the generated launch arguments. The
-engine checks them when it is built, in every database mode: a set value needs
-a GDN generation operator in the model, and an explicit `flashinfer` verify with
-a state other than `bfloat16` on SM major 10 or later fails, as SGLang refuses
-it (like the decode check, AISim compares the model's `mamba_ssm_dtype` with
-`bfloat16`). SGLang also refuses `--enable-linear-replayssm-spec` with an EAGLE
-tree draft, with a decode backend other than Triton or FlashInfer, with
+The two verify controls reach the canonical configuration, the engine
+configuration, the model configuration, KV sizing requests, replay provenance
+and the generated launch arguments. Models whose MTP target forward is priced as
+a verify (Qwen3.8-Flash-Next) also copy them onto their GDN verify operations,
+which read them as described below; the Qwen3.5 models still price MTP
+verification on the decode lane, whatever they say. The engine checks them when
+it is built, in every database mode: a set value needs a GDN generation or verify
+operator in the model, a verify operator needs its width, and an explicit
+`flashinfer` verify with a state other than `bfloat16` on SM major 10 or later
+fails, as SGLang refuses it (like the decode check, AISim compares the model's
+`mamba_ssm_dtype` with `bfloat16`). SGLang also refuses
+`--enable-linear-replayssm-spec` with an EAGLE tree draft, with a decode
+backend other than Triton or FlashInfer, with
 `--enable-linear-replayssm` and on a PD prefill server. AISim's MTP is a linear
 draft chain, its decode lanes are Triton or FlashInfer, and it does not model
 `--enable-linear-replayssm`; the generator keeps the flag off prefill workers.
@@ -235,6 +237,31 @@ fused decode convolution `fused_qkvzba_causal_conv1d_update_contiguous` on
 either lane. A missing label behaves like any GDN miss: `HYBRID` prices the
 operation at its SOL bound and `SILICON` readiness reports the missing label.
 vLLM and TRT-LLM keep their own physical-label resolution.
+
+A GDN verify operation (phase `verify`, `nextn + 1` tokens per request) prices
+SGLang's TARGET_VERIFY forward from the `verify` rows of `gdn_perf.parquet`,
+which the SGLang collector times per layer at `batch_size` requests of
+`seq_len` draft tokens. The engine hands the operation the decode batch scaled
+by the width; it divides the batch back and reads each label on a
+requests-by-width grid. The verify lane is ReplaySSM when
+`linear_attention_replayssm_spec` is set, else the explicit verify lane, else the
+resolved decode lane. FlashInfer has no verify kernel outside SM major 9 and 10,
+where SGLang verifies on Triton. Each operation sums its labels at the model's
+state dtype (`causal_conv1d_update` rows are dtype-independent):
+
+| Operation | Triton lane | FlashInfer lane | ReplaySSM |
+|---|---|---|---|
+| Recurrence | `fused_sigmoid_gating_delta_rule_update` | `flashinfer_gated_delta_rule_mtp`, plus `fused_qkv_split_gdn_prefill` when `2 num_k_heads head_k_dim + num_v_heads head_v_dim` is at most 8192 | `gdn_replayssm_spec_decode` |
+| Convolution | `fused_qkvzba_split_reshape_cat_contiguous` (`fix_query_key_value_ordering` when `num_v_heads / num_k_heads` is not 1-4) and `causal_conv1d_update` | same | same |
+
+No row covers the gated RMSNorm after the recurrence or the ReplaySSM state
+commit, which runs once per step over every layer after the verify forward.
+When any label of an operation has no rows for its shape, or on a backend
+without verify rows, the operation keeps the decode pricing it had before verify
+rows existed: its decode label at the scaled batch on the decode lane, reported
+with source `estimated` (a decode miss stays `sol`). `SILICON` readiness
+therefore requires the decode labels, not the verify ones. `SOL` and `EMPIRICAL`
+price the verify labels' memory-traffic bound.
 
 The deployment generator, for Task results and Sweeper candidates alike,
 renders a set lane as SGLang's `--linear-attn-prefill-backend`,
@@ -1769,7 +1796,7 @@ These additional public YAML fields are concrete controls:
 | `engine.moe_kernel_source` | Exact collected fused-MoE compute source, including AFD per-pool construction; unsupported with a large-EP MoE graph. |
 | `engine.moe_backend` | Runtime graph/backend selector, subject to canonical validation; nondefault overrides remain unsupported for AFD. |
 | `engine.linear_attention_prefill_backend`, `linear_attention_decode_backend` | SGLang Gated DeltaNet kernel lane (`triton` or `flashinfer`) per phase; omission resolves SGLang's default. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
-| `engine.linear_attention_verify_backend`, `linear_attention_replayssm_spec` | SGLang GDN MTP verify lane (`triton` or `flashinfer`; omission follows the decode lane) and ReplaySSM verification (default `false`). Carried and rendered; no operation prices them yet. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
+| `engine.linear_attention_verify_backend`, `linear_attention_replayssm_spec` | SGLang GDN MTP verify lane (`triton` or `flashinfer`; omission follows the decode lane) and ReplaySSM verification (default `false`). Priced by the GDN verify operations of Qwen3.8-Flash-Next; Qwen3.5 models carry and render them only. SGLang GDN models only; unsupported for AFD. See [Linear-attention kernel lanes](#linear-attention-kernel-lanes). |
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. |
 | `engine.nextn`, `nextn_accepted` | Compute-side MTP identity and separate expected acceptance assumption; both are required for explicit MTP. |
 | `engine.enable_chunked_prefill` | Override chunked prefill; omission preserves the backend default. |
