@@ -334,7 +334,11 @@ impl Qwen38QsaOp {
             ));
         }
         // Only the target decode runs the indexer's score kernel, whose CTAs
-        // per query row change at the switch.
+        // per query row change at the switch. That includes the MTP draft
+        // extend (role `target`): in SGLang v0.5.23 only draft decode steps
+        // reuse a captured selection (`qwen4_exp.py`
+        // `should_reuse_mtp_sparse_indices`); the draft extend runs the indexer
+        // on its decode path (`qsa_indexer.py` `select_decode_tokens`).
         let switch = if self.is_context || self.role != "target" {
             None
         } else {

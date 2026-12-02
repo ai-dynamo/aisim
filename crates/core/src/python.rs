@@ -9657,6 +9657,368 @@ mod tests {
         }
     }
 
+    /// A synthetic Qwen3.8-Flash-Next checkpoint with the published text
+    /// geometry and the nvidia NVFP4 layout (routed experts NVFP4, MTP
+    /// experts block FP8, an FP8 PLE table), served with a BF16 GDN state.
+    fn write_qwen38_nvfp4_checkpoint(dir: &std::path::Path) {
+        let layers = 48;
+        let experts: Vec<String> = (0..layers)
+            .map(|i| format!("model.language_model.layers.{i}.mlp.experts"))
+            .collect();
+        let quantized = |mtp_algo: &str| {
+            let mut layers = serde_json::Map::new();
+            for target in &experts {
+                layers.insert(
+                    target.clone(),
+                    serde_json::json!({"quant_algo": "NVFP4", "group_size": 16}),
+                );
+            }
+            layers.insert(
+                "mtp.layers.0.mlp.experts".into(),
+                serde_json::json!({"quant_algo": mtp_algo, "group_size": 128}),
+            );
+            // The FP8 PLE n-gram table, as the published checkpoint names it.
+            layers.insert(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding".into(),
+                serde_json::json!({"quant_algo": "FP8"}),
+            );
+            serde_json::Value::Object(layers)
+        };
+        // Attention, GDN, hyper-connection, router and shared-expert
+        // projections stay BF16.
+        let mut ignore = vec![
+            "lm_head".to_string(),
+            "model.language_model.embed_tokens".into(),
+            "model.language_model.hyper_connection_mixer*".into(),
+            "model.visual*".into(),
+        ];
+        for i in 0..layers {
+            let attention = if i % 4 == 3 {
+                "self_attn*"
+            } else {
+                "linear_attn*"
+            };
+            for module in [
+                "attn_hyper_connection*",
+                attention,
+                "mlp.gate",
+                "mlp.shared_expert*",
+                "mlp.shared_expert_gate",
+                "mlp_hyper_connection*",
+            ] {
+                ignore.push(format!("model.language_model.layers.{i}.{module}"));
+            }
+        }
+        let text = serde_json::json!({
+            "hidden_size": 2560,
+            "num_hidden_layers": layers,
+            "layer_types": (0..layers)
+                .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" })
+                .collect::<Vec<_>>(),
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "partial_rotary_factor": 0.25,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "mamba_ssm_dtype": "bfloat16",
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "moe_intermediate_size": 640,
+            "shared_expert_intermediate_size": 640,
+            "hc_count": 4,
+            "hc_lowrank": 320,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2560,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 20_000_000,
+            "make_ngram_vocab_size_divisible_by": 128,
+            "mtp_num_hidden_layers": 1,
+            "mtp": {"layer_types": ["full_attention"], "num_hidden_layers": 1},
+            "rms_norm_eps": 1e-6,
+        });
+        let config = serde_json::json!({
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "model_type": "qwen4_exp",
+            "text_config": text,
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "config_groups": {
+                    "group_0": {
+                        "weights": {"num_bits": 4, "type": "float", "group_size": 16},
+                        "input_activations": {"num_bits": 4, "type": "float", "group_size": 16},
+                        "targets": experts,
+                    },
+                    "group_1": {
+                        "weights": {"num_bits": 8, "type": "float", "group_size": 128},
+                        "input_activations":
+                            {"num_bits": 8, "type": "float", "group_size": 128, "dynamic": true},
+                        "targets": ["mtp.layers.0.mlp.experts"],
+                    },
+                    "group_2": {
+                        "weights": {"num_bits": 8, "type": "float"},
+                        "targets": ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"],
+                    },
+                },
+                "ignore": ignore,
+                "quantized_layers": quantized("FP8_PB_WO"),
+            },
+        });
+        let hf_quant = serde_json::json!({
+            "producer": {"name": "modelopt"},
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "kv_cache_quant_algo": null,
+                "quantized_layers": quantized("FP8_BLOCK_SCALES"),
+            },
+        });
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(dir.join("hf_quant_config.json"), hf_quant.to_string()).unwrap();
+    }
+
+    /// `source`, a composed systems root, at `root` through symbolic links,
+    /// with `qsa_indexer` rows `(R, L_short, L_long, ms)` of the B300 TP1
+    /// FP8-KV QSA key added to its B300 SGLang 0.5.23 Qwen3.8 module table.
+    fn systems_root_with_indexer_rows(
+        source: &std::path::Path,
+        root: &std::path::Path,
+        cells: &[(u32, u32, u32, f64)],
+    ) {
+        use std::os::unix::fs::symlink;
+        let link_all_but = |from: &std::path::Path, to: &std::path::Path, keep: &str| {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != keep {
+                    symlink(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        };
+        link_all_but(source, root, "data");
+        link_all_but(&source.join("data"), &root.join("data"), "b300_sxm");
+        let b300 = |root: &std::path::Path| root.join("data/b300_sxm");
+        link_all_but(&b300(source), &b300(root), "qwen38");
+        let table_dir = |root: &std::path::Path| b300(root).join("qwen38/sglang/0.5.23");
+        let (from, to) = (table_dir(source), table_dir(root));
+        link_all_but(&from, &to, crate::perf_database::qwen38::BASENAME);
+        Python::attach(|py| -> PyResult<()> {
+            let parquet = py.import("pyarrow.parquet")?;
+            let table = parquet.call_method1(
+                "read_table",
+                (from.join(crate::perf_database::qwen38::BASENAME),),
+            )?;
+            let rows = table.call_method0("to_pylist")?;
+            let mut template = None;
+            for row in rows.try_iter()? {
+                let row = row?;
+                let is = |key: &str, value: &str| -> PyResult<bool> {
+                    Ok(row.get_item(key)?.extract::<String>()? == value)
+                };
+                if is("component", "qsa")?
+                    && is("phase", "generation")?
+                    && is("role", "target")?
+                    && is("kv_cache_dtype", "fp8")?
+                    && is("indexer_dtype", "bfloat16")?
+                    && row.get_item("tp_size")?.extract::<u32>()? == 1
+                {
+                    template = Some(row);
+                    break;
+                }
+            }
+            let template = template.expect("the table holds B300 TP1 FP8-KV QSA decode rows");
+            for &(rows_r, short, long, latency) in cells {
+                let row = template.call_method0("copy")?;
+                row.set_item("component", "qsa_indexer")?;
+                // Kernel alone, outside the serving graph.
+                row.set_item("used_cuda_graph", false)?;
+                row.set_item(
+                    "kernel_source",
+                    if rows_r >= 37 { "ctas16" } else { "ctas256" },
+                )?;
+                row.set_item("batch_size", rows_r)?;
+                row.set_item("prefix", short)?;
+                row.set_item("x", long)?;
+                row.set_item("latency", latency)?;
+                rows.call_method1("append", (row,))?;
+            }
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("schema", table.getattr("schema")?)?;
+            let table = py.import("pyarrow")?.getattr("Table")?.call_method(
+                "from_pylist",
+                (rows,),
+                Some(&kwargs),
+            )?;
+            parquet.call_method1(
+                "write_table",
+                (table, to.join(crate::perf_database::qwen38::BASENAME)),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A B300 TP1 Qwen3.8-Flash-Next MTP replay built like the AgentX
+    /// end-to-end replays (the same timing configuration and served GDN and
+    /// prefill-graph lanes) prices an MTP verify iteration through the
+    /// whole-iteration query with per-request lengths: one long request
+    /// among short ones costs exactly the indexer rows' longest-request
+    /// term times the target QSA layers more than uniform lengths with the
+    /// same counters.
+    #[test]
+    fn agentx_shaped_mtp_verify_prices_the_longest_request_indexer_term() {
+        use crate::operators::Op;
+        let test = "agentx_shaped_mtp_verify_prices_the_longest_request_indexer_term";
+        pyo3::Python::initialize();
+        let required = std::env::var_os("AIC_REQUIRE_EMBEDDED_ROUND_TRIP").is_some();
+        if let Err(error) = Python::attach(|py| {
+            py.import("aisim_core.sdk.engine")?;
+            py.import("pyarrow.parquet").map(|_| ())
+        }) {
+            assert!(
+                !required,
+                "{test}: the Python SDK is not importable: {error}"
+            );
+            eprintln!("{test}: SKIP — the Python SDK is not importable: {error}");
+            return;
+        }
+        let source = crate::test_systems::path("");
+        let table = source.join("data/b300_sxm/qwen38/sglang/0.5.23");
+        if !table.join(crate::perf_database::qwen38::BASENAME).exists() {
+            assert!(
+                !required,
+                "{test}: no B300 Qwen3.8 module table under {source:?}"
+            );
+            eprintln!("{test}: SKIP — no B300 Qwen3.8 module table under {source:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint");
+        write_qwen38_nvfp4_checkpoint(&checkpoint);
+        let root = dir.path().join("systems");
+        systems_root_with_indexer_rows(
+            &source,
+            &root,
+            &[
+                (32, 2048, 8192, 0.008),
+                (32, 2048, 65536, 0.012),
+                (40, 2048, 8192, 0.010),
+                (40, 2048, 65536, 0.050),
+                (40, 32768, 32768, 0.030),
+                (40, 32768, 65536, 0.045),
+                (48, 2048, 8192, 0.012),
+                (48, 2048, 65536, 0.060),
+            ],
+        );
+        // The AIC timing configuration of the B300 TP1 AgentX replays, with
+        // this checkpoint and systems root.
+        let mut config: AicTimingConfig = serde_json::from_value(serde_json::json!({
+            "model": checkpoint,
+            "system": "b300_sxm",
+            "backend": "sglang",
+            "worker_type": "aggregated",
+            "backend_version": "0.5.23",
+            "fpm_profile": null,
+            "tp": 1,
+            "pp": 1,
+            "attention_dp": 1,
+            "dcp": null,
+            "moe_tp_size": null,
+            "moe_ep_size": null,
+            "cp_size": null,
+            "gemm_quant_mode": null,
+            "moe_quant_mode": null,
+            "fmha_quant_mode": null,
+            "fpm_fmha_quant_mode": null,
+            "kvcache_quant_mode": "fp8",
+            "comm_quant_mode": null,
+            "nextn": 3,
+            "speculation": null,
+            "kv_block_size": 64,
+            "decoder_replay": false,
+            "estimation_mode": "op_level",
+            "database_mode": "SILICON",
+            "transfer_policy": null,
+            "systems_paths": [root],
+            "fallback_policy": "deny",
+            "estimator_config": {"correction": {"enabled": false}},
+            "attention_backend": null,
+            "linear_attention_prefill_backend": "flashinfer",
+            "linear_attention_verify_backend": "triton",
+            "linear_attention_replayssm_spec": true,
+            "cuda_graph_backend_prefill": "breakable",
+            "enable_shared_layer": null,
+            "strict_provenance": false,
+        }))
+        .unwrap();
+        let timing =
+            AicTimingModel::build(&mut config, ForwardPassWorkerType::Aggregated, false).unwrap();
+        // The replay prices its group passes with the operation graph's
+        // whole-iteration query at the verify width, carrying lengths.
+        let pricing = timing.iteration.as_ref().unwrap();
+        assert!(matches!(
+            pricing.dispatch,
+            IterationDispatch::Operations {
+                verify_width: 4,
+                ..
+            }
+        ));
+        assert!(pricing.longest_decode);
+        // Ten verify requests, 40 query rows: nine at 2048 and one at 65536,
+        // or all ten at their integer mean 8396 (the same counters).
+        let mut lengths = vec![2048; 9];
+        lengths.push(65536);
+        let ms = |lengths: Vec<usize>| {
+            timing
+                .predict_iteration_ms(&[verify_work(lengths)])
+                .unwrap()
+                .unwrap()
+                .total_ms
+        };
+        let (long, uniform) = (ms(lengths), ms(vec![8396; 10]));
+        // The reader's term at the engine's target QSA key, and the target
+        // QSA layers: the 12 full-attention layers of 48 verified and the
+        // MTP draft extend, which also runs the indexer.
+        let engine = pricing.model.native_engine().unwrap();
+        let targets: Vec<_> = engine
+            .generation_ops()
+            .iter()
+            .filter_map(|op| match op {
+                Op::Qwen38Qsa(qsa) if qsa.role == "target" && !qsa.is_context => Some(qsa),
+                _ => None,
+            })
+            .collect();
+        let layers: f64 = targets.iter().map(|qsa| qsa.scale_factor).sum();
+        assert_eq!(layers, 13.0);
+        let idx = |l_long| {
+            engine
+                .database()
+                .qwen38
+                .query_qsa_indexer(targets[0], 40, 8396, l_long, Some(37))
+                .unwrap()
+                .unwrap()
+        };
+        let delta = idx(65536) - idx(8396);
+        assert!(delta > 0.0);
+        assert!(
+            (long - uniform - layers * delta).abs() < 1e-9,
+            "long {long} uniform {uniform} delta {delta}"
+        );
+    }
+
     #[test]
     fn replay_carries_the_longest_decode_context_to_the_qwen38_qsa_op() {
         use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db, qsa};
