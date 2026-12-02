@@ -810,9 +810,13 @@ engine:
 | `prefill_delayer` | `--enable-prefill-delayer` | The delayer holds the pass, as described below. |
 
 `min_free_slots_delay` is capped at `max_sequences`, and a value of `0` or `1`
-disables it, as SGLang resolves an explicit value. A request that has finished
-but still holds its slot (under `overlap_output_release`) counts as occupied.
-A continuing prefill chunk is never held by it.
+disables it, as SGLang resolves an explicit value. A continuing prefill chunk is
+never held by it.
+
+Both delays read the running batch as SGLang does while it forms the next
+batch. Under `overlap_output_release`, a request that finished in the last pass
+still holds its slot and still counts as running then: the overlap loop has not
+processed its result.
 
 The prefill delayer decides once per pass, when the first candidate fits the
 pass's token and KV budget. It holds the pass when either condition is true:
@@ -835,6 +839,11 @@ Not modeled: the delayer's token-usage low watermark
 (`--prefill-delayer-token-usage-low-watermark`, SGLang default unset), its
 metrics, and attention DP, where SGLang decides the delay once for the whole
 group from every rank's inputs. `max_delay_ms` is measured in simulated time.
+SGLang also lets `prefill_max_requests` relax the KV memory reserve of a
+disaggregated hybrid-model prefill worker with full prefill CUDA graphs; replay
+takes the KV capacity from `kv_cache` and does not resize it. As in SGLang,
+`min_free_slots_delay` and `prefill_delayer` are rejected with pipeline
+parallelism.
 SGLang's automatic `min_free_slots_delay` for DFlash speculative decoding does
 not apply, since replay has no DFlash drafter. Behavior follows SGLang v0.5.23
 [`min_free_slots_delayer.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/min_free_slots_delayer.py),

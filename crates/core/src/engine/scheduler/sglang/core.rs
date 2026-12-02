@@ -1653,6 +1653,7 @@ impl SglangCore {
                 (stage == AdmissionStage::FreshKv).then(|| {
                     self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
                 }),
+                self.finishing.len(),
                 self.prefill_delayer.as_ref().zip(delayer_pass.as_mut()),
             )
         } else {
