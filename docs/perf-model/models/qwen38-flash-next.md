@@ -218,8 +218,10 @@ SGLang's torch-profiler window), per decode iteration on rank 0:
   whose traced iteration matches the profiler-free FPM (wall minus timed
   device time) within 5 %.
 
-A cell with one captured batch (GB300) takes the per-request parts of B300 at
-the same TP/EP size. The GB300 TP4/EP4 CUPTI capture stalls the host (about
+GB300 has one captured batch per cell, so its kernel parts take the
+per-request parts of the B300 row at the same TP/EP size, labelled
+"per-request part from B300 (same SM103 kernels)"; its fixed parts are
+measured at its batch. The GB300 TP4/EP4 CUPTI capture stalls the host (about
 940 us more idle per iteration than its FPM shows), so its idle is the FPM
 median minus the traced kernels. Values in us per decode iteration, `r` =
 running requests:
@@ -228,10 +230,10 @@ running requests:
 | --- | --- | --- | --- | --- | --- | --- |
 | `b200_sxm` | 1 / 1 | 278.0 + 25.90 r | 17.3 + 34.76 r | 53.9 + 2.16 r | 128.4 | 3-9 |
 | `b200_sxm` | 2 / 1 | 293.4 + 23.91 r | 14.6 + 18.28 r | 76.0 + 1.21 r | 133.9 | 2-4 |
-| `b300_sxm` | 1 / 1 | 178.3 + 30.22 r | 18.2 + 49.01 r | 45.8 + 1.43 r | 107.0 | 9-12 |
+| `b300_sxm` | 1 / 1 | 178.3 + 30.22 r | 18.2 + 49.01 r | 45.8 + 1.43 r | 107.0 | 9-12 (nsys) |
 | `b300_sxm` | 4 / 4 | 213.0 + 28.89 r | 9.8 + 12.99 r | 74.2 (flat) | 118.3 | 1-2 |
-| `gb300` | 1 / 1 | 216.6 + 30.22 r | 12.6 + 49.01 r | 60.0 + 1.43 r | 114.0 | 2 (per-request parts: B300 TP1) |
-| `gb300` | 4 / 4 | 214.8 + 28.89 r | 9.9 + 12.99 r | 78.5 (flat) | 124.6 (FPM minus kernels) | 1 (per-request parts: B300 TP4/EP4) |
+| `gb300` | 1 / 1 | 216.6 + 30.22 r | 12.6 + 49.01 r | 60.0 + 1.43 r | 114.0 | 2; per-request part from B300 (same SM103 kernels) |
+| `gb300` | 4 / 4 | 214.8 + 28.89 r | 9.9 + 12.99 r | 78.5 (flat) | 124.6 (FPM minus kernels) | 1; per-request part from B300 (same SM103 kernels) |
 | `h200_sxm` | 2 / 2 | 283.1 + 37.96 r | 9.7 + 10.14 r | 58.1 + 1.32 r | 126.8 | 7-14 |
 | `h200_sxm` | 4 / 4 | 247.2 + 41.74 r | 15.1 + 18.73 r | 65.6 + 1.09 r | 111.0 | 7-10 |
 
@@ -242,12 +244,22 @@ batch with 50 or more steps of each cell's AgentX captures) the sum of the
 four terms is within -2.5..+5.0 % inside the measured requests (H200 TP2/EP2
 -1.2..+10.9 %) and within -6.0..+9.7 % when extrapolated, except H200
 TP2/EP2: its FPM steps up by about 100 us between 6 and 7 requests, so the
-extrapolation prices +10..+19 % above it at 2-6 requests. B300 TP1 rests on
-9-12 requests and stays within -6.0..+3.7 % at 1-24 requests.
+extrapolation prices +10..+19 % above it at 2-6 requests.
+
+B300 TP1 is measured at 9-12 requests (nsys); everywhere else it is
+**extrapolated**, and against the profiler-free FPM over 1-24 requests it
+prices -6.0..+3.7 %. A CUPTI capture of B300 TP1 over 2-29 requests (job
+1789062) is not used: at 3-7 requests its kernels plus idle lie +5..+9 % above
+the FPM, all of it kernel time (the idle matches), which fails the 5 %
+closure rule fixed before the run. That capture shows a known non-linearity
+the per-request part averages over: the sampling kernels step up by about
+95 us between 14 and 15 requests and again between 16 and 17.
 
 Every other system, TP/EP size, SGLang version or `nextn` has no such term
 (0 ms) and the prediction provenance notes each `iteration_*` operation as
-`not measured`; the derived GB300 cells are noted with their derivation.
+`not measured`. The GB300 kernel parts are noted "per-request part from B300
+(same SM103 kernels)" and the GB300 TP4/EP4 host idle "host idle from the FPM
+wall minus the traced kernels".
 Under SOL the terms are 0. The agg estimator's composed mixed steps price
 them once per step that has decode requests, at its decode requests; a
 prefill-only composed step prices none. The derivation, the per-batch tables

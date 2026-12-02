@@ -644,13 +644,25 @@ type MtpIterationCell = (&'static str, u32, u32, [(f64, f64); 3], f64, (u32, u32
 /// 3119225, B300 TP1 1744000 / 1746959, B300 TP4/EP4 1744001 / 1744469, GB300 TP1
 /// 2513385 (CUPTI through the torch profiler), GB300 TP4/EP4 2514194 (CUPTI),
 /// H200 TP2/EP2 6671089 / 6676519, H200 TP4/EP4 6727601. GB300 has one batch per
-/// cell, so its per-request parts are B300's of the same TP/EP size (same
-/// ReplaySSM commit lane and sampling path; GB300 TP1 then prices +0.5..+9.7 %
-/// against its FPM at batches 1-6). The GB300 TP4/EP4 CUPTI capture stalls the
-/// host (+940 us of idle per iteration against its FPM), so its idle is the FPM
-/// median minus the traced kernels. `benchmarks/evidence/qwen38-mtp-iteration/`
-/// holds the per-bucket tables, the FPM comparison and `recompute.py`, which
-/// prints these rows (a unit test keeps the two equal).
+/// cell, so each GB300 row takes its per-request parts from the B300 row of the
+/// same TP/EP size, labelled "per-request part from B300 (same SM103 kernels)"
+/// (the same ReplaySSM commit and sampling kernels), and measures its fixed parts
+/// at its batch; GB300 TP1 then prices +0.5..+9.7 % against its FPM at batches
+/// 1-6. The GB300 TP4/EP4 CUPTI capture stalls the host (+940 us of idle per
+/// iteration against its FPM), so its idle is the FPM median minus the traced
+/// kernels.
+///
+/// B300 TP1 is measured at batches 9-12 only (nsys) and extrapolated elsewhere;
+/// over batches 1-24 it prices -6.0..+3.7 % against its FPM. A CUPTI capture over
+/// batches 2-29 (job 1789062) is not used: at batches 3-7 its kernels plus idle
+/// lie +5..+9 % above the FPM (kernel time; the idle matches), outside the 5 %
+/// closure rule fixed before the run. It also shows the sampling kernels step up
+/// between batches 14 and 15 and between 16 and 17 (about +95 us each), a known
+/// non-linearity the per-request part averages over.
+///
+/// `benchmarks/evidence/qwen38-mtp-iteration/` holds the per-bucket tables, the
+/// FPM comparison and `recompute.py`, which prints these rows (a unit test keeps
+/// the two equal).
 const MTP_ITERATION_US: [MtpIterationCell; 8] = [
     (
         "b200_sxm",
@@ -668,8 +680,8 @@ const MTP_ITERATION_US: [MtpIterationCell; 8] = [
         133.9,
         (2, 4),
     ),
-    // Measured at 9-12 requests only; extrapolated elsewhere (within -6.0..+3.7 %
-    // of its FPM wall minus device time at 1-24 requests).
+    // Measured at 9-12 requests only (nsys); extrapolated elsewhere (within
+    // -6.0..+3.7 % of its FPM wall minus device time at 1-24 requests).
     (
         "b300_sxm",
         1,
@@ -720,14 +732,22 @@ const MTP_ITERATION_US: [MtpIterationCell; 8] = [
     ),
 ];
 
-/// Cells of [`MTP_ITERATION_US`] with a derived value, each with its label.
-const MTP_ITERATION_DERIVED: [((&str, u32, u32), &str); 2] = [
-    (("gb300", 1, 1), "per-request parts from B300 TP1"),
-    (
-        ("gb300", 4, 4),
-        "per-request parts from B300 TP4/EP4; host idle from the FPM wall minus the traced kernels",
-    ),
-];
+/// Rows of [`MTP_ITERATION_US`] whose kernel parts take their per-request parts
+/// from the B300 row of the same TP/EP size; their fixed parts are their own.
+const MTP_ITERATION_PER_REQUEST_FROM_B300: [(&str, u32, u32); 2] =
+    [("gb300", 1, 1), ("gb300", 4, 4)];
+
+/// Label of a kernel part in [`MTP_ITERATION_PER_REQUEST_FROM_B300`].
+pub const MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL: &str =
+    "per-request part from B300 (same SM103 kernels)";
+
+/// Rows of [`MTP_ITERATION_US`] whose host idle is the FPM median minus the
+/// traced kernels (their trace's idle fails the FPM closure).
+const MTP_ITERATION_IDLE_FROM_FPM: [(&str, u32, u32); 1] = [("gb300", 4, 4)];
+
+/// Label of the host idle in [`MTP_ITERATION_IDLE_FROM_FPM`].
+pub const MTP_ITERATION_IDLE_FROM_FPM_LABEL: &str =
+    "host idle from the FPM wall minus the traced kernels";
 
 /// Label of an iteration term without a measured cell.
 pub const MTP_ITERATION_NOT_MEASURED: &str = "not measured";
@@ -779,8 +799,9 @@ impl Qwen38MtpIterationOp {
         self.cell(db).map(|(.., range)| *range)
     }
 
-    /// `not measured` without a cell, the derivation of a derived cell, else
-    /// none. SOL prices no term and has no label.
+    /// `not measured` without a cell; for a derived part of a cell, its
+    /// derivation (a kernel part's per-request part borrowed from B300, a host
+    /// idle from the FPM); else none. SOL prices no term and has no label.
     pub fn pricing_label(&self, db: &PerfDatabase) -> Option<&'static str> {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
             return None;
@@ -788,10 +809,16 @@ impl Qwen38MtpIterationOp {
         let Some((system, tp, ep, ..)) = self.cell(db) else {
             return Some(MTP_ITERATION_NOT_MEASURED);
         };
-        MTP_ITERATION_DERIVED
-            .iter()
-            .find(|(cell, _)| *cell == (*system, *tp, *ep))
-            .map(|(_, label)| *label)
+        let key = (*system, *tp, *ep);
+        if self.part == "host_idle" {
+            MTP_ITERATION_IDLE_FROM_FPM
+                .contains(&key)
+                .then_some(MTP_ITERATION_IDLE_FROM_FPM_LABEL)
+        } else {
+            MTP_ITERATION_PER_REQUEST_FROM_B300
+                .contains(&key)
+                .then_some(MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL)
+        }
     }
 
     /// This part at a generation batch of `batch_size` verify tokens (the
@@ -1714,34 +1741,44 @@ pub(crate) mod tests {
             Some(MTP_ITERATION_NOT_MEASURED)
         );
         assert_eq!(unmeasured.measured_requests(&h200), None);
-        // GB300's cells borrow B300's per-request parts and say so.
+        // GB300's kernel parts borrow B300's per-request parts and say so; the
+        // TP4/EP4 host idle comes from the FPM and says so.
         let (_gb300, gb300) = system_db("gb300", "0.5.23");
-        for (tp, label) in [
-            (1, "per-request parts from B300 TP1"),
-            (
-                4,
-                "per-request parts from B300 TP4/EP4; host idle from the FPM wall minus the traced kernels",
-            ),
-        ] {
-            assert_eq!(
-                iteration("sampling", tp, tp, 3).pricing_label(&gb300),
-                Some(label)
-            );
+        let label = |part: &str, tp: u32| iteration(part, tp, tp, 3).pricing_label(&gb300);
+        for tp in [1, 4] {
+            for part in &MTP_ITERATION_PARTS[..3] {
+                assert_eq!(
+                    label(part, tp),
+                    Some("per-request part from B300 (same SM103 kernels)"),
+                    "{part} TP{tp}"
+                );
+            }
         }
+        assert_eq!(label("host_idle", 1), None);
+        assert_eq!(
+            label("host_idle", 4),
+            Some("host idle from the FPM wall minus the traced kernels")
+        );
+        // GB300 follows the B300 row of the same TP/EP size: equal per-request parts.
         let (_b300, b300) = system_db("b300_sxm", "0.5.23");
-        for (gb, b) in [((1, 1), (1, 1)), ((4, 4), (4, 4))] {
-            for (index, part) in MTP_ITERATION_PARTS[..3].iter().enumerate() {
-                let slope = |db: &PerfDatabase, (tp, ep): (u32, u32)| {
+        for (tp, ep) in MTP_ITERATION_PER_REQUEST_FROM_B300
+            .iter()
+            .map(|&(_, tp, ep)| (tp, ep))
+        {
+            for part in &MTP_ITERATION_PARTS[..3] {
+                let slope = |db: &PerfDatabase| {
                     let op = iteration(part, tp, ep, 3);
                     op.measured_us(db, 2.0).unwrap() - op.measured_us(db, 1.0).unwrap()
                 };
                 assert!(
-                    (slope(&gb300, gb) - slope(&b300, b)).abs() < 1e-9,
-                    "{part} {index}"
+                    (slope(&gb300) - slope(&b300)).abs() < 1e-9,
+                    "{part} TP{tp}/EP{ep}"
                 );
             }
         }
-        assert_eq!(iteration("sampling", 1, 1, 3).pricing_label(&b300), None);
+        for part in MTP_ITERATION_PARTS {
+            assert_eq!(iteration(part, 1, 1, 3).pricing_label(&b300), None);
+        }
     }
 
     #[test]
@@ -1788,8 +1825,11 @@ pub(crate) mod tests {
             );
             assert!(idle > 0.0 && lo >= 1 && lo <= hi, "{system} TP{tp}/EP{ep}");
         }
-        for (cell, _) in MTP_ITERATION_DERIVED {
-            assert!(keys.contains(&cell), "{cell:?} is a table row");
+        for cell in MTP_ITERATION_PER_REQUEST_FROM_B300
+            .iter()
+            .chain(&MTP_ITERATION_IDLE_FROM_FPM)
+        {
+            assert!(keys.contains(cell), "{cell:?} is a table row");
         }
     }
 

@@ -63,8 +63,9 @@ Then per cell:
 - the in-span idle is the median of the bucket medians over the buckets whose traced span minus windows lies within
   5 % of the FPM median at the same batch. Medians: a few traced iterations hold multi-ms host stalls (B300 TP1 at 12
   requests: mean idle 345 us, median 108 us) that the FPM does not show at that rate (FPM mean minus median 7-30 us);
-- a cell with one bucket (GB300) takes the per-request parts of B300 at the same TP/EP size (same ReplaySSM commit lane
-  and sampling path) and its fixed parts from its bucket;
+- a cell with one bucket (GB300) takes the per-request parts of the B300 row at the same TP/EP size, labelled
+  "per-request part from B300 (same SM103 kernels)" (the same ReplaySSM commit and sampling kernels), and its fixed
+  parts from its bucket, so GB300 TP1 follows the B300 TP1 nsys row;
 - GB300 TP4/EP4: the CUPTI trace's span minus windows is 1412 us against an FPM median of 472 us at one request (host
   stall from tracing at TP4), so no bucket closes; its idle is the FPM median minus the traced kernel union (124.6 us).
 
@@ -93,6 +94,14 @@ each; `*` marks extrapolated batches):
 
 H200 TP2/EP2 below 7 requests is the outlier: its FPM rises by about 41 us per request at 1-6 requests and steps up by
 about 100 us between 6 and 7, so the 7-14 request line prices +10..+19 % above it at 2-6 requests.
+
+B300 TP1 is measured at 9-12 requests (nsys) and extrapolated elsewhere. A CUPTI capture of B300 TP1 c24 (point 447136,
+job 1789062, 18 windows, 1,382 decode iterations at 2-29 requests) was run to validate it over 1-24 requests against
+rules fixed before the run. It agrees with the nsys row at 9 and 12 requests (kernels +3.2/+3.3 %, idle -2/-4 us) and
+its idle is flat (bucket medians 96-106 us), but its kernels plus idle lie +5.0..+8.6 % above the profiler-free FPM at
+3-7 requests (all kernel time), which fails the 5 % closure rule, so it does not replace the row. It also shows a
+known non-linearity the per-request part averages over: sampling steps up by about 95 us between 14 and 15 requests
+and again between 16 and 17 (bucket means 632 -> 726 and 733 -> 826 us).
 
 Tracer cross-checks on the same deployments: B200 TP1 CUPTI (job 3122874) against nsys at 3 requests: sampling +3.2 %,
 commit +1.7 %, other +8 us, kernel union +4.0 %, idle +0.3 us; GB300 TP1 nsys (job 2484192, quiesced start) against
