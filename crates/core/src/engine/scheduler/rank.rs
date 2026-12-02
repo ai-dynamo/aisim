@@ -559,13 +559,13 @@ impl RankEngine for SchedulerRank {
         self.core.waiting_for_external_command()
     }
 
-    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
+    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32, now_ms: f64) {
         self.throttle_prefills = super::interface::throttles_prefills(
             wave_step,
             dp_size.get(),
             self.prefill_schedule_interval,
         );
-        self.core.prepare_group_pass(wave_step);
+        self.core.prepare_group_pass(wave_step, now_ms);
     }
 
     fn attention_dp_balance_config(&self) -> Option<AttentionDpBalanceConfig> {
@@ -1310,7 +1310,7 @@ mod tests {
         };
         // (prefills scheduled, prefills left waiting) in the pass of a step.
         let mut prefills_at = |rank: &mut SchedulerRank, wave_step: u64| {
-            rank.prepare_group_pass(wave_step, dp_size);
+            rank.prepare_group_pass(wave_step, dp_size, now_ms);
             let pass = rank.execute_pass(now_ms).unwrap();
             let effects = rank.complete_pass(pass.pending, pass.end_ms).unwrap();
             now_ms = pass.end_ms;
