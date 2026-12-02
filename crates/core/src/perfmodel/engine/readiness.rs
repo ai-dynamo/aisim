@@ -1990,12 +1990,13 @@ mod tests {
             16,
             GemmQuantMode::Bfloat16,
         ));
+        // Both 16 x 16 BF16 ops hold 512 B, so any pairing keeps the weights equal.
         let switch = |at_most: &Op, above: &Op| {
             Op::TokenSwitch(TokenSwitchOp {
                 name: "switch".into(),
                 max_tokens: 1024,
                 at_most: Box::new(at_most.clone()),
-                above: vec![embedding.clone(), above.clone()],
+                above: vec![above.clone()],
             })
         };
         for mode in [

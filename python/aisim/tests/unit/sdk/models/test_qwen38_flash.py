@@ -1052,6 +1052,11 @@ def test_gdn_input_projections_are_one_token_switch(checkpoint, nextn):
         assert (fused["n"], fused["k"]) == (8192 + 48, 2560)
         assert {fused["quant_mode"], qkvz["quant_mode"], ba["quant_mode"]} == {"bfloat16"}
         assert fused["scale_factor"] == qkvz["scale_factor"] == ba["scale_factor"] == 36
+        # The engine admits this switch (both branches hold the same weights)
+        # and refuses one whose branches differ.
+        core.op_from_spec_json(json.dumps({"TokenSwitch": switch}))
+        with pytest.raises(ValueError, match="same weights"):
+            core.op_from_spec_json(json.dumps({"TokenSwitch": dict(switch, above=switch["above"][:1])}))
     # The MTP layer has no GDN.
     draft = [op._name for op in [*model.context_ops, *model.generation_ops] if op._name.startswith("draft_")]
     assert not [name for name in draft if "gdn" in name]
