@@ -2556,14 +2556,17 @@ def test_glm_publication_policy_uses_frozen_cells_and_checkpoint_rows(tmp_path, 
     assert (parquet.read_bytes(), metadata.read_bytes()) == sealed
 
 
-def test_glm_publication_reads_the_hash_block_of_the_accepted_deployment(tmp_path, capsys):
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_glm_publication_reads_the_hash_block_of_the_accepted_deployment(tmp_path, capsys, phase):
     from aisim.support import validation_workflow
     from aisim.support.finalization import finalize
 
     _, request, _, root = _glm_producer_collection(tmp_path, capsys)
     assert request.profile_deployment().resources.runtime_memory.hash_block_size_tokens == 2176
-    artifact = next(root.glob("fpm-artifacts/*/cells/*/raw/*/benchmark.json"))
-    payload = json.loads(artifact.read_bytes())
+    artifacts = {
+        path: json.loads(path.read_bytes()) for path in root.glob("fpm-artifacts/*/cells/*/raw/*/benchmark.json")
+    }
+    ((artifact, payload),) = ((path, data) for path, data in artifacts.items() if data["config"]["mode"] == phase)
     payload["serving_config"].update(block_size=1088, hash_block_size=1088)
     _write(artifact, payload)
     with pytest.raises(

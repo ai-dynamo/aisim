@@ -56,6 +56,7 @@ TEXT_CONFIG_WRAPPERS = frozenset(
         "Glm5NextForConditionalGeneration",
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
         # Step-3.7/3.5-Flash ship a vision tower and nest the whole decoder under
         # text_config; without this the parser reads the top level and rejects real
         # checkpoints for having no num_hidden_layers.

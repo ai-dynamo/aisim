@@ -137,15 +137,11 @@ class ResolvedModelConfig:
             if not isinstance(error, ValueError):
                 raise
             # Bootstrap templates intentionally admit real HF architectures
-            # that the native AIC parser does not know yet. Normalize their
-            # frozen config with the architecture-agnostic estimator so render
-            # stays offline and receives the same scalar shape as the native
-            # parser rather than re-resolving plan.model_path.
-            geometry = NaiveKVCacheEstimator.from_hf_config(
-                raw_config,
-                tp_size=1,
-                pp_size=1,
-            ).geometry
+            # that the native AIC parser does not know yet. Read only their
+            # frozen shape: constructing a KV allocator would also require a
+            # supported cache layout, which rendering does not need (e.g. Kimi
+            # keeps token KV and recurrent state in separate runtime pools).
+            geometry = NaiveKVCacheEstimator._geometry(raw_config, parsed=None)
             architectures = raw_config.get("architectures")
             architecture = architectures[0] if isinstance(architectures, list) and architectures else ""
             parsed = {

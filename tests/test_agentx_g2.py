@@ -74,7 +74,7 @@ def _evidence(report: dict) -> dict:
 
 
 @pytest.mark.parametrize("name", ["agentx-g2-local.yaml", "agentx-g2-shared-pd.yaml"])
-def test_weka_g2_cli_python_and_native_agree(name, tmp_path, capsys) -> None:
+def test_weka_g2_cli_python_and_native_agree(name, tmp_path) -> None:
     config = _config(name)
     python_report = _run(config)
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(config))
@@ -99,7 +99,7 @@ def test_weka_g2_cli_python_and_native_agree(name, tmp_path, capsys) -> None:
         )
         == 0
     )
-    cli_report = json.loads(capsys.readouterr().out)
+    cli_report = json.loads((tmp_path / "out/prediction.json").read_text())
     assert _evidence(cli_report) == _evidence(python_report) == _evidence(native_report)
     restored = _restored(python_report)
     assert restored["first_admission_g1_reused_input_tokens"] == 0
