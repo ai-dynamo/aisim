@@ -24,9 +24,13 @@ covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
 - **Workload:** AgentX at concurrency 12, seed 42. Seed 42 is the calibration seed, not the held-out seed 7.
 - **Window:** 300 s, starting 60 s into the profiling phase.
 - **Serving setup:** SGLang 0.5.23 with MTP (NEXTN, 3 steps, 4 draft tokens), FP8 block experts, top-10 routing.
-- **Samples:** 13,354 target-verify forwards × 48 layers, the 4 to 56-token buckets of `fit/serving_stats.json`. The
-  recorder's other 238 passes match the count of eager draft-prefill records and are left out. A sample is one (forward, layer) pair. A forward's token
-  count is a layer's pair total divided by 10; padded rows carry top-k id −1 and are not counted.
+- **Samples:** 13,354 target-verify forwards × 48 layers, the 4 to 56-token buckets of `fit/serving_stats.json`. A
+  sample is one (forward, layer) pair. A forward's token count is a layer's pair total divided by 10; padded rows carry
+  top-k id −1 and are not counted.
+- **Passes left out:** the recorder holds 13,830 passes (`swap/serving_analysis/serving_routing.json`). 238 of them
+  record one layer (layer 0, 143 tokens or more): the eager MTP draft prefills. The other 13,592 record all 48 layers:
+  the 13,354 verify forwards above and 238 target prefill forwards of 143 to 8,192 tokens, as many as the draft
+  prefills. Neither kind is a verify forward.
 - **Coverage:** batch 1 to 14, which is 4 to 56 tokens. There are no forwards of batch 15 or 16.
 - **Not covered:** the MTP layer. Its graph draft and draft_extend passes are not recorded, so the MTP layer keeps
   `power_law_1.2`.
@@ -62,7 +66,7 @@ nsys job 6671089 showed the cause:
 - **Reproduce:** run `models.py` and `run_fit.py` with torch and this repository's `python/aisim` on `PYTHONPATH`.
   The power-law model imports `collector.helper`.
 
-`fit/RESULT.md` is the analysis note as written at the time.
+`fit/RESULT.md` is the analysis note as written at the time; its pass counts were corrected to the data above.
 
 ## Fit
 
@@ -101,12 +105,13 @@ Distinct experts at 32 tokens (113 forwards, 5,424 samples):
 | EP4 | 36.4 | 35.5 | 40.6 / 40 | 40.8 | 35.5 |
 
 The generator columns come from `helper.zipf_topk_ids` at 32 tokens, 512 experts, top-10 and `s = 1.04`. They are
-averaged over 2,000 draws on the CPU (`test_helper_moe_distribution.py` checks them over 600 draws). The rows put the
+averaged over 2,000 draws on the CPU (`test_helper_zipf_routing.py` checks them over 600 draws). The rows put the
 busiest rank on rank 0, as the `power_law` rows do, so a row times the rank that bounds the layer in serving.
 
 ## H200 smoke
 
-- **Run:** Slurm job 6724742 on 2026-12-01, one H200 (driver 615.71.10), collector commit `fef9c9b49`.
+- **Run:** Slurm job 6724742 on 2026-12-01, one H200 (driver 615.71.10), collector commit `fef9c9b49`; 0.03 GPU-h.
+  [Runs and GPU time](#runs-and-gpu-time) gives the command.
 - **Image:** `lmsysorg/sglang:v0.5.23`, digest `sha256:f832b5c3…`. `smoke/collection_meta.yaml` holds the full
   digest, `collector_hash` and `case_plan_hash`. The squashfs was checked at sha256 `62f0fd38…`.
 - **Software:** SGLang 0.5.23, torch 2.14.1+cu130, Triton 3.8.0, FlashInfer 0.7.2.
@@ -129,8 +134,8 @@ At 32 tokens:
 
 ## TopK and fused_moe split
 
-Slurm job 6725439 on one H200 reran the `zipf_1.04` case with the same collector commit (`fef9c9b49`), image and
-software as the smoke. The case is fp8_block, moe_tp 1, moe_ep 2, on Triton's default config: the v0.5.23 image has
+Slurm job 6725439 on one H200 (0.04 GPU-h) reran the `zipf_1.04` case with the same collector commit (`fef9c9b49`),
+image and software as the smoke. [Runs and GPU time](#runs-and-gpu-time) gives the command. The case is fp8_block, moe_tp 1, moe_ep 2, on Triton's default config: the v0.5.23 image has
 no tuned JSON for E=256, N=640, H200, fp8_w8a8, block [128, 128].
 
 `split/moe_zipf_split.py` wraps the collector's `benchmark_with_power`. At every token point it lets the collector
@@ -173,7 +178,7 @@ Compare the fused_moe call only with care:
 The swap test's row timing ran in the same allocation (job 6710387) on the collector path: the collector's whole
 row (TopK and FusedMoE, as persisted, CUDA-graph timed) over 20 routing draws rebuilt from serving's per-expert
 counts, 4 points × 5 draws, run twice. At 32 tokens it gave 140.0 µs (140.3 and 139.6), and `power_law_1.2` gave
-175.6 µs (8 points). `swap/` holds the rows.
+175.6 µs (8 points). `swap/` holds the rows and the harness ([Swap test harness](#swap-test-harness)).
 
 - **Zipf row:** 142.9 µs in the split run, +2.9 µs (+2 %) above the swap-test row.
 - **Expected difference:** the rows put the busiest rank on rank 0. That rank held 74.8 distinct experts in these
@@ -181,6 +186,31 @@ counts, 4 points × 5 draws, run twice. At 32 tokens it gave 140.0 µs (140.3 an
   within run-to-run noise.
 - **Conclusion:** Zipf routing reproduces serving's routing in the collector's own measurement. The smoke's 141.1 µs
   and the split's 142.9 µs, from two runs, agree within 1.3 %.
+
+## Swap test harness
+
+`swap/` holds what reproduces the swap test, as run in job 6710387 (one H200 of the job's two, in the
+`lmsysorg/sglang:v0.5.23` image). The collector source was this repository at `2e08f1b58` (an ancestor of this branch),
+whose MoE plan had the Qwen3.8-Flash-Next row.
+
+- **Serving draws:** `swap/analyze_serving.py` reads the recorder's `per_pass` dump on the CPU and writes
+  `serving_routing.json` and 20 draws per token count (`draws_serving_<tokens>.json`, with `_meta.json` naming the
+  record and layer of each). A draw rebuilds one (forward, layer) sample into a `[tokens, 10]` assignment with the
+  recorded per-expert counts: listing the pairs expert by expert, pair `k` goes to token `k mod tokens`, so no token
+  repeats an expert. The per-expert counts are serving's; the pairing of experts within a token is not, since the recorder keeps
+  counts only. `swap/serving_analysis/` holds the summary and the 28, 32 and 36-token draws the swap test used; the
+  1.4 GB dump is not copied. Command, as run: `CUDA_VISIBLE_DEVICES= python3 analyze_serving.py $DUMP serving_analysis`.
+- **Driver:** `swap/collector_driver.py` picks the collector's own fp8_block, moe_tp 1, moe_ep 2, `power_law_1.2` case
+  of the Qwen3.8 row (`get_moe_test_cases`), replaces its token list and calls `run_moe_torch` unchanged. It wraps
+  each timed point in an NVTX range and logs every draw's top-k ids. In `swap` mode it also replaces
+  `power_law_logits_v3` with the recorded draws, in the collector's one-hot softmax form, so the rows keep the case
+  label `power_law_1.2`. `swap/hooks/sitecustomize.py` logs the Triton config SGLang selects and changes nothing.
+- **Steps:** `swap/step_swap.sh` runs the control (`ctl`) and swap rows at 32 tokens twice and at 28 and 36 tokens
+  once, then both 32-token runs under nsys. From this directory: `AISIM=<repository>/python/aisim SWAP=$PWD/swap
+  OUT=<output dir> bash swap/step_swap.sh`. Only its paths differ from the script as run.
+- **Per-draw kernel time:** `swap/perdraw_fused_moe.py`, run in `$OUT` after the steps, ties each fused_moe launch
+  under nsys to its draw and writes `perdraw_fused_moe.json`. Rerun on the run's nsys exports, it reproduces the
+  committed `swap/perdraw_fused_moe.json` exactly. The nsys exports (2.7 and 3.3 MB) are not copied.
 
 ## MoE collector vs serving parity
 
@@ -214,6 +244,68 @@ The summed kernels exceed the span by 3.4 µs: under graph replay some kernels o
 - **Earlier candidate causes, superseded:** graph against eager timing (the collector times graph replays too), the
   Triton config (identical on both sides) and the TopK path (serving runs the same elementwise kernels).
 
+## Runs and GPU time
+
+GPU time is elapsed time × GPUs held. The smoke, split and H200 collection times are the Slurm accounting (`sacct`)
+elapsed times; the others come from the job tracker, rounded. Commands are taken from the submitted job scripts, with
+storage paths replaced by variables.
+
+| Run | Slurm job | GPUs held | Elapsed | GPU-h | Collector | Output |
+|---|---|---|---:|---:|---|---|
+| Swap test (inside the H200 TP2/EP2 diagnostic) | 6710387 | 2 × H200 | about 45 min, whole diagnostic | about 1.5 | `2e08f1b58` | `swap/` |
+| H200 smoke | 6724742 | 1 × H200 | 1 min 57 s (collection 55 s) | 0.03 | `fef9c9b49` | `smoke/` |
+| H200 TopK and fused_moe split | 6725439 | 1 × H200 | 2 min 26 s (script 26 s) | 0.04 | `fef9c9b49` | `split/` |
+| H200 zipf collection | 6731810 | 1 × H200 | 4 min 29 s | 0.07 | `a7974eb85` | aisim-data `110914c6` |
+| B200 zipf collection | 3119827 | 1 × B200 | about 2 min | 0.03 | `a7974eb85` | aisim-data `257447fc` |
+| B300 zipf collection | 1776314 | 1 × B300 | about 2 min | 0.03 | `a7974eb85` | aisim-data `257447fc` |
+| GB300 zipf collection | 2508846 | 4 × GB300 (node held, 1 used) | about 2 min | 0.13 | `a7974eb85` | aisim-data `257447fc` |
+
+`fef9c9b49` is on branch `aisim-2540-moe-zipf`; this branch carries it rebased as `de5c9db60`, with the same MoE
+collector, helper and case files. `a7974eb85` is the head of pull request 1073. The Blackwell rows' evidence package
+is aisim-data-internal `372266a9`.
+
+**H200 runs (smoke, split, zipf collection).** Each ran in the `lmsysorg/sglang:v0.5.23` amd64 image (squashfs
+sha256 `62f0fd38…`, checked before the run) on one H200 (`sbatch -N 1 --ntasks=1 --gres=gpu:h200:1
+--cpus-per-task=16 -t 01:00:00`, then `srun --ntasks=1 --container-image=<image>`), in a node-local working
+directory. `$AISIM` is this repository's `python/aisim` at the collector commit, `$PYLIB` holds pyarrow, pandas and
+pyyaml for the parquet finalization, and `$HF_CACHE` holds the checkpoint's config (no download):
+
+```bash
+export PYTHONPATH=$AISIM:$PYLIB AISIM_COLLECTOR_REF=<collector commit, full SHA>
+export CUDA_MPS_PIPE_DIRECTORY=/nonexistent-no-mps HF_HOME=$HF_CACHE HF_HUB_OFFLINE=1
+export TRITON_CACHE_DIR=$PWD/.cache/triton FLASHINFER_WORKSPACE_BASE=$PWD/.cache
+
+# Smoke (job 6724742, collector fef9c9b4966e0479c419482076b89cec06951bc9): 2 cases, 47 rows
+python3 $AISIM/collector/collect.py --backend sglang --sm 90 --ops moe \
+  --model-path Qwen/Qwen3.8-Flash-Next-FP8 --checkpoint-dir $PWD/.ckpt --resume \
+  --case-filter "512, 1, 2, 'Qwen/Qwen3.8-Flash-Next-FP8', 'zipf', 1.04" \
+  --case-filter "512, 1, 2, 'Qwen/Qwen3.8-Flash-Next-FP8', 'power_law', 1.2"
+
+# Split (job 6725439, same collector): defaults REPS=3, PROFILE_TOKENS=32, every token point
+CODE=$AISIM OUT=$PWD python3 split/moe_zipf_split.py > split.log 2>&1
+
+# Zipf collection (job 6731810, collector a7974eb85eaeac433874aa39a161ededa123a9e8): 2 cases, 36 rows
+python3 $AISIM/collector/collect.py --backend sglang --sm 90 --ops moe \
+  --model-path Qwen/Qwen3.8-Flash-Next-FP8 --checkpoint-dir $PWD/.ckpt --resume \
+  --case-filter "512, 1, 2, 'Qwen/Qwen3.8-Flash-Next-FP8', 'zipf', 1.04" \
+  --case-filter "512, 1, 4, 'Qwen/Qwen3.8-Flash-Next-FP8', 'zipf', 1.04"
+```
+
+**Blackwell zipf collection.** Each ran in the SGLang v0.5.23 image (amd64 `f7876bef` on B200 and B300, arm64
+`7f132b89` on GB300) from a `git archive` of `python/aisim` at `a7974eb85`. The node-local working directory was
+seeded with the system's published `moe_perf.parquet` and `collection_meta.yaml`, so the new rows merge into the
+table. Each run covers the NVFP4 layouts of that system's serving cells:
+
+```bash
+export HF_HOME=$HF_CACHE HF_HUB_OFFLINE=1 AISIM_COLLECTOR_REF=a7974eb85eaeac433874aa39a161ededa123a9e8
+export PYTHONPATH=$AISIM/src:$AISIM/collector COLLECTOR_LOG_DIR=$OUT/logs CUDA_VISIBLE_DEVICES=0
+# B200: SM=100, SECOND=", 2, 1, 'nvidia/Qwen3.8-Flash-Next-NVFP4', 'zipf'"
+# B300 and GB300: SM=103, SECOND=", 1, 4, 'nvidia/Qwen3.8-Flash-Next-NVFP4', 'zipf'"
+timeout 170m python3 $AISIM/collector/collect.py --backend sglang --model-path nvidia/Qwen3.8-Flash-Next-NVFP4 \
+  --sm $SM --ops moe --case-filter ", 1, 1, 'nvidia/Qwen3.8-Flash-Next-NVFP4', 'zipf'" --case-filter "$SECOND" \
+  --checkpoint-dir $PWD/ckpt
+```
+
 ## Files
 
 | Path | Content |
@@ -231,4 +323,7 @@ The summed kernels exceed the span by 3.4 µs: under graph replay some kernels o
 | `split/split.json` | Every split timing, distinct experts per draw, and the 32-token kernel profile |
 | `swap/moe_perf_run_ctl*.txt`, `swap/moe_perf_swap_swap*.txt` | Swap-test rows (job 6710387): the collector's `power_law_1.2` draw (`ctl`) and serving's rebuilt draws (`swap`) at 28, 32 (two runs) and 36 tokens; the `swap` rows keep the case label `power_law_1.2` although they ran serving's draws |
 | `swap/perdraw_fused_moe.json` | Per-draw fused_moe GEMM kernel time under nsys at 32 tokens, both draw sets |
+| `swap/step_swap.sh`, `swap/collector_driver.py`, `swap/hooks/sitecustomize.py` | The swap test's steps, its collector driver and the Triton-config logging hook |
+| `swap/analyze_serving.py`, `swap/serving_analysis/` | Serving draws from the recorder dump: the script, its summary (`serving_routing.json`) and the 28, 32 and 36-token draws the swap test used |
+| `swap/perdraw_fused_moe.py` | Per-draw fused_moe kernel time from the nsys exports (writes `perdraw_fused_moe.json`) |
 | `serving-span/serving_moe_span.py`, `serving-span/serving_moe_span_bs8.txt` | Serving's per-layer MoE span at batch 8 (nsys 6671089, rank 0): script and output; the script reads passes with the D1 nsys tools (aisim-data-internal `639a3075`) |

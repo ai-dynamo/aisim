@@ -147,3 +147,107 @@ def test_moe_model_sweep_rejects_a_distribution_the_shared_grid_times(monkeypatc
     sweeps = {"verify": {"token_counts": [1, 2, 4], "token_expert_distributions": distributions}}
     with pytest.raises(ValueError, match="repeats the shared grid's distributions"):
         _model_sweep_cases(monkeypatch, [_moe_row()], sweeps)
+
+
+def _two_sweep_cases(monkeypatch, first, second, entries, shared=None):
+    """A row with two model-sweep entries; ``shared`` replaces the shared grid's distributions."""
+    sweeps = {
+        "verify": {"token_counts": [1, 2, 4], "token_expert_distributions": first},
+        "verify_wide": {"token_counts": [4, 8], "token_expert_distributions": second},
+    }
+    base = {**case_generator._required_base_common_case_values("moe"), "model_sweeps": sweeps}
+    if shared is not None:
+        base["token_expert_distributions"] = shared
+    rows = [_moe_row(model_sweeps=entries)]
+    monkeypatch.setattr(case_generator, "_required_base_common_case_values", lambda name: base)
+    monkeypatch.setattr(case_generator, "_model_case_values", lambda op, **_kw: rows if op == "moe" else [])
+    return case_generator.get_model_sweep_moe_test_cases()
+
+
+_ZIPF = [{"name": "zipf", "power_law_alpha": 1.04}]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "entries", "shared", "match"),
+    [
+        # The two sweeps share 4 tokens, zipf_1.04, nvfp4 and TP1/EP2.
+        (
+            _ZIPF,
+            _ZIPF,
+            [
+                {"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+                {"sweep": "verify_wide", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2], [1, 4]]},
+            ],
+            None,
+            r"\[1\] \(sweep 'verify_wide'\) repeats .*\[0\] \(sweep 'verify'\) at tp=1, ep=2, "
+            r"quantization_mode=nvfp4, distribution=zipf_1.04, num_tokens=4",
+        ),
+        # An entry without modes plans the row's modes, nvfp4 among them.
+        (
+            _ZIPF,
+            _ZIPF,
+            [
+                {"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+                {"sweep": "verify_wide", "parallel_sizes": [[1, 2]]},
+            ],
+            None,
+            "quantization_mode=nvfp4, distribution=zipf_1.04, num_tokens=4",
+        ),
+        # balanced persists without its alpha, so 0.0 and no alpha are one label.
+        (
+            [{"name": "balanced", "power_law_alpha": 0.0}],
+            [{"name": "balanced"}],
+            [
+                {"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+                {"sweep": "verify_wide", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+            ],
+            [{"name": "power_law", "power_law_alpha": 1.2}],
+            "distribution=balanced, num_tokens=4",
+        ),
+        # One entry naming a layout twice repeats itself.
+        (
+            _ZIPF,
+            _ZIPF,
+            [{"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2], [1, 2]]}],
+            None,
+            r"\[0\] \(sweep 'verify'\) repeats itself at tp=1, ep=2",
+        ),
+    ],
+)
+def test_moe_model_sweeps_of_one_row_that_time_one_key_twice_raise(monkeypatch, first, second, entries, shared, match):
+    with pytest.raises(ValueError, match=match):
+        _two_sweep_cases(monkeypatch, first, second, entries, shared)
+
+
+@pytest.mark.parametrize(
+    ("second", "entries"),
+    [
+        # Same sweep tokens and routing, disjoint layouts.
+        (
+            _ZIPF,
+            [
+                {"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+                {"sweep": "verify_wide", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 4]]},
+            ],
+        ),
+        # Same layout, disjoint quant modes.
+        (
+            _ZIPF,
+            [
+                {"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+                {"sweep": "verify_wide", "quantization_modes": ["fp8_block"], "parallel_sizes": [[1, 2]]},
+            ],
+        ),
+        # Same layout and mode, another exponent: another persisted label.
+        (
+            [{"name": "zipf", "power_law_alpha": 1.2}],
+            [
+                {"sweep": "verify", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+                {"sweep": "verify_wide", "quantization_modes": ["nvfp4"], "parallel_sizes": [[1, 2]]},
+            ],
+        ),
+    ],
+)
+def test_moe_model_sweeps_of_one_row_on_distinct_keys_plan_both(monkeypatch, second, entries):
+    cases = _two_sweep_cases(monkeypatch, _ZIPF, second, entries)
+    assert len(cases) == 2

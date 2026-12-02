@@ -1,8 +1,9 @@
 # Routing fit of the verify MoE
 
 Source: the expert-distribution recorder (`per_pass`) of the 300 s serving window of the H200 TP2/EP2 diagnostic (job 6710387,
-step serve2): AgentX **seed 42 (calibration, not held-out)**, c12, recording started 60 s into the profiling phase. 13,592
-target forwards x 48 layers; a forward's tokens = pairs per layer / 10 (padded rows carry topk -1 and are not counted). Rank 0
+step serve2): AgentX **seed 42 (calibration, not held-out)**, c12, recording started 60 s into the profiling phase. 13,354
+target-verify forwards (4-56 tokens) x 48 layers, out of 13,592 all-layer passes (the other 238 are target prefills of 143 to
+8,192 tokens); a forward's tokens = pairs per layer / 10 (padded rows carry topk -1 and are not counted). Rank 0
 = experts 0..255 (EP2), 0..127 (EP4: same routing, a smaller local range). Samples are (forward, layer).
 
 Coverage: bs 1-14 (4-56 tokens: 3780, 4346, 1950, 1077, 517, 54, 91, 113, 316, 331, 256, 281, 122, 120 forwards); no bs 15-16.

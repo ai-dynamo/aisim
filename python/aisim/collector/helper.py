@@ -4472,38 +4472,51 @@ def zipf_routing_generator(num_tokens: int):
 def zipf_topk_ids(num_tokens: int, num_experts: int, topk: int, ep: int, exponent: float, generator):
     """One zipf routing draw: every token's ``topk`` distinct experts, ``[num_tokens, topk]`` int64 on the CPU.
 
-    The experts take popularity ``rank**-exponent`` in a random order drawn
-    for this draw. Each token samples its experts without replacement in
-    proportion to popularity (Plackett-Luce, as a Gumbel top-k), independently
-    of the other tokens. EP rank ``r`` holds experts ``[r*E/ep, (r+1)*E/ep)``;
-    the busiest rank (most distinct experts, then most token slots, then the
-    lowest index) is swapped onto rank 0, as the power-law draw swaps its
-    busiest rank, so that a single-rank measurement times the bottleneck rank.
+    The random inputs come from ``generator`` (torch, CPU), in this order: the
+    expert order, then one uniform per (token, expert).
+    ``_zipf_topk_ids_from_draws`` turns them into the routing.
     """
     import torch
 
+    order = torch.randperm(num_experts, generator=generator, device="cpu")
+    uniform = torch.rand(num_tokens, num_experts, generator=generator, dtype=torch.float64, device="cpu")
+    return torch.from_numpy(_zipf_topk_ids_from_draws(order.numpy(), uniform.numpy(), topk, ep, exponent))
+
+
+def _zipf_topk_ids_from_draws(order, uniform, topk: int, ep: int, exponent: float):
+    """The zipf routing of one draw from its random inputs, ``[num_tokens, topk]`` int64 (numpy, no torch).
+
+    ``order`` is a permutation of the experts and ``uniform`` holds
+    ``[num_tokens, num_experts]`` float64 values in [0, 1). The expert at
+    ``order[i]`` takes popularity ``(i + 1)**-exponent``. Each token samples its
+    experts without replacement in proportion to popularity (Plackett-Luce, as
+    a Gumbel top-k), independently of the other tokens. EP rank ``r`` holds
+    experts ``[r*E/ep, (r+1)*E/ep)``; the busiest rank (most distinct experts,
+    then most token slots, then the lowest index) is swapped onto rank 0, as
+    the power-law draw swaps its busiest rank, so that a single-rank
+    measurement times the bottleneck rank.
+    """
+    uniform = np.asarray(uniform, dtype=np.float64)
+    num_experts = uniform.shape[1]
     if ep <= 0 or num_experts % ep:
         raise ValueError(f"zipf routing needs num_experts ({num_experts}) divisible by ep ({ep})")
     if not 0 < topk <= num_experts:
         raise ValueError(f"zipf routing needs 0 < topk <= num_experts, got topk={topk}, num_experts={num_experts}")
-    order = torch.randperm(num_experts, generator=generator, device="cpu")
-    ranks = torch.arange(1, num_experts + 1, dtype=torch.float64, device="cpu")
-    log_popularity = torch.empty(num_experts, dtype=torch.float64, device="cpu")
-    log_popularity[order] = -float(exponent) * ranks.log()
-    uniform = torch.rand(num_tokens, num_experts, generator=generator, dtype=torch.float64, device="cpu")
-    gumbel = -torch.log(-torch.log(uniform.clamp(min=torch.finfo(torch.float64).tiny)))
-    topk_ids = (log_popularity + gumbel).topk(topk, dim=-1).indices
+    log_popularity = np.empty(num_experts, dtype=np.float64)
+    log_popularity[np.asarray(order)] = -float(exponent) * np.log(np.arange(1, num_experts + 1, dtype=np.float64))
+    gumbel = -np.log(-np.log(np.maximum(uniform, np.finfo(np.float64).tiny)))
+    topk_ids = np.argsort(-(log_popularity + gumbel), axis=-1, kind="stable")[:, :topk]
 
     experts_per_rank = num_experts // ep
-    counts = torch.bincount(topk_ids.flatten(), minlength=num_experts).view(ep, experts_per_rank)
-    distinct = (counts > 0).sum(dim=1).tolist()
-    slots = counts.sum(dim=1).tolist()
+    counts = np.bincount(topk_ids.ravel(), minlength=num_experts).reshape(ep, experts_per_rank)
+    distinct = (counts > 0).sum(axis=1).tolist()
+    slots = counts.sum(axis=1).tolist()
     busiest = max(range(ep), key=lambda rank: (distinct[rank], slots[rank], -rank))
     if busiest:
-        remap = torch.arange(num_experts, device="cpu").view(ep, experts_per_rank)
+        remap = np.arange(num_experts).reshape(ep, experts_per_rank)
         remap[[0, busiest]] = remap[[busiest, 0]]
-        topk_ids = remap.view(-1)[topk_ids]
-    return topk_ids
+        topk_ids = remap.ravel()[topk_ids]
+    return topk_ids.astype(np.int64)
 
 
 def zipf_logits(num_tokens: int, num_experts: int, topk: int, ep: int, exponent: float, generator):

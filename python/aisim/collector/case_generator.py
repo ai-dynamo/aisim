@@ -1756,7 +1756,9 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
     not resolve (an unknown sweep, a mode the row does not declare, a layout
     that cannot shard the row) raises, and so does a sweep distribution the
     shared grid already has: its rows would repeat the grid's rows at the same
-    layout and quant, under the same consumer key.
+    layout and quant, under the same consumer key. Two sweeps of one row (or one
+    sweep naming a layout twice) that time the same layout, quant mode,
+    persisted distribution label and token count raise for the same reason.
     """
     moe_values = _required_base_common_case_values("moe")
     sweeps = moe_values.get("model_sweeps") or {}
@@ -1773,6 +1775,9 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
         if not isinstance(raw_entries, list):
             raise TypeError(f"{field} must be a list")
         row_modes = _declared_moe_modes(model_config)
+        # (tp, ep, quant mode, persisted distribution, token count) -> the entry that times it.
+        # A row without quantization_modes plans every entry in the shared modes (None).
+        timed_by: dict[tuple[int, int, Optional[str], str, int], str] = {}
         for index, entry in enumerate(raw_entries):
             if not isinstance(entry, dict):
                 raise TypeError(f"{field}[{index}] must be a mapping")
@@ -1802,6 +1807,7 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
                         f"{field}[{index}].quantization_modes {list(modes)} must be a non-empty subset of the "
                         f"row's quantization_modes {None if row_modes is None else list(row_modes)}"
                     )
+            owner = f"{field}[{index}] (sweep {sweep_name!r})"
             raw_layouts = entry.get("parallel_sizes")
             if not isinstance(raw_layouts, list) or not raw_layouts:
                 raise TypeError(f"{field}[{index}].parallel_sizes must be a non-empty list of [tp, ep] pairs")
@@ -1817,6 +1823,17 @@ def get_model_sweep_moe_test_cases() -> list[MoeCommonTestCase]:
                         "below max_tp_exclusive when set"
                     )
                 for token_distribution, power_law_alpha in distributions:
+                    label = _persisted_moe_label(token_distribution, power_law_alpha)
+                    for mode, num_tokens in itertools.product(modes or (None,), token_counts):
+                        key = (tp, ep, mode, label, num_tokens)
+                        if key in timed_by:
+                            earlier = "itself" if timed_by[key] == owner else timed_by[key]
+                            raise ValueError(
+                                f"{owner} repeats {earlier} at tp={tp}, ep={ep}, quantization_mode={mode}, "
+                                f"distribution={label}, num_tokens={num_tokens}: the plan would time that "
+                                "consumer key twice"
+                            )
+                        timed_by[key] = owner
                     test_cases.append(
                         _moe_common_case(
                             model_config,
