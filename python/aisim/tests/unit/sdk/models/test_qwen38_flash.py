@@ -1014,3 +1014,171 @@ def test_unmeasured_prefill_host_floor_is_zero(checkpoint):
         assert operations[-1]["latency_ms"] == 0.0
     finally:
         estimator.close()
+
+
+# ---------------------------------------------------------------------------
+# GDN input projections: SGLang's fused in_proj_qkvz + in_proj_ba GEMM
+# ---------------------------------------------------------------------------
+
+
+def _in_proj_switch(ops, phase):
+    (switch,) = [
+        spec["TokenSwitch"]
+        for spec in _specs(ops)
+        if "TokenSwitch" in spec and spec["TokenSwitch"]["name"] == f"{phase}_gdn_in_proj_gemm"
+    ]
+    return switch
+
+
+@pytest.mark.parametrize("nextn", [0, 3])
+def test_gdn_input_projections_are_one_token_switch(checkpoint, nextn):
+    """SGLang runs the BF16 in_proj_qkvz and in_proj_ba as one GEMM up to 1024 tokens
+    and as two above (qwen3_5.py ``finalize_fused_in_proj``, ``_forward_input_proj``).
+    Each phase holds one switch under the in_proj name and no separate ba op."""
+    model = build(checkpoint(), tp=2, nextn=nextn)
+    assert model._gdn_ba_gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    for phase, phase_ops in (("context", model.context_ops), ("generation", model.generation_ops)):
+        names = [op._name for op in phase_ops]
+        assert names.count(f"{phase}_gdn_in_proj_gemm") == 1
+        assert f"{phase}_gdn_in_proj_ba_gemm" not in names
+        switch = _in_proj_switch(phase_ops, phase)
+        assert switch["max_tokens"] == 1024
+        fused = switch["at_most"]["Gemm"]
+        qkvz, ba = (op["Gemm"] for op in switch["above"])
+        # TP2: in_proj_qkvz N = (2 x 16 x 128 + 2 x 48 x 128) / 2 = 8192 and
+        # in_proj_ba N = 2 x 48 / 2 = 48, each against hidden 2560, in 36 GDN layers.
+        assert (qkvz["name"], qkvz["n"], qkvz["k"]) == (f"{phase}_gdn_in_proj_gemm", 8192, 2560)
+        assert (ba["name"], ba["n"], ba["k"]) == (f"{phase}_gdn_in_proj_ba_gemm", 48, 2560)
+        assert (fused["n"], fused["k"]) == (8192 + 48, 2560)
+        assert {fused["quant_mode"], qkvz["quant_mode"], ba["quant_mode"]} == {"bfloat16"}
+        assert fused["scale_factor"] == qkvz["scale_factor"] == ba["scale_factor"] == 36
+    # The MTP layer has no GDN.
+    draft = [op._name for op in [*model.context_ops, *model.generation_ops] if op._name.startswith("draft_")]
+    assert not [name for name in draft if "gdn" in name]
+
+
+def test_gdn_input_projections_stay_split_without_bf16_ba_or_sglang(checkpoint, monkeypatch):
+    """A quantized in_proj_ba, or a backend other than SGLang, keeps the two GEMMs."""
+    linear = [i for i in range(LAYERS) if i % 4 != 3]
+    hf_quant = {
+        "producer": {"name": "modelopt"},
+        "quantization": {
+            "quant_algo": "NVFP4",
+            "quantized_layers": {
+                f"model.language_model.layers.{i}.linear_attn.in_proj_ba": {"quant_algo": "FP8"} for i in linear
+            },
+        },
+    }
+    quantized = build(checkpoint(quant=NVFP4_RADIX_QUANT, hf_quant=hf_quant, name="fp8_ba"), tp=2)
+    assert quantized._projection_gemm_quant_mode == common.GEMMQuantMode.bfloat16
+    assert quantized._gdn_ba_gemm_quant_mode != common.GEMMQuantMode.bfloat16
+    plain = build(checkpoint(name="plain"), tp=2)
+    # Qwen3.8 is modeled for SGLang only; rebuild the graphs as another backend would.
+    monkeypatch.setattr(plain, "_backend_name", "vllm")
+    plain._build_context_ops()
+    plain._build_generation_ops()
+    for model in (quantized, plain):
+        for phase, phase_ops in (("context", model.context_ops), ("generation", model.generation_ops)):
+            names = [op._name for op in phase_ops]
+            assert f"{phase}_gdn_in_proj_gemm" in names and f"{phase}_gdn_in_proj_ba_gemm" in names
+            assert not [spec for spec in _specs(phase_ops) if "TokenSwitch" in spec]
+
+
+def _split_in_proj(monkeypatch):
+    """Build the pre-fusion graph: separate in_proj_qkvz and in_proj_ba GEMMs."""
+    monkeypatch.setattr(Qwen38FlashModel, "_fuses_gdn_in_proj", lambda self: False)
+
+
+def _step_latencies(config, step):
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        return estimator.estimate_forward_pass_time_ms([step]), {o["name"]: o["latency_ms"] for o in operations}
+    finally:
+        estimator.close()
+
+
+def _decode_step(requests):
+    return {
+        "version": 1,
+        "scheduled_requests": {
+            "num_prefill_requests": 0,
+            "sum_prefill_tokens": 0,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": requests,
+            "sum_decode_kv_tokens": requests * 4096,
+            "var_decode_kv_tokens": 0.0,
+        },
+    }
+
+
+def _prefill_step(tokens):
+    return {
+        "version": 1,
+        "scheduled_requests": {
+            "num_prefill_requests": 1,
+            "sum_prefill_tokens": tokens,
+            "var_prefill_length": 0.0,
+            "sum_prefill_kv_tokens": 0,
+            "num_decode_requests": 0,
+            "sum_decode_kv_tokens": 0,
+            "var_decode_kv_tokens": 0.0,
+        },
+    }
+
+
+def test_fused_in_proj_drops_the_ba_gemm_from_a_verify_step(checkpoint, monkeypatch):
+    """B200 TP2 with MTP (nextn 3), one request: the verify forward runs 4 tokens, so
+    each of the 36 GDN layers launches one fused input-projection GEMM. The step drops
+    by the old in_proj_ba op (36 launch-bound GEMMs), less the fused GEMM's growth
+    over the in_proj_qkvz GEMM from the 48 extra output columns."""
+    config = _forward_pass_config(checkpoint(quant=NVFP4_RADIX_QUANT), "b200_sxm", 2, 1, 3, "HYBRID")
+    step = _decode_step(4)
+    fused_ms, fused = _step_latencies(config, step)
+    _split_in_proj(monkeypatch)
+    split_ms, split = _step_latencies(config, step)
+    assert "generation_gdn_in_proj_ba_gemm" not in fused
+    ba = split["generation_gdn_in_proj_ba_gemm"]
+    growth = fused["generation_gdn_in_proj_gemm"] - split["generation_gdn_in_proj_gemm"]
+    assert ba > 0.1  # 36 GEMMs at the launch floor
+    assert 0.0 <= growth < 0.005  # under 5 us per verify forward
+    assert split_ms - fused_ms == pytest.approx(ba - growth, abs=1e-9)
+
+
+@pytest.mark.parametrize(("tokens", "fused_branch"), [(1024, True), (1025, False)])
+def test_prefill_fuses_the_input_projections_through_1024_tokens(checkpoint, monkeypatch, tokens, fused_branch):
+    """A 1024-token prefill prices the fused GEMM, one token more the two GEMMs, as
+    SGLang switches on ``hidden_states.shape[0] <= 1024``."""
+    path = checkpoint(quant=NVFP4_RADIX_QUANT)
+    config = _forward_pass_config(path, "b200_sxm", 2, 1, 0, "HYBRID", "prefill")
+    _, fused = _step_latencies(config, _prefill_step(tokens))
+    database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
+    switch = _in_proj_switch(build(path, tp=2).context_ops, "context")
+
+    def priced(spec):
+        op = core.op_from_spec_json(json.dumps(spec))
+        return float(engine._evaluate_single_op(database, op, is_context=True, batch_size=1, s=tokens, x=tokens))
+
+    expected = priced(switch["at_most"]) if fused_branch else sum(priced(op) for op in switch["above"])
+    assert fused["context_gdn_in_proj_gemm"] == pytest.approx(expected, rel=1e-12)
+    _split_in_proj(monkeypatch)
+    _, split = _step_latencies(config, _prefill_step(tokens))
+    separate = split["context_gdn_in_proj_gemm"] + split["context_gdn_in_proj_ba_gemm"]
+    assert (fused["context_gdn_in_proj_gemm"] == pytest.approx(separate, rel=1e-12)) == (not fused_branch)
+
+
+@pytest.mark.parametrize("nextn", [0, 3])
+def test_fused_in_proj_keeps_the_resident_weights(checkpoint, monkeypatch, nextn):
+    """Both branches hold the same in_proj weights, so device memory does not change."""
+    path = checkpoint()
+    fused = build(path, tp=2, nextn=nextn)
+    (switch,) = [op for op in fused.context_ops if op._name == "context_gdn_in_proj_gemm"]
+    # 36 layers x (8192 + 48) x 2560 x 2 B (BF16).
+    assert switch.get_weights() == 36 * 8240 * 2560 * 2
+    _split_in_proj(monkeypatch)
+    split = build(path, tp=2, nextn=nextn)
+    in_proj = sum(op.get_weights() for op in split.context_ops if op._name.startswith("context_gdn_in_proj"))
+    assert switch.get_weights() == in_proj
+    assert fused.get_resident_weights_bytes() == split.get_resident_weights_bytes()

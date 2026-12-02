@@ -232,6 +232,29 @@ example `power_law_1.2`), which every MoE then reads. `SOL` is unchanged: the
 distribution does not enter the MoE roofline. `EMPIRICAL` estimates from the
 utilization of the `zipf_1.04` rows.
 
+## GDN input projections
+
+SGLang fuses the two GDN input projections, `in_proj_qkvz` and `in_proj_ba`,
+when both are unquantized BF16 without bias (`Qwen3_5GatedDeltaNet`
+`finalize_fused_in_proj` in `srt/models/qwen3_5.py`, which `qwen4_exp.py`
+reuses). The GDN projections are BF16 in all three checkpoints. On CUDA,
+`_forward_input_proj` then runs one GEMM over the concatenated weight for a
+forward of at most 1024 tokens, and the two projections as separate GEMMs
+above 1024 tokens, where the merged GEMM is about 10 % slower. Verify, decode
+and prefill forwards of up to 1024 tokens therefore launch one input-projection
+GEMM per GDN layer: nsys of SGLang v0.5.23 serving on B200, B300, GB300 and
+H200 shows 36 per verify forward and no separate `in_proj_ba` kernel.
+
+AISim mirrors this switch with one `TokenSwitch` operation named
+`<phase>_gdn_in_proj_gemm`: up to 1024 tokens it prices one BF16 GEMM with
+N = N(`in_proj_qkvz`) + N(`in_proj_ba`) and K = hidden size; above, it sums the
+two separate GEMMs. The token count is the forward's total, so a mixed step
+switches on its prefill and decode tokens together. The merged width is
+interpolated in N from the BF16 GEMM table until the collector measures that
+exact shape. Both branches hold the same weights, so resident memory does not
+change. The [prefill host floor](#prefill-host-floor) is unchanged: its launch
+counts were measured on serving, which already fuses at up to 1024 tokens.
+
 ## GDN verification
 
 SGLang verifies the drafts with one TARGET_VERIFY forward over `nextn + 1`
