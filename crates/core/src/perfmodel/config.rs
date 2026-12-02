@@ -147,7 +147,10 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   engine-wide SGLang `linear_attention_prefill_backend`,
 //   `linear_attention_decode_backend`, `linear_attention_verify_backend` and
 //   `linear_attention_replayssm_spec` selectors for identity (JSON inside the
-//   bincode wire, so their serde defaults also read older payloads).
+//   bincode wire, so their serde defaults also read older payloads). It also
+//   gives `Qwen38PrefillHostOp` a tail-appended `cuda_graph_backend_prefill`
+//   (positional) and `EngineConfig` the engine-wide SGLang
+//   `cuda_graph_backend_prefill` for identity.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
 
 /// Static engine identity and setup information carried by an
@@ -214,6 +217,11 @@ pub struct EngineConfig {
     /// target verify), carried for identity; `false` is SGLang's default.
     #[serde(default)]
     pub linear_attention_replayssm_spec: bool,
+    /// SGLang `--cuda-graph-backend-prefill`, carried for identity; the
+    /// Qwen3.8-Flash-Next prefill host floor holds the value it prices.
+    /// `None` is unknown, never a resolved default.
+    #[serde(default)]
+    pub cuda_graph_backend_prefill: Option<crate::PrefillCudaGraphBackend>,
 
     // KV
     pub kv_block_size: Option<u32>,

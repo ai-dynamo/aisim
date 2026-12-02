@@ -368,6 +368,7 @@ def _engine_config_dict(
         "linear_attention_decode_backend": getattr(cfg, "linear_attention_decode_backend", None),
         "linear_attention_verify_backend": getattr(cfg, "linear_attention_verify_backend", None),
         "linear_attention_replayssm_spec": bool(getattr(cfg, "linear_attention_replayssm_spec", False)),
+        "cuda_graph_backend_prefill": getattr(cfg, "cuda_graph_backend_prefill", None),
         "kv_block_size": kv_block_size,
         "forward_model": getattr(model, "forward_model", getattr(cfg, "forward_model", None)),
         "decoder_replay": bool(getattr(cfg, "decoder_replay", False)),
@@ -482,6 +483,7 @@ def compile_engine(
     linear_attention_decode_backend: str | None = None,
     linear_attention_verify_backend: str | None = None,
     linear_attention_replayssm_spec: bool = False,
+    cuda_graph_backend_prefill: str | None = None,
     moe_backend: str | None = None,
     enable_eplb: bool = False,
     wideep_num_slots: int | None = None,
@@ -519,6 +521,10 @@ def compile_engine(
     ``None`` follows the decode lane) and ``linear_attention_replayssm_spec``
     (``--enable-linear-replayssm-spec``) have the same requirements; the engine
     configuration carries them and the Rust engine validates them.
+    ``cuda_graph_backend_prefill`` (SGLang ``--cuda-graph-backend-prefill``:
+    ``"breakable"``, ``"full"`` or ``"disabled"``; ``None`` is unknown) requires
+    backend ``sglang`` and op-level estimation; the Qwen3.8-Flash-Next prefill
+    host floor prices it.
 
     ``fpm_profile`` supplies independent decoder metadata and rank-local
     resource bounds. This is internal compilation plumbing: the canonical
@@ -602,6 +608,8 @@ def compile_engine(
                 "FPM profiles do not support linear_attention_prefill_backend, linear_attention_decode_backend, "
                 "linear_attention_verify_backend or linear_attention_replayssm_spec"
             )
+        if cuda_graph_backend_prefill is not None:
+            raise InvalidEngineConfigurationError("FPM profiles do not support cuda_graph_backend_prefill")
         if dcp_size is not None:
             raise InvalidEngineConfigurationError("fpm_profile does not describe recorded DCP identity")
         if speculation is not None:
@@ -711,6 +719,7 @@ def compile_engine(
             linear_attention_decode_backend=linear_attention_decode_backend,
             linear_attention_verify_backend=linear_attention_verify_backend,
             linear_attention_replayssm_spec=linear_attention_replayssm_spec,
+            cuda_graph_backend_prefill=cuda_graph_backend_prefill,
             moe_backend=moe_backend,
             enable_eplb=enable_eplb,
             wideep_num_slots=wideep_num_slots,

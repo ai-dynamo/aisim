@@ -118,6 +118,7 @@ PERF_MODEL_FIELD_NAMES = (
     "linear_attention_decode_backend",
     "linear_attention_verify_backend",
     "linear_attention_replayssm_spec",
+    "cuda_graph_backend_prefill",
     "enable_shared_layer",
     "strict_provenance",
     "moe_backend",

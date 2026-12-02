@@ -296,6 +296,7 @@ ENGINE_MODEL_CONTROL_FIELDS = (
     "linear_attention_decode_backend",
     "linear_attention_verify_backend",
     "linear_attention_replayssm_spec",
+    "cuda_graph_backend_prefill",
     "attention_backend",
     "gemm_quant_mode",
     "moe_quant_mode",
@@ -317,6 +318,7 @@ AFD_UNSUPPORTED_MODEL_CONTROLS = frozenset(
         "linear_attention_decode_backend",
         "linear_attention_verify_backend",
         "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
     }
 )
 
@@ -349,6 +351,7 @@ def omit_inactive_moe_controls(config: dict[str, Any]) -> dict[str, Any]:
         "linear_attention_decode_backend",
         "linear_attention_verify_backend",
         "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
         "wideep_num_slots",
         "enable_eplb",
         "encoder_parallel",

@@ -3259,6 +3259,15 @@ def test_predict_reports_effective_timing_provenance_without_details(
         {"aggregated": {}},
         {"aggregated": {"estimator": "op_level", "timing_source": "aic"}},
         {"aggregated": {"unavailable_reason": True}},
+        {
+            "aggregated": {
+                "estimator": "op_level",
+                "timing_source": "aic",
+                "data_version": "0.24.0",
+                "notes": "context_host_launch: prefill graph backend unknown; priced as breakable",
+            }
+        },
+        {"aggregated": {"estimator": "op_level", "timing_source": "aic", "data_version": "0.24.0", "notes": [""]}},
     ],
 )
 def test_predict_rejects_malformed_runner_provenance_before_output(tmp_path, monkeypatch, capsys, provenance):

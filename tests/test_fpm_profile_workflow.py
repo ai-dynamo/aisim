@@ -1029,6 +1029,7 @@ def test_recommendation_preserves_profile_in_exported_prediction(
         "linear_attention_verify_backend": None,
         # Absent from the identity like the other unset additive selectors.
         "linear_attention_replayssm_spec": None,
+        "cuda_graph_backend_prefill": None,
         "enable_eplb": False,
         "wideep_num_slots": None,
     }

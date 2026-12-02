@@ -237,6 +237,9 @@ class ForwardPassPerfModelConfig:
     # --enable-linear-replayssm-spec; Rust validates them.
     linear_attention_verify_backend: str | None = dataclass_field(default=None, kw_only=True)
     linear_attention_replayssm_spec: bool = dataclass_field(default=False, kw_only=True)
+    # SGLang --cuda-graph-backend-prefill ("breakable" | "full" | "disabled");
+    # None is unknown, never a default. Rust validates it.
+    cuda_graph_backend_prefill: str | None = dataclass_field(default=None, kw_only=True)
     enable_shared_layer: bool | None = None
     strict_provenance: bool = False
     moe_backend: str | None = None
@@ -280,6 +283,7 @@ class ForwardPassPerfModelConfig:
             "linear_attention_prefill_backend",
             "linear_attention_decode_backend",
             "linear_attention_verify_backend",
+            "cuda_graph_backend_prefill",
         ):
             if payload[name] is None:
                 payload.pop(name)
@@ -2046,6 +2050,7 @@ def _engine_config_json(model: Any, database: Any) -> str:
         "linear_attention_decode_backend": getattr(model_config, "linear_attention_decode_backend", None),
         "linear_attention_verify_backend": getattr(model_config, "linear_attention_verify_backend", None),
         "linear_attention_replayssm_spec": bool(getattr(model_config, "linear_attention_replayssm_spec", False)),
+        "cuda_graph_backend_prefill": getattr(model_config, "cuda_graph_backend_prefill", None),
         # Same identity built against different systems roots reads different
         # perf trees; the root is part of the engine identity.
         "systems_root": str(getattr(database, "systems_root", "") or ""),

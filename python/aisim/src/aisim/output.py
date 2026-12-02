@@ -596,6 +596,7 @@ def format_prediction_stdout(
         if (mode := provenance.get("database_mode")) is not None:
             line += f"; database_mode={mode}"
         provenance_lines.append(line)
+        provenance_lines.extend(f"Timing ({role}) note: {note}" for note in provenance.get("notes", ()))
     invalid_banner = ""
     if summary.get("prediction_status") == "invalid":
         invalid_banner = f"INVALID prediction ({summary['stop_reason']}): {summary['diagnostic']}\n"

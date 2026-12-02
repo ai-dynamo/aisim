@@ -1005,6 +1005,7 @@ pub(crate) mod tests {
                 name: "context_host_launch".into(),
                 tp_size: 4,
                 moe_ep_size: 4,
+                cuda_graph_backend_prefill: Some(crate::PrefillCudaGraphBackend::Disabled),
             }),
             OpSpec::Qwen38MtpGraph(crate::operators::qwen38::Qwen38MtpGraphOp {
                 name: "draft_mtp_extend_glue".into(),
@@ -1099,6 +1100,7 @@ pub(crate) mod tests {
             linear_attention_decode_backend: None,
             linear_attention_verify_backend: None,
             linear_attention_replayssm_spec: false,
+            cuda_graph_backend_prefill: None,
             kv_block_size: Some(64),
             parallel: ParallelMapping {
                 tp_size: 8,
@@ -1433,6 +1435,52 @@ pub(crate) mod tests {
         assert_eq!(verify.linear_attention_verify_backend, None);
         assert!(!verify.linear_attention_replayssm_spec);
         assert_eq!(verify.linear_attention_prefill_backend, None);
+    }
+
+    #[test]
+    fn prefill_graph_backend_round_trips_in_engine_config_and_host_floor() {
+        // Schema 31 carries the engine-wide SGLang prefill graph backend on
+        // EngineConfig and the host floor's copy positionally; both wire forms
+        // keep each value and the unknown (`None`) distinct.
+        use crate::PrefillCudaGraphBackend;
+        for backend in PrefillCudaGraphBackend::ALL
+            .map(Some)
+            .into_iter()
+            .chain([None])
+        {
+            let mut config = sample_engine_config();
+            config.backend = crate::BackendKind::Sglang;
+            config.cuda_graph_backend_prefill = backend;
+            let floor = crate::operators::qwen38::Qwen38PrefillHostOp {
+                name: "context_host_launch".into(),
+                tp_size: 4,
+                moe_ep_size: 4,
+                cuda_graph_backend_prefill: backend,
+            };
+            let spec = EngineSpec::new(config, vec![OpSpec::Qwen38PrefillHost(floor)], vec![]);
+            let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
+            assert_eq!(decoded, spec);
+            let json: EngineSpec =
+                serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+            assert_eq!(json, spec);
+
+            // Pre-field JSON reads as unknown.
+            let mut value = serde_json::to_value(&spec).unwrap();
+            value["engine"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cuda_graph_backend_prefill");
+            value["context_ops"][0]["Qwen38PrefillHost"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cuda_graph_backend_prefill");
+            let legacy: EngineSpec = serde_json::from_value(value).unwrap();
+            assert_eq!(legacy.engine.cuda_graph_backend_prefill, None);
+            let OpSpec::Qwen38PrefillHost(floor) = &legacy.context_ops[0] else {
+                panic!("expected the prefill host floor");
+            };
+            assert_eq!(floor.cuda_graph_backend_prefill, None);
+        }
     }
 
     /// A version skew combined with an op-layout change must surface as a clear
