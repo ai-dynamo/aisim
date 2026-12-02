@@ -1008,3 +1008,30 @@ def test_public_session_never_answers_glm_from_a_borrowed_runtime(tmp_path, shar
         assert ("0.30.0" in str(error.value)) is shared_layer
     finally:
         _engine_handle_cache_clear()
+
+
+@pytest.mark.parametrize("path", MODEL_REVISIONS)
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_rtx_pro_6000_server_has_scalar_fp32_flops_for_glm53flash_sol(path, backend):
+    from aisim_core.sdk.perf_database import get_database_view
+
+    db = get_database_view("rtx_pro_6000_server", backend, "current", allow_missing_data=True, database_mode="SOL")
+    assert db.system_spec["gpu"]["fp32_flops"] == 116_951_040_000_000
+    config = ForwardPassPerfModelConfig(
+        model=path,
+        system="rtx_pro_6000_server",
+        backend=backend,
+        worker_type="aggregated",
+        tp=4,
+        moe_tp_size=4,
+        moe_ep_size=1,
+        database_mode="SOL",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        assert model.static_phase_latency(batch_size=4, input_tokens=1024, output_tokens=2, prefill=True) > 0
+        assert model.static_phase_latency(batch_size=4, input_tokens=1024, output_tokens=2, prefill=False) > 0
+    finally:
+        model.close()
