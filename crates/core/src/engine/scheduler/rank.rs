@@ -441,6 +441,11 @@ impl RankEngine for SchedulerRank {
                     .push_back((end_ms.max(context.now_ms) + processing_ms, outputs));
             }
         }
+        // That iteration also frees the requests the result finished. A pass
+        // in flight frees them at its own boundary instead.
+        if self.sglang_overlap.is_some() && !context.pass_in_flight {
+            self.core.release_idle_finishing();
+        }
         if effects.result != CoreCommandResult::Noop || suppressed_pending_output {
             self.apply_handoff_tracking_update(handoff_update);
         }
@@ -2101,6 +2106,29 @@ mod tests {
         let released = run_until_drained(&mut rank, 0.0);
         assert_eq!(token_times(&released, a), vec![104.0, 114.0]);
         assert_eq!(token_times(&released, b), vec![214.0, 224.0]);
+    }
+
+    #[test]
+    fn sglang_overlap_command_that_leaves_no_next_pass_frees_a_finishing_slot() {
+        // Max running 1: A finishes over 100..110 while B waits, so A holds
+        // the only slot. Cancelling B at 110 leaves no batch: the loop
+        // processes A's result at once, freeing the slot, so C, arriving
+        // later, prefills in the first pass.
+        let [a, b, c] = [1, 2, 3].map(|n| Uuid::from_u128(97_110 + n));
+        let mut rank = overlap_rank_with_slots(overlap(4.0, None, false), 1);
+        submit_at(&mut rank, a, 2, 0.0);
+        submit_at(&mut rank, b, 2, 0.0);
+        assert_eq!(overlap_pass(&mut rank, 0.0).0, 100.0);
+        let (end_ms, mut released) = overlap_pass(&mut rank, 100.0);
+        assert_eq!(end_ms, 110.0);
+        assert!(rank.is_ready(), "B waits");
+        cancel_at(&mut rank, b, 110.0, None);
+        assert!(!rank.is_ready());
+        released.extend(release_all(&mut rank));
+        assert_eq!(token_times(&released, a), vec![104.0, 114.0]);
+        submit_at(&mut rank, c, 2, 200.0);
+        rank.execute_pass(200.0).unwrap();
+        assert!(rank.core.prefill_in_pass(), "C prefills at once");
     }
 
     #[test]

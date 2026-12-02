@@ -795,16 +795,21 @@ impl SglangCore {
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
         self.last_boundary_ms = Some(now_ms);
-        // `hold_finishing_slots`: with no next batch to form, the loop's
-        // iteration without a batch processes the last result at once.
+        self.release_idle_finishing();
+        if self.kv_manager.complete_host_boundary(now_ms) {
+            self.batch_is_full = false;
+            self.bump_capacity_generation();
+        }
+    }
+
+    /// `hold_finishing_slots`: with no next batch to form, the loop's iteration
+    /// without a batch processes the last result at once and frees the
+    /// requests it finished.
+    pub(crate) fn release_idle_finishing(&mut self) {
         if !self.finishing.is_empty() && (!self.is_ready() || self.waiting_for_external_command()) {
             for request in std::mem::take(&mut self.finishing) {
                 self.complete_source(request, 0.0);
             }
-        }
-        if self.kv_manager.complete_host_boundary(now_ms) {
-            self.batch_is_full = false;
-            self.bump_capacity_generation();
         }
     }
 

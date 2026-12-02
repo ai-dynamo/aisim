@@ -374,6 +374,14 @@ impl EngineCore {
         }
     }
 
+    /// SGLang `overlap_output_release`: free finished requests once no next
+    /// batch will be formed.
+    pub(crate) fn release_idle_finishing(&mut self) {
+        if let Self::Sglang(core) = self {
+            core.release_idle_finishing();
+        }
+    }
+
     /// SGLang overlap loop: forget the last `count` output tokens of a
     /// request retracted before its previous result was processed.
     pub(crate) fn discard_retracted_output_tokens(&mut self, request_id: Uuid, count: usize) {
