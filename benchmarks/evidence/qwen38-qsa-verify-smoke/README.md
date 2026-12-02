@@ -41,7 +41,7 @@ Each point is one module build's verify call, as `_run_qsa_verify_point` times i
 
 - **Job:** Slurm job 6745023 on 2026-12-02, one H200 (driver 615.71.10). GPU time, declared (the job's notes; no
   Slurm record was kept): 332 s, 0.092 GPU-h, for the whole job, which also ran unrelated MoE and mHC nsys checks.
-  The verify steps, measured (the job script's step timestamps): 62 s (main run), 32 s (rule-0 rerun) and 34 s (the
+  The verify steps, declared (the job script's step timestamps): 62 s (main run), 32 s (rule-0 rerun) and 34 s (the
   same command under nsys, below), about 0.036 GPU-h.
 - **Image:** `lmsysorg/sglang:v0.5.23`, amd64 manifest `sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5`.
 - **Software:** SGLang 0.5.23, torch 2.14.1+cu130, FlashInfer 0.7.2.
