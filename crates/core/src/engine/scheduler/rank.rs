@@ -835,6 +835,9 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
                 match config.sglang.schedule_policy {
                     crate::engine::SglangSchedulePolicy::Fifo => "fifo",
                     crate::engine::SglangSchedulePolicy::Lpm => "lpm",
+                    crate::engine::SglangSchedulePolicy::ShortestPrefillFirst => {
+                        "shortest-prefill-first"
+                    }
                 }
                 .to_string(),
             ),

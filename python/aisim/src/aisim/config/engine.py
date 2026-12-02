@@ -277,6 +277,17 @@ class SchedulerPredictionConfig(StrictModel):
             "watermark is not modeled. Not modeled on a disaggregated decode worker."
         ),
     )
+    schedule_policy: Literal["fcfs", "shortest_prefill_first"] | None = Field(
+        default=None,
+        description=(
+            "SGLang only (--schedule-policy, SGLang default fcfs): the waiting-queue order. shortest_prefill_first "
+            "sorts the queue every pass by uncached prefill tokens (prompt and generated tokens minus the cached "
+            "prefix; duplicate short prefixes last, ties by first queue entry), caps a continuing chunk to leave "
+            "room for shorter waiting requests, and admits no second chunk while one is unfinished. Requires "
+            "kv_cache.prefix_caching; not modeled on a disaggregated decode worker. Unset or fcfs is first come, "
+            "first served."
+        ),
+    )
     overlap_output_release: SglangOverlapOutputReleaseConfig | None = Field(
         default=None,
         description=(
@@ -2037,6 +2048,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
             ("overlap_output_release", "sglang", None),
+            ("schedule_policy", "sglang", None),
             ("min_free_slots_delay", "sglang", None),
             ("prefill_max_requests", "sglang", None),
             ("prefill_delayer", "sglang", None),
@@ -2050,6 +2062,17 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.schedule_policy == "shortest_prefill_first":
+            if role == "decode":
+                raise ValueError(
+                    f"workers.{role}.scheduler.schedule_policy=shortest_prefill_first is not modeled on a "
+                    "disaggregated decode worker"
+                )
+            # SGLang refuses the policy without a radix cache (schedule_policy.py:333-335).
+            if not worker.kv_cache.prefix_caching:
+                raise ValueError(
+                    f"workers.{role}.scheduler.schedule_policy=shortest_prefill_first requires kv_cache.prefix_caching"
+                )
         if worker.scheduler.scheduler_recv_interval != 1 and role == "decode":
             raise ValueError(
                 f"workers.{role}.scheduler.scheduler_recv_interval is not modeled on a disaggregated decode worker"

@@ -856,6 +856,49 @@ def test_prediction_sglang_prefill_delayer_requires_one_attention_dp_rank() -> N
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def test_prediction_sglang_schedule_policy_is_opt_in_and_round_trips() -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.schedule_policy is None
+
+    for policy in ("fcfs", "shortest_prefill_first"):
+        engine["workers"]["aggregated"] = {"scheduler": {"schedule_policy": policy}}
+        config = CorePredictionConfig.model_validate({"engine": engine})
+        scheduler = config.engine.workers.aggregated.scheduler
+        assert scheduler.schedule_policy == policy
+        reloaded = CorePredictionConfig.model_validate(config.model_dump(mode="json"))
+        assert reloaded.engine.workers.aggregated.scheduler == scheduler
+
+
+@pytest.mark.parametrize("value", ["lpm", "shortest-prefill-first", "random"])
+def test_prediction_rejects_unknown_sglang_schedule_policy(value) -> None:
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"] = {"scheduler": {"schedule_policy": value}}
+    with pytest.raises(ValidationError, match="schedule_policy"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_prediction_sglang_shortest_prefill_first_needs_prefix_caching_and_a_prefill_role() -> None:
+    engine = _engine()
+    engine.update(backend="sglang", mode="disaggregated")
+    spf = {"schedule_policy": "shortest_prefill_first"}
+    engine["workers"] = {"prefill": {"scheduler": dict(spf)}, "decode": {}}
+    CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"]["decode"] = {"scheduler": dict(spf)}
+    with pytest.raises(ValidationError, match="shortest_prefill_first is not modeled on a disaggregated decode"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine["workers"] = {
+        "prefill": {"scheduler": dict(spf), "kv_cache": {"prefix_caching": False}},
+        "decode": {},
+    }
+    with pytest.raises(ValidationError, match="shortest_prefill_first requires kv_cache.prefix_caching"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
 def test_prediction_rejects_serial_selection_cost_with_sglang_host_loop() -> None:
     engine = _engine()
     engine["backend"] = "sglang"
@@ -901,6 +944,8 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("vllm", "prefill_delayer", {}, "sglang"),
         ("vllm", "overlap_output_release", {}, "sglang"),
         ("trtllm", "overlap_output_release", {"result_processing_ms": 5.0}, "sglang"),
+        ("vllm", "schedule_policy", "shortest_prefill_first", "sglang"),
+        ("trtllm", "schedule_policy", "fcfs", "sglang"),
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
