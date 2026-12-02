@@ -250,6 +250,12 @@ Sweeper fills in when you set none, does not. Name the source with
 default root. A literal `default` (the default operation data) and explicit custom `systems_paths` retain their
 precedence over the environment variable.
 
+The compiled timing model of a prediction (`timing_model.config.systems_paths` in the replay specification)
+records the roots as you wrote them when a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or
+`aisim init`. Unset roots become `[]` (or the `AICONFIGURATOR_SYSTEMS_PATH` root) and a literal `default` stays
+`default`, so construction resolves them against the pinned dataset. Without a pin, the roots are expanded to
+directories when the prediction is compiled, as before.
+
 An `op-latency` pin composes all matching operation families with the packaged system specs and support
 files into one systems root. That root replaces `systems_paths` for construction: a missing operation
 table fails instead of falling through to packaged or user-supplied operation tables. Packaged
