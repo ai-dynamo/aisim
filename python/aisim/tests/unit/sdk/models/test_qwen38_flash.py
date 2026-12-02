@@ -440,7 +440,7 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             assert latency["draft_mtp_extend_glue"] == pytest.approx(extend_ms)
             assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_ms)
             # One target-verify graph replay per verify forward: measured at nextn 3 only.
-            verify_ms = 291.3e-3 if nextn == 3 and database_mode != "SOL" else 0.0
+            verify_ms = 253.7e-3 if nextn == 3 and database_mode != "SOL" else 0.0
             assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
     finally:
         estimator.close()
@@ -448,13 +448,13 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
 
 def test_composed_mixed_step_prices_the_verify_graph_once(checkpoint):
     """The agg estimator's composed step with decode requests runs one target verify,
-    so it prices the verify graph term once (B200 TP1, nextn 3: 291.3 us per replay)
+    so it prices the verify graph term once (B200 TP1, nextn 3: 253.7 us per replay)
     beside the draft extend's (67.7 us) and draft decode graph's (94.9 us); a
     prefill-only composed step prices none of them."""
     model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT), tp=1, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
     graphs = {
-        "generation_verify_graph": 291.3e-3,
+        "generation_verify_graph": 253.7e-3,
         "draft_mtp_extend_glue": 67.7e-3,
         "draft_mtp_decode_glue": 94.9e-3,
     }

@@ -37,7 +37,9 @@ GB300 TP4/EP4 has no capture: SGLang under nsys hangs at the capture-range start
   (embedding, two pre-fusion norms and the shared merge at 3 us each, two decodes per graph at nextn 3), and per verify
   the estimator's verify `other` ops: B200 TP1 148.9, B200 TP2 149.0, GB300 TP1 148.2, B300 TP1 154.1, B300 TP4 147.7,
   H200 TP2 and TP4 156.3 us. B300 TP4/EP4 uses its batch-1 MTP passes (rank skew under nsys inflates the rest); every
-  other cell uses all its batches. `rollup.txt` reproduces every constant in `qwen38.rs`.
+  other cell uses all its batches. The verify constant also leaves out the idle between adjacent mHC kernels (see
+  [mHC same-block idle](#mhc-same-block-idle)), per pass before the median. `rollup.txt` reproduces every constant in
+  `qwen38.rs`: the MTP terms in the `term us` column, the verify terms in the last column.
 
 ## Idle inside module blocks
 
@@ -52,11 +54,37 @@ bound on that overlap (two adjacent mHC kernels may belong to different sites):
 | Draft extend, us | 1.8 | 2.5 | 2.3 | 6.9 | 3.3 | 13.7 | 14.1 |
 | Draft decode graph, us | 3.6 | 3.7 | 3.2 | 3.3 | 2.1 | 15.1 | 12.7 |
 | Verify, us | 61.7 | 61.8 | 54.9 | 135.2 | 62.5 | 510.0 | 541.5 |
-| Verify term, us | 291.3 | 290.3 | 267.1 | 453.8 | 258.9 | 926.9 | 1008.2 |
+| Verify term with all idle, us | 291.3 | 290.3 | 267.1 | 453.8 | 258.9 | 926.9 | 1008.2 |
+| Verify term without mHC same-block idle (`qwen38.rs`), us | 253.7 | 251.8 | 235.8 | 318.6 | 221.4 | 624.6 | 705.8 |
 
 In the MTP graphs the bound is 2-15 us per replay. In the verify graph it is 20-30 % of the Blackwell term and 55 % of
 the H200 term, mostly mHC (H200 300-365 us per verify) and MoE (H200 155-190 us). Gaps between GDN kernels
 (conv1d, recurrence, gated RMSNorm) are between separately timed ops and are not part of the bound.
+
+## mHC same-block idle
+
+Whether a module row repeats that idle was checked on the collector's own rows (H200, Slurm job 6745023, SGLang
+v0.5.23): `mhc-rows/rowgap.py` reads each collector graph replay under nsys and gives, per module call, the kernel sum K;
+R is the plain row timed without nsys. Result table: `mhc-rows/collector-row-gaps-result.md`.
+
+| Module | R plain, us | K nsys, us | R - K, us | Serving same-block gaps (H200 TP2 verify) | Repeated |
+| --- | --- | --- | --- | --- | --- |
+| MoE fp8_block zipf, 32 tokens, EP2 (15 kernels) | 148.5 | 149.6 | -1.1 | about 3.5 us per layer | no: no internal idle, kernels overlap (PDL) |
+| mHC mix (6 kernels) | 15.9 | 13.8 | 2.1 | | |
+| mHC combine (2 kernels) | 5.3 | 3.9 | 1.4 | | |
+| mHC per site (mix + combine) | | | 3.5 | about 3.7 us per site | yes |
+| QSA verify, batch 8 (17 kernels, two streams) | 208.0 | 223.5 | < 0 | about 3.9 us per layer | not informative: the streams overlap |
+
+Only the mHC family is removed: the verify constants leave out `idle_same:mhc>mhc` per pass (`idle/`), giving the last
+column of `rollup.txt`. Per batch the B200 TP1 term is then 247-274 us at batches 3-9, which removes the former step at
+batches 7-9 (407-430 us with all idle). The Blackwell cells rest on the H200 row premise (R - K of about 3.5 us per
+site); the Blackwell mHC rows were not measured that way.
+
+**Tracer check.** The terms stay on nsys. A B200 TP1 CUPTI recapture (job 3122874) against the nsys capture (job
+3100201), per-family exclusive medians per batch by `tracer/tracer_bs.py` (`tracer/cupti_bs.json`,
+`tracer/nsys3100201_bs.json`): at verify batches 2 and 3 the two tracers split kernel and idle time differently, CUPTI
+reporting 95-97 us less idle per verify (94-96 against 191 us) and correspondingly more kernel time, mostly mHC, while
+the windows agree within 0.9-1.2 %. A term built on one tracer's idle cannot be mixed with the other's.
 
 ## Seed-7 effect of the verify term (held out)
 
@@ -76,8 +104,9 @@ the H200 term, mostly mHC (H200 300-365 us per verify) and MoE (H200 155-190 us)
 
 The term was added because the verify graph's framework kernels and idle are real and unpriced elsewhere: without it
 H200 is 5.5-6.1 % under. Blackwell verify is over-priced with it mainly because the GDN `in_proj_ba` projection is priced
-as its own GEMM while SGLang fuses it into `in_proj_qkvz` (153-214 us per verify); that and the inside-block bound are
-open, measured separately before either changes the constants.
+as its own GEMM while SGLang fuses it into `in_proj_qkvz` (153-214 us per verify). That table predates both changes:
+the fused projection is now priced as one GEMM up to 1024 tokens, and the verify constants leave out the mHC same-block
+idle; `term_whatif.py` keeps the previous term values.
 
 ## Files
 
@@ -86,7 +115,9 @@ open, measured separately before either changes the constants.
 | `d1/nsys_steps.py`, `d1/d1_families.py`, `d1/d1_analyze.py` | Pass reader, family classifier, per-family analysis |
 | `mtp_constants.py`, `mtp/<point>.{json,txt}` | MTP graph sub-families and idle per batch |
 | `verify_constants.py`, `verify/<point>.{json,txt}` | Target-verify graph sub-families and idle per batch |
-| `rollup.py`, `rollup.txt` | Constants and the inside-block idle bound per cell |
+| `rollup.py`, `rollup.txt` | Constants, the inside-block idle bound and the verify term without mHC same-block idle per cell |
+| `mhc-rows/rowgap.py`, `mhc-rows/collector-row-gaps-result.md` | Collector-row kernel sum against the plain row, H200 |
+| `tracer/tracer_bs.py`, `tracer/cupti_bs.json`, `tracer/nsys3100201_bs.json` | B200 TP1 CUPTI against nsys per batch |
 | `graph_idle_split.py`, `idle/<point>.{json,txt}` | Idle split by neighbouring kernel families, largest gap kinds per batch |
 | `term_whatif.py`, `term_whatif.txt` | Seed-7 verify with and without the term |
 

@@ -139,13 +139,22 @@ The **target-verify CUDA graph** has the same kind of term, once per verify
 forward (`generation_verify_graph`): the exclusive time of the framework
 kernels outside the module families (GEMM, MoE, GDN, mHC, QSA and PLE,
 communication) plus the idle time inside the graph window, minus the model's
-own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
-from the same captures. It is nearly flat in batch within each measured range.
-On SGLang 0.5.23 at `nextn` 3 only; elsewhere the verify forward has no such
-term. The GDN gated RMSNorm is a GDN kernel, so the term leaves it out. Part
-of the idle lies between kernels of one MoE, mHC or QSA block, which the
-module rows may already time: at most 55-135 us per verify on Blackwell and
-510-540 us on H200. The derivation, the per-batch medians and that bound are in
+own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell)
+and minus the idle between adjacent mHC kernels, from the same captures. It is
+nearly flat in batch within each measured range. On SGLang 0.5.23 at `nextn` 3
+only; elsewhere the verify forward has no such term. The GDN gated RMSNorm is a
+GDN kernel, so the term leaves it out.
+
+The mHC gaps are left out because the mHC rows already time them. The collector
+times module rows as CUDA-graph replays with CUDA events: on H200 an mHC site's
+mix and combine rows hold about 3.5 us beyond their kernels' sum, while
+serving's nsys gaps between adjacent mHC kernels are about 3.7 us per site. A
+MoE row holds no internal idle (its kernels overlap) and the two-stream QSA row
+gives no reading, so their gaps stay in the term. The Blackwell cells rest on
+the H200 row measurement; their own mHC rows were not measured that way.
+Leaving the mHC gaps out also removes the former B200 TP1 step at batches 7-9:
+per batch the term is now 247-274 us at batches 3-9. The derivation, the
+per-batch medians, the row check and a CUPTI-versus-nsys tracer check are in
 [`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
 The agg estimator's composed mixed steps price the verify graph term and the
 two draft graph terms once per step that has decode requests, with the decode
@@ -153,14 +162,14 @@ work; a prefill-only composed step prices none of them.
 
 | System | TP | Verify graph (us per replay) | Batch range |
 | --- | --- | --- | --- |
-| `b200_sxm` | 1 | 291.3 | 3-9 (407-430 at 7-9 in one capture; open) |
-| `b200_sxm` | 2 | 290.3 | 2-4 |
-| `b300_sxm` | 1 | 453.8 | 9-12 |
-| `b300_sxm` | 4 | 258.9 | 1 |
-| `gb300` | 1 | 267.1 | 2 |
-| `gb300` | 4 | 267.1 | unmeasured: the GB300 TP1 value |
-| `h200_sxm` | 2 | 926.9 | 7-14 |
-| `h200_sxm` | 4 | 1008.2 | 7-10 |
+| `b200_sxm` | 1 | 253.7 | 3-9 |
+| `b200_sxm` | 2 | 251.8 | 2-4 |
+| `b300_sxm` | 1 | 318.6 | 9-12 |
+| `b300_sxm` | 4 | 221.4 | 1 |
+| `gb300` | 1 | 235.8 | 2 |
+| `gb300` | 4 | 235.8 | unmeasured: the GB300 TP1 value |
+| `h200_sxm` | 2 | 624.6 | 7-14 |
+| `h200_sxm` | 4 | 705.8 | 7-10 |
 
 ### MoE routing of the verify forward
 

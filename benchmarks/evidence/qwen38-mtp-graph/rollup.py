@@ -7,6 +7,8 @@ term = pass-weighted median over the cell's batches of (median other + median id
 family `other` in that forward: 12 us per draft extend and 24 us per draft decode graph (embedding, two pre-fusion
 norms and the shared merge at 3 us each, per forward; two decodes per graph at nextn 3), and the estimator's verify
 `other` ops (model_other, per cell) per verify. TP>1 MTP cells use batch-1 passes where they exist (B300 TP4/EP4).
+The verify constant in qwen38.rs also leaves out the idle between adjacent mHC kernels (idle_same:mhc>mhc), which the
+mHC collector rows already time (README, "mHC same-block idle"): last column, per pass before the median.
 Usage: rollup.py MTP_DIR VERIFY_DIR IDLE_DIR"""
 import json, sys
 from pathlib import Path
@@ -22,18 +24,21 @@ def wmedian(items):
         c += w
         if c >= half: return v
 def term(d, label, own, idle_d=None, bs_only=None):
-    rows, inside = [], []
+    rows, inside, no_mhc = [], [], []
     for k, v in d.items():
         lab, bs = k.split("|")
         if lab != label or v["kept"] < 5 or (bs_only and int(bs) != bs_only): continue
         rows.append((v["other"] + v["idle"] - own, v["kept"]))
         if idle_d and k in idle_d:
             iv = idle_d[k]; inside.append((sum(g for n, g in iv["top_gaps_us"].items() if n.split(":", 1)[1] in MODULE_ROWS), v["kept"]))
-    return wmedian(rows), (wmedian(inside) if inside else None), sorted({int(k.split("|")[1]) for k in d if k.startswith(label + "|") and d[k]["kept"] >= 5})
-print("| system | tp | graph | batches | term us | idle inside MoE/mHC/QSA blocks (upper bound) |\n|---|---|---|---|---|---|")
+            no_mhc.append((rows[-1][0] - iv["top_gaps_us"].get("idle_same:mhc>mhc", 0.0), v["kept"]))
+    bss = sorted({int(k.split("|")[1]) for k in d if k.startswith(label + "|") and d[k]["kept"] >= 5})
+    return wmedian(rows), (wmedian(inside) if inside else None), bss, (wmedian(no_mhc) if no_mhc else None)
+print("| system | tp | graph | batches | term us | idle inside MoE/mHC/QSA blocks (upper bound) | verify term without mHC same-block idle us |\n|---|---|---|---|---|---|---|")
 for p, (sys_, tp) in CELLS.items():
     m = json.load(open(mtp / f"{p}.json")); v = json.load(open(ver / f"{p}.json")); i = json.load(open(idl / f"{p}.json"))
     one = 1 if p == "447141" else None
     for label, d, own in (("draft_extend", m, OWN["draft_extend"]), ("draft", m, OWN["draft"]), ("verify", v, MODEL_OTHER[p])):
-        t, ins, bss = term(d, label, own, i, one if label != "verify" else None)
-        print(f"| {sys_} | {tp} | {label} | {bss[0] if one is None or label == 'verify' else 1}-{bss[-1] if one is None or label == 'verify' else 1} | {t:.1f} | {ins:.1f} |")
+        t, ins, bss, no_mhc = term(d, label, own, i, one if label != "verify" else None)
+        col = f"{no_mhc:.2f}" if label == "verify" else ""
+        print(f"| {sys_} | {tp} | {label} | {bss[0] if one is None or label == 'verify' else 1}-{bss[-1] if one is None or label == 'verify' else 1} | {t:.1f} | {ins:.1f} | {col} |")
