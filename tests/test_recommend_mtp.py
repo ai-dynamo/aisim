@@ -133,6 +133,15 @@ def test_explicit_state_capacity_reserves_working_and_speculative_pages(depths, 
     assert resolver("vllm", "aggregated", ParallelShape(tp=8, dp=1, moe_tp=8, moe_ep=1)) == expected_tokens
 
 
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+@pytest.mark.parametrize("backend", ["sglang", {"choices": ["vllm", "sglang"]}])
+def test_state_cache_mtp_search_rejects_unsupported_backend_before_sampling(mode, backend):
+    raw = _kimi_recommendation(mode=mode).model_dump(mode="json")
+    raw["engine"].update(backend=backend, backend_version=None)
+    with pytest.raises(ValidationError, match="state_cache requires backend=vllm"):
+        CoreRecommendationConfig.model_validate(raw)
+
+
 def test_depth_curve_is_conditional_and_excludes_bonus():
     sweep = MtpDepthSearch(kind="mtp", depth={"choices": [0, 1, 3]}, acceptance_rates=[0.5, 0.5, 0.25])
     assert sweep.at_depth(0) is None

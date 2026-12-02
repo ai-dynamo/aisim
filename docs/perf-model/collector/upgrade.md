@@ -193,6 +193,18 @@ Each campaign YAML shard may select its checkpoint and optional long-context cov
 Use these declared fields instead of an `AISIM_MODEL_FILTER` environment
 variable. The exact collector arguments are retained in `campaign.jsonl`.
 
+Native K3.1 campaigns also record `native-shard-plan.json` in each shard's
+output directory. Completion is reusable only for the same backend, SM, model,
+case filter (including its TP selection), and long-context setting. A changed
+plan or a completed publication without this identity requires a new output
+directory; `DONE` alone cannot attest the requested work.
+
+Native per-case receipts can follow their output/checkpoint mount into Docker.
+Common Parquet and sidecar transaction journals contain absolute paths. The
+campaign refuses to launch recovery under `/out` when those paths name another
+namespace. Resume `collector/collect.py` with the journal's original output and
+checkpoint roots, then rerun the campaign. Preserve the journal for that recovery.
+
 ## 6. Classify failures before changing code
 
 Record the exact case, exception, runtime state, and selected framework path.

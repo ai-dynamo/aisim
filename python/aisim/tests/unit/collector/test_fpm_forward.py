@@ -2032,6 +2032,14 @@ def test_render_keeps_the_decoder_geometry_of_a_registered_wrapper_whose_decoder
     path.write_text(json.dumps(_packaged_config("moonshotai--Kimi-K3")))
     parsed = load_model_config(str(path)).parsed_payload()
     assert (parsed["architecture"], parsed["layers"], parsed["hidden_size"]) == ("KimiLinearForCausalLM", 93, 7168)
+    assert parsed["raw_config"]["architectures"] == ["KimiLinearForCausalLM"]
+    assert parsed["raw_config"]["linear_attn_config"]
+    # Rendering dimensions do not qualify a scalar allocator for its separate
+    # token/state pools. Keep that allocation refusal intact.
+    from aisim.sdk.memory import NaiveKVCacheEstimator
+
+    with pytest.raises(ValueError, match="token and recurrent-state pools"):
+        NaiveKVCacheEstimator.from_hf_config(parsed["raw_config"], tp_size=1, pp_size=1)
 
 
 def _detected_layout_plan(tmp_path, monkeypatch, generator_overrides):

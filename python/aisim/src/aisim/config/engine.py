@@ -159,6 +159,7 @@ class PassLaunchConfig(StrictModel):
 
 
 class SchedulerPredictionConfig(StrictModel):
+    chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
     max_sequences: PositiveInt = 256
     scheduler_select_time_ms: NonNegativeFloat = Field(
@@ -1145,6 +1146,15 @@ class EstimatorPolicyConfig(StrictModel):
     fmha_quant_mode: str | None = None
     comm_quant_mode: str | None = None
 
+    @model_serializer(mode="wrap")
+    def _preserve_omitted_eplb(self, handler: Any):
+        payload = handler(self)
+        # A snapshot may supply True. Keep omission distinct from authored
+        # False across saved configuration round trips.
+        if "enable_eplb" not in self.model_fields_set:
+            payload.pop("enable_eplb", None)
+        return payload
+
     @model_validator(mode="after")
     def _validate_engine_controls(self):
         if self.nextn and self.nextn_accepted is None:
@@ -1447,8 +1457,16 @@ class PrefillIntervalSearch(StrictModel):
 
 
 class SchedulerRecommendationConfig(PrefillIntervalSearch):
+    chunked_prefill_size: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_batched_tokens: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
     max_sequences: PositiveInt | Choices[PositiveInt] | IntegerRange | None = None
+
+    @field_validator("chunked_prefill_size")
+    @classmethod
+    def _positive_chunk_range(cls, value):
+        if isinstance(value, IntegerRange) and value.range.min <= 0:
+            raise ValueError("chunked_prefill_size range must be positive")
+        return value
 
 
 class KvCapacityRecommendationConfig(StrictModel):
@@ -1645,6 +1663,8 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
                     raise ValueError(f"{field} search requires an aggregated {backend} worker")
             cache = worker.kv_cache
             if cache.state_cache is not None:
+                if backends != {"vllm"} or not modes <= {"aggregated", "disaggregated"}:
+                    raise ValueError("state_cache requires backend=vllm and mode=aggregated or disaggregated")
                 if not isinstance(self.speculation, MtpDepthSearch):
                     raise ValueError("state_cache currently supports prediction only or an MTP depth search")
                 if cache.state_cache.num_speculative_states is not None:
@@ -1653,6 +1673,12 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
                 raise ValueError("prefix_match_unit recommendation requires state_cache")
         _validate_recommendation_host_offload(self)
         _validate_recommendation_host(self, modes=modes, backends=backends)
+        for role in ("aggregated", "prefill", "decode"):
+            worker = getattr(self.workers, role)
+            if worker is None or is_afd_worker(worker):
+                continue
+            if worker.scheduler.chunked_prefill_size is not None and backends != {"sglang"}:
+                raise ValueError(f"workers.{role}.scheduler.chunked_prefill_size requires backend=sglang")
         _validate_speculation(self, modes=modes, backends=backends)
         _validate_backend_block_sizes(backends=backends, modes=modes, workers=self.workers)
         _validate_decode_radix_cache(
@@ -1960,6 +1986,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
         for field, backend, default in (
             ("prefill_schedule_interval", "vllm", 1),
             ("prefill_decode_interval", "sglang", 0),
+            ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),

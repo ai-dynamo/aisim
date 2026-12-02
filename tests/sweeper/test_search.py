@@ -323,6 +323,11 @@ def test_min_gpus_default_sampler_finds_smallest_qualifying_shape(monkeypatch, a
     # trial revisits knob settings at 1 GPU, unless it was already queued.
     if batch_size == 1:
         assert {candidate.used_gpus for candidate in result.candidates} == {1}
+    else:
+        assert len(result.candidates) == 2
+        assert all(candidate.used_gpus <= 2 for candidate in result.candidates)
+        if backend in {"vllm", "sglang"}:
+            assert any(candidate.config["attention_dp"] == 1 for candidate in result.candidates)
 
 
 def test_pinned_backend_version_bypasses_latest_resolution(monkeypatch):
@@ -605,7 +610,8 @@ def test_resource_aware_candidates_are_checkpointed_then_reported_in_suggestion_
 def test_checkpoints_omit_runner_metadata_that_grows_with_the_trace(monkeypatch, tmp_path):
     branch = _branch(_pc())
     _stub(monkeypatch, branch)
-    snapshots = ["x" * 2**21]  # agentic snapshots outgrow the 1 MiB event cap on long traces
+    # Checkpoints omit runner metadata regardless of its size.
+    snapshots = ["x" * 2**21]
 
     class AgenticRunner(_FakeRunner):
         def run(self, spec):

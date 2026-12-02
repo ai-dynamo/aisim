@@ -116,6 +116,30 @@ def test_mtp_depth_and_interval_are_independent_on_dp2(config):
     assert sorted(pairs) == [(0, 1), (0, 4), (1, 1), (1, 4)]
 
 
+def test_sglang_chunk_size_and_interval_survive_combined_search(config):
+    config["engine"].update(backend="sglang", backend_version="0.5.23")
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["parallelism"] = {
+        "preset": [{"replicas": 1, "tensor": 1, "pipeline": 1, "attention_data": 2, "moe_tensor": 1, "moe_expert": 2}]
+    }
+    del worker["scheduler"]["prefill_schedule_interval"]
+    worker["scheduler"].update(chunked_prefill_size={"choices": [32, 64]}, max_batched_tokens=128)
+    config["optimizer"]["max_trials"] = 4
+    factory = EngineReplayRunnerFactory(determinism="canonical_v1")
+    result = run_recommendation(
+        CoreRecommendationConfig.model_validate(config), stack="engine", runner_factory=factory, show_progress=False
+    )
+    pairs = []
+    for candidate in result.candidates:
+        assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+        saved = CorePredictionConfig.model_validate(candidate.prediction_config)
+        scheduler = saved.engine.workers.aggregated.scheduler
+        pairs.append((scheduler.chunked_prefill_size, scheduler.prefill_decode_interval))
+        direct = run_prediction(saved, stack="engine", runner_factory=factory)
+        assert direct.summary["output_throughput_tok_s"] == candidate.metrics["output_throughput_tok_s"]
+    assert sorted(pairs) == [(32, 0), (32, 4), (64, 0), (64, 4)]
+
+
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_interval_domain_rejects_disaggregated_worker(config, role):
     engine = config["engine"]
