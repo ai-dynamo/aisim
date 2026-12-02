@@ -203,3 +203,41 @@ Three things remain separate from that coverage:
 
 The [self-service guide](../fpm-self-service/implementation.md) owns campaign,
 transport, validation and publication steps.
+
+## Known limits
+
+These are interim-model gaps measured on H200 (TP1–TP4) in #1073's held-out
+step captures with MTP on and carried here as known limits, not regressions:
+replay does not model them yet. #1073 already implements all six for SGLang
+(step-validated); the verify-shape, draft-QSA and MoE-routing items carry over
+to the vLLM port.
+
+- **Fused input projections.** SGLang fuses `in_proj_qkvz` and `in_proj_ba` into
+  one BF16 GEMM when both are unquantized and tokens ≤ 1024; the graph prices
+  `ba` separately, which added about 153–214 µs per verify pass (36
+  launch-floor GEMMs) in the captures, and the share grows with TP.
+- **Verify shape.** Verify is priced as decode rows × the speculative factor.
+  That misses the GDN multi-token verify kernel (decode rows put H200 TP2 GDN
+  at about 4.6 ms vs 0.9 ms measured per verify) and the QSA indexer's switch
+  from 256 to 16 CTAs per row at 33 rows (H200) / 37 rows (B200/B300), where
+  serving steps about 4.4× and decode rows about 1.4×.
+- **MTP draft QSA.** The draft reuses the target's token selection and skips
+  the indexer, so pricing its QSA from target generation rows over-prices it
+  about 2× in the captures (B200 TP1: 139 µs priced vs 80 µs measured per
+  draft pass).
+- **Hyper-connection blocks.** These are priced as synthetic GEMMs and
+  elementwise ops. SGLang runs dedicated mHC mix/combine kernels whose count
+  changes with token count (3 → 6 mix kernels at 28 tokens on B200); a measured
+  module row tracks serving better, though even module rows run −20..−30 % on
+  H200 in that data.
+- **MTP MoE routing.** The MoE rows use the default routing distribution. With
+  MTP, a request's verify tokens pick correlated experts: at 32 verify tokens
+  serving touched about 72 distinct local experts vs 99 under `power_law_1.2`,
+  and the power-law row read 173 µs per layer vs about 145 µs measured (H200
+  EP2). #1073 collects verify MoE with a zipf(1.04) distribution fitted to
+  serving routing.
+- **Eager prefill host floor.** SGLang's eager (breakable-graph) prefill
+  launches about 2000 kernels per forward at about 25 µs host cost per launch
+  on H200, a CPU floor the op sum does not model. Adding it took #1073's
+  held-out prefill error from 14.2 % to 6.2 % (mean of 8 cells) and is
+  consistent with the TTFT gap in the C5 serving capture.
