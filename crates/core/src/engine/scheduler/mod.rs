@@ -319,7 +319,10 @@ pub struct EnginePassResult {
     pub(crate) kv_events: Vec<KvEvent>,
     /// Forward pass metrics snapshot for this iteration.
     pub(crate) fpm: Option<ForwardPassSnapshot>,
-    pub(crate) decode_acceptance: DecodeAcceptance,
+    /// Tokens the pass's decode accepted and the request-forwards behind
+    /// them; a plain decode accepts one token per request. The replay
+    /// averages these into `avg_accept_length` and skips a pass with none.
+    pub decode_acceptance: DecodeAcceptance,
     /// vLLM `launch`: when the engine loop returns the previous pass's
     /// outputs, after launching this pass. `None` when the previous pass's
     /// outputs left at its end.

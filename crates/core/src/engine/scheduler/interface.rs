@@ -211,6 +211,13 @@ pub trait Scheduler: Send + Sync {
     fn per_rank_host_cache_metrics(&self) -> Option<HostCacheMetrics> {
         None
     }
+
+    /// The tokens and requests this rank holds as a P/D decode rank, for
+    /// placement by load (`load_balance_method: total_tokens`). That
+    /// placement fails on a rank that reports none.
+    fn decode_load(&self) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 /// vLLM's DP prefill balancing: whether step `wave_step` of an attention-DP

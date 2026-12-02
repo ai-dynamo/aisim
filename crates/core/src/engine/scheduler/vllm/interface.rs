@@ -104,4 +104,8 @@ impl Scheduler for VllmCore {
     fn per_rank_host_cache_metrics(&self) -> Option<HostCacheMetrics> {
         VllmCore::per_rank_host_cache_metrics(self)
     }
+
+    fn decode_load(&self) -> Option<(usize, usize)> {
+        None
+    }
 }

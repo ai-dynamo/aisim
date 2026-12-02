@@ -86,6 +86,10 @@ requests left queued. This also applies to self-priced passes that return idle
 barrier wait; these statistics do not set the pass's price or end time. Replay
 publishes them at pass completion for telemetry and scaling policies. Omitting
 the snapshot retains the default zero-valued statistics.
+Set the result's `decode_acceptance` on a pass that decodes: the tokens it
+accepted and the request-forwards behind them, one token per request for a
+plain decode. The replay averages these into `avg_accept_length`, which stays
+empty when no pass reports any.
 
 For a supplied scheduler, a self-priced forward spans from the `now_ms`
 passed to `schedule` through the result's `end_ms`. Replay uses this duration
@@ -98,7 +102,9 @@ their end through `next_internal_deadline_ms` and advances them in
 `process_internal_work`. The replay asks every rank with a custom scheduler for
 that deadline at each timestamp, whether or not the scheduler ever has one.
 P/D handoff commands reach `apply_handoff_command`, whose default rejects
-them. Only aggregated replay has been run with a supplied scheduler so far;
+them. A decode rank placed by load (`load_balance_method: total_tokens`)
+reports its tokens and requests through `decode_load`; that placement fails
+on a scheduler that keeps the default. Only aggregated replay has been run with a supplied scheduler so far;
 P/D with one is not yet verified.
 [`scheduler_interface.rs`](../../crates/core/tests/scheduler_interface.rs) holds
 a complete FIFO example.

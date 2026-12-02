@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use aisim_core::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, SchedulerCommand};
 use aisim_core::engine::{
-    AdmissionEvent, Command, DecodeWork, EngineConfig, EngineFactory, EnginePassResult,
-    ForwardPassMetrics, IterationMs, MockerMetrics, OutputSignal, PassLaunchConfig, PrefillTotals,
-    PrefillWork, RankWork, Request, Scheduler, SchedulerCommandEffects, SchedulerCommandResult,
-    SchedulerRequest, TimingEvidenceSummary, TimingModel, TimingModelConfig,
+    AdmissionEvent, Command, DecodeAcceptance, DecodeWork, EngineConfig, EngineFactory,
+    EnginePassResult, ForwardPassMetrics, IterationMs, MockerMetrics, OutputSignal,
+    PassLaunchConfig, PrefillTotals, PrefillWork, RankWork, Request, Scheduler,
+    SchedulerCommandEffects, SchedulerCommandResult, SchedulerRequest, TimingEvidenceSummary,
+    TimingModel, TimingModelConfig,
 };
 use aisim_core::replay::{
     ProviderSpec, ReplayAdapters, ReplayEngineConfig, ReplayEngineFactory, ReplayRequest,
@@ -191,6 +192,12 @@ impl Scheduler for Fifo {
         );
         pass.committed_requests.push(uuid);
         pass.set_forward_pass_metrics(metrics);
+        if !newly_admitted {
+            pass.decode_acceptance = DecodeAcceptance {
+                accepted_tokens: 1,
+                forwards: 1,
+            };
+        }
         if newly_admitted {
             pass.admissions.push(AdmissionEvent {
                 uuid,
@@ -203,6 +210,11 @@ impl Scheduler for Fifo {
 
     fn is_drained(&self) -> bool {
         self.queue.is_empty()
+    }
+
+    fn decode_load(&self) -> Option<(usize, usize)> {
+        let tokens = self.queue.iter().map(|r| r.input_tokens + r.emitted).sum();
+        Some((tokens, self.queue.len()))
     }
 }
 
@@ -374,7 +386,7 @@ fn a_pass_completes_with_the_statistics_the_scheduler_reports() {
         cache_salt: None,
         request_id: Uuid::from_u128(1),
         tokens: vec![1; 4],
-        max_output_tokens: 1,
+        max_output_tokens: 2,
         output_token_ids: None,
         session_id: None,
         images: Vec::new(),
@@ -407,6 +419,32 @@ fn a_pass_completes_with_the_statistics_the_scheduler_reports() {
         ),
         (1, 4, 2.0)
     );
+    // The prefill pass accepted no decode token; the decode pass reports one.
+    assert_eq!(
+        completed.effects.by_rank[0].effects.decode_acceptance,
+        DecodeAcceptance::default()
+    );
+    let started = engine.execute_pass(started.end_ms).unwrap().unwrap();
+    let completed = engine
+        .complete_pass(started.pass_id, started.end_ms)
+        .unwrap();
+    assert_eq!(
+        completed.effects.by_rank[0].effects.decode_acceptance,
+        DecodeAcceptance {
+            accepted_tokens: 1,
+            forwards: 1
+        }
+    );
+}
+
+#[test]
+fn a_rank_reports_the_decode_load_of_its_scheduler() {
+    let rank = EngineFactory::new(engine_config())
+        .unwrap()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false))
+        .build_rank(EngineIdentity::new(0).rank(0, NonZeroU32::MIN))
+        .unwrap();
+    assert_eq!(rank.decode_load(), Some((0, 0)));
 }
 
 #[test]

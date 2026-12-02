@@ -365,7 +365,7 @@ where
             .ranks()
             .nth(owner.dp_rank as usize)
             .and_then(|rank| rank.decode_load())
-            .context("decode load snapshots require a live SGLang rank")
+            .context("decode load snapshots require a rank whose scheduler reports its load")
     }
 
     fn scheduler_owner(&self, scheduler_id: usize) -> Result<SchedulerOwner> {

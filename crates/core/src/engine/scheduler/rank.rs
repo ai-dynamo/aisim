@@ -138,10 +138,13 @@ impl SchedulerRank {
         self.core.set_host_offload_observer(observer);
     }
 
-    pub(crate) fn decode_load(&self) -> Option<(usize, usize)> {
+    /// The tokens and requests the rank holds as a P/D decode rank, when its
+    /// scheduler reports them.
+    pub fn decode_load(&self) -> Option<(usize, usize)> {
         match &self.core {
             EngineCore::Sglang(core) => Some(core.decode_load()),
-            EngineCore::Vllm(_) | EngineCore::Custom(_) => None,
+            EngineCore::Custom(scheduler) => scheduler.decode_load(),
+            EngineCore::Vllm(_) => None,
         }
     }
 
