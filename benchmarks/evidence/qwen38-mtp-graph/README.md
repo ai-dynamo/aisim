@@ -19,7 +19,9 @@ MTP (NEXTN, 3 steps, 4 draft tokens) serving the AgentX workload at seed 42.
 
 Each capture traces CUDA graph nodes (`--cuda-graph-trace=node`) and the scheduler's NVTX step ranges. The raw CSV exports
 (5-8 MB gzip per capture) are kept with the campaign evidence, not here; the per-batch medians derived from them are.
-GB300 TP4/EP4 has no capture: SGLang under nsys hangs at the capture-range start on that system.
+GB300 TP4/EP4 has no nsys capture: SGLang under nsys hangs at the capture-range start on that system. Its draft extend,
+draft decode and draft QSA cells come from an nsys-free CUPTI capture (job 2514194) calibrated on GB300 TP1; see
+[`cupti/`](cupti/README.md). Its verify cell stays the GB300 TP1 value.
 
 ## Method
 
@@ -89,6 +91,7 @@ open, measured separately before either changes the constants.
 | `rollup.py`, `rollup.txt` | Constants and the inside-block idle bound per cell |
 | `graph_idle_split.py`, `idle/<point>.{json,txt}` | Idle split by neighbouring kernel families, largest gap kinds per batch |
 | `term_whatif.py`, `term_whatif.txt` | Seed-7 verify with and without the term |
+| `cupti/` | GB300 TP4/EP4 draft cells from an nsys-free CUPTI capture, with the GB300 TP1 calibration |
 
 Point IDs: 447675 B200 TP1, 447676 B200 TP2/EP1, 447622 GB300 TP1, 447134 B300 TP1, 447141 B300 TP4/EP4, 447790 H200
 TP2/EP2, 447796 H200 TP4/EP4.
