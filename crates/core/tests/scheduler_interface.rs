@@ -538,6 +538,31 @@ impl TimingModel for WaitTracking {
     }
 }
 
+#[test]
+fn a_self_priced_pass_with_a_non_finite_end_is_an_error() {
+    let timing = Arc::new(WaitTracking::new(f64::INFINITY));
+    let mut engine = EngineFactory::with_timing_model(engine_config(), timing)
+        .unwrap()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false))
+        .build(EngineIdentity::new(0), NonZeroU32::new(2).unwrap())
+        .unwrap();
+    let submit = Command::Submit(Request {
+        cache_salt: None,
+        request_id: Uuid::from_u128(1),
+        tokens: vec![1; 4],
+        max_output_tokens: 1,
+        output_token_ids: None,
+        session_id: None,
+        images: Vec::new(),
+        kv_hint: None,
+    });
+    engine
+        .apply_command_effects(SchedulerCommand::new(0, submit), 0.0)
+        .unwrap();
+
+    assert!(engine.execute_pass(0.0).is_err());
+}
+
 #[rstest::rstest]
 #[case::custom_only([false, false], [4.0, 10.0], 6.0)]
 #[case::custom_then_builtin([false, true], [4.0, 10.0], 6.0)]

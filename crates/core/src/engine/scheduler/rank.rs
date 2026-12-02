@@ -492,7 +492,14 @@ impl RankEngine for SchedulerRank {
                 // no launch, so the forward spans the pass.
                 EngineCore::Custom(_) => {
                     let forward_ms = (pass.end_ms - started_at_ms).max(0.0);
-                    std::time::Duration::from_secs_f64(forward_ms / 1_000.0).as_nanos()
+                    std::time::Duration::try_from_secs_f64(forward_ms / 1_000.0)
+                        .map_err(|_| {
+                            anyhow!(
+                                "custom scheduler pass end time {} is not finite",
+                                pass.end_ms
+                            )
+                        })?
+                        .as_nanos()
                 }
                 EngineCore::Vllm(_) | EngineCore::Sglang(_) => {
                     pass.forward_time.prefill.as_nanos() + pass.forward_time.decode.as_nanos()
