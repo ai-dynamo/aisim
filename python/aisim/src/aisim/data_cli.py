@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from collections.abc import Sequence
@@ -234,7 +235,7 @@ def run_init(args: argparse.Namespace) -> int:
         # Best effort: a model that is gated, denied or unreachable is reported, never a failed init; the loader
         # fetches it through the same cache the next time a run needs it.
         payload["model_configs"] = prefetch_model_configs(hf_model_files.load_manifest(), args=args)
-        _warn_about_models(payload["model_configs"])
+        _warn_about_models(payload["model_configs"], args)
     _emit(payload)
     return 0
 
@@ -292,7 +293,8 @@ def prefetch_model_configs(
     }
 
 
-def _warn_about_models(result: dict[str, Any]) -> None:
+def _warn_about_models(result: dict[str, Any], args: argparse.Namespace) -> None:
+    """Warn about uncached model configs, with a command that fills the same cache with the same selection."""
     for entry in result["models"]:
         if entry["status"] in ("skipped", "failed", "missing"):
             sys.stderr.write(f"{_NAME}: warning: model config {entry['model']} {entry['status']}: {entry['reason']}\n")
@@ -305,8 +307,20 @@ def _warn_about_models(result: dict[str, Any]) -> None:
         )
         sys.stderr.write(
             f"{_NAME}: warning: {counts.get('failed', 0) + counts.get('missing', 0)} model config(s) are not cached; "
-            f"{remedy} `aisim data fetch --category {MODEL_CONFIG_CATEGORY}`\n"
+            f"{remedy} `{_model_fetch_command(args)}`\n"
         )
+
+
+def _model_fetch_command(args: argparse.Namespace) -> str:
+    """The ``data fetch`` command that repeats this request's model selection, revision and cache directory."""
+    command = ["aisim", "data", "fetch", "--category", MODEL_CONFIG_CATEGORY]
+    if getattr(args, "model", None):
+        command += ["--model", args.model]
+        if getattr(args, "revision", None):
+            command += ["--revision", args.revision]
+    if args.cache_dir:
+        command += ["--cache-dir", args.cache_dir]
+    return shlex.join(command)
 
 
 def run_fetch_model_configs(args: argparse.Namespace) -> int:
@@ -341,7 +355,7 @@ def run_fetch_model_configs(args: argparse.Namespace) -> int:
         refresh=args.refresh,
     )
     _emit({"category": MODEL_CONFIG_CATEGORY, **result})
-    _warn_about_models(result)
+    _warn_about_models(result, args)
     broken = result["counts"].get("failed", 0) + (0 if args.dry_run else result["counts"].get("missing", 0))
     return EXIT_FAILURE if broken else 0
 

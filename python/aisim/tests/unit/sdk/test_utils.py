@@ -1463,7 +1463,10 @@ class TestGetModelConfigFromHFID:
         result = get_model_config_from_model_path(model_id)
 
         assert result["architecture"] == "LlamaForCausalLM"  # architecture
-        mock_download.assert_called_once_with(model_id, files=mock_download_quant.call_args.kwargs["files"])
+        files = mock_download_quant.call_args.kwargs["files"]
+        assert isinstance(files, hf_model_files.ModelFiles)  # one commit-scoped session for every read
+        mock_download.assert_called_once_with(model_id, files=files)
+        mock_download_quant.assert_called_once_with(model_id, "hf_quant_config.json", raise_on_404=False, files=files)
 
 
 class TestSafeMkdir:
