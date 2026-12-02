@@ -12,16 +12,18 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `0f061a6c2`, the rebase of this branch onto
-`origin/main` `18306eeff`. It contains the omitted-MoE-pair rejection, the
-single-dimension fallback resolution, the pre-database width gate, the FPE
-generator guard and the hardware-fact/AFD pins described below. The branch was
-rebased after earlier review rounds, so short SHAs in the sections that follow
-label pre-rebase commits and no longer resolve in this checkout; they are kept
-as history for the change each one made. The rebase also carries main's new
-Gemma 4 KV-rate and wrapper-parity tests adjusted to pass an explicit MoE width
-(the omitted pair is now the rejected form), and no new merge commit remains.
-See [Current head and verification](#current-head-and-verification)
+The current code head is `9c8e85f96`, the review-round commit on top of the
+rebase of this branch onto `origin/main` `18306eeff`. It contains the
+omitted-MoE-pair rejection, the single-dimension fallback resolution, the
+pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
+described below, plus the capacity-path fixes recorded under
+[Verification at the current head](#verification-at-the-current-head). The
+branch was rebased after earlier review rounds, so short SHAs in the sections
+that follow label pre-rebase commits and no longer resolve in this checkout;
+they are kept as history for the change each one made. The rebase also carries
+main's new Gemma 4 KV-rate and wrapper-parity tests adjusted to pass an explicit
+MoE width (the omitted pair is now the rejected form), and no new merge commit
+remains. See [Current head and verification](#current-head-and-verification)
 for the verification at the current SHA. Before that rebase the head was
 `8f3a62e0fde729cf74db0b6b3551608338b367dd`, based on
 `0809faae9e543487dcf2142dc6afe2427a42f9bd`, where the classifier fix was
@@ -49,19 +51,21 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `0f061a6c2`, the rebase of this branch directly onto
-`origin/main` `18306eeff`; no merge commit remains. The pre-rebase history
-included three merges of `main` (`24d06d418`, `1e321d584` and `29104f537`),
-and the earlier reviewed merge was `0faa4f402`; those SHAs are historical
-labels as described at the top of this document. The change set they carried
-is unchanged: the single-dimension fallback resolution, the pre-database width
-gate, the FPE generator guard, the config contract's omitted-MoE-pair
-rejection, the hardware-fact and preflight pins, the search-space AFD pin, the
-dense checkpoint's omitted-width rule, the width-one resolution in
-`ModelConfig` and the estimator, the routed-rejection bridge pin, the legacy
-CLI help text, the configuration adapter's stricter MoE-width rule and its
-packaged JSON schema, and the terminal `KvCacheEstimateError::BadConfig`
-contract. One earlier merge reconciled the dense gate's
+The current code head is `9c8e85f96`, the review-round commit on the rebase of
+this branch directly onto `origin/main` `18306eeff`; no merge commit remains.
+The pre-rebase history included three merges of `main` (`24d06d418`,
+`1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
+those SHAs are historical labels as described at the top of this document. The
+change set they carried is unchanged: the single-dimension fallback resolution,
+the pre-database width gate, the FPE generator guard, the config contract's
+omitted-MoE-pair rejection, the hardware-fact and preflight pins, the
+search-space AFD pin, the dense checkpoint's omitted-width rule, the width-one
+resolution in `ModelConfig` and the estimator, and the routed-rejection bridge
+pin. The legacy CLI help text, the configuration adapter's stricter MoE-width
+rule, the terminal `KvCacheEstimateError::BadConfig` contract and the
+capacity-path fixes described under
+[Verification at the current head](#verification-at-the-current-head) are also
+included. One earlier merge reconciled the dense gate's
 `InvalidEngineConfigurationError` (a `ValueError`) with
 `fpe_support_matrix.classify_failure` and `test_fpe_support_matrix.py`; a later
 main already carried the sentinel workflow-contract assertions, and the
@@ -233,9 +237,27 @@ the dense Gemma 4 diagnostic ahead of it (the dense rule reads the raw
 `test_estimate_kv_cache_keeps_the_naive_fallback_for_a_valid_dense_gemma4_checkpoint`
 keeps a well-formed dense checkpoint fallback-eligible.
 
+`9c8e85f96` closes the remaining capacity-path gaps:
+`_resolve_moe_dimensions` validates a supplied width with
+`validate_parallel_size` before using it, so a direct `from_request` caller
+cannot have `moe_tp_size=2.9` truncated to `2` and infer a layout from a value
+it never supplied
+(`test_from_request_rejects_a_non_integer_moe_width_before_inference`). The
+naive fallback re-applies the dense Gemma 4 rule before pricing, so a transient
+metadata read that let the pre-database preflight pass cannot return a capacity
+for `moe_ep_size>1`
+(`test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path`).
+The Replay and Sweeper producer tests now pass the emitted metadata, including
+the emitted backend version, to the production `estimate_num_gpu_blocks`
+consumer and require positive capacity. The dense omitted-width fallback test
+records the widths handed to `NaiveKVCacheEstimator.from_model_path` and
+requires `(2, 1)` for both the omitted and explicit forms. The routed
+disaggregated task test uses prefill DP2/EP2 and decode DP4/EP4, so each role's
+attention width is asserted separately.
+
 ### Verification at the current head
 
-Local runs at `0f061a6c2`, after rebasing the branch onto `origin/main`
+Local runs at `9c8e85f96`, after rebasing the branch onto `origin/main`
 `18306eeff`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
@@ -259,15 +281,15 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, width-one, producer-trace and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `0f061a6c2` | 1,999 passed, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `0f061a6c2` | 480 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `0f061a6c2` | 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `0f061a6c2` | 1,484 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `0f061a6c2` | 6 passed; no skips |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `9c8e85f96` | 2,002 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `9c8e85f96` | 480 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `9c8e85f96` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `9c8e85f96` | 1,484 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `9c8e85f96` | 6 passed; no skips |
 | `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
 The pytest row is this command, run from the repository root at
-`0f061a6c2`:
+`9c8e85f96`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -290,9 +312,11 @@ The separate 2026-11-18 run below is a different, nine-path selection and is
 kept as historical context for its own SHA.
 
 The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
-because main added tests during the rebase. These are local results. The only
-commit after `0f061a6c2` updates this document. **No Full CI run exists for
-this branch**; admission remains with the maintainer.
+because main added tests during the rebase. The pytest total is three above the
+1,999 recorded at `0f061a6c2` because this commit adds two tests and one routed
+parametrization. These are local results. The only commit after `9c8e85f96`
+updates this document. **No Full CI run exists for this branch**; admission
+remains with the maintainer.
 
 ### Support-matrix artifacts at the current head
 
