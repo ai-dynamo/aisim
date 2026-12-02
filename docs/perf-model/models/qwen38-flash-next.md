@@ -219,8 +219,25 @@ the token counts 1, 2 and 4 to 64 in steps of 4:
 | `b200_sxm` | NVFP4 | 1 / 1, 2 / 1 | TP1, TP2 | FlashInfer TRT-LLM |
 | `b300_sxm`, `gb300` | NVFP4 | 1 / 1, 1 / 4 | TP1, TP4/EP4 | FlashInfer TRT-LLM |
 
-Above the largest collected token count (64 tokens: batch 17 and more at
-`nextn` 3) the verify MoE is not priced. Holding the 64-token utilization and
+Rows above 64 tokens (72, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+448 and 512) exist for the layouts whose serving cells verify more than 16
+requests at once: `h200_sxm` FP8 block 1 / 2 (commit
+`c35bf006f7e53507c30f82945d75ee3eef02f5e9`) and NVFP4 1 / 1 on `b200_sxm`,
+`b300_sxm` and `gb300` (commit `843977fb42ef1a68056b05ac045369769945bb7f`).
+They were appended; the rows up to 64 tokens are unchanged. The same jobs
+re-measured those rows: every re-measured row is within 5 % of the published
+one, with a median difference of 0.6-2.0 % per system. Every re-measured H200
+row and the GB300 rows at 36-64 tokens ran 1.5-4 % faster than the published
+ones, so the appended rows there may sit that much low against the rows below
+them. The draw above 64 tokens has no serving check: an
+AgentX concurrency-24 run on H200 TP2/EP2 had too few verify forwards above 60
+tokens to test it. The other layouts (`h200_sxm` 1 / 4, `b200_sxm` 2 / 1,
+`b300_sxm` and `gb300` 1 / 4) still end at 64 tokens; the end-to-end replays of
+their serving cells run at most 9 requests at once.
+
+Above the largest collected token count of a layout (64 tokens, batch 17 and
+more at `nextn` 3, for the layouts without the larger rows) the verify MoE is
+not priced. Holding the 64-token utilization and
 scaling with the roofline, as other MoE curves do, would keep the verify MoE
 near its 64-token value, because that roofline is bound by the weight reads and
 barely grows (H200 TP2/EP2: 202.6 us at 64 tokens, 202.9 us at 128, where the
