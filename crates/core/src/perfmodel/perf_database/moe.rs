@@ -273,7 +273,8 @@ impl MoeTable {
                 "MoE rows of routing distribution {workload_distribution} missing for {key:?} \
                  (kernel_source={kernel_source:?}) at {}; {workload_distribution} is read only \
                  from its own rows at the exact shape and layout, with no other distribution or \
-                 estimate in their place",
+                 estimate in their place, so this precision, shape and moe_tp/moe_ep layout is \
+                 unsupported until {workload_distribution} rows are collected for it",
                 self.data_root.display()
             ));
         }
