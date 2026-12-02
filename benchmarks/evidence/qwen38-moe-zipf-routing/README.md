@@ -1,4 +1,4 @@
-# Qwen3.8-Flash-Next verify MoE: Zipf routing fit and H200 smoke (2026-12-01)
+# Qwen3.8-Flash-Next verify MoE: Zipf routing fit and H200 measurements (2026-12-01)
 
 This is the evidence behind the `zipf_1.04` MoE rows: the collector's `zipf_verify` sweep and `helper.zipf_topk_ids`
 ([MoE workload sampling](../../../docs/perf-model/collector/moe-sampling.md#zipf-routing) describes the draw). It
@@ -11,6 +11,10 @@ covers the MTP target-verify forward of Qwen3.8-Flash-Next on SGLang 0.5.23.
   serving's per-forward bottleneck rank.
 - **H200 smoke:** the `zipf_1.04` row is 141.1 µs per layer at 32 tokens, against `power_law_1.2` at 172.8 µs and
   serving's routed path at about 130 µs.
+- **Same basis as serving's routing:** at 32 tokens the zipf row is 2 % above the collector row timed on serving's
+  own routing (142.9 against 140.0 µs). The busiest-rank convention accounts for that difference.
+- **A separate gap:** every H200 collector MoE row sits 8 to 10 % above serving's routed path, whatever its routing;
+  see [MoE collector vs serving parity (graph vs eager)](#moe-collector-vs-serving-parity-graph-vs-eager).
 
 ## Source
 
@@ -117,13 +121,74 @@ busiest rank on rank 0, as the `power_law` rows do, so a row times the rank that
 At 32 tokens:
 
 - **Zipf row:** 141.1 µs per layer.
-- **Serving:** about 130 µs on the routed path, so the row is 8.5 % above serving. About 5 µs of that comes from the
-  busiest-rank convention: 4 more distinct experts than rank 0 at 1.26 µs each.
+- **Serving:** about 130 µs on the routed path, so the row is 8.5 % above serving. Most of that is the parity gap
+  below, not the routing.
 - **Power-law row:** 172.8 µs. The pinned H200 table's `power_law_1.2` row is 176.5 µs.
-- **fused_moe alone:** about 118 µs as estimated with the run, close to the swap test's 116.2 µs.
 
-> **Placeholder: the measured split of the 32-token zipf row into TopK alone and fused_moe alone.** It is being
-> measured and is not recorded yet; the 118 µs above is an estimate until it lands.
+## TopK and fused_moe split
+
+Slurm job 6725439 on one H200 reran the `zipf_1.04` case with the same collector commit (`fef9c9b49`), image and
+software as the smoke. The case is fp8_block, moe_tp 1, moe_ep 2, on Triton's default config: the v0.5.23 image has
+no tuned JSON for E=256, N=640, H200, fp8_w8a8, block [128, 128].
+
+`split/moe_zipf_split.py` wraps the collector's `benchmark_with_power`. At every token point it lets the collector
+time the row, then times three paths on the same built layer with the same protocol:
+
+- the whole row: TopK, then the FusedMoE forward of each of the 5 draws;
+- TopK and routing alone;
+- the FusedMoE forward alone, on precomputed TopK outputs.
+
+Each path is timed 3 times. Every timing ran as a CUDA-graph replay (`used_cuda_graph: true` in each record); the
+per-layer value is the latency divided by the 5 draws. The fused_moe column is the whole call: align and sort,
+both GEMM kernels, activation, reduce and launch gaps. `split/split.json` has every point.
+
+Per layer, in µs. The row column is the collector's own timing; the TopK and fused_moe columns are medians of 3:
+
+| Tokens | Row | TopK and routing | fused_moe call | Distinct local experts (mean of 5 draws) |
+|---:|---:|---:|---:|---:|
+| 4 | 56.8 | 6.2 | 52.2 | 17.6 |
+| 16 | 104.9 | 6.2 | 99.6 | 49.2 |
+| 32 | 142.9 | 6.4 | 137.8 | 74.8 |
+| 40 | 173.7 | 7.2 | 168.1 | 87.2 |
+| 64 | 209.0 | 7.3 | 202.6 | 111.2 |
+
+Compare the fused_moe call only with care:
+
+- **Basis of the fit's line:** the 26.7 + 1.26 µs × distinct line comes from nsys kernel time, not from this
+  whole-call timing.
+- **Kernel profile at 32 tokens:** the script also profiled the call eagerly with `torch.profiler`. The two
+  `fused_moe_kernel` GEMM launches sum to 119.2 µs per layer, against 26.7 + 1.26 × 74.8 = 120.9 µs from the line.
+- **Rest of the call:** all kernels of the call sum to 144.8 µs per layer, and TopK's router kernel to 5.3 µs.
+
+## Same basis as serving's routing
+
+The swap test ran on the same collector path: the collector's row, timed over 20 routing draws taken from serving
+(job 6710387). At 32 tokens it gave 140.0 µs, and `power_law_1.2` gave 175.6 µs.
+
+- **Zipf row:** 142.9 µs in the split run, +2.9 µs (+2 %) above the swap-test row.
+- **Expected difference:** the rows put the busiest rank on rank 0. That rank held 74.8 distinct experts in these
+  draws, against 71.8 on serving's rank 0. Three experts at 1.26 µs each is about 4 µs, which matches the +2.9 µs
+  within run-to-run noise.
+- **Conclusion:** Zipf routing reproduces serving's routing in the collector's own measurement. The smoke's 141.1 µs
+  and the split's 142.9 µs, from two runs, differ by run-to-run noise.
+
+## MoE collector vs serving parity (graph vs eager)
+
+This is a known gap, and it does not come from the routing:
+
+- **Size:** collector MoE rows sit about 8 to 10 % above serving's routed path, at 140 to 143 µs against about
+  130 µs per layer at 32 tokens.
+- **Scope:** it holds for every H200 MoE row. Serving's own routing gives 140.0 µs in the collector, and
+  `power_law_1.2` rows show the same offset, so it is not zipf-specific.
+
+Candidate causes:
+
+- **Graph vs eager timing:** the collector times with CUDA events, while serving replays CUDA graphs. However, every
+  timing of the split run above was itself a CUDA-graph replay (`benchmark_with_power` captures by default), which
+  weakens this explanation for the rows.
+- **Triton config:** the collector ran on the default config; serving's config is being confirmed.
+
+The cause is not established yet.
 
 ## Files
 
@@ -138,3 +203,5 @@ At 32 tokens:
 | `smoke/moe_rows.csv` | The 47 H200 smoke rows |
 | `smoke/collection_meta.yaml` | The smoke run's record |
 | `smoke/moe_perf.triton_config.jsonl` | Per-row Triton config source |
+| `split/moe_zipf_split.py` | The TopK and fused_moe split harness (wraps the collector; not collector code) |
+| `split/split.json` | Every split timing, distinct experts per draw, and the 32-token kernel profile |
