@@ -372,36 +372,34 @@ impl Qwen38QsaOp {
 /// exclusive kernel time of the non-GEMM QSA kernels in the draft CUDA graph
 /// (seed-42 AgentX nsys of SGLang v0.5.23 serving; two decodes per graph), fitted
 /// linear in rows only inside each cell's measured batch range and held at the
-/// nearest end outside it. GB300 TP1 and B300 TP4 cover a single batch region.
-/// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
+/// nearest end outside it. GB300 TP1, GB300 TP4 and B300 TP4 cover a single batch
+/// region. `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
 /// 3100201 + 3102470 (rows 3-9), GB300 TP1 2484192 (rows 2), B300 TP1 1744000 +
 /// 1746959 (rows 9-12), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
 /// 6676519 (rows 7-14), H200 TP4/EP4 6727601 (rows 7-10), B200 TP2/EP1 3119225
-/// (rows 2-4). The collector cannot
+/// (rows 2-4), GB300 TP4/EP4 2514194 (rows 1; an nsys-free CUPTI capture, see
+/// [`MTP_GRAPH_US`]). The collector cannot
 /// time this call on its own: it runs only inside the draft worker, on the
 /// selection the draft extend captured. A system and TP without a cell reads the
 /// target decode rows at the indexer budget instead.
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
 type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
 
-const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 7] = [
+const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 8] = [
     ("b200_sxm", 1, 3, 9, 14.02, 1.268),
     ("b200_sxm", 2, 2, 4, 15.73, 0.192),
     ("b300_sxm", 1, 9, 12, 8.14, 1.809),
     ("b300_sxm", 4, 1, 1, 12.86, 0.0),
     ("gb300", 1, 2, 2, 16.47, 0.0),
+    // nsys-free CUPTI capture (job 2514194), batch-1 passes.
+    ("gb300", 4, 1, 1, 13.12, 0.0),
     ("h200_sxm", 2, 7, 14, 47.23, 1.035),
     ("h200_sxm", 4, 7, 10, 45.66, 1.194),
 ];
 
-/// Draft QSA cells without a capture, each with its derivation label. GB300 TP4/EP4
-/// takes the GB300 TP1 cell: where TP sizes share measured rows the attention does not
-/// change with TP (H200 TP2/EP2 and TP4/EP4 within 0.4 us at rows 7-10), and B300 TP1
-/// and TP4/EP4 share no rows to show a difference.
-const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 1] = [(
-    ("gb300", 4, 2, 2, 16.47, 0.0),
-    "unmeasured: the GB300 TP1 cell (no measurable B300 TP>1 delta)",
-)];
+/// Draft QSA cells without a capture, each with its derivation label. None at
+/// present: GB300 TP4/EP4 is measured (nsys-free CUPTI capture).
+const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 0] = [];
 
 /// The framework kernels and idle time of one replay of an MTP CUDA graph that no
 /// module op covers: the draft extend's (capture of its QSA top-k rows for the
@@ -439,28 +437,38 @@ pub struct Qwen38MtpGraphOp {
 /// [`DRAFT_QSA_ATTENTION_US`]. Only the measured system and TP read a cell; a
 /// cell in [`MTP_GRAPH_UNMEASURED`] is derived and labelled, and any other TP
 /// counts its kernels (unmeasured).
+///
+/// GB300 TP4/EP4 is an nsys-free CUPTI capture (job 2514194): SGLang under nsys
+/// hangs at the capture-range start on GB300, so SGLang's torch-profiler window
+/// traced the graphs through CUPTI (Kineto) instead, with the same derivation on
+/// its batch-1 passes (120 draft extends, 116 draft decode graphs; 80.43 and 123.33
+/// us, draft QSA 13.12 us per decode). On GB300 TP1 (job 2513385 against the nsys
+/// capture 2484192) the method reproduces the draft extend term at 1.011x, the
+/// draft decode term at 1.064x and the draft QSA cell at 1.010x; it misses the
+/// verify term (0.719x, the two tracers split kernel and idle time differently), so
+/// the GB300 TP4 verify cell stays derived. The draft decode term is high because at
+/// TP4 the FlashInfer RMSNorm kernel is launched early (PDL) and waits on the other
+/// ranks (rank skew, 92.9 us per pass): the same wait B300 TP4/EP4's measured cell
+/// carries, and FPM's rank-0 timer includes it too.
 /// `(system, tp_size, draft_extend_us, draft_decode_us)`.
 type MtpGraphCell = (&'static str, u32, f64, f64);
 
-const MTP_GRAPH_US: [MtpGraphCell; 7] = [
+const MTP_GRAPH_US: [MtpGraphCell; 8] = [
     ("b200_sxm", 1, 67.7, 94.9),
     ("b200_sxm", 2, 64.1, 86.2),
     ("b300_sxm", 1, 78.2, 105.1),
     ("b300_sxm", 4, 85.5, 101.5),
     ("gb300", 1, 63.8, 72.9),
+    // nsys-free CUPTI capture (job 2514194), batch-1 passes.
+    ("gb300", 4, 80.4, 123.3),
     ("h200_sxm", 2, 92.7, 128.0),
     ("h200_sxm", 4, 99.8, 138.3),
 ];
 
 /// Graph cells without a capture, `((system, tp_size, draft_extend_us,
-/// draft_decode_us), label)`, derived from measured cells (a test keeps them in step):
-/// - GB300 TP4/EP4 (nsys capture hangs on this system) is the GB300 TP1 cell plus the
-///   TP>1 increment measured on B300 (TP4/EP4 minus TP1: +7.3 us per draft extend
-///   graph, -3.6 us per draft decode graph).
-const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 1] = [(
-    ("gb300", 4, 71.1, 69.3),
-    "unmeasured: GB300 TP1 + B300 TP>1 delta",
-)];
+/// draft_decode_us), label)`, derived from measured cells. None at present: GB300
+/// TP4/EP4 is measured (nsys-free CUPTI capture).
+const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 0] = [];
 
 /// `(system, tp_size, us)`: per replay of the MTP target-verify CUDA graph, the
 /// exclusive time of the framework kernels no module op covers (nsys family
@@ -496,7 +504,9 @@ const VERIFY_GRAPH_US: [(&str, u32, f64); 7] = [
 
 /// Verify-graph cells without a capture. GB300 TP4/EP4 takes the GB300 TP1 cell: the
 /// B300 TP1-to-TP4 difference cannot be used, because its two cells were measured at
-/// different batch sizes (rows 9-12 against rows 1).
+/// different batch sizes (rows 9-12 against rows 1), and its CUPTI capture (see
+/// [`MTP_GRAPH_US`]) cannot price the verify term, which failed that method's GB300
+/// TP1 calibration.
 const VERIFY_GRAPH_UNMEASURED: [((&str, u32, f64), &str); 1] =
     [(("gb300", 4, 235.8), "unmeasured: GB300 TP1")];
 
@@ -1215,27 +1225,22 @@ pub(crate) mod tests {
 
     #[test]
     fn unmeasured_mtp_cells_follow_their_derivation() {
-        let cell = |system: &str, tp: u32| {
-            MTP_GRAPH_US
-                .iter()
-                .find(|(s, t, ..)| *s == system && *t == tp)
-                .map(|&(_, _, extend, decode)| (extend, decode))
-                .unwrap()
-        };
-        let derived = |system: &str, tp: u32| {
-            MTP_GRAPH_UNMEASURED
-                .iter()
-                .find(|((s, t, ..), _)| *s == system && *t == tp)
-                .map(|&((_, _, extend, decode), _)| (extend, decode))
-                .unwrap()
-        };
-        let close =
-            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.051 && (a.1 - b.1).abs() < 0.051;
-        let (g1, b1, b4) = (cell("gb300", 1), cell("b300_sxm", 1), cell("b300_sxm", 4));
-        assert!(close(
-            derived("gb300", 4),
-            (g1.0 + b4.0 - b1.0, g1.1 + b4.1 - b1.1)
-        ));
+        // GB300 TP4/EP4's draft cells are measured (nsys-free CUPTI capture), so no
+        // draft graph or draft QSA cell is derived any more.
+        assert!(MTP_GRAPH_UNMEASURED.is_empty());
+        assert!(DRAFT_QSA_ATTENTION_UNMEASURED.is_empty());
+        let graph = MTP_GRAPH_US
+            .iter()
+            .find(|(s, t, ..)| *s == "gb300" && *t == 4)
+            .unwrap();
+        assert_eq!((graph.2, graph.3), (80.4, 123.3));
+        let qsa = DRAFT_QSA_ATTENTION_US
+            .iter()
+            .find(|c| c.0 == "gb300" && c.1 == 4)
+            .unwrap();
+        assert_eq!((qsa.2, qsa.3, qsa.4, qsa.5), (1, 1, 13.12, 0.0));
+        // The GB300 TP4/EP4 verify term stays derived: the CUPTI method failed its
+        // verify calibration, so the cell keeps the GB300 TP1 value.
         let verify = |tp: u32| {
             VERIFY_GRAPH_US
                 .iter()
@@ -1245,12 +1250,7 @@ pub(crate) mod tests {
                 .2
         };
         assert_eq!(verify(4), verify(1));
-        let gb300_tp1 = DRAFT_QSA_ATTENTION_US
-            .iter()
-            .find(|c| c.0 == "gb300" && c.1 == 1)
-            .unwrap();
-        let (gb300_tp4, _) = DRAFT_QSA_ATTENTION_UNMEASURED[0];
-        assert_eq!((gb300_tp4.4, gb300_tp4.5), (gb300_tp1.4, gb300_tp1.5));
+        assert_eq!(VERIFY_GRAPH_UNMEASURED[0].1, "unmeasured: GB300 TP1");
     }
 
     fn b200_db(version: &str) -> (tempfile::TempDir, PerfDatabase) {

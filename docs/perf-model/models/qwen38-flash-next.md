@@ -114,6 +114,7 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 | `b300_sxm` | 1 | 78.2 | 105.1 | 8.14 + 1.809 r, 9-12 |
 | `b300_sxm` | 4 | 85.5 | 101.5 | 12.86, 1 |
 | `gb300` | 1 | 63.8 | 72.9 | 16.47, 2 |
+| `gb300` | 4 | 80.4 | 123.3 | 13.12, 1 |
 | `h200_sxm` | 2 | 92.7 | 128.0 | 47.23 + 1.035 r, 7-14 |
 | `h200_sxm` | 4 | 99.8 | 138.3 | 45.66 + 1.194 r, 7-10 |
 
@@ -124,16 +125,21 @@ draft QSA cells (measured with two draft decodes per graph); the graph terms
 apply at `nextn` 3 only. The derivation and per-batch medians are in
 [`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
 
-Cells not in the table are unmeasured, and each is labelled in the code:
+The GB300 TP4 cells come from an nsys-free CUPTI capture (job 2514194): SGLang
+under nsys hangs at the capture-range start on GB300, so SGLang's
+torch-profiler window traced the graphs through CUPTI instead, with the same
+derivation on its batch-1 passes. On GB300 TP1 the method reproduces the nsys
+draft extend term at 1.011x, the draft decode term at 1.064x and the draft QSA
+cell at 1.010x, but not the verify term (0.719x: the tracers split kernel and
+idle time differently), so the GB300 TP4 verify cell stays derived. Its draft
+decode term is high because at TP4 the FlashInfer RMSNorm kernel is launched
+early (programmatic dependent launch) and waits on the other ranks (92.9 us
+per pass): the same rank-skew wait the measured B300 TP4 cell carries, and
+the FPM rank-0 timer includes it too. The capture is in
+[`benchmarks/evidence/qwen38-mtp-graph/cupti/`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/README.md).
 
-- GB300 TP4 (the nsys capture hangs on GB300) takes the GB300 TP1 graph terms
-  plus the TP>1 increment measured on B300 (TP4 minus TP1: +7.3 us per draft
-  extend graph, -3.6 us per draft decode graph), so 71.1 and 69.3 us, and the
-  GB300 TP1 draft QSA attention (16.47 us): where TP sizes share measured rows
-  the attention does not change with TP (H200 TP2 and TP4).
-- Every other unmeasured GPU and TP counts its framework kernels.
-
-Both are reported with source `estimated`.
+Every GPU and TP not in the table is unmeasured and counts its framework
+kernels. The graph terms are reported with source `estimated`.
 
 The **target-verify CUDA graph** has the same kind of term, once per verify
 forward (`generation_verify_graph`): the exclusive time of the framework
