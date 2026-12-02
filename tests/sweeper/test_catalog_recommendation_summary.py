@@ -209,6 +209,37 @@ def test_summary_reads_recorded_native_0140(summarizer, monkeypatch, tmp_path, c
         assert "sla_ok=-" in output
 
 
+def test_all_requests_selects_and_exports_recorded_sweep(summarizer, monkeypatch, tmp_path, capsys):
+    # Consume unmodified output from the recorded native sweep, including its
+    # request counts; hand-built metrics would not catch a producer mismatch.
+    output_dir = EVIDENCE / "native-0.14.0/ladder/ladder-b1"
+    ledger = json.loads((output_dir / "recommendation.json").read_text())
+    required = 300
+    args = ("--require-all-requests", str(required))
+    assert invoke(summarizer, monkeypatch, output_dir, None, *args, "--json", "--best-per-mode") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [row["candidate_id"] for row in result["selected"]] == ["candidate-000001", "candidate-000002"]
+    assert result["summary"]["feasible_without_required_counts"] == 0
+    assert result["best_per_mode"]["agg"]["candidate_id"] == result["selected"][0]["candidate_id"]
+    # The archive retains only the original top-ranked YAML, alongside the full ledger.
+    selected = next(row for row in result["selected"] if row["rank"] == 1)
+    candidate = next(c for c in ledger["candidates"] if c["candidate_id"] == selected["candidate_id"])
+    for key in ("num_requests", "completed_requests", "goodput_completed_requests"):
+        assert candidate["metrics"][key] == required
+    assert selected["completed_requests"] == selected["sla_compliant_requests"] == required
+
+    dest = tmp_path / "export.yaml"
+    assert (
+        invoke(
+            summarizer, monkeypatch, output_dir, None, *args, "--export", selected["candidate_id"], "--to", str(dest)
+        )
+        == 0
+    )
+    exported = yaml.safe_load(dest.read_text())
+    assert exported == candidate["prediction_config"]
+    assert exported == yaml.safe_load((output_dir / selected["config_file"]).read_text())
+
+
 def test_all_requests_ranks_full_ledger_and_keeps_original_yaml(summarizer, artifact, monkeypatch, tmp_path, capsys):
     ledger = artifact["recommendation"]
     template = ledger["candidates"][0]

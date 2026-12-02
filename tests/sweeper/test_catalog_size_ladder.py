@@ -463,6 +463,41 @@ def test_headroom_parses_saved_consumer_fixture(
     assert row["sla_compliant_output_tok_s"] == consumer_fixture["prediction_report"]["goodput_output_throughput_tok_s"]
 
 
+@pytest.mark.parametrize(("required_share", "status"), [(0.99, "pass"), (0.995, "pass"), (0.999, "fail")])
+def test_headroom_uses_agreed_compliance_share(
+    headroom, consumer_fixture, monkeypatch, prediction_config, tmp_path, capsys, required_share, status
+):
+    metrics = {
+        **consumer_fixture["prediction_report"],
+        "num_requests": 6000,
+        "completed_requests": 6000,
+        "goodput_completed_requests": 5970,
+    }
+
+    def predict(cmd, **kwargs):
+        return headroom.subprocess.CompletedProcess(cmd, 0, json.dumps(metrics), "")
+
+    monkeypatch.setattr(headroom.subprocess, "run", predict)
+    assert (
+        invoke_headroom(
+            headroom,
+            monkeypatch,
+            prediction_config,
+            tmp_path,
+            "--steps",
+            "1.0",
+            "--min-compliant-share",
+            str(required_share),
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["min_compliant_share"] == required_share
+    assert report["rows"][0]["compliant_share"] == 0.995
+    assert report["rows"][0]["status"] == status
+    assert report["highest_tested_passing_multiplier"] == (1.0 if status == "pass" else None)
+
+
 @pytest.mark.parametrize(
     "goodput_metrics",
     [{}, {"goodput_output_throughput_tok_s": float("nan")}, {"goodput_output_throughput_tok_s": float("inf")}],

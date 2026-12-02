@@ -234,7 +234,9 @@ python3 "$SKILL_DIR/scripts/headroom_scan.py" \
   --steps 1.0,1.25,1.5,2.0 --workdir ./headroom-b200_sxm
 ```
 
-Use the `config_file` from the ladder's `answer`. Set `--min-goodput-share`
+Use the `config_file` from the ladder's `answer`. Set `--min-compliant-share`
+to the agreed compliance share before using the scan's verdict: 99.9% needs
+`0.999`, replacing the example's `0.99`. Set `--min-goodput-share`
 to the agreed `min_goodput_rps` divided by the planned request rate: the
 template uses 18 / 20 = 0.90. This keeps the agreed floor at 1.0x and scales
 it with the offered rate at higher multiples. For each tested load, the
@@ -265,6 +267,9 @@ It exits 3 if any load could not be evaluated.
   user requested a shorter sizing run, label the ladder result provisional
   and relay its warnings, even when the separately extended scan passes.
   An unknown 1.0x result leaves capacity unverified.
+  If the user requires joint E2E and TTFT/TPOT compliance, separate passing
+  scans leave the count unestablished for that joint requirement; do not
+  label it qualifying, even when both 1.0x rows pass.
 - If the 1.0x row fails, the configuration does not meet the user's
   compliance rule at the planned load. To retry above its GPU count, set
   `optimization.constraints.min_candidate_gpus` to that count + 1, start
@@ -301,7 +306,9 @@ zero, report the hourly price only; raw token throughput counts late work.
 
 One table per GPU type, with these columns:
 
-- smallest qualifying GPU count found, and the configuration;
+- smallest qualifying GPU count found, and the configuration, or
+  "unestablished for the requested joint requirement" when only separate
+  E2E and TTFT/TPOT shares were evaluated;
 - mean TTFT, TPOT and E2E at the planned rate;
 - completed and SLA-compliant requests;
 - highest tested passing multiple;
@@ -310,8 +317,8 @@ One table per GPU type, with these columns:
 Then state:
 
 - the results are simulated;
-- the count is the smallest qualifying configuration found in the tested
-  search space;
+- for established requirements, the count is the smallest qualifying
+  configuration found in the tested search space;
 - the SLA is checked on means;
 - separate E2E and TTFT/TPOT compliance shares do not establish a requested
   joint compliance share;
