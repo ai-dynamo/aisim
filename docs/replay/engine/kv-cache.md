@@ -56,6 +56,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `capacity.bytes` | Unset | predict only | G1 bytes per attention-DP rank, instead of `blocks`. Requires explicit `block_size` and numeric `bytes_per_token`, unless `state_cache: {}` infers them. |
 | `host_offload` | Unset (off) | fixed | G2 block; see [host offload](#host-offload-g2). |
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
+| `mamba_cache` | Unset (off) | Rejected | SGLang hybrid (Mamba/GDN) prefix states for aggregated prediction: where a prefix hit can end, and the state pool with its LRU; see [SGLang hybrid prefix states](#sglang-hybrid-prefix-states). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
 | `state_cache` | Unset (off) | Rejected | Recurrent-state block; see [state cache](#state-cache). |
@@ -122,70 +123,96 @@ radix cache receives the prompt at running admission and the output at terminal
 cleanup, rather than extending a leaf after every token. These host allocation
 choices do not reserve simulated GPU pages or change predicted serving times.
 
-### Native SGLang Mamba checkpoints
+### SGLang hybrid prefix states
 
-The Rust `EngineConfig.sglang.mamba_cache` option models the non-speculative
-SGLang `extra_buffer` checkpoint cache. It is an opt-in **native Replay**
-configuration, available in a Rust `ReplaySpec.engine.rank` or the equivalent
-`run_replay_json` payload. The Python `KvCachePredictionConfig`, prediction YAML,
-compiler and deployment generator do not expose or forward this option. The
-native-only scope is deliberate: state-slot capacity must come from the measured
-deployment, and automatic Python capacity inference is not qualified here.
-This option is separate from the Python `kv_cache.state_cache` configuration.
+A hybrid model such as Qwen3.8-Flash-Next carries a recurrent (Mamba/GDN) state
+beside its KV. SGLang reuses a cached prefix only where it also holds that state,
+so `kv_cache.mamba_cache` models SGLang v0.5.23 hybrid prefix reuse with the
+`extra_buffer` state strategy. It applies to an aggregated SGLang worker with
+prefix caching; Belady eviction, KV events, native host offload, G3 offload and
+SWA prefix tails are rejected. Attention DP, prefill context parallelism and
+pipeline parallelism must be one. It works with MTP and with [HiCache](#sglang-hicache).
 
-All paths in this table are relative to native `EngineConfig`:
-
-| Field | Default | Rules |
-| --- | --- | --- |
-| `sglang.mamba_cache` | Absent (off) | Optional `SglangMambaCacheConfig`; native aggregated SGLang Replay only. |
-| `sglang.mamba_cache.prefill_checkpoint_interval` | `64` | Positive tokens; must be a multiple of `block_size`. |
-| `sglang.mamba_cache.decode_checkpoint_interval` | `256` | Positive tokens; must be a multiple of `prefill_checkpoint_interval`. |
-| `sglang.mamba_cache.max_states` | Required | Effective native `max_mamba_cache_size` in state slots, at least `4`; includes live state, retained waiting copies and resident checkpoints. |
-
-For example, merge this fragment into the native rank descriptor:
-
-```json
-{
-  "backend": "sglang",
-  "block_size": 64,
-  "enable_prefix_caching": true,
-  "sglang": {
-    "chunked_prefill_size": 16384,
-    "mamba_cache": {
-      "prefill_checkpoint_interval": 64,
-      "decode_checkpoint_interval": 256,
-      "max_states": 994
-    }
-  }
-}
+```yaml
+engine:
+  workers:
+    aggregated:
+      kv_cache:
+        block_size: 64
+        mamba_cache:
+          max_states: 320            # the deployment's effective max_mamba_cache_size
+          strategy: extra_buffer_lazy
+          max_host_states: 1227      # required with hicache
 ```
 
-`994` is an example measured state-pool size, not a default. The native chunk
-size must be divisible by `block_size`. The supported scope requires
-`worker_type: aggregated`, prefix caching enabled, attention DP 1, prefill
-context parallelism 1 and pipeline parallelism 1. Speculative decoding, KV
-events, HiCache, native host/G3 offload, SWA prefix tails and Belady eviction
-are rejected. Tensor parallelism may shard the worker normally.
+| Field under `mamba_cache` | Default | Meaning |
+|---|---|---|
+| `max_states` | Required | State slots per attention-DP rank: the deployment's effective `max_mamba_cache_size`, which SGLang logs at startup (`Mamba Cache is allocated. max_mamba_cache_size: N`). Running requests, waiting copies and cached states share it. |
+| `prefill_checkpoint_interval` | `64` | Prefill checkpoint grid in tokens: SGLang's lcm of the Mamba chunk (64) and the page. A multiple of `block_size`. |
+| `decode_checkpoint_interval` | `256` | SGLang `--mamba-track-interval`. A multiple of `prefill_checkpoint_interval`. |
+| `strategy` | `extra_buffer` | SGLang `--mamba-radix-cache-strategy`: `extra_buffer` or `extra_buffer_lazy`. |
+| `max_states_per_path` | Unset (no cap) | SGLang `--mamba-max-states-per-path`. Positive. |
+| `max_host_states` | Unset | State slots of the HiCache host Mamba pool (`Allocating ... hierarchical Mamba cache (N state slots)`). Required with `hicache`, rejected without it. |
 
-A token prefix is reusable only at a resident recurrent-state checkpoint.
-Splitting a radix edge does not create a checkpoint. Prefill selects an aligned
-branch checkpoint when available, otherwise the last complete checkpoint
-interval in the chunk; a short final chunk does not create a new checkpoint.
-Decode tracks the configured decode interval. With `host_loop: true`, prefill
-publication waits until its producing forward is observed, including
-one-output completion. A matched waiting request retains one private state
-copy across admission retries; admission transfers that reservation into the
-active request's three state slots, and cancellation releases it.
+AISim does not derive `max_states` from GPU memory: take it from the deployment.
+The native rank descriptor carries the same fields under `sglang.mamba_cache`.
 
-Checkpoint eviction and state-pool reclamation under pressure are not modeled.
-Exceeding `max_states` or requiring KV eviction returns an explicit runtime
-error rather than an optimistic hit or an idle pass with stranded work. Choose
-capacity sufficient for the whole replay; increasing the token pool alone does
-not increase `max_states`.
+**Where a hit ends.** A state exists only at the end of a radix node, so a
+prefix hit ends at the deepest matched node that holds one, even when the KV
+match reaches further. Splitting an edge creates no state. When the KV match
+does reach past the last state, the next prefill records a branch checkpoint at
+the last 64-token grid point inside that KV match. Otherwise a prefill
+checkpoints the last whole interval of its chunk, and a final chunk shorter than
+one interval records none. Each prefill publishes its prompt up to that
+checkpoint; with `host_loop`, publication waits until its forward is observed,
+including a one-output completion. Decode records a checkpoint at every
+`decode_checkpoint_interval` tokens, including one crossed inside an MTP burst.
+A finished request donates its last tracked state; with none tracked since its
+last publication it donates nothing.
+
+**The state pool.** A running request holds three slots with `extra_buffer` and
+two with `extra_buffer_lazy`. A request whose match ends on a state takes one
+private copy at matching and keeps it across admission retries. Each cached
+state holds one slot. When a request, a copy or a prefill checkpoint needs a
+slot and none is free, the least recently used state that no request pins is
+evicted:
+
+- The LRU is separate from the KV LRU. A match refreshes only the state it ends
+  on, not the states on its path, and an insert refreshes the state at its tail.
+- An interior node loses only its state. Its KV stays but can no longer end a
+  hit.
+- A leaf goes whole, KV and state, through KV eviction.
+
+KV-pressure eviction drops the state of every leaf it evicts. If no state can be
+evicted while no running request could free one, the replay stops with an
+error. With `max_states_per_path`, a new state frees the shallowest states on its
+path beyond the cap; tails, forks, leaves and pinned states stay, and so does
+their KV. With `extra_buffer_lazy`, a decode checkpoint takes a slot only if one
+is free; otherwise the request loses its tracked state.
+
+**With HiCache.** A backup copies the node's state too, while host state slots
+last; it evicts the least recently demoted host-only state first, removing a
+host-only leaf whole. Under `write_back`, evicting an interior state first backs
+its node up, as SGLang does. A host copy still ends a hit after the device copy
+is gone, so a device-plus-host hit ends at the deepest node with either copy,
+and a request matching a host-only state still takes a device slot for its copy.
+
+These semantics follow SGLang v0.5.23 at
+[`297e54fd`](https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90)
+(`mem_cache/unified_cache/components/mamba.py` and the unified tree core). Not
+modeled:
+
+- the transfer bytes and time of states moving between host and device;
+- restoring a loaded state on its device node, since only the request's copy is
+  counted;
+- the state refresh of LPM scoring matches;
+- the lazy strategy releasing a running request's pin on its source state when
+  the pool is full;
+- SGLang's EAGLE bigram radix keys, which shift each key by one token under MTP.
 
 The [historical Qwen diagnostic receipt](../../../benchmarks/evidence/sglang-mamba-cache/README.md)
-records input requirements, scoring commands and accuracy limits. It does not
-qualify automatic memory sizing or current-head end-to-end serving accuracy.
+records an earlier non-speculative version of this option. It does not qualify
+current-head end-to-end serving accuracy.
 
 ### SGLang decode radix cache
 

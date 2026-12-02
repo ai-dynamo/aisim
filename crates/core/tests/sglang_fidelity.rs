@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2023-2026 SGLang Team
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 //! Deterministic offline regression scenarios across admission, P/D, cache salts,
 //! and all HiCache write policies. Inputs are synthetic; no model download is needed.
@@ -13,7 +14,7 @@ use std::rc::Rc;
 
 use aisim_core::engine::{
     Backend, EngineConfig, KvEvent, KvEventData, KvEventTier, SglangConfig, SglangHiCacheConfig,
-    SglangHiCacheWritePolicy, TimingModelConfig,
+    SglangHiCacheWritePolicy, SglangMambaCacheConfig, SglangMambaStrategy, TimingModelConfig,
 };
 use aisim_core::replay::loadgen::ReplayRequestPayload;
 use aisim_core::replay::{
@@ -937,6 +938,100 @@ fn hicache_backup_pressure_waits_for_completion() {
                 assert!(blocked.terminal_time_ms >= 1010.0);
             } else {
                 assert_eq!(blocked.first_admit_ms, Some(13.0));
+            }
+        }
+    }
+}
+
+/// Run twice without engine KV events, which the hybrid state cache does not publish, and
+/// require identical reports.
+fn run_without_kv_events(spec: ReplaySpec) -> ReplayReport {
+    let run = || {
+        let mut report = Replayer::new(spec.clone(), ReplayEngineFactory::new())
+            .unwrap()
+            .with_capture_options(ReplayCaptureOptions {
+                capture_per_request: true,
+                determinism: ReplayDeterminism::CanonicalV1,
+                ..ReplayCaptureOptions::default()
+            })
+            .run()
+            .unwrap();
+        report.throughput.wall_time_ms = 0.0;
+        report
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        serde_json::to_value(&second).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&first.per_request).unwrap(),
+        serde_json::to_value(&second.per_request).unwrap()
+    );
+    first
+}
+
+/// Hybrid prefix reuse under MTP and HiCache with a small state pool, a host state cap and a
+/// per-path cap: multi-turn sessions drain deterministically, and every hit ends on a 64-token
+/// recurrent-state checkpoint within the previous turn's prompt.
+#[test]
+fn hybrid_state_pool_drains_under_mtp_and_hicache_with_state_bounded_reuse() {
+    for policy in [
+        SglangHiCacheWritePolicy::WriteThrough,
+        SglangHiCacheWritePolicy::WriteBack,
+    ] {
+        for overlap in [false, true] {
+            for strategy in [
+                SglangMambaStrategy::ExtraBuffer,
+                SglangMambaStrategy::ExtraBufferLazy,
+            ] {
+                let mut rank = sglang_rank(24);
+                rank.emit_kv_events = false;
+                rank.kv_cache_bytes_per_token = Some(1024);
+                rank.sglang.host_loop = overlap;
+                rank.aic_nextn = Some(2);
+                rank.aic_nextn_accept_rates = Some("1.0,0.5".into());
+                rank.sglang.hicache = Some(SglangHiCacheConfig {
+                    write_policy: policy,
+                    ..SglangHiCacheConfig::new(64)
+                });
+                rank.sglang.mamba_cache = Some(SglangMambaCacheConfig {
+                    prefill_checkpoint_interval: PAGE,
+                    decode_checkpoint_interval: 4 * PAGE,
+                    max_states: 8,
+                    strategy,
+                    max_states_per_path: Some(3),
+                    max_host_states: Some(6),
+                });
+                let mut requests = Vec::new();
+                let mut prompts = Vec::new();
+                for session in 0..3u32 {
+                    let mut context = prompt(100_000 * (session + 1), 4 * PAGE + 37);
+                    for turn in 0..4u32 {
+                        let id = format!("s{session}t{turn}");
+                        let arrival = f64::from(turn) * 400.0 + f64::from(session) * 50.0;
+                        requests.push(request(&id, arrival, context.clone(), 24));
+                        prompts.push((id, context.len()));
+                        context.extend(prompt(
+                            100_000 * (session + 1) + 10_000 * (turn + 1),
+                            2 * PAGE + 11,
+                        ));
+                    }
+                }
+                let label = format!("{policy:?} overlap={overlap} {strategy:?}");
+                let report = run_without_kv_events(agg_with(rank, requests));
+                assert_all_completed(&report);
+                let mut reused = 0;
+                for (index, (id, _)) in prompts.iter().enumerate() {
+                    let hit = record(&report, id).first_admission_reused_input_tokens;
+                    assert_eq!(hit % PAGE, 0, "{label} {id}: {hit}");
+                    if index % 4 > 0 {
+                        assert!(hit <= prompts[index - 1].1, "{label} {id}: {hit}");
+                    }
+                    reused += hit;
+                }
+                assert!(reused > 0, "{label}");
             }
         }
     }

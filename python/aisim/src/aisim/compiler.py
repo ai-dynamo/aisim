@@ -1249,6 +1249,8 @@ def _worker_engine_args(
         sglang["swa_prefix_tails"] = swa_prefix_tails
     if cache.hicache is not None:
         payload.setdefault("sglang", {})["hicache"] = cache.hicache.model_dump(mode="json")
+    if cache.mamba_cache is not None:
+        payload.setdefault("sglang", {})["mamba_cache"] = cache.mamba_cache.model_dump(mode="json", exclude_none=True)
     if worker.scheduler.load_balance_method != "round_robin":
         if role != "decode":
             raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for the decode role")

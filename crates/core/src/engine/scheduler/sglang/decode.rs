@@ -8,6 +8,7 @@
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 // SWA prefix reuse adapts v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb); see THIRD_PARTY_NOTICES.md.
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 use std::cmp::Reverse;
 use std::time::Duration;
@@ -256,6 +257,8 @@ pub(super) fn cache_prefix_through(
         if end > req.cached_tokens() {
             kv_manager.extend_cached_prefix(&req.sequence_tokens[..end], &mut req.kv_lease);
         }
+        // A write-through HiCache backs the published prefix up, as without states.
+        kv_manager.backup_cached_prefix(&mut req.kv_lease, end);
         req.debug_assert_invariants(config.block_size);
         return;
     }
