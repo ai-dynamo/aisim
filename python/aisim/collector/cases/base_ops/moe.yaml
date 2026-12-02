@@ -79,6 +79,13 @@ common_case_values:
     # arg_groups/cuda_graph_hook.py:500-532). Past a sweep's last row a lookup
     # holds that row's utilization, while the busiest rank's distinct experts
     # keep growing (about 113, 159 and 207 at 64, 128 and 256 tokens at EP2).
+    # The fit covers 4 to 56 tokens of serving's expert-distribution recorder (the
+    # 1- and 2-token points sit below it).
+    # The 60- and 64-token points and the 72- to 256-token points extend the same
+    # draw beyond that evidence, with no serving check yet. In the fitted range
+    # Zipf's largest per-expert load is already about twice serving's; the kernels
+    # follow the distinct count there, but whether they still do at 72 to 256
+    # tokens, where that load would weigh, is not checked.
     # benchmarks/evidence/qwen38-moe-zipf-routing/ holds the fit; docs/perf-model/collector/moe-sampling.md
     # describes the draw.
     model_sweeps:
