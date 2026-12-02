@@ -1498,15 +1498,21 @@ impl Engine {
     /// Notes on prices this engine reads from data measured on another
     /// configuration, each `"<op>: <label>"`. The Qwen3.8-Flash-Next prefill
     /// host floor notes a prefill CUDA-graph backend priced from the breakable
-    /// table (see `Qwen38PrefillHostOp::pricing_label`). Empty when every
-    /// price matches the deployment.
+    /// table (see `Qwen38PrefillHostOp::pricing_label`); its MTP decode
+    /// iteration terms note a deployment without a measured cell and a cell
+    /// with derived parts (see `Qwen38MtpIterationOp::pricing_label`). Empty
+    /// when every price matches the deployment.
     pub fn pricing_notes(&self) -> Vec<String> {
         self.context_ops
             .iter()
+            .chain(&self.generation_ops)
             .filter_map(|op| match op {
                 Op::Qwen38PrefillHost(floor) => floor
                     .pricing_label(&self.db)
                     .map(|label| format!("{}: {label}", floor.name)),
+                Op::Qwen38MtpIteration(term) => term
+                    .pricing_label(&self.db)
+                    .map(|label| format!("{}: {label}", term.name)),
                 _ => None,
             })
             .collect()
@@ -2890,13 +2896,15 @@ impl Engine {
             // isl_pass3 = isl + osl//2 and a single step (osl=2, i=0).
             let s = isl + osl / 2 + 1;
             for op in &self.generation_ops {
-                // Decode attention, the draft ops and the MTP graph terms run
-                // once per verify forward. The target-verify graph term
-                // (`generation_verify_graph`) carries no `draft_` prefix, so
-                // it is selected by variant, like the draft graph terms.
+                // Decode attention, the draft ops, the MTP graph terms and the
+                // MTP decode-iteration terms run once per verify forward. The
+                // target-verify graph term (`generation_verify_graph`) carries
+                // no `draft_` prefix, so it is selected by variant, like the
+                // draft graph terms and the iteration terms.
                 if !op.is_generation_attention()
                     && !op.name().starts_with("draft_")
                     && !op.is_mtp_graph()
+                    && !op.is_mtp_iteration()
                 {
                     continue;
                 }
@@ -4866,6 +4874,162 @@ pub(crate) mod tests {
         let mut plain = spec(None, None);
         plain.context_ops.pop();
         assert!(build(plain).unwrap().pricing_notes().is_empty());
+    }
+
+    /// A B200 TP1 SGLang 0.5.23 engine at nextn 3 whose phase ops are DB-free
+    /// norms named like the Qwen3.8 MTP forwards, with the MTP decode-iteration
+    /// terms of `tp_size` appended when `iteration` is set.
+    fn mtp_iteration_engine(iteration: bool, tp_size: u32) -> (tempfile::TempDir, Engine) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            crate::test_systems::path("b200_sxm.yaml"),
+            root.path().join("b200_sxm.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("data/b200_sxm/sglang/0.5.23")).unwrap();
+        let norm = |name: &str| {
+            Op::Elementwise(ElementwiseOp {
+                name: name.into(),
+                scale_factor: 1.0,
+                bytes_per_token: 8192.0,
+                scale_num_tokens: 1,
+                seq_split: 1,
+            })
+        };
+        let mut generation = vec![
+            norm("generation_norm"),
+            norm("draft_mtp_extend_norm"),
+            norm("draft_mtp_decode_norm"),
+        ];
+        if iteration {
+            generation.extend(crate::operators::qwen38::MTP_ITERATION_PARTS.map(|part| {
+                Op::Qwen38MtpIteration(crate::operators::qwen38::tests::iteration(
+                    part, tp_size, 1, 3,
+                ))
+            }));
+        }
+        let mut config = fixture_engine_config(Some(3));
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.23".into());
+        config.parallel.tp_size = tp_size;
+        config.parallel.moe_ep_size = Some(1);
+        let spec = EngineSpec::new(config, vec![norm("context_norm")], generation);
+        let db = PerfDatabase::load(root.path(), "b200_sxm", "sglang", "0.5.23").unwrap();
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+        (root, engine)
+    }
+
+    /// The MTP decode-iteration terms add to a decode iteration's price under
+    /// their own `iteration_` names and leave every phase op unchanged, so a
+    /// per-forward-pass breakdown by op name (`generation_` = verify,
+    /// `draft_*_decode_` / `draft_*_extend_` = the draft forwards) keeps its
+    /// values; only the whole iteration grows.
+    #[test]
+    fn mtp_iteration_terms_add_to_the_iteration_outside_every_forward() {
+        let (_with_root, with) = mtp_iteration_engine(true, 1);
+        let (_without_root, without) = mtp_iteration_engine(false, 1);
+        let requests = 8_u32;
+        let decode = ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                // The operation-level convention packs requests by the verify width.
+                num_decode_requests: requests * 4,
+                sum_decode_kv_tokens: requests * 4 * 4096,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let operations = |engine: &Engine| {
+            let estimate = engine
+                .forward_pass_estimate(std::slice::from_ref(&decode), true, None)
+                .unwrap();
+            let ops = estimate.ranks[estimate.max_rank.unwrap()]
+                .operations
+                .iter()
+                .map(|o| (o.name.clone(), o.latency_ms))
+                .collect::<BTreeMap<_, _>>();
+            (estimate.latency_ms.unwrap(), ops)
+        };
+        let (total, ops) = operations(&with);
+        let (base_total, base_ops) = operations(&without);
+        // B200 TP1 at 8 requests: (278.0 + 25.90 r) + (17.3 + 34.76 r) + (53.9 + 2.16 r) + 128.4 us.
+        let r = f64::from(requests);
+        let expected = [
+            ("iteration_sampling", 278.0 + 25.90 * r),
+            ("iteration_state_commit", 17.3 + 34.76 * r),
+            ("iteration_other", 53.9 + 2.16 * r),
+            ("iteration_host_idle", 128.4),
+        ];
+        for (name, us) in expected {
+            assert!((ops[name] * 1000.0 - us).abs() < 1e-9, "{name}");
+        }
+        let iteration_ms = expected.iter().map(|(_, us)| us).sum::<f64>() / 1000.0;
+        assert!((total - base_total - iteration_ms).abs() < 1e-12);
+        let in_a_forward = |name: &str| {
+            name.starts_with("generation_")
+                || (name.starts_with("draft_")
+                    && (name.contains("_decode_") || name.contains("_extend_")))
+        };
+        for (name, ms) in &ops {
+            if name.starts_with("iteration_") {
+                assert!(!in_a_forward(name), "{name} would land in a forward pass");
+            } else {
+                assert!(in_a_forward(name), "{name}");
+                assert_eq!(*ms, base_ops[name], "{name} moved");
+            }
+        }
+        assert_eq!(ops.len(), base_ops.len() + 4);
+        // The static decode step prices them at the decode batch too.
+        let step = |engine: &Engine| engine.decode_step_latency(requests, 4096, 2, 1.0).unwrap();
+        assert!((step(&with) - step(&without) - iteration_ms).abs() < 1e-9);
+        // Measured cell: no pricing note.
+        assert!(with.pricing_notes().is_empty());
+    }
+
+    /// The agg estimator's composed step runs the iteration terms once with its
+    /// decode work and not at all without decode requests; an unmeasured
+    /// deployment prices none and says so.
+    #[test]
+    fn mtp_iteration_terms_ride_the_composed_decode_pass_and_note_unmeasured_cells() {
+        let (_root, engine) = mtp_iteration_engine(true, 1);
+        let iteration_names = |ops: &[PerOpValue]| {
+            ops.iter()
+                .filter(|(name, ..)| name.starts_with("iteration_"))
+                .map(|(name, ms, ..)| (name.clone(), *ms))
+                .collect::<Vec<_>>()
+        };
+        let (shared, context, decode) = engine
+            .mixed_step_breakdown_per_op(64, 3, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        assert!(iteration_names(&shared).is_empty() && iteration_names(&context).is_empty());
+        let terms = iteration_names(&decode);
+        assert_eq!(terms.len(), 4);
+        let sampling = terms
+            .iter()
+            .find(|(n, _)| n == "iteration_sampling")
+            .unwrap()
+            .1;
+        assert!((sampling * 1000.0 - (278.0 + 25.90 * 3.0)).abs() < 1e-9);
+        let (_, _, prefill_only) = engine
+            .mixed_step_breakdown_per_op(64, 0, 512, 2, 0, 1.0, 1.0)
+            .unwrap();
+        assert!(
+            iteration_names(&prefill_only)
+                .iter()
+                .all(|(_, ms)| *ms == 0.0)
+        );
+
+        let (_root4, tp4) = mtp_iteration_engine(true, 4);
+        let notes = tp4.pricing_notes();
+        assert_eq!(
+            notes,
+            crate::operators::qwen38::MTP_ITERATION_PARTS
+                .map(|part| format!("iteration_{part}: not measured"))
+                .to_vec()
+        );
+        assert_eq!(tp4.decode_step_latency(8, 4096, 2, 1.0).unwrap(), {
+            let (_root_base, base) = mtp_iteration_engine(false, 4);
+            base.decode_step_latency(8, 4096, 2, 1.0).unwrap()
+        });
     }
 
     fn fixture_engine_config(nextn: Option<u32>) -> EngineConfig {

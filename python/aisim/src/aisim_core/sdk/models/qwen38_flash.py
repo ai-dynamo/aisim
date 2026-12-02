@@ -25,6 +25,9 @@ target-verify forward with its own routing, ``VERIFY_MOE_DISTRIBUTION``):
   ``nextn - 1`` single-token draft decodes (``speculative/eagle_worker_v2.py``
   ``draft`` and ``_draft_extend_for_decode``); the decodes reuse the target
   top-k and skip the indexer (``qwen4_exp.py`` ``_compute_qsa_topk_indices``);
+* with MTP, each decode iteration also prices the GPU work SGLang runs between
+  the forwards' timers (sampling, the GDN state commit, other eager kernels)
+  and its host idle, outside every forward pass;
 * with MTP, the target's GDN layers run the TARGET_VERIFY kernels over the
   ``nextn + 1`` verified tokens (``layers/attention/linear/gdn_backend.py``
   ``forward_extend``) and read the ``gdn_perf`` verify rows instead of decode rows;
@@ -643,6 +646,31 @@ class Qwen38FlashModel(Qwen35Model):
             tp = self.config.tp_size
             self.generation_ops.append(self._mtp_graph("generation_verify_graph", "verify", tp, int(self._nextn), 0))
             self.generation_ops.extend(self._mtp_generation_ops())
+            self.generation_ops.extend(self._mtp_iteration_ops())
+
+    def _mtp_iteration_ops(self) -> list:
+        """The decode iteration's GPU work between the forwards' DeviceTimer windows
+        (the verify's sampling, the GDN state commit, other eager kernels) and its
+        host idle, inside the FPM wall: once per iteration, serial with the three
+        forwards. Their ``iteration_`` names put them in no forward pass. Measured
+        per system and TP/EP size on SGLang 0.5.23 at ``nextn`` 3 (Rust
+        ``Qwen38MtpIterationOp``); elsewhere they price 0 and are noted as not measured."""
+        return [
+            _native(
+                "Qwen38MtpIteration",
+                name=f"iteration_{name}",
+                part=part,
+                tp_size=self.config.tp_size,
+                moe_ep_size=self.config.moe_ep_size,
+                nextn=int(self._nextn),
+            )
+            for name, part in (
+                ("verify_post_sampling", "sampling"),
+                ("verify_post_state_commit", "state_commit"),
+                ("verify_post_other", "other"),
+                ("host_idle", "host_idle"),
+            )
+        ]
 
     # ------------------------------------------------------------------
     # Memory

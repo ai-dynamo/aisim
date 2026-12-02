@@ -22,6 +22,10 @@
 //! - [`Qwen38PrefillHostOp`]: the host time of one prefill forward's eager
 //!   launches, a floor the engine combines with the forward's GPU time
 //!   (measured constants per prefill CUDA-graph backend, see the op).
+//! - [`Qwen38MtpIterationOp`]: the GPU work an MTP decode iteration runs
+//!   between its forwards' timers (sampling, the GDN state commit, other eager
+//!   kernels) and its host idle, once per iteration and in no forward pass
+//!   (measured constants per system and TP/EP size, see the op).
 //!
 //! Execution boundaries follow sgl-project/sglang v0.5.23
 //! (297e54fd105e974cdf401e5b4d20253a22c16f90, Apache-2.0):
@@ -558,6 +562,248 @@ impl Qwen38MtpGraphOp {
             return Ok(PerformanceResult::new(us / 1000.0, Source::Estimated));
         }
         Ok(query_mem_op(db, 0.0).scaled(f64::from(self.fallback_kernels)))
+    }
+}
+
+/// The part of a Qwen3.8 MTP decode iteration that lies inside its FPM wall but
+/// outside every forward's DeviceTimer window: GPU work between the phase timers
+/// and the GPU idle while the host launches it.
+///
+/// SGLang v0.5.23 times the three forwards of a speculative decode iteration
+/// (draft decode graph, target verify, draft-extend graph) with DeviceTimer; the
+/// iteration's FPM `wall_time` spans the first window's start to the last
+/// window's end (`observability/forward_pass_metrics.py` `FpmTiming`), so it also
+/// holds the eager work between the windows. `part` selects one kind of it, each
+/// once per decode iteration (`iteration_*` operations, which belong to no forward
+/// pass):
+///
+/// - `sampling`: the verify's speculative sampling (FlashInfer top-k/top-p
+///   renorm, the tree speculative sampling of `speculative/eagle_utils.py`,
+///   softmax, argmax);
+/// - `state_commit`: the GDN state commit of the accepted tokens
+///   (`layers/attention/hybrid_linear_attn_backend.py`: the ReplaySSM compact
+///   commit, or the masked state and conv-window scatters of the FlashInfer and
+///   Triton lanes);
+/// - `other`: every other eager kernel there (index and copy kernels, the
+///   accept-length bookkeeping, the TP broadcast, eager rows between the stages);
+/// - `host_idle`: the GPU idle inside the wall, flat in batch.
+///
+/// The kernel parts are `fixed + per_request * requests`, a measured fixed part
+/// and a measured per-request mean times the running requests (the generation
+/// batch over `nextn + 1`), see `MTP_ITERATION_US`. Batches outside a cell's
+/// measured range are extrapolated linearly. SGLang 0.5.23 at `nextn` 3 only; any
+/// other version, `nextn`, system or TP/EP size has no term (0 ms, labelled not
+/// measured in the engine's pricing notes). Under SOL the term is 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38MtpIterationOp {
+    pub name: String,
+    /// `sampling`, `state_commit`, `other` or `host_idle`.
+    pub part: String,
+    pub tp_size: u32,
+    pub moe_ep_size: u32,
+    pub nextn: u32,
+}
+
+/// The kinds of [`Qwen38MtpIterationOp::part`], kernel parts in the order of the
+/// `(fixed_us, per_request_us)` pairs of `MTP_ITERATION_US`.
+pub const MTP_ITERATION_PARTS: [&str; 4] = ["sampling", "state_commit", "other", "host_idle"];
+
+/// One measured cell: `(system, tp_size, moe_ep_size, [sampling, state_commit,
+/// other] as (fixed_us, per_request_us), host_idle_us, (lowest, highest) running
+/// requests measured)`.
+type MtpIterationCell = (&'static str, u32, u32, [(f64, f64); 3], f64, (u32, u32));
+
+/// Per decode iteration of SGLang v0.5.23 serving at `nextn` 3 (AgentX workload,
+/// seed 42), rank 0, from the kernels inside the FPM wall analogue (draft graph
+/// start to draft-extend graph end) and outside the three DeviceTimer windows,
+/// per running-request bucket with at least 5 iterations:
+///
+/// - each kernel part: the bucket MEANS of its summed kernel time (means, not
+///   medians: the H200 TP2/EP2 ReplaySSM commit is bimodal, 20-25 % of its
+///   iterations at 250-490 us). The per-request part is the median over the
+///   buckets above the smallest of the slope from the smallest bucket's mean; the
+///   fixed part is that mean minus its batch times the per-request part. A
+///   negative slope (B300 TP4/EP4 `other`, -1.45 us over two buckets) is priced
+///   flat at the median bucket mean. The parts do not overlap (summed kernel time
+///   exceeds the kernel union by at most 0.2 us);
+/// - `host_idle`: the median over buckets of the bucket median GPU idle, over the
+///   buckets whose traced wall minus windows lies within 5 % of the profiler-free
+///   FPM `wall_time` minus device time at the same batch. Medians: a few traced
+///   iterations hold multi-ms host stalls the FPM does not show at that rate.
+///
+/// Against the profiler-free FPM (wall minus device time, median per batch, every
+/// batch with 50 steps or more of the cells' AgentX captures) the cells price
+/// -2.5..+5.0 % inside their measured ranges except H200 TP2/EP2 (-1.2..+10.9 %),
+/// and -6.0..+9.7 % outside them except H200 TP2/EP2 (-2.5..+18.8 %: its FPM
+/// steps up by about 100 us between batches 6 and 7, so the cell prices +10..+19 %
+/// above it at batches 2-6 of the larger-concurrency captures).
+///
+/// Captures (nsys unless noted): B200 TP1 jobs 3100201 / 3102470, B200 TP2/EP1
+/// 3119225, B300 TP1 1744000 / 1746959, B300 TP4/EP4 1744001 / 1744469, GB300 TP1
+/// 2513385 (CUPTI through the torch profiler), GB300 TP4/EP4 2514194 (CUPTI),
+/// H200 TP2/EP2 6671089 / 6676519, H200 TP4/EP4 6727601. GB300 has one batch per
+/// cell, so its per-request parts are B300's of the same TP/EP size (same
+/// ReplaySSM commit lane and sampling path; GB300 TP1 then prices +0.5..+9.7 %
+/// against its FPM at batches 1-6). The GB300 TP4/EP4 CUPTI capture stalls the
+/// host (+940 us of idle per iteration against its FPM), so its idle is the FPM
+/// median minus the traced kernels. `benchmarks/evidence/qwen38-mtp-iteration/`
+/// holds the per-bucket tables, the FPM comparison and `recompute.py`, which
+/// prints these rows (a unit test keeps the two equal).
+const MTP_ITERATION_US: [MtpIterationCell; 8] = [
+    (
+        "b200_sxm",
+        1,
+        1,
+        [(278.0, 25.90), (17.3, 34.76), (53.9, 2.16)],
+        128.4,
+        (3, 9),
+    ),
+    (
+        "b200_sxm",
+        2,
+        1,
+        [(293.4, 23.91), (14.6, 18.28), (76.0, 1.21)],
+        133.9,
+        (2, 4),
+    ),
+    // Measured at 9-12 requests only; extrapolated elsewhere (within -6.0..+3.7 %
+    // of its FPM wall minus device time at 1-24 requests).
+    (
+        "b300_sxm",
+        1,
+        1,
+        [(178.3, 30.22), (18.2, 49.01), (45.8, 1.43)],
+        107.0,
+        (9, 12),
+    ),
+    (
+        "b300_sxm",
+        4,
+        4,
+        [(213.0, 28.89), (9.8, 12.99), (74.2, 0.00)],
+        118.3,
+        (1, 2),
+    ),
+    (
+        "gb300",
+        1,
+        1,
+        [(216.6, 30.22), (12.6, 49.01), (60.0, 1.43)],
+        114.0,
+        (2, 2),
+    ),
+    (
+        "gb300",
+        4,
+        4,
+        [(214.8, 28.89), (9.9, 12.99), (78.5, 0.00)],
+        124.6,
+        (1, 1),
+    ),
+    (
+        "h200_sxm",
+        2,
+        2,
+        [(283.1, 37.96), (9.7, 10.14), (58.1, 1.32)],
+        126.8,
+        (7, 14),
+    ),
+    (
+        "h200_sxm",
+        4,
+        4,
+        [(247.2, 41.74), (15.1, 18.73), (65.6, 1.09)],
+        111.0,
+        (7, 10),
+    ),
+];
+
+/// Cells of [`MTP_ITERATION_US`] with a derived value, each with its label.
+const MTP_ITERATION_DERIVED: [((&str, u32, u32), &str); 2] = [
+    (("gb300", 1, 1), "per-request parts from B300 TP1"),
+    (
+        ("gb300", 4, 4),
+        "per-request parts from B300 TP4/EP4; host idle from the FPM wall minus the traced kernels",
+    ),
+];
+
+/// Label of an iteration term without a measured cell.
+pub const MTP_ITERATION_NOT_MEASURED: &str = "not measured";
+
+impl Qwen38MtpIterationOp {
+    pub fn validate(&self) -> Result<(), AicError> {
+        if !MTP_ITERATION_PARTS.contains(&self.part.as_str()) {
+            return Err(config_error(format!(
+                "MTP iteration part {:?} is not one of {}",
+                self.part,
+                MTP_ITERATION_PARTS.join(", ")
+            )));
+        }
+        if self.nextn == 0 {
+            return Err(config_error("an MTP iteration term needs nextn > 0"));
+        }
+        Ok(())
+    }
+
+    /// The measured cell this op reads on `db`, if any.
+    fn cell(&self, db: &PerfDatabase) -> Option<&'static MtpIterationCell> {
+        if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
+            return None;
+        }
+        MTP_ITERATION_US.iter().find(|(system, tp, ep, ..)| {
+            *system == db.system && *tp == self.tp_size && *ep == self.moe_ep_size
+        })
+    }
+
+    /// The running requests of a generation batch of `batch_size` verify tokens.
+    fn requests(&self, batch_size: u32) -> f64 {
+        f64::from(batch_size) / f64::from(self.nextn + 1)
+    }
+
+    /// The measured us of this part at `requests` running requests, if a cell applies.
+    pub fn measured_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
+        let (_, _, _, kernels, idle, _) = self.cell(db)?;
+        let index = MTP_ITERATION_PARTS
+            .iter()
+            .position(|part| *part == self.part)?;
+        Some(match kernels.get(index) {
+            Some((fixed, per_request)) => fixed + per_request * requests,
+            None => *idle,
+        })
+    }
+
+    /// The running requests the cell read on `db` was measured at.
+    pub fn measured_requests(&self, db: &PerfDatabase) -> Option<(u32, u32)> {
+        self.cell(db).map(|(.., range)| *range)
+    }
+
+    /// `not measured` without a cell, the derivation of a derived cell, else
+    /// none. SOL prices no term and has no label.
+    pub fn pricing_label(&self, db: &PerfDatabase) -> Option<&'static str> {
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return None;
+        }
+        let Some((system, tp, ep, ..)) = self.cell(db) else {
+            return Some(MTP_ITERATION_NOT_MEASURED);
+        };
+        MTP_ITERATION_DERIVED
+            .iter()
+            .find(|(cell, _)| *cell == (*system, *tp, *ep))
+            .map(|(_, label)| *label)
+    }
+
+    /// This part at a generation batch of `batch_size` verify tokens (the
+    /// running requests times `nextn + 1`).
+    pub fn query(&self, db: &PerfDatabase, batch_size: u32) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return Ok(PerformanceResult::new(0.0, Source::Empirical));
+        }
+        let us = self
+            .measured_us(db, self.requests(batch_size))
+            .unwrap_or(0.0);
+        Ok(PerformanceResult::new(us / 1000.0, Source::Estimated))
     }
 }
 
@@ -1395,6 +1641,155 @@ pub(crate) mod tests {
         // One measured row (rows 1-1, no per-row slope): every batch reads 13.12 us.
         assert!((draft(1) - 13.12e-3).abs() < 1e-12);
         assert!((draft(6) - 13.12e-3).abs() < 1e-12);
+    }
+
+    pub(crate) fn iteration(
+        part: &str,
+        tp_size: u32,
+        moe_ep_size: u32,
+        nextn: u32,
+    ) -> Qwen38MtpIterationOp {
+        Qwen38MtpIterationOp {
+            name: format!("iteration_{part}"),
+            part: part.into(),
+            tp_size,
+            moe_ep_size,
+            nextn,
+        }
+    }
+
+    /// us of one part at `requests` running requests: the generation batch the
+    /// engine passes is `requests * (nextn + 1)` verify tokens.
+    fn iteration_us(op: &Qwen38MtpIterationOp, db: &PerfDatabase, requests: u32) -> f64 {
+        let result = op.query(db, requests * (op.nextn + 1)).unwrap();
+        result.latency_ms * 1000.0
+    }
+
+    #[test]
+    fn mtp_iteration_scales_each_kernel_part_with_the_running_requests() {
+        let (_root, db) = b200_db("0.5.23");
+        let us = |part: &str, requests| iteration_us(&iteration(part, 1, 1, 3), &db, requests);
+        // B200 TP1: fixed + per-request x requests, the generation batch over nextn + 1.
+        for requests in [1_u32, 3, 9, 40] {
+            let r = f64::from(requests);
+            assert!((us("sampling", requests) - (278.0 + 25.90 * r)).abs() < 1e-9);
+            assert!((us("state_commit", requests) - (17.3 + 34.76 * r)).abs() < 1e-9);
+            assert!((us("other", requests) - (53.9 + 2.16 * r)).abs() < 1e-9);
+            // Host idle is flat in batch.
+            assert!((us("host_idle", requests) - 128.4).abs() < 1e-9);
+        }
+        let op = iteration("sampling", 1, 1, 3);
+        assert_eq!(op.measured_requests(&db), Some((3, 9)));
+        assert_eq!(op.query(&db, 8).unwrap().source, Source::Estimated);
+        // B200 TP2/EP1 is its own cell.
+        let tp2 = iteration("state_commit", 2, 1, 3);
+        assert!((iteration_us(&tp2, &db, 4) - (14.6 + 18.28 * 4.0)).abs() < 1e-9);
+        assert_eq!(tp2.pricing_label(&db), None);
+        assert!(iteration("prefill", 1, 1, 3).query(&db, 4).is_err());
+        assert!(iteration("sampling", 1, 1, 0).query(&db, 4).is_err());
+    }
+
+    #[test]
+    fn mtp_iteration_cells_are_keyed_by_system_tp_and_ep() {
+        let (_h200, h200) = system_db("h200_sxm", "0.5.23");
+        let total = |tp, ep, requests| {
+            MTP_ITERATION_PARTS
+                .iter()
+                .map(|part| iteration_us(&iteration(part, tp, ep, 3), &h200, requests))
+                .sum::<f64>()
+        };
+        // H200 TP2/EP2 at 8 requests: kernels 350.9 + 49.42 x 8, idle 126.8.
+        let expected = 283.1 + 9.7 + 58.1 + (37.96 + 10.14 + 1.32) * 8.0 + 126.8;
+        assert!((total(2, 2, 8) - expected).abs() < 1e-9);
+        assert!(
+            (total(4, 4, 8) - (247.2 + 15.1 + 65.6 + (41.74 + 18.73 + 1.09) * 8.0 + 111.0)).abs()
+                < 1e-9
+        );
+        // H200 TP2 with EP1 was not measured: no term, labelled.
+        assert_eq!(total(2, 1, 8), 0.0);
+        let unmeasured = iteration("host_idle", 2, 1, 3);
+        assert_eq!(
+            unmeasured.pricing_label(&h200),
+            Some(MTP_ITERATION_NOT_MEASURED)
+        );
+        assert_eq!(unmeasured.measured_requests(&h200), None);
+        // GB300's cells borrow B300's per-request parts and say so.
+        let (_gb300, gb300) = system_db("gb300", "0.5.23");
+        for (tp, label) in [
+            (1, "per-request parts from B300 TP1"),
+            (
+                4,
+                "per-request parts from B300 TP4/EP4; host idle from the FPM wall minus the traced kernels",
+            ),
+        ] {
+            assert_eq!(
+                iteration("sampling", tp, tp, 3).pricing_label(&gb300),
+                Some(label)
+            );
+        }
+        let (_b300, b300) = system_db("b300_sxm", "0.5.23");
+        for (gb, b) in [((1, 1), (1, 1)), ((4, 4), (4, 4))] {
+            for (index, part) in MTP_ITERATION_PARTS[..3].iter().enumerate() {
+                let slope = |db: &PerfDatabase, (tp, ep): (u32, u32)| {
+                    let op = iteration(part, tp, ep, 3);
+                    op.measured_us(db, 2.0).unwrap() - op.measured_us(db, 1.0).unwrap()
+                };
+                assert!(
+                    (slope(&gb300, gb) - slope(&b300, b)).abs() < 1e-9,
+                    "{part} {index}"
+                );
+            }
+        }
+        assert_eq!(iteration("sampling", 1, 1, 3).pricing_label(&b300), None);
+    }
+
+    #[test]
+    fn mtp_iteration_has_no_term_off_the_measured_deployments() {
+        let (_root, db) = b200_db("0.5.23");
+        for part in MTP_ITERATION_PARTS {
+            // Another nextn or TP size: no cell, no term, labelled not measured.
+            for op in [iteration(part, 1, 1, 1), iteration(part, 4, 1, 3)] {
+                assert_eq!(op.query(&db, 32).unwrap().latency_ms, 0.0);
+                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_NOT_MEASURED));
+            }
+        }
+        // Another SGLang version.
+        let (_other, v24) = b200_db("0.5.24");
+        let op = iteration("sampling", 1, 1, 3);
+        assert_eq!(op.query(&v24, 8).unwrap().latency_ms, 0.0);
+        assert_eq!(op.pricing_label(&v24), Some(MTP_ITERATION_NOT_MEASURED));
+        // An unmeasured system.
+        let (_h100, h100) = system_db("h100_sxm", "0.5.23");
+        assert_eq!(op.query(&h100, 8).unwrap().latency_ms, 0.0);
+        // SOL prices nothing and notes nothing.
+        let sol = db.with_mode(DatabaseMode::Sol, crate::common::enums::TransferPolicy::ALL);
+        assert_eq!(op.query(&sol, 8).unwrap().latency_ms, 0.0);
+        assert_eq!(op.pricing_label(&sol), None);
+    }
+
+    #[test]
+    fn mtp_iteration_table_rows_are_consistent() {
+        let mut keys = MTP_ITERATION_US
+            .iter()
+            .map(|(system, tp, ep, ..)| (*system, *tp, *ep))
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(
+            keys.len(),
+            MTP_ITERATION_US.len(),
+            "one row per system and TP/EP size"
+        );
+        for (system, tp, ep, kernels, idle, (lo, hi)) in MTP_ITERATION_US {
+            assert!(
+                kernels.iter().all(|&(f, p)| f > 0.0 && p >= 0.0),
+                "{system} TP{tp}/EP{ep}"
+            );
+            assert!(idle > 0.0 && lo >= 1 && lo <= hi, "{system} TP{tp}/EP{ep}");
+        }
+        for (cell, _) in MTP_ITERATION_DERIVED {
+            assert!(keys.contains(&cell), "{cell:?} is a table row");
+        }
     }
 
     fn host(tp_size: u32) -> Qwen38PrefillHostOp {
