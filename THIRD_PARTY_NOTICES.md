@@ -2757,10 +2757,10 @@ The ARM64 image child is
 `sha256:52b793567651780dc529647a211a3d15cec11ebc872ac7492636d7d75340eab4`.
 Within the Python distribution, the current original path and SHA-256 inventory
 for the source-bound vLLM interfaces is in
-[`collector/fpm_forward/runtime/vllm-kimi-k31.example.json`](https://github.com/ai-dynamo/aisim/blob/71d370e3ed88ecea22b5170fb8e10e9a80515d96/python/aisimulate/collector/fpm_forward/runtime/vllm-kimi-k31.example.json).
+[`collector/fpm_forward/runtime/vllm-kimi-k31.example.json`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/vllm-kimi-k31.example.json).
 The inspected reference `vllm/v1/attention/backends/registry.py` listed above
 is outside that hash inventory. The adjacent
-[`collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md`](https://github.com/ai-dynamo/aisim/blob/71d370e3ed88ecea22b5170fb8e10e9a80515d96/python/aisimulate/collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md)
+[`collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md)
 records their observation contracts.
 The K3.1 importer and its tests adapt the block-outer footprint calculation
 from `vllm/v1/core/kv_cache_planning.py` into a check of the observed group
