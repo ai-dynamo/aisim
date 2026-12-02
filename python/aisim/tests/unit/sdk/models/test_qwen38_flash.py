@@ -919,9 +919,11 @@ def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(c
     report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
     provenance = report.metadata["prediction_provenance"]
     assert provenance["prefill"]["notes"] == [f"context_host_launch: {GRAPH_BACKEND_LABELS[None]}"]
-    decode_notes = provenance["decode"].get("notes", [])
-    assert not [note for note in decode_notes if note.startswith("context_host_launch")]
-    assert all(note.startswith("iteration_") for note in decode_notes)
+    # The decode role reads only its MTP decode-iteration terms: the measured
+    # B200 TP1 cell notes its request range once, and no prefill-floor note.
+    assert provenance["decode"]["notes"] == [
+        "iteration_verify_post_sampling: measured at 3-9 requests; extrapolated elsewhere"
+    ]
 
 
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])

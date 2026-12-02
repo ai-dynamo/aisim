@@ -5149,7 +5149,11 @@ pub(crate) mod tests {
             with.pricing_notes(ForwardPassWorkerType::Aggregated),
             vec!["iteration_sampling: measured at 3-9 requests; extrapolated elsewhere"]
         );
-        assert!(without.pricing_notes(ForwardPassWorkerType::Aggregated).is_empty());
+        assert!(
+            without
+                .pricing_notes(ForwardPassWorkerType::Aggregated)
+                .is_empty()
+        );
     }
 
     /// The agg estimator's composed step runs the iteration terms once with its
