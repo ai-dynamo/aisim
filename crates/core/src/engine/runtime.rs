@@ -11,7 +11,7 @@ use anyhow::Result;
 use crate::engine::belady::BeladyOracle;
 use crate::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, RankIdentity};
 use crate::engine::host_offload::{G2Binding, SharedG2Pool};
-use crate::engine::scheduler::{SchedulerRank, engine_seed_offset};
+use crate::engine::scheduler::{Scheduler, SchedulerBuilder, SchedulerRank, engine_seed_offset};
 use crate::engine::{EngineConfig, TimingModel};
 
 /// A single-rank or attention-DP engine.
@@ -29,6 +29,8 @@ pub struct EngineFactory {
     timing: Arc<dyn TimingModel>,
     belady_oracle: Option<BeladyOracle>,
     g2: Option<G2Binding>,
+    /// Replaces the backend's built-in scheduler on every rank.
+    scheduler: Option<SchedulerBuilder>,
 }
 
 impl EngineFactory {
@@ -46,6 +48,7 @@ impl EngineFactory {
             timing,
             belady_oracle: None,
             g2: None,
+            scheduler: None,
         })
     }
 
@@ -57,6 +60,7 @@ impl EngineFactory {
             timing,
             belady_oracle: None,
             g2: None,
+            scheduler: None,
         })
     }
 
@@ -81,6 +85,28 @@ impl EngineFactory {
         })
     }
 
+    /// Put the scheduler `build` returns behind every rank this factory
+    /// builds, in place of the backend's own. `build` receives the rank's
+    /// identity and this factory's timing provider. The scheduler owns its KV
+    /// tiers and its pass launch: the configuration's `native_host_offload`
+    /// and `launch` must be unset, and its KV cache fields are not read.
+    /// It also owns pass timing: `speedup_ratio` must be 0 or 1 and
+    /// `decode_speedup_ratio` must be 1 (unscaled).
+    pub fn with_scheduler(
+        self,
+        build: impl Fn(RankIdentity, Arc<dyn TimingModel>) -> Result<Box<dyn Scheduler>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.with_scheduler_builder(Arc::new(build))
+    }
+
+    pub(crate) fn with_scheduler_builder(mut self, build: SchedulerBuilder) -> Self {
+        self.scheduler = Some(build);
+        self
+    }
+
     pub(crate) fn reset_timing_evidence(&self) -> Result<()> {
         self.timing.reset_evidence()
     }
@@ -93,6 +119,7 @@ impl EngineFactory {
         self.config.native_host_offload.is_some()
             || self.config.sglang.hicache.is_some()
             || self.config.frontend.is_some()
+            || self.scheduler.is_some()
     }
 
     /// Whether ranks built by this factory can hold outputs past their pass
@@ -107,6 +134,29 @@ impl EngineFactory {
             self.config.sglang.mamba_cache.is_none() || identity.dp_size.get() == 1,
             "sglang.mamba_cache currently requires dp_size=1"
         );
+        if let Some(build) = &self.scheduler {
+            anyhow::ensure!(
+                self.config.speedup_ratio == 0.0 || self.config.speedup_ratio == 1.0,
+                "a custom scheduler owns its pass timing; speedup_ratio must be 0 or 1 (unscaled)"
+            );
+            anyhow::ensure!(
+                self.config.decode_speedup_ratio == 1.0,
+                "a custom scheduler owns its pass timing; decode_speedup_ratio must be 1 (unscaled)"
+            );
+            anyhow::ensure!(
+                self.config.native_host_offload.is_none()
+                    && self.belady_oracle.is_none()
+                    && self.config.launch.is_none(),
+                "a custom scheduler owns its KV tiers and its pass launch; unset host_offload, \
+                 launch and the Belady policy"
+            );
+            return SchedulerRank::with_scheduler(
+                identity,
+                &self.config,
+                Arc::clone(&self.timing),
+                build(identity, Arc::clone(&self.timing))?,
+            );
+        }
         let seed_offset = engine_seed_offset(identity)?;
         let mut rank = SchedulerRank::new_with_g2(
             identity,

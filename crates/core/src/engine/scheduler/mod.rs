@@ -3,6 +3,7 @@
 
 //! Engine-specific scheduling implementations.
 
+mod interface;
 mod kv_event_sink;
 mod queue_metrics;
 mod rank;
@@ -20,9 +21,10 @@ use crate::engine::common::protocols::OutputSignal;
 use crate::engine::generalized::SameTimestampRetry;
 use crate::engine::host_offload::HostTierHandle;
 use crate::engine::{
-    CacheTierAttribution, DecodeAcceptance, HostOffloadObserver, IterationMs, KvEvent,
-    KvHintSource, PressureEvent, RankWork, modeled_duration_ms,
+    CacheTierAttribution, DecodeAcceptance, ForwardPassMetrics, HostOffloadObserver, IterationMs,
+    KvEvent, KvHintSource, PressureEvent, RankWork, modeled_duration_ms,
 };
+pub use interface::{HandoffCommand, Scheduler, SchedulerBuilder};
 pub(crate) use kv_event_sink::{CapturedKvEventBuffer, capture_kv_event_sink};
 pub(crate) use source_holds::{
     ActiveHandoffRequests, DestinationHolds, PendingDestinations, RemovedSource, SourceCompletion,
@@ -270,18 +272,28 @@ impl MockerMetrics {
     }
 }
 
+/// A request's admission into a pass.
 #[derive(Debug, Clone)]
-pub(crate) struct AdmissionEvent {
-    pub(crate) uuid: Uuid,
-    pub(crate) reused_input_tokens: usize,
-    pub(crate) cache_tier_attribution: Option<CacheTierAttribution>,
+pub struct AdmissionEvent {
+    pub uuid: Uuid,
+    /// Prompt tokens the request reuses from all KV-cache tiers.
+    pub reused_input_tokens: usize,
+    /// Which tiers they came from, when the scheduler tracks it.
+    pub cache_tier_attribution: Option<CacheTierAttribution>,
 }
 
+/// What one scheduler pass produced, from [`Scheduler::resolve_pass`].
+///
+/// Build it with [`Self::new`]; the fields a scheduler outside this crate may
+/// set are public, and more can be added.
 #[derive(Debug, Clone)]
-pub(crate) struct EnginePassResult {
+#[non_exhaustive]
+pub struct EnginePassResult {
     pub(crate) forward_time: ForwardTime,
-    pub(crate) committed_requests: Vec<Uuid>,
-    pub(crate) end_ms: f64,
+    /// Requests the pass committed work for.
+    pub committed_requests: Vec<Uuid>,
+    /// When the pass's forward ends.
+    pub end_ms: f64,
     /// Modeled pass boundary with serial batch selection excluded, when charged.
     pub(crate) end_without_selection_ms: Option<f64>,
     /// Scheduler-owned same-timestamp convergence status. This is not an
@@ -289,8 +301,12 @@ pub(crate) struct EnginePassResult {
     pub(crate) same_timestamp_retry: SameTimestampRetry,
     #[cfg(test)]
     pub(crate) completed_requests: usize,
-    pub(crate) output_signals: Vec<OutputSignal>,
-    pub(crate) admissions: Vec<AdmissionEvent>,
+    /// The tokens and completions of the pass, released when its forward
+    /// ends.
+    pub output_signals: Vec<OutputSignal>,
+    /// The requests the pass admits. The replay counts a request's tokens
+    /// and completion only once it has been admitted.
+    pub admissions: Vec<AdmissionEvent>,
     pub(crate) g1_prefix_cache_lookup: Option<crate::engine::PrefixCacheLookupCounts>,
     /// KV-pressure actions committed while selecting this pass.
     pub(crate) pressure_events: Vec<PressureEvent>,
@@ -308,6 +324,62 @@ pub(crate) struct EnginePassResult {
     /// outputs, after launching this pass. `None` when the previous pass's
     /// outputs left at its end.
     pub(crate) previous_returned_ms: Option<f64>,
+}
+
+impl EnginePassResult {
+    /// Set this pass's scheduling statistics for replay observers and scaling
+    /// policies. Report the work selected for this pass and the requests still
+    /// queued after selection, even when the scheduler prices the pass itself.
+    /// `duration_ms` is the forward duration, excluding time waiting at an
+    /// attention-DP barrier. This does not change the pass's `end_ms` or price.
+    pub fn set_forward_pass_metrics(&mut self, metrics: ForwardPassMetrics) {
+        self.fpm = Some(ForwardPassSnapshot {
+            num_prefill_requests: metrics.num_prefill_requests,
+            sum_prefill_tokens: metrics.sum_prefill_tokens,
+            var_prefill_length: metrics.var_prefill_length,
+            sum_prefill_kv_tokens: metrics.sum_prefill_kv_tokens,
+            num_decode_requests: metrics.num_decode_requests,
+            sum_decode_kv_tokens: metrics.sum_decode_kv_tokens,
+            var_decode_kv_tokens: metrics.var_decode_kv_tokens,
+            num_queued_prefill: metrics.num_queued_prefill,
+            sum_queued_prefill_tokens: metrics.sum_queued_prefill_tokens,
+            var_queued_prefill_length: metrics.var_queued_prefill_length,
+            num_queued_decode: metrics.num_queued_decode,
+            sum_queued_decode_kv_tokens: metrics.sum_queued_decode_kv_tokens,
+            var_queued_decode_kv_tokens: metrics.var_queued_decode_kv_tokens,
+            wall_time_secs: metrics.duration_ms / 1_000.0,
+        });
+    }
+
+    /// A pass whose forward ends at `end_ms` and yields `output_signals`.
+    /// For a supplied [`Scheduler`], the forward spans from the `now_ms`
+    /// passed to `schedule` through `end_ms`. Replay uses that duration to
+    /// account for attention-DP wait when the scheduler prices its own pass.
+    pub fn new(end_ms: f64, output_signals: Vec<OutputSignal>) -> Self {
+        Self {
+            forward_time: ForwardTime::default(),
+            committed_requests: Vec::new(),
+            end_ms,
+            end_without_selection_ms: None,
+            same_timestamp_retry: SameTimestampRetry::NotApplicable,
+            #[cfg(test)]
+            completed_requests: output_signals
+                .iter()
+                .filter(|signal| signal.completed)
+                .count(),
+            output_signals,
+            admissions: Vec::new(),
+            g1_prefix_cache_lookup: None,
+            pressure_events: Vec::new(),
+            lifecycle_events: Vec::new(),
+            mocker_metrics: MockerMetrics::default(),
+            kv_event_visibility: KvEventVisibility::PassEnd,
+            kv_events: Vec::new(),
+            fpm: None,
+            decode_acceptance: DecodeAcceptance::default(),
+            previous_returned_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,15 +420,22 @@ impl AdmissionInvariant {
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum EngineCore {
+    /// vLLM and TRT-LLM. Its per-pass and command methods are called through
+    /// the scheduler interface by static dispatch, so the built-in core costs
+    /// what a direct call does.
     Vllm(VllmCore),
     Sglang(SglangCore),
+    /// Any other scheduler behind the interface, from
+    /// `EngineFactory::with_scheduler`. The replay's shared tiers and
+    /// observers are not wired into it.
+    Custom(Box<dyn Scheduler>),
 }
 
 impl EngineCore {
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
         match self {
-            Self::Vllm(core) => core.prepare_group_pass(wave_step, dp_size),
             Self::Sglang(core) => core.prepare_group_pass(wave_step),
+            Self::Vllm(_) | Self::Custom(_) => {}
         }
     }
 
@@ -364,6 +443,7 @@ impl EngineCore {
         match self {
             Self::Sglang(core) => core.prefill_in_pass(),
             Self::Vllm(_) => false,
+            Self::Custom(_) => false,
         }
     }
 
@@ -371,6 +451,7 @@ impl EngineCore {
         match self {
             Self::Sglang(core) => core.model_work_in_pass(),
             Self::Vllm(_) => false,
+            Self::Custom(_) => false,
         }
     }
 
@@ -379,6 +460,7 @@ impl EngineCore {
         match self {
             Self::Sglang(core) => core.last_forward_ms(),
             Self::Vllm(_) => None,
+            Self::Custom(_) => None,
         }
     }
 
@@ -386,6 +468,7 @@ impl EngineCore {
         match self {
             Self::Sglang(core) => core.finish_group_pass(any_rank_prefilled, any_rank_ran_model),
             Self::Vllm(_) => {}
+            Self::Custom(_) => {}
         }
     }
 
@@ -396,7 +479,7 @@ impl EngineCore {
     ) {
         match self {
             Self::Vllm(core) => core.set_g3_offload(registry, node),
-            Self::Sglang(_) => {}
+            Self::Sglang(_) | Self::Custom(_) => {}
         }
     }
 
@@ -409,7 +492,7 @@ impl EngineCore {
     ) -> Option<anyhow::Result<HostTierHandle>> {
         match self {
             Self::Vllm(core) => Some(core.set_kvcr(registry, rank, gpus_per_rank)),
-            Self::Sglang(_) => None,
+            Self::Sglang(_) | Self::Custom(_) => None,
         }
     }
 
@@ -417,6 +500,7 @@ impl EngineCore {
         match self {
             Self::Vllm(core) => core.set_host_offload_observer(observer),
             Self::Sglang(core) => core.set_host_offload_observer(observer),
+            Self::Custom(_) => {}
         }
     }
 
@@ -424,6 +508,7 @@ impl EngineCore {
     pub(crate) fn receive(&mut self, request: DirectRequest) -> Uuid {
         match self {
             Self::Vllm(core) => core.receive(request),
+            Self::Custom(_) => unreachable!("tests build the native cores"),
             Self::Sglang(core) => core.receive(request),
         }
     }
@@ -432,48 +517,55 @@ impl EngineCore {
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Vllm(core) => core.is_empty(),
+            Self::Custom(_) => unreachable!("tests build the native cores"),
             Self::Sglang(core) => core.is_empty(),
         }
     }
 
     pub(crate) fn is_drained(&self) -> bool {
         match self {
-            Self::Vllm(core) => core.is_drained(),
+            Self::Vllm(core) => Scheduler::is_drained(core),
+            Self::Custom(core) => core.is_drained(),
             Self::Sglang(core) => core.is_drained(),
         }
     }
 
     pub(crate) fn is_ready(&self) -> bool {
         match self {
-            Self::Vllm(core) => core.is_ready(),
+            Self::Vllm(core) => Scheduler::has_requests(core),
+            Self::Custom(core) => core.has_requests(),
             Self::Sglang(core) => core.is_ready(),
         }
     }
 
     pub(crate) fn next_internal_deadline_ms(&self) -> Option<f64> {
         match self {
-            Self::Vllm(core) => core.next_internal_deadline_ms(),
+            Self::Vllm(core) => Scheduler::next_internal_deadline_ms(core),
+            Self::Custom(core) => core.next_internal_deadline_ms(),
             Self::Sglang(core) => core.next_internal_deadline_ms(),
         }
     }
 
     pub(crate) fn process_internal_work(&mut self, now_ms: f64) {
         match self {
-            Self::Vllm(core) => core.process_internal_work(now_ms),
+            Self::Vllm(core) => Scheduler::process_internal_work(core, now_ms),
+            Self::Custom(core) => core.process_internal_work(now_ms),
             Self::Sglang(core) => core.process_internal_work(now_ms),
         }
     }
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
         match self {
-            Self::Vllm(core) => core.complete_engine_boundary(now_ms),
+            Self::Vllm(core) => Scheduler::update_from_output(core, now_ms),
+            Self::Custom(core) => core.update_from_output(now_ms),
             Self::Sglang(core) => core.complete_engine_boundary(now_ms),
         }
     }
 
     pub(crate) fn waiting_for_external_command(&self) -> bool {
         match self {
-            Self::Vllm(core) => core.waiting_for_external_command(),
+            Self::Vllm(core) => Scheduler::waiting_for_external_command(core),
+            Self::Custom(core) => core.waiting_for_external_command(),
             Self::Sglang(core) => core.waiting_for_external_command(),
         }
     }
@@ -484,7 +576,11 @@ impl EngineCore {
         command: SchedulerCommand,
     ) -> anyhow::Result<SchedulerCommandResult> {
         match self {
-            Self::Vllm(core) => core.apply_command(command),
+            Self::Vllm(core) => {
+                interface::apply_command(core, command, true, None).map(|effects| effects.result)
+            }
+            Self::Custom(core) => interface::apply_command(core.as_mut(), command, true, None)
+                .map(|effects| effects.result),
             Self::Sglang(core) => core.apply_command(command),
         }
     }
@@ -496,7 +592,12 @@ impl EngineCore {
         allow_destination_admission: bool,
     ) -> anyhow::Result<SchedulerCommandEffects> {
         match self {
-            Self::Vllm(core) => core.apply_command_effects(command, allow_destination_admission),
+            Self::Vllm(core) => {
+                interface::apply_command(core, command, allow_destination_admission, None)
+            }
+            Self::Custom(core) => {
+                interface::apply_command(core.as_mut(), command, allow_destination_admission, None)
+            }
             Self::Sglang(core) => core.apply_command_effects(command, allow_destination_admission),
         }
     }
@@ -509,8 +610,14 @@ impl EngineCore {
     ) -> anyhow::Result<SchedulerCommandEffects> {
         match self {
             Self::Vllm(core) => {
-                core.apply_command_effects_at(command, allow_destination_admission, Some(now_ms))
+                interface::apply_command(core, command, allow_destination_admission, Some(now_ms))
             }
+            Self::Custom(core) => interface::apply_command(
+                core.as_mut(),
+                command,
+                allow_destination_admission,
+                Some(now_ms),
+            ),
             Self::Sglang(core) => {
                 core.apply_command_effects_at(command, allow_destination_admission, Some(now_ms))
             }
@@ -519,14 +626,16 @@ impl EngineCore {
 
     pub(crate) fn retry_pending_destinations(&mut self) -> Vec<SchedulerLifecycleEvent> {
         match self {
-            Self::Vllm(core) => core.retry_pending_destinations(),
+            Self::Vllm(core) => Scheduler::retry_pending_destinations(core),
+            Self::Custom(core) => core.retry_pending_destinations(),
             Self::Sglang(core) => core.retry_pending_destinations(),
         }
     }
 
     pub(crate) fn drain_kv_events(&self) -> Vec<KvEvent> {
         match self {
-            Self::Vllm(core) => core.drain_kv_events(),
+            Self::Vllm(core) => Scheduler::drain_kv_events(core),
+            Self::Custom(core) => core.drain_kv_events(),
             Self::Sglang(core) => core.drain_kv_events(),
         }
     }
@@ -535,6 +644,7 @@ impl EngineCore {
     pub(crate) fn num_requests(&self) -> usize {
         match self {
             Self::Vllm(core) => core.num_requests(),
+            Self::Custom(_) => unreachable!("tests build the native cores"),
             Self::Sglang(core) => core.num_requests(),
         }
     }
@@ -552,15 +662,21 @@ impl EngineCore {
     ) -> anyhow::Result<EnginePassResult> {
         match self {
             Self::Vllm(core) => core.try_execute_hidden_pass(now_ms),
+            Self::Custom(_) => unreachable!("tests build the native cores"),
             Self::Sglang(core) => core.try_execute_hidden_pass(now_ms),
         }
     }
 
     /// Commit one pass's scheduling and return its model work, leaving the
     /// pass unpriced until [`Self::resolve_pass`].
-    pub(crate) fn schedule_pass(&mut self, now_ms: f64) -> anyhow::Result<RankWork> {
+    pub(crate) fn schedule_pass(
+        &mut self,
+        now_ms: f64,
+        throttle_prefills: bool,
+    ) -> anyhow::Result<RankWork> {
         match self {
-            Self::Vllm(core) => core.schedule_pass(None, now_ms),
+            Self::Vllm(core) => Scheduler::schedule(core, now_ms, throttle_prefills),
+            Self::Custom(core) => core.schedule(now_ms, throttle_prefills),
             Self::Sglang(core) => core.schedule_pass(None, now_ms),
         }
     }
@@ -572,7 +688,8 @@ impl EngineCore {
         iteration: Option<&IterationMs>,
     ) -> anyhow::Result<EnginePassResult> {
         match self {
-            Self::Vllm(core) => core.resolve_pass(iteration),
+            Self::Vllm(core) => Scheduler::resolve_pass(core, iteration),
+            Self::Custom(core) => core.resolve_pass(iteration),
             Self::Sglang(core) => core.resolve_pass(iteration),
         }
     }
@@ -633,6 +750,7 @@ mod tests {
         match core {
             EngineCore::Vllm(core) => core.destination_reservation_attempts(),
             EngineCore::Sglang(core) => core.destination_reservation_attempts(),
+            EngineCore::Custom(_) => unreachable!("tests build the native cores"),
         }
     }
 
@@ -640,6 +758,7 @@ mod tests {
         match core {
             EngineCore::Vllm(core) => core.mocker_metrics(),
             EngineCore::Sglang(core) => core.mocker_metrics(),
+            EngineCore::Custom(core) => core.make_stats(),
         }
     }
 
@@ -914,10 +1033,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(owner.lifecycle_events.len(), 1);
-            let occupied_before = match &destination {
-                EngineCore::Vllm(core) => core.mocker_metrics().active_decode_blocks,
-                EngineCore::Sglang(core) => core.mocker_metrics().active_decode_blocks,
-            };
+            let occupied_before = request_metrics(&destination).active_decode_blocks;
             assert!(occupied_before > 0);
 
             let blocked = destination
@@ -946,10 +1062,7 @@ mod tests {
             assert!(pass.output_signals.is_empty());
             assert_eq!(pass.end_ms, 0.0);
             assert_eq!(destination.num_requests(), 1);
-            let occupied_after = match &destination {
-                EngineCore::Vllm(core) => core.mocker_metrics().active_decode_blocks,
-                EngineCore::Sglang(core) => core.mocker_metrics().active_decode_blocks,
-            };
+            let occupied_after = request_metrics(&destination).active_decode_blocks;
             assert_eq!(occupied_after, occupied_before);
 
             assert_eq!(
@@ -1172,10 +1285,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(reserved.lifecycle_events.len(), 1);
-            let reserved_occupancy = match &destination {
-                EngineCore::Vllm(core) => core.mocker_metrics().active_decode_blocks,
-                EngineCore::Sglang(core) => core.mocker_metrics().active_decode_blocks,
-            };
+            let reserved_occupancy = request_metrics(&destination).active_decode_blocks;
             assert!(reserved_occupancy > 0);
 
             destination.receive(DirectRequest {
@@ -1186,20 +1296,14 @@ mod tests {
             });
             let pass = destination.execute_hidden_pass(0.0);
             assert_eq!(pass.admissions.len(), 1);
-            let before_activation = match &destination {
-                EngineCore::Vllm(core) => core.mocker_metrics().active_decode_blocks,
-                EngineCore::Sglang(core) => core.mocker_metrics().active_decode_blocks,
-            };
+            let before_activation = request_metrics(&destination).active_decode_blocks;
             assert_eq!(
                 destination
                     .apply_command(SchedulerCommand::ActivateDestination { handoff_id })
                     .unwrap(),
                 SchedulerCommandResult::Applied
             );
-            let activated_occupancy = match &destination {
-                EngineCore::Vllm(core) => core.mocker_metrics().active_decode_blocks,
-                EngineCore::Sglang(core) => core.mocker_metrics().active_decode_blocks,
-            };
+            let activated_occupancy = request_metrics(&destination).active_decode_blocks;
             assert_eq!(activated_occupancy, before_activation);
             assert_eq!(
                 destination
