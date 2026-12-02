@@ -209,8 +209,10 @@ whose MoE plan had the Qwen3.8-Flash-Next row.
   once, then both 32-token runs under nsys. From this directory: `AISIM=<repository>/python/aisim SWAP=$PWD/swap
   OUT=<output dir> bash swap/step_swap.sh`. Only its paths differ from the script as run.
 - **Per-draw kernel time:** `swap/perdraw_fused_moe.py`, run in `$OUT` after the steps, ties each fused_moe launch
-  under nsys to its draw and writes `perdraw_fused_moe.json`. Rerun on the run's nsys exports, it reproduces the
-  committed `swap/perdraw_fused_moe.json` exactly. The nsys exports (2.7 and 3.3 MB) are not copied.
+  under nsys to its draw and writes `perdraw_fused_moe.json`. The analysis ran inline after the run; its code was
+  recovered from the analysis session's record. Rerun on the run's nsys exports, it reproduces the committed
+  `swap/perdraw_fused_moe.json` exactly. The nsys exports (2.7 and 3.3 MB) are not committed; they are kept on the
+  cluster.
 
 ## MoE collector vs serving parity
 
@@ -260,8 +262,8 @@ storage paths replaced by variables.
 | B300 zipf collection | 1776314 | 1 × B300 | about 2 min | 0.03 | `a7974eb85` | aisim-data `257447fc` |
 | GB300 zipf collection | 2508846 | 4 × GB300 (node held, 1 used) | about 2 min | 0.13 | `a7974eb85` | aisim-data `257447fc` |
 
-`fef9c9b49` is on branch `aisim-2540-moe-zipf`; this branch carries it rebased as `de5c9db60`, with the same MoE
-collector, helper and case files. `a7974eb85` is the head of pull request 1073. The Blackwell rows' evidence package
+`fef9c9b49` is the commit the smoke and split ran; pull request 1073 carries it rebased as `de5c9db60`, with the
+same MoE collector, helper and case files. `a7974eb85` is the head of pull request 1073. The Blackwell rows' evidence package
 is aisim-data-internal `372266a9`.
 
 **H200 runs (smoke, split, zipf collection).** Each ran in the `lmsysorg/sglang:v0.5.23` amd64 image (squashfs

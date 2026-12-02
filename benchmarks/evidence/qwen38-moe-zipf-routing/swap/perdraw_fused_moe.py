@@ -9,7 +9,9 @@ launches are paired as (gate_up, down), the first 5 pairs are dropped and pair i
 perdraw_fused_moe.json and prints the mean over the 20 draws of each set and the pooled fit
 fused_moe_us = a + b * distinct local experts (EP2 rank 0, experts 0..255).
 
-The analysis ran inline after the run; this file holds that code unchanged apart from this header.
+The analysis ran inline after the run. Its code was recovered from the analysis session's record and is unchanged
+apart from this header. Rerun on the run's nsys exports, it reproduces perdraw_fused_moe.json exactly; the exports are
+not committed (they are kept on the cluster).
 """
 
 import csv, json, statistics, collections
