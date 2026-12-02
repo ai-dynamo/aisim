@@ -1338,8 +1338,10 @@ fn test_trace_smoke_reports_decode_only_tokens() {
     );
 }
 
-#[test]
-fn prefill_truncates_the_output_plan_without_mutating_decode() {
+#[rstest::rstest]
+fn prefill_truncates_the_output_plan_without_mutating_decode(
+    #[values(HandoffOrder::SourceFirst, HandoffOrder::DestinationFirst)] order: HandoffOrder,
+) {
     let original_output_token_ids = vec![11, 12, 13];
     let request = DirectRequest {
         tokens: vec![1; 128],
@@ -1353,23 +1355,37 @@ fn prefill_truncates_the_output_plan_without_mutating_decode() {
         ReplayRequestPayload::materialized(request),
         0.0,
         HandoffId::new(Uuid::from_u128(90_021)),
-        HandoffOrder::SourceFirst,
+        order,
         0.0,
         None,
         None,
     );
+    let stored_prompt = state.materialized_tokens().unwrap().unwrap().as_ptr();
 
-    let prefill = state.build_prefill_request().unwrap();
+    let (prefill, decode) = match order {
+        HandoffOrder::SourceFirst => {
+            let prefill = state.build_prefill_request().unwrap();
+            (prefill, state.build_destination_request().unwrap())
+        }
+        HandoffOrder::DestinationFirst => {
+            let decode = state.build_destination_request().unwrap();
+            (state.build_prefill_request().unwrap(), decode)
+        }
+    };
+    let later = if order == HandoffOrder::SourceFirst {
+        &decode
+    } else {
+        &prefill
+    };
+    assert_eq!(later.tokens.as_ptr(), stored_prompt);
+    assert!(state.materialized_tokens().is_err());
+    assert_eq!((state.input_tokens, state.output_tokens), (128, 3));
     assert_eq!(prefill.max_output_tokens, 1);
     assert_eq!(prefill.output_token_ids.as_deref(), Some(&[11][..]));
     let prefill_plan = prefill.output_token_ids.as_ref().unwrap();
     assert_eq!(prefill_plan.capacity(), prefill_plan.len());
     assert_eq!(
-        state
-            .original_request()
-            .unwrap()
-            .output_token_ids
-            .as_deref(),
+        decode.output_token_ids.as_deref(),
         Some(original_output_token_ids.as_slice())
     );
 }
@@ -3176,7 +3192,7 @@ fn source_first_workload_stays_compact_until_prefill_worker_submission() {
     runtime.apply_scaling(1, config.num_decode_workers).unwrap();
     assert!(runtime.drive_pending_actions().unwrap());
 
-    assert_eq!(runtime.state(uuid).unwrap().input_length().unwrap(), 128);
+    assert_eq!(runtime.state(uuid).unwrap().input_tokens, 128);
     assert!(
         runtime
             .state(uuid)
@@ -3213,7 +3229,7 @@ fn destination_first_workload_materializes_for_decode_reservation_then_completes
     assert!(runtime.release_ready_arrivals().unwrap());
     assert!(!runtime.drive_pending_actions().unwrap());
     let uuid = *runtime.flow.requests.keys().next().unwrap();
-    assert_eq!(runtime.state(uuid).unwrap().input_length().unwrap(), 128);
+    assert_eq!(runtime.state(uuid).unwrap().input_tokens, 128);
     assert!(
         runtime
             .state(uuid)

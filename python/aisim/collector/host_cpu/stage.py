@@ -34,7 +34,7 @@ from .config import TOKENIZER_MODELS
 from .ledger import JobCost, job_cost, read_entries, render_markdown
 from .merge import merge_runs
 
-GPU_TYPES = {"b200_sxm": "B200", "b300_sxm": "B300", "h100_sxm": "H100", "h200_sxm": "H200"}
+GPU_TYPES = {"b200_sxm": "B200", "b300_sxm": "B300", "gb300": "GB300", "h100_sxm": "H100", "h200_sxm": "H200"}
 
 
 def _job_id(job_dir: Path) -> str:
@@ -108,16 +108,18 @@ def stage(
     for system_dir in sorted(p for p in campaign.iterdir() if p.is_dir()):
         system = system_dir.name
         job_dirs = sorted(p for p in system_dir.iterdir() if p.is_dir())
+        held: dict[Path, int] = {}
         for job_dir in job_dirs:
-            jobs.append(
-                job_cost(
-                    system,
-                    _job_id(job_dir),
-                    (job_dir / "sacct.txt").read_text(),
-                    job_dir / "entries.txt",
-                    gpu_type=GPU_TYPES[system],
-                )
+            cost = job_cost(
+                system,
+                _job_id(job_dir),
+                (job_dir / "sacct.txt").read_text(),
+                job_dir / "entries.txt",
+                gpu_type=GPU_TYPES[system],
             )
+            jobs.append(cost)
+            # The GPUs a job held come from its sacct record (GB300's batch QOS only admits a whole four-GPU node).
+            held[job_dir] = cost.gpu_time.gpu_count
         by_framework: dict[str, list[Path]] = {}
         for job_dir in job_dirs:
             by_framework.setdefault(job_dir.name.rsplit("-", 1)[0], []).append(job_dir)
@@ -129,20 +131,28 @@ def stage(
                 job_ids = []
                 job_dirs_used = []
                 for d in dirs:
-                    for entry in read_entries(d / "entries.txt", system=system, gpu_count=1):
+                    for entry in read_entries(d / "entries.txt", system=system, gpu_count=held[d]):
                         if entry.framework == framework and entry.tokenizer == tokenizer and entry.exit_status == 0:
                             wall += entry.wall_seconds
                             job_ids.append(_job_id(d))
                             job_dirs_used.append(d)
+                counts = {held[d] for d in job_dirs_used}
+                if len(counts) != 1:
+                    raise ValueError(
+                        f"{system} {framework} {tokenizer}: jobs held different GPU counts {sorted(counts)}"
+                    )
+                gpus = counts.pop()
                 gpu_time = GpuTime(
                     authority="measured",
                     gpu_type=GPU_TYPES[system],
-                    gpu_count=1,
+                    gpu_count=gpus,
                     wall_seconds=wall,
                     # Job IDs identify the cluster; they go to the internal record only.
                     source={
                         "source": "slurm",
-                        "attribution": "entry wall time inside the job allocation, one GPU held",
+                        "attribution": (
+                            f"entry wall time inside the job allocation, {gpus} GPU{'s' if gpus > 1 else ''} held"
+                        ),
                     },
                 )
                 with tempfile.TemporaryDirectory() as tmp:

@@ -14,7 +14,10 @@ readme = "README.md"
 
 [lib]
 name = "aisim_core"
-crate-type = ["rlib", "cdylib"]
+# No `cdylib`: with one, Cargo emits no early metadata for this crate, so every
+# crate that depends on it waits for the whole compile. maturin builds the Python
+# extension with `cargo rustc --crate-type cdylib` and needs none declared here.
+crate-type = ["rlib"]
 
 [dependencies]
 anyhow = { workspace = true }

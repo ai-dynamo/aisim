@@ -28,7 +28,7 @@ YAML above always resolves the bytes.
 
 | Knob | Default | Recommend | Rules |
 |---|---|---|---|
-| `engine.kv_transfer.bytes_per_token` | `auto` | fixed | Positive integer or `auto`. Bytes moved per prompt token. `auto` derives it from the model and the prefill role's TP/PP/MoE shape. For DeepSeek V4 it is the per-token share of vLLM's padded `fp8_ds_mla` pool row, which holds the compressed KV and indexer keys, not the dense per-layer formula; without `state_cache` the transfer leaves out V4's sliding-window KV and compressor state (about 26 MB per request for V4 Flash at TP8). It can differ from either worker's `kv_cache.bytes_per_token`. With `state_cache`, `auto` uses the prefill role's resolved `kv_cache.bytes_per_token`. Without it, an `fpm_profile` supplies its selected deployment's `kv_bytes_per_token`, which takes precedence over the model estimate, DeepSeek V4 included. |
+| `engine.kv_transfer.bytes_per_token` | `auto` | fixed | Positive integer or `auto`. Bytes moved per prompt token. `auto` derives it from the model and the prefill role's TP/PP/MoE shape. For DeepSeek V4 it is the per-token share of vLLM's padded `fp8_ds_mla` pool row, which holds the compressed KV and indexer keys, not the dense per-layer formula; without `state_cache` the transfer leaves out V4's sliding-window KV and compressor state (about 26 MB per request for V4 Flash at TP8). For a hybrid that splits its layers into full-attention and linear-attention layers (the Qwen3.5 family, Qwen3.8-2.4T-A95B, Kimi K3), `auto` counts the K/V (or MLA latent) of the full-attention layers only and leaves out the per-request recurrent state of the linear layers, which a transfer also moves; set `state_cache.bytes_per_request`, together with an explicit `kv_cache.bytes_per_token` and `block_size`, to charge it. It can differ from either worker's `kv_cache.bytes_per_token`. With `state_cache`, `auto` uses the prefill role's resolved `kv_cache.bytes_per_token`. Without it, an `fpm_profile` supplies its selected deployment's `kv_bytes_per_token`, which takes precedence over the model estimate, DeepSeek V4 included. |
 | `engine.kv_transfer.bandwidth_gb_per_second` | `null` | fixed | Positive, in decimal GB/s. Bandwidth of each prefill rank's sending link and each decode rank's receiving link; concurrent transfers [share them](#link-sharing). `null` means no transfer delay, not a zero-bandwidth link. |
 | `engine.kv_transfer.timing_mode` | `destination_missing` | fixed | `destination_missing` charges prompt KV absent from the chosen decode worker's cache; SGLang bills whole uncached pages, including unused tail slots. `full_prompt` charges the logical prompt length without page rounding. |
 
@@ -107,6 +107,13 @@ Backends order the handoff differently:
 
 TensorRT-LLM decode workers use `GUARANTEED_NO_EVICT` scheduling, which reserves
 room for the whole output while transferred KV is held.
+
+A vLLM decode worker admits the handoffs whose KV has arrived before a request
+it preempted, which holds no KV while it waits to recompute. vLLM keeps
+requests that received remote KV in a queue it schedules first
+(`skipped_waiting`, `kv_holding_waiting` from v0.31.0). Under speculative
+decoding the preempted request resumes once G1 also has room for its next
+token; one that a G2 load restores is admitted without that room.
 
 The two roles may use different `attention_data` sizes. A request moves from one
 concrete prefill rank to one concrete decode rank. A trace request's

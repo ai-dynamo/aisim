@@ -613,7 +613,7 @@ impl RankKey {
 
 /// Distinct rank workloads a memo keeps. A rank's pricing is a pure
 /// function of its key, so a hit returns exactly what the dispatch would.
-const RANK_MEMO_CAPACITY: usize = 4096;
+pub(crate) const RANK_MEMO_CAPACITY: usize = 4096;
 
 /// Single-field op results an [`OpMemo`] keeps: one entry per op
 /// and token count (or batch size) its rank walks reached. A vLLM DP32 replay
@@ -1887,6 +1887,49 @@ impl Engine {
                         .filter(|_| worker_type != crate::ForwardPassWorkerType::Prefill),
                 ),
         )
+    }
+
+    /// Whether replay needs explicit request-state geometry or a grouped
+    /// memory profile. Use the compiled checkpoint architecture, including
+    /// FPM's retained SOL graph, so local paths and renamed checkpoints behave
+    /// identically. This does not infer physical KDA geometry from Kimi-K3.
+    #[cfg(feature = "python")]
+    pub(crate) fn requires_explicit_state_cache(&self) -> bool {
+        self.context_ops
+            .iter()
+            .chain(&self.generation_ops)
+            .any(Self::op_requires_explicit_state_cache)
+    }
+
+    #[cfg(any(feature = "python", test))]
+    fn op_requires_explicit_state_cache(op: &Op) -> bool {
+        match op {
+            Op::DsaContext(op) | Op::DsaGeneration(op) => {
+                op.architecture == "KimiK31ForConditionalGeneration"
+            }
+            Op::TokenScale(op) => Self::op_requires_explicit_state_cache(&op.op),
+            Op::Overlap(op) => op
+                .group_a
+                .iter()
+                .chain(&op.group_b)
+                .any(Self::op_requires_explicit_state_cache),
+            Op::Fallback(op) => {
+                Self::op_requires_explicit_state_cache(&op.primary)
+                    || op
+                        .fallback
+                        .iter()
+                        .any(Self::op_requires_explicit_state_cache)
+            }
+            Op::FpmForward(op) => op
+                .sol_ops
+                .iter()
+                .any(Self::op_requires_explicit_state_cache),
+            Op::Dsv41Stage(op) => op
+                .children
+                .iter()
+                .any(Self::op_requires_explicit_state_cache),
+            _ => false,
+        }
     }
 
     /// Content digest of the compiled spec, excluding storage locations.
@@ -3879,6 +3922,8 @@ impl Engine {
     /// that runs the same walk, or the diagnostics the detailed estimate
     /// reports. Whole-model FPM ranks report their phase terms as values;
     /// their direct-lookup evidence needs [`Self::forward_pass_estimate`].
+    /// A lone operation-graph rank is priced without the rank memo: its key
+    /// is the whole iteration's, which the caller memoizes.
     pub(crate) fn forward_pass_ranks(
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
@@ -3886,10 +3931,15 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
         for metrics in metrics_by_rank {
-            let rank = self.rank_pricing(metrics, Some(detail), coverage.as_deref_mut())?;
+            let rank = if lone {
+                Arc::new(self.price_rank(metrics, Some(detail), coverage.as_deref_mut())?)
+            } else {
+                self.rank_pricing(metrics, Some(detail), coverage.as_deref_mut())?
+            };
             if rank.latency_ms > latency_ms {
                 latency_ms = rank.latency_ms;
             }
@@ -4472,6 +4522,76 @@ pub(crate) mod tests {
     }
 
     const TEST_MODEL: &str = "MiniMaxAI/MiniMax-M2.5";
+
+    #[test]
+    fn k31_state_cache_requirement_follows_checkpoint_architecture_through_wrappers() {
+        use crate::operators::DsaModuleOp;
+        use crate::operators::fpm_forward::{FpmForwardOp, FpmPhase};
+        use crate::operators::op::{FallbackOp, OverlapOp, TokenScaleOp};
+
+        let dsa = |architecture| {
+            DsaModuleOp::new(
+                "attention",
+                64,
+                KvCacheQuantMode::Bfloat16,
+                FmhaQuantMode::Bfloat16,
+                GemmQuantMode::Bfloat16,
+                architecture,
+                2048,
+            )
+        };
+        let k31 = Op::DsaContext(dsa("KimiK31ForConditionalGeneration"));
+        let ordinary = Op::DsaGeneration(dsa("DeepseekV32ForCausalLM"));
+        assert!(Engine::op_requires_explicit_state_cache(&k31));
+        assert!(Engine::op_requires_explicit_state_cache(
+            &Op::DsaGeneration(dsa("KimiK31ForConditionalGeneration"))
+        ));
+        for architecture in ["DeepseekV32ForCausalLM", "KimiK3ForConditionalGeneration"] {
+            assert!(!Engine::op_requires_explicit_state_cache(&Op::DsaContext(
+                dsa(architecture)
+            )));
+        }
+        for (primary, fallback) in [
+            (k31.clone(), ordinary.clone()),
+            (ordinary.clone(), k31.clone()),
+        ] {
+            let wrapped = Op::TokenScale(TokenScaleOp {
+                numerator: 1,
+                denominator: 1,
+                op: Box::new(Op::Overlap(OverlapOp::new(
+                    "overlap",
+                    vec![ordinary.clone()],
+                    vec![Op::Fallback(FallbackOp::new(
+                        "fallback",
+                        primary,
+                        vec![fallback],
+                    ))],
+                ))),
+            });
+            assert!(Engine::op_requires_explicit_state_cache(&wrapped));
+        }
+        let mut fpm = FpmForwardOp {
+            name: "fpm".into(),
+            phase: FpmPhase::Prefill,
+            model_path: "/local/renamed-checkpoint".into(),
+            match_identity: vec![],
+            weight_bytes: 0.0,
+            verify_width: 1,
+            interpolation: Default::default(),
+            sol_ops: vec![k31],
+            original_fmha_quant_mode: None,
+            dcp_size: None,
+        };
+        assert!(Engine::op_requires_explicit_state_cache(&Op::FpmForward(
+            fpm.clone()
+        )));
+        // A model-name substring is never evidence of checkpoint architecture.
+        fpm.model_path = "moonshotai/Kimi-K3.1-Pro".into();
+        fpm.sol_ops = vec![ordinary];
+        assert!(!Engine::op_requires_explicit_state_cache(&Op::FpmForward(
+            fpm
+        )));
+    }
 
     /// Hand-built context op list against the b200_sxm/vllm/0.24.0 perf tables.
     /// `Elementwise` is DB-free (pure mem-bandwidth SOL); `Gemm` and
@@ -6214,6 +6334,16 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(engine.rank_memo.get().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn lone_operation_rank_skips_the_rank_memo() {
+        let engine = build_engine(None);
+        engine
+            .forward_pass_ranks(&[rank_fpm(1, 256, 0, 4, 4 * 513)], RankDetail::Values, None)
+            .unwrap();
+        // Its key is the whole iteration's, which the caller memoizes.
+        assert!(engine.rank_memo.get().is_none());
     }
 
     #[test]
