@@ -31,6 +31,8 @@ Components and measurement boundaries:
     target verify, one TARGET_VERIFY call per point in which each of ``batch_size``
     requests runs ``seq_len`` = q_len draft tokens over ``prefix`` = x - q_len cached
     ones, so its last query token attends ``x`` KV entries (_run_qsa_verify_point).
+    Verify points are opt-in: a full collection plans none, and --phase verify
+    plans them (op_plans.qwen38_qsa_verify_coverage; collector/sglang/registry.py).
   * ``ple``: ``Qwen4ExpPLELayer.forward`` on its consume path
     (qwen4_exp.py:1326-1436): rows already gathered to the device by start_prefetch
     are scaled, projected to key and value, normalized per stream, gated and run
@@ -73,7 +75,9 @@ Usage (inside the pinned SGLang image, collector/framework_manifest.yaml):
 
 A smoke or diagnosis runs explicit points on one plan row's module build (main,
 --points): a run-time selection, never a collection (collector/collect.py runs the
-plan's own rows).
+plan's own rows). --phase verify is also the only way to time the opt-in verify
+points; an opt-in sweep runs only the approved configurations (one plan row each,
+selected with --tp-size, --kv-cache-dtype and --indexer-dtype).
 """
 
 import argparse
@@ -104,7 +108,7 @@ from collector.helper import (
     render_phase_totals,
     run_measurement_subprocess,
 )
-from collector.op_plans import plan, plan_cases
+from collector.op_plans import plan, plan_cases, qwen38_qsa_verify_coverage
 from collector.sglang.qwen38_checkpoints import (
     QWEN4EXP_ARCHITECTURE,
     checkpoint_config,
@@ -1863,6 +1867,14 @@ def _parse_points(values) -> list[list[int]]:
     return points
 
 
+def _cli_plan_rows(phase: str, sm_version):
+    """The plan rows a CLI run selects from. The QSA verify points are opt-in: the default
+    plan (collect.py) holds none, and --phase verify is the explicit request that plans
+    them (op_plans.qwen38_qsa_verify_coverage)."""
+    with qwen38_qsa_verify_coverage() if phase == "verify" else nullcontext():
+        return plan("qwen38_module", "sglang", sm_version).rows
+
+
 def _cli_rows(rows, args) -> list:
     """The plan rows a CLI run selects; with explicit points, the one row whose module
     build times them."""
@@ -1913,7 +1925,7 @@ def main():
     gpu_id = int(args.device.split(":")[-1]) if ":" in args.device else 0
     # A CLI reproduction runs the plan's own rows; --points replaces one row's points.
     for component, phase, role, tp, kv, indexer, ple, model, points in _cli_rows(
-        plan("qwen38_module", "sglang", get_sm_version()).rows, args
+        _cli_plan_rows(args.phase, get_sm_version()), args
     ):
         run_qwen38_module(component, phase, role, tp, kv, indexer, ple, model, points, gpu_id, args.output_path)
 

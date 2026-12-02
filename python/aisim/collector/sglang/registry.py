@@ -340,6 +340,21 @@ REGISTRY: list[OpEntry] = [
     # decode on SM100. Not yet run to completion: PLE on SM90 since the
     # forward-context and decode-pool fixes, and ple_gather (the full-table
     # build) on any GPU; their failures are recorded, not predicted.
+    # QSA verify mode (MTP target verify) is not yet validated on a GPU and is
+    # opt-in (op_plans.qwen38_qsa_verify_coverage): a full collection plans no
+    # verify case, and only `collect_qwen38_module --phase verify` plans them.
+    # The H200 TP2 re-smoke (6 points, 0.092 GPU-h) passed batch 8 and the
+    # slope rule and stopped at batch 10; the B300 TP1 re-smoke stopped at
+    # batch 9, and the owner's decision on the mode is pending
+    # (benchmarks/evidence/qwen38-qsa-verify-smoke/). A verify point costs about
+    # 10 s on the GPU (62 s for 6 points in one process, about 5 s of it
+    # first-point setup), so the full opt-in plan (1,344 cases on SM90/100/103:
+    # TP 1, 2, 4 x 2 KV x 2 indexer dtypes x 112 points) would take about 3.5-4
+    # GPU-h per SM. The approved sweep is 896 rows (8 serving configurations x
+    # 112 points), about 5 GPU-h with GB300's 4-GPU node held: an opt-in sweep
+    # runs only those configurations, one plan row each. Verify stays opt-in
+    # until the consumer prices verify rows (perf_database/qwen38.rs skips them)
+    # and the GPU smoke passes.
     OpEntry(
         op="qwen38_module",
         module="collector.sglang.collect_qwen38_module",
