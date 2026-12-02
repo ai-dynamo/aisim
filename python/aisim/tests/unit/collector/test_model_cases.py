@@ -783,15 +783,17 @@ def test_gemm_common_cases_expand_from_base_op_yaml_shape_specs():
     # its other shared-expert projections overlap the existing base shapes.
     # GLM-5.3-Flash adds ten new off-grid output widths at k=4096 (its
     # declared widths minus those another model already declares) across the
-    # 74 standard / 21 XPU token counts. Qwen3.8-Flash-Next adds seven widths
+    # 74 standard / 21 XPU token counts. Qwen3.8-Flash-Next adds ten widths
     # at k=2560: four narrow ones (shared-expert gate and GDN in_proj_ba at
-    # TP 4/2/1) and the BF16 LM head at TP 4/2/1 (62080, 124160, 248320).
-    assert len(cases) == 38776
+    # TP 4/2/1), the fused GDN input projection SGLang runs as one GEMM at TP
+    # 4/2/1 (4120, 8240, 16480) and the BF16 LM head at TP 4/2/1 (62080,
+    # 124160, 248320).
+    assert len(cases) == 38998
     assert cases[0] == GemmCommonTestCase(x=32768, n=65536, k=51200)
     assert cases[-1] == GemmCommonTestCase(x=1, n=1, k=2560)
     assert not any(case.n == 65536 and case.k == 65536 for case in cases)
 
-    assert len(xpu_cases) == 11004
+    assert len(xpu_cases) == 11067
     assert xpu_cases[0] == GemmCommonTestCase(x=8192, n=65536, k=32768)
     assert xpu_cases[-1] == GemmCommonTestCase(x=1, n=1, k=2560)
     assert get_gemm_type_specs("vllm_xpu") == ["bfloat16", "fp8"]
