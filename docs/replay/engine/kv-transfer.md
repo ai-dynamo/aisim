@@ -91,11 +91,9 @@ that prefix again. For an external load, the local prefix ends on a multiple
 of the scheduler block, the least common multiple of the group blocks.
 The decode worker also reuses its cached pages where they overlap the loaded
 sliding window, reducing transfer bytes (see [grouped caches](kv-cache.md#other-cache-modes)).
-If a full-attention group is not prefix-cacheable, the
-decode worker receives every full-attention block, as one transfer unit holds
-a block of each full-attention group. No full-attention spec of vLLM 0.31.0,
-0.32.0 or 0.33.0 opts out of prefix caching. Only a profile that describes no
-deployment of these versions has such a group. The state moves with every
+The connector prices each missing full-attention page using its own group's transfer width. A group that disables prefix caching transfers all its pages. For example, a 33-token prompt needs three 16-token pages in each of two groups with transfer widths of 64 and 128 KiB. The cold transfer is 576 KiB. With two pages cached in just the first or just the second group, it transfers 448 or 320 KiB respectively.
+
+The state moves with every
 transfer that reads any remote data. When the local hit covers the entire remote
 prefill, `destination_missing` transfers zero bytes and the source still receives
 its completion notification. A native disaggregated `ReplaySpec` with absent
@@ -249,14 +247,6 @@ Replay differs from vLLM in these known ways for a grouped profile:
   group. For a 65-token prompt with full attention cached through token 64
   and state available through token 32, the worker executes the remaining
   33 prompt tokens. With a 16-token budget the first pass reaches token 48. See [grouped caches](kv-cache.md#other-cache-modes).
-- When one full-attention group is prefix-cacheable and another is not, replay
-  moves every full-attention block of both groups. vLLM moves only the blocks
-  that the decode worker does not hold, so it does not move the cached hit
-  blocks of the prefix-cacheable group. No full-attention spec of vLLM 0.31.0,
-  0.32.0 or 0.33.0 opts out of prefix caching. So no deployment of these
-  versions has this shape. Only a profile that describes no such deployment
-  reaches it. GLM-5.3-Flash has one full-attention group. Neither live run
-  measured this case.
 
 The decode-side differences under
 [grouped caches](kv-cache.md#other-cache-modes) can also change the
@@ -290,13 +280,11 @@ unlimited, so only the prefill ranks' sending links are shared.
 
 ## Request flow
 
-1. The prefill worker runs the prompt. A grouped profile with recurrent state
+1. SGLang reserves the decode destination before prefill starts. The prefill worker runs the prompt. A grouped profile with recurrent state
    layers stops the prefill one token short, as vLLM does. The prefill of a
    one-token prompt computes that token, and the decode worker computes it
    again.
-2. At the source handoff time, the decode worker attempts to reserve its destination
-   pages. Transfer starts when that reservation succeeds. The prefill worker holds
-   its pages through the wait and the transfer.
+2. On vLLM and TensorRT-LLM the decode worker attempts to reserve its destination pages at source handoff. Transfer starts once prefill finishes and the destination is reserved. The prefill worker holds its pages through the wait and transfer.
 3. After activation, the decode worker schedules any remaining prompt work.
    A grouped worker can take several passes to reach the final prompt token.
    The first sampling step produces the first output token. On vLLM that step

@@ -2293,6 +2293,31 @@ def test_grouped_gpu_pool_checks_retained_group_placement_and_tensor_offset(tmp_
             _merge_resources([resources], {}, source_references=True)
 
 
+@pytest.mark.parametrize("device", ["cuda:0", None, "cpu"])
+def test_bare_strided_worker_layout_requires_gpu_backing_when_recorded(tmp_path, device):
+    from aisim import _runtime
+
+    path, launches = _strided_fixture(tmp_path, layout="LBNHC", heads=2)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    worker = next(
+        item["evidence"] for item in result["provenance"]["artifacts"] if item["evidence"]["kind"] == "worker"
+    )
+    for row in worker["cache"]["tensor_allocations"]:
+        row["host_resident"] = False
+    for storage in worker["cache"]["storages"]:
+        if device is None:
+            storage.pop("device", None)
+        else:
+            storage["device"] = device
+    if device == "cpu":
+        with pytest.raises(ValueError, match="storage device"):
+            _runtime.nixl_worker_observations(json.dumps([worker]))
+    else:
+        [observed] = json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+        assert observed["gpu_cache_layout"] == "LBNHC"
+
+
 @pytest.mark.parametrize("split_buffer", [False, True])
 def test_v033_layer_strided_cache_uses_one_backing_buffer_before_compaction(tmp_path, split_buffer):
     from aisim import _runtime
@@ -6865,6 +6890,48 @@ def test_selected_transfer_widths_match_the_measured_regions_before_compaction(t
                 _merge_resources([cell], {}, source_references=True)
 
 
+def test_selected_widths_preserve_every_measurement_of_the_same_rank_across_cells(tmp_path):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    def cell(name):
+        path, launches = observation_fixture(tmp_path / name, layout="glm_tp4")
+
+        def change(row):
+            if row["kind"] == "worker":
+                if name == "unmeasured":
+                    row["cache"].pop("nixl_transfer", None)
+                elif name == "contradictory" and (row["phase"], row["tp_rank"]) == ("prefill", 1):
+                    row["cache"]["nixl_transfer"]["conv_shape"] = [3, 6144]
+
+        _mutate(path, change)
+        result = validate_observations(path, launches)["tp2"]
+        assert result["status"] == "complete", result["diagnostics"]
+        resources = result["resources"]
+        for group in resources["cache_groups"]:
+            group.pop("transfer_bytes_per_block", None)
+        return resources
+
+    missing = cell("unmeasured")
+    for mode in ("measured", "contradictory"):
+        other = cell(mode)
+        for ordered in ([missing, other], [other, missing]):
+            for compact in (False, True):
+                merged = _merge_resources(ordered, {}, source_references=compact)
+                evidence = (merged["runtime_memory"]["provenance"], None, "auto")
+                groups = merged["cache_groups"]
+                _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(groups))
+                for widths in [LIVE_TRANSFER_BYTES, [1] * len(groups)]:
+                    selected = [
+                        dict(group, transfer_bytes_per_block=n) for group, n in zip(groups, widths, strict=True)
+                    ]
+                    if mode == "measured" and widths == LIVE_TRANSFER_BYTES:
+                        _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(selected))
+                    else:
+                        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                            _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(selected))
+
+
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("peer", ["different", "unmeasured"])
 def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase, peer):
@@ -7330,6 +7397,7 @@ def test_token_state_rejects_scientific_notation_before_numeric_conversion(monke
     [
         ("worker", "groups"),
         ("scheduler", "num_prefill_checkpoint_blocks"),
+        ("scheduler", "host_resident"),
         ("scheduler", "tokens_per_state"),
         ("scheduler", "dtype"),
         ("worker", "invalid_token_state"),
@@ -7364,6 +7432,8 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
             group["layer_specs"][name]["tokens_per_state"] = "garbage"
         elif field == "num_prefill_checkpoint_blocks":
             raw["groups"][0]["num_prefill_checkpoint_blocks"] = 0
+        elif field == "host_resident":
+            raw["groups"][0]["host_resident"] = True
         else:
             # The scheduler broadcasts its first concrete MLA spec to every layer in this group.
             group = record["cache"]["groups"][4]
@@ -7374,7 +7444,7 @@ def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, 
     with pytest.raises(
         ValueError,
         match="layer spec evidence|raw cache group"
-        if field == "invalid_token_state"
+        if field in ("invalid_token_state", "host_resident")
         else "cache group geometry disagrees"
         if field in ("tokens_per_state", "dtype")
         else _RAW,

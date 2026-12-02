@@ -78,7 +78,9 @@ pub use model::{
     ForwardPassStoreNotReadyReason, ForwardPassStoreReadiness, ForwardPassWorkerType,
     StateSnapshotOptions,
 };
-pub(crate) use nixl::{NixlIdentity, canonical_cache_dtype, parse_observation_json};
+#[cfg(feature = "python")]
+pub(crate) use nixl::parse_observation_json;
+pub(crate) use nixl::{NixlIdentity, canonical_cache_dtype};
 pub use options::{CorrectionMode, ForwardPassPerfOptions};
 pub use regression::ForwardPassSplineDiagnostics;
 pub use resources::{

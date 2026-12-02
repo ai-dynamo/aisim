@@ -387,6 +387,7 @@ def _profile_parallel_configs(
         grouped_pd_transfer_geometry,
         grouped_pd_transfer_requirements,
         grouped_prefix_caching_requirements,
+        require_grouped_transfer_auto,
     )
 
     @cache
@@ -540,16 +541,17 @@ def _profile_parallel_configs(
             if validate_grouped_role is not None:
                 validate_role("prefill", prefill_shape)
                 validate_role("decode", decode_shape)
+            require_grouped_transfer_auto(kv_transfer)
             errors = (prefix_requirement("prefill", prefill_shape), prefix_requirement("decode", decode_shape))
             # Check both roles even if missing warm evidence excludes the first.
             try:
+                prefill_available, decode_available = map(supports_prefix, errors)
                 if validate_transfer:
                     grouped_pd_transfer_requirements(
                         prefill, decode, backend_version=backend_version, kv_transfer=kv_transfer
                     )
                 else:
-                    grouped_pd_transfer_evidence(prefill.resources.cache_groups, kv_transfer=kv_transfer)
-                prefill_available, decode_available = map(supports_prefix, errors)
+                    grouped_pd_transfer_evidence(prefill.resources.cache_groups)
             except GroupedTransferUnsupported as error:
                 if require_pinned_pairs or not skip_missing_transfer:
                     raise

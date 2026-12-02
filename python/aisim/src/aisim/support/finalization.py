@@ -17,7 +17,7 @@ from typing import Any
 
 from aisim.fpm_profile import FpmResourceProfile
 
-from .config_profile import _linear_layout_gap, linear_runtime_resources
+from .config_profile import _linear_layout_gap, _unique_object, linear_runtime_resources
 from .plan import _plan_documents, check_plan, plan_lock, prefix_caching_note, request_id
 from .schema import FPMDeployment, SupportRequest
 
@@ -52,7 +52,7 @@ def add_finalization_parser(actions: Any) -> None:
 
 
 def _json(path: Path) -> dict[str, Any]:
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     if not isinstance(value, dict):
         raise ValueError(f"expected a JSON object in {path}")
     return value
@@ -102,11 +102,8 @@ def finalization_manifest(request: SupportRequest) -> dict[str, Any] | None:
         "source_references_v2",
     ):
         raise ValueError("unsupported finalized observation provenance format")
-    try:
-        profile_provenance = json.loads(request.fpm_profile.provenance)
-    except ValueError:
-        profile_provenance = {}
-    profile_quality = profile_provenance.get("collection_quality") if isinstance(profile_provenance, dict) else None
+    profile_provenance = _parse_runtime_provenance(request.fpm_profile.provenance)
+    profile_quality = profile_provenance.get("collection_quality") if profile_provenance is not None else None
     quality = value.get("collection_quality")
     if quality != profile_quality and (quality is not None or profile_quality != _unassessed_quality()):
         raise ValueError("finalized profile collection quality differs from its memory manifest")
@@ -221,7 +218,7 @@ def _merge_resources(
         resources = FpmResourceProfile.model_validate(observation)
         if resources.memory_source != "runtime" or resources.cache_layout != "grouped":
             raise ValueError("finalization requires observed grouped runtime cache resources")
-        evidence = json.loads(resources.runtime_memory.provenance)
+        evidence = json.loads(resources.runtime_memory.provenance, object_pairs_hook=_unique_object)
         settings = evidence.get("runtime_settings") if isinstance(evidence, dict) else None
         if not isinstance(settings, dict) or not settings:
             raise ValueError("runtime memory evidence lacks resolved launch settings")
@@ -364,7 +361,9 @@ def _finalized_resources(
     saved_workers = []
     if saved_manifest is not None and observation_format == "source_references_v2":
         saved_workers = [
-            json.loads(cell["runtime_memory"]["provenance"]).get("worker_observations")
+            json.loads(cell["runtime_memory"]["provenance"], object_pairs_hook=_unique_object).get(
+                "worker_observations"
+            )
             for cell in saved_manifest["cell_observations"]
         ]
     merged = _merge_resources(

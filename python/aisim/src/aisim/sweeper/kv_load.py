@@ -208,10 +208,7 @@ def _role_grouped_budget(
         validate_scheduler_envelope(deployment.resources, sample, role)
     if deployment.resources.cache_layout != "grouped":
         return None
-    if request_occupancy_tokens is None and (
-        deployment.resources.runtime_memory is not None
-        or not any(group.sliding_window is not None for group in deployment.resources.cache_groups)
-    ):
+    if request_occupancy_tokens is None and deployment.resources.runtime_memory is not None:
         return None
     if sample.get(f"{role}_num_gpu_blocks") is not None:
         raise ValueError("grouped FPM cache requires replay without fixed scalar blocks")
@@ -255,6 +252,7 @@ def _role_grouped_budget(
 
 
 def check_grouped_window_startup(sample, space, parallel_config, backend_version):
+    """Test the actual memory fraction against the startup footprint of a declared grouped cache."""
     if space.fpm_profile is None or sample["backend"] != "vllm":
         return
     if isinstance(parallel_config, ReplicaParallelConfig):

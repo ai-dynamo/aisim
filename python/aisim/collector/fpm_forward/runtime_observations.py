@@ -1177,6 +1177,17 @@ def _shared_slot_allocations(
     return covered, used_storage
 
 
+def _validate_raw_cache_groups(record: dict[str, Any]) -> None:
+    for group in record.get("raw_cache_config", {}).get("groups", []):
+        if (
+            group.get("host_resident", False) is not False
+            or group.get("enable_kv_transfer", True) is not True
+            or group.get("is_eagle_group", False) is not False
+            or group.get("role", "default") not in ("DEFAULT", "default")
+        ):
+            raise ValueError("raw cache group contradicts the transferable GPU cache groups")
+
+
 def _validate_raw_cache(worker: dict[str, Any]) -> None:
     """Check retained placement and match raw allocations to the bound GPU views."""
     binding = worker.get("instrumentation_binding", {})
@@ -1189,14 +1200,6 @@ def _validate_raw_cache(worker: dict[str, Any]) -> None:
         and imports.get("instrumentation.observer", {}).get("sha256") in _HYBRID_RAW_OBSERVERS
     )
     raw_config = worker.get("raw_cache_config", {})
-    for group in raw_config.get("groups", []):
-        if (
-            group.get("host_resident", False) is not False
-            or group.get("enable_kv_transfer", True) is not True
-            or group.get("is_eagle_group", False) is not False
-            or group.get("role", "default") not in ("DEFAULT", "default")
-        ):
-            raise ValueError("raw cache group contradicts the transferable GPU cache groups")
     cache = worker["cache"]
     if any(row.get("host_resident", False) is not False for row in cache["tensor_allocations"]):
         raise ValueError("bound cache allocation contradicts GPU placement")
@@ -2261,6 +2264,8 @@ def _configuration(
             runtime_evidence.validate_phase(phase, workers, schedulers, bundle.manifest["runtime"]["source_files"])
         # An indexed hybrid capture first reconciles each raw record with its own process and peers.
         # Then check GPU placement and the complete allocation plan where its writer is known.
+        for record in (*workers.values(), *schedulers.values()):
+            _validate_raw_cache_groups(record)
         for _, worker in sorted(workers.items()):
             _validate_raw_cache(worker)
     # The import of one phase writes the transfer bytes only for a phase with prefix caching. Another record gets no

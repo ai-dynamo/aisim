@@ -345,9 +345,16 @@ def _parse_runtime_provenance(provenance: Any) -> dict[str, Any] | None:
         value = json.loads(text, object_pairs_hook=_unique_object)
     except ValueError as error:
         start = re.sub(r"^[\s\ufeff]+", "", provenance)
-        if start.startswith(("{", "[")) and not re.match(r"^\[[A-Za-z][A-Za-z0-9 _-]*\](?:\s|$)", start):
-            raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
-        return None
+        if not start.startswith(("{", "[")):
+            return None
+        # A bracketed operator label may carry a release or date. A JSON value in brackets is an array.
+        label = re.match(r"^\[([^\W_][\w ./-]*)\](?:\s|$)", start)
+        if label:
+            try:
+                json.loads(label[1])
+            except json.JSONDecodeError:
+                return None
+        raise ValueError(f"invalid structured runtime memory provenance: {error}") from error
     if not isinstance(value, (dict, list)):
         return None
     if not isinstance(value, dict):
@@ -702,12 +709,14 @@ def _ordered_runtime_evidence(value: Any) -> Any:
         return value
     result = {}
     for key, item in value.items():
-        if key == "provenance" and "kv_cache_bytes" in value and isinstance(item, str):
-            try:
-                result[key] = _json(_ordered_runtime_evidence(json.loads(item, object_pairs_hook=_unique_object)))
-                continue
-            except json.JSONDecodeError:
-                pass
+        if (
+            key == "provenance"
+            and "kv_cache_bytes" in value
+            and isinstance(item, str)
+            and (evidence := _parse_runtime_provenance(item)) is not None
+        ):
+            result[key] = _json(_ordered_runtime_evidence(evidence))
+            continue
         item = _ordered_runtime_evidence(item)
         if isinstance(item, list) and key in (
             "source_artifacts",
@@ -734,10 +743,12 @@ def _has_indexed_cell(manifest: dict[str, Any]) -> bool:
         raise ValueError("compact finalization requires a nonempty cell_observations list")
     for cell in cells:
         try:
-            evidence = json.loads(cell["runtime_memory"]["provenance"])
+            evidence = _parse_runtime_provenance(cell["runtime_memory"]["provenance"])
         except (KeyError, TypeError, ValueError) as error:
             if compact:
-                raise ValueError("unreadable finalized runtime cell provenance") from error
+                raise ValueError(f"unreadable finalized runtime cell provenance: {error}") from error
+            if isinstance(error, ValueError):
+                raise
             continue
         if compact and (
             not isinstance(evidence, dict)
@@ -1264,7 +1275,7 @@ def _draft(
         raise ValueError("model config changed during runtime import")
     profile = profile_from_observations(model, request, precision, result["resources"], overrides)
     if payload.get("fpm_profile"):
-        provenance = json.loads(profile.provenance)
+        provenance = json.loads(profile.provenance, object_pairs_hook=_unique_object)
         provenance["source_profile_provenance"] = payload["fpm_profile"].get("provenance")
         profile.provenance = _json(provenance)
     manifest = {
@@ -1417,7 +1428,9 @@ def import_observations(
                 request=str(directory / "request.yaml"), profile=str(directory / "fpm-model-profile.json")
             )
             # The layout outcome of a cache_layout or kv_bytes_per_token claim; the profile provenance keeps it too.
-            reason = json.loads(request.fpm_profile.provenance).get("cache_layout_reason")
+            reason = json.loads(request.fpm_profile.provenance, object_pairs_hook=_unique_object).get(
+                "cache_layout_reason"
+            )
             if reason is not None:
                 results[name]["cache_layout_reason"] = reason
             # Without a typed layout claim the profile stays grouped; name the linear form when one is exact.

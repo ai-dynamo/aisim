@@ -620,6 +620,7 @@ def test_detached_worker_version_only_applies_to_its_executor(version):
             projected = json.loads(_runtime.nixl_worker_observations(envelope(*rows)))
             assert projected == json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
             assert projected[i]["runtime_version"] == version
+            assert all("runtime_version" not in row for j, row in enumerate(projected) if j != i)
 
 
 @pytest.mark.parametrize("bundle", [None, "d" * 64])
@@ -2023,6 +2024,8 @@ def test_saved_490_block_plan_verifies_with_the_historical_startup_bound(tmp_pat
 
 
 def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
+    import yaml
+
     from aisim.support.plan import check_plan
 
     # b7bd9b9849589a302c4945b20847b3ea4b186d2a emitted this request, plan and six files.
@@ -2031,16 +2034,29 @@ def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
     collection = tmp_path / "collection"
     shutil.copytree(fixture, tmp_path, dirs_exist_ok=True)
     monkeypatch.chdir(tmp_path)
-    old = b"/archived-aisim/collection"
-    new = str(collection).encode()
+    old = "/archived-aisim/collection"
+
+    def relocate(value):
+        if isinstance(value, dict):
+            return {key: relocate(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [relocate(item) for item in value]
+        if isinstance(value, str) and (value == old or value.startswith(old + "/")):
+            return str(collection) + value[len(old) :]
+        return value
+
     manifest = collection / "support-plan.json"
-    plan = json.loads(manifest.read_bytes().replace(old, new))
+    plan = relocate(json.loads(manifest.read_bytes()))
     assert plan["resources"]["request_peak_cache_bytes"] == 1_792
     for relative, digest in plan["generated_files_sha256"].items():
         path = collection / relative
         data = path.read_bytes()
         assert hashlib.sha256(data).hexdigest() == digest
-        data = data.replace(old, new)
+        if old.encode() in data:
+            if path.suffix == ".json":
+                data = (json.dumps(relocate(json.loads(data)), indent=2, sort_keys=True) + "\n").encode()
+            else:
+                data = yaml.safe_dump(relocate(yaml.safe_load(data)), sort_keys=False).encode()
         path.write_bytes(data)
         plan["generated_files_sha256"][relative] = hashlib.sha256(data).hexdigest()
     manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
@@ -2089,6 +2105,30 @@ def test_checkpoint_rejects_duplicate_probe_configuration_with_the_valid_value_l
     assert checkpoint.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"schema_version":"aisimulate-onboarding-runtime-probe/v2","schema_version":"other"}',
+        '{"nested":[{"version":"0.32.0","version":"0.33.0"}]}',
+    ],
+)
+def test_structured_provenance_rejects_duplicates_before_dispatch(bad):
+    from aisim import _runtime
+    from aisim.support.runtime import _parse_runtime_provenance
+
+    with pytest.raises(ValueError, match="duplicate"):
+        _parse_runtime_provenance(bad)
+    with pytest.raises(ValueError, match="duplicate"):
+        _runtime.GroupedPdObservation("prefill", (bad, None, "auto"))
+    with pytest.raises(ValueError, match="duplicate"):
+        _runtime.nixl_worker_observations("[" + bad + "]")
+    for text in ("[true]", "[1] trailing", '[{"runtime":', '{"schema_version":'):
+        with pytest.raises(ValueError):
+            _parse_runtime_provenance(text)
+        with pytest.raises(ValueError):
+            _runtime.GroupedPdObservation("prefill", (text, None, "auto"))
+
+
 def test_checkpoint_preserves_and_replaces_a_bracketed_operator_note(tmp_path, capsys):
     checkpoint, _, _, _ = _imported(tmp_path, capsys)
     saved = json.loads(checkpoint.read_bytes())
@@ -2097,7 +2137,7 @@ def test_checkpoint_preserves_and_replaces_a_bracketed_operator_note(tmp_path, c
     memory["provenance"] = "[archived] operator note"
     _write(checkpoint, saved)
     draft["workload"]["request_count"] += 1
-    for note in ("[archived] operator note", "new note"):
+    for note in ("[archived] operator note", "[v0.33.0] operator note", "[2026-12-01] operator note", "new note"):
         memory["provenance"] = note
         state, _ = save_checkpoint(
             checkpoint,
@@ -4871,7 +4911,7 @@ def test_identified_detached_workers_retain_their_installed_version():
 
     with pytest.raises(ValueError, match="vllm_version conflicts"):
         project(worker, {**sibling, "runtime": {"name": "vllm", "version": "0.33.0"}})
-    rows = project(worker, sibling)
+    rows = project(worker, {**sibling, "runtime": {"name": "vllm"}})
     assert [r["runtime_version"] for r in rows] == ["0.33.1", "0.33.1"]
     evidence = (json.dumps({"worker_observations": rows}), None, "auto")
     with pytest.raises(ValueError, match="observed vllm_version"):

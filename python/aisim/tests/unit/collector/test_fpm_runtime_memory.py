@@ -1120,7 +1120,10 @@ def test_detached_packed_push_compares_all_recorded_attention_backends(connector
     prefill = observed("prefill", ["FLASH_ATTN", "FLASHINFER"])
     assert prefill.requirement(observed("decode", ["FLASHINFER", "FLASH_ATTN"])) is None
     reason = prefill.requirement(observed("decode", ["FLASH_ATTN", "OTHER"]))
-    assert ("attention_backend" in (reason or "")) == incompatible
+    if incompatible:
+        assert "attention_backend" in reason
+    else:
+        assert reason is None
 
 
 def test_detached_grouped_model_uses_only_its_digest_bound_checkpoint(tmp_path):
@@ -1154,7 +1157,11 @@ def test_detached_grouped_model_uses_only_its_digest_bound_checkpoint(tmp_path):
     for head_size in (64, 128):
         peer = {"runtime_settings": {"model_config": {"model_arch_config": {"head_size": head_size}}}}
         decode = _runtime.GroupedPdObservation("decode", (json.dumps(peer), None, "auto"))
-        assert ("head_size" in (known.requirement(decode) or "")) == (head_size != 64)
+        reason = known.requirement(decode)
+        if head_size == 64:
+            assert reason is None
+        else:
+            assert "head_size" in reason
     checkpoint.unlink()
     _runtime.GroupedPdObservation("prefill", captured)
 

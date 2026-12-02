@@ -230,8 +230,7 @@ request itself computed, which raises `reused_input_tokens` but not
 worker with a linear prefix cache, that KV can hold output tokens of the
 request, so `reused_input_tokens` can exceed the input length. A
 [grouped cache](#other-cache-modes) caps the reported reuse at the input length. The summary's
-`prefix_cache_reused_ratio` is the sum of `reused_input_tokens` over the sum
-of the input tokens, so it can exceed 1 in a run with preemptions.
+`prefix_cache_reused_ratio` sums `reused_input_tokens` and divides by the sum of input tokens. Both summary ratios count completed, admitted requests in their numerators and denominators. The reuse ratio can exceed 1 after preemption. For a single completed 100-token P/D request with 30 reused prefill tokens and 40 reused decode tokens, the request reports 30 reused input tokens and 40 decode reused input tokens. Earlier reports mixed the two stages in the summary and gave 0.4. The corrected summary gives 0.3 for both linear and grouped caches.
 
 ### SGLang request cache salt
 

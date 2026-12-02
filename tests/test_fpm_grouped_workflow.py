@@ -7094,7 +7094,52 @@ def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
                 assert engine_args["max_num_seqs"] == sequences
 
 
-@pytest.mark.parametrize("geometry,error", [("window", "sliding-window"), ("full", "one block_size_tokens")])
+@pytest.mark.parametrize("dtypes", [("bfloat16",), ("float16", "bfloat16"), ("bfloat16", "float16")])
+def test_detached_prediction_and_sweep_reject_duplicate_runtime_dtype(grouped_case, tmp_path, capsys, dtypes):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    shared = profile["deployments"][0]
+    profile["deployments"] = [shared]
+    _write_timings(root, profile, version="0.31.0")
+    profile["deployments"] = [dict(deepcopy(shared), worker_type=role) for role in ("prefill", "decode")]
+    for deployment in profile["deployments"]:
+        recorded = dtypes if deployment["worker_type"] == "prefill" else ("bfloat16",)
+        fields = ",".join(f'"dtype":"torch.{dtype}"' for dtype in recorded)
+        deployment["resources"]["runtime_memory"]["provenance"] = (
+            '{"runtime_settings":{"model_config":{' + fields + "}}}"
+        )
+
+    prediction = _pd_prediction(profile, root)
+    prediction["engine"]["context_length"] = 1024
+    prediction["traffic"]["source"]["input_tokens"] = 128
+    path = tmp_path / "predict.yaml"
+    path.write_text(yaml.safe_dump(prediction))
+    out = tmp_path / "prediction"
+    predict = ["predict", "-c", str(path), "--output-dir", str(out)]
+    search = dict(
+        search_space=_pd_search(profile, root), workload=Workload(isl=128, osl=2, request_count=2, concurrency=1)
+    )
+    if len(dtypes) == 1:
+        assert cli.main(predict) == 0
+        assert json.loads((out / "prediction.json").read_bytes())["completed_requests"] == 2
+        [branch] = enumerate_branches(SmartSearchConfig(**search), max_seq_len=1024)
+        assert len(branch.parallel_configs) == 1
+    else:
+        with pytest.raises(SystemExit) as refused:
+            cli.main(predict)
+        assert refused.value.code == 2
+        assert "duplicate" in capsys.readouterr().err
+        with pytest.raises(ValueError, match="duplicate"):
+            SmartSearchConfig(**search)
+
+
+@pytest.mark.parametrize(
+    "geometry,error",
+    [("window", "sliding-window"), ("full", "one block_size_tokens"), ("state", "blocks_per_request=1")],
+)
 def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupported(grouped_case, geometry, error):
     from aisim.sweeper.config import SmartSearchConfig
     from aisim.sweeper.search_space import enumerate_branches
@@ -7107,9 +7152,13 @@ def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupport
             for group in groups:
                 if group.get("sliding_window"):
                     group["prefix_cacheable"] = False
-        else:
+        elif geometry == "full":
             groups[0]["block_size_tokens"] = 16
             groups.append({**groups[0], "name": "other_full", "block_size_tokens": 32})
+        else:
+            groups.append(
+                {**_STATE_GROUP, "prefix_cacheable": False, "transfer_bytes_per_block": 64, "blocks_per_request": 2}
+            )
     raw = {
         **_pd_search(profile, root),
         "deployment_mode": ["agg", "disagg"],
@@ -7135,8 +7184,11 @@ def test_mixed_search_keeps_aggregate_when_only_grouped_pd_geometry_is_unsupport
         SmartSearchConfig(search_space={**raw, "kv_transfer_bytes_per_token": 8}, workload=workload)
 
 
+@pytest.mark.parametrize("window,reverse", [(True, False), (False, False), (False, True)])
 def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
     grouped_case,
+    window,
+    reverse,
 ):
     from unittest.mock import Mock
 
@@ -7172,18 +7224,25 @@ def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
             }
         ],
     )
-    profile.update(context_length=4096, deployments=[shared])
+    context, high = (4096, 1.0) if window else (1024, 0.9)
+    if not window:
+        resources = shared["resources"]
+        resources["weights_bytes"] = 1800
+        group = resources["cache_groups"][0]
+        del group["sliding_window"]
+        group.update(name="full", block_size_tokens=64, page_size_bytes=64, transfer_bytes_per_block=64)
+    profile.update(context_length=context, deployments=[shared])
     system = root / "h200_sxm.yaml"
     settings = yaml.safe_load(system.read_text())
     settings["gpu"]["mem_capacity"] = 4096
     system.write_text(yaml.safe_dump(settings))
     raw = {
         **_pd_search(profile, root),
-        "context_length": 4096,
+        "context_length": context,
         "prefill_max_num_batched_tokens": [64, 128],
         "decode_max_num_batched_tokens": [16],
-        "prefill_gpu_memory_utilization": [0.5, 1.0],
-        "decode_gpu_memory_utilization": [1.0],
+        "prefill_gpu_memory_utilization": [high, 0.5] if reverse else [0.5, high],
+        "decode_gpu_memory_utilization": [high],
     }
     workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
     config = SmartSearchConfig(search_space=raw, workload=workload)
@@ -7212,17 +7271,17 @@ def test_declared_window_domains_use_the_largest_fraction_and_check_each_sample(
             runner_factory=EngineReplayRunnerFactory(),
             estimator_resolver=resolver,
         )
-        if key == (128, 0.5):
+        if key[1] == 0.5 and (key[0] == 128 or not window):
             assert prepared is None
             assert (failure.outcome, failure.reason_category) == ("infeasible", ReasonCategory.KV_CAPACITY)
             assert "selected prefill chunk at its memory fraction" in failure.reason
         else:
             assert failure is None, failure
             assert prepared.replay_spec is not None
-    assert seen == {(64, 0.5), (64, 1.0), (128, 0.5), (128, 1.0)}
+    assert seen == {(64, 0.5), (64, high), (128, 0.5), (128, high)}
     raw.update(
         prefill_gpu_memory_utilization=[0.5],
-        engine_float_ranges={"prefill_gpu_memory_utilization": [0.5, 1.0]},
+        engine_float_ranges={"prefill_gpu_memory_utilization": [0.5, high]},
     )
     (continuous,) = enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload))
     assert continuous.knob_choices["prefill_max_num_batched_tokens"] == [64, 128]

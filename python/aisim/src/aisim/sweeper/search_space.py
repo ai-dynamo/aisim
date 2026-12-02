@@ -588,7 +588,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         token_limit = resources.max_num_tokens
         memory_name = f"{role}_gpu_memory_utilization"
         capacity_fraction = None
-        if not measured and any(group.sliding_window is not None for group in resources.cache_groups):
+        if not measured and resources.cache_layout == "grouped":
             memory = getattr(space, memory_name)
             values = memory if isinstance(memory, list) else [memory]
             capacity_fraction = (
@@ -596,6 +596,7 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
                 if memory_name in space.engine_float_ranges
                 else max(0.9 if value is None else value for value in values)
             )
+        if capacity_fraction is not None and any(group.sliding_window is not None for group in resources.cache_groups):
             # The declared window startup footprint grows monotonically with the prefill chunk.
             # Limit this shape's scheduler domain before larger choices can discard a viable topology.
             from .kv_estimate import grouped_request_fits
