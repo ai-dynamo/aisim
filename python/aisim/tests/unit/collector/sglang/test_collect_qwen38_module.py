@@ -540,7 +540,7 @@ def test_a_verify_point_whose_sub_times_exceed_its_call_is_recorded_and_not_pers
     monkeypatch.setattr(mod, "_log_row", timed["log_row"])
     monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
     monkeypatch.setattr(mod, "log_perf", lambda **kwargs: persisted.extend(kwargs["item_list"]) or True)
-    monkeypatch.setattr(mod, "_resolve_perf_path", lambda _out: "/tmp/qwen38_module_perf.txt")
+    monkeypatch.setattr(mod, "_resolve_perf_path", lambda _out, _basename=None: "/tmp/qwen38_module_perf.txt")
     # Batch 8 profiles sub-times inside its call; batch 10's sum exceeds its call.
     sub_times = {8: (0.0509, 0.0139), 10: (0.2, 0.1)}
     monkeypatch.setattr(
@@ -650,11 +650,13 @@ def test_a_cli_collection_hands_exactly_its_plan_rows_to_collect_py(monkeypatch,
 
 def test_a_points_run_is_a_diagnosis_with_its_own_record(monkeypatch, tmp_path):
     """--points times explicit points, which are not plan cases: like a collect.py failure
-    replay it keeps CSV staging in a directory without collector results, finalizes nothing,
-    and records the collector, the runtime, the row, the points and the outcome."""
+    replay it needs a directory without earlier results, keeps its rows under a name
+    collect.py's finalization never takes for staging, and records the collector, the
+    runtime, the row, the points and the outcome."""
+    from collector.helper import find_perf_csv_outputs
+
     mod, _timed = _runner(monkeypatch)
     monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
-    monkeypatch.setattr(mod, "log_perf", lambda **_kwargs: True)
     monkeypatch.setattr(mod, "_log_row", _timed["log_row"])
     monkeypatch.setenv("AISIM_COLLECTOR_REF", "abc123")
     monkeypatch.setattr(
@@ -672,13 +674,101 @@ def test_a_points_run_is_a_diagnosis_with_its_own_record(monkeypatch, tmp_path):
     assert record["collector_hash"].startswith("sha256:") and record["collector_ref"] == "abc123"
     assert (record["framework"], record["version"]) == ("SGLang", "0.5.23")
     assert (record["row"], record["points"]) == (row[:8], row[8])
-    assert record["result"] == "failed"
+    assert record["result"] == "failed" and record["rows"] == mod.POINTS_ROWS
     assert "b=8, prefix=0, x=4096: RuntimeError: stubbed kernel failure" in record["error"]
+    # The batch-1 row is in the diagnosis file, which collect.py's finalization never finds.
+    assert "qsa,generation,target,2" in (out / mod.POINTS_ROWS).read_text()
+    assert find_perf_csv_outputs(out) == []
     assert not list(out.glob("*.parquet")) and not (out / "collection_meta.yaml").exists()
-    # A directory that holds collector results is refused before anything runs.
-    (out / "qwen38_module_perf.txt").write_text("header\n")
-    with pytest.raises(SystemExit, match="already holds collector results"):
+    # A second diagnosis in the same directory is refused before anything runs.
+    with pytest.raises(SystemExit, match="holds an earlier run's results"):
         mod._run_points(row, 0, str(out))
+
+
+@pytest.mark.parametrize(
+    "earlier",
+    ["collector_points.json", "qwen38_module_points.csv", "qwen38_module_perf.txt", "gemm_perf.parquet"],
+)
+def test_a_cli_collection_refuses_a_directory_with_an_earlier_run(monkeypatch, tmp_path, earlier):
+    """A collection in a directory holding a diagnosis or a table's staging would finalize
+    their rows under its own record (collect.py finalizes every staging file a run touches)."""
+    mod = _import_module(monkeypatch)
+    (tmp_path / earlier).write_text("x\n")
+    monkeypatch.setattr(mod.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("collect.py must not run"))
+    row = ["qsa", "generation", "target", 2, "bfloat16", "bfloat16", "none", FP8, [[1, 0, 4096]]]
+    with pytest.raises(SystemExit, match=f"holds an earlier run's results \\({earlier}\\)"):
+        mod._collect_rows([row], str(tmp_path))
+
+
+def _summary(root, total_errors):
+    logs = root / "model_cases_full_20261202_000000"
+    logs.mkdir()
+    (logs / "collection_summary_sglang.json").write_text(json.dumps({"summary": {"total_errors": total_errors}}))
+
+
+@pytest.mark.parametrize(
+    ("returncode", "errors", "table", "expected", "message"),
+    [
+        (0, 0, True, 0, None),
+        (0, 1, True, 1, "1 failure record"),
+        # Every selected row failed: collect.py exits 0 and finalizes nothing.
+        (0, 2, False, 1, "2 failure record"),
+        (0, 0, False, 1, "finalized no qwen38_module_perf table"),
+        (0, None, False, 1, "wrote no collection summary"),
+        (5, 0, True, 5, None),
+    ],
+)
+def test_a_cli_collection_fails_unless_every_selected_row_was_collected(
+    monkeypatch, tmp_path, capsys, returncode, errors, table, expected, message
+):
+    mod = _import_module(monkeypatch)
+    row = ["qsa", "generation", "target", 2, "bfloat16", "bfloat16", "none", FP8, [[1, 0, 4096]]]
+
+    def collect(_command, cwd, check):
+        if errors is not None:
+            _summary(tmp_path, errors)
+        if table:
+            (tmp_path / "qwen38_module_perf.parquet").write_text("")
+            (tmp_path / "collection_meta.yaml").write_text("tables:\n  qwen38_module_perf: {status: complete}\n")
+        return types.SimpleNamespace(returncode=returncode)
+
+    monkeypatch.setattr(mod.subprocess, "run", collect)
+    assert mod._collect_rows([row], str(tmp_path)) == expected
+    if message:
+        assert message in capsys.readouterr().err
+
+
+def test_a_cli_collection_takes_no_device(monkeypatch):
+    """A collection runs on the GPUs CUDA_VISIBLE_DEVICES exposes; --device names a --points run's GPU."""
+    mod = _import_module(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["collect_qwen38_module", "--component", "qsa", "--phase", "generation", "--device", "cuda:1"]
+    )
+    with pytest.raises(SystemExit) as raised:
+        mod.main()
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("inherited", "device", "child"),
+    [(None, "cuda:1", "1"), ("3,5", "cuda:0", "3"), ("3,5", "cuda:1", "5"), ("GPU-a, GPU-b", "cuda:1", "GPU-b")],
+)
+def test_the_worker_subprocess_sees_the_workers_own_gpu(monkeypatch, tmp_path, inherited, device, child):
+    """collect.py numbers devices over the visible GPUs; under a restricted CUDA_VISIBLE_DEVICES
+    the subprocess must get that entry, not the index (physical GPU 1 for device 1)."""
+    mod = _import_module(monkeypatch)
+    if inherited is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", inherited)
+    seen = []
+    monkeypatch.setattr(mod, "run_measurement_subprocess", lambda _cmd, env, **_kw: seen.append(env) or (0, b""))
+    row = ["qsa", "generation", "target", 2, "bfloat16", "bfloat16", "none", FP8, [[1, 0, 4096]]]
+    mod.run_qwen38_module_worker(*row, perf_filename=str(tmp_path / "qwen38_module_perf.txt"), device=device)
+    assert seen[0]["CUDA_VISIBLE_DEVICES"] == child
+    if inherited is not None:
+        with pytest.raises(RuntimeError, match="not among CUDA_VISIBLE_DEVICES"):
+            mod.run_qwen38_module_worker(*row, perf_filename=str(tmp_path / "x_perf.txt"), device="cuda:7")
 
 
 def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
